@@ -1,0 +1,77 @@
+# Zyn Language Design
+
+> Living design document. Decisions are added as we make them.
+
+## 1. Identity (decided)
+
+| Question        | Decision                                                        |
+|-----------------|-----------------------------------------------------------------|
+| Name            | **Zyn**                                                         |
+| File extension  | `.zyn`                                                          |
+| Purpose         | For fun / learning                                              |
+| Audience        | Just me                                                         |
+| Scope           | General purpose (Kotlin-level ambitions, built step by step)    |
+| Feel            | Kotlin/Java-like and familiar, with a few unique, pleasant twists |
+| Author knows    | Java, Kotlin, TypeScript, JavaScript                            |
+
+## 2. Syntax & unique features (decided)
+
+- [x] `fn` keyword, no semicolons
+- [x] `let` (immutable) / `var` (mutable)
+- [x] String interpolation: `"Hi {name}"`
+- [x] Null safety: `String?`, `?.`, `??`
+- [x] Pipe operator: `x |> f |> g`. Passes the left value as the first argument of the right function. Works with any function.
+- [x] `match` with pattern matching
+- [x] Enums with data (sum types)
+- [x] `data` types
+- [x] Ranges: `0..10`, `0..<10`
+- [x] Errors as values: `Result`, `?` propagation
+- [x] Extension functions
+- [x] Built-in `test` blocks
+
+## 3. Core semantics (in progress)
+
+- **Typing:** static, with type inference (`let x = 5` is inferred as `Int`).
+  Built in stages: first run code without checking, then add the type checker.
+- **Numbers:** `Int` (64-bit) and `Float` (64-bit). Other basics: `Bool`, `String`, `Char`, `Unit`.
+- **Objects:** Kotlin-style classes. Classes are final by default; `open` allows
+  inheritance, `override` overrides. Interfaces are supported, alongside `data` types and data-carrying enums.
+- **Generics:** in the language from the start (`List<T>`, `Result<T, E>`, generic functions).
+- **Entry point:** both. A file with top-level code runs as a script; larger programs use `fn main()`.
+- **Modules:** one `.zyn` file = one module; `import` between files.
+
+### Syntax choices made in `examples/tour.zyn` (need confirmation)
+
+1. `if`/`while`/`for` take no parentheses around the condition; braces are always required.
+2. Block-bodied functions need `return`; `= expr` gives a one-line body.
+3. Map literals: `["a": 1]`, empty map `[:]`.
+4. Iterating a map: `for key, value in map`.
+5. Enum variants can be used unqualified: `Circle(2.0)`, not `Shape.Circle(2.0)`.
+6. Literal braces in strings are escaped as `\{`.
+7. Result propagation uses postfix `?` (`text.toInt()?`). Open issue: `x?.y` already means a safe call.
+   The alternative is a `try` keyword: `try text.toInt()`.
+8. A file is either a script (top-level statements) or has `fn main()`, not both.
+
+## 4. Execution model (proposed)
+
+- **Stage 1:** tree-walking interpreter (runs the AST directly). Simple, and gets programs running fast.
+- **Later (optional):** bytecode VM, or compile to JVM bytecode for speed.
+
+## 5. Implementation plan (proposed)
+
+- **Host language:** Kotlin (JVM), built with Gradle. *(decided)*
+- **Pipeline:** source → Lexer (tokens) → Parser (AST) → Resolver → Type checker → Interpreter
+- **CLI:** `zyn run file.zyn`, `zyn test file.zyn`, `zyn repl`
+
+## 6. Milestones (proposed)
+
+1. **M1: Calculator.** Lexer, parser, interpreter for numbers, math, `let`/`var`, `println`.
+2. **M2: Control flow.** `if`, `while`, `for`, ranges, booleans, strings with interpolation.
+3. **M3: Functions.** `fn`, return values, recursion, closures/lambdas, pipe `|>`.
+4. **M4: Collections.** Lists and maps, plus a few built-ins (`filter`, `map`, `count`).
+5. **M5: Data types.** `data`, enums with data, `match`.
+6. **M6: Type checker.** Static types with inference, null safety, generics.
+7. **M7: Classes.** Classes, interfaces, inheritance, extension functions.
+8. **M8: Errors.** `Result`, `?` propagation.
+9. **M9: Modules and tests.** `import`, `test` blocks, `zyn test`.
+10. **M10: Polish.** REPL, nice error messages, VS Code syntax highlighting.
