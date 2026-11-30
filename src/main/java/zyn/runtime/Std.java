@@ -240,6 +240,189 @@ public final class Std {
         return readOnly(result);
     }
 
+    // ---- Functions that take functions ---------------------------------------------
+
+    private static Fn fn(Object f) { return (Fn) f; }
+    private static boolean test(Object f, Object x) { return (Boolean) fn(f).call1(x); }
+    private static boolean test2(Object f, Object a, Object b) { return (Boolean) fn(f).call2(a, b); }
+
+    public static Object seq_map(Object seq, Object f) {
+        List<Object> result = new ArrayList<>();
+        for (Object x : items(seq)) result.add(fn(f).call1(x));
+        return readOnly(result);
+    }
+
+    public static Object seq_mapIndexed(Object seq, Object f) {
+        List<Object> result = new ArrayList<>();
+        long i = 0;
+        for (Object x : items(seq)) result.add(fn(f).call2(i++, x));
+        return readOnly(result);
+    }
+
+    public static Object seq_flatMap(Object seq, Object f) {
+        List<Object> result = new ArrayList<>();
+        for (Object x : items(seq)) result.addAll((List<?>) fn(f).call1(x));
+        return readOnly(result);
+    }
+
+    public static Object seq_filter(Object seq, Object f) {
+        List<Object> result = new ArrayList<>();
+        for (Object x : items(seq)) if (test(f, x)) result.add(x);
+        return readOnly(result);
+    }
+
+    public static void seq_forEach(Object seq, Object f) {
+        for (Object x : items(seq)) fn(f).call1(x);
+    }
+
+    public static long seq_count(Object seq, Object f) {
+        long n = 0;
+        for (Object x : items(seq)) if (test(f, x)) n++;
+        return n;
+    }
+
+    public static boolean seq_any(Object seq, Object f) {
+        for (Object x : items(seq)) if (test(f, x)) return true;
+        return false;
+    }
+
+    public static boolean seq_all(Object seq, Object f) {
+        for (Object x : items(seq)) if (!test(f, x)) return false;
+        return true;
+    }
+
+    public static boolean seq_none(Object seq, Object f) { return !seq_any(seq, f); }
+
+    public static Object seq_find(Object seq, Object f) {
+        for (Object x : items(seq)) if (test(f, x)) return x;
+        return null;
+    }
+
+    public static Object seq_first(Object seq, Object f) {
+        for (Object x : items(seq)) if (test(f, x)) return x;
+        throw new ZynException("'first' found no matching item");
+    }
+
+    public static Object seq_last(Object seq, Object f) {
+        List<Object> l = items(seq);
+        for (int i = l.size() - 1; i >= 0; i--) if (test(f, l.get(i))) return l.get(i);
+        throw new ZynException("'last' found no matching item");
+    }
+
+    public static Object seq_sumOf(Object seq, Object f) {
+        List<Object> values = new ArrayList<>();
+        for (Object x : items(seq)) values.add(fn(f).call1(x));
+        return seq_sum(values);
+    }
+
+    private static Object best(Object seq, Object f, String name, boolean max, boolean orNull) {
+        List<Object> l = items(seq);
+        if (l.isEmpty()) {
+            if (orNull) return null;
+            requireNotEmpty(l, name);
+        }
+        Object best = l.get(0);
+        Object bestKey = fn(f).call1(best);
+        for (int i = 1; i < l.size(); i++) {
+            Object key = fn(f).call1(l.get(i));
+            int c = Zyn.compare(key, bestKey);
+            if (max ? c > 0 : c < 0) {
+                best = l.get(i);
+                bestKey = key;
+            }
+        }
+        return best;
+    }
+
+    public static Object seq_minBy(Object seq, Object f) { return best(seq, f, "minBy", false, false); }
+    public static Object seq_maxBy(Object seq, Object f) { return best(seq, f, "maxBy", true, false); }
+    public static Object seq_minByOrNull(Object seq, Object f) { return best(seq, f, "minByOrNull", false, true); }
+    public static Object seq_maxByOrNull(Object seq, Object f) { return best(seq, f, "maxByOrNull", true, true); }
+
+    private static Object sortedBy(Object seq, Object f, boolean descending) {
+        List<Object[]> pairs = new ArrayList<>();
+        for (Object x : items(seq)) pairs.add(new Object[]{x, fn(f).call1(x)});
+        pairs.sort((a, b) -> descending ? Zyn.compare(b[1], a[1]) : Zyn.compare(a[1], b[1]));
+        List<Object> result = new ArrayList<>();
+        for (Object[] p : pairs) result.add(p[0]);
+        return readOnly(result);
+    }
+
+    public static Object seq_sortedBy(Object seq, Object f) { return sortedBy(seq, f, false); }
+    public static Object seq_sortedByDescending(Object seq, Object f) { return sortedBy(seq, f, true); }
+
+    public static String seq_joinToString(Object seq, String separator, Object transform) {
+        StringBuilder sb = new StringBuilder();
+        boolean first = true;
+        for (Object x : items(seq)) {
+            if (!first) sb.append(separator);
+            first = false;
+            sb.append(Zyn.str(fn(transform).call1(x)));
+        }
+        return sb.toString();
+    }
+
+    public static Object seq_fold(Object seq, Object initial, Object f) {
+        Object acc = initial;
+        for (Object x : items(seq)) acc = fn(f).call2(acc, x);
+        return acc;
+    }
+
+    public static Object seq_reduce(Object seq, Object f) {
+        List<Object> l = items(seq);
+        requireNotEmpty(l, "reduce");
+        Object acc = l.get(0);
+        for (int i = 1; i < l.size(); i++) acc = fn(f).call2(acc, l.get(i));
+        return acc;
+    }
+
+    public static Object seq_groupBy(Object seq, Object f) {
+        Map<Object, Object> groups = new LinkedHashMap<>();
+        for (Object x : items(seq)) {
+            Object key = fn(f).call1(x);
+            ((List<Object>) groups.computeIfAbsent(key, k -> new ArrayList<>())).add(x);
+        }
+        for (var e : groups.entrySet()) e.setValue(readOnly((List<Object>) e.getValue()));
+        return Collections.unmodifiableMap(groups);
+    }
+
+    public static void map_forEach(Object map, Object f) {
+        for (var e : new ArrayList<>(((Map<?, ?>) map).entrySet())) fn(f).call2(e.getKey(), e.getValue());
+    }
+
+    public static Object map_map(Object map, Object f) {
+        List<Object> result = new ArrayList<>();
+        for (var e : ((Map<?, ?>) map).entrySet()) result.add(fn(f).call2(e.getKey(), e.getValue()));
+        return readOnly(result);
+    }
+
+    public static Object map_filter(Object map, Object f) {
+        Map<Object, Object> result = new LinkedHashMap<>();
+        for (var e : ((Map<?, ?>) map).entrySet()) if (test2(f, e.getKey(), e.getValue())) result.put(e.getKey(), e.getValue());
+        return Collections.unmodifiableMap(result);
+    }
+
+    public static long map_count(Object map, Object f) {
+        long n = 0;
+        for (var e : ((Map<?, ?>) map).entrySet()) if (test2(f, e.getKey(), e.getValue())) n++;
+        return n;
+    }
+
+    public static boolean map_any(Object map, Object f) {
+        for (var e : ((Map<?, ?>) map).entrySet()) if (test2(f, e.getKey(), e.getValue())) return true;
+        return false;
+    }
+
+    public static boolean map_all(Object map, Object f) {
+        for (var e : ((Map<?, ?>) map).entrySet()) if (!test2(f, e.getKey(), e.getValue())) return false;
+        return true;
+    }
+
+    /** repeat(3) { i -> ... } */
+    public static void int_repeat(long times, Object f) {
+        for (long i = 0; i < times; i++) fn(f).call1(i);
+    }
+
     // ---- Mutable lists ----------------------------------------------------------------
 
     public static void list_add(Object list, Object item) { ((List<Object>) list).add(item); }

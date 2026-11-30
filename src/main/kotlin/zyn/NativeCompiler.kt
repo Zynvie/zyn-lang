@@ -17,6 +17,13 @@ import zyn.TokenType.*
 /** Where `continue` and `break` jump to in a loop. */
 private class NativeLoop(val continueLabel: String, val breakLabel: String)
 
+/**
+ * A variable in the generated C: [c] reads or writes it, [storage] is the C type it's kept as
+ * (ZynVal for cells), [cell] is its ZynVal* for a `var` that lambdas share, and [nested] is set for a
+ * fn declared inside another.
+ */
+private data class NVar(val c: String, val type: Type, val storage: String, val cell: String? = null, val nested: FnDecl? = null)
+
 private fun nativeNotYet(what: String, milestone: String, pos: Pos): Nothing =
     throw compileError("The native compiler can't handle $what yet (coming in $milestone). 'zyn run' can run it", pos)
 
@@ -25,6 +32,11 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     private val literals = mutableListOf<String>() // C names of cached string literals
     private val globals = mutableMapOf<String, String>() // Zyn name → C type
     private val globalTypes = mutableMapOf<String, Type>()
+
+    /** C functions made for lambdas, nested fns and fns used as values. */
+    private val lambdaPrototypes = StringBuilder()
+    private val lambdaBodies = StringBuilder()
+    private val fnRefs = mutableMapOf<String, String>()
     private val functions = mutableMapOf<String, FnDecl>()
     private var counter = 0
 
@@ -60,7 +72,9 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         for (lit in literals) out.appendLine("static ZynString* $lit;")
         for ((name, type) in globals) out.appendLine("static $type zg_$name;")
         for (fn in functions.values) out.appendLine(prototype(fn) + ";")
+        out.append(lambdaPrototypes)
         out.appendLine()
+        out.append(lambdaBodies)
         out.append(body)
         out.appendLine("int main(void) {")
         out.appendLine("    zyn_file = ${cString(file)};")
@@ -81,7 +95,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         Types.UNIT -> "ZynUnit"
         // Collections, ranges, nullable values and generic values are ZynVals
         else -> when {
-            n is NullableType || n is VarType || n is ParamType || n == Types.ANY -> "ZynVal"
+            n is NullableType || n is VarType || n is ParamType || n == Types.ANY || n is FnType -> "ZynVal"
             n is SimpleType && n.name in setOf("List", "MutableList", "Map", "MutableMap", "Range", "Iterable") -> "ZynVal"
             else -> nativeNotYet("values of type ${show(n)}", milestoneFor(n), pos)
         }
@@ -113,6 +127,11 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         else -> code
     }
 
+    private fun functionTypeOf(fn: FnDecl): FnType {
+        val sig = checker.fnSigs.getValue(fn)
+        return FnType(sig.params.map { it.type }, sig.ret)
+    }
+
     /** The C type for a function's result: Unit and Nothing return nothing. */
     private fun cReturn(t: Type, pos: Pos): String = when (norm(t)) {
         Types.UNIT, Types.NOTHING -> "void"
@@ -120,7 +139,6 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     }
 
     private fun milestoneFor(t: Type): String = when {
-        t is FnType -> "N3"
         t is SimpleType && (checker.isDataName(t.name) || checker.enumInfo(t.name) != null) -> "N4"
         else -> "N5"
     }
@@ -141,7 +159,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     private fun function(fn: FnDecl): String {
         val sig = checker.fnSigs.getValue(fn)
         val ret = cReturn(sig.ret, fn.pos)
-        val gen = Gen(fn.name, returnCType = ret)
+        val gen = Gen(fn.name, returnCType = ret, cellNames = FreeVars.capturedInside(fn.body.statements))
         fn.params.forEachIndexed { i, p -> gen.declareNamed(p.name, "zl_${p.name}_$i", sig.params[i].type) }
 
         val sb = StringBuilder()
@@ -175,8 +193,9 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     private fun runFunction(program: List<Stmt>): String {
         val sb = StringBuilder()
         sb.appendLine("static void zyn_run(void) {")
-        val gen = Gen("zyn_run", topLevel = true)
-        gen.statements(program.filter { it !is FnDecl && it !is TestDecl }, sb, "    ")
+        val code = program.filter { it !is FnDecl && it !is TestDecl }
+        val gen = Gen("zyn_run", topLevel = true, cellNames = FreeVars.capturedInside(code))
+        gen.statements(code, sb, "    ")
         if ("main" in functions) sb.appendLine("    zf_main();")
         sb.appendLine("}")
         sb.appendLine()
@@ -209,23 +228,67 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     }
 
     /** Writes the C code of one function body. */
-    private inner class Gen(val fnName: String, val topLevel: Boolean = false, val returnCType: String = "void") {
-        /** Zyn name → (C name, type) */
-        private val scopes = ArrayDeque<MutableMap<String, Pair<String, Type>>>().apply { addLast(mutableMapOf()) }
+    /** A fn used as a value: a small C function that unboxes the arguments and calls it. */
+    private fun fnRef(fn: FnDecl): String = fnRefs.getOrPut(fn.name) {
+        val sig = checker.fnSigs.getValue(fn)
+        val name = "zfref_${fn.name}"
+        val args = sig.params.mapIndexed { i, p -> adaptStatic("args[$i]", "ZynVal", cType(p.type, fn.pos)) }.joinToString(", ")
+        val ret = cReturn(sig.ret, fn.pos)
+        lambdaPrototypes.appendLine("static ZynVal $name(ZynFn* self, ZynVal* args);")
+        lambdaBodies.appendLine("static ZynVal $name(ZynFn* self, ZynVal* args) {")
+        lambdaBodies.appendLine("    (void)self; (void)args;")
+        if (ret == "void") {
+            lambdaBodies.appendLine("    zf_${fn.name}($args);")
+            lambdaBodies.appendLine("    return zyn_v_unit();")
+        } else {
+            lambdaBodies.appendLine("    return ${adaptStatic("zf_${fn.name}($args)", ret, "ZynVal")};")
+        }
+        lambdaBodies.appendLine("}")
+        lambdaBodies.appendLine()
+        name
+    }
+
+    private fun adaptStatic(code: String, from: String, to: String) = adapt(code, from, to)
+
+    /**
+     * Writes the C code of one function body: a fn, the top-level code, or a lambda.
+     * [cellNames] are names inner lambdas use: `var`s with these names live in cells.
+     * [boxedReturn]: a lambda's result is returned as a ZynVal ([unitReturn]: it's Unit).
+     */
+    private inner class Gen(
+        val fnName: String,
+        val topLevel: Boolean = false,
+        val returnCType: String = "void",
+        val cellNames: Set<String> = emptySet(),
+        val boxedReturn: Boolean = false,
+        val unitReturn: Boolean = false,
+    ) {
+        private val scopes = ArrayDeque<MutableMap<String, NVar>>().apply { addLast(mutableMapOf()) }
         private val loops = ArrayDeque<NativeLoop>()
 
         fun declareNamed(name: String, cName: String, type: Type) {
-            scopes.last()[name] = cName to type
+            scopes.last()[name] = NVar(cName, type, cType(type, Pos(0, 0)))
+        }
+
+        fun bind(name: String, v: NVar) {
+            scopes.last()[name] = v
         }
 
         /** Every Zyn variable gets a unique C name, so `let x = x + 1` in a nested block works. */
-        private fun declare(name: String, type: Type): String = fresh("zl_$name").also { scopes.last()[name] = it to type }
+        private fun declare(name: String, type: Type): String =
+            fresh("zl_$name").also { scopes.last()[name] = NVar(it, type, cType(type, Pos(0, 0))) }
 
-        private fun lookup(name: String): String? = lookupTyped(name)?.first
+        private fun lookup(name: String): String? = lookupTyped(name)?.c
 
-        private fun lookupTyped(name: String): Pair<String, Type>? {
+        private fun lookupTyped(name: String): NVar? {
             for (s in scopes.reversed()) s[name]?.let { return it }
-            globals[name]?.let { return "zg_$name" to globalTypes.getValue(name) }
+            globals[name]?.let { return NVar("zg_$name", globalTypes.getValue(name), it) }
+            return null
+        }
+
+        /** Local variables (not globals) that a lambda may capture. */
+        private fun lookupLocal(name: String): NVar? {
+            for (s in scopes.reversed()) s[name]?.let { return it }
             return null
         }
 
@@ -237,7 +300,18 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         // ---- Statements ----
 
         fun statements(list: List<Stmt>, sb: StringBuilder, indent: String) {
-            for (s in list) statement(s, sb, indent)
+            // Nested fns can be called before their line, and can call each other: make all their cells first
+            val nested = list.filterIsInstance<FnDecl>()
+            for (fn in nested) {
+                val cell = fresh("zl_${fn.name}")
+                sb.appendLine("${indent}ZynVal* $cell = zyn_cell(ZYN_NULLV);")
+                bind(fn.name, NVar("(*$cell)", functionTypeOf(fn), "ZynVal", cell, fn))
+            }
+            for (fn in nested) {
+                val v = lookupTyped(fn.name)!!
+                sb.appendLine("$indent${v.c} = ${closure(fn.name, fn.params.map { it.name }, functionTypeOf(fn), fn.body, fn)};")
+            }
+            for (s in list) if (s !is FnDecl) statement(s, sb, indent)
         }
 
         private fun block(b: Block, sb: StringBuilder, indent: String) {
@@ -254,6 +328,11 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                     val value = adapt(valueOf(s.value), valueCType(s.value), type)
                     if (topLevel && scopes.size == 1) {
                         sb.appendLine("${indent}zg_${s.name} = $value;")
+                    } else if (s.mutable && s.name in cellNames) {
+                        // A var that a lambda captures lives in a cell, shared with the lambda
+                        val cell = fresh("zl_${s.name}")
+                        sb.appendLine("${indent}ZynVal* $cell = zyn_cell(${adapt(value, type, "ZynVal")});")
+                        bind(s.name, NVar("(*$cell)", checker.letTypes.getValue(s), "ZynVal", cell))
                     } else {
                         // The value is computed before the name exists, so `let x = x + 1` uses the outer x
                         sb.appendLine("$indent$type ${declare(s.name, checker.letTypes.getValue(s))} = $value;")
@@ -261,7 +340,14 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 }
                 is AssignStmt -> assign(s, sb, indent)
                 is ReturnStmt -> {
-                    if (s.value == null) {
+                    if (boxedReturn) {
+                        if (s.value != null && !unitReturn) {
+                            sb.appendLine("${indent}return ${adapt(expr(s.value), wanted(s.value), "ZynVal")};")
+                        } else {
+                            s.value?.let { sb.appendLine("$indent(void)(${expr(it)});") }
+                            sb.appendLine("${indent}return zyn_v_unit();")
+                        }
+                    } else if (s.value == null) {
                         sb.appendLine("${indent}return;")
                     } else if (isUnit(typeOf(s.value))) {
                         sb.appendLine("$indent(void)(${expr(s.value)});")
@@ -284,7 +370,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 is ForStmt -> forLoop(s, sb, indent)
                 is BreakStmt -> sb.appendLine("${indent}goto ${loops.last().breakLabel};")
                 is ContinueStmt -> sb.appendLine("${indent}goto ${loops.last().continueLabel};")
-                is FnDecl -> nativeNotYet("functions inside functions", "N3", s.pos)
+                is FnDecl -> {} // handled by statements()
                 is TestDecl -> {}
                 else -> nativeNotYet("this statement", "a later milestone", s.pos)
             }
@@ -323,9 +409,11 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         private fun assign(s: AssignStmt, sb: StringBuilder, indent: String) {
             if (s.target is Index) return assignIndex(s, s.target, sb, indent)
             val target = s.target as? Variable ?: nativeNotYet("assigning to properties", "N5", s.pos)
-            val (cName, varType) = lookupTyped(target.name) ?: throw compileError("Unknown variable '${target.name}'", target.pos)
+            val v = lookupTyped(target.name) ?: throw compileError("Unknown variable '${target.name}'", target.pos)
+            val cName = v.c
+            val varType = v.type
             if (s.op.type == EQ) {
-                sb.appendLine("$indent$cName = ${adapt(valueOf(s.value), valueCType(s.value), cType(varType, s.pos))};")
+                sb.appendLine("$indent$cName = ${adapt(valueOf(s.value), valueCType(s.value), v.storage)};")
                 return
             }
             val op = when (s.op.type) {
@@ -333,7 +421,9 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 else -> PERCENT
             }
             val leftType = norm(varType)
-            sb.appendLine("$indent$cName = ${arithmetic(op, cName, leftType, expr(s.value), norm(typeOf(s.value)), leftType, s.pos)};")
+            val current = adapt(cName, v.storage, cType(varType, s.pos))
+            val result = arithmetic(op, current, leftType, expr(s.value), norm(typeOf(s.value)), leftType, s.pos)
+            sb.appendLine("$indent$cName = ${adapt(result, cType(varType, s.pos), v.storage)};")
         }
 
         /** for x in list / string / range, for i, x in list, for key, value in map. */
@@ -418,11 +508,12 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         /** C code for [e] and the C type it really has. Most expressions already have the wanted type. */
         private fun raw(e: Expr): Pair<String, String> = when (e) {
             is Variable -> {
-                val (cName, type) = lookupTyped(e.name) ?: run {
-                    if (e.name in functions) nativeNotYet("functions as values", "N3", e.pos)
-                    throw compileError("Unknown variable '${e.name}'", e.pos)
+                val v = lookupTyped(e.name)
+                when {
+                    v != null -> v.c to v.storage
+                    e.name in functions -> "zyn_closure(${fnRef(functions.getValue(e.name))}, ${cString(e.name)}, 0, NULL)" to "ZynVal"
+                    else -> throw compileError("Unknown variable '${e.name}'", e.pos)
                 }
-                cName to cType(type, e.pos)
             }
             is NullLit -> "ZYN_NULLV" to "ZynVal"
             is Index -> index(e)
@@ -462,7 +553,11 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             is MapLit -> if (e.entries.isEmpty()) "zyn_map_lit(0, NULL)" else
                 "zyn_map_lit(${e.entries.size}, (ZynVal[]){${e.entries.joinToString(", ") { "${boxed(it.first)}, ${boxed(it.second)}" }}})"
             is RangeExpr -> ordered(e.start, e.end) { a, b -> "zyn_range($a, $b, ${e.inclusive}, ${e.pos.line})" }
-            is Lambda -> nativeNotYet("lambdas", "N3", e.pos)
+            is Lambda -> {
+                val type = norm(typeOf(e)) as FnType
+                val names = e.params?.map { it.name } ?: if (type.params.size == 1) listOf("it") else emptyList()
+                closure("<lambda>", names, type, e.body, null)
+            }
             is MatchExpr -> nativeNotYet("match", "N4", e.pos)
             is IsExpr -> nativeNotYet("'is'", "N4", e.pos)
             else -> nativeNotYet("this expression", "a later milestone", e.pos)
@@ -640,10 +735,102 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
 
         private fun call(e: Call): Pair<String, String> {
             val sig = checker.callSigs[e]
-            val isPrint = e.callee is Variable && (e.callee as Variable).name.let { it == "print" || it == "println" }
+            val callee = e.callee
+            val isPrint = callee is Variable && callee.name.let { it == "print" || it == "println" } &&
+                lookupTyped(callee.name) == null && callee.name !in functions
             if (sig != null && sig in checker.builtinSigSet && !isPrint) return builtinCall(e, sig)
-            return userCall(e) to wanted(e)
+            if (callee is Variable) {
+                val v = lookupTyped(callee.name)
+                if (v?.nested != null) return nestedCall(e, v)
+                if (v != null) return callValue(adapt(v.c, v.storage, "ZynVal"), e.args, e.pos)
+                return userCall(e) to wanted(e)
+            }
+            if (callee is Get) nativeNotYet("calling methods", "N5", e.pos)
+            // Calling any expression that gives a function: makeAdder(1)(2), { it * 2 }(5)
+            return callValue(boxed(callee), e.args, e.pos)
         }
+
+        /** Calls a function value with [args], which run in order. The result is a ZynVal. */
+        private fun callValue(fn: String, args: List<Expr>, pos: Pos): Pair<String, String> {
+            val f = fresh("f")
+            val setup = StringBuilder("ZynVal $f = $fn; ")
+            val temps = args.map { a -> fresh("a").also { setup.append("ZynVal $it = ${boxed(a)}; ") } }
+            val argArray = if (temps.isEmpty()) "NULL" else "(ZynVal[]){${temps.joinToString(", ")}}"
+            return "({ ${setup}zyn_call($f, $argArray, ${pos.line}); })" to "ZynVal"
+        }
+
+        /** A call to a fn declared inside another: named and default arguments are sorted out here. */
+        private fun nestedCall(e: Call, v: NVar): Pair<String, String> {
+            val fn = v.nested!!
+            val sig = checker.fnSigs.getValue(fn)
+            val setup = StringBuilder()
+            val temps = arrayOfNulls<String>(sig.params.size)
+            fun bind(i: Int, a: Expr) {
+                temps[i] = fresh("a").also { setup.append("ZynVal $it = ${boxed(a)}; ") }
+            }
+            e.args.forEachIndexed { i, a -> bind(i, a) }
+            for ((n, a) in e.named) bind(sig.params.indexOfFirst { it.name == n }, a)
+            val args = sig.params.indices.map { i -> temps[i] ?: boxed(fn.params[i].default!!) }
+            val argArray = if (args.isEmpty()) "NULL" else "(ZynVal[]){${args.joinToString(", ")}}"
+            return "({ ${setup}zyn_call(${v.c}, $argArray, ${e.pos.line}); })" to "ZynVal"
+        }
+
+        /**
+         * Makes a function value: a new C function for [body], plus the outer variables it uses
+         * (their values, or their cells for shared `var`s), kept in the function value.
+         */
+        fun closure(name: String, paramNames: List<String>, type: FnType, body: Block, decl: FnDecl?): String {
+            val defaults = decl?.params?.mapNotNull { it.default }?.flatMap { FreeVars.usedNames(it) } ?: emptyList()
+            val used = FreeVars.usedNames(body.statements) + defaults - paramNames.toSet()
+            val captures = used.mapNotNull { n -> lookupLocal(n)?.let { n to it } }.sortedBy { it.first }
+            val cName = fresh("zlam")
+            val isUnit = norm(type.ret) == Types.UNIT || norm(type.ret) == Types.NOTHING
+
+            val gen = Gen(name, returnCType = "ZynVal", cellNames = FreeVars.capturedInside(body.statements), boxedReturn = true, unitReturn = isUnit)
+            captures.forEachIndexed { i, (n, v) ->
+                gen.bind(n, if (v.cell != null) {
+                    NVar("(*(ZynVal*)self->caps[$i].p)", v.type, "ZynVal", "((ZynVal*)self->caps[$i].p)", v.nested)
+                } else {
+                    NVar("self->caps[$i]", v.type, "ZynVal")
+                })
+            }
+            val sb = StringBuilder()
+            sb.appendLine("static ZynVal $cName(ZynFn* self, ZynVal* args) {")
+            sb.appendLine("    (void)self; (void)args;")
+            for ((i, p) in paramNames.withIndex()) {
+                val pc = cType(type.params[i], body.pos)
+                val local = fresh("zl_$p")
+                sb.appendLine("    $pc $local = ${adapt("args[$i]", "ZynVal", pc)};")
+                gen.bind(p, NVar(local, type.params[i], pc))
+            }
+            if (decl != null && !decl.expressionBody) {
+                gen.statements(body.statements, sb, "    ")
+                if (isUnit) sb.appendLine("    return zyn_v_unit();")
+                else sb.appendLine("    zyn_error(\"Runtime error\", \"'${decl.name}' reached its end without returning a value\", ${decl.pos.line});")
+            } else if (isUnit) {
+                gen.statements(body.statements, sb, "    ")
+                sb.appendLine("    return zyn_v_unit();")
+            } else {
+                val last = body.statements.lastOrNull()
+                if (last is ExprStmt) {
+                    gen.statements(body.statements.dropLast(1), sb, "    ")
+                    sb.appendLine("    return ${gen.boxedPublic(last.expr)};")
+                } else {
+                    gen.statements(body.statements, sb, "    ")
+                    sb.appendLine("    return zyn_v_unit();")
+                }
+            }
+            sb.appendLine("}")
+            sb.appendLine()
+            lambdaPrototypes.appendLine("static ZynVal $cName(ZynFn* self, ZynVal* args);")
+            lambdaBodies.append(sb)
+
+            val caps = captures.map { (_, v) -> if (v.cell != null) "zyn_v_cell(${v.cell})" else adapt(v.c, v.storage, "ZynVal") }
+            val capArray = if (caps.isEmpty()) "NULL" else "(ZynVal[]){${caps.joinToString(", ")}}"
+            return "zyn_closure($cName, ${cString(name)}, ${caps.size}, $capArray)"
+        }
+
+        fun boxedPublic(e: Expr) = boxed(e)
 
         /** The C name of a built-in, like zs_seq_take__i (see zyn_std.h). */
         private fun builtinName(sig: Sig): String {
@@ -658,7 +845,6 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
 
         /** A call to a built-in: list.take(2), take(list, 2), sqrt(x), xs?.size() ... */
         private fun builtinCall(e: Call, sig: Sig): Pair<String, String> {
-            if (takesFunction(sig)) nativeNotYet("'${sig.name}' (it takes a function)", "N3", e.pos)
             val receiverExpr: Expr? = when {
                 sig.receiver == null -> null
                 e.callee is Get -> (e.callee as Get).obj

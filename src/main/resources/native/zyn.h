@@ -110,7 +110,7 @@ int zyn_start(void (*run)(void));
  * (Like the JVM's boxed objects, but without allocating for numbers.)
  */
 
-typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, ZYN_STRING, ZYN_LIST, ZYN_MAP, ZYN_RANGE } ZynTag;
+typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, ZYN_STRING, ZYN_LIST, ZYN_MAP, ZYN_RANGE, ZYN_FN, ZYN_CELL } ZynTag;
 
 typedef struct ZynVal {
     uint8_t tag;
@@ -129,6 +129,18 @@ typedef struct { ZynVal key, value; bool removed; } ZynEntry;
 typedef struct { int64_t count, len, cap; ZynEntry* entries; int64_t* index; int64_t index_cap; } ZynMap;
 typedef struct { int64_t first, last, step; } ZynRange;
 
+/**
+ * A function value: a lambda, a nested fn, or a fn used as a value. [call] gets the function itself
+ * (to reach what it captured) and the arguments. [caps] holds captured values; a captured `var` is a
+ * cell (tag ZYN_CELL), shared with the code around the lambda.
+ */
+typedef struct ZynFn {
+    struct ZynVal (*call)(struct ZynFn* self, struct ZynVal* args);
+    const char* name;
+    int64_t ncaps;
+    struct ZynVal* caps;
+} ZynFn;
+
 #define ZYN_NULLV ((ZynVal){.tag = ZYN_NULL})
 static inline ZynVal zyn_v_int(int64_t x) { ZynVal v = {.tag = ZYN_INT}; v.i = x; return v; }
 static inline ZynVal zyn_v_float(double x) { ZynVal v = {.tag = ZYN_FLOAT}; v.f = x; return v; }
@@ -139,6 +151,14 @@ static inline ZynVal zyn_v_unit(void) { ZynVal v = {.tag = ZYN_UNIT}; v.i = 0; r
 static inline ZynVal zyn_v_list(ZynList* x) { ZynVal v = {.tag = ZYN_LIST}; v.p = x; return v; }
 static inline ZynVal zyn_v_map(ZynMap* x) { ZynVal v = {.tag = ZYN_MAP}; v.p = x; return v; }
 static inline ZynVal zyn_v_range(ZynRange* x) { ZynVal v = {.tag = ZYN_RANGE}; v.p = x; return v; }
+static inline ZynVal zyn_v_cell(ZynVal* x) { ZynVal v = {.tag = ZYN_CELL}; v.p = x; return v; }
+
+/** Makes a function value. [caps] is copied. */
+ZynVal zyn_closure(ZynVal (*call)(ZynFn*, ZynVal*), const char* name, int64_t ncaps, ZynVal* caps);
+/** Calls a function value. Counts nested calls, like fn calls do. */
+ZynVal zyn_call(ZynVal f, ZynVal* args, int line);
+/** A heap cell for a `var` that a lambda captures. */
+ZynVal* zyn_cell(ZynVal initial);
 
 /* Unboxing. An Int stored where a Float is wanted still works, like on the JVM. */
 static inline int64_t zyn_as_int(ZynVal v) { return v.tag == ZYN_FLOAT ? (int64_t)v.f : v.i; }
