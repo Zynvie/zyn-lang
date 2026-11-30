@@ -113,7 +113,7 @@ class InterpreterTest {
 
     @Test
     fun `unsupported syntax says when it is coming`() {
-        assertContains(runError("class Dog { }"), "coming in M7")
+        assertContains(runError("import math"), "coming in M9")
     }
 
     @Test

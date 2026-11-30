@@ -45,6 +45,33 @@ class EnumInfo(val name: String, val typeParams: List<String>) {
 /** [fields] is null for a variant without data, like `Red`. */
 class VariantInfo(val enum: EnumInfo, val name: String, val fields: List<Pair<String, Type>>?)
 
+/** A class or interface. */
+class ClassInfo(val name: String, val typeParams: List<String>, val decl: ClassDecl, val declScope: Scope) {
+    var superclass: SimpleType? = null
+    var interfaces: List<SimpleType> = emptyList()
+    val properties = LinkedHashMap<String, PropInfo>()
+    val methods = LinkedHashMap<String, MethodInfo>()
+    var ctorSig: Sig? = null
+    val isInterface get() = decl.isInterface
+    fun type() = SimpleType(name, typeParams.map { ParamType(it) })
+
+    /** The scope methods run in: `this` is an object of this class. */
+    val classScope = Scope(declScope).also {
+        it.typeParams += typeParams
+        it.thisType = type()
+        it.classInfo = this
+    }
+}
+
+/** A property. Its type comes from the annotation, or is inferred from [init] when first needed. */
+class PropInfo(val name: String, val mutable: Boolean, val init: Expr?, var type: Type?) {
+    var inferring = false
+}
+
+class MethodInfo(val sym: FnSym, val owner: ClassInfo) {
+    val decl get() = sym.decl
+}
+
 // ---- Names in scope ------------------------------------------------------
 
 sealed class Sym
@@ -59,7 +86,11 @@ class FnSym(val decl: FnDecl, val declScope: Scope) : Sym() {
     var bodyChecked = false
 }
 
-class ConstructorSym(val sig: Sig, val data: DataInfo?, val variant: VariantInfo?) : Sym()
+class ConstructorSym(val sig: Sig, val data: DataInfo?, val variant: VariantInfo?, val klass: ClassInfo? = null) : Sym()
+class InterfaceSym(val info: ClassInfo) : Sym()
+
+/** Extension functions sharing a name, like `fn String.shout()` and `fn Int.shout()`. */
+class ExtensionSym(val functions: MutableList<FnSym>) : Sym()
 class UnitVariantSym(val variant: VariantInfo) : Sym()
 class EnumTypeSym(val info: EnumInfo) : Sym()
 class AmbiguousSym(val name: String, val owners: List<String>) : Sym()
@@ -70,6 +101,11 @@ class Scope(val parent: Scope?) {
     val types = mutableMapOf<String, Any>() // DataInfo or EnumInfo
     val typeParams = mutableSetOf<String>()
     val pendingFunctions = mutableListOf<FnSym>()
+    val pendingClasses = mutableListOf<ClassInfo>()
+
+    /** Inside a method or extension function: the type of `this`, whose members can be used by name. */
+    var thisType: Type? = null
+    var classInfo: ClassInfo? = null
 
     fun lookup(name: String): Sym? = symbols[name] ?: parent?.lookup(name)
     fun lookupType(name: String): Any? = types[name] ?: parent?.lookupType(name)
@@ -82,6 +118,11 @@ private data class Fact(val name: String, val type: Type)
 private class Facts(val whenTrue: List<Fact>, val whenFalse: List<Fact>)
 
 private class FnContext(val name: String, val returnType: Type)
+
+/** What a name refers to: a symbol, or a member of `this`. */
+private sealed class Resolved
+private class SymRef(val sym: Sym) : Resolved()
+private class MemberRef(val thisType: Type, val name: String) : Resolved()
 
 class Checker {
     private val u = Unifier()
@@ -96,6 +137,7 @@ class Checker {
 
     /** Checks a program. Returns the errors found, sorted by position. */
     fun check(program: List<Stmt>): List<ZynError> {
+        u.supertypes = ::supertypesOf
         loadBuiltins()
         checkStatements(program, expected = null, used = false)
         return errors
@@ -206,6 +248,8 @@ class Checker {
                     expectArgs(info.typeParams.size, "$name<${info.typeParams.joinToString(", ") { "Int" }}>")
                 is EnumInfo -> if (info.typeParams.isEmpty()) noArgs(name, args, ref) else
                     expectArgs(info.typeParams.size, "$name<${info.typeParams.joinToString(", ") { "Int" }}>")
+                is ClassInfo -> if (info.typeParams.isEmpty()) noArgs(name, args, ref) else
+                    expectArgs(info.typeParams.size, "$name<${info.typeParams.joinToString(", ") { "Int" }}>")
                 else -> {
                     error("Unknown type '$name'", ref.pos)
                     ErrorType
@@ -250,8 +294,9 @@ class Checker {
                     }
                 }
             }
-            // Function bodies are checked last, so they can use everything declared around them.
+            // Function and class bodies are checked last, so they can use everything declared around them.
             for (fn in base.pendingFunctions) checkFunctionBody(fn)
+            for (info in base.pendingClasses) checkClass(info)
         } finally {
             scope = base
         }
@@ -273,6 +318,28 @@ class Checker {
 
         for (d in dataDecls) registerType(d.name, d.pos, DataInfo(d.name, d.typeParams.map { it.name }))?.let { infos += d to it }
         for (e in enumDecls) registerType(e.name, e.pos, EnumInfo(e.name, e.typeParams.map { it.name }))?.let { infos += e to it }
+        val classes = statements.filterIsInstance<ClassDecl>().mapNotNull { c ->
+            registerType(c.name, c.pos, ClassInfo(c.name, c.typeParams.map { it.name }, c, scope)) as ClassInfo?
+        }
+
+        for (stmt in statements.filterIsInstance<FnDecl>()) {
+            val existing = scope.symbols[stmt.name]
+            val sym = FnSym(stmt, scope)
+            if (stmt.receiver != null) {
+                when (existing) {
+                    null -> scope.symbols[stmt.name] = ExtensionSym(mutableListOf(sym))
+                    is ExtensionSym -> existing.functions += sym
+                    else -> { error("'${stmt.name}' is already defined", stmt.pos); continue }
+                }
+            } else {
+                if (existing != null) {
+                    error("'${stmt.name}' is already defined", stmt.pos)
+                    continue
+                }
+                scope.symbols[stmt.name] = sym
+            }
+            scope.pendingFunctions += sym
+        }
 
         for ((decl, info) in infos) {
             when (decl) {
@@ -281,16 +348,8 @@ class Checker {
                 else -> {}
             }
         }
-
-        for (stmt in statements.filterIsInstance<FnDecl>()) {
-            if (scope.symbols.containsKey(stmt.name)) {
-                error("'${stmt.name}' is already defined", stmt.pos)
-                continue
-            }
-            val sym = FnSym(stmt, scope)
-            scope.symbols[stmt.name] = sym
-            scope.pendingFunctions += sym
-        }
+        for (info in classes) defineClass(info)
+        checkInheritanceCycles(classes)
     }
 
     private fun registerType(name: String, pos: Pos, info: Any): Any? {
@@ -380,7 +439,8 @@ class Checker {
             is ExprStmt -> return norm(checkExpr(stmt.expr, null, used = false)) == Types.NOTHING
             is LetStmt -> checkLet(stmt)
             is AssignStmt -> checkAssign(stmt)
-            is FnDecl, is DataDecl, is EnumDecl -> {} // handled by hoist
+            is FnDecl, is DataDecl, is EnumDecl, is ClassDecl -> {} // handled by hoist
+            is InitBlock -> {} // checked with its class
             is ReturnStmt -> {
                 checkReturn(stmt)
                 return true
@@ -423,8 +483,17 @@ class Checker {
 
     private fun checkAssign(stmt: AssignStmt) {
         when (val target = stmt.target) {
+            is Get -> {
+                val objType = if (target.obj is SuperExpr) ErrorType else checkExpr(target.obj)
+                assignProperty(objType, target.name, stmt, target.pos)
+            }
             is Variable -> {
-                when (val sym = scope.lookup(target.name)) {
+                val resolved = resolve(target.name)
+                if (resolved is MemberRef) {
+                    assignProperty(resolved.thisType, target.name, stmt, target.pos)
+                    return
+                }
+                when (val sym = (resolved as SymRef?)?.sym) {
                     null -> {
                         error("Unknown variable '${target.name}'", target.pos)
                         checkExpr(stmt.value)
@@ -481,6 +550,31 @@ class Checker {
             }
             else -> checkExpr(stmt.value)
         }
+    }
+
+    private fun assignProperty(objType: Type, name: String, stmt: AssignStmt, pos: Pos) {
+        val o = norm(objType)
+        if (o is ErrorType) { checkExpr(stmt.value); return }
+        if (o is NullableType) {
+            error("Cannot set '.$name' on a ${show(o)}, which might be null. Check it with 'if x != null' first", pos)
+            checkExpr(stmt.value)
+            return
+        }
+        if (isData(o)) {
+            error("Fields of data types can't be changed. Use copy($name = ...) to make a changed copy", pos)
+            checkExpr(stmt.value)
+            return
+        }
+        val found = (o as? SimpleType)?.let { findProperty(it, name) }
+        if (found == null) {
+            error("${show(o)} has no property '$name'", pos)
+            checkExpr(stmt.value)
+            return
+        }
+        val (prop, type) = found
+        if (!prop.mutable) error("Cannot change '$name' because it was declared with 'let'. Use 'var' if it needs to change", pos)
+        val newType = assignedType(stmt, type)
+        if (!u.assignable(newType, type)) error("'$name' has type ${show(type)}, so it can't hold ${showValue(newType)}", stmt.value.pos)
     }
 
     /** The type a variable gets from `=`, `+=`, ... */
@@ -547,6 +641,8 @@ class Checker {
         return inScope(sym.declScope) {
             withTypeParams(decl.typeParams.map { it.name }) {
                 val params = decl.params.map { SigParam(it.name, resolveType(it.type!!), it.default != null) }
+                val receiver = decl.receiver?.let { resolveType(it) }
+                val kind = if (receiver != null) SigKind.METHOD else SigKind.FUNCTION
                 val ret: Type = when {
                     decl.returnType != null -> resolveType(decl.returnType)
                     !decl.expressionBody -> Types.UNIT
@@ -557,7 +653,7 @@ class Checker {
                     else -> {
                         // Infer the return type from the body: fn double(x: Int) = x * 2
                         sym.inferring = true
-                        val partial = Sig(decl.name, decl.typeParams, null, params, ErrorType, SigKind.FUNCTION)
+                        val partial = Sig(decl.name, decl.typeParams, receiver, params, ErrorType, kind)
                         sym.sig = partial
                         val t = checkFunctionBodyWith(sym, partial, inferred = true)
                         sym.inferring = false
@@ -565,7 +661,7 @@ class Checker {
                         t
                     }
                 }
-                val sig = Sig(decl.name, decl.typeParams, null, params, ret, SigKind.FUNCTION)
+                val sig = Sig(decl.name, decl.typeParams, receiver, params, ret, kind)
                 sym.sig = sig
                 sig
             }
@@ -573,6 +669,11 @@ class Checker {
     }
 
     private fun checkFunctionBody(sym: FnSym) {
+        if (sym.decl.isAbstract) {
+            sym.bodyChecked = true
+            sigOf(sym)
+            return
+        }
         if (sym.bodyChecked) return
         val sig = sigOf(sym)
         if (sym.bodyChecked) return // inferring the return type checked it
@@ -584,6 +685,7 @@ class Checker {
         val decl = sym.decl
         val bodyScope = Scope(sym.declScope)
         bodyScope.typeParams += decl.typeParams.map { it.name }
+        if (sig.receiver != null) bodyScope.thisType = sig.receiver // an extension function
         return inScope(bodyScope) {
             for ((p, sp) in decl.params.zip(sig.params)) {
                 p.default?.let { d ->
@@ -657,11 +759,318 @@ class Checker {
             resolveIsTarget(expr.target)
             Types.BOOL
         }
+        is ThisExpr -> thisType() ?: run {
+            error("'this' can only be used inside a class or extension function", expr.pos)
+            ErrorType
+        }
+        is SuperExpr -> {
+            error("'super' must be followed by a method call, like super.speak()", expr.pos)
+            ErrorType
+        }
     }
 
-    private fun variableType(expr: Variable): Type = when (val sym = scope.lookup(expr.name)) {
+    private fun thisType(): Type? {
+        var s: Scope? = scope
+        while (s != null) {
+            s.thisType?.let { return it }
+            s = s.parent
+        }
+        return null
+    }
+
+    private fun currentClass(): ClassInfo? {
+        var s: Scope? = scope
+        while (s != null) {
+            s.classInfo?.let { return it }
+            s = s.parent
+        }
+        return null
+    }
+
+    /** Finds what a name means: local names first, then members of `this`, then outer names. */
+    private fun resolve(name: String): Resolved? {
+        var s: Scope? = scope
+        while (s != null) {
+            s.symbols[name]?.let { return SymRef(it) }
+            s.thisType?.let { t -> if (hasMember(t, name)) return MemberRef(t, name) }
+            s = s.parent
+        }
+        return null
+    }
+
+    // ---- Classes -------------------------------------------------------------
+
+    private fun classInfoOf(t: Type): ClassInfo? = (norm(t) as? SimpleType)?.let { scope.lookupType(it.name) as? ClassInfo }
+
+    private fun argsMap(info: ClassInfo, t: SimpleType): Map<String, Type> = info.typeParams.zip(t.args).toMap()
+
+    /** The superclass and interfaces of a class type, with its type arguments filled in. */
+    fun supertypesOf(t: SimpleType): List<SimpleType> {
+        val info = classInfoOf(t) ?: return emptyList()
+        val map = argsMap(info, t)
+        return (listOfNotNull(info.superclass) + info.interfaces).map { substitute(it, map) as SimpleType }
+    }
+
+    /** A property of a class type (including inherited ones), with its type. */
+    private fun findProperty(t: SimpleType, name: String): Pair<PropInfo, Type>? {
+        val info = classInfoOf(t) ?: return null
+        info.properties[name]?.let { p -> return p to substitute(propertyType(info, p), argsMap(info, t)) }
+        val superclass = info.superclass ?: return null
+        return findProperty(substitute(superclass, argsMap(info, t)) as SimpleType, name)
+    }
+
+    /** A method of a class type: its own, its superclass's, or an interface's. Includes the type arguments. */
+    private fun findMethod(t: SimpleType, name: String): Pair<MethodInfo, Map<String, Type>>? {
+        val info = classInfoOf(t) ?: return null
+        val map = argsMap(info, t)
+        info.methods[name]?.let { return it to map }
+        for (s in supertypesOf(t)) findMethod(s, name)?.let { return it }
+        return null
+    }
+
+    private fun methodSig(m: MethodInfo, map: Map<String, Type>): Sig {
+        val sig = sigOf(m.sym)
+        return Sig(sig.name, sig.typeParams, null, sig.params.map { SigParam(it.name, substitute(it.type, map), it.hasDefault) },
+            substitute(sig.ret, map), SigKind.METHOD)
+    }
+
+    private fun propertyType(info: ClassInfo, p: PropInfo): Type {
+        p.type?.let { return it }
+        if (p.inferring) {
+            error("Can't work out the type of '${p.name}' because it depends on itself. Add a type: let ${p.name}: Int = ...", info.decl.pos)
+            return ErrorType
+        }
+        p.inferring = true
+        val t = inScope(constructorScope(info)) { checkExpr(p.init!!) }
+        p.inferring = false
+        p.type = if (norm(t) == Types.NULL) {
+            error("Can't tell the type of '${p.name}' from null alone. Add a type: var ${p.name}: String? = null", p.init!!.pos)
+            ErrorType
+        } else t
+        return p.type!!
+    }
+
+    /** Where property initializers, init blocks and the superclass call run: constructor parameters are visible. */
+    private fun constructorScope(info: ClassInfo): Scope {
+        val s = Scope(info.classScope)
+        val sig = info.ctorSig ?: return s
+        for (p in sig.params) s.symbols[p.name] = VarSym(p.type, mutable = false, declaredType = true)
+        return s
+    }
+
+    /** True if `this.name` exists, so a bare `name` can mean it. Reports no errors. */
+    private fun hasMember(t: Type, name: String): Boolean {
+        val n = norm(t) as? SimpleType ?: return false
+        if (classInfoOf(n) != null) return findProperty(n, name) != null || findMethod(n, name) != null
+        if (quietProperty(n, name) != null) return true
+        if (name == "copy" && isData(n)) return true
+        return extensionSigs(name).any { sig -> receiverFits(n, sig.receiver!!, sig) } ||
+            methods[name]?.any { sig -> receiverFits(n, sig.receiver!!, sig) } == true
+    }
+
+    private fun quietProperty(t: Type, name: String): Type? {
+        val saved = errors
+        errors = mutableListOf()
+        val p = property(t, name, Pos(0, 0))
+        errors = saved
+        return p
+    }
+
+    /** The type of `this.name` as a value (not a call), or null if it's a method. */
+    private fun memberProperty(thisType: Type, name: String, pos: Pos): Type? = property(thisType, name, pos)
+
+    private fun extensionSigs(name: String): List<Sig> {
+        var s: Scope? = scope
+        while (s != null) {
+            val sym = s.symbols[name]
+            if (sym is ExtensionSym) return sym.functions.map { sigOf(it) }
+            if (sym != null) return emptyList()
+            s = s.parent
+        }
+        return emptyList()
+    }
+
+    private fun defineClass(info: ClassInfo) {
+        val decl = info.decl
+        val outer = scope
+        withTypeParams(info.typeParams) {
+            for (ref in decl.supers) {
+                val t = norm(resolveType(ref.type)) as? SimpleType ?: continue
+                val target = scope.lookupType(t.name) as? ClassInfo
+                when {
+                    target == null -> error("Can't extend '${t.name}'. Only open classes and interfaces can be extended", ref.pos)
+                    target.isInterface -> {
+                        if (ref.args != null) error("'${t.name}' is an interface, so it has no constructor. Remove the ( )", ref.pos)
+                        info.interfaces += t
+                    }
+                    decl.isInterface -> error("An interface can only extend other interfaces", ref.pos)
+                    ref.args == null -> error("Call the superclass's constructor: ${t.name}(...)", ref.pos)
+                    info.superclass != null -> error("A class can only extend one class", ref.pos)
+                    else -> {
+                        if (!target.decl.isOpen) error("'${t.name}' isn't open, so it can't be extended. Declare it as 'open class ${t.name}'", ref.pos)
+                        info.superclass = t // even if not open, to avoid follow-up errors
+                    }
+                }
+            }
+
+            val params = decl.params.map { cp -> SigParam(cp.param.name, resolveType(cp.param.type!!), cp.param.default != null) }
+            info.ctorSig = Sig(decl.name, decl.typeParams, null, params, info.type(), SigKind.CONSTRUCTOR)
+            for ((cp, sp) in decl.params.zip(params)) {
+                if (cp.property) info.properties[cp.param.name] = PropInfo(cp.param.name, cp.mutable, null, sp.type)
+            }
+            for (member in decl.members) {
+                val name = when (member) { is LetStmt -> member.name; is FnDecl -> member.name; else -> continue }
+                if (info.properties.containsKey(name) || info.methods.containsKey(name)) {
+                    error("'$name' is already defined in ${decl.name}", member.pos)
+                    continue
+                }
+                when (member) {
+                    is LetStmt -> info.properties[name] = PropInfo(name, member.mutable, member.value, member.type?.let { resolveType(it) })
+                    is FnDecl -> info.methods[name] = MethodInfo(FnSym(member, info.classScope), info)
+                    else -> {}
+                }
+            }
+        }
+        if (decl.isInterface) defineSymbol(outer, decl.name, InterfaceSym(info), decl.pos)
+        else defineSymbol(outer, decl.name, ConstructorSym(info.ctorSig!!, null, null, info), decl.pos)
+        outer.pendingClasses += info
+    }
+
+    private fun checkInheritanceCycles(classes: List<ClassInfo>) {
+        for (info in classes) {
+            val seen = mutableSetOf(info.name)
+            var frontier = listOfNotNull(info.superclass) + info.interfaces
+            while (frontier.isNotEmpty()) {
+                if (frontier.any { it.name == info.name }) {
+                    error("'${info.name}' inherits from itself", info.decl.pos)
+                    info.superclass = null
+                    info.interfaces = emptyList()
+                    break
+                }
+                frontier = frontier.filter { seen.add(it.name) }.flatMap { t ->
+                    val i = classInfoOf(t) ?: return@flatMap emptyList()
+                    listOfNotNull(i.superclass) + i.interfaces
+                }
+            }
+        }
+    }
+
+    private fun checkClass(info: ClassInfo) {
+        val decl = info.decl
+        inScope(constructorScope(info)) {
+            for ((cp, sp) in decl.params.zip(info.ctorSig!!.params)) {
+                cp.param.default?.let { d ->
+                    val t = checkExpr(d, sp.type)
+                    if (!u.assignable(t, sp.type)) error("The default for '${cp.param.name}' must be ${show(sp.type)}, but got ${show(t)}", d.pos)
+                }
+            }
+            // The superclass's constructor
+            val superRef = decl.supers.firstOrNull { it.args != null }
+            val superclass = info.superclass
+            if (superRef != null && superclass != null) {
+                val superSym = scope.lookup(superclass.name) as? ConstructorSym
+                if (superSym != null) {
+                    val ret = callSig(superSym.sig, null, Call(Variable(superclass.name, superRef.pos), superRef.args!!, superRef.pos, superRef.named))
+                    u.assignable(ret, superclass)
+                }
+            }
+            for (member in decl.members) {
+                when (member) {
+                    is LetStmt -> {
+                        val prop = info.properties[member.name] ?: continue
+                        val declared = member.type?.let { prop.type }
+                        if (declared != null) {
+                            val t = checkExpr(member.value, declared)
+                            if (!u.assignable(t, declared)) {
+                                error("Expected a value of type ${show(declared)}, but got ${showValue(t)}", member.value.pos)
+                            }
+                        } else {
+                            propertyType(info, prop)
+                        }
+                        // Properties can't hide the superclass's
+                        if (superclass != null && findProperty(superclass, member.name) != null) {
+                            error("'${member.name}' is already a property of ${superclass.name}", member.pos)
+                        }
+                    }
+                    is InitBlock -> checkBlock(member.body, null, used = false)
+                    else -> {}
+                }
+            }
+        }
+        for (m in info.methods.values) checkFunctionBody(m.sym)
+        checkOverrides(info)
+    }
+
+    private fun checkOverrides(info: ClassInfo) {
+        val self = info.type()
+        val supers = supertypesOf(self)
+        for (m in info.methods.values) {
+            val inherited = supers.firstNotNullOfOrNull { findMethod(it, m.decl.name) }
+            if (inherited == null) {
+                if (m.decl.isOverride) error("'${m.decl.name}' doesn't override anything. Remove 'override'", m.decl.pos)
+                continue
+            }
+            val (parent, map) = inherited
+            val owner = parent.owner
+            when {
+                !m.decl.isOverride ->
+                    error("'${m.decl.name}' is already in ${owner.name}. Mark it 'override' to replace it", m.decl.pos)
+                !owner.isInterface && !parent.decl.isOpen && !parent.decl.isOverride ->
+                    error("'${m.decl.name}' in ${owner.name} isn't open, so it can't be overridden. Declare it 'open fn ${m.decl.name}'", m.decl.pos)
+                else -> {
+                    val mine = sigOf(m.sym)
+                    val theirs = methodSig(parent, map)
+                    val same = mine.params.size == theirs.params.size &&
+                        mine.params.zip(theirs.params).all { (a, b) -> u.same(a.type, b.type) } &&
+                        u.assignable(mine.ret, theirs.ret)
+                    if (!same) {
+                        val shown = theirs.params.joinToString(", ", "(", ")") { "${it.name}: ${show(it.type)}" } + ": " + show(theirs.ret)
+                        error("'${m.decl.name}' must match the version in ${owner.name}: fn ${m.decl.name}$shown", m.decl.pos)
+                    }
+                }
+            }
+        }
+
+        // A class must implement every interface method that has no default body
+        if (info.isInterface) return
+        for (required in abstractMethods(self)) {
+            val (m, _) = required
+            val impl = findMethod(self, m.decl.name)
+            if (impl == null || impl.first.decl.isAbstract) {
+                error("${info.name} must implement '${m.decl.name}' from ${m.owner.name}", info.decl.pos)
+            }
+        }
+    }
+
+    /** Interface methods without a body, from all interfaces a type has. */
+    private fun abstractMethods(t: SimpleType): List<Pair<MethodInfo, Map<String, Type>>> {
+        val info = classInfoOf(t) ?: return emptyList()
+        val own = if (info.isInterface) info.methods.values.filter { it.decl.isAbstract }.map { it to argsMap(info, t) } else emptyList()
+        return own + supertypesOf(t).flatMap { abstractMethods(it) }
+    }
+
+    private fun variableType(expr: Variable): Type {
+        val resolved = resolve(expr.name)
+        if (resolved is MemberRef) {
+            return memberProperty(resolved.thisType, expr.name, expr.pos) ?: run {
+                error("'${expr.name}' is a method, so it needs parentheses: ${expr.name}()", expr.pos)
+                ErrorType
+            }
+        }
+        return symbolType((resolved as SymRef?)?.sym, expr)
+    }
+
+    private fun symbolType(sym: Sym?, expr: Variable): Type = when (sym) {
         null -> {
             error("Unknown variable '${expr.name}'", expr.pos)
+            ErrorType
+        }
+        is InterfaceSym -> {
+            error("'${expr.name}' is an interface, not a value", expr.pos)
+            ErrorType
+        }
+        is ExtensionSym -> {
+            error("'${expr.name}' is an extension function. Call it: x.${expr.name}() or x |> ${expr.name}", expr.pos)
             ErrorType
         }
         is VarSym -> {
@@ -828,6 +1237,14 @@ class Checker {
             val inner = join2(nonNull(na), nonNull(nb)) ?: return null
             return nullable(inner)
         }
+        // Dog and Cat join to Animal: the nearest supertype both fit
+        if (na is SimpleType && nb is SimpleType) {
+            var frontier = supertypesOf(na)
+            while (frontier.isNotEmpty()) {
+                frontier.firstOrNull { u.assignable(nb, it) }?.let { return it }
+                frontier = frontier.flatMap { supertypesOf(it) }
+            }
+        }
         return null
     }
 
@@ -981,6 +1398,7 @@ class Checker {
 
     private fun property(o: Type, name: String, pos: Pos): Type? {
         val n = norm(o) as? SimpleType ?: return null
+        if (classInfoOf(n) != null) return findProperty(n, name)?.second
         return when (n.name) {
             "String" -> when (name) { "length" -> Types.INT; "indices" -> Types.RANGE; else -> null }
             "List", "MutableList" -> when (name) { "size" -> Types.INT; "indices" -> Types.RANGE; else -> null }
@@ -1012,7 +1430,9 @@ class Checker {
         }
         val o = receiverType(checkExpr(expr.obj), expr.name, expr.safe, expr.pos) ?: return ErrorType
         val result = property(o, expr.name, expr.pos) ?: run {
-            if (methods.containsKey(expr.name) || (expr.name == "copy" && isData(o))) {
+            val isMethod = methods.containsKey(expr.name) || (expr.name == "copy" && isData(o)) ||
+                (o is SimpleType && findMethod(o, expr.name) != null) || extensionSigs(expr.name).isNotEmpty()
+            if (isMethod) {
                 error("'${expr.name}' is a method, so it needs parentheses: .${expr.name}()", expr.pos)
             } else {
                 error("${show(o)} has no member '${expr.name}'", expr.pos)
@@ -1093,12 +1513,23 @@ class Checker {
     private fun callType(call: Call, expected: Type?): Type {
         val callee = call.callee
         if (callee is Variable) {
-            when (val sym = scope.lookup(callee.name)) {
+            val resolved = resolve(callee.name)
+            if (resolved is MemberRef) {
+                // A method of `this`, called by name: speak()
+                return methodCall(Get(ThisExpr(callee.pos), callee.name, callee.pos), call, implicitThis = resolved.thisType)
+            }
+            when (val sym = (resolved as SymRef?)?.sym) {
                 null -> {
                     error("Unknown function '${callee.name}'", callee.pos)
                     checkArgsLoosely(call)
                     return ErrorType
                 }
+                is InterfaceSym -> {
+                    error("'${callee.name}' is an interface, so it can't be created. Create a class that implements it", call.pos)
+                    checkArgsLoosely(call)
+                    return ErrorType
+                }
+                is ExtensionSym -> return callOverloads(sym.functions.map { sigOf(it) }, callee.name, null, call)
                 is FnSym -> return callSig(sigOf(sym), null, call)
                 is ConstructorSym -> return callSig(sym.sig, null, call)
                 is BuiltinSym -> return callOverloads(sym.sigs, callee.name, null, call)
@@ -1158,8 +1589,9 @@ class Checker {
         call.named.forEach { checkExpr(it.second) }
     }
 
-    private fun methodCall(callee: Get, call: Call): Type {
-        val objType = checkExpr(callee.obj)
+    private fun methodCall(callee: Get, call: Call, implicitThis: Type? = null): Type {
+        if (callee.obj is SuperExpr) return superCall(callee, call)
+        val objType = implicitThis ?: checkExpr(callee.obj)
         val o = receiverType(objType, callee.name, callee.safe, callee.pos) ?: run {
             checkArgsLoosely(call)
             return ErrorType
@@ -1175,14 +1607,18 @@ class Checker {
             return if (callee.safe) nullable(result) else result
         }
 
-        val result = if (callee.name == "copy" && isData(o)) {
+        val classMethod = (o as? SimpleType)?.let { findMethod(it, callee.name) }
+        val result = if (classMethod != null) {
+            callSig(methodSig(classMethod.first, classMethod.second), null, call)
+        } else if (callee.name == "copy" && isData(o)) {
             val n = norm(o) as SimpleType
             val info = scope.lookupType(n.name) as DataInfo
             val map = info.typeParams.zip(n.args).toMap()
             val sig = Sig("copy", emptyList(), null, info.fields.map { SigParam(it.first, substitute(it.second, map), true) }, n, SigKind.CONSTRUCTOR)
             callSig(sig, null, call)
         } else {
-            val candidates = methods[callee.name]
+            // User extension functions come before built-ins
+            val candidates = (extensionSigs(callee.name) + (methods[callee.name] ?: emptyList())).ifEmpty { null }
             if (candidates == null) {
                 error("${show(o)} has no member '${callee.name}'", callee.pos)
                 checkArgsLoosely(call)
@@ -1192,6 +1628,23 @@ class Checker {
             }
         }
         return if (callee.safe) nullable(result) else result
+    }
+
+    private fun superCall(callee: Get, call: Call): Type {
+        val info = currentClass()
+        val superclass = info?.superclass
+        if (superclass == null) {
+            error(if (info == null) "'super' can only be used inside a class" else "${info.name} has no superclass", callee.obj.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        val m = findMethod(superclass, callee.name) ?: run {
+            error("${superclass.name} has no method '${callee.name}'", callee.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        if (m.first.decl.isAbstract) error("'${callee.name}' has no body in ${m.first.owner.name}, so super.${callee.name}() can't be called", callee.pos)
+        return callSig(methodSig(m.first, m.second), null, call)
     }
 
     /** Calls a value of function type, like a lambda in a variable. Only positional arguments. */
@@ -1571,6 +2024,10 @@ class Checker {
                     is AmbiguousSym -> ambiguous(sym, p.pos)
                     is UnitVariantSym -> checkVariantSubject(sym.variant.enum.name, p.name, subject, p.pos)
                     is ConstructorSym -> {
+                        if (sym.klass != null) {
+                            error("Classes can't be used as patterns. Use 'is': match { x is ${p.name} -> ... }", p.pos)
+                            return
+                        }
                         val owner = sym.variant?.enum?.name ?: sym.data!!.name
                         checkVariantSubject(owner, p.name, subject, p.pos)
                     }
@@ -1638,6 +2095,10 @@ class Checker {
                 checkVariantSubject(target.variant.enum.name, shown, subject, p.pos)
             }
             is ConstructorSym -> {
+                if (target.klass != null) {
+                    error("Classes can't be used as patterns. Use 'is': match { x is $shown -> ... }", p.pos)
+                    return
+                }
                 val owner = target.variant?.enum?.name ?: target.data!!.name
                 checkVariantSubject(owner, shown, subject, p.pos)
                 val map = target.sig.typeParams.associate { it.name to (u.fresh() as Type) }

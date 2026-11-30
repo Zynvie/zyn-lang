@@ -74,6 +74,12 @@ data class MapLit(val entries: List<Pair<Expr, Expr>>, override val pos: Pos) : 
 
 data class NullLit(override val pos: Pos) : Expr
 
+/** `this`: the object a method was called on, or the receiver of an extension function. */
+data class ThisExpr(override val pos: Pos) : Expr
+
+/** `super`, only as `super.method(...)`: calls the superclass's version of a method. */
+data class SuperExpr(override val pos: Pos) : Expr
+
 /** `start..end` (inclusive) or `start..<end` (exclusive). */
 data class RangeExpr(val start: Expr, val end: Expr, val inclusive: Boolean, override val pos: Pos) : Expr
 
@@ -140,7 +146,7 @@ data class LetStmt(
     override val pos: Pos,
 ) : Stmt
 
-/** `x = ...`, `items[0] += ...` and so on. [target] is a Variable or an Index. */
+/** `x = ...`, `items[0] += ...`, `dog.energy -= 1` and so on. [target] is a Variable, Index or Get. */
 data class AssignStmt(val target: Expr, val op: Token, val value: Expr, override val pos: Pos) : Stmt
 
 data class ExprStmt(val expr: Expr, override val pos: Pos) : Stmt
@@ -165,7 +171,10 @@ data class FnDecl(
     val expressionBody: Boolean,
     override val pos: Pos,
     val typeParams: List<TypeParam> = emptyList(),
-    val receiver: TypeRef? = null, // `fn String.shout()` (built-in signatures only until M7)
+    val receiver: TypeRef? = null, // an extension function: `fn String.shout()`
+    val isOpen: Boolean = false,
+    val isOverride: Boolean = false,
+    val isAbstract: Boolean = false, // an interface method without a body
 ) : Stmt
 
 data class ReturnStmt(val value: Expr?, override val pos: Pos) : Stmt
@@ -188,3 +197,27 @@ data class EnumDecl(
 
 /** One variant. [fields] is null for a variant without data, like `Red`. */
 data class EnumVariantDecl(val name: String, val fields: List<Param>?, val pos: Pos)
+
+/**
+ * `open class Animal(let name: String) : Speaker { ... }` or `interface Speaker { fn speak(): String }`.
+ * [members] holds LetStmt (properties), FnDecl (methods) and InitBlock.
+ */
+data class ClassDecl(
+    val name: String,
+    val typeParams: List<TypeParam>,
+    val params: List<ClassParam>,
+    val supers: List<SuperRef>,
+    val members: List<Stmt>,
+    val isOpen: Boolean,
+    val isInterface: Boolean,
+    override val pos: Pos,
+) : Stmt
+
+/** A constructor parameter. With `let`/`var` it's also a property. */
+data class ClassParam(val param: Param, val property: Boolean, val mutable: Boolean)
+
+/** `Animal(name)` (a superclass, with constructor arguments) or `Speaker` (an interface) after the ':'. */
+data class SuperRef(val type: NamedType, val args: List<Expr>?, val named: List<Pair<String, Expr>>, val pos: Pos)
+
+/** `init { ... }` in a class body: runs when an object is created. */
+data class InitBlock(val body: Block, override val pos: Pos) : Stmt

@@ -105,6 +105,9 @@ fun show(t: Type): String = when (val n = norm(t)) {
  * Bindings are recorded on a trail, so a failed attempt can be undone.
  */
 class Unifier {
+    /** The direct supertypes of a class type (its superclass and interfaces). Set by the checker. */
+    var supertypes: (SimpleType) -> List<SimpleType> = { emptyList() }
+
     private var nextId = 0
     private val trail = mutableListOf<VarType>()
 
@@ -198,7 +201,8 @@ class Unifier {
             // Bounds used by built-in signatures
             "Number" -> a.name == "Int" || a.name == "Float"
             "Comparable" -> a.name in setOf("Int", "Float", "String", "Char", "Bool")
-            else -> false
+            // A class fits where its superclass or interfaces are expected
+            else -> supertypes(a).any { sub(it, b) }
         }
     }
 }

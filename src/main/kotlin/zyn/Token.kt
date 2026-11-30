@@ -10,7 +10,7 @@ enum class TokenType {
     // Keywords
     LET, VAR, FN, RETURN, IF, ELSE, WHILE, FOR, IN, BREAK, CONTINUE,
     MATCH, ENUM, DATA, CLASS, INTERFACE, OPEN, OVERRIDE, IMPORT, TEST, TRY,
-    TRUE, FALSE, NULL, IS, THIS,
+    TRUE, FALSE, NULL, IS, THIS, SUPER,
 
     // Punctuation
     LPAREN, RPAREN, LBRACE, RBRACE, LBRACKET, RBRACKET,
@@ -76,4 +76,5 @@ val KEYWORDS: Map<String, TokenType> = mapOf(
     "null" to TokenType.NULL,
     "is" to TokenType.IS,
     "this" to TokenType.THIS,
+    "super" to TokenType.SUPER,
 )

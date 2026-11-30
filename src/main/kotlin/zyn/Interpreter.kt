@@ -53,6 +53,47 @@ class ZynConstructor(val shape: RecordShape, private val closure: Environment) :
     override fun toString() = "<constructor ${shape.name}>"
 }
 
+/** A class or interface. Calling a class creates an object. */
+class ZynClass(
+    override val name: String,
+    val decl: ClassDecl,
+    val superclass: ZynClass?,
+    val interfaces: List<ZynClass>,
+    val env: Environment,
+) : ZynCallable {
+    private val ownMethods = decl.members.filterIsInstance<FnDecl>().associateBy { it.name }
+    private val ctorParams = decl.params.map { it.param }
+
+    override val arity = ctorParams.size..ctorParams.size
+    override val paramNames = ctorParams.map { it.name }
+    override fun defaultArg(index: Int, interpreter: Interpreter) =
+        ctorParams[index].default?.let { interpreter.evaluateIn(env, it) }
+    override fun call(interpreter: Interpreter, args: List<Any>, pos: Pos) = interpreter.instantiate(this, args, pos)
+
+    /** The method objects of this class use for [name]: own, then the superclass's, then interface defaults. */
+    fun findMethod(name: String): Pair<FnDecl, ZynClass>? {
+        ownMethods[name]?.takeIf { !it.isAbstract }?.let { return it to this }
+        superclass?.findMethod(name)?.let { return it }
+        for (i in interfaces) i.findMethod(name)?.let { return it }
+        return null
+    }
+
+    fun isSubtypeOf(typeName: String): Boolean =
+        name == typeName || superclass?.isSubtypeOf(typeName) == true || interfaces.any { it.isSubtypeOf(typeName) }
+
+    override fun toString() = "<class $name>"
+}
+
+/** All extension functions with one name, like `fn String.size()` and `fn List<T>.size()`. Picks by receiver. */
+class ExtensionGroup(override val name: String) : ZynCallable {
+    val functions = mutableListOf<Pair<FnDecl, Environment>>()
+    override val arity = 1..Int.MAX_VALUE
+    override fun call(interpreter: Interpreter, args: List<Any>, pos: Pos): Any {
+        val bound = interpreter.bindExtension(this, args[0], pos)
+        return interpreter.callValue(bound, args.drop(1), pos)
+    }
+}
+
 /** `user.copy(age = 37)`: fields that aren't passed keep their current values. */
 class CopyFunction(private val record: ZynRecord) : ZynCallable {
     override val name = "copy"
@@ -70,8 +111,17 @@ private object BreakSignal : RuntimeException(null, null, false, false) { privat
 private object ContinueSignal : RuntimeException(null, null, false, false) { private fun readResolve(): Any = ContinueSignal }
 private class ReturnSignal(val value: Any) : RuntimeException(null, null, false, false)
 
-/** A scope holding variables. Each block and each function call gets its own. */
-class Environment(private val parent: Environment? = null) {
+/**
+ * A scope holding variables. Each block and each function call gets its own.
+ * Inside a method or extension function, [thisValue] is set, and [members] finds its
+ * properties and methods, so a bare `energy` means `this.energy`.
+ */
+class Environment(
+    private val parent: Environment? = null,
+    val thisValue: Any? = null,
+    val ownerClass: ZynClass? = null, // the class whose method is running, for `super`
+    private val members: ((String) -> Binding?)? = null,
+) {
     private val values = mutableMapOf<String, Binding>()
 
     fun define(name: String, value: Any, mutable: Boolean, pos: Pos, type: TypeRef? = null) {
@@ -79,7 +129,10 @@ class Environment(private val parent: Environment? = null) {
         values[name] = Binding(value, mutable, type)
     }
 
-    fun lookup(name: String): Binding? = values[name] ?: parent?.lookup(name)
+    fun lookup(name: String): Binding? = values[name] ?: members?.invoke(name) ?: parent?.lookup(name)
+
+    /** The nearest scope that has a `this`. */
+    fun findThis(): Environment? = if (thisValue != null) this else parent?.findThis()
 
     fun lookupHere(name: String): Binding? = values[name]
 
@@ -116,10 +169,10 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     fun run(program: List<Stmt>) {
         val main = program.filterIsInstance<FnDecl>().firstOrNull { it.name == "main" }
         if (main != null) {
-            val loose = program.firstOrNull { it !is FnDecl && it !is LetStmt && it !is DataDecl && it !is EnumDecl }
+            val loose = program.firstOrNull { it !is FnDecl && it !is LetStmt && it !is DataDecl && it !is EnumDecl && it !is ClassDecl }
             if (loose != null) {
                 throw runtimeError(
-                    "This file has fn main(), so the top level can only declare things (fn, let, var, data, enum). Move this code into main()",
+                    "This file has fn main(), so the top level can only declare things (fn, let, var, data, enum, class, interface). Move this code into main()",
                     loose.pos,
                 )
             }
@@ -138,15 +191,16 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
      * Types and functions are defined first, so they can be used before the line that declares them.
      */
     private fun executeStatements(statements: List<Stmt>): Any {
-        val types = statements.filter { it is DataDecl || it is EnumDecl }
+        val types = statements.filter { it is DataDecl || it is EnumDecl || it is ClassDecl }
         for (stmt in types) registerTypeName(stmt)
         for (stmt in types) defineType(stmt)
+        defineClasses(statements.filterIsInstance<ClassDecl>())
         for (stmt in statements) if (stmt is FnDecl) defineFunction(stmt)
         var last: Any = Unit
         for (stmt in statements) {
             last = when (stmt) {
                 is ExprStmt -> evaluate(stmt.expr)
-                is FnDecl, is DataDecl, is EnumDecl -> Unit
+                is FnDecl, is DataDecl, is EnumDecl, is ClassDecl -> Unit
                 else -> { execute(stmt); Unit }
             }
         }
@@ -159,6 +213,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         val (name, pos) = when (stmt) {
             is DataDecl -> stmt.name to stmt.pos
             is EnumDecl -> stmt.name to stmt.pos
+            is ClassDecl -> stmt.name to stmt.pos
             else -> return
         }
         if (name in knownTypes) throw runtimeError("'$name' is a built-in type name", pos)
@@ -238,7 +293,8 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
                 env.define(stmt.name, value, stmt.mutable, stmt.pos, stmt.type)
             }
             is FnDecl -> defineFunction(stmt)
-            is DataDecl, is EnumDecl -> {} // defined up front by executeStatements
+            is DataDecl, is EnumDecl, is ClassDecl -> {} // defined up front by executeStatements
+            is InitBlock -> {} // only runs when an object is created
             is ReturnStmt -> throw ReturnSignal(stmt.value?.let { evaluate(it) } ?: Unit)
             is AssignStmt -> assign(stmt)
             is ExprStmt -> evaluate(stmt.expr)
@@ -273,8 +329,113 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     private fun defineFunction(decl: FnDecl) {
         decl.params.forEach { it.type?.let(::validateType) }
         decl.returnType?.let(::validateType)
+        if (decl.receiver != null) {
+            // Extension functions with the same name share one group, picked by receiver
+            val group = env.lookupHere(decl.name)?.value as? ExtensionGroup
+                ?: ExtensionGroup(decl.name).also { env.define(decl.name, it, mutable = false, decl.pos) }
+            group.functions += decl to env
+            return
+        }
         val fn = ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, env)
         env.define(decl.name, fn, mutable = false, decl.pos)
+    }
+
+    // ---- Classes ---------------------------------------------------------
+
+    /** Defines classes, superclasses first (a class may be declared before its superclass). */
+    private fun defineClasses(decls: List<ClassDecl>) {
+        val remaining = decls.toMutableList()
+        while (remaining.isNotEmpty()) {
+            val ready = remaining.firstOrNull { d ->
+                d.supers.all { s -> remaining.none { it.name == s.type.name } }
+            } ?: throw runtimeError("These classes inherit from each other in a circle", remaining.first().pos)
+            remaining.remove(ready)
+            val supers = ready.supers.map { s ->
+                env.lookup(s.type.name)?.value as? ZynClass ?: throw runtimeError("Unknown class '${s.type.name}'", s.pos)
+            }
+            val superclass = supers.firstOrNull { !it.decl.isInterface }
+            val klass = ZynClass(ready.name, ready, superclass, supers.filter { it.decl.isInterface }, env)
+            env.define(ready.name, klass, mutable = false, ready.pos)
+        }
+    }
+
+    /** A scope whose `this` is [receiver]. */
+    private fun thisScope(receiver: Any, parent: Environment, owner: ZynClass?): Environment =
+        Environment(parent, receiver, owner) { name -> memberBinding(receiver, name, parent) }
+
+    /** What a bare name means inside a method or extension function: a property or method of `this`. */
+    private fun memberBinding(receiver: Any, name: String, scope: Environment): Binding? {
+        if (receiver is ZynObject) {
+            receiver.fields[name]?.let { return it }
+            receiver.klass.findMethod(name)?.let { (decl, owner) -> return Binding(bindMethod(receiver, decl, owner), false, null) }
+        }
+        val value = property(receiver, name)
+            ?: findExtension(name, receiver, scope)
+            ?: stdlib.bind(receiver, name)
+            ?: return null
+        return Binding(value, mutable = false, type = null)
+    }
+
+    private fun bindMethod(obj: Any, decl: FnDecl, owner: ZynClass): ZynFunction =
+        ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, thisScope(obj, owner.env, owner))
+
+    fun instantiate(klass: ZynClass, args: List<Any>, pos: Pos): ZynObject {
+        if (klass.decl.isInterface) throw runtimeError("'${klass.name}' is an interface, so it can't be created", pos)
+        val obj = ZynObject(klass, ::showObject)
+        initialize(klass, obj, args, pos)
+        return obj
+    }
+
+    /** Runs a class's constructor on [obj]: the superclass's first, then properties and init blocks in order. */
+    private fun initialize(klass: ZynClass, obj: ZynObject, args: List<Any>, pos: Pos) {
+        val ctorScope = thisScope(obj, klass.env, klass)
+        for ((cp, arg) in klass.decl.params.zip(args)) {
+            cp.param.type?.let { type -> checkType(type, arg, pos) { "Argument '${cp.param.name}' of '${klass.name}' must be $it" } }
+            ctorScope.define(cp.param.name, arg, mutable = false, cp.param.pos)
+        }
+
+        val superRef = klass.decl.supers.firstOrNull { it.args != null }
+        val superclass = klass.superclass
+        if (superRef != null && superclass != null) {
+            val positional = superRef.args!!.map { evaluateIn(ctorScope, it) }
+            val named = superRef.named.map { (n, e) -> n to evaluateIn(ctorScope, e) }
+            initialize(superclass, obj, resolveArgs(superclass, superclass.paramNames, positional, named, superRef.pos), superRef.pos)
+        }
+
+        for ((cp, arg) in klass.decl.params.zip(args)) {
+            if (cp.property) obj.fields[cp.param.name] = Binding(arg, cp.mutable, cp.param.type)
+        }
+        for (member in klass.decl.members) {
+            when (member) {
+                is LetStmt -> obj.fields[member.name] = Binding(evaluateIn(ctorScope, member.value), member.mutable, member.type)
+                is InitBlock -> executeBlock(member.body, Environment(ctorScope))
+                else -> {}
+            }
+        }
+    }
+
+    /** How objects print: their toString() method if they have one, otherwise `Dog(name=Rex, energy=10)`. */
+    private fun showObject(obj: ZynObject): String {
+        val custom = obj.klass.findMethod("toString")
+        if (custom != null && custom.first.params.isEmpty()) {
+            return stringify(callValue(bindMethod(obj, custom.first, custom.second), emptyList(), custom.first.pos))
+        }
+        return obj.fields.entries.joinToString(", ", "${obj.klass.name}(", ")") { "${it.key}=${stringify(it.value.value)}" }
+    }
+
+    // ---- Extension functions ---------------------------------------------
+
+    /** Finds the extension function [name] for [receiver], already bound to it. */
+    private fun findExtension(name: String, receiver: Any, scope: Environment = env): ZynFunction? {
+        val group = scope.lookup(name)?.value as? ExtensionGroup ?: return null
+        val (decl, defScope) = group.functions.firstOrNull { matchesType(it.first.receiver!!, receiver) } ?: return null
+        return ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, thisScope(receiver, defScope, null))
+    }
+
+    fun bindExtension(group: ExtensionGroup, receiver: Any, pos: Pos): ZynFunction {
+        val (decl, defScope) = group.functions.firstOrNull { matchesType(it.first.receiver!!, receiver) }
+            ?: throw runtimeError("'${group.name}' can't be used on a ${typeName(receiver)}", pos)
+        return ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, thisScope(receiver, defScope, null))
     }
 
     private fun forLoop(stmt: ForStmt) {
@@ -321,6 +482,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         when (val target = stmt.target) {
             is Variable -> assignVariable(target, stmt)
             is Index -> assignIndex(target, stmt)
+            is Get -> assignProperty(target, stmt)
             else -> error("Invalid assignment target")
         }
     }
@@ -361,6 +523,23 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             )
         }
         binding.value = newValue
+    }
+
+    private fun assignProperty(target: Get, stmt: AssignStmt) {
+        when (val obj = evaluate(target.obj)) {
+            is ZynObject -> {
+                val binding = obj.fields[target.name]
+                    ?: throw runtimeError("${obj.klass.name} has no property '${target.name}'", target.pos)
+                if (!binding.mutable) {
+                    throw runtimeError("Cannot change '${target.name}' because it was declared with 'let'", target.pos)
+                }
+                val newValue = combine(stmt, { binding.value }, evaluate(stmt.value))
+                binding.type?.let { type -> checkType(type, newValue, stmt.value.pos) { "'${target.name}' has type $it, so it can't hold this value" } }
+                binding.value = newValue
+            }
+            is ZynRecord -> throw runtimeError("Fields of data types can't be changed. Use copy(${target.name} = ...)", target.pos)
+            else -> throw runtimeError("Cannot set '${target.name}' on a ${typeName(obj)}", target.pos)
+        }
     }
 
     private fun assignIndex(target: Index, stmt: AssignStmt) {
@@ -429,7 +608,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     }
 
     /** Puts positional and named arguments in parameter order, filling in defaults. */
-    private fun resolveArgs(
+    fun resolveArgs(
         callee: ZynCallable,
         names: List<String>,
         positional: List<Any>,
@@ -508,7 +687,8 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             type.name == "Any" -> true
             type.name == "List" -> value is ZynList
             type.name == "Map" -> value is ZynMap
-            type.name in userTypes -> value is ZynRecord && value.shape.typeName == type.name
+            type.name in userTypes -> (value is ZynRecord && value.shape.typeName == type.name) ||
+                (value is ZynObject && value.klass.isSubtypeOf(type.name))
             type.name in knownTypes -> typeName(value) == type.name
             else -> true // a generic type parameter: the type checker made sure it fits
         }
@@ -570,6 +750,12 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         }
         is MatchExpr -> match(expr)
         is IsExpr -> isCheck(evaluate(expr.value), expr.target, expr.pos)
+        is ThisExpr -> env.findThis()?.thisValue ?: throw runtimeError("'this' can only be used inside a class or extension function", expr.pos)
+        is SuperExpr -> {
+            val scope = env.findThis()
+            val superclass = scope?.ownerClass?.superclass ?: throw runtimeError("'super' needs a superclass", expr.pos)
+            SuperValue(scope.thisValue!!, superclass)
+        }
     }
 
     /** `value is String`, `result is Err`, `shape is Shape.Circle` */
@@ -720,7 +906,16 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         if (obj == ZynNull) {
             throw runtimeError("Cannot use '.$name' on null. Use '?.$name' to get null instead, or '??' for a default", pos)
         }
+        if (obj is SuperValue) {
+            val (decl, owner) = obj.klass.findMethod(name) ?: throw runtimeError("${obj.klass.name} has no method '$name'", pos)
+            return bindMethod(obj.obj, decl, owner)
+        }
+        if (obj is ZynObject) {
+            obj.fields[name]?.let { return it.value }
+            obj.klass.findMethod(name)?.let { (decl, owner) -> return bindMethod(obj, decl, owner) }
+        }
         return property(obj, name)
+            ?: findExtension(name, obj)
             ?: stdlib.bind(obj, name)
             ?: throw runtimeError("${typeName(obj)} has no member '$name'", pos)
     }

@@ -72,6 +72,15 @@ class ZynEnumType(val name: String, val variants: LinkedHashMap<String, Any>) {
     override fun toString() = "enum $name"
 }
 
+/** An object made from a class. Fields are Bindings, so `energy += 5` inside a method can change them. */
+class ZynObject(val klass: ZynClass, private val show: (ZynObject) -> String) {
+    val fields = LinkedHashMap<String, Binding>()
+    override fun toString() = show(this)
+}
+
+/** `super` inside a method: looks up methods starting at [klass] (the superclass), called on [obj]. */
+class SuperValue(val obj: Any, val klass: ZynClass)
+
 /** Stands in for a variant name used by two enums, so using it unqualified gives a clear error. */
 class AmbiguousName(val name: String, val owners: List<String>)
 
@@ -91,6 +100,8 @@ fun typeName(value: Any): String = when (value) {
     is ZynMap -> if (value.mutable) "MutableMap" else "Map"
     is ZynRecord -> value.shape.typeName
     is ZynEnumType -> "Enum"
+    is ZynObject -> value.klass.name
+    is ZynClass -> "Class"
     is ZynCallable -> "Function"
     else -> value::class.simpleName ?: "?"
 }
