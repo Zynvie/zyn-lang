@@ -181,7 +181,7 @@
 7. **M7: Classes.** ✅ Classes, interfaces, inheritance, extension functions.
 8. **M8: Errors.** ✅ `Result`, `try` propagation.
 9. **M9: Modules and tests.** ✅ `import`, `test` blocks, `zyn test`.
-10. **M10: Polish.** REPL, nice error messages, VS Code syntax highlighting.
+10. **M10: Polish.** REPL, nice error messages, VS Code syntax highlighting (`editors/vscode`). ✅
 
 ---
 
