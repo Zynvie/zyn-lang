@@ -182,6 +182,8 @@
 8. **M8: Errors.** ✅ `Result`, `try` propagation.
 9. **M9: Modules and tests.** ✅ `import`, `test` blocks, `zyn test`.
 10. **M10: Polish.** REPL, nice error messages, VS Code syntax highlighting (`editors/vscode`). ✅
+    Since then: a language server (`zyn lsp`) that runs the real parser and type checker on every change, for errors
+    as you type, hover, go to definition, completion and an outline, in any editor that speaks LSP.
 
 ---
 

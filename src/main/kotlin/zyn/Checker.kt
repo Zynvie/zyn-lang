@@ -180,6 +180,47 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private var preludeScope = Scope(builtins)
     private val moduleScopes = mutableMapOf<String, Scope>()
 
+    // ---- For editors (the language server) ----
+
+    /** Where each name used is declared: Variable, Get or Call → the declaration's position. */
+    val definitions = java.util.IdentityHashMap<Any, Pos>()
+    /** The type of each fn, lambda and constructor parameter. */
+    val paramTypes = java.util.IdentityHashMap<Param, Type>()
+
+    /** Where a symbol is declared, if it's in Zyn code. */
+    private fun declPos(sym: Sym?): Pos? = when (sym) {
+        is VarSym -> generateSequence(sym) { it.origin }.last().pos
+        is FnSym -> sym.decl.pos
+        is ConstructorSym -> sym.klass?.decl?.pos ?: (sym.data ?: sym.variant?.enum)?.let { info -> declInfos.entries.firstOrNull { it.value === info }?.key?.pos }
+        is InterfaceSym -> sym.info.decl.pos
+        is EnumTypeSym -> declInfos.entries.firstOrNull { it.value === sym.info }?.key?.pos
+        is UnitVariantSym -> declInfos.entries.firstOrNull { it.value === sym.variant.enum }?.key?.pos
+        is ExtensionSym -> sym.functions.singleOrNull()?.decl?.pos
+        else -> null
+    }
+
+    /** Where property or method [name] of class type [t] is declared. */
+    private fun memberPos(t: Type, name: String): Pos? {
+        val n = norm(nonNull(t)) as? SimpleType ?: return null
+        findMethod(n, name)?.let { return it.first.decl.pos }
+        var info = classInfoOf(n)
+        while (info != null) {
+            info.decl.params.firstOrNull { it.property && it.param.name == name }?.let { return it.param.pos }
+            info.decl.members.firstOrNull { it is LetStmt && it.name == name }?.let { return it.pos }
+            info = info.superclass?.let { classInfoOf(it) }
+        }
+        return null
+    }
+
+    /** The members of a type (properties, methods, extension functions, Java members), for completion. */
+    fun membersOf(t: Type): Set<String> = memberNames(t)
+
+    /** The type of property [name] of [t], or null if it isn't a property. */
+    fun propertyOf(t: Type, name: String): Type? = quietProperty(t, name)
+
+    /** The built-in functions called without a receiver (println, sqrt, listOf, ...), for completion. */
+    fun builtinFunctions(): List<Sig> = builtins.symbols.values.filterIsInstance<BuiltinSym>().flatMap { it.sigs }.filter { it.receiver == null }
+
     // ---- For the compilers: Java ----
 
     /** True if the program uses Java classes (then it needs the JVM). */
@@ -849,6 +890,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 val resolved = resolve(target.name)
                 if (resolved is MemberRef) {
                     implicitThis[stmt] = resolved.thisType
+                    memberPos(resolved.thisType, target.name)?.let { definitions[target] = it }
+                    quietProperty(resolved.thisType, target.name)?.let { exprTypes[target] = it }
                     assignProperty(resolved.thisType, target.name, stmt, target.pos)
                     return
                 }
@@ -859,6 +902,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                     }
                     is VarSym -> {
                         recordRef(stmt, sym)
+                        declPos(sym)?.let { definitions[target] = it }
+                        exprTypes[target] = sym.type
                         sym.assigned = true
                         if (stmt.op.type != EQ) sym.used = true // x += 1 reads x
                         if (!sym.mutable) {
@@ -1068,7 +1113,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                     val t = checkExpr(d, sp.type)
                     if (!u.assignable(t, sp.type)) error("The default for '${p.name}' must be ${show(sp.type)}, but got ${show(t)}", d.pos)
                 }
-                scope.symbols[p.name] = VarSym(sp.type, mutable = false, declaredType = true)
+                scope.symbols[p.name] = VarSym(sp.type, mutable = false, declaredType = true, name = p.name, pos = p.pos)
+                paramTypes[p] = sp.type
             }
             fnStack.addLast(FnContext(decl.name, if (inferred) ErrorType else sig.ret, inferring = inferred))
             try {
@@ -1308,7 +1354,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private fun constructorScope(info: ClassInfo): Scope {
         val s = Scope(info.classScope)
         val sig = info.ctorSig ?: return s
-        for (p in sig.params) s.symbols[p.name] = VarSym(p.type, mutable = false, declaredType = true)
+        for ((p, cp) in sig.params.zip(info.decl.params)) {
+            s.symbols[p.name] = VarSym(p.type, mutable = false, declaredType = true, name = p.name, pos = cp.param.pos)
+            paramTypes[cp.param] = p.type
+        }
         return s
     }
 
@@ -1540,6 +1589,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         val resolved = resolve(expr.name)
         if (resolved is MemberRef) {
             implicitThis[expr] = resolved.thisType
+            memberPos(resolved.thisType, expr.name)?.let { definitions[expr] = it }
             recordJavaField(expr, resolved.thisType, expr.name)
             return memberProperty(resolved.thisType, expr.name, expr.pos) ?: run {
                 error("'${expr.name}' is a method, so it needs parentheses: ${expr.name}()", expr.pos)
@@ -1548,6 +1598,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
         val sym = (resolved as SymRef?)?.sym
         recordRef(expr, sym)
+        declPos(sym)?.let { definitions[expr] = it }
         return symbolType(sym, expr)
     }
 
@@ -1947,12 +1998,14 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                     return ErrorType
                 }
                 recordRef(expr, member)
+                declPos(member)?.let { definitions[expr] = it }
                 return symbolType(member, Variable(expr.name, expr.pos))
             }
             if (sym is JavaClassSym) return javaStaticField(sym.c, expr)
         }
         val o = receiverType(checkExpr(expr.obj), expr.name, expr.safe, expr.pos) ?: return ErrorType
         recordJavaField(expr, o, expr.name)
+        memberPos(o, expr.name)?.let { definitions[expr] = it }
         val result = property(o, expr.name, expr.pos) ?: run {
             val isMethod = methods.containsKey(expr.name) || (expr.name == "copy" && isData(o)) ||
                 (o is SimpleType && findMethod(o, expr.name) != null) || extensionSigs(expr.name).isNotEmpty() ||
@@ -2047,6 +2100,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                     checkArgsLoosely(call)
                     return ErrorType
                 }
+                declPos(member)?.let { definitions[callee] = it }
                 callSymbol(member, Variable(callee.name, callee.pos), call)?.let { return it }
                 // A variable in the module that holds a function
                 val t = norm((member as VarSym).type)
@@ -2060,8 +2114,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             if (resolved is MemberRef) {
                 // A method of `this`, called by name: speak()
                 implicitThis[call] = resolved.thisType
+                memberPos(resolved.thisType, callee.name)?.let { definitions[callee] = it }
                 return methodCall(Get(ThisExpr(callee.pos), callee.name, callee.pos), call, implicitThis = resolved.thisType)
             }
+            declPos((resolved as SymRef?)?.sym)?.let { definitions[callee] = it }
             callSymbol((resolved as SymRef?)?.sym, callee, call)?.let { return it }
         }
 
@@ -2171,6 +2227,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         val javaMethods = if (classMethod == null && o is SimpleType) javaMethods(o, callee.name) else emptyList()
         val result = if (classMethod != null) {
             methodTargets[call] = classMethod.first
+            definitions[callee] = classMethod.first.decl.pos
             callSig(methodSig(classMethod.first, classMethod.second), null, call)
         } else if (javaMethods.isNotEmpty()) {
             val receiver = o as SimpleType
@@ -2901,7 +2958,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                     fromExpected != null -> fromExpected
                     else -> u.fresh().also { created += p.name to it }
                 }
-                lambdaScope.symbols[p.name] = VarSym(type, mutable = false, declaredType = p.type != null)
+                lambdaScope.symbols[p.name] = VarSym(type, mutable = false, declaredType = p.type != null, name = p.name, pos = p.pos)
+                this@Checker.paramTypes[p] = type
                 paramTypes += type
             }
         }

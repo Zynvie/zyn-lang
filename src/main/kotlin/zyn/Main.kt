@@ -108,6 +108,7 @@ Usage:
       --jvm                  (run and test) Compile to JVM bytecode first, instead of interpreting
       --native               (run and test) Compile to a native executable first (needs Zig)
   zyn repl               Type Zyn code and see results right away
+  zyn lsp                Run the language server, for editors (it talks over stdin/stdout)
   zyn build <file.zyn>   Compile to a jar that 'java -jar' runs
       -o <file>              Where to write the result (default: next to the .zyn file)
       --no-runtime           Leave the Zyn runtime out of the jar
@@ -130,6 +131,7 @@ fun main(args: Array<String>) {
         args[0] == "run" && args.size >= 2 -> runFile(args.drop(1), Mode.RUN)
         args[0] == "test" && args.size >= 2 -> runFile(args.drop(1), Mode.TEST)
         args[0] == "repl" && args.size == 1 -> runRepl()
+        args[0] == "lsp" && args.size == 1 -> runLsp()
         args[0] == "build" && args.size >= 2 -> build(args.drop(1))
         args.size == 1 && args[0].endsWith(".zyn") -> runFile(args.toList(), Mode.RUN)
         else -> { System.err.println(USAGE); 64 }
@@ -279,27 +281,23 @@ fun withCodeLines(text: String, sources: Map<String, String>): String {
     }
 }
 
-/**
- * "lib/a.jar:lib/b.jar" → files. Like Java, "libs/\*" means every jar in libs; "libs/\*\*" also those in its
- * subfolders (handy for a server's libraries folder). Prints an error and returns null if one doesn't exist.
- */
+/** --classpath for the CLI: prints an error and returns null if an entry doesn't exist. */
 private fun parseClasspath(text: String): List<File>? {
-    val files = mutableListOf<File>()
-    for (entry in text.split(File.pathSeparator).filter { it.isNotBlank() }) {
-        val recursive = entry.endsWith("/**") || entry.endsWith("\\**")
-        val wildcard = recursive || entry.endsWith("/*") || entry.endsWith("\\*")
-        val file = File(if (wildcard) entry.trimEnd('*').dropLast(1) else entry)
-        if (!file.exists()) {
-            System.err.println("Error: classpath entry not found: ${file.path}")
-            return null
-        }
-        if (!wildcard) {
-            files += file
-            continue
-        }
-        val jars = (if (recursive) file.walkTopDown() else file.listFiles().orEmpty().asSequence())
-            .filter { it.isFile && it.name.endsWith(".jar") }.sortedBy { it.path }
-        files += jars
+    val (files, missing) = expandClasspath(text)
+    missing.firstOrNull()?.let {
+        System.err.println("Error: classpath entry not found: ${it.path}")
+        return null
     }
     return files
+}
+
+/** zyn lsp: the language server. Only protocol messages may go to stdout, so everything else goes to stderr. */
+private fun runLsp(): Int {
+    val protocolOut = FileOutputStream(FileDescriptor.out)
+    System.setOut(System.err)
+    var code = 0
+    val thread = Thread(null, { code = runLanguageServer(System.`in`, protocolOut) }, "zyn-lsp", 1L shl 29)
+    thread.start()
+    thread.join()
+    return code
 }
