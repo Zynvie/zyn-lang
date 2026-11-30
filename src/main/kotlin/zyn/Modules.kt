@@ -2,6 +2,33 @@ package zyn
 
 import java.io.File
 
+/**
+ * "lib/a.jar:lib/b.jar" → files, relative to [base]. Like Java, "libs/\*" means every jar in libs; "libs/\*\*"
+ * also those in its subfolders (handy for a server's libraries folder). Returns the files and the entries
+ * that don't exist.
+ */
+fun expandClasspath(text: String, base: File? = null): Pair<List<File>, List<File>> {
+    val files = mutableListOf<File>()
+    val missing = mutableListOf<File>()
+    for (entry in text.split(File.pathSeparator).filter { it.isNotBlank() }) {
+        val recursive = entry.endsWith("/**") || entry.endsWith("\\**")
+        val wildcard = recursive || entry.endsWith("/*") || entry.endsWith("\\*")
+        val raw = File(if (wildcard) entry.trimEnd('*').dropLast(1) else entry)
+        val file = if (raw.isAbsolute || base == null) raw else File(base, raw.path)
+        if (!file.exists()) {
+            missing += file
+            continue
+        }
+        if (!wildcard) {
+            files += file
+            continue
+        }
+        files += (if (recursive) file.walkTopDown() else file.listFiles().orEmpty().asSequence())
+            .filter { it.isFile && it.name.endsWith(".jar") }.sortedBy { it.path }
+    }
+    return files to missing
+}
+
 /** A parsed .zyn file that other files can import. [file] is its path from the project folder, like "utils/text.zyn". */
 class Module(val name: String, val file: String, val program: List<Stmt>)
 

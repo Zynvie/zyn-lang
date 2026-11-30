@@ -1,0 +1,211 @@
+package zyn
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+/** The language server, driven the way an editor drives it. */
+@Suppress("UNCHECKED_CAST")
+class LanguageServerTest {
+    private val sent = mutableListOf<Map<String, Any?>>()
+    private val server = LanguageServer { sent += it }
+    private var nextId = 1
+    private val dir = kotlin.io.path.createTempDirectory("zyn-lsp").toFile()
+    private val mainUri = File(dir, "main.zyn").toPath().toUri().toString()
+
+    private fun request(method: String, params: Map<String, Any?>): Any? {
+        val id = nextId++
+        server.handle(mapOf("jsonrpc" to "2.0", "id" to id, "method" to method, "params" to params))
+        val response = sent.last { it["id"] == id }
+        assertTrue(response["error"] == null, "Error: ${response["error"]}")
+        return response["result"]
+    }
+
+    private fun notify(method: String, params: Map<String, Any?>) = server.handle(mapOf("jsonrpc" to "2.0", "method" to method, "params" to params))
+
+    private fun open(text: String, uri: String = mainUri) {
+        request("initialize", mapOf("rootUri" to dir.toPath().toUri().toString()))
+        notify("textDocument/didOpen", mapOf("textDocument" to mapOf("uri" to uri, "languageId" to "zyn", "version" to 1, "text" to text.trimIndent())))
+    }
+
+    private fun change(text: String, uri: String = mainUri) =
+        notify("textDocument/didChange", mapOf("textDocument" to mapOf("uri" to uri, "version" to 2), "contentChanges" to listOf(mapOf("text" to text.trimIndent()))))
+
+    /** The latest diagnostics published for [uri]. */
+    private fun diagnostics(uri: String = mainUri): List<Map<String, Any?>> {
+        val params = sent.last { it["method"] == "textDocument/publishDiagnostics" && (it["params"] as Map<String, Any?>)["uri"] == uri }["params"] as Map<String, Any?>
+        return params["diagnostics"] as List<Map<String, Any?>>
+    }
+
+    private fun at(line: Int, character: Int, uri: String = mainUri) =
+        mapOf("textDocument" to mapOf("uri" to uri), "position" to mapOf("line" to line, "character" to character))
+
+    private fun hover(line: Int, character: Int): String? {
+        val result = request("textDocument/hover", at(line, character)) as Map<String, Any?>? ?: return null
+        return ((result["contents"] as Map<String, Any?>)["value"] as String).removePrefix("```zyn\n").removeSuffix("\n```")
+    }
+
+    private fun startOf(range: Any?): Pair<Int, Int> {
+        val start = (range as Map<String, Any?>)["start"] as Map<String, Any?>
+        return (start["line"] as Number).toInt() to (start["character"] as Number).toInt()
+    }
+
+    @Test
+    fun `it says what it can do`() {
+        val result = request("initialize", emptyMap()) as Map<String, Any?>
+        val caps = result["capabilities"] as Map<String, Any?>
+        assertEquals(true, caps["hoverProvider"])
+        assertEquals(true, caps["definitionProvider"])
+        assertNotNull(caps["completionProvider"])
+    }
+
+    @Test
+    fun `errors show up while typing, and go away when fixed`() {
+        open("""
+            let count: Int = "three"
+            println(count)
+        """)
+        val d = diagnostics().single()
+        assertContains(d["message"] as String, "Type error: Expected a value of type Int, but got String")
+        assertEquals(0 to 17, startOf(d["range"]))
+        assertEquals(1, d["severity"])
+
+        change("let count = 3\nprintln(cout)")
+        assertContains(diagnostics().single()["message"] as String, "Unknown variable 'cout'. Did you mean 'count'?")
+
+        change("let count = 3\nprintln(count")
+        assertContains(diagnostics().single()["message"] as String, "Syntax error")
+
+        change("let count = 3\nprintln(count)")
+        assertEquals(emptyList(), diagnostics())
+    }
+
+    @Test
+    fun `warnings are warnings`() {
+        open("fn f() {\n    var x = 1\n    println(x)\n}\nf()")
+        val d = diagnostics().single()
+        assertEquals(2, d["severity"])
+        assertContains(d["message"] as String, "never changes")
+    }
+
+    private val program = """
+        data User(name: String, age: Int)
+        fn greet(user: User, loud: Bool = false): String {
+            let text = "Hello, {user.name}"
+            return if loud { text.uppercase() } else { text }
+        }
+        class Counter(var count: Int) {
+            fn bump() { count += 1 }
+        }
+        let ada = User("Ada", 36)
+        println(greet(ada))
+        let c = Counter(0)
+        c.bump()
+        let names = [ada].map { u -> u.name }
+    """
+
+    @Test
+    fun `hover shows types and signatures`() {
+        open(program)
+        assertEquals(emptyList(), diagnostics())
+        assertEquals("ada: User", hover(9, 15))                    // ada in greet(ada)
+        assertEquals("fn greet(user: User, loud: Bool): String", hover(9, 9))
+        assertEquals("let text: String", hover(2, 9))               // the declaration
+        assertEquals("user: User", hover(1, 10))                    // a parameter
+        assertEquals("name: String", hover(2, 30))                  // user.name, in a string
+        assertEquals("count: Int", hover(6, 18))                    // a property used in a method
+        assertEquals("fn bump(): Unit", hover(11, 3))               // a method call
+        assertEquals("u: User", hover(12, 24))                      // a lambda parameter
+        assertEquals("User(name: String, age: Int)", hover(8, 11))  // a constructor
+        assertEquals("let names: List<String>", hover(12, 5))
+    }
+
+    @Test
+    fun `go to definition`() {
+        open(program)
+        fun def(line: Int, character: Int): Pair<Int, Int>? {
+            val r = request("textDocument/definition", at(line, character)) as Map<String, Any?>? ?: return null
+            assertEquals(mainUri, r["uri"])
+            return startOf(r["range"])
+        }
+        assertEquals(8 to 0, def(9, 15))   // ada → let ada
+        assertEquals(1 to 0, def(9, 9))    // greet → fn greet
+        assertEquals(2 to 4, def(3, 22))   // text → let text
+        assertEquals(1 to 9, def(2, 24))   // user → the parameter
+        assertEquals(6 to 4, def(11, 3))   // c.bump() → fn bump
+        assertEquals(5 to 18, def(6, 18))  // count → the property
+        assertEquals(0 to 0, def(8, 11))   // User(...) → data User
+    }
+
+    @Test
+    fun `definitions in imported files`() {
+        File(dir, "lib").mkdirs()
+        File(dir, "lib/shapes.zyn").writeText("fn area(w: Float, h: Float): Float = w * h\n")
+        open("import lib.shapes\nprintln(shapes.area(2.0, 3.0))")
+        assertEquals(emptyList(), diagnostics())
+        val r = request("textDocument/definition", at(1, 16)) as Map<String, Any?>
+        assertEquals(File(dir, "lib/shapes.zyn").toPath().toUri().toString(), r["uri"])
+        assertEquals(0 to 0, startOf(r["range"]))
+    }
+
+    @Test
+    fun `open files are used instead of what's saved`() {
+        val libUri = File(dir, "helper.zyn").toPath().toUri().toString()
+        File(dir, "helper.zyn").writeText("fn twice(x: Int): Int = x * 2\n")
+        open("import helper\nprintln(helper.twice(2))")
+        assertEquals(emptyList(), diagnostics())
+        // The helper is changed in the editor (not saved): the main file sees the change at once
+        notify("textDocument/didOpen", mapOf("textDocument" to mapOf("uri" to libUri, "languageId" to "zyn", "version" to 1, "text" to "fn thrice(x: Int): Int = x * 3\n")))
+        assertContains(diagnostics().single()["message"] as String, "'helper' has nothing named 'twice'")
+    }
+
+    @Test
+    fun `completion of members and names`() {
+        open(program)
+        change(program.trimIndent() + "\nada.")
+        val members = (request("textDocument/completion", at(13, 4)) as List<Map<String, Any?>>).map { it["label"] }
+        assertTrue("name" in members && "age" in members && "copy" in members, members.toString())
+
+        change(program.trimIndent() + "\nlet s = \"hi\"\nprintln(s)")
+        change(program.trimIndent() + "\nlet s = \"hi\"\ns.")
+        val stringMembers = (request("textDocument/completion", at(14, 2)) as List<Map<String, Any?>>).map { it["label"] }
+        assertTrue("length" in stringMembers && "uppercase" in stringMembers, stringMembers.toString())
+
+        change(program.trimIndent() + "\ngr")
+        val names = (request("textDocument/completion", at(13, 2)) as List<Map<String, Any?>>).map { it["label"] }
+        assertTrue(listOf("greet", "ada", "Counter", "User", "match", "println", "sqrt").all { it in names }, names.toString())
+    }
+
+    @Test
+    fun `an outline of the file`() {
+        open(program)
+        val symbols = (request("textDocument/documentSymbol", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>)
+            .map { "${it["name"]}/${it["containerName"]}" }
+        assertEquals(listOf("User/null", "greet/null", "Counter/null", "count/Counter", "bump/Counter", "ada/null", "c/null", "names/null"), symbols)
+    }
+
+    @Test
+    fun `it talks over stdin and stdout`() {
+        fun frame(json: String): ByteArray {
+            val body = json.toByteArray(Charsets.UTF_8)
+            return "Content-Length: ${body.size}\r\n\r\n".toByteArray() + body
+        }
+        val input = ByteArrayInputStream(
+            frame("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""") +
+                frame("""{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/x.zyn","languageId":"zyn","version":1,"text":"println(nope)"}}}""") +
+                frame("""{"jsonrpc":"2.0","id":2,"method":"shutdown"}""") +
+                frame("""{"jsonrpc":"2.0","method":"exit"}"""),
+        )
+        val output = ByteArrayOutputStream()
+        assertEquals(0, runLanguageServer(input, output))
+        val text = output.toString(Charsets.UTF_8)
+        assertContains(text, "\"capabilities\"")
+        assertContains(text, "Unknown variable 'nope'")
+        assertContains(text, "Content-Length: ")
+    }
+}

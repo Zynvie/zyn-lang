@@ -1,0 +1,586 @@
+package zyn
+
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+
+/*
+ * The Zyn language server (`zyn lsp`): gives editors that speak the Language Server Protocol (VS Code,
+ * Neovim, IntelliJ, Helix, ...) live errors, types on hover, go to definition, completion and an outline.
+ *
+ * It runs the real parser and type checker on every change, so editors see exactly what `zyn run` would.
+ * Messages are JSON-RPC over stdin/stdout, each with a Content-Length header.
+ */
+
+/** Runs the server on [input]/[output] until the editor says exit. Returns the exit code. */
+fun runLanguageServer(input: InputStream, output: OutputStream): Int {
+    val out = BufferedOutputStream(output)
+    val lock = Any()
+    val server = LanguageServer { message ->
+        val bytes = Json.write(message).toByteArray(Charsets.UTF_8)
+        synchronized(lock) {
+            out.write("Content-Length: ${bytes.size}\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            out.write(bytes)
+            out.flush()
+        }
+    }
+    val reader = BufferedInputStream(input)
+    while (true) {
+        var length = -1
+        while (true) {
+            val line = readHeaderLine(reader) ?: return 1
+            if (line.isEmpty()) break
+            if (line.startsWith("Content-Length:", ignoreCase = true)) length = line.substringAfter(':').trim().toInt()
+        }
+        if (length < 0) continue
+        val body = reader.readNBytes(length)
+        @Suppress("UNCHECKED_CAST")
+        val message = try {
+            Json.parse(String(body, Charsets.UTF_8)) as? Map<String, Any?>
+        } catch (e: IllegalArgumentException) {
+            null
+        } ?: continue
+        server.handle(message)
+        server.exitCode?.let { return it }
+    }
+}
+
+private fun readHeaderLine(input: InputStream): String? {
+    val sb = StringBuilder()
+    while (true) {
+        val b = input.read()
+        if (b < 0) return null
+        if (b == '\n'.code) return sb.toString().trimEnd('\r')
+        sb.append(b.toChar())
+    }
+}
+
+/** What the server knows about one document: its text, and (if it parsed) its program and checker. */
+private class Analysis(
+    val uri: String,
+    val text: String,
+    val file: String,
+    val baseDir: File?,
+    val tokens: List<Token>?,
+    val program: List<Stmt>?,
+    val checker: Checker?,
+    val diagnostics: List<ZynError>,
+) {
+    /** Declarations and names in the program, found by position (line:col). */
+    val nodes: Map<String, List<Any>> by lazy { program?.let { SourceIndex(it).byPos } ?: emptyMap() }
+    val callees: Map<Expr, Call> by lazy { program?.let { SourceIndex(it).callees } ?: emptyMap() }
+    val all: List<Any> by lazy { program?.let { SourceIndex(it).all } ?: emptyList() }
+}
+
+/** Walks a program and remembers every name-bearing node by its position. */
+private class SourceIndex(program: List<Stmt>) {
+    val byPos = mutableMapOf<String, MutableList<Any>>()
+    val callees = java.util.IdentityHashMap<Expr, Call>()
+    val all = mutableListOf<Any>()
+
+    private fun add(node: Any, pos: Pos) {
+        byPos.getOrPut("${pos.line}:${pos.col}") { mutableListOf() } += node
+        all += node
+    }
+
+    init {
+        program.forEach(::stmt)
+    }
+
+    private fun block(b: Block) = b.statements.forEach(::stmt)
+
+    private fun params(ps: List<Param>) = ps.forEach { p -> add(p, p.pos); p.default?.let(::expr) }
+
+    private fun stmt(s: Stmt) {
+        when (s) {
+            is ExprStmt -> expr(s.expr)
+            is LetStmt -> { add(s, s.pos); expr(s.value) }
+            is AssignStmt -> { expr(s.target); expr(s.value) }
+            is ReturnStmt -> s.value?.let(::expr)
+            is WhileStmt -> { expr(s.condition); block(s.body) }
+            is ForStmt -> { add(s, s.pos); expr(s.iterable); block(s.body) }
+            is FnDecl -> { add(s, s.pos); params(s.params); block(s.body) }
+            is ClassDecl -> {
+                add(s, s.pos)
+                params(s.params.map { it.param })
+                s.supers.forEach { r -> r.args?.forEach(::expr); r.named.forEach { expr(it.second) } }
+                s.members.forEach(::stmt)
+            }
+            is DataDecl -> { add(s, s.pos); params(s.fields) }
+            is EnumDecl -> { add(s, s.pos); s.variants.forEach { v -> add(v, v.pos); v.fields?.let(::params) } }
+            is TestDecl -> block(s.body)
+            is InitBlock -> block(s.body)
+            else -> {}
+        }
+    }
+
+    private fun pattern(p: Pattern) {
+        when (p) {
+            is NamePattern -> add(p, p.pos)
+            is ConstructorPattern -> p.args?.forEach(::pattern)
+            else -> {}
+        }
+    }
+
+    private fun expr(e: Expr) {
+        when (e) {
+            is Variable -> add(e, e.pos)
+            is Get -> { add(e, e.pos); expr(e.obj) }
+            is Call -> {
+                callees[e.callee] = e
+                expr(e.callee)
+                e.args.forEach(::expr)
+                e.named.forEach { expr(it.second) }
+            }
+            is Unary -> expr(e.operand)
+            is Binary -> { expr(e.left); expr(e.right) }
+            is StringTemplate -> e.parts.forEach { if (it is Expr) expr(it) }
+            is Index -> { expr(e.obj); expr(e.index) }
+            is RangeExpr -> { expr(e.start); expr(e.end) }
+            is IfExpr -> { expr(e.condition); block(e.thenBlock); e.elseBlock?.let(::block) }
+            is ListLit -> e.items.forEach(::expr)
+            is MapLit -> e.entries.forEach { expr(it.first); expr(it.second) }
+            is Lambda -> { e.params?.let(::params); block(e.body) }
+            is MatchExpr -> {
+                e.subject?.let(::expr)
+                for (arm in e.arms) {
+                    arm.pattern?.let(::pattern)
+                    arm.condition?.let(::expr)
+                    arm.guard?.let(::expr)
+                    block(arm.body)
+                }
+            }
+            is TryExpr -> expr(e.value)
+            is IsExpr -> expr(e.value)
+            else -> {}
+        }
+    }
+}
+
+class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
+    private val docs = LinkedHashMap<String, String>()
+    private val analyses = mutableMapOf<String, Analysis>()
+    private val lastGood = mutableMapOf<String, Analysis>()
+    private val published = mutableMapOf<String, Set<String>>()
+    private var classpath: List<File> = emptyList()
+    private var root: File? = null
+    private var shutdownRequested = false
+
+    /** Set when the editor sends exit: 0 after a shutdown request, 1 otherwise. */
+    var exitCode: Int? = null
+        private set
+
+    @Suppress("UNCHECKED_CAST")
+    fun handle(message: Map<String, Any?>) {
+        val method = message["method"] as? String ?: return // a response to something we sent
+        val id = message["id"]
+        val params = message["params"] as? Map<String, Any?> ?: emptyMap()
+        try {
+            val result: Any? = when (method) {
+                "initialize" -> initialize(params)
+                "shutdown" -> { shutdownRequested = true; null }
+                "exit" -> { exitCode = if (shutdownRequested) 0 else 1; return }
+                "textDocument/didOpen" -> {
+                    val doc = params["textDocument"] as Map<String, Any?>
+                    docs[doc["uri"] as String] = doc["text"] as String
+                    analyzeAll()
+                    return
+                }
+                "textDocument/didChange" -> {
+                    val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+                    val changes = params["contentChanges"] as List<Map<String, Any?>>
+                    changes.lastOrNull()?.get("text")?.let { docs[uri] = it as String }
+                    analyzeAll()
+                    return
+                }
+                "textDocument/didClose" -> {
+                    val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+                    docs.remove(uri)
+                    analyses.remove(uri)
+                    lastGood.remove(uri)
+                    for (u in published.remove(uri) ?: emptySet()) publish(u, emptyList())
+                    analyzeAll()
+                    return
+                }
+                "workspace/didChangeConfiguration" -> {
+                    ((params["settings"] as? Map<String, Any?>)?.get("zyn") as? Map<String, Any?>)?.let(::configure)
+                    analyzeAll()
+                    return
+                }
+                "textDocument/hover" -> hover(params)
+                "textDocument/definition" -> definition(params)
+                "textDocument/completion" -> completion(params)
+                "textDocument/documentSymbol" -> symbols(params)
+                else -> {
+                    if (id != null) send(mapOf("jsonrpc" to "2.0", "id" to id, "error" to mapOf("code" to -32601, "message" to "Unknown method $method")))
+                    return
+                }
+            }
+            if (id != null) send(mapOf("jsonrpc" to "2.0", "id" to id, "result" to result))
+        } catch (e: Exception) {
+            if (id != null) send(mapOf("jsonrpc" to "2.0", "id" to id, "error" to mapOf("code" to -32603, "message" to "Zyn: $e")))
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun initialize(params: Map<String, Any?>): Any {
+        (params["rootUri"] as? String)?.let { root = fileOf(it) }
+        (params["initializationOptions"] as? Map<String, Any?>)?.let(::configure)
+        return mapOf(
+            "capabilities" to mapOf(
+                "textDocumentSync" to mapOf("openClose" to true, "change" to 1),
+                "hoverProvider" to true,
+                "definitionProvider" to true,
+                "completionProvider" to mapOf("triggerCharacters" to listOf(".")),
+                "documentSymbolProvider" to true,
+            ),
+            "serverInfo" to mapOf("name" to "zyn", "version" to ZYN_VERSION),
+        )
+    }
+
+    /** Settings: "classpath" (jars for Java classes, like zyn's --classpath, relative to the workspace). */
+    private fun configure(settings: Map<String, Any?>) {
+        val cp = settings["classpath"] as? String ?: return
+        classpath = expandClasspath(cp, root).first
+    }
+
+    // ---- Analysis ----
+
+    private fun fileOf(uri: String): File? = try {
+        val u = java.net.URI(uri)
+        if (u.scheme == "file") File(u) else null
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun uriOf(f: File): String = f.toPath().toAbsolutePath().normalize().toUri().toString()
+
+    /** Checks every open document (an edit in one file can fix or break the files importing it). */
+    private fun analyzeAll() {
+        for (uri in docs.keys.toList()) {
+            val a = analyze(uri)
+            analyses[uri] = a
+            if (a.checker != null && a.program != null) lastGood[uri] = a
+            publishFor(a)
+        }
+    }
+
+    private fun analyze(uri: String): Analysis {
+        val text = docs.getValue(uri)
+        val path = fileOf(uri)
+        val file = path?.name ?: "untitled.zyn"
+        val baseDir = path?.parentFile
+        // Open documents count, not what's saved on disk
+        val virtual = mutableMapOf<String, String>()
+        if (baseDir != null) {
+            for ((u, t) in docs) {
+                if (u == uri) continue
+                val f = fileOf(u) ?: continue
+                val rel = f.relativeToOrNull(baseDir)?.invariantSeparatorsPath ?: continue
+                if (!rel.startsWith("..")) virtual[rel] = t
+            }
+        }
+        val loader = ModuleLoader(baseDir, virtual, classpath)
+        val diagnostics = mutableListOf<ZynError>()
+        var tokens: List<Token>? = null
+        var program: List<Stmt>? = null
+        var checker: Checker? = null
+        val thread = Thread(null, {
+            try {
+                tokens = Lexer(text, file = file).tokenize()
+                program = Parser(tokens!!).parseProgram()
+                val c = Checker(loader)
+                diagnostics += c.check(program!!, preludeProgram())
+                diagnostics += c.warnings
+                checker = c
+            } catch (e: ZynError) {
+                diagnostics += e
+            } catch (e: StackOverflowError) {
+                diagnostics += ZynError("Error", "This file is too deeply nested to check", Pos(1, 1, file))
+            } catch (e: Exception) {
+                diagnostics += ZynError("Internal error", "Zyn couldn't check this file: $e", Pos(1, 1, file))
+            }
+        }, "zyn-lsp-check", 1L shl 28)
+        thread.start()
+        thread.join()
+        return Analysis(uri, text, file, baseDir, tokens, program, checker, diagnostics.distinctBy { Triple(it.pos, it.message, it.kind) })
+    }
+
+    private fun publishFor(a: Analysis) {
+        val byUri = mutableMapOf<String, MutableList<Map<String, Any?>>>()
+        for (d in a.diagnostics) {
+            val pos = d.pos
+            val uri = when {
+                pos == null || pos.file == a.file || pos.file.isEmpty() -> a.uri
+                pos.file == PRELUDE_FILE -> continue
+                a.baseDir != null -> uriOf(File(a.baseDir, pos.file))
+                else -> continue
+            }
+            val warning = d.kind == "Warning"
+            byUri.getOrPut(uri) { mutableListOf() } += mapOf(
+                "range" to rangeAt(if (uri == a.uri) a else null, pos),
+                "severity" to if (warning) 2 else 1,
+                "source" to "zyn",
+                "message" to if (warning) d.message else "${d.kind}: ${d.message}",
+            )
+        }
+        byUri.putIfAbsent(a.uri, mutableListOf())
+        // Files that had problems before but don't now
+        for (u in published[a.uri].orEmpty()) if (u !in byUri && u !in docs.keys) publish(u, emptyList())
+        published[a.uri] = byUri.keys.toSet()
+        for ((u, list) in byUri) {
+            // Another open document's own check reports its problems
+            if (u != a.uri && u in docs.keys) continue
+            publish(u, list)
+        }
+    }
+
+    private fun publish(uri: String, diagnostics: List<Map<String, Any?>>) {
+        send(mapOf("jsonrpc" to "2.0", "method" to "textDocument/publishDiagnostics",
+            "params" to mapOf("uri" to uri, "diagnostics" to diagnostics)))
+    }
+
+    /** An LSP range for a Zyn position: the token there (or one character). */
+    private fun rangeAt(a: Analysis?, pos: Pos?): Map<String, Any?> {
+        if (pos == null) return range(0, 0, 0, 1)
+        val line = (pos.line - 1).coerceAtLeast(0)
+        val col = (pos.col - 1).coerceAtLeast(0)
+        val token = a?.tokens?.firstOrNull { it.pos.line == pos.line && it.pos.col == pos.col && it.type != TokenType.NEWLINE && it.type != TokenType.EOF }
+        val length = token?.text?.length?.takeIf { it > 0 } ?: 1
+        return range(line, col, line, col + length)
+    }
+
+    private fun range(l1: Int, c1: Int, l2: Int, c2: Int) = mapOf(
+        "start" to mapOf("line" to l1, "character" to c1),
+        "end" to mapOf("line" to l2, "character" to c2),
+    )
+
+    // ---- Requests ----
+
+    @Suppress("UNCHECKED_CAST")
+    private fun where(params: Map<String, Any?>): Pair<String, Pos> {
+        val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+        val p = params["position"] as Map<String, Any?>
+        return uri to Pos((p["line"] as Number).toInt() + 1, (p["character"] as Number).toInt() + 1)
+    }
+
+    /** The identifier token under the cursor, and the one before it. */
+    private fun tokenAt(a: Analysis, pos: Pos): Pair<Token, Token?>? {
+        val tokens = a.tokens ?: return null
+        for ((i, t) in tokens.withIndex()) {
+            if (t.type != TokenType.IDENTIFIER && t.type != TokenType.THIS) continue
+            if (t.pos.line == pos.line && pos.col >= t.pos.col && pos.col <= t.pos.col + t.text.length) {
+                return t to tokens.getOrNull(i - 1)
+            }
+        }
+        return null
+    }
+
+    /** What's at the cursor: a name used in an expression, a parameter, a pattern, or a declaration. */
+    private fun nodeAt(a: Analysis, pos: Pos): Any? {
+        // Names in expressions, parameters and patterns (also inside "{...}" in strings, which isn't in the tokens)
+        for (node in a.all) {
+            val (name, at) = when (node) {
+                is Variable -> node.name to node.pos
+                is Get -> node.name to node.pos
+                is Param -> node.name to node.pos
+                is NamePattern -> node.name to node.pos
+                is EnumVariantDecl -> node.name to node.pos
+                else -> continue
+            }
+            if (at.line == pos.line && pos.col >= at.col && pos.col <= at.col + name.length) return node
+        }
+        val (token, before) = tokenAt(a, pos) ?: return null
+        // A declaration's name comes after its keyword (or after the receiver of an extension: fn String.shout)
+        val tokens = a.tokens!!
+        val i = tokens.indexOf(token)
+        var j = i - 1
+        while (j >= 0 && tokens[j].pos.line == token.pos.line) {
+            val t = tokens[j]
+            if (t.type in setOf(TokenType.LET, TokenType.VAR, TokenType.FN, TokenType.CLASS, TokenType.INTERFACE, TokenType.DATA, TokenType.ENUM, TokenType.FOR)) {
+                return a.nodes["${t.pos.line}:${t.pos.col}"]?.firstOrNull { it is Stmt }
+            }
+            if (t.type == TokenType.IDENTIFIER && before != null && j < i - 1 && before.type != TokenType.DOT) break
+            j--
+        }
+        return null
+    }
+
+    private fun signature(name: String, sig: Sig, constructor: Boolean = false): String {
+        val params = sig.params.joinToString(", ") { (if (it.vararg) "vararg " else "") + "${it.name}: ${show(it.type)}" }
+        if (constructor) return "$name($params)"
+        val receiver = sig.receiver?.let { show(it) + "." } ?: ""
+        val tps = if (sig.typeParams.isEmpty()) "" else sig.typeParams.joinToString(", ", "<", ">") { it.name }
+        return "fn $receiver$name$tps($params): ${show(sig.ret)}"
+    }
+
+    private fun javaSignature(e: java.lang.reflect.Executable): String {
+        val params = e.genericParameterTypes.joinToString(", ") { show(JavaInterop.type(it, emptyMap())) }
+        return when (e) {
+            is java.lang.reflect.Method -> "Java: ${JavaInterop.shortName(e.declaringClass.name)}.${e.name}($params): ${show(JavaInterop.type(e.genericReturnType, emptyMap()))}"
+            else -> "Java: ${JavaInterop.shortName(e.declaringClass.name)}($params)"
+        }
+    }
+
+    private fun hoverText(a: Analysis, node: Any): String? {
+        val c = a.checker ?: return null
+        val call = if (node is Expr) a.callees[node] else null
+        if (call != null) {
+            val sig = c.callSigs[call]
+            c.javaCalls[call]?.let { jc ->
+                // Java's method, with this call's types (ArrayList<User>.add takes a User)
+                val owner = JavaInterop.shortName(jc.target.declaringClass.name)
+                if (sig == null) return javaSignature(jc.target)
+                val params = sig.params.joinToString(", ") { (if (it.vararg) "vararg " else "") + show(it.type) }
+                return if (jc.target is java.lang.reflect.Method) "Java: $owner.${jc.target.name}($params): ${show(sig.ret)}" else "Java: $owner($params)"
+            }
+            if (sig == null) return null
+            val name = (node as? Variable)?.name ?: (node as? Get)?.name ?: sig.name
+            return signature(name, sig, constructor = sig.kind == SigKind.CONSTRUCTOR)
+        }
+        return when (node) {
+            is Variable -> c.exprTypes[node]?.let { "${node.name}: ${show(it)}" }
+            is Get -> c.exprTypes[node]?.let { "${node.name}: ${show(it)}" }
+            is Param -> c.paramTypes[node]?.let { "${node.name}: ${show(it)}" }
+            is NamePattern -> c.patternTypes[node]?.let { "${node.name}: ${show(it)}" }
+            is LetStmt -> c.letTypes[node]?.let { "${if (node.mutable) "var" else "let"} ${node.name}: ${show(it)}" }
+            is FnDecl -> c.fnSigs[node]?.let { signature(node.name, it) }
+            is ClassDecl -> (if (node.isInterface) "interface " else "class ") + node.name
+            is DataDecl -> "data ${node.name}(${node.fields.joinToString(", ") { "${it.name}: ${it.type?.let(::showRef) ?: "?"}" }})"
+            is EnumDecl -> "enum ${node.name} { ${node.variants.joinToString(", ") { it.name }} }"
+            is EnumVariantDecl -> node.name
+            else -> null
+        }
+    }
+
+    private fun showRef(t: TypeRef): String = when (t) {
+        is NamedType -> t.name + (if (t.args.isEmpty()) "" else t.args.joinToString(", ", "<", ">") { showRef(it) }) + if (t.nullable) "?" else ""
+        is FunctionType -> t.params.joinToString(", ", "(", ")") { showRef(it) } + " -> " + showRef(t.returns)
+    }
+
+    private fun hover(params: Map<String, Any?>): Any? {
+        val (uri, pos) = where(params)
+        val a = analyses[uri]?.takeIf { it.checker != null } ?: return null
+        val node = nodeAt(a, pos) ?: return null
+        val text = hoverText(a, node) ?: return null
+        return mapOf("contents" to mapOf("kind" to "markdown", "value" to "```zyn\n$text\n```"))
+    }
+
+    private fun definition(params: Map<String, Any?>): Any? {
+        val (uri, pos) = where(params)
+        val a = analyses[uri]?.takeIf { it.checker != null } ?: return null
+        val node = nodeAt(a, pos) ?: return null
+        val target = a.checker!!.definitions[node] ?: return null
+        val targetUri = when {
+            target.file == a.file || target.file.isEmpty() -> a.uri
+            target.file == PRELUDE_FILE -> return null
+            a.baseDir != null -> uriOf(File(a.baseDir, target.file))
+            else -> return null
+        }
+        val line = target.line - 1
+        val col = target.col - 1
+        return mapOf("uri" to targetUri, "range" to range(line, col, line, col))
+    }
+
+    private val keywords = KEYWORDS.keys.toList() + listOf("init")
+
+    private fun completion(params: Map<String, Any?>): Any {
+        val (uri, pos) = where(params)
+        val text = docs[uri] ?: return emptyList<Any>()
+        val lineText = text.lines().getOrNull(pos.line - 1) ?: ""
+        val before = lineText.take((pos.col - 1).coerceIn(0, lineText.length))
+        val a = lastGood[uri]
+        val items = LinkedHashMap<String, Map<String, Any?>>()
+        fun item(label: String, kind: Int, detail: String? = null) {
+            if (label.isNotEmpty() && !label.startsWith("$")) items.putIfAbsent(label, mapOf("label" to label, "kind" to kind, "detail" to detail))
+        }
+
+        // After `name.`: the members of name's type
+        val member = Regex("""([A-Za-z_][A-Za-z0-9_]*)\??\.([A-Za-z_][A-Za-z0-9_]*)?$""").find(before)
+        if (member != null) {
+            val c = a?.checker ?: return emptyList<Any>()
+            val type = typeOfName(a, member.groupValues[1], pos.line) ?: return emptyList<Any>()
+            for (name in c.membersOf(type).sorted()) item(name, if (c.propertyOf(type, name) != null) 10 else 2)
+            return items.values.toList()
+        }
+
+        for (k in keywords) item(k, 14)
+        if (a != null) {
+            for (node in a.all) {
+                when (node) {
+                    is LetStmt -> item(node.name, 6, a.checker?.letTypes?.get(node)?.let(::show))
+                    is FnDecl -> if (node.receiver == null) item(node.name, 3, a.checker?.fnSigs?.get(node)?.let { signature(node.name, it) })
+                    is Param -> item(node.name, 6, a.checker?.paramTypes?.get(node)?.let(::show))
+                    is ClassDecl -> item(node.name, if (node.isInterface) 8 else 7)
+                    is DataDecl -> item(node.name, 22)
+                    is EnumDecl -> item(node.name, 13)
+                    is EnumVariantDecl -> item(node.name, 20)
+                    is NamePattern -> if (!node.name[0].isUpperCase()) item(node.name, 6)
+                    is ForStmt -> node.names.forEach { item(it, 6) }
+                    else -> {}
+                }
+            }
+            for (s in a.program.orEmpty()) if (s is ImportStmt) (s.names?.map { it.first } ?: listOf(s.path.last())).forEach { item(it, 9) }
+        }
+        a?.checker?.builtinFunctions()?.forEach { sig -> item(sig.name, 3, signature(sig.name, sig)) }
+        for ((name, _) in STDLIB_CONSTANTS) item(name, 21)
+        item("println", 3)
+        item("print", 3)
+        return items.values.toList()
+    }
+
+    /** The type of a variable called [name] near [line], from the last time the file checked without errors. */
+    private fun typeOfName(a: Analysis, name: String, line: Int): Type? {
+        val c = a.checker ?: return null
+        if (name == "this") return null
+        val candidates = a.all.mapNotNull { node ->
+            when {
+                node is Variable && node.name == name -> c.exprTypes[node]?.let { node.pos to it }
+                node is LetStmt && node.name == name -> c.letTypes[node]?.let { node.pos to it }
+                node is Param && node.name == name -> c.paramTypes[node]?.let { node.pos to it }
+                else -> null
+            }
+        }
+        // The closest one above the cursor, else the first
+        return (candidates.filter { it.first.line <= line }.maxByOrNull { it.first.line } ?: candidates.firstOrNull())?.second
+    }
+
+    private fun symbols(params: Map<String, Any?>): Any {
+        val (uri, _) = where(params + ("position" to mapOf("line" to 0, "character" to 0)))
+        val a = analyses[uri]?.takeIf { it.program != null } ?: lastGood[uri] ?: return emptyList<Any>()
+        val result = mutableListOf<Map<String, Any?>>()
+        fun symbol(name: String, kind: Int, pos: Pos, container: String? = null) {
+            val line = pos.line - 1
+            val col = pos.col - 1
+            result += mapOf("name" to name, "kind" to kind, "containerName" to container,
+                "location" to mapOf("uri" to uri, "range" to range(line, col, line, col + name.length)))
+        }
+        for (s in a.program.orEmpty()) {
+            when (s) {
+                is FnDecl -> symbol(s.name, 12, s.pos)
+                is LetStmt -> symbol(s.name, if (s.mutable) 13 else 14, s.pos)
+                is DataDecl -> symbol(s.name, 23, s.pos)
+                is EnumDecl -> {
+                    symbol(s.name, 10, s.pos)
+                    s.variants.forEach { symbol(it.name, 22, it.pos, s.name) }
+                }
+                is ClassDecl -> {
+                    symbol(s.name, if (s.isInterface) 11 else 5, s.pos)
+                    for (cp in s.params) if (cp.property) symbol(cp.param.name, 7, cp.param.pos, s.name)
+                    for (m in s.members) {
+                        when (m) {
+                            is FnDecl -> symbol(m.name, 6, m.pos, s.name)
+                            is LetStmt -> symbol(m.name, 7, m.pos, s.name)
+                            else -> {}
+                        }
+                    }
+                }
+                is TestDecl -> symbol("test \"${s.name}\"", 24, s.pos)
+                else -> {}
+            }
+        }
+        return result
+    }
+}
