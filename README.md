@@ -47,7 +47,8 @@ build/install/zyn/bin/zyn test examples/tour.zyn
 
 `zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
 right away. `zyn lsp` is a language server for editors (errors as you type, hover, go to definition, completion);
-[editors/vscode](editors/vscode) uses it in VS Code, along with syntax highlighting. Imports are found next to the file you run.
+[editors/vscode](editors/vscode) uses it in VS Code, along with syntax highlighting, and
+[editors/intellij](editors/intellij) explains how to set up IntelliJ IDEA with both. Imports are found next to the file you run.
 
 ### Compiling
 
@@ -121,6 +122,7 @@ Run Zyn's own tests with `./gradlew test`. They run every test program on all th
 | `src/main/kotlin/zyn/Main.kt` | The `zyn` command-line tool, and the test runner |
 | `src/main/kotlin/zyn/LanguageServer.kt` | `zyn lsp`, the language server for editors |
 | `editors/vscode/` | The VS Code extension: highlighting, and the language server (see its README to install it) |
+| `editors/intellij/` | IntelliJ IDEA setup: the same highlighting, and the language server through LSP4IJ |
 
 - [DESIGN.md](DESIGN.md): the language design and roadmap
 - [examples/tour.zyn](examples/tour.zyn): a tour of every planned feature
