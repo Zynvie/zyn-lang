@@ -75,6 +75,12 @@ class Compiler(private val checker: Checker, private val file: String) {
 
     /** Classes made for lambdas and function values, besides the main class. */
     private val extraClasses = mutableMapOf<String, ByteArray>()
+
+    /** Data types and variants → the static field holding their shape. */
+    private val shapeFields = java.util.IdentityHashMap<Any, String>()
+    private val shapeDecls = mutableListOf<Triple<String, Any, List<String>>>() // field, info, field names
+    /** The declared fields of each data type / variant, for default values. */
+    private val recordParams = java.util.IdentityHashMap<Any, List<Param>>()
     private var lambdaCount = 0
     private val fnRefClasses = mutableMapOf<String, String>()
 
@@ -101,13 +107,21 @@ class Compiler(private val checker: Checker, private val file: String) {
                     globals[stmt.name] = type
                     cw.visitField(ACC_PUBLIC or ACC_STATIC, stmt.name, type.desc, null, null).visitEnd()
                 }
-                is DataDecl, is EnumDecl -> notYet("data types and enums", "C4", stmt.pos)
+                is DataDecl -> {
+                    val info = checker.dataInfo(stmt.name)!!
+                    addShape("shape\$${stmt.name}", info, stmt.fields)
+                }
+                is EnumDecl -> {
+                    val info = checker.enumInfo(stmt.name)!!
+                    for ((v, decl) in info.variants.zip(stmt.variants)) addShape("shape\$${stmt.name}\$${v.name}", v, decl.fields ?: emptyList())
+                }
                 is ClassDecl -> notYet("classes", "C5", stmt.pos)
                 is ImportStmt -> notYet("imports", "C6", stmt.pos)
                 else -> {}
             }
         }
         for (fn in functions.values) compileFunction(fn)
+        compileShapes()
         compileRun(program)
         compileMain()
         cw.visitEnd()
@@ -128,6 +142,7 @@ class Compiler(private val checker: Checker, private val file: String) {
         else -> when {
             n is NullableType || n is VarType || n is ParamType || n == Types.ANY || n is FnType -> JType.OBJECT
             n is SimpleType && n.name in setOf("List", "MutableList", "Map", "MutableMap", "Range", "Iterable") -> JType.OBJECT
+            n is SimpleType && (checker.dataInfo(n.name) != null || checker.enumInfo(n.name) != null) -> JType.OBJECT
             else -> notYet("values of type ${show(n)}", milestoneFor(n), pos)
         }
     }
@@ -186,6 +201,48 @@ class Compiler(private val checker: Checker, private val file: String) {
         mv.visitMaxs(0, 0)
         mv.visitEnd()
     }
+
+    private fun addShape(field: String, info: Any, params: List<Param>) {
+        shapeFields[info] = field
+        recordParams[info] = params
+        shapeDecls += Triple(field, info, params.map { it.name })
+        cw.visitField(ACC_PUBLIC or ACC_STATIC or ACC_FINAL, field, "Lzyn/runtime/RecordShape;", null, null).visitEnd()
+    }
+
+    /** Creates the shapes when the class loads: static RecordShape shape$User = new RecordShape(...) */
+    private fun compileShapes() {
+        if (shapeDecls.isEmpty()) return
+        val mv = cw.visitMethod(ACC_STATIC, "<clinit>", "()V", null, null)
+        mv.visitCode()
+        for ((field, info, fields) in shapeDecls) {
+            val (typeName, name, isVariant) = when (info) {
+                is VariantInfo -> Triple(info.enum.name, info.name, true)
+                is DataInfo -> Triple(info.name, info.name, false)
+                else -> error("shape")
+            }
+            mv.visitTypeInsn(NEW, "zyn/runtime/RecordShape")
+            mv.visitInsn(DUP)
+            mv.visitLdcInsn(typeName)
+            mv.visitLdcInsn(name)
+            mv.visitLdcInsn(fields.size)
+            mv.visitTypeInsn(ANEWARRAY, "java/lang/String")
+            for ((i, f) in fields.withIndex()) {
+                mv.visitInsn(DUP)
+                mv.visitLdcInsn(i)
+                mv.visitLdcInsn(f)
+                mv.visitInsn(AASTORE)
+            }
+            mv.visitInsn(if (isVariant) ICONST_1 else ICONST_0)
+            mv.visitMethodInsn(INVOKESPECIAL, "zyn/runtime/RecordShape", "<init>", "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Z)V", false)
+            mv.visitFieldInsn(PUTSTATIC, className, field, "Lzyn/runtime/RecordShape;")
+        }
+        mv.visitInsn(Opcodes.RETURN)
+        mv.visitMaxs(0, 0)
+        mv.visitEnd()
+    }
+
+    private fun shapeField(info: Any, pos: Pos): String =
+        shapeFields[info] ?: notYet("this type here (it's from the prelude or another file)", "C6", pos)
 
     private fun functionTypeOf(fn: FnDecl): FnType {
         val sig = checker.fnSigs.getValue(fn)
@@ -518,7 +575,7 @@ class Compiler(private val checker: Checker, private val file: String) {
                 is BreakStmt -> mv.visitJumpInsn(GOTO, loops.last().breakLabel)
                 is ContinueStmt -> mv.visitJumpInsn(GOTO, loops.last().continueLabel)
                 is FnDecl -> {} // handled by statements()
-                is TestDecl -> {}
+                is TestDecl, is DataDecl, is EnumDecl -> {} // types are set up when the class loads
                 else -> notYet("this statement", "a later milestone", s.pos)
             }
         }
@@ -737,7 +794,212 @@ class Compiler(private val checker: Checker, private val file: String) {
             return want
         }
 
-        private fun exprRaw(e: Expr): JType = when (e) {
+        private fun exprRaw(e: Expr): JType {
+            checker.variantRefs[e]?.let { v -> return newRecord(v, emptyList(), e.pos) }
+            return exprRaw2(e)
+        }
+
+        /** Pushes a new Record of [info]'s shape, with values from [push] (each pushes one boxed value). */
+        private fun newRecord(info: Any, values: List<() -> Unit>, pos: Pos): JType {
+            mv.visitTypeInsn(NEW, "zyn/runtime/Record")
+            mv.visitInsn(DUP)
+            mv.visitFieldInsn(GETSTATIC, className, shapeField(info, pos), "Lzyn/runtime/RecordShape;")
+            pushInt(values.size)
+            mv.visitTypeInsn(ANEWARRAY, "java/lang/Object")
+            for ((i, push) in values.withIndex()) {
+                mv.visitInsn(DUP)
+                pushInt(i)
+                push()
+                mv.visitInsn(AASTORE)
+            }
+            mv.visitMethodInsn(INVOKESPECIAL, "zyn/runtime/Record", "<init>", "(Lzyn/runtime/RecordShape;[Ljava/lang/Object;)V", false)
+            return JType.OBJECT
+        }
+
+        /** User("Ada", age = 36), Circle(2.0): arguments run in order, then go into the record in field order. */
+        private fun constructorCall(e: Call, info: Any): JType {
+            val sig = checker.callSigs.getValue(e)
+            val params = recordParams.getValue(info)
+            val slots = arrayOfNulls<Int>(sig.params.size)
+            for ((i, a) in e.args.withIndex()) {
+                coerce(expr(a), JType.OBJECT, a.pos)
+                slots[i] = declare(null, JType.OBJECT).also { store(it, JType.OBJECT) }
+            }
+            for ((n, a) in e.named) {
+                val i = sig.params.indexOfFirst { it.name == n }
+                coerce(expr(a), JType.OBJECT, a.pos)
+                slots[i] = declare(null, JType.OBJECT).also { store(it, JType.OBJECT) }
+            }
+            return newRecord(info, sig.params.indices.map { i ->
+                { slots[i]?.let { load(it, JType.OBJECT) } ?: coerce(expr(params[i].default!!), JType.OBJECT, e.pos) }
+            }, e.pos)
+        }
+
+        /** user.copy(age = 37): values not given are taken from the original. */
+        private fun copyCall(e: Call, receiver: Expr, info: DataInfo): JType {
+            val names = info.fields.map { it.first }
+            val original = declare(null, JType.OBJECT)
+            expr(receiver)
+            store(original, JType.OBJECT)
+            val slots = arrayOfNulls<Int>(names.size)
+            for ((i, a) in e.args.withIndex()) {
+                coerce(expr(a), JType.OBJECT, a.pos)
+                slots[i] = declare(null, JType.OBJECT).also { store(it, JType.OBJECT) }
+            }
+            for ((n, a) in e.named) {
+                coerce(expr(a), JType.OBJECT, a.pos)
+                slots[names.indexOf(n)] = declare(null, JType.OBJECT).also { store(it, JType.OBJECT) }
+            }
+            return newRecord(info, names.indices.map { i ->
+                {
+                    val slot = slots[i]
+                    if (slot != null) {
+                        load(slot, JType.OBJECT)
+                    } else {
+                        load(original, JType.OBJECT)
+                        recordField(i)
+                    }
+                }
+            }, e.pos)
+        }
+
+        /** Replaces the Record on the stack with its field number [i] (as an object). */
+        private fun recordField(i: Int) {
+            mv.visitTypeInsn(CHECKCAST, "zyn/runtime/Record")
+            mv.visitFieldInsn(GETFIELD, "zyn/runtime/Record", "values", "[Ljava/lang/Object;")
+            pushInt(i)
+            mv.visitInsn(AALOAD)
+        }
+
+        // ---- match ----
+
+        private fun matchExpr(e: MatchExpr): JType {
+            val result = returnType(typeOf(e), e.pos)
+            val end = Label()
+            scoped {
+                val subject = e.subject
+                var subjectSlot = -1
+                var subjectType = JType.OBJECT
+                if (subject != null) {
+                    subjectType = valueType(typeOf(subject), subject.pos)
+                    expr(subject)
+                    subjectSlot = declare(null, subjectType)
+                    store(subjectSlot, subjectType)
+                }
+                for (arm in e.arms) {
+                    val next = Label()
+                    scoped {
+                        when {
+                            subject != null -> pattern(arm.pattern!!, subjectSlot, subjectType, next)
+                            arm.condition != null -> condition(arm.condition, next)
+                            else -> {} // `_` in a match without a subject
+                        }
+                        arm.guard?.let { condition(it, next) }
+                        blockValue(arm.body, result)
+                        mv.visitJumpInsn(GOTO, end)
+                    }
+                    mv.visitLabel(next)
+                }
+                // The type checker makes sure some branch matches; this is just in case
+                throwError("No branch of 'match' matched")
+            }
+            mv.visitLabel(end)
+            return result
+        }
+
+        /** Tests the value in [slot] against [p], binding names; jumps to [fail] if it doesn't match. */
+        private fun pattern(p: Pattern, slot: Int, type: JType, fail: Label) {
+            fun loadBoxed() {
+                load(slot, type)
+                coerce(type, JType.OBJECT, p.pos)
+            }
+            fun pushConstant(v: Any) {
+                when (v) {
+                    is Long -> { pushLong(v); box(JType.LONG) }
+                    is Double -> { mv.visitLdcInsn(v); box(JType.DOUBLE) }
+                    is Boolean -> { mv.visitInsn(if (v) ICONST_1 else ICONST_0); box(JType.BOOL) }
+                    is Char -> { pushInt(v.code); box(JType.CHAR) }
+                    else -> mv.visitLdcInsn(v) // String
+                }
+            }
+            fun shapeTest(info: Any) {
+                loadBoxed()
+                mv.visitFieldInsn(GETSTATIC, className, shapeField(info, p.pos), "Lzyn/runtime/RecordShape;")
+                mv.visitMethodInsn(INVOKESTATIC, RT, "hasShape", "(Ljava/lang/Object;Lzyn/runtime/RecordShape;)Z", false)
+                mv.visitJumpInsn(IFEQ, fail)
+            }
+            when (p) {
+                is WildcardPattern -> {}
+                is LiteralPattern -> {
+                    loadBoxed()
+                    if (p.value == ZynNull) {
+                        mv.visitJumpInsn(IFNONNULL, fail)
+                    } else {
+                        pushConstant(p.value)
+                        mv.visitMethodInsn(INVOKESTATIC, RT, "eq", "(Ljava/lang/Object;Ljava/lang/Object;)Z", false)
+                        mv.visitJumpInsn(IFEQ, fail)
+                    }
+                }
+                is RangePattern -> {
+                    loadBoxed()
+                    pushConstant(p.start)
+                    pushConstant(p.end)
+                    mv.visitInsn(if (p.inclusive) ICONST_1 else ICONST_0)
+                    mv.visitMethodInsn(INVOKESTATIC, RT, "inRange", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Z)Z", false)
+                    mv.visitJumpInsn(IFEQ, fail)
+                }
+                is NamePattern -> {
+                    if (!p.name[0].isUpperCase()) {
+                        // Binds the value; after a `null` branch its type may be the non-null one
+                        val t = valueType(checker.patternTypes.getValue(p), p.pos)
+                        load(slot, type)
+                        coerce(type, t, p.pos)
+                        store(declare(p.name, t), t)
+                    } else when (val target = checker.patternTargets[p]) {
+                        is VariantInfo, is DataInfo -> shapeTest(target)
+                        else -> { // a constant like PI
+                            loadBoxed()
+                            coerce(loadVariable(p.name, p.pos), JType.OBJECT, p.pos)
+                            mv.visitMethodInsn(INVOKESTATIC, RT, "eq", "(Ljava/lang/Object;Ljava/lang/Object;)Z", false)
+                            mv.visitJumpInsn(IFEQ, fail)
+                        }
+                    }
+                }
+                is ConstructorPattern -> {
+                    val target = checker.patternTargets.getValue(p)
+                    shapeTest(target)
+                    val args = p.args ?: return
+                    for ((i, sub) in args.withIndex()) {
+                        if (sub is WildcardPattern) continue
+                        loadBoxed()
+                        recordField(i)
+                        val fieldSlot = declare(null, JType.OBJECT)
+                        store(fieldSlot, JType.OBJECT)
+                        pattern(sub, fieldSlot, JType.OBJECT, fail)
+                    }
+                }
+            }
+        }
+
+        /** `value is T` */
+        private fun isCheck(e: IsExpr): JType {
+            coerce(expr(e.value), JType.OBJECT, e.pos)
+            when (val target = checker.patternTargets.getValue(e.target)) {
+                is VariantInfo -> {
+                    mv.visitFieldInsn(GETSTATIC, className, shapeField(target, e.pos), "Lzyn/runtime/RecordShape;")
+                    mv.visitMethodInsn(INVOKESTATIC, RT, "hasShape", "(Ljava/lang/Object;Lzyn/runtime/RecordShape;)Z", false)
+                }
+                else -> {
+                    val t = target as Type
+                    mv.visitLdcInsn((norm(nonNull(t)) as SimpleType).name)
+                    mv.visitInsn(if (isNullable(t)) ICONST_1 else ICONST_0)
+                    mv.visitMethodInsn(INVOKESTATIC, RT, "isType", "(Ljava/lang/Object;Ljava/lang/String;Z)Z", false)
+                }
+            }
+            return JType.BOOL
+        }
+
+        private fun exprRaw2(e: Expr): JType = when (e) {
             is IntLit -> { pushLong(e.value); JType.LONG }
             is FloatLit -> { mv.visitLdcInsn(e.value); JType.DOUBLE }
             is BoolLit -> { mv.visitInsn(if (e.value) ICONST_1 else ICONST_0); JType.BOOL }
@@ -784,8 +1046,8 @@ class Compiler(private val checker: Checker, private val file: String) {
                 val names = e.params?.map { it.name } ?: if (type.params.size == 1) listOf("it") else emptyList()
                 closure("<lambda>", names, type, e.body, null, e.pos)
             }
-            is MatchExpr -> notYet("match", "C4", e.pos)
-            is IsExpr -> notYet("'is'", "C4", e.pos)
+            is MatchExpr -> matchExpr(e)
+            is IsExpr -> isCheck(e)
             else -> notYet("this expression", "a later milestone", e.pos)
         }
 
@@ -825,6 +1087,22 @@ class Compiler(private val checker: Checker, private val file: String) {
 
         /** obj.name, or obj?.name: null when obj is null. */
         private fun get(e: Get): JType {
+            // Color.entries
+            if (e.name == "entries" && e.obj is Variable) {
+                checker.enumInfo((e.obj as Variable).name)?.let { info ->
+                    val units = info.variants.filter { it.fields == null }
+                    pushInt(units.size)
+                    mv.visitTypeInsn(ANEWARRAY, "java/lang/Object")
+                    for ((i, v) in units.withIndex()) {
+                        mv.visitInsn(DUP)
+                        pushInt(i)
+                        newRecord(v, emptyList(), e.pos)
+                        mv.visitInsn(AASTORE)
+                    }
+                    mv.visitMethodInsn(INVOKESTATIC, RT, "list", "([Ljava/lang/Object;)Ljava/util/List;", false)
+                    return JType.OBJECT
+                }
+            }
             val objType = nonNull(typeOf(e.obj))
             if (!e.safe) {
                 expr(e.obj)
@@ -849,6 +1127,10 @@ class Compiler(private val checker: Checker, private val file: String) {
             fun rt(method: String, desc: String, result: JType): JType {
                 mv.visitMethodInsn(INVOKESTATIC, RT, method, desc, false)
                 return result
+            }
+            checker.dataInfo(t.name)?.let { info ->
+                recordField(info.fields.indexOfFirst { it.first == name })
+                return JType.OBJECT
             }
             return when ("${t.name}.$name") {
                 "String.length" -> {
@@ -875,6 +1157,10 @@ class Compiler(private val checker: Checker, private val file: String) {
                 mv.visitInsn(DUP)
                 mv.visitMethodInsn(INVOKESPECIAL, refClass, "<init>", "()V", false)
                 return JType.OBJECT
+            }
+            if (name == "PI") {
+                mv.visitLdcInsn(Math.PI)
+                return JType.DOUBLE
             }
             notYet("'$name' here", "a later milestone", pos)
         }
@@ -1151,6 +1437,15 @@ class Compiler(private val checker: Checker, private val file: String) {
         }
 
         private fun call(e: Call): JType {
+            checker.constructorTargets[e]?.let { target ->
+                if (target is ClassInfo) notYet("classes", "C5", e.pos)
+                return constructorCall(e, target)
+            }
+            val callee0 = e.callee
+            if (callee0 is Get && callee0.name == "copy") {
+                val t = norm(nonNull(typeOf(callee0.obj)))
+                if (t is SimpleType) checker.dataInfo(t.name)?.let { return copyCall(e, callee0.obj, it) }
+            }
             val usedSig = checker.callSigs[e]
             val isPrint = e.callee is Variable && (e.callee as Variable).name.let { it == "print" || it == "println" } &&
                 lookupVar((e.callee as Variable).name) == null && (e.callee as Variable).name !in functions

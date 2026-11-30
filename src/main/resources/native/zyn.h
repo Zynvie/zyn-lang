@@ -110,7 +110,7 @@ int zyn_start(void (*run)(void));
  * (Like the JVM's boxed objects, but without allocating for numbers.)
  */
 
-typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, ZYN_STRING, ZYN_LIST, ZYN_MAP, ZYN_RANGE, ZYN_FN, ZYN_CELL } ZynTag;
+typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, ZYN_STRING, ZYN_LIST, ZYN_MAP, ZYN_RANGE, ZYN_FN, ZYN_CELL, ZYN_RECORD } ZynTag;
 
 typedef struct ZynVal {
     uint8_t tag;
@@ -152,6 +152,32 @@ static inline ZynVal zyn_v_list(ZynList* x) { ZynVal v = {.tag = ZYN_LIST}; v.p 
 static inline ZynVal zyn_v_map(ZynMap* x) { ZynVal v = {.tag = ZYN_MAP}; v.p = x; return v; }
 static inline ZynVal zyn_v_range(ZynRange* x) { ZynVal v = {.tag = ZYN_RANGE}; v.p = x; return v; }
 static inline ZynVal zyn_v_cell(ZynVal* x) { ZynVal v = {.tag = ZYN_CELL}; v.p = x; return v; }
+
+/**
+ * The layout of a data type, or of one enum variant: its type's name (Shape), its own name (Circle)
+ * and its fields. Records with the same shape are the same kind of value.
+ */
+typedef struct ZynShape {
+    const char* type_name;
+    const char* name;
+    int64_t nfields;
+    const char* const* fields;
+    bool is_variant;
+} ZynShape;
+
+/** A value of a data type (User("Ada", 36)) or an enum variant (Circle(2.0), Red). Never changes. */
+typedef struct ZynRecord {
+    const ZynShape* shape;
+    ZynVal values[];
+} ZynRecord;
+
+ZynVal zyn_record(const ZynShape* shape, ZynVal* values);
+static inline ZynVal zyn_field(ZynVal record, int64_t i) { return ((ZynRecord*)record.p)->values[i]; }
+bool zyn_has_shape(ZynVal v, const ZynShape* shape);
+/** `value is Int`, `value is User`, ... by Zyn type name. */
+bool zyn_is_type(ZynVal v, const char* type, bool nullable);
+/** For range patterns like 0..<13 or 'a'..'z'. */
+bool zyn_in_range(ZynVal v, ZynVal start, ZynVal end, bool inclusive, int line);
 
 /** Makes a function value. [caps] is copied. */
 ZynVal zyn_closure(ZynVal (*call)(ZynFn*, ZynVal*), const char* name, int64_t ncaps, ZynVal* caps);

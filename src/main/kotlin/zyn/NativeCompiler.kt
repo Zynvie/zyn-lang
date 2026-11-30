@@ -37,6 +37,24 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     private val lambdaPrototypes = StringBuilder()
     private val lambdaBodies = StringBuilder()
     private val fnRefs = mutableMapOf<String, String>()
+
+    /** Data types and variants → the C name of their shape, and their declared fields (for defaults). */
+    private val shapes = java.util.IdentityHashMap<Any, String>()
+    private val recordParams = java.util.IdentityHashMap<Any, List<Param>>()
+    private val shapeText = StringBuilder()
+
+    private fun addShape(cName: String, info: Any, typeName: String, name: String, params: List<Param>, isVariant: Boolean) {
+        shapes[info] = cName
+        recordParams[info] = params
+        val fields = if (params.isEmpty()) "NULL" else {
+            shapeText.appendLine("static const char* const ${cName}_fields[] = {${params.joinToString(", ") { cString(it.name) }}};")
+            "${cName}_fields"
+        }
+        shapeText.appendLine("static const ZynShape $cName = {${cString(typeName)}, ${cString(name)}, ${params.size}, $fields, $isVariant};")
+    }
+
+    private fun shape(info: Any, pos: Pos): String =
+        shapes[info] ?: nativeNotYet("this type here (it's from the prelude or another file)", "N6", pos)
     private val functions = mutableMapOf<String, FnDecl>()
     private var counter = 0
 
@@ -55,7 +73,13 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                     globals[stmt.name] = cType(checker.letTypes.getValue(stmt), stmt.pos)
                     globalTypes[stmt.name] = checker.letTypes.getValue(stmt)
                 }
-                is DataDecl, is EnumDecl -> nativeNotYet("data types and enums", "N4", stmt.pos)
+                is DataDecl -> addShape("zshape_${stmt.name}", checker.dataInfo(stmt.name)!!, stmt.name, stmt.name, stmt.fields, false)
+                is EnumDecl -> {
+                    val info = checker.enumInfo(stmt.name)!!
+                    for ((v, decl) in info.variants.zip(stmt.variants)) {
+                        addShape("zshape_${stmt.name}_${v.name}", v, stmt.name, v.name, decl.fields ?: emptyList(), true)
+                    }
+                }
                 is ClassDecl -> nativeNotYet("classes", "N5", stmt.pos)
                 is ImportStmt -> nativeNotYet("imports", "N6", stmt.pos)
                 else -> {}
@@ -70,6 +94,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         out.appendLine("#include \"zyn.h\"")
         out.appendLine()
         for (lit in literals) out.appendLine("static ZynString* $lit;")
+        out.append(shapeText)
         for ((name, type) in globals) out.appendLine("static $type zg_$name;")
         for (fn in functions.values) out.appendLine(prototype(fn) + ";")
         out.append(lambdaPrototypes)
@@ -97,6 +122,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         else -> when {
             n is NullableType || n is VarType || n is ParamType || n == Types.ANY || n is FnType -> "ZynVal"
             n is SimpleType && n.name in setOf("List", "MutableList", "Map", "MutableMap", "Range", "Iterable") -> "ZynVal"
+            n is SimpleType && (checker.dataInfo(n.name) != null || checker.enumInfo(n.name) != null) -> "ZynVal"
             else -> nativeNotYet("values of type ${show(n)}", milestoneFor(n), pos)
         }
     }
@@ -371,7 +397,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 is BreakStmt -> sb.appendLine("${indent}goto ${loops.last().breakLabel};")
                 is ContinueStmt -> sb.appendLine("${indent}goto ${loops.last().continueLabel};")
                 is FnDecl -> {} // handled by statements()
-                is TestDecl -> {}
+                is TestDecl, is DataDecl, is EnumDecl -> {} // types are set up as C shapes
                 else -> nativeNotYet("this statement", "a later milestone", s.pos)
             }
         }
@@ -506,12 +532,18 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         }
 
         /** C code for [e] and the C type it really has. Most expressions already have the wanted type. */
-        private fun raw(e: Expr): Pair<String, String> = when (e) {
+        private fun raw(e: Expr): Pair<String, String> {
+            checker.variantRefs[e]?.let { v -> return "zyn_record(&${shape(v, e.pos)}, NULL)" to "ZynVal" }
+            return raw2(e)
+        }
+
+        private fun raw2(e: Expr): Pair<String, String> = when (e) {
             is Variable -> {
                 val v = lookupTyped(e.name)
                 when {
                     v != null -> v.c to v.storage
                     e.name in functions -> "zyn_closure(${fnRef(functions.getValue(e.name))}, ${cString(e.name)}, 0, NULL)" to "ZynVal"
+                    e.name == "PI" -> floatLiteral(Math.PI) to "double"
                     else -> throw compileError("Unknown variable '${e.name}'", e.pos)
                 }
             }
@@ -558,8 +590,16 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 val names = e.params?.map { it.name } ?: if (type.params.size == 1) listOf("it") else emptyList()
                 closure("<lambda>", names, type, e.body, null)
             }
-            is MatchExpr -> nativeNotYet("match", "N4", e.pos)
-            is IsExpr -> nativeNotYet("'is'", "N4", e.pos)
+            is MatchExpr -> matchExpr(e)
+            is IsExpr -> {
+                when (val target = checker.patternTargets.getValue(e.target)) {
+                    is VariantInfo -> "zyn_has_shape(${boxed(e.value)}, &${shape(target, e.pos)})"
+                    else -> {
+                        val t = target as Type
+                        "zyn_is_type(${boxed(e.value)}, ${cString((norm(nonNull(t)) as SimpleType).name)}, ${isNullable(t)})"
+                    }
+                }
+            }
             else -> nativeNotYet("this expression", "a later milestone", e.pos)
         }
 
@@ -586,6 +626,12 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
 
         /** obj.name, or obj?.name: null when obj is null. */
         private fun get(e: Get): Pair<String, String> {
+            if (e.name == "entries" && e.obj is Variable) {
+                checker.enumInfo((e.obj as Variable).name)?.let { info ->
+                    val units = info.variants.filter { it.fields == null }.map { "zyn_record(&${shape(it, e.pos)}, NULL)" }
+                    return (if (units.isEmpty()) "zyn_list_lit(0, NULL)" else "zyn_list_lit(${units.size}, (ZynVal[]){${units.joinToString(", ")}})") to "ZynVal"
+                }
+            }
             val objType = nonNull(typeOf(e.obj))
             if (!e.safe) return property(expr(e.obj), objType, e.name, e.pos)
             val o = fresh("o")
@@ -595,6 +641,9 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
 
         private fun property(obj: String, objType: Type, name: String, pos: Pos): Pair<String, String> {
             val t = norm(objType) as? SimpleType ?: nativeNotYet("this member", "N5", pos)
+            checker.dataInfo(t.name)?.let { info ->
+                return "zyn_field($obj, ${info.fields.indexOfFirst { it.first == name }})" to "ZynVal"
+            }
             return when ("${t.name}.$name") {
                 "String.length" -> "zyn_str_length($obj)" to "int64_t"
                 "String.indices" -> "zyn_string_indices($obj)" to "ZynVal"
@@ -734,6 +783,15 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         }
 
         private fun call(e: Call): Pair<String, String> {
+            checker.constructorTargets[e]?.let { target ->
+                if (target is ClassInfo) nativeNotYet("classes", "N5", e.pos)
+                return constructorCall(e, target) to "ZynVal"
+            }
+            val callee0 = e.callee
+            if (callee0 is Get && callee0.name == "copy") {
+                val t = norm(nonNull(typeOf(callee0.obj)))
+                if (t is SimpleType) checker.dataInfo(t.name)?.let { return copyCall(e, callee0.obj, it) to "ZynVal" }
+            }
             val sig = checker.callSigs[e]
             val callee = e.callee
             val isPrint = callee is Variable && callee.name.let { it == "print" || it == "println" } &&
@@ -831,6 +889,118 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         }
 
         fun boxedPublic(e: Expr) = boxed(e)
+
+        /** User("Ada", age = 36), Circle(2.0): arguments run in order, then go into the record in field order. */
+        private fun constructorCall(e: Call, info: Any): String {
+            val sig = checker.callSigs.getValue(e)
+            val params = recordParams.getValue(info)
+            val setup = StringBuilder()
+            val temps = arrayOfNulls<String>(sig.params.size)
+            fun bind(i: Int, a: Expr) {
+                temps[i] = fresh("a").also { setup.append("ZynVal $it = ${boxed(a)}; ") }
+            }
+            e.args.forEachIndexed { i, a -> bind(i, a) }
+            for ((n, a) in e.named) bind(sig.params.indexOfFirst { it.name == n }, a)
+            val values = sig.params.indices.map { i -> temps[i] ?: boxed(params[i].default!!) }
+            val array = if (values.isEmpty()) "NULL" else "(ZynVal[]){${values.joinToString(", ")}}"
+            return "({ ${setup}zyn_record(&${shape(info, e.pos)}, $array); })"
+        }
+
+        /** user.copy(age = 37): values not given are taken from the original. */
+        private fun copyCall(e: Call, receiver: Expr, info: DataInfo): String {
+            val names = info.fields.map { it.first }
+            val original = fresh("orig")
+            val setup = StringBuilder("ZynVal $original = ${expr(receiver)}; ")
+            val temps = arrayOfNulls<String>(names.size)
+            fun bind(i: Int, a: Expr) {
+                temps[i] = fresh("a").also { setup.append("ZynVal $it = ${boxed(a)}; ") }
+            }
+            e.args.forEachIndexed { i, a -> bind(i, a) }
+            for ((n, a) in e.named) bind(names.indexOf(n), a)
+            val values = names.indices.map { i -> temps[i] ?: "zyn_field($original, $i)" }
+            return "({ ${setup}zyn_record(&${shape(info, e.pos)}, (ZynVal[]){${values.joinToString(", ")}}); })"
+        }
+
+        // ---- match ----
+
+        private fun matchExpr(e: MatchExpr): String {
+            val type = typeOf(e)
+            val resultC = cReturn(type, e.pos) // void when used as a statement
+            val result = fresh("m")
+            val done = fresh("done")
+            val sb = StringBuilder("({ ")
+            if (resultC != "void") sb.append("$resultC $result; ")
+            val subject = e.subject
+            val subj = fresh("subj")
+            var subjC = "ZynVal"
+            if (subject != null) {
+                subjC = cType(typeOf(subject), subject.pos)
+                sb.append("$subjC $subj = ${expr(subject)}; ")
+            }
+            for (arm in e.arms) {
+                val next = fresh("next")
+                scoped {
+                    sb.append("{ ")
+                    when {
+                        subject != null -> pattern(arm.pattern!!, subj, subjC, next, sb)
+                        arm.condition != null -> sb.append("if (!(${expr(arm.condition)})) goto $next; ")
+                        else -> {}
+                    }
+                    arm.guard?.let { sb.append("if (!(${expr(it)})) goto $next; ") }
+                    sb.append(blockText(arm.body, if (resultC == "void") null else result, resultC))
+                    sb.append(" goto $done; } $next: ; ")
+                }
+            }
+            sb.append("zyn_error(\"Runtime error\", \"No branch of 'match' matched\", ${e.pos.line}); $done: ; ")
+            if (resultC != "void") sb.append("$result; ")
+            sb.append("})")
+            return sb.toString()
+        }
+
+        /** C code testing [subj] (of C type [subjC]) against [p]: binds names, and jumps to [fail] when it doesn't match. */
+        private fun pattern(p: Pattern, subj: String, subjC: String, fail: String, sb: StringBuilder) {
+            val boxedSubj = adapt(subj, subjC, "ZynVal")
+            fun constant(v: Any): String = when (v) {
+                is Long -> "zyn_v_int(${if (v == Long.MIN_VALUE) "INT64_MIN" else "INT64_C($v)"})"
+                is Double -> "zyn_v_float(${floatLiteral(v)})"
+                is Boolean -> "zyn_v_bool($v)"
+                is Char -> "zyn_v_char(${v.code})"
+                is String -> "zyn_v_str(${literal(v)})"
+                else -> "ZYN_NULLV"
+            }
+            when (p) {
+                is WildcardPattern -> {}
+                is LiteralPattern -> if (p.value == ZynNull) {
+                    sb.append("if (!zyn_is_null($boxedSubj)) goto $fail; ")
+                } else {
+                    sb.append("if (!zyn_eq($boxedSubj, ${constant(p.value)})) goto $fail; ")
+                }
+                is RangePattern ->
+                    sb.append("if (!zyn_in_range($boxedSubj, ${constant(p.start)}, ${constant(p.end)}, ${p.inclusive}, ${p.pos.line})) goto $fail; ")
+                is NamePattern -> if (!p.name[0].isUpperCase()) {
+                    val t = checker.patternTypes.getValue(p)
+                    val c = cType(t, p.pos)
+                    sb.append("$c ${declare(p.name, t)} = ${adapt(subj, subjC, c)}; ")
+                } else when (val target = checker.patternTargets[p]) {
+                    is VariantInfo, is DataInfo -> sb.append("if (!zyn_has_shape($boxedSubj, &${shape(target, p.pos)})) goto $fail; ")
+                    else -> { // a constant like PI
+                        val v = lookupTyped(p.name)!!
+                        sb.append("if (!zyn_eq($boxedSubj, ${adapt(v.c, v.storage, "ZynVal")})) goto $fail; ")
+                    }
+                }
+                is ConstructorPattern -> {
+                    val target = checker.patternTargets.getValue(p)
+                    sb.append("if (!zyn_has_shape($boxedSubj, &${shape(target, p.pos)})) goto $fail; ")
+                    val args = p.args ?: return
+                    for ((i, sub) in args.withIndex()) {
+                        if (sub is WildcardPattern) continue
+                        val field = fresh("fld")
+                        sb.append("ZynVal $field = zyn_field($boxedSubj, $i); ")
+                        pattern(sub, field, "ZynVal", fail, sb)
+                    }
+                }
+            }
+        }
 
         /** The C name of a built-in, like zs_seq_take__i (see zyn_std.h). */
         private fun builtinName(sig: Sig): String {

@@ -108,7 +108,43 @@ public final class Zyn {
         if (v instanceof java.util.List) return "List";
         if (v instanceof java.util.Map) return "Map";
         if (v instanceof Range) return "Range";
+        if (v instanceof Record r) return r.shape.typeName;
         return v.getClass().getSimpleName();
+    }
+
+    // ---- match and is ----------------------------------------------------------
+
+    /** For range patterns like 0..<13 or 'a'..'z': false (not an error) when the value isn't comparable. */
+    public static boolean inRange(Object v, Object start, Object end, boolean inclusive) {
+        boolean comparable = (v instanceof Number && start instanceof Number) || (v instanceof Character && start instanceof Character);
+        if (!comparable) return false;
+        if (compare(v, start) < 0) return false;
+        int c = compare(v, end);
+        return inclusive ? c <= 0 : c < 0;
+    }
+
+    /** `value is Int`, `value is String?`, `value is User`, ... by Zyn type name. */
+    public static boolean isType(Object v, String type, boolean nullable) {
+        if (v == null) return nullable;
+        return switch (type) {
+            case "Any" -> true;
+            case "Int" -> v instanceof Long;
+            case "Float" -> v instanceof Double;
+            case "Bool" -> v instanceof Boolean;
+            case "Char" -> v instanceof Character;
+            case "String" -> v instanceof String;
+            case "Unit" -> v == Unit.INSTANCE;
+            case "List" -> v instanceof java.util.List;
+            case "MutableList" -> v instanceof java.util.ArrayList;
+            case "Map" -> v instanceof java.util.Map;
+            case "MutableMap" -> v instanceof java.util.LinkedHashMap;
+            case "Range" -> v instanceof Range;
+            default -> v instanceof Record r && r.shape.typeName.equals(type);
+        };
+    }
+
+    public static boolean hasShape(Object v, RecordShape shape) {
+        return v instanceof Record r && r.shape == shape;
     }
 
     // ---- Creating collections and ranges --------------------------------------

@@ -192,6 +192,46 @@ ZynVal zyn_closure(ZynVal (*call)(ZynFn*, ZynVal*), const char* name, int64_t nc
     return v;
 }
 
+ZynVal zyn_record(const ZynShape* shape, ZynVal* values) {
+    ZynRecord* r = zyn_alloc(sizeof(ZynRecord) + sizeof(ZynVal) * (size_t)shape->nfields);
+    r->shape = shape;
+    if (shape->nfields > 0) memcpy(r->values, values, sizeof(ZynVal) * (size_t)shape->nfields);
+    ZynVal v = {.tag = ZYN_RECORD};
+    v.p = r;
+    return v;
+}
+
+bool zyn_has_shape(ZynVal v, const ZynShape* shape) {
+    return v.tag == ZYN_RECORD && ((ZynRecord*)v.p)->shape == shape;
+}
+
+bool zyn_is_type(ZynVal v, const char* type, bool nullable) {
+    if (v.tag == ZYN_NULL) return nullable;
+    if (strcmp(type, "Any") == 0) return true;
+    switch (v.tag) {
+        case ZYN_INT: return strcmp(type, "Int") == 0;
+        case ZYN_FLOAT: return strcmp(type, "Float") == 0;
+        case ZYN_BOOL: return strcmp(type, "Bool") == 0;
+        case ZYN_CHAR: return strcmp(type, "Char") == 0;
+        case ZYN_STRING: return strcmp(type, "String") == 0;
+        case ZYN_UNIT: return strcmp(type, "Unit") == 0;
+        case ZYN_LIST: return strcmp(type, "List") == 0 || strcmp(type, "MutableList") == 0;
+        case ZYN_MAP: return strcmp(type, "Map") == 0 || strcmp(type, "MutableMap") == 0;
+        case ZYN_RANGE: return strcmp(type, "Range") == 0;
+        case ZYN_RECORD: return strcmp(((ZynRecord*)v.p)->shape->type_name, type) == 0;
+        default: return false;
+    }
+}
+
+bool zyn_in_range(ZynVal v, ZynVal start, ZynVal end, bool inclusive, int line) {
+    bool numbers = (v.tag == ZYN_INT || v.tag == ZYN_FLOAT) && (start.tag == ZYN_INT || start.tag == ZYN_FLOAT);
+    bool chars = v.tag == ZYN_CHAR && start.tag == ZYN_CHAR;
+    if (!numbers && !chars) return false;
+    if (zyn_compare(v, start, line) < 0) return false;
+    int c = zyn_compare(v, end, line);
+    return inclusive ? c <= 0 : c < 0;
+}
+
 ZynVal zyn_call(ZynVal f, ZynVal* args, int line) {
     zyn_enter(line);
     ZynFn* fn = f.p;
@@ -338,6 +378,13 @@ static bool key_eq(ZynVal a, ZynVal b) {
             return x->first == y->first && x->last == y->last && x->step == y->step;
         }
         case ZYN_FN: case ZYN_CELL: return a.p == b.p;
+        case ZYN_RECORD: {
+            ZynRecord* x = a.p;
+            ZynRecord* y = b.p;
+            if (x->shape != y->shape) return false;
+            for (int64_t i = 0; i < x->shape->nfields; i++) if (!key_eq(x->values[i], y->values[i])) return false;
+            return true;
+        }
     }
     return false;
 }
@@ -379,6 +426,12 @@ static uint64_t hash_val(ZynVal v) {
             ZynRange* r = v.p;
             return mix((uint64_t)r->first * 31 + (uint64_t)r->last * 7 + (uint64_t)r->step);
         }
+        case ZYN_RECORD: {
+            ZynRecord* r = v.p;
+            uint64_t h = (uint64_t)(uintptr_t)r->shape;
+            for (int64_t i = 0; i < r->shape->nfields; i++) h = h * 31 + hash_val(r->values[i]);
+            return mix(h);
+        }
         default: return (uint64_t)v.tag;
     }
 }
@@ -397,6 +450,7 @@ const char* zyn_type_name(ZynVal v) {
         case ZYN_RANGE: return "Range";
         case ZYN_FN: return "Function";
         case ZYN_CELL: return "Cell";
+        case ZYN_RECORD: return ((ZynRecord*)v.p)->shape->type_name;
     }
     return "?";
 }
@@ -478,6 +532,25 @@ static void add_val(ZynBuilder* sb, ZynVal v) {
             return;
         }
         case ZYN_CELL: zyn_sb_add_bytes(sb, "<cell>", 6); return;
+        case ZYN_RECORD: {
+            /* User(name=Ada, age=36), Red, or Ok(42) for Results: like the interpreter */
+            ZynRecord* r = v.p;
+            const ZynShape* s = r->shape;
+            zyn_sb_add_bytes(sb, s->name, (int64_t)strlen(s->name));
+            if (s->nfields == 0 && s->is_variant) return;
+            zyn_sb_add_bytes(sb, "(", 1);
+            bool plain = strcmp(s->type_name, "Result") == 0 && s->nfields == 1;
+            for (int64_t i = 0; i < s->nfields; i++) {
+                if (i > 0) zyn_sb_add_bytes(sb, ", ", 2);
+                if (!plain) {
+                    zyn_sb_add_bytes(sb, s->fields[i], (int64_t)strlen(s->fields[i]));
+                    zyn_sb_add_bytes(sb, "=", 1);
+                }
+                add_val(sb, r->values[i]);
+            }
+            zyn_sb_add_bytes(sb, ")", 1);
+            return;
+        }
     }
 }
 

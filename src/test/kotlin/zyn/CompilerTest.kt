@@ -534,6 +534,188 @@ class CompilerTest {
         """)
     }
 
+    // ---- Milestone 4: data types, enums, match ----
+
+    @Test
+    fun `data types`() {
+        same("""
+            data User(name: String, age: Int, admin: Bool = false)
+            let ada = User("Ada", 36)
+            println(ada)
+            println(ada.name)
+            println(ada.age + 1)
+            let older = ada.copy(age = 37)
+            println(older)
+            println(ada == User("Ada", 36))
+            println(ada == older)
+            println(User(name = "Grace", age = 85, admin = true))
+            data Point(x: Int, y: Int)
+            let seen = mutableMapOf()
+            seen[Point(1, 2)] = "home"
+            println(seen[Point(1, 2)])
+            println([Point(1, 1), Point(1, 1)].distinct())
+            data Box<T>(value: T)
+            let b = Box(42)
+            let n: Int = b.value
+            println(n + 1)
+            println(Box("hi"))
+        """)
+    }
+
+    @Test
+    fun `enums`() {
+        same("""
+            enum Color { Red, Green, Blue }
+            let c = Green
+            println(c)
+            println(c == Color.Green)
+            println(c == Red)
+            println(Color.entries)
+            enum Shape {
+                Circle(radius: Float)
+                Rect(width: Float, height: Float)
+                Empty
+            }
+            let shapes = [Circle(1.0), Rect(2.0, 3.0), Shape.Empty, Shape.Circle(2.0)]
+            println(shapes)
+        """)
+    }
+
+    @Test
+    fun `match`() {
+        same("""
+            enum Shape {
+                Circle(radius: Float)
+                Rect(width: Float, height: Float)
+                Empty
+            }
+            fn area(s: Shape): Float = match s {
+                Circle(r) -> 3.0 * r * r
+                Rect(w, h) -> w * h
+                Empty -> 0.0
+            }
+            fn describe(s: Shape): String = match s {
+                Rect(w, h) if w == h -> "a square"
+                Rect -> "a rectangle"
+                Circle(r) if r > 10 -> "a big circle"
+                Circle -> "a circle"
+                Shape.Empty -> "nothing"
+            }
+            for s in [Circle(1.0), Rect(2.0, 2.0), Rect(2.0, 3.0), Circle(20.0), Empty] {
+                println("{describe(s)}: {area(s)}")
+            }
+            fn group(age: Int): String = match age {
+                0..<13 -> "child"
+                13..<20 -> "teen"
+                _ -> "adult"
+            }
+            println([5, 15, 50].map { group(it) })
+            fn kind(c: Char): String = match c {
+                'a'..'z' -> "lower"
+                'A'..'Z' -> "upper"
+                _ -> "other"
+            }
+            println("aZ1".toList().map { kind(it) })
+            fn sign(x: Int): String = match {
+                x > 0 -> "positive"
+                x < 0 -> "negative"
+                _ -> "zero"
+            }
+            println([3, -3, 0].map { sign(it) })
+            fn name(n: String?): String = match n {
+                null -> "nobody"
+                s -> "{s} ({s.length})"
+            }
+            println(name(null))
+            println(name("Ada"))
+            fn label(x: Int): String = match x {
+                0 -> "zero"
+                -1 -> "minus one"
+                n if n % 2 == 0 -> "even {n}"
+                n -> "odd {n}"
+            }
+            println([0, -1, 4, 7].map { label(it) })
+            println(match "hi" { "hi" -> 1, _ -> 2 })
+            match true {
+                true -> println("yes")
+                false -> println("no")
+            }
+        """)
+    }
+
+    @Test
+    fun `nested patterns`() {
+        same("""
+            data User(name: String, age: Int)
+            enum Event {
+                Login(user: User)
+                Logout
+            }
+            fn describe(e: Event): String = match e {
+                Login(User(name, 0..<18)) -> "{name} (minor) logged in"
+                Login(User(name, _)) -> "{name} logged in"
+                Logout -> "someone logged out"
+            }
+            println(describe(Login(User("Tim", 12))))
+            println(describe(Login(User("Ada", 36))))
+            println(describe(Logout))
+            enum Tree {
+                Leaf(value: Int)
+                Node(left: Tree, right: Tree)
+            }
+            fn sum(t: Tree): Int = match t {
+                Leaf(v) -> v
+                Node(l, r) -> sum(l) + sum(r)
+            }
+            println(sum(Node(Leaf(1), Node(Leaf(2), Leaf(3)))))
+        """)
+    }
+
+    @Test
+    fun `match with statements in branches`() {
+        same("""
+            enum Command {
+                Move(dx: Int, dy: Int)
+                Say(text: String)
+                Quit
+            }
+            var x = 0
+            for cmd in [Move(2, 3), Say("hello"), Move(-1, 4), Quit, Say("never")] {
+                match cmd {
+                    Move(dx, dy) -> {
+                        x += dx
+                        println("moved by {dx}, {dy}")
+                    }
+                    Say(text) -> println("says {text}")
+                    Quit -> break
+                }
+            }
+            println(x)
+        """)
+    }
+
+    @Test
+    fun `is`() {
+        same("""
+            enum Result2 { Good(value: Int), Bad(message: String) }
+            let r = Bad("no")
+            println(r is Bad)
+            println(r is Result2.Good)
+            let x: Any = "text"
+            println(x is String)
+            println(x is Int)
+            let n: Int? = null
+            println(n is Int)
+            println(n is Int?)
+            fn len(v: Any): Int {
+                if v is String { return v.length }
+                return -1
+            }
+            println(len("four"))
+            println(len(4))
+        """)
+    }
+
     @Test
     fun `the runtime has every built-in the compiler can call`() {
         val checker = Checker()
@@ -657,14 +839,14 @@ class CompilerTest {
 
     @Test
     fun `unsupported features say so`() {
-        val c = compiled("data P(x: Int)\nprintln(P(1))")
+        val c = compiled("class A\nprintln(A())")
         assertEquals(65, c.code)
-        assertContains(c.err, "yet (coming in C4)")
+        assertContains(c.err, "yet (coming in C5)")
     }
 
     @Test
     fun `examples that the compiler supports`() {
-        for (name in listOf("m1-calculator.zyn", "hello.zyn", "m2-control-flow.zyn", "m3-functions.zyn", "m4-collections.zyn")) {
+        for (name in listOf("m1-calculator.zyn", "hello.zyn", "m2-control-flow.zyn", "m3-functions.zyn", "m4-collections.zyn", "m5-data-types.zyn")) {
             same(File("examples/$name").readText())
         }
     }

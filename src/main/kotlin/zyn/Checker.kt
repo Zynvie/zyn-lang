@@ -1005,6 +1005,18 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     /** For each call, the signature it uses (which overload, for built-ins). */
     val callSigs = java.util.IdentityHashMap<Call, Sig>()
 
+    /** What a constructor call makes: a DataInfo or VariantInfo. */
+    val constructorTargets = java.util.IdentityHashMap<Call, Any>()
+
+    /** Expressions that name a variant without fields, like `Red` or `Color.Red`. */
+    val variantRefs = java.util.IdentityHashMap<Expr, VariantInfo>()
+
+    /** The type of the value each pattern is matched against. */
+    val patternTypes = java.util.IdentityHashMap<Pattern, Type>()
+
+    /** What a pattern or `is` names: a VariantInfo, DataInfo, or (for `is`) a Type. Constants (PI) map to their Type. */
+    val patternTargets = java.util.IdentityHashMap<Any, Any>()
+
     /** The built-in signatures, so the compiler knows which calls go to the runtime library. */
     val builtinSigSet: MutableSet<Sig> = java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
 
@@ -1413,7 +1425,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
         is FnSym -> instantiateAsValue(sigOf(sym))
         is ConstructorSym -> instantiateAsValue(sym.sig)
-        is UnitVariantSym -> variantValueType(sym.variant)
+        is UnitVariantSym -> {
+            variantRefs[expr] = sym.variant
+            variantValueType(sym.variant)
+        }
         is EnumTypeSym -> {
             error("'${expr.name}' is an enum type. Use one of its variants, like ${expr.name}.${sym.info.variants.first().name}", expr.pos)
             ErrorType
@@ -1768,7 +1783,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         // Shape.Circle, Color.entries, geometry.origin
         if (expr.obj is Variable) {
             val sym = scope.lookup(expr.obj.name)
-            if (sym is EnumTypeSym) return enumMember(sym.info, expr.name, expr.pos)
+            if (sym is EnumTypeSym) {
+                sym.info.variants.firstOrNull { it.name == expr.name && it.fields == null }?.let { variantRefs[expr] = it }
+                return enumMember(sym.info, expr.name, expr.pos)
+            }
             if (sym is ModuleSym) {
                 val member = sym.scope.symbols[expr.name] ?: run {
                     error("'${sym.name}' has nothing named '${expr.name}'${didYouMean(expr.name, sym.scope.symbols.keys)}", expr.pos)
@@ -1817,9 +1835,9 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         val isVariant = '.' in target.name || sym is UnitVariantSym || sym is AmbiguousSym ||
             (sym is ConstructorSym && sym.variant != null)
         when {
-            isVariant -> variantFor(target.name, target.pos)
+            isVariant -> variantFor(target.name, target.pos)?.let { patternTargets[target] = it }
             scope.isTypeParam(target.name) -> error("Can't check 'is ${target.name}' for a generic type parameter", target.pos)
-            else -> resolveType(target)
+            else -> patternTargets[target] = resolveType(target)
         }
     }
 
@@ -1900,6 +1918,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                         error("'${v.name}' has no fields, so it isn't called with ( )", call.pos)
                         return variantValueType(v)
                     }
+                    constructorTargets[call] = v
                     return callSig(variantSig(v), null, call)
                 }
             }
@@ -1932,7 +1951,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 }
                 is ExtensionSym -> return callOverloads(callableSigs(callee.name), callee.name, null, call)
                 is FnSym -> return callSig(sigOf(sym), null, call)
-                is ConstructorSym -> return callSig(sym.sig, null, call)
+                is ConstructorSym -> {
+                    (sym.data ?: sym.variant ?: sym.klass)?.let { constructorTargets[call] = it }
+                    return callSig(sym.sig, null, call)
+                }
                 is BuiltinSym -> return callOverloads(callableSigs(callee.name), callee.name, null, call)
                 is AmbiguousSym -> {
                     checkArgsLoosely(call)
@@ -2365,6 +2387,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     }
 
     fun enumInfo(name: String) = scope.lookupType(name) as? EnumInfo
+    fun dataInfo(name: String) = scope.lookupType(name) as? DataInfo
     fun isDataName(name: String) = scope.lookupType(name) is DataInfo
 
     /** True if the pattern matches every value: `_`, a binding name, or a data/variant pattern made of those. */
@@ -2391,6 +2414,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     /** Checks a pattern against the subject's type and defines the names it binds in the current scope. */
     private fun checkPattern(p: Pattern, subject: Type) {
+        patternTypes[p] = subject
         when (p) {
             is WildcardPattern -> {}
             is LiteralPattern -> checkLiteralPattern(p.value, subject, p.pos)
@@ -2407,8 +2431,12 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 when (val sym = scope.lookup(p.name)) {
                     null -> error("Unknown variant or type '${p.name}' in pattern${didYouMean(p.name, visibleNames().filter { it[0].isUpperCase() })}", p.pos)
                     is AmbiguousSym -> ambiguous(sym, p.pos)
-                    is UnitVariantSym -> checkVariantSubject(sym.variant.enum.name, p.name, subject, p.pos)
+                    is UnitVariantSym -> {
+                        patternTargets[p] = sym.variant
+                        checkVariantSubject(sym.variant.enum.name, p.name, subject, p.pos)
+                    }
                     is ConstructorSym -> {
+                        (sym.data ?: sym.variant)?.let { patternTargets[p] = it }
                         if (sym.klass != null) {
                             error("Classes can't be used as patterns. Use 'is': match { x is ${p.name} -> ... }", p.pos)
                             return
@@ -2416,7 +2444,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                         val owner = sym.variant?.enum?.name ?: sym.data!!.name
                         checkVariantSubject(owner, p.name, subject, p.pos)
                     }
-                    is VarSym -> if (!u.assignable(sym.type, nonNull(subject)) && !u.assignable(nonNull(subject), sym.type)) {
+                    is VarSym -> if (patternTargets.put(p, sym.type) == null && !u.assignable(sym.type, nonNull(subject)) && !u.assignable(nonNull(subject), sym.type)) {
                         error("'${p.name}' is ${show(sym.type)}, so it can't match a ${show(subject)}", p.pos)
                     }
                     else -> error("'${p.name}' can't be used in a pattern", p.pos)
@@ -2476,10 +2504,12 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             null -> error("Unknown variant or type '$shown' in pattern${didYouMean(shown, visibleNames().filter { it[0].isUpperCase() })}", p.pos)
             is AmbiguousSym -> ambiguous(target, p.pos)
             is UnitVariantSym -> {
+                patternTargets[p] = target.variant
                 if (!p.args.isNullOrEmpty()) error("'$shown' has no fields to match", p.pos)
                 checkVariantSubject(target.variant.enum.name, shown, subject, p.pos)
             }
             is ConstructorSym -> {
+                (target.data ?: target.variant)?.let { patternTargets[p] = it }
                 if (target.klass != null) {
                     error("Classes can't be used as patterns. Use 'is': match { x is $shown -> ... }", p.pos)
                     return
