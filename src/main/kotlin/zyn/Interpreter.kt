@@ -2,7 +2,7 @@ package zyn
 
 import zyn.TokenType.*
 
-/** Something Zyn code can call, like `println`. User-defined functions arrive in M3. */
+/** Something Zyn code can call: a built-in like `println`, a `fn`, or a lambda. */
 interface ZynCallable {
     val name: String
     val arity: IntRange
@@ -16,6 +16,21 @@ class NativeFunction(
 ) : ZynCallable {
     override fun call(interpreter: Interpreter, args: List<Any>, pos: Pos) = body(interpreter, args, pos)
     override fun toString() = "<fn $name>"
+}
+
+/** A `fn` or a lambda, together with the scope it was created in (its closure). */
+class ZynFunction(
+    override val name: String,
+    val params: List<Param>,
+    val usesIt: Boolean, // a lambda without `->`: takes 0 or 1 arguments, named `it`
+    val returnType: TypeRef?,
+    val body: Block,
+    val expressionBody: Boolean,
+    val closure: Environment,
+) : ZynCallable {
+    override val arity: IntRange = if (usesIt) 0..1 else params.size..params.size
+    override fun call(interpreter: Interpreter, args: List<Any>, pos: Pos) = interpreter.callFunction(this, args, pos)
+    override fun toString() = if (name == "<lambda>") "<lambda>" else "<fn $name>"
 }
 
 class Binding(var value: Any, val mutable: Boolean)
@@ -45,8 +60,9 @@ data class ZynRange(val first: Long, val last: Long, val step: Long = 1) : Itera
 // Thrown to unwind out of a loop body. Stack traces are disabled because they're not errors.
 private object BreakSignal : RuntimeException(null, null, false, false) { private fun readResolve(): Any = BreakSignal }
 private object ContinueSignal : RuntimeException(null, null, false, false) { private fun readResolve(): Any = ContinueSignal }
+private class ReturnSignal(val value: Any) : RuntimeException(null, null, false, false)
 
-/** A scope holding variables. Each block will get its own child scope (M2). */
+/** A scope holding variables. Each block and each function call gets its own. */
 class Environment(private val parent: Environment? = null) {
     private val values = mutableMapOf<String, Binding>()
 
@@ -63,24 +79,72 @@ class Environment(private val parent: Environment? = null) {
  *
  * Runtime values are plain Kotlin values:
  *   Int → Long, Float → Double, Bool → Boolean, String → String, Char → Char, Unit → Unit,
- *   Range → ZynRange
+ *   Range → ZynRange, functions → ZynCallable
  */
 class Interpreter(private val output: (String) -> Unit = { print(it) }) {
-    private val globals = Environment()
+    /** Built-ins live in their own scope, so programs can reuse their names. */
+    private val builtins = Environment()
+    private val globals = Environment(builtins)
     private var env = globals
+    private var callDepth = 0
 
     init {
-        val noPos = Pos(0, 0)
-        globals.define("print", NativeFunction("print", 1..1) { _, args, _ ->
-            output(stringify(args[0]))
-        }, mutable = false, noPos)
-        globals.define("println", NativeFunction("println", 0..1) { _, args, _ ->
-            output((args.firstOrNull()?.let(::stringify) ?: "") + "\n")
-        }, mutable = false, noPos)
+        fun builtin(name: String, arity: IntRange, body: (List<Any>, Pos) -> Any) =
+            builtins.define(name, NativeFunction(name, arity) { _, args, pos -> body(args, pos) }, mutable = false, Pos(0, 0))
+
+        builtin("print", 1..1) { args, _ -> output(stringify(args[0])) }
+        builtin("println", 0..1) { args, _ -> output((args.firstOrNull()?.let(::stringify) ?: "") + "\n") }
+        builtin("repeat", 2..2) { args, pos ->
+            val times = args[0] as? Long ?: throw runtimeError("repeat needs an Int count", pos)
+            val action = args[1] as? ZynCallable ?: throw runtimeError("repeat needs a function to run", pos)
+            for (i in 0 until times) callValue(action, listOf(i), pos)
+        }
     }
 
+    /**
+     * Runs a program. If it declares `fn main()`, the top level may only declare things
+     * (fn, let, var); those run first, then main is called.
+     */
     fun run(program: List<Stmt>) {
-        for (stmt in program) execute(stmt)
+        val main = program.filterIsInstance<FnDecl>().firstOrNull { it.name == "main" }
+        if (main != null) {
+            val loose = program.firstOrNull { it !is FnDecl && it !is LetStmt }
+            if (loose != null) {
+                throw runtimeError(
+                    "This file has fn main(), so the top level can only declare things (fn, let, var). Move this code into main()",
+                    loose.pos,
+                )
+            }
+            if (main.params.isNotEmpty()) throw runtimeError("main() can't take parameters", main.pos)
+        }
+        executeStatements(program)
+        if (main != null) {
+            callValue(globals.lookup("main")!!.value as ZynCallable, emptyList(), main.pos)
+        }
+    }
+
+    /**
+     * Runs statements in the current scope and returns the last expression's value.
+     * Functions are defined first, so they can be called before the line that declares them.
+     */
+    private fun executeStatements(statements: List<Stmt>): Any {
+        for (stmt in statements) if (stmt is FnDecl) defineFunction(stmt)
+        var last: Any = Unit
+        for (stmt in statements) {
+            last = when (stmt) {
+                is ExprStmt -> evaluate(stmt.expr)
+                is FnDecl -> Unit
+                else -> { execute(stmt); Unit }
+            }
+        }
+        return last
+    }
+
+    private fun defineFunction(decl: FnDecl) {
+        decl.params.forEach { it.type?.let(::validateType) }
+        decl.returnType?.let(::validateType)
+        val fn = ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, env)
+        env.define(decl.name, fn, mutable = false, decl.pos)
     }
 
     // ---- Statements ------------------------------------------------------
@@ -88,10 +152,13 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     private fun execute(stmt: Stmt) {
         when (stmt) {
             is LetStmt -> {
+                stmt.type?.let(::validateType)
                 val value = evaluate(stmt.value)
-                if (stmt.type != null) checkType(stmt.type, value, stmt.value.pos)
+                if (stmt.type != null) checkType(stmt.type, value, stmt.value.pos) { "Expected a value of type $it" }
                 env.define(stmt.name, value, stmt.mutable, stmt.pos)
             }
+            is FnDecl -> defineFunction(stmt)
+            is ReturnStmt -> throw ReturnSignal(stmt.value?.let { evaluate(it) } ?: Unit)
             is AssignStmt -> assign(stmt)
             is ExprStmt -> evaluate(stmt.expr)
             is WhileStmt -> {
@@ -116,14 +183,63 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         val previous = env
         env = scope
         try {
-            var last: Any = Unit
-            for (stmt in block.statements) {
-                last = if (stmt is ExprStmt) evaluate(stmt.expr) else { execute(stmt); Unit }
-            }
-            return last
+            return executeStatements(block.statements)
         } finally {
             env = previous
         }
+    }
+
+    // ---- Functions -------------------------------------------------------
+
+    private val maxCallDepth = 10_000
+
+    fun callFunction(fn: ZynFunction, args: List<Any>, pos: Pos): Any {
+        val scope = Environment(fn.closure)
+        if (fn.usesIt) {
+            if (args.isNotEmpty()) scope.define("it", args[0], mutable = false, pos)
+        } else {
+            fn.params.zip(args).forEach { (param, arg) ->
+                if (param.type != null) {
+                    checkType(param.type, arg, pos) { "Argument '${param.name}' of '${fn.name}' must be $it" }
+                }
+                scope.define(param.name, arg, mutable = false, param.pos)
+            }
+        }
+
+        if (callDepth >= maxCallDepth) {
+            throw runtimeError("Stack overflow: more than $maxCallDepth nested calls. Is there a recursion without an end?", pos)
+        }
+        callDepth++
+        val result = try {
+            val value = executeBlock(fn.body, scope)
+            when {
+                fn.expressionBody || fn.name == "<lambda>" -> value
+                fn.returnType != null && !isUnit(fn.returnType) ->
+                    throw runtimeError("'${fn.name}' reached its end without returning a ${fn.returnType}", fn.body.pos)
+                else -> Unit
+            }
+        } catch (r: ReturnSignal) {
+            r.value
+        } finally {
+            callDepth--
+        }
+
+        if (fn.returnType != null) {
+            checkType(fn.returnType, result, pos) { "'${fn.name}' must return $it" }
+        }
+        return result
+    }
+
+    private fun isUnit(type: TypeRef) = type is NamedType && type.name == "Unit" && !type.nullable
+
+    private fun callValue(callee: ZynCallable, args: List<Any>, pos: Pos): Any {
+        if (args.size !in callee.arity) {
+            val expected = if (callee.arity.first == callee.arity.last) "${callee.arity.first}" else
+                "${callee.arity.first} to ${callee.arity.last}"
+            val noun = if (expected == "1") "argument" else "arguments"
+            throw runtimeError("'${callee.name}' takes $expected $noun, but got ${args.size}", pos)
+        }
+        return callee.call(this, args, pos)
     }
 
     private fun forLoop(stmt: ForStmt) {
@@ -174,12 +290,31 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         binding.value = newValue
     }
 
-    private fun checkType(type: TypeRef, value: Any, pos: Pos) {
-        val known = setOf("Int", "Float", "Bool", "String", "Char", "Unit")
-        if (type.name !in known) throw runtimeError("Unknown type '$type'", type.pos)
-        if (type.args.isNotEmpty() || type.nullable) throw runtimeError("Type '$type' is not supported yet", type.pos)
-        if (typeName(value) != type.name) {
-            throw runtimeError("Expected a value of type ${type.name}, but got ${typeName(value)}", pos)
+    // ---- Types -----------------------------------------------------------
+    // Until the type checker arrives (M6), types are checked while the program runs.
+
+    private val knownTypes = setOf("Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any")
+
+    private fun validateType(type: TypeRef) {
+        when (type) {
+            is FunctionType -> { type.params.forEach(::validateType); validateType(type.returns) }
+            is NamedType -> {
+                if (type.nullable) throw runtimeError("Nullable types are not supported yet (coming in M6)", type.pos)
+                if (type.args.isNotEmpty()) throw runtimeError("Generic types are not supported yet (coming in M6)", type.pos)
+                if (type.name !in knownTypes) throw runtimeError("Unknown type '${type.name}'", type.pos)
+            }
+        }
+    }
+
+    private fun matchesType(type: TypeRef, value: Any): Boolean = when (type) {
+        is FunctionType -> value is ZynCallable
+        is NamedType -> type.name == "Any" || typeName(value) == type.name
+    }
+
+    /** Throws if [value] isn't a [type]. [describe] gets the type and returns the start of the message. */
+    private fun checkType(type: TypeRef, value: Any, pos: Pos, describe: (String) -> String) {
+        if (!matchesType(type, value)) {
+            throw runtimeError("${describe(type.toString())}, but got ${typeName(value)}", pos)
         }
     }
 
@@ -211,6 +346,10 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             else exact(expr.pos) { ZynRange(start, Math.subtractExact(end, 1)) }
         }
         is Get -> getMember(evaluate(expr.obj), expr.name, expr.pos)
+        is Lambda -> {
+            expr.params?.forEach { it.type?.let(::validateType) }
+            ZynFunction("<lambda>", expr.params ?: emptyList(), expr.params == null, null, expr.body, true, env)
+        }
     }
 
     private fun requireBool(value: Any, keyword: String, pos: Pos): Boolean =
@@ -371,15 +510,13 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     }
 
     private fun call(expr: Call): Any {
+        if (expr.callee is Variable && env.lookup(expr.callee.name) == null) {
+            throw runtimeError("Unknown function '${expr.callee.name}'", expr.callee.pos)
+        }
         val callee = evaluate(expr.callee)
         if (callee !is ZynCallable) throw runtimeError("A ${typeName(callee)} is not a function", expr.pos)
         val args = expr.args.map { evaluate(it) }
-        if (args.size !in callee.arity) {
-            val expected = if (callee.arity.first == callee.arity.last) "${callee.arity.first}" else
-                "${callee.arity.first} to ${callee.arity.last}"
-            throw runtimeError("'${callee.name}' takes $expected argument(s), but got ${args.size}", expr.pos)
-        }
-        return callee.call(this, args, expr.pos)
+        return callValue(callee, args, expr.pos)
     }
 
     // ---- Values ----------------------------------------------------------

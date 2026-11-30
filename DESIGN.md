@@ -49,7 +49,13 @@
 5. Enum variants can be used unqualified: `Circle(2.0)`, not `Shape.Circle(2.0)`.
 6. Literal braces in strings are escaped as `\{`.
 7. Result propagation uses a `try` keyword: `let n = try text.toInt()`. On `Err`, the function returns that `Err`.
-8. A file is either a script (top-level statements) or has `fn main()`, not both.
+8. A file is either a script (top-level statements) or has `fn main()`. With `main`, the top level may
+   only declare things (`fn`, `let`, `var`); those run first, then `main()` is called.
+9. Pipes: `x |> f(a)` means `f(x, a)`. To pipe into a function stored in a variable, use `x |> add100`.
+10. Trailing lambdas are not allowed directly in an `if`/`while`/`for` header, where `{` starts the body.
+    Use parentheses: `if list.any({ it > 3 }) { ... }`.
+11. `return` isn't allowed inside lambdas. A lambda's value is its last expression.
+12. Functions can be called before the line that declares them.
 
 ## 4. Execution model (decided)
 
@@ -66,7 +72,7 @@
 
 1. **M1: Calculator.** ✅ Lexer, parser, interpreter for numbers, math, `let`/`var`, `println`.
 2. **M2: Control flow.** ✅ `if`, `while`, `for`, ranges, booleans, strings with interpolation.
-3. **M3: Functions.** `fn`, return values, recursion, closures/lambdas, pipe `|>`.
+3. **M3: Functions.** ✅ `fn`, return values, recursion, closures/lambdas, pipe `|>`.
 4. **M4: Collections.** Lists and maps, plus a few built-ins (`filter`, `map`, `count`).
 5. **M5: Data types.** `data`, enums with data, `match`.
 6. **M6: Type checker.** Static types with inference, null safety, generics.
