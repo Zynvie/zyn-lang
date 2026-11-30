@@ -48,17 +48,26 @@ build/install/zyn/bin/zyn test examples/tour.zyn
 `zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
 right away. Imports are found next to the file you run.
 
-### Compiling to the JVM
+### Compiling
 
-`zyn build` compiles a program to a jar that runs on any Java 17+ JVM, much faster than `zyn run`:
+`zyn build` compiles a program to a jar that runs on any Java 17+ JVM, much faster than `zyn run`.
+`zyn build --native` compiles it to an executable that needs no Java at all:
 
 ```bash
 build/install/zyn/bin/zyn build examples/m1-calculator.zyn
 java -jar examples/m1-calculator.jar
+
+build/install/zyn/bin/zyn build --native examples/m1-calculator.zyn
+examples/m1-calculator
+
+build/install/zyn/bin/zyn build --native --target windows examples/m1-calculator.zyn   # makes a .exe
 ```
 
-The compiler is being built in steps (see Part 2 of [DESIGN.md](DESIGN.md)). It handles numbers, strings,
-variables, `if`, loops and functions so far; for anything else it says which step adds it.
+Native builds need [Zig](https://ziglang.org), which compiles the generated C code. The easiest way to get it
+is `pip install ziglang`.
+
+The compilers are being built in steps (see Part 2 of [DESIGN.md](DESIGN.md)). They handle numbers, strings,
+variables, `if`, loops and functions so far; for anything else they say which step adds it.
 
 Run Zyn's own tests with `./gradlew test`.
 
@@ -79,7 +88,10 @@ Run Zyn's own tests with `./gradlew test`.
 | `src/main/kotlin/zyn/Modules.kt` | Finds and loads imported files |
 | `src/main/kotlin/zyn/Compiler.kt` | Compiles Zyn to JVM bytecode |
 | `src/main/kotlin/zyn/Build.kt` | Builds jars, and runs compiled code for tests |
-| `src/main/java/zyn/runtime/` | The runtime compiled programs use (plain Java) |
+| `src/main/java/zyn/runtime/` | The runtime JVM programs use (plain Java) |
+| `src/main/kotlin/zyn/NativeCompiler.kt` | Compiles Zyn to C, for native executables |
+| `src/main/kotlin/zyn/NativeBuild.kt` | Runs Zig to turn the C code into an executable |
+| `src/main/resources/native/` | The runtime native programs use (C) |
 | `src/main/kotlin/zyn/Main.kt` | The `zyn` command-line tool, and the test runner |
 
 - [DESIGN.md](DESIGN.md): the language design and roadmap
