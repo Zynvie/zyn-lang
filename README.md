@@ -25,9 +25,10 @@ fn main() {
 
 ## Status
 
-Milestones 1 to 4 of 10 are done: numbers, math, `let`/`var`, `if`/`else`, `while`, `for` with ranges,
+Milestones 1 to 5 of 10 are done: numbers, math, `let`/`var`, `if`/`else`, `while`, `for` with ranges,
 `break`/`continue`, strings with `{interpolation}`, functions, lambdas, closures, pipes (`|>`),
-lists, maps, `null` with `?.` and `??`, and a standard library (`map`, `filter`, `sorted`, `groupBy`, ...).
+lists, maps, `null` with `?.` and `??`, a standard library (`map`, `filter`, `sorted`, `groupBy`, ...),
+`data` types, enums that carry data, `match` with patterns, and named/default arguments.
 The interpreter is written in Kotlin.
 
 ## Build and run
@@ -36,7 +37,7 @@ You need Java 17 or newer.
 
 ```bash
 ./gradlew installDist
-build/install/zyn/bin/zyn run examples/m4-collections.zyn
+build/install/zyn/bin/zyn run examples/m5-data-types.zyn
 ```
 
 Run the tests with `./gradlew test`.

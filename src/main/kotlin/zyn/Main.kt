@@ -1,6 +1,9 @@
 package zyn
 
 import java.io.File
+import java.io.FileDescriptor
+import java.io.FileOutputStream
+import java.io.PrintStream
 import kotlin.system.exitProcess
 
 const val ZYN_VERSION = "0.1.0"
@@ -43,6 +46,9 @@ Usage:
   zyn --version         Show the version"""
 
 fun main(args: Array<String>) {
+    // Always print UTF-8, whatever the system's default encoding is
+    System.setOut(PrintStream(FileOutputStream(FileDescriptor.out), true, Charsets.UTF_8))
+    System.setErr(PrintStream(FileOutputStream(FileDescriptor.err), true, Charsets.UTF_8))
     val code = when {
         args.isEmpty() || args[0] in setOf("-h", "--help", "help") -> { println(USAGE); 0 }
         args[0] in setOf("-v", "--version") -> { println("zyn $ZYN_VERSION"); 0 }
@@ -60,5 +66,5 @@ private fun runFile(path: String): Int {
         System.err.println("Error: file not found: $path")
         return 66
     }
-    return Zyn.run(file.readText(), file.name)
+    return Zyn.run(file.readText(Charsets.UTF_8), file.name)
 }

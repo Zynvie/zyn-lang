@@ -113,7 +113,7 @@ class InterpreterTest {
 
     @Test
     fun `unsupported syntax says when it is coming`() {
-        assertContains(runError("enum Color { Red }"), "coming in M5")
+        assertContains(runError("class Dog { }"), "coming in M7")
     }
 
     @Test

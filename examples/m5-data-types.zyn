@@ -1,0 +1,91 @@
+// Milestone 5: data types, enums and match.
+// Try it:  zyn run examples/m5-data-types.zyn
+
+data User(name: String, age: Int, admin: Bool = false)
+
+enum Shape {
+    Circle(radius: Float)
+    Rect(width: Float, height: Float)
+    Triangle(base: Float, height: Float)
+    Empty
+}
+
+enum Command {
+    Move(dx: Int, dy: Int)
+    Say(text: String)
+    Quit
+}
+
+fn area(shape: Shape): Float = match shape {
+    Circle(r)         -> PI * r * r
+    Rect(w, h)        -> w * h
+    Triangle(b, h)    -> b * h / 2
+    Empty             -> 0.0
+}
+
+fn describe(shape: Shape): String = match shape {
+    Rect(w, h) if w == h -> "a square"
+    Rect                 -> "a rectangle"
+    Circle(r) if r > 10  -> "a big circle"
+    Circle               -> "a circle"
+    Triangle             -> "a triangle"
+    Empty                -> "nothing"
+}
+
+fn ageGroup(user: User): String = match user.age {
+    0..<13  -> "child"
+    13..<20 -> "teenager"
+    20..<65 -> "adult"
+    _       -> "senior"
+}
+
+fn main() {
+    // ---- Data types ----
+    let ada = User("Ada", 36)
+    let grace = User(name = "Grace", age = 85, admin = true)
+    println(ada)
+    println("{grace.name} is an admin: {grace.admin}")
+
+    let birthday = ada.copy(age = ada.age + 1)
+    println("After her birthday: {birthday}")
+    println("Same as before? {ada == birthday}")
+
+    for user in [ada, grace, User("Tim", 12)] {
+        println("{user.name}: {ageGroup(user)}")
+    }
+
+    // ---- Enums + match ----
+    let shapes = [Circle(1.5), Rect(2.0, 2.0), Rect(3.0, 4.0), Triangle(6.0, 2.0), Circle(12.0), Empty]
+    for s in shapes {
+        println("{describe(s)} with area {round(area(s) * 100) / 100.0}")
+    }
+
+    let total = shapes.sumOf { area(it) }
+    println("Total area: {round(total)}")
+
+    // ---- A tiny command interpreter ----
+    var x = 0
+    var y = 0
+    let script = [Move(2, 3), Say("hello"), Move(-1, 4), Quit, Say("never printed")]
+    for cmd in script {
+        match cmd {
+            Move(dx, dy) -> {
+                x += dx
+                y += dy
+                println("moved to ({x}, {y})")
+            }
+            Say(text) -> println("robot says: {text}")
+            Quit -> break
+        }
+    }
+
+    // ---- match without a subject ----
+    let temperature = 23
+    let advice = match {
+        temperature < 0  -> "wear a coat and gloves"
+        temperature < 15 -> "wear a jacket"
+        temperature < 25 -> "a t-shirt is fine"
+        _                -> "stay in the shade"
+    }
+    println("{temperature}°C: {advice}")
+}

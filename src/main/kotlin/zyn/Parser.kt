@@ -15,6 +15,7 @@ class Parser(private val tokens: List<Token>) {
     private var loopDepth = 0
     private var inFunction = false
     private var inLambda = false
+    private var blockDepth = 0
 
     /**
      * False while parsing an `if`/`while`/`for` header, where `{` starts the body,
@@ -49,6 +50,11 @@ class Parser(private val tokens: List<Token>) {
         match(LET) -> letStatement(mutable = false)
         match(VAR) -> letStatement(mutable = true)
         match(FN) -> function()
+        check(DATA) || check(ENUM) -> {
+            val keyword = advance()
+            if (blockDepth > 0) throw syntaxError("'${keyword.text}' types must be declared at the top level of a file", keyword.pos)
+            if (keyword.type == DATA) dataDeclaration() else enumDeclaration()
+        }
         match(RETURN) -> returnStatement()
         match(WHILE) -> whileStatement()
         match(FOR) -> forStatement()
@@ -75,22 +81,7 @@ class Parser(private val tokens: List<Token>) {
         if (check(DOT)) throw syntaxError("Extension functions are not supported yet (coming in M7)", peek().pos)
 
         consume(LPAREN, "Expected '(' after the function name")
-        val params = mutableListOf<Param>()
-        if (!check(RPAREN)) {
-            do {
-                if (check(RPAREN)) break // trailing comma
-                val paramName = consume(IDENTIFIER, "Expected a parameter name")
-                if (!check(COLON)) {
-                    throw syntaxError("Parameter '${paramName.text}' needs a type, like: ${paramName.text}: Int", peek().pos)
-                }
-                advance()
-                if (params.any { it.name == paramName.text }) {
-                    throw syntaxError("Duplicate parameter '${paramName.text}'", paramName.pos)
-                }
-                params += Param(paramName.text, typeRef(), paramName.pos)
-            } while (match(COMMA))
-        }
-        consume(RPAREN, "Expected ')' after the parameters")
+        val params = parameterList("parameter")
         val returnType = if (match(COLON)) typeRef() else null
 
         val wasInFunction = inFunction
@@ -112,6 +103,61 @@ class Parser(private val tokens: List<Token>) {
             inLambda = wasInLambda
             loopDepth = outerLoopDepth
         }
+    }
+
+    /** Parses `name: Type = default, ...)` after an opening '('. Used by fn and data. */
+    private fun parameterList(what: String): List<Param> {
+        val params = mutableListOf<Param>()
+        if (!check(RPAREN)) {
+            do {
+                if (check(RPAREN)) break // trailing comma
+                val name = consume(IDENTIFIER, "Expected a $what name")
+                if (!check(COLON)) {
+                    throw syntaxError("The $what '${name.text}' needs a type, like: ${name.text}: Int", peek().pos)
+                }
+                advance()
+                if (params.any { it.name == name.text }) throw syntaxError("Duplicate $what '${name.text}'", name.pos)
+                val type = typeRef()
+                val default = if (match(EQ)) expression() else null
+                params += Param(name.text, type, name.pos, default)
+            } while (match(COMMA))
+        }
+        consume(RPAREN, "Expected ')' after the ${what}s")
+        return params
+    }
+
+    private fun dataDeclaration(): Stmt {
+        val keyword = previous()
+        if (check(CLASS)) throw syntaxError("Write 'data User(...)' in Zyn, not 'data class'", peek().pos)
+        val name = consume(IDENTIFIER, "Expected a name after 'data'")
+        if (check(LT)) throw syntaxError("Generic data types are not supported yet (coming in M6)", peek().pos)
+        consume(LPAREN, "Expected '(' and the fields, like: data ${name.text}(x: Int)")
+        val fields = parameterList("field")
+        if (check(LBRACE)) throw syntaxError("Data types can't have a body yet. Methods arrive with extension functions in M7", peek().pos)
+        return DataDecl(name.text, fields, keyword.pos)
+    }
+
+    private fun enumDeclaration(): Stmt {
+        val keyword = previous()
+        val name = consume(IDENTIFIER, "Expected a name after 'enum'")
+        if (check(LT)) throw syntaxError("Generic enums are not supported yet (coming in M6)", peek().pos)
+        val open = consume(LBRACE, "Expected '{' and the variants of the enum")
+        val variants = mutableListOf<EnumVariantDecl>()
+        skipNewlines()
+        while (!check(RBRACE)) {
+            if (check(EOF)) throw syntaxError("This '{' is never closed", open.pos)
+            val variant = consume(IDENTIFIER, "Expected a variant name")
+            if (variants.any { it.name == variant.text }) throw syntaxError("Duplicate variant '${variant.text}'", variant.pos)
+            val fields = if (match(LPAREN)) parameterList("field") else null
+            variants += EnumVariantDecl(variant.text, fields, variant.pos)
+            if (!match(COMMA) && !check(RBRACE) && !check(NEWLINE)) {
+                throw syntaxError("Expected ',' or a new line between variants, but found ${peek().describe()}", peek().pos)
+            }
+            skipNewlines()
+        }
+        advance()
+        if (variants.isEmpty()) throw syntaxError("An enum needs at least one variant", open.pos)
+        return EnumDecl(name.text, variants, keyword.pos)
     }
 
     private fun returnStatement(): Stmt {
@@ -181,7 +227,6 @@ class Parser(private val tokens: List<Token>) {
     )
 
     private val keywordMilestones = mapOf(
-        DATA to "M5", ENUM to "M5", MATCH to "M5",
         CLASS to "M7", INTERFACE to "M7", OPEN to "M7", OVERRIDE to "M7", THIS to "M7",
         TRY to "M8",
         IMPORT to "M9", TEST to "M9",
@@ -199,6 +244,7 @@ class Parser(private val tokens: List<Token>) {
         val statements = mutableListOf<Stmt>()
         val outerTrailing = allowTrailingLambda
         allowTrailingLambda = true
+        blockDepth++
         skipNewlines()
         while (!check(RBRACE)) {
             if (check(EOF)) throw syntaxError("This '{' is never closed", open.pos)
@@ -207,6 +253,7 @@ class Parser(private val tokens: List<Token>) {
             skipNewlines()
         }
         advance()
+        blockDepth--
         allowTrailingLambda = outerTrailing
         return statements
     }
@@ -255,7 +302,7 @@ class Parser(private val tokens: List<Token>) {
             val pipe = advance()
             skipNewlines()
             left = when (val right = unary()) {
-                is Call -> Call(right.callee, listOf(left) + right.args, pipe.pos)
+                is Call -> Call(right.callee, listOf(left) + right.args, pipe.pos, right.named)
                 else -> Call(right, listOf(left), pipe.pos)
             }
         }
@@ -363,12 +410,24 @@ class Parser(private val tokens: List<Token>) {
     private fun finishCall(callee: Expr): Expr {
         val paren = advance()
         val args = mutableListOf<Expr>()
+        val named = mutableListOf<Pair<String, Expr>>()
         val outerTrailing = allowTrailingLambda
         allowTrailingLambda = true
         if (!check(RPAREN)) {
             do {
                 if (check(RPAREN)) break // trailing comma
-                args += expression()
+                if (check(IDENTIFIER) && tokens[current + 1].type == EQ) {
+                    // A named argument: copy(age = 37)
+                    val name = advance()
+                    advance()
+                    if (named.any { it.first == name.text }) throw syntaxError("'${name.text}' is given twice", name.pos)
+                    named += name.text to expression()
+                } else {
+                    if (named.isNotEmpty()) {
+                        throw syntaxError("Unnamed arguments must come before named ones", peek().pos)
+                    }
+                    args += expression()
+                }
             } while (match(COMMA))
         }
         consume(RPAREN, "Expected ')' after the arguments")
@@ -376,7 +435,7 @@ class Parser(private val tokens: List<Token>) {
 
         // `f(x) { ... }` passes the lambda as the last argument
         if (check(LBRACE) && allowTrailingLambda) args += lambda()
-        return Call(callee, args, paren.pos)
+        return Call(callee, args, paren.pos, named)
     }
 
     private fun lambda(): Expr {
@@ -431,6 +490,7 @@ class Parser(private val tokens: List<Token>) {
             IDENTIFIER -> { advance(); Variable(token.text, token.pos) }
             NULL -> { advance(); NullLit(token.pos) }
             IF -> { advance(); ifExpression(token) }
+            MATCH -> { advance(); matchExpression(token) }
             LBRACE -> lambda()
             LBRACKET -> { advance(); collectionLiteral(token) }
             LPAREN -> {
@@ -482,6 +542,112 @@ class Parser(private val tokens: List<Token>) {
             consume(RBRACKET, "Expected ']' to close the list")
             ListLit(items, open.pos)
         }
+    }
+
+    // ---- match -----------------------------------------------------------
+
+    private fun matchExpression(keyword: Token): Expr {
+        val subject = if (check(LBRACE)) null else header { expression() }
+        val open = consume(LBRACE, "Expected '{' to start the branches of 'match'")
+        val arms = mutableListOf<MatchArm>()
+        skipNewlines()
+        while (!check(RBRACE)) {
+            if (check(EOF)) throw syntaxError("This '{' is never closed", open.pos)
+            arms += matchArm(withSubject = subject != null)
+            if (!match(COMMA) && !check(RBRACE) && !check(NEWLINE)) {
+                throw syntaxError("Expected a new line after this branch, but found ${peek().describe()}", peek().pos)
+            }
+            skipNewlines()
+        }
+        advance()
+        if (arms.isEmpty()) throw syntaxError("'match' needs at least one branch", open.pos)
+        return MatchExpr(subject, arms, keyword.pos)
+    }
+
+    private fun matchArm(withSubject: Boolean): MatchArm {
+        val start = peek()
+        if (check(ELSE)) throw syntaxError("Use '_' for the branch that matches everything else", start.pos)
+
+        var pattern: Pattern? = null
+        var condition: Expr? = null
+        when {
+            withSubject -> pattern = pattern()
+            check(IDENTIFIER) && peek().text == "_" -> { advance(); pattern = WildcardPattern(start.pos) }
+            else -> condition = expression()
+        }
+
+        val guard = if (match(IF)) expression() else null
+        consume(ARROW, "Expected '->' after the pattern")
+        skipNewlines()
+        val body = if (check(LBRACE)) {
+            block()
+        } else {
+            // One statement: usually an expression, but `break`, `return` and `x = 1` work too
+            if (check(LET) || check(VAR) || check(FN)) {
+                throw syntaxError("Put declarations in a { } block after '->'", peek().pos)
+            }
+            val stmt = statement()
+            Block(listOf(stmt), stmt.pos)
+        }
+        return MatchArm(pattern, condition, guard, body, start.pos)
+    }
+
+    private fun pattern(): Pattern {
+        val token = peek()
+        if (check(IDENTIFIER) && token.text == "_") {
+            advance()
+            return WildcardPattern(token.pos)
+        }
+        if (check(IDENTIFIER)) {
+            val path = mutableListOf(advance().text)
+            while (match(DOT)) path += consume(IDENTIFIER, "Expected a name after '.'").text
+            if (match(LPAREN)) {
+                val args = mutableListOf<Pattern>()
+                if (!check(RPAREN)) {
+                    do {
+                        if (check(RPAREN)) break
+                        args += pattern()
+                    } while (match(COMMA))
+                }
+                consume(RPAREN, "Expected ')' to close the pattern")
+                return ConstructorPattern(path, args, token.pos)
+            }
+            return if (path.size == 1) NamePattern(path[0], token.pos) else ConstructorPattern(path, null, token.pos)
+        }
+
+        val start = literalPattern()
+        if (check(DOT_DOT) || check(DOT_DOT_LT)) {
+            val op = advance()
+            val end = literalPattern()
+            return RangePattern(start.value, end.value, op.type == DOT_DOT, start.pos)
+        }
+        return start
+    }
+
+    private fun literalPattern(): LiteralPattern {
+        val token = peek()
+        val negative = match(MINUS)
+        val value: Any = when (token.let { peek() }.type) {
+            INT -> advance().literal as Long
+            FLOAT -> advance().literal as Double
+            STRING -> {
+                val lit = stringLiteral(advance())
+                (lit as? StringLit)?.value ?: throw syntaxError("Patterns can't contain {interpolation}", token.pos)
+            }
+            CHAR -> advance().literal as Char
+            TRUE -> { advance(); true }
+            FALSE -> { advance(); false }
+            NULL -> { advance(); ZynNull }
+            else -> throw syntaxError("Expected a pattern, but found ${peek().describe()}", peek().pos)
+        }
+        if (negative) {
+            return when (value) {
+                is Long -> LiteralPattern(-value, token.pos)
+                is Double -> LiteralPattern(-value, token.pos)
+                else -> throw syntaxError("Only numbers can be negative", token.pos)
+            }
+        }
+        return LiteralPattern(value, token.pos)
     }
 
     private fun ifExpression(keyword: Token): Expr {

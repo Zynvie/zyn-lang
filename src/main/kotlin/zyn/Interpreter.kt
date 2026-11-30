@@ -7,6 +7,12 @@ interface ZynCallable {
     val name: String
     val arity: IntRange
     fun call(interpreter: Interpreter, args: List<Any>, pos: Pos): Any
+
+    /** Parameter names, for named arguments and defaults. Null if the callable doesn't support them. */
+    val paramNames: List<String>? get() = null
+
+    /** The default for a parameter that wasn't passed, or null if it has none. */
+    fun defaultArg(index: Int, interpreter: Interpreter): Any? = null
 }
 
 class NativeFunction(
@@ -29,8 +35,31 @@ class ZynFunction(
     val closure: Environment,
 ) : ZynCallable {
     override val arity: IntRange = if (usesIt) 0..1 else params.size..params.size
+    override val paramNames = if (usesIt) null else params.map { it.name }
+    override fun defaultArg(index: Int, interpreter: Interpreter) =
+        params[index].default?.let { interpreter.evaluateIn(closure, it) }
     override fun call(interpreter: Interpreter, args: List<Any>, pos: Pos) = interpreter.callFunction(this, args, pos)
     override fun toString() = if (name == "<lambda>") "<lambda>" else "<fn $name>"
+}
+
+/** Creates records: `User("Ada", 36)` or `Circle(2.0)`. The data type's name refers to this. */
+class ZynConstructor(val shape: RecordShape, private val closure: Environment) : ZynCallable {
+    override val name = shape.name
+    override val arity = shape.fields.size..shape.fields.size
+    override val paramNames = shape.fieldNames
+    override fun defaultArg(index: Int, interpreter: Interpreter) =
+        shape.fields[index].default?.let { interpreter.evaluateIn(closure, it) }
+    override fun call(interpreter: Interpreter, args: List<Any>, pos: Pos) = interpreter.construct(shape, args, pos)
+    override fun toString() = "<constructor ${shape.name}>"
+}
+
+/** `user.copy(age = 37)`: fields that aren't passed keep their current values. */
+class CopyFunction(private val record: ZynRecord) : ZynCallable {
+    override val name = "copy"
+    override val arity = record.values.size..record.values.size
+    override val paramNames = record.shape.fieldNames
+    override fun defaultArg(index: Int, interpreter: Interpreter) = record.values[index]
+    override fun call(interpreter: Interpreter, args: List<Any>, pos: Pos) = interpreter.construct(record.shape, args, pos)
 }
 
 /** A variable. [type] is the declared type, if one was written. */
@@ -51,6 +80,12 @@ class Environment(private val parent: Environment? = null) {
     }
 
     fun lookup(name: String): Binding? = values[name] ?: parent?.lookup(name)
+
+    fun lookupHere(name: String): Binding? = values[name]
+
+    fun replace(name: String, value: Any) {
+        values[name] = Binding(value, mutable = false, type = null)
+    }
 }
 
 /** Runs a program by walking the AST. See Values.kt for how Zyn values are represented. */
@@ -61,6 +96,9 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     private var env = globals
     private var callDepth = 0
     private val stdlib = Stdlib(this)
+
+    /** Names of data types and enums declared by the program. */
+    private val userTypes = mutableSetOf<String>()
 
     init {
         fun builtin(name: String, arity: IntRange, body: (List<Any>, Pos) -> Any) =
@@ -78,10 +116,10 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     fun run(program: List<Stmt>) {
         val main = program.filterIsInstance<FnDecl>().firstOrNull { it.name == "main" }
         if (main != null) {
-            val loose = program.firstOrNull { it !is FnDecl && it !is LetStmt }
+            val loose = program.firstOrNull { it !is FnDecl && it !is LetStmt && it !is DataDecl && it !is EnumDecl }
             if (loose != null) {
                 throw runtimeError(
-                    "This file has fn main(), so the top level can only declare things (fn, let, var). Move this code into main()",
+                    "This file has fn main(), so the top level can only declare things (fn, let, var, data, enum). Move this code into main()",
                     loose.pos,
                 )
             }
@@ -97,19 +135,98 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
 
     /**
      * Runs statements in the current scope and returns the last expression's value.
-     * Functions are defined first, so they can be called before the line that declares them.
+     * Types and functions are defined first, so they can be used before the line that declares them.
      */
     private fun executeStatements(statements: List<Stmt>): Any {
+        val types = statements.filter { it is DataDecl || it is EnumDecl }
+        for (stmt in types) registerTypeName(stmt)
+        for (stmt in types) defineType(stmt)
         for (stmt in statements) if (stmt is FnDecl) defineFunction(stmt)
         var last: Any = Unit
         for (stmt in statements) {
             last = when (stmt) {
                 is ExprStmt -> evaluate(stmt.expr)
-                is FnDecl -> Unit
+                is FnDecl, is DataDecl, is EnumDecl -> Unit
                 else -> { execute(stmt); Unit }
             }
         }
         return last
+    }
+
+    // ---- Data types and enums --------------------------------------------
+
+    private fun registerTypeName(stmt: Stmt) {
+        val (name, pos) = when (stmt) {
+            is DataDecl -> stmt.name to stmt.pos
+            is EnumDecl -> stmt.name to stmt.pos
+            else -> return
+        }
+        if (name in knownTypes) throw runtimeError("'$name' is a built-in type name", pos)
+        if (!userTypes.add(name)) throw runtimeError("The type '$name' is already defined", pos)
+    }
+
+    private fun defineType(stmt: Stmt) {
+        when (stmt) {
+            is DataDecl -> {
+                stmt.fields.forEach { it.type?.let(::validateType) }
+                val shape = RecordShape(stmt.name, stmt.name, stmt.fields, isVariant = false)
+                env.define(stmt.name, ZynConstructor(shape, env), mutable = false, stmt.pos)
+            }
+            is EnumDecl -> {
+                val variants = LinkedHashMap<String, Any>()
+                for (v in stmt.variants) {
+                    v.fields?.forEach { it.type?.let(::validateType) }
+                    val shape = RecordShape(stmt.name, v.name, v.fields ?: emptyList(), isVariant = true)
+                    variants[v.name] = if (v.fields == null) ZynRecord(shape, emptyList()) else ZynConstructor(shape, env)
+                }
+                env.define(stmt.name, ZynEnumType(stmt.name, variants), mutable = false, stmt.pos)
+                for ((name, value) in variants) defineVariant(name, value, stmt)
+            }
+            else -> {}
+        }
+    }
+
+    /**
+     * Variants can be used without the enum name: `Circle(2.0)`. If two enums share a variant
+     * name, the plain name becomes ambiguous and must be written as `Shape.Empty`.
+     */
+    private fun defineVariant(name: String, value: Any, decl: EnumDecl) {
+        val existing = env.lookupHere(name)?.value
+        when {
+            existing == null -> env.define(name, value, mutable = false, decl.pos)
+            existing is AmbiguousName -> env.replace(name, AmbiguousName(name, existing.owners + decl.name))
+            variantOwner(existing) != null -> env.replace(name, AmbiguousName(name, listOf(variantOwner(existing)!!, decl.name)))
+            else -> throw runtimeError("The variant '$name' clashes with something else named '$name'", decl.pos)
+        }
+    }
+
+    private fun variantOwner(value: Any): String? = when {
+        value is ZynRecord && value.shape.isVariant -> value.shape.typeName
+        value is ZynConstructor && value.shape.isVariant -> value.shape.typeName
+        else -> null
+    }
+
+    private fun ambiguous(a: AmbiguousName, pos: Pos): Nothing {
+        val options = a.owners.joinToString(" or ") { "$it.${a.name}" }
+        throw runtimeError("'${a.name}' is a variant of ${a.owners.joinToString(" and ")}. Write $options", pos)
+    }
+
+    fun construct(shape: RecordShape, args: List<Any>, pos: Pos): ZynRecord {
+        shape.fields.zip(args).forEach { (field, value) ->
+            field.type?.let { type -> checkType(type, value, pos) { "Field '${field.name}' of '${shape.name}' must be $it" } }
+        }
+        return ZynRecord(shape, args)
+    }
+
+    /** Evaluates an expression in another scope (used for default arguments). */
+    fun evaluateIn(scope: Environment, expr: Expr): Any {
+        val previous = env
+        env = scope
+        try {
+            return evaluate(expr)
+        } finally {
+            env = previous
+        }
     }
 
     private fun execute(stmt: Stmt) {
@@ -121,6 +238,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
                 env.define(stmt.name, value, stmt.mutable, stmt.pos, stmt.type)
             }
             is FnDecl -> defineFunction(stmt)
+            is DataDecl, is EnumDecl -> {} // defined up front by executeStatements
             is ReturnStmt -> throw ReturnSignal(stmt.value?.let { evaluate(it) } ?: Unit)
             is AssignStmt -> assign(stmt)
             is ExprStmt -> evaluate(stmt.expr)
@@ -310,10 +428,42 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         return result
     }
 
+    /** Puts positional and named arguments in parameter order, filling in defaults. */
+    private fun resolveArgs(
+        callee: ZynCallable,
+        names: List<String>,
+        positional: List<Any>,
+        named: List<Pair<String, Any>>,
+        pos: Pos,
+    ): List<Any> {
+        if (positional.size > names.size) {
+            val noun = if (names.size == 1) "argument" else "arguments"
+            throw runtimeError("'${callee.name}' takes ${names.size} $noun, but got ${positional.size}", pos)
+        }
+        val slots = arrayOfNulls<Any>(names.size)
+        positional.forEachIndexed { i, value -> slots[i] = value }
+        for ((name, value) in named) {
+            val i = names.indexOf(name)
+            if (i < 0) throw runtimeError("'${callee.name}' has no parameter named '$name'", pos)
+            if (slots[i] != null) throw runtimeError("'$name' is given twice", pos)
+            slots[i] = value
+        }
+        return slots.mapIndexed { i, value ->
+            value ?: callee.defaultArg(i, this)
+                ?: throw runtimeError("'${callee.name}' is missing the argument '${names[i]}'", pos)
+        }
+    }
+
     private fun isUnit(type: TypeRef) = type is NamedType && type.name == "Unit" && !type.nullable
 
     /** Calls any function value with already evaluated arguments. Used by the standard library too. */
-    fun callValue(callee: ZynCallable, args: List<Any>, pos: Pos): Any {
+    fun callValue(callee: ZynCallable, positional: List<Any>, pos: Pos, named: List<Pair<String, Any>> = emptyList()): Any {
+        val names = callee.paramNames
+        val args = when {
+            names != null -> resolveArgs(callee, names, positional, named, pos)
+            named.isNotEmpty() -> throw runtimeError("'${callee.name}' doesn't take named arguments", pos)
+            else -> positional
+        }
         if (args.size !in callee.arity) {
             val expected = when {
                 callee.arity.first == callee.arity.last -> "${callee.arity.first}"
@@ -340,7 +490,9 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         when (type) {
             is FunctionType -> { type.params.forEach(::validateType); validateType(type.returns) }
             is NamedType -> {
-                if (type.name !in knownTypes) throw runtimeError("Unknown type '${type.name}'", type.pos)
+                if (type.name !in knownTypes && type.name !in userTypes) {
+                    throw runtimeError("Unknown type '${type.name}'", type.pos)
+                }
                 val expected = typeParamCounts[type.name] ?: 0
                 if (type.args.isNotEmpty() && type.args.size != expected) {
                     val example = if (expected == 2) "${type.name}<String, Int>" else if (expected == 1) "${type.name}<Int>" else type.name
@@ -358,6 +510,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             type.name == "Any" -> true
             type.name == "List" -> value is ZynList
             type.name == "Map" -> value is ZynMap
+            type.name in userTypes -> value is ZynRecord && value.shape.typeName == type.name
             else -> typeName(value) == type.name
         }
     }
@@ -379,8 +532,11 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         is CharLit -> expr.value
         is BoolLit -> expr.value
         is NullLit -> ZynNull
-        is Variable -> env.lookup(expr.name)?.value
-            ?: throw runtimeError("Unknown variable '${expr.name}'", expr.pos)
+        is Variable -> when (val value = env.lookup(expr.name)?.value) {
+            null -> throw runtimeError("Unknown variable '${expr.name}'", expr.pos)
+            is AmbiguousName -> ambiguous(value, expr.pos)
+            else -> value
+        }
         is Unary -> unary(expr)
         is Binary -> binary(expr)
         is Call -> call(expr)
@@ -412,6 +568,84 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         is Lambda -> {
             expr.params?.forEach { it.type?.let(::validateType) }
             ZynFunction("<lambda>", expr.params ?: emptyList(), expr.params == null, null, expr.body, true, env)
+        }
+        is MatchExpr -> match(expr)
+    }
+
+    // ---- match -----------------------------------------------------------
+
+    private fun match(expr: MatchExpr): Any {
+        val subject = expr.subject?.let { evaluate(it) } ?: Unit
+        for (arm in expr.arms) {
+            val scope = Environment(env)
+            val matched = if (arm.pattern != null) {
+                matchPattern(arm.pattern, subject, scope)
+            } else {
+                requireBool(evaluate(arm.condition!!), "match", arm.condition.pos)
+            }
+            if (!matched) continue
+            if (arm.guard != null && !requireBool(evaluateIn(scope, arm.guard), "if", arm.guard.pos)) continue
+            return executeBlock(arm.body, scope)
+        }
+        throw runtimeError(
+            if (expr.subject != null) "No branch of 'match' matched ${stringify(subject)}. Add a '_ ->' branch"
+            else "No branch of 'match' was true. Add a '_ ->' branch",
+            expr.pos,
+        )
+    }
+
+    /** Checks if [value] fits [pattern], defining any names the pattern binds in [scope]. */
+    private fun matchPattern(pattern: Pattern, value: Any, scope: Environment): Boolean = when (pattern) {
+        is WildcardPattern -> true
+        is LiteralPattern -> valuesEqual(value, pattern.value)
+        is RangePattern -> {
+            val comparable = (value is Number && pattern.start is Number) || (value is Char && pattern.start is Char)
+            comparable &&
+                compareValues(value, pattern.start, pattern.pos) >= 0 &&
+                compareValues(value, pattern.end, pattern.pos).let { if (pattern.inclusive) it <= 0 else it < 0 }
+        }
+        // Lowercase names bind the value. Uppercase names refer to variants, types or constants.
+        is NamePattern -> if (!pattern.name[0].isUpperCase()) bind(pattern, value, scope) else {
+            when (val known = env.lookup(pattern.name)?.value) {
+                null -> throw runtimeError("Unknown variant or type '${pattern.name}' in pattern", pattern.pos)
+                is AmbiguousName -> ambiguous(known, pattern.pos)
+                is ZynConstructor -> value is ZynRecord && value.shape === known.shape
+                else -> valuesEqual(value, known) // a fieldless variant like Red, or a constant like PI
+            }
+        }
+        is ConstructorPattern -> matchConstructor(pattern, value, scope)
+    }
+
+    private fun bind(pattern: NamePattern, value: Any, scope: Environment): Boolean {
+        scope.define(pattern.name, value, mutable = false, pattern.pos)
+        return true
+    }
+
+    private fun matchConstructor(pattern: ConstructorPattern, value: Any, scope: Environment): Boolean {
+        var target: Any = env.lookup(pattern.path[0])?.value
+            ?: throw runtimeError("Unknown variant or type '${pattern.path[0]}' in pattern", pattern.pos)
+        for (name in pattern.path.drop(1)) target = getMember(target, name, pattern.pos)
+        val shownName = pattern.path.joinToString(".")
+
+        return when (target) {
+            is AmbiguousName -> ambiguous(target, pattern.pos)
+            is ZynRecord -> {
+                if (!pattern.args.isNullOrEmpty()) throw runtimeError("'$shownName' has no fields to match", pattern.pos)
+                value == target
+            }
+            is ZynConstructor -> {
+                if (value !is ZynRecord || value.shape !== target.shape) return false
+                val args = pattern.args ?: return true
+                val fields = target.shape.fields.size
+                if (args.size != fields) {
+                    throw runtimeError(
+                        "'$shownName' has $fields field${if (fields == 1) "" else "s"}, but the pattern lists ${args.size}",
+                        pattern.pos,
+                    )
+                }
+                args.zip(value.values).all { (sub, fieldValue) -> matchPattern(sub, fieldValue, scope) }
+            }
+            else -> throw runtimeError("'$shownName' is not a data type or enum variant", pattern.pos)
         }
     }
 
@@ -455,6 +689,11 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             else -> null
         }
         is Char -> if (name == "code") obj.code.toLong() else null
+        is ZynRecord -> obj.field(name) ?: if (name == "copy") CopyFunction(obj) else null
+        is ZynEnumType -> when (name) {
+            "entries" -> readOnlyList(obj.variants.values.filter { it is ZynRecord })
+            else -> obj.variants[name]
+        }
         else -> null
     }
 
@@ -588,8 +827,10 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             }
             else -> evaluate(c)
         }
+        if (callee is AmbiguousName) ambiguous(callee, expr.callee.pos)
         if (callee !is ZynCallable) throw runtimeError("A ${typeName(callee)} is not a function", expr.pos)
         val args = expr.args.map { evaluate(it) }
-        return callValue(callee, args, expr.pos)
+        val named = expr.named.map { (name, value) -> name to evaluate(value) }
+        return callValue(callee, args, expr.pos, named)
     }
 }

@@ -48,6 +48,33 @@ class ZynMap(val entries: LinkedHashMap<Any, Any>, val mutable: Boolean) {
         if (entries.isEmpty()) "[:]" else entries.entries.joinToString(", ", "[", "]") { "${stringify(it.key)}: ${stringify(it.value)}" }
 }
 
+/**
+ * The layout of a data type, or of one enum variant: its type name (`Shape`), its own name
+ * (`Circle`) and fields. Records with the same shape object are the same kind of value.
+ */
+class RecordShape(val typeName: String, val name: String, val fields: List<Param>, val isVariant: Boolean) {
+    val fieldNames = fields.map { it.name }
+}
+
+/** A value of a data type (`User("Ada", 36)`) or an enum variant (`Circle(2.0)`, `Red`). */
+class ZynRecord(val shape: RecordShape, val values: List<Any>) {
+    fun field(name: String): Any? = shape.fieldNames.indexOf(name).let { if (it < 0) null else values[it] }
+
+    override fun equals(other: Any?) = other is ZynRecord && other.shape === shape && other.values == values
+    override fun hashCode() = 31 * shape.hashCode() + values.hashCode()
+    override fun toString() =
+        if (shape.fields.isEmpty() && shape.isVariant) shape.name
+        else shape.fieldNames.zip(values).joinToString(", ", "${shape.name}(", ")") { (n, v) -> "$n=${stringify(v)}" }
+}
+
+/** The enum itself, as a value: `Shape`. Gives qualified access like `Shape.Circle` and `Color.entries`. */
+class ZynEnumType(val name: String, val variants: LinkedHashMap<String, Any>) {
+    override fun toString() = "enum $name"
+}
+
+/** Stands in for a variant name used by two enums, so using it unqualified gives a clear error. */
+class AmbiguousName(val name: String, val owners: List<String>)
+
 fun readOnlyList(items: List<Any>) = ZynList(items.toMutableList(), mutable = false)
 
 /** The name of a value's type, as shown in error messages. */
@@ -62,6 +89,8 @@ fun typeName(value: Any): String = when (value) {
     is ZynRange -> "Range"
     is ZynList -> if (value.mutable) "MutableList" else "List"
     is ZynMap -> if (value.mutable) "MutableMap" else "Map"
+    is ZynRecord -> value.shape.typeName
+    is ZynEnumType -> "Enum"
     is ZynCallable -> "Function"
     else -> value::class.simpleName ?: "?"
 }

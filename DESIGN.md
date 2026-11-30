@@ -64,6 +64,20 @@
 17. `for i, item in list` gives the index too; `for key, value in map` loops over a map.
 18. `null`, `?.` and `??` arrived early (M4), because map lookups need them. They're checked while the
     program runs for now; M6 adds compile-time null safety.
+19. Named arguments and default values work for functions and data types: `Config(port = 3000)`.
+    Unnamed arguments must come before named ones.
+20. `data` and `enum` types are declared at the top level of a file, and can be used before their declaration.
+    Data types have no body yet; methods come with extension functions in M7.
+21. In patterns, lowercase names bind a variable (`Circle(r)`), and uppercase names refer to variants,
+    types or constants (`Red`, `PI`). A misspelled variant like `Rde` is an error, not a silent catch-all.
+22. A variant pattern without parentheses matches any value of that variant: `Circle -> "a circle"`.
+23. Patterns: `_`, literals, negative numbers, ranges (`0..<13`, `'a'..'z'`), names, variants and data types
+    with nested patterns (`Login(User(name, _))`), plus guards: `Rect(w, h) if w == h`.
+24. `match` without a subject checks conditions: `match { x > 0 -> "positive"  _ -> "other" }`.
+25. A branch after `->` is an expression, a single statement (`break`, `return x`, `x = 1`) or a `{ }` block.
+26. When two enums share a variant name, the plain name is ambiguous and must be written `Shape.Empty`.
+27. Use `_` for the catch-all branch; `else` is not allowed in `match`. If no branch matches, the program
+    stops with an error (M6 will check that every case is covered before the program runs).
 
 ## 4. Execution model (decided)
 
@@ -82,7 +96,7 @@
 2. **M2: Control flow.** ✅ `if`, `while`, `for`, ranges, booleans, strings with interpolation.
 3. **M3: Functions.** ✅ `fn`, return values, recursion, closures/lambdas, pipe `|>`.
 4. **M4: Collections.** ✅ Lists and maps, plus a few built-ins (`filter`, `map`, `count`).
-5. **M5: Data types.** `data`, enums with data, `match`.
+5. **M5: Data types.** ✅ `data`, enums with data, `match`.
 6. **M6: Type checker.** Static types with inference, null safety, generics.
 7. **M7: Classes.** Classes, interfaces, inheritance, extension functions.
 8. **M8: Errors.** `Result`, `try` propagation.
