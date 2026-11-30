@@ -1,5 +1,7 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
-    kotlin("jvm") version "2.0.21"
+    kotlin("jvm") version "2.4.21"
     application
 }
 
@@ -14,6 +16,24 @@ dependencies {
     // Writes JVM bytecode for the compiler
     implementation("org.ow2.asm:asm:9.7.1")
     testImplementation(kotlin("test"))
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+// Java 17 bytecode for both Kotlin and Java, whichever JDK (17 or newer) builds Zyn. The runtime in
+// src/main/java goes into the jars Zyn builds, which run on Java 17 and newer.
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_17
+    }
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    options.release = 17
 }
 
 application {

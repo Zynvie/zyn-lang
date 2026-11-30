@@ -1,4 +1,5 @@
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 
 plugins {
@@ -9,10 +10,20 @@ plugins {
 group = "dev.zyn"
 version = "0.1.0"
 
+// Java 21 bytecode (what IntelliJ 2025.2 runs on), built by whichever JDK you have: 21 or newer
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    options.release = 21
+}
+
 kotlin {
-    jvmToolchain(21)
     // A new compiler (it reads newer IDEs' libraries), producing code for the Kotlin that IntelliJ 2025.2 bundles
     compilerOptions {
+        jvmTarget = JvmTarget.JVM_21
         languageVersion = KotlinVersion.KOTLIN_2_2
         apiVersion = KotlinVersion.KOTLIN_2_2
     }
