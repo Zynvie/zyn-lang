@@ -17,7 +17,7 @@ class JavaTest {
     /** The test library, compiled once. */
     private val library: File by lazy {
         val out = kotlin.io.path.createTempDirectory("zyn-javalib").toFile()
-        val sources = File("src/test/resources/javalib/demo").listFiles()!!.filter { it.name.endsWith(".java") }.map { it.path }
+        val sources = File("src/test/resources/javalib").walkTopDown().filter { it.name.endsWith(".java") }.map { it.path }.toList()
         val javac = javax.tools.ToolProvider.getSystemJavaCompiler()
         assertEquals(0, javac.run(null, null, null, *(listOf("-d", out.path) + sources).toTypedArray()), "javac failed")
         out
@@ -148,6 +148,43 @@ class JavaTest {
         """.trimIndent())
         assertEquals("HEY, BOB!\n1\nSquare with area 9.0 and 4 corners\nSquare with area 9.0 and 4 corners\n" +
             "listener got start\nlambda got start\n3\n[start]\na handler\n[10, 20, 30]\ntrue\n", out)
+    }
+
+    @Test
+    fun `getters, class-file nullability and lambda overloads`() {
+        val out = ok("""
+            import demo.Greeter
+            let g = Greeter("Hi")
+            println(g.title)
+            println(g.isFriendly)
+            println(g.friendly)
+            println(g.later() ?? "not yet")
+            println(Greeter.either { println("ran") })
+            println(Greeter.either { s -> println("got {s}") })
+        """)
+        assertEquals("Hi!\ntrue\ntrue\nnot yet\nran\nrunnable\ngot value\nconsumer\n", out)
+        assertContains(typeError("import demo.Greeter\nprintln(Greeter(\"a\").later().length)"), "which might be null")
+    }
+
+    @Test
+    fun `Java can use Zyn classes before the program starts`() {
+        // Like a server creating a plugin's class: the file's top-level values must be set up first
+        val program = compileSource("""
+            let greeting = "set up by the file"
+            class Thing {
+                fn hello(): String = greeting
+            }
+        """.trimIndent(), "app.zyn", ModuleLoader(null, classpath = listOf(library))).program!!
+        val loader = BytesClassLoader(program.classes, java.net.URLClassLoader(arrayOf(library.toURI().toURL()), Zyn::class.java.classLoader))
+        val thread = Thread.currentThread()
+        val saved = thread.contextClassLoader
+        thread.contextClassLoader = loader
+        try {
+            val greeter = loader.loadClass("demo.Greeter")
+            assertEquals("set up by the file", greeter.getMethod("callFromJava", String::class.java, String::class.java).invoke(null, "AppZyn\$Thing", "hello"))
+        } finally {
+            thread.contextClassLoader = saved
+        }
     }
 
     @Test

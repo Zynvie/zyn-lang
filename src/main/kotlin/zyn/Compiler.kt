@@ -273,30 +273,39 @@ class Compiler(private val checker: Checker, private val file: String, private v
     private fun compileRun(stmts: List<Stmt>) {
         if (fileKey == PRELUDE_FILE) return // only declarations
         val isMain = fileKey == ""
-        val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, if (isMain) "zyn\$run" else "zyn\$init", "()V", null, null)
+        // zyn$init() runs once: when the program starts, when another file imports this one, or when Java
+        // first uses one of its classes (a plugin's class, say), so top-level values are always set up
+        cw.visitField(ACC_PUBLIC or ACC_STATIC, "zyn\$started", "Z", null, null).visitEnd()
+        val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, "zyn\$init", "()V", null, null)
         mv.visitCode()
-        if (!isMain) {
-            cw.visitField(ACC_PRIVATE or ACC_STATIC, "zyn\$started", "Z", null, null).visitEnd()
-            val first = Label()
-            mv.visitFieldInsn(GETSTATIC, className, "zyn\$started", "Z")
-            mv.visitJumpInsn(IFEQ, first)
-            mv.visitInsn(Opcodes.RETURN)
-            mv.visitLabel(first)
-            mv.visitInsn(ICONST_1)
-            mv.visitFieldInsn(PUTSTATIC, className, "zyn\$started", "Z")
-        }
-        val code = stmts.filter { it !is FnDecl && it !is TestDecl && it !is ClassDecl && it !is ImportStmt }
-        val gen = MethodGen(mv, JType.VOID, "zyn\$run", topLevel = true, cellNames = FreeVars.capturedInside(code))
-        if (isMain) mainProblem(stmts)?.let { (message, pos) ->
-            gen.line(pos)
-            gen.throwError(message)
-        }
+        val first = Label()
+        mv.visitFieldInsn(GETSTATIC, className, "zyn\$started", "Z")
+        mv.visitJumpInsn(IFEQ, first)
+        mv.visitInsn(Opcodes.RETURN)
+        mv.visitLabel(first)
+        mv.visitInsn(ICONST_1)
+        mv.visitFieldInsn(PUTSTATIC, className, "zyn\$started", "Z")
         initImports(mv)
-        gen.statements(code)
-        if (isMain && "main" in functions) mv.visitMethodInsn(INVOKESTATIC, className, "main", "()V", false)
+        val code = stmts.filter { it !is FnDecl && it !is TestDecl && it !is ClassDecl && it !is ImportStmt }
+        MethodGen(mv, JType.VOID, "zyn\$init", topLevel = true, cellNames = FreeVars.capturedInside(code)).statements(code)
         mv.visitInsn(Opcodes.RETURN)
         mv.visitMaxs(0, 0)
         mv.visitEnd()
+        if (!isMain) return
+
+        // The main file's zyn$run(): the checks, its code, then main() if there is one
+        val run = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, "zyn\$run", "()V", null, null)
+        run.visitCode()
+        val gen = MethodGen(run, JType.VOID, "zyn\$run", topLevel = true)
+        mainProblem(stmts)?.let { (message, pos) ->
+            gen.line(pos)
+            gen.throwError(message)
+        }
+        run.visitMethodInsn(INVOKESTATIC, className, "zyn\$init", "()V", false)
+        if ("main" in functions) run.visitMethodInsn(INVOKESTATIC, className, "main", "()V", false)
+        run.visitInsn(Opcodes.RETURN)
+        run.visitMaxs(0, 0)
+        run.visitEnd()
     }
 
     /**
@@ -306,6 +315,9 @@ class Compiler(private val checker: Checker, private val file: String, private v
     private fun compileTests(stmts: List<Stmt>) {
         val init = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, "zyn\$testInit", "()V", null, null)
         init.visitCode()
+        // Tests skip the loose top-level code: mark the file as started, so its classes don't run it
+        init.visitInsn(ICONST_1)
+        init.visitFieldInsn(PUTSTATIC, className, "zyn\$started", "Z")
         initImports(init)
         val lets = stmts.filterIsInstance<LetStmt>()
         MethodGen(init, JType.VOID, "zyn\$testInit", topLevel = true, cellNames = FreeVars.capturedInside(lets)).statements(lets)
@@ -391,6 +403,15 @@ class Compiler(private val checker: Checker, private val file: String, private v
             compileConstructor(w, decl, info, name, superName)
         }
         for (m in info.methods.values) compileMethod(w, m, info, name, decl.isInterface)
+        if (fileKey != PRELUDE_FILE) {
+            // Using the class (from Java too) first sets up its file's top-level values
+            val clinit = w.visitMethod(ACC_STATIC, "<clinit>", "()V", null, null)
+            clinit.visitCode()
+            clinit.visitMethodInsn(INVOKESTATIC, className, "zyn\$init", "()V", false)
+            clinit.visitInsn(Opcodes.RETURN)
+            clinit.visitMaxs(0, 0)
+            clinit.visitEnd()
+        }
         // Classes extending Java classes keep Java's toString()
         if (!decl.isInterface && !hasToString(info) && !extendsJava(info)) compileToString(w, info, name)
         w.visitEnd()
@@ -1303,6 +1324,7 @@ class Compiler(private val checker: Checker, private val file: String, private v
             checker.variantRefs[e]?.let { v -> return newRecord(v, emptyList(), e.pos) }
             checker.samConversions[e]?.let { iface -> return samValue(e, iface) }
             checker.javaFields[e]?.let { f -> return javaFieldGet(e, f) }
+            checker.javaGetters[e]?.let { m -> return javaGetterCall(e, m) }
             if (e is Variable) checker.implicitThis[e]?.let { t ->
                 // A bare name that means this.name
                 loadThis(e.pos)
@@ -2340,6 +2362,29 @@ class Compiler(private val checker: Checker, private val file: String, private v
             mv.visitTypeInsn(CHECKCAST, owner)
             mv.visitFieldInsn(GETFIELD, owner, f.name, desc)
             val result = fromJava(f.type, safe || isNullable(typeOf(e)), what)
+            if (!safe) return result
+            coerce(result, JType.OBJECT, e.pos)
+            mv.visitJumpInsn(GOTO, end)
+            mv.visitLabel(isNull)
+            mv.visitLabel(end)
+            return JType.OBJECT
+        }
+
+        /** event.player: Java's getPlayer(), read like a property (also `player` inside a subclass). */
+        private fun javaGetterCall(e: Expr, m: java.lang.reflect.Method): JType {
+            val safe = e is Get && e.safe
+            val isNull = Label()
+            val end = Label()
+            val receiverType: Type = if (e is Get) typeOf(e.obj) else checker.implicitThis[e]!!
+            val (owner, isInterface) = receiverOwner(receiverType, m.declaringClass)
+            if (e is Get) coerce(expr(e.obj), JType.OBJECT, e.pos) else loadThis(e.pos)
+            if (safe) {
+                mv.visitInsn(DUP)
+                mv.visitJumpInsn(IFNULL, isNull)
+            }
+            mv.visitTypeInsn(CHECKCAST, owner)
+            mv.visitMethodInsn(if (isInterface) INVOKEINTERFACE else INVOKEVIRTUAL, owner, m.name, org.objectweb.asm.Type.getMethodDescriptor(m), isInterface)
+            val result = fromJava(m.returnType, safe || isNullable(typeOf(e)), "Java's ${JavaInterop.shortName(m.declaringClass.name)}.${m.name}()")
             if (!safe) return result
             coerce(result, JType.OBJECT, e.pos)
             mv.visitJumpInsn(GOTO, end)

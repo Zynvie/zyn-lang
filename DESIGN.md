@@ -255,7 +255,10 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   (parameters accept read-only ones too), arrays → `List` (copied in and out), `void` → `Unit`.
 - Numbers: Zyn's 64-bit `Int` passed to an `int`, `short` or `byte` is checked: too big is a runtime error.
   Overloads are chosen by how well the arguments fit (`println(long)` over `println(int)` for an `Int`).
-- Nullability: results annotated `@Nullable` (any annotation with that name) are nullable. Other object results
+- Getters read like properties, as in Kotlin: `event.player` calls `getPlayer()`, `player.isOp` calls `isOp()`.
+  Inside a class extending a Java class, `server` means `getServer()`.
+- Nullability: results annotated `@Nullable` (any annotation with that name, also ones only kept in the class file,
+  like JetBrains' annotations that Paper uses; those are read with ASM) are nullable. Other object results
   are treated as not null and checked when they arrive, except where null is allowed anyway (`let x: T? = map.get(k)`,
   or a result that isn't used). Parameters of object types accept null unless annotated `@NotNull`.
 - Lambdas and function values can be passed where Java wants an interface with one abstract method
@@ -268,6 +271,10 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   strings, booleans, Java enum constants and lists of them. An annotated method with Java-typed parameters gets a
   twin with the real parameter classes in its signature (Java tools look for those), which carries the annotations.
 - Zyn classes are nested classes of the file's class (`AppZyn$Square`), so Java sees their simple names.
+- A file's top-level code runs once, in `zyn$init()`: when the program starts, when it's imported, or when Java
+  first uses one of its classes (a server creating a plugin's class), so top-level values are always set up.
+- A missing class on the classpath is an error that names the class, not a crash.
+- `--classpath` entries can be `libs/*` (every jar in a folder) or `libs/**` (also in subfolders).
 - Programs that use Java run through the JVM compiler, also with `zyn run`; the interpreter, the REPL and the
   native compiler can't use Java (they say so).
 
@@ -341,5 +348,5 @@ the prelude's) can't be compiled yet, since types are told apart by name. The co
 | 6 | `Result`/`try`, modules, tests: **the whole test suite passes on all three** | ✅ C6 | ✅ N6 |
 | 7 | Garbage collector | (the JVM has one) | ✅ N7 |
 | 8 | Java interop: Java classes, annotations, `--classpath`, resources | ✅ J1 | (JVM only) |
-| 9 | Example: a Minecraft plugin in Zyn, tested on a real server | J2 | (JVM only) |
+| 9 | Example: a Minecraft plugin in Zyn, tested on a real server | J2: built against Paper 1.21.11; server test pending | (JVM only) |
 | 10 | `zyn build --native` without the user installing Zig (Zyn downloads it) | | N8 |
