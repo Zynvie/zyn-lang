@@ -120,6 +120,9 @@ void zyn_print(ZynString* s);
 void zyn_println(ZynString* s);
 void zyn_println_empty(void);
 
+/** Keeps the command-line arguments, for args(). */
+void zyn_set_args(int argc, char** argv);
+
 /** Runs the program on a thread with a big stack, and returns the exit code. */
 int zyn_start(void (*run)(void));
 /** For `zyn test`: runs [init] (imports and top-level variables), then each test, and prints the results. */

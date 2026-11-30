@@ -45,4 +45,7 @@ tasks.test {
     useJUnitPlatform()
     // Tests run programs on threads with big stacks (deep recursion); keep the heap modest beside them
     maxHeapSize = "1g"
+    // A UTF-8 locale, so Java passes non-ASCII command-line arguments to native test programs intact
+    // (with a plain "C" locale it turns them into '?', as any Java program would)
+    environment("LC_ALL", "C.UTF-8")
 }

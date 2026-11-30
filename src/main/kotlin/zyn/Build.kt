@@ -55,7 +55,7 @@ fun mainProblem(stmts: List<Stmt>): Pair<String, Pos>? {
     if (loose != null) {
         return "This file has fn main(), so the top level can only declare things (fn, let, var, data, enum, class, interface). Move this code into main()" to loose.pos
     }
-    if (main.params.isNotEmpty()) return "main() can't take parameters" to main.pos
+    if (main.params.size > 1) return "main() takes no parameters, or one: fn main(args: List<String>)" to main.pos
     return null
 }
 
@@ -127,6 +127,7 @@ fun runCompiled(
     errors: (String) -> Unit,
     loader: ModuleLoader = ModuleLoader(null),
     mode: Mode = Mode.RUN,
+    programArgs: List<String> = emptyList(),
 ): Int {
     val sources = { mapOf(file to source) + loader.sources }
     val result = try {
@@ -145,6 +146,8 @@ fun runCompiled(
     val classLoader = BytesClassLoader(result.program.classes, parent)
     val main = classLoader.loadClass(result.program.mainClass.replace('/', '.'))
     val previous = zyn.runtime.Zyn.output
+    val previousArgs = zyn.runtime.Zyn.args
+    zyn.runtime.Zyn.args = programArgs.toTypedArray()
     val err = ByteArrayOutputStream()
     var code = 0
     zyn.runtime.Zyn.output = java.util.function.Consumer { output(it) }
@@ -157,6 +160,7 @@ fun runCompiled(
         thread.join()
     } finally {
         zyn.runtime.Zyn.output = previous
+        zyn.runtime.Zyn.args = previousArgs
     }
     if (err.size() > 0) errors(err.toString(Charsets.UTF_8))
     return code

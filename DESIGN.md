@@ -51,6 +51,9 @@
 7. Result propagation uses a `try` keyword: `let n = try text.toInt()`. On `Err`, the function returns that `Err`.
 8. A file is either a script (top-level statements) or has `fn main()`. With `main`, the top level may
    only declare things (`fn`, `let`, `var`); those run first, then `main()` is called.
+   Command-line arguments: `fn main(args: List<String>)` gets them, and the built-in `args()` returns them
+   anywhere (scripts too). `zyn run app.zyn a b c` passes what comes after the file; built programs
+   (`java -jar app.jar a b c`, `./app a b c`) get theirs.
 9. Pipes: `x |> f(a)` means `f(x, a)`. To pipe into a function stored in a variable, use `x |> add100`.
 10. Trailing lambdas are not allowed directly in an `if`/`while`/`for` header, where `{` starts the body.
     Use parentheses: `if list.any({ it > 3 }) { ... }`.

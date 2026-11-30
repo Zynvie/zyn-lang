@@ -1307,6 +1307,42 @@ class CompilerTest {
     }
 
     @Test
+    fun `command-line arguments`() {
+        val args = listOf("one", "two words", "--flag", "ünïcödé")
+        fun outputs(program: String, args: List<String>): List<String> {
+            val results = mutableListOf<String>()
+            val i = StringBuilder()
+            assertEquals(0, Zyn.run(program, "test.zyn", { i.append(it) }, {}, args = args))
+            results += i.toString()
+            val c = StringBuilder()
+            assertEquals(0, runCompiled(program, "test.zyn", { c.append(it) }, {}, programArgs = args))
+            results += c.toString()
+            if (hasZig) {
+                val n = StringBuilder()
+                assertEquals(0, runNative(program, "test.zyn", { n.append(it) }, {}, programArgs = args))
+                results += n.toString()
+            }
+            return results
+        }
+        // fn main(argv: List<String>) and args() see the same list (a parameter named args would hide args())
+        val withMain = "fn main(argv: List<String>) {\n    println(argv)\n    println(argv.size)\n    println(args() == argv)\n    println(argv[1].length)\n}\n"
+        for (out in outputs(withMain, args)) assertEquals("[one, two words, --flag, ünïcödé]\n4\ntrue\n9\n", out)
+        // A script reads them with args(); with none, the list is empty
+        for (out in outputs("println(args())\nprintln(args().isEmpty())\n", emptyList())) assertEquals("[]\ntrue\n", out)
+        // fn main() without parameters still works
+        for (out in outputs("fn main() {\n    println(\"no args needed\")\n}\n", args)) assertEquals("no args needed\n", out)
+    }
+
+    @Test
+    fun `main takes nothing or the arguments`() {
+        for (bad in listOf("fn main(n: Int) {}", "fn main(a: List<String>, b: Int) {}", "fn main(args: List<Int>) {}")) {
+            val err = StringBuilder()
+            assertEquals(65, Zyn.run(bad, "test.zyn", {}, { err.append(it) }), bad)
+            assertContains(err.toString(), "main() takes no parameters, or the command-line arguments: fn main(args: List<String>)")
+        }
+    }
+
+    @Test
     fun `a built jar runs with java -jar`() {
         val dir = kotlin.io.path.createTempDirectory("zyn").toFile()
         val result = compileSource("fn main() {\n  println(\"from a jar: {6 * 7}\")\n}", "app.zyn")

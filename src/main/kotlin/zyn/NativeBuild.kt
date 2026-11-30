@@ -109,6 +109,7 @@ fun runNative(
     loader: ModuleLoader = ModuleLoader(null),
     mode: Mode = Mode.RUN,
     environment: Map<String, String> = emptyMap(),
+    programArgs: List<String> = emptyList(),
 ): Int {
     val sources = { mapOf(file to source) + loader.sources }
     val (c, result) = try {
@@ -128,7 +129,7 @@ fun runNative(
             errors(problem)
             return 71
         }
-        val process = ProcessBuilder(exe.absolutePath).also { it.environment().putAll(environment) }.start()
+        val process = ProcessBuilder(listOf(exe.absolutePath) + programArgs).also { it.environment().putAll(environment) }.start()
         val out = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
         val err = process.errorStream.bufferedReader(Charsets.UTF_8).readText()
         process.waitFor()

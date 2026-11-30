@@ -46,7 +46,8 @@ build/install/zyn/bin/zyn test examples/tour.zyn
 ```
 
 `zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
-right away. `zyn lsp` is a language server for editors (errors as you type, hover, go to definition, completion);
+right away. What comes after the file goes to the program: `zyn run app.zyn a b` → `fn main(args: List<String>)`
+gets `[a, b]`, and so does the built-in `args()`. `zyn lsp` is a language server for editors (errors as you type, hover, go to definition, completion);
 [editors/vscode](editors/vscode) uses it in VS Code, along with syntax highlighting, and
 [editors/intellij](editors/intellij) has an IntelliJ plugin that uses it through IntelliJ's built-in LSP support. Imports are found next to the file you run.
 
