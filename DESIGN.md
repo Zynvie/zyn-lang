@@ -348,5 +348,5 @@ the prelude's) can't be compiled yet, since types are told apart by name. The co
 | 6 | `Result`/`try`, modules, tests: **the whole test suite passes on all three** | ✅ C6 | ✅ N6 |
 | 7 | Garbage collector | (the JVM has one) | ✅ N7 |
 | 8 | Java interop: Java classes, annotations, `--classpath`, resources | ✅ J1 | (JVM only) |
-| 9 | Example: a Minecraft plugin in Zyn, tested on a real server | J2: built against Paper 1.21.11; server test pending | (JVM only) |
+| 9 | Example: a Minecraft plugin in Zyn, tested on a real server | ✅ J2 (Paper 1.21.11) | (JVM only) |
 | 10 | `zyn build --native` without the user installing Zig (Zyn downloads it) | | N8 |
