@@ -185,12 +185,13 @@
 
 ---
 
-# Part 2: Compiling to the JVM (proposed)
+# Part 2: Compiling to the JVM
 
-Goal: `zyn build` turns Zyn code into real JVM `.class`/`.jar` files, as fast as Kotlin, which can use
-Java libraries and can be loaded as **Minecraft (Paper) plugins**.
+Goal: `zyn build` turns Zyn code into real JVM `.class`/`.jar` files, about as fast as Kotlin, that can use
+any Java library. Zyn stays a general-purpose language: nothing in it is specific to one kind of program.
+(Minecraft plugins are one thing this makes possible; they'll be an example project, not a feature.)
 
-Baseline before starting: `fib(27)` plus a 3-million-step loop takes 1.37 s with the interpreter
+Speed: `fib(27)` plus a 3-million-step loop takes 1.37 s with the interpreter, 0.08 s compiled (after C1),
 and 0.06 s as Java.
 
 ## How it fits together
@@ -198,24 +199,25 @@ and 0.06 s as Java.
 ```
 .zyn → Lexer → Parser → Type checker ──→ Interpreter      (zyn run, zyn repl: quick, no build step)
                               │
-                              └──→ Compiler → .class files → .jar   (zyn build: fast, Java interop, plugins)
+                              └──→ Compiler → .class files → .jar   (zyn build: fast, uses Java libraries)
                                      │
-                                     └── uses zyn-runtime.jar (the standard library, Result, ...)
+                                     └── uses the Zyn runtime (zyn.runtime: printing, errors, the standard library)
 ```
 
 - The type checker records the type of every expression, which the compiler needs.
 - The compiler writes JVM bytecode with **ASM**, the standard library for this (Kotlin's compiler uses it too).
+- The runtime is written in plain Java, so compiled programs don't need Kotlin's libraries.
 - The interpreter stays: it powers `zyn repl` and quick runs, and it's the reference the compiler is tested
-  against. Every existing test runs on **both** and must give the same output.
+  against: programs must print the same thing on both.
 
 ## How Zyn maps to the JVM
 
 | Zyn | JVM |
 |---|---|
-| A file | A class with static methods (`geometry.zyn` → `GeometryKt`-style class) |
+| A file `geometry.zyn` | A class `GeometryZyn` with static methods and fields |
 | `Int`, `Float`, `Bool`, `Char` | `long`, `double`, `boolean`, `char` (boxed when generic or nullable) |
 | `String` | `java.lang.String` |
-| `List`, `Map` | `java.util.List`, `java.util.Map`, so they work with Java code directly |
+| `List`, `Map` | `java.util.List`, `java.util.Map`, so they work with Java code directly *(decided)* |
 | `class`, `interface` | JVM classes and interfaces |
 | `data` | A final class with `equals`, `hashCode`, `toString`, `copy` |
 | `enum` with data | An abstract class with one subclass per variant |
@@ -224,58 +226,36 @@ and 0.06 s as Java.
 | `match` | `instanceof` checks and jumps |
 | `try` | Check for `Err`, return it early |
 
+Bytecode targets **Java 17**, so it runs on Java 17 and newer.
+
 ## Java interop
 
-- Java classes are imported like Zyn modules: `import org.bukkit.entity.Player`. A `.zyn` file with that
-  path wins; otherwise it's looked up as a Java class.
+- Java classes use the same `import` as Zyn files *(decided)*: `import java.util.{UUID, Random}`,
+  `import org.example.Thing`. A `.zyn` file at that path wins; otherwise it's looked up as a Java class.
+  If neither exists, the error says where it looked.
 - The type checker reads Java classes (methods, fields, constructors, superclasses) from the classpath.
-- Nullability: Java values annotated `@Nullable` are nullable (`Player?`), `@NotNull` ones aren't.
-  Paper's API is annotated this way. Unannotated values are treated as not null, but checked when they arrive.
-- Numbers: Zyn's `Int` converts to Java's `int`/`short`/`byte` and `Float` to `float` automatically when calling
-  Java, with an overflow check.
-- Zyn classes can extend Java classes (`JavaPlugin`) and implement Java interfaces (`Listener`).
-- Annotations: `@EventHandler fn onJoin(...)`.
+- Nullability: Java values annotated `@Nullable` are nullable, `@NotNull` ones aren't. Unannotated values are
+  treated as not null, but checked when they arrive.
+- Numbers: Zyn's `Int` converts to Java's `int`/`short`/`byte` and `Float` to `float` automatically when
+  calling Java, with an overflow check.
+- Zyn classes can extend Java classes and implement Java interfaces.
+- Annotations, as a general JVM feature: `@Test fn ...`, `@EventHandler fn ...`.
 
-## Minecraft plugins
+## Building
 
-```zyn
-import org.bukkit.plugin.java.JavaPlugin
-import org.bukkit.event.Listener
-import org.bukkit.event.EventHandler
-import org.bukkit.event.player.PlayerJoinEvent
-
-@Plugin(name = "Hello", version = "1.0")
-class HelloPlugin : JavaPlugin(), Listener {
-    override fn onEnable() {
-        server.pluginManager.registerEvents(this, this)
-    }
-
-    @EventHandler
-    fn onJoin(event: PlayerJoinEvent) {
-        event.player.sendMessage("Welcome, {event.player.name}!")
-    }
-}
-```
-
-`zyn build --plugin` produces a jar with `plugin.yml` generated from `@Plugin`, and the Zyn runtime included.
-Target: Paper on Java 21.
+- `zyn build app.zyn` makes `app.jar`. By default the Zyn runtime is included, so `java -jar app.jar` just works.
+- `--classpath lib1.jar:lib2.jar` compiles against Java libraries.
+- Files in a `resources/` folder next to the program are copied into the jar (config files, images, ...).
 
 ## Milestones
 
 | # | Milestone | Done when |
 |---|---|---|
-| C1 | Compiler skeleton | Numbers, `let`/`var`, `if`, loops, functions and `println` compile to a `.class` that `java` runs |
-| C2 | Strings and collections | Interpolation, lists, maps, ranges, the standard library (`zyn-runtime.jar`) |
+| C1 ✅ | Compiler skeleton | Numbers, strings, `let`/`var`, `if`, loops, functions and `println` compile to a jar that `java -jar` runs |
+| C2 | Collections | Lists, maps, ranges, the standard library in the runtime |
 | C3 | Lambdas and closures | Lambdas, captured variables, pipes, higher-order functions |
 | C4 | Data types | `data`, enums with data, `match`, null safety at runtime |
 | C5 | Classes | Classes, interfaces, inheritance, extension functions, generics |
 | C6 | Everything else | `Result`/`try`, modules, tests. **The whole test suite passes on both backends** |
-| J1 | Java interop | Import and use Java classes; extend Java classes; annotations |
-| J2 | Minecraft | `zyn build --plugin`, a working Paper plugin, tested on a real server |
-
-## Decisions to confirm
-
-1. Java classes use the same `import` as Zyn modules (no special syntax).
-2. Zyn `List`/`Map` become `java.util` collections in compiled code.
-3. Paper on Java 21 as the Minecraft target.
-4. Plugin info comes from an `@Plugin(...)` annotation on the main class.
+| J1 | Java interop | Import and use Java classes, extend them, annotations, `--classpath`, resources |
+| J2 | Example: Minecraft | `examples/minecraft-plugin/`: a Paper plugin written in Zyn, tested on a real server |

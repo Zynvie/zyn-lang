@@ -734,6 +734,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             error("'${stmt.name}' is already defined", stmt.pos)
             return
         }
+        letTypes[stmt] = type
         scope.symbols[stmt.name] = VarSym(type, stmt.mutable, declared != null, warnAs = UnusedKind.VARIABLE, name = stmt.name, pos = stmt.pos)
     }
 
@@ -926,6 +927,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 }
                 val sig = Sig(decl.name, decl.typeParams, receiver, params, ret, kind)
                 sym.sig = sig
+                fnSigs[decl] = sig
                 sig
             }
         }
@@ -987,7 +989,25 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
      * inference (lambda parameters, empty lists). [used] is false when the value is thrown away,
      * so `if`/`match` branches may have different types.
      */
-    private fun checkExpr(expr: Expr, expected: Type? = null, used: Boolean = true): Type = when (expr) {
+    // ---- What the compiler needs to know -------------------------------------
+    // Keyed by identity: two equal-looking expressions in different places are different entries.
+
+    /** The type of every expression. */
+    val exprTypes = java.util.IdentityHashMap<Expr, Type>()
+
+    /** The type of every `let`/`var`. */
+    val letTypes = java.util.IdentityHashMap<LetStmt, Type>()
+
+    /** The signature of every fn. */
+    val fnSigs = java.util.IdentityHashMap<FnDecl, Sig>()
+
+    private fun checkExpr(expr: Expr, expected: Type? = null, used: Boolean = true): Type {
+        val t = checkExprInner(expr, expected, used)
+        exprTypes[expr] = t
+        return t
+    }
+
+    private fun checkExprInner(expr: Expr, expected: Type?, used: Boolean): Type = when (expr) {
         is IntLit -> Types.INT
         is FloatLit -> Types.FLOAT
         is StringLit -> Types.STRING
