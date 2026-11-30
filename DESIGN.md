@@ -267,9 +267,14 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   `zyn build --native --target windows` makes a Windows `.exe` on Linux.
 - Zig is found through `$ZYN_ZIG`, `zig` on the PATH, or `python3 -m ziglang` (`pip install ziglang`).
 - The runtime is C (`src/main/resources/native/`): strings, printing, Zyn's Int rules, errors with line numbers,
-  and Java-identical number formatting.
+  Java-identical number formatting, collections, and the standard library (`zyn_std.c`, mirroring `Std.java`).
+  Tests check that both runtimes have every built-in, with matching types.
 - Programs run on a thread with a 512 MB stack, and count nested calls, so deep recursion works and endless
   recursion gives a Zyn error instead of a crash.
+- Lists, maps, nullable and generic values are `ZynVal`s: a tag plus the value (like the JVM's boxed objects,
+  but numbers don't need allocating). Maps keep insertion order with a hash index.
+- Strings are UTF-8 and indexed by character. `uppercase`/`lowercase` and `isLetter` handle ASCII and
+  Latin-1 (é → É), not every alphabet yet.
 - Memory is never freed yet: programs give it back when they exit. A garbage collector is its own milestone.
 - Native programs can't use Java libraries.
 
@@ -278,7 +283,7 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 | # | Milestone | JVM | Native |
 |---|---|---|---|
 | 1 | Numbers, strings, variables, `if`, loops, functions | ✅ C1 | ✅ N1 |
-| 2 | Lists, maps, ranges, `null`, the standard library without lambdas | C2 | N2 |
+| 2 | Lists, maps, ranges, `null`, the standard library without lambdas | ✅ C2 | ✅ N2 |
 | 3 | Lambdas, closures, pipes, the rest of the standard library | C3 | N3 |
 | 4 | `data`, enums with data, `match` | C4 | N4 |
 | 5 | Classes, interfaces, inheritance, extension functions, generics | C5 | N5 |

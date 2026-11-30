@@ -79,7 +79,38 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         Types.CHAR -> "uint32_t"
         Types.STRING -> "ZynString*"
         Types.UNIT -> "ZynUnit"
-        else -> nativeNotYet("values of type ${show(n)}", milestoneFor(n), pos)
+        // Collections, ranges, nullable values and generic values are ZynVals
+        else -> when {
+            n is NullableType || n is VarType || n is ParamType || n == Types.ANY -> "ZynVal"
+            n is SimpleType && n.name in setOf("List", "MutableList", "Map", "MutableMap", "Range", "Iterable") -> "ZynVal"
+            else -> nativeNotYet("values of type ${show(n)}", milestoneFor(n), pos)
+        }
+    }
+
+    /** Converts [code] of C type [from] to the C type [to], boxing into or unboxing out of ZynVal. */
+    private fun adapt(code: String, from: String, to: String): String = when {
+        from == to -> code
+        to == "void" -> "(void)($code)"
+        to == "ZynVal" -> when (from) {
+            "int64_t" -> "zyn_v_int($code)"
+            "double" -> "zyn_v_float($code)"
+            "bool" -> "zyn_v_bool($code)"
+            "uint32_t" -> "zyn_v_char($code)"
+            "ZynString*" -> "zyn_v_str($code)"
+            "ZynUnit" -> "({ (void)($code); zyn_v_unit(); })"
+            else -> "({ (void)($code); zyn_v_unit(); })" // void: a Unit value
+        }
+        from == "ZynVal" -> when (to) {
+            "int64_t" -> "zyn_as_int($code)"
+            "double" -> "zyn_as_float($code)"
+            "bool" -> "zyn_as_bool($code)"
+            "uint32_t" -> "zyn_as_char($code)"
+            "ZynString*" -> "zyn_as_str($code)"
+            else -> "((ZynUnit)0)"
+        }
+        from == "int64_t" && to == "double" -> "((double)($code))"
+        from == "void" && to == "ZynUnit" -> "({ (void)($code); (ZynUnit)0; })"
+        else -> code
     }
 
     /** The C type for a function's result: Unit and Nothing return nothing. */
@@ -89,9 +120,8 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     }
 
     private fun milestoneFor(t: Type): String = when {
-        t is NullableType -> "N2"
         t is FnType -> "N3"
-        t is SimpleType && t.name in setOf("List", "MutableList", "Map", "MutableMap", "Range") -> "N2"
+        t is SimpleType && (checker.isDataName(t.name) || checker.enumInfo(t.name) != null) -> "N4"
         else -> "N5"
     }
 
@@ -111,7 +141,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     private fun function(fn: FnDecl): String {
         val sig = checker.fnSigs.getValue(fn)
         val ret = cReturn(sig.ret, fn.pos)
-        val gen = Gen(fn.name)
+        val gen = Gen(fn.name, returnCType = ret)
         fn.params.forEachIndexed { i, p -> gen.declareNamed(p.name, "zl_${p.name}_$i", sig.params[i].type) }
 
         val sb = StringBuilder()
@@ -119,7 +149,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         if (fn.expressionBody) {
             val expr = (fn.body.statements.single() as ExprStmt).expr
             val value = gen.expr(expr)
-            if (ret == "void") sb.appendLine("    $value;") else sb.appendLine("    return $value;")
+            if (ret == "void") sb.appendLine("    $value;") else sb.appendLine("    return ${gen.adaptPublic(value, gen.wantedPublic(expr), ret)};")
         } else {
             gen.statements(fn.body.statements, sb, "    ")
             if (ret != "void") sb.appendLine("    zyn_error(\"Runtime error\", \"'${fn.name}' reached its end without returning a value\", ${fn.pos.line});")
@@ -179,7 +209,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     }
 
     /** Writes the C code of one function body. */
-    private inner class Gen(val fnName: String, val topLevel: Boolean = false) {
+    private inner class Gen(val fnName: String, val topLevel: Boolean = false, val returnCType: String = "void") {
         /** Zyn name → (C name, type) */
         private val scopes = ArrayDeque<MutableMap<String, Pair<String, Type>>>().apply { addLast(mutableMapOf()) }
         private val loops = ArrayDeque<NativeLoop>()
@@ -221,7 +251,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 is ExprStmt -> sb.appendLine("$indent(void)(${expr(s.expr)});")
                 is LetStmt -> {
                     val type = cType(checker.letTypes.getValue(s), s.pos)
-                    val value = valueOf(s.value)
+                    val value = adapt(valueOf(s.value), valueCType(s.value), type)
                     if (topLevel && scopes.size == 1) {
                         sb.appendLine("${indent}zg_${s.name} = $value;")
                     } else {
@@ -237,7 +267,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                         sb.appendLine("$indent(void)(${expr(s.value)});")
                         sb.appendLine("${indent}return;")
                     } else {
-                        sb.appendLine("${indent}return ${expr(s.value)};")
+                        sb.appendLine("${indent}return ${adapt(expr(s.value), wanted(s.value), returnCType)};")
                     }
                 }
                 is WhileStmt -> {
@@ -260,15 +290,42 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             }
         }
 
+        private fun valueCType(e: Expr): String = if (norm(typeOf(e)) == Types.UNIT) "ZynUnit" else cType(typeOf(e), e.pos)
+
         /** An expression whose value is stored: Unit values become (ZynUnit)0. */
         private fun valueOf(e: Expr): String =
             if (norm(typeOf(e)) == Types.UNIT) "({ (void)(${expr(e)}); (ZynUnit)0; })" else expr(e)
 
+        private fun assignIndex(s: AssignStmt, target: Index, sb: StringBuilder, indent: String) {
+            val objType = norm(typeOf(target.obj)) as SimpleType
+            val isMap = objType.name == "Map" || objType.name == "MutableMap"
+            val elemType = elementType(objType)
+            val obj = fresh("c")
+            val key = fresh("k")
+            sb.appendLine("$indent{")
+            sb.appendLine("$indent    ZynVal $obj = ${expr(target.obj)};")
+            sb.appendLine("$indent    ${if (isMap) "ZynVal $key = ${boxed(target.index)}" else "int64_t $key = ${expr(target.index)}"};")
+            val value = if (s.op.type == EQ) {
+                boxed(s.value)
+            } else {
+                val current = if (isMap) "zyn_map_get_existing($obj, $key, ${s.pos.line})" else "zyn_list_get($obj, $key, ${s.pos.line})"
+                val op = when (s.op.type) {
+                    PLUS_EQ -> PLUS; MINUS_EQ -> MINUS; STAR_EQ -> STAR; SLASH_EQ -> SLASH
+                    else -> PERCENT
+                }
+                val elemC = cType(elemType, s.pos)
+                adapt(arithmetic(op, adapt(current, "ZynVal", elemC), elemType, expr(s.value), typeOf(s.value), elemType, s.pos), elemC, "ZynVal")
+            }
+            sb.appendLine(if (isMap) "$indent    zyn_map_put($obj, $key, $value);" else "$indent    zyn_list_set($obj, $key, $value, ${s.pos.line});")
+            sb.appendLine("$indent}")
+        }
+
         private fun assign(s: AssignStmt, sb: StringBuilder, indent: String) {
-            val target = s.target as? Variable ?: nativeNotYet("assigning to list items and properties", "N2", s.pos)
+            if (s.target is Index) return assignIndex(s, s.target, sb, indent)
+            val target = s.target as? Variable ?: nativeNotYet("assigning to properties", "N5", s.pos)
             val (cName, varType) = lookupTyped(target.name) ?: throw compileError("Unknown variable '${target.name}'", target.pos)
             if (s.op.type == EQ) {
-                sb.appendLine("$indent$cName = ${valueOf(s.value)};")
+                sb.appendLine("$indent$cName = ${adapt(valueOf(s.value), valueCType(s.value), cType(varType, s.pos))};")
                 return
             }
             val op = when (s.op.type) {
@@ -279,10 +336,48 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             sb.appendLine("$indent$cName = ${arithmetic(op, cName, leftType, expr(s.value), norm(typeOf(s.value)), leftType, s.pos)};")
         }
 
-        /** for i in a..b / a..<b. Loops over lists and strings come with collections in N2. */
+        /** for x in list / string / range, for i, x in list, for key, value in map. */
+        private fun iteratorLoop(s: ForStmt, sb: StringBuilder, indent: String) {
+            val iterType = norm(typeOf(s.iterable)) as SimpleType
+            val isMap = iterType.name == "Map" || iterType.name == "MutableMap"
+            val types = loopTypes(iterType, s.names.size)
+            val it = fresh("it")
+            val k = fresh("key")
+            val v = fresh("val")
+            val index = fresh("n")
+            val loop = NativeLoop(fresh("cont"), fresh("brk"))
+            val withIndex = s.names.size == 2 && !isMap
+            sb.appendLine("$indent{")
+            sb.appendLine("$indent    ZynIter $it;")
+            if (iterType.name == "String") sb.appendLine("$indent    zyn_iter_init_str(&$it, ${expr(s.iterable)});")
+            else sb.appendLine("$indent    zyn_iter_init(&$it, ${expr(s.iterable)}, ${s.pos.line});")
+            sb.appendLine("$indent    ZynVal $k, $v;")
+            sb.appendLine("$indent    int64_t $index = -1;")
+            sb.appendLine("$indent    while (zyn_iter_next(&$it, &$k, &$v)) {")
+            sb.appendLine("$indent        $index++;")
+            scoped {
+                if (isMap) {
+                    sb.appendLine("$indent        ${cType(types[0], s.pos)} ${declare(s.names[0], types[0])} = ${adapt(k, "ZynVal", cType(types[0], s.pos))};")
+                    sb.appendLine("$indent        ${cType(types[1], s.pos)} ${declare(s.names[1], types[1])} = ${adapt(v, "ZynVal", cType(types[1], s.pos))};")
+                } else {
+                    if (withIndex) sb.appendLine("$indent        int64_t ${declare(s.names[0], Types.INT)} = $index;")
+                    val itemType = types.last()
+                    sb.appendLine("$indent        ${cType(itemType, s.pos)} ${declare(s.names.last(), itemType)} = ${adapt(v, "ZynVal", cType(itemType, s.pos))};")
+                }
+                loops.addLast(loop)
+                block(s.body, sb, "$indent        ")
+                loops.removeLast()
+            }
+            sb.appendLine("$indent        ${loop.continueLabel}: ;")
+            sb.appendLine("$indent    }")
+            sb.appendLine("$indent    ${loop.breakLabel}: ;")
+            sb.appendLine("$indent}")
+        }
+
+        /** for i in a..b / a..<b is a plain counting loop; anything else goes through ZynIter. */
         private fun forLoop(s: ForStmt, sb: StringBuilder, indent: String) {
-            val range = s.iterable as? RangeExpr ?: nativeNotYet("loops over lists, strings and range variables", "N2", s.iterable.pos)
-            if (s.names.size != 1) nativeNotYet("loops with two names", "N2", s.pos)
+            val range = s.iterable as? RangeExpr
+            if (range == null || s.names.size != 1) return iteratorLoop(s, sb, indent)
             val counter = fresh("i")
             val end = fresh("end")
             val loop = NativeLoop(fresh("cont"), fresh("brk"))
@@ -308,16 +403,43 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
 
         // ---- Expressions: each becomes a C expression ----
 
-        fun expr(e: Expr): String = when (e) {
+        /** The C type an expression's value should have (void for Unit and Nothing). */
+        private fun wanted(e: Expr): String = cReturn(typeOf(e), e.pos)
+
+        fun adaptPublic(code: String, from: String, to: String) = adapt(code, from, to)
+        fun wantedPublic(e: Expr) = wanted(e)
+
+        /** C code for [e], with the C type of its Zyn type (unboxing after smart casts, for example). */
+        fun expr(e: Expr): String {
+            val (code, produced) = raw(e)
+            return adapt(code, produced, wanted(e))
+        }
+
+        /** C code for [e] and the C type it really has. Most expressions already have the wanted type. */
+        private fun raw(e: Expr): Pair<String, String> = when (e) {
+            is Variable -> {
+                val (cName, type) = lookupTyped(e.name) ?: run {
+                    if (e.name in functions) nativeNotYet("functions as values", "N3", e.pos)
+                    throw compileError("Unknown variable '${e.name}'", e.pos)
+                }
+                cName to cType(type, e.pos)
+            }
+            is NullLit -> "ZYN_NULLV" to "ZynVal"
+            is Index -> index(e)
+            is Get -> get(e)
+            is Call -> call(e)
+            is Binary -> if (e.op.type == QUESTION_QUESTION) elvis(e) else plain(e)
+            else -> plain(e)
+        }
+
+        private fun plain(e: Expr): Pair<String, String> = exprPlain(e) to wanted(e)
+
+        private fun exprPlain(e: Expr): String = when (e) {
             is IntLit -> if (e.value == Long.MIN_VALUE) "INT64_MIN" else "INT64_C(${e.value})"
             is FloatLit -> floatLiteral(e.value)
             is BoolLit -> if (e.value) "true" else "false"
             is CharLit -> "((uint32_t)${e.value.code})"
             is StringLit -> literal(e.value)
-            is Variable -> lookup(e.name) ?: run {
-                if (e.name in functions) nativeNotYet("functions as values", "N3", e.pos)
-                throw compileError("Unknown variable '${e.name}'", e.pos)
-            }
             is StringTemplate -> {
                 val sb = fresh("sb")
                 val parts = e.parts.joinToString(" ") { part ->
@@ -335,13 +457,59 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             }
             is Binary -> binary(e)
             is IfExpr -> ifExpr(e)
-            is Call -> call(e)
-            is NullLit -> nativeNotYet("null", "N2", e.pos)
-            is ListLit, is MapLit, is Index, is RangeExpr -> nativeNotYet("lists, maps and ranges", "N2", e.pos)
+            is ListLit -> if (e.items.isEmpty()) "zyn_list_lit(0, NULL)" else
+                "zyn_list_lit(${e.items.size}, (ZynVal[]){${e.items.joinToString(", ") { boxed(it) }}})"
+            is MapLit -> if (e.entries.isEmpty()) "zyn_map_lit(0, NULL)" else
+                "zyn_map_lit(${e.entries.size}, (ZynVal[]){${e.entries.joinToString(", ") { "${boxed(it.first)}, ${boxed(it.second)}" }}})"
+            is RangeExpr -> ordered(e.start, e.end) { a, b -> "zyn_range($a, $b, ${e.inclusive}, ${e.pos.line})" }
             is Lambda -> nativeNotYet("lambdas", "N3", e.pos)
             is MatchExpr -> nativeNotYet("match", "N4", e.pos)
-            is Get -> nativeNotYet("members like .length", "N2", e.pos)
+            is IsExpr -> nativeNotYet("'is'", "N4", e.pos)
             else -> nativeNotYet("this expression", "a later milestone", e.pos)
+        }
+
+        /** The value of [e] as a ZynVal. */
+        private fun boxed(e: Expr): String = adapt(expr(e), wanted(e), "ZynVal")
+
+        /** left ?? right */
+        private fun elvis(e: Binary): Pair<String, String> {
+            val t = fresh("v")
+            return "({ ZynVal $t = ${boxed(e.left)}; zyn_is_null($t) ? ${boxed(e.right)} : $t; })" to "ZynVal"
+        }
+
+        private fun index(e: Index): Pair<String, String> {
+            val objType = norm(typeOf(e.obj)) as SimpleType
+            return when (objType.name) {
+                "String" -> ordered(e.obj, e.index) { s, i -> "zyn_char_at($s, $i, ${e.pos.line})" } to "uint32_t"
+                "Map", "MutableMap" -> {
+                    val m = fresh("m")
+                    "({ ZynVal $m = ${expr(e.obj)}; zyn_map_get($m, ${boxed(e.index)}); })" to "ZynVal"
+                }
+                else -> ordered(e.obj, e.index) { l, i -> "zyn_list_get($l, $i, ${e.pos.line})" } to "ZynVal"
+            }
+        }
+
+        /** obj.name, or obj?.name: null when obj is null. */
+        private fun get(e: Get): Pair<String, String> {
+            val objType = nonNull(typeOf(e.obj))
+            if (!e.safe) return property(expr(e.obj), objType, e.name, e.pos)
+            val o = fresh("o")
+            val (value, type) = property(adapt(o, "ZynVal", cType(objType, e.pos)), objType, e.name, e.pos)
+            return "({ ZynVal $o = ${boxed(e.obj)}; zyn_is_null($o) ? ZYN_NULLV : ${adapt(value, type, "ZynVal")}; })" to "ZynVal"
+        }
+
+        private fun property(obj: String, objType: Type, name: String, pos: Pos): Pair<String, String> {
+            val t = norm(objType) as? SimpleType ?: nativeNotYet("this member", "N5", pos)
+            return when ("${t.name}.$name") {
+                "String.length" -> "zyn_str_length($obj)" to "int64_t"
+                "String.indices" -> "zyn_string_indices($obj)" to "ZynVal"
+                "Char.code" -> "((int64_t)($obj))" to "int64_t"
+                "List.indices", "MutableList.indices" -> "zyn_indices($obj)" to "ZynVal"
+                "List.size", "MutableList.size", "Map.size", "MutableMap.size" -> "zyn_size($obj)" to "int64_t"
+                "Map.keys", "MutableMap.keys" -> "zyn_keys($obj)" to "ZynVal"
+                "Map.values", "MutableMap.values" -> "zyn_values($obj)" to "ZynVal"
+                else -> nativeNotYet("the member '$name' of ${show(t)}", if (checker.isDataName(t.name)) "N4" else "N5", pos)
+            }
         }
 
         private fun floatLiteral(d: Double): String = when {
@@ -361,7 +529,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 Types.BOOL -> "zyn_str_bool($v)"
                 Types.CHAR -> "zyn_str_char($v)"
                 Types.UNIT, Types.NOTHING -> "({ (void)($v); zyn_str_unit(); })"
-                else -> nativeNotYet("printing values of type ${show(typeOf(e))}", "N2", e.pos)
+                else -> "zyn_to_str($v)"
             }
         }
 
@@ -371,7 +539,8 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             Types.FLOAT -> "zyn_str_float($value)"
             Types.BOOL -> "zyn_str_bool($value)"
             Types.CHAR -> "zyn_str_char($value)"
-            else -> "zyn_str_unit()"
+            Types.UNIT, Types.NOTHING -> "zyn_str_unit()"
+            else -> "zyn_to_str($value)"
         }
 
         /** True if evaluating it has no effects, so it can go anywhere in C's (unordered) argument lists. */
@@ -388,8 +557,10 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             return "({ $lt $l = ${expr(left)}; ${combine(l, expr(right))}; })"
         }
 
-        private fun arithmetic(op: TokenType, l: String, lt: Type, r: String, rt: Type, result: Type, pos: Pos): String {
+        private fun arithmetic(op: TokenType, l: String, lt0: Type, r: String, rt: Type, result: Type, pos: Pos): String {
+            val lt = norm(lt0)
             if (lt == Types.STRING && op == PLUS) return "zyn_concat($l, ${strOf(r, rt)})"
+            if (lt is SimpleType && lt.name in setOf("List", "MutableList")) return "zyn_concat_lists($l, $r)"
             if (norm(result) == Types.INT) {
                 val fn = mapOf(PLUS to "zyn_add", MINUS to "zyn_sub", STAR to "zyn_mul", SLASH to "zyn_div", PERCENT to "zyn_rem").getValue(op)
                 return "$fn($l, $r, ${pos.line})"
@@ -412,13 +583,14 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             return when (op) {
                 AND_AND -> "(${expr(e.left)} && ${expr(e.right)})"
                 OR_OR -> "(${expr(e.left)} || ${expr(e.right)})"
-                QUESTION_QUESTION -> nativeNotYet("null and ??", "N2", e.pos)
                 PLUS, MINUS, STAR, SLASH, PERCENT ->
                     ordered(e.left, e.right) { l, r -> arithmetic(op, l, lt, r, rt, typeOf(e), e.pos) }
                 else -> ordered(e.left, e.right) { l, r ->
                     val c = mapOf(EQ_EQ to "==", BANG_EQ to "!=", LT to "<", LT_EQ to "<=", GT to ">", GT_EQ to ">=").getValue(op)
                     val numeric = (lt == Types.INT || lt == Types.FLOAT) && (rt == Types.INT || rt == Types.FLOAT)
+                    val boxedCompare = cType(lt, e.pos) == "ZynVal" || cType(rt, e.pos) == "ZynVal"
                     when {
+                        boxedCompare -> "(${if (op == BANG_EQ) "!" else ""}zyn_eq(${adapt(l, cType(lt, e.pos), "ZynVal")}, ${adapt(r, cType(rt, e.pos), "ZynVal")}))"
                         numeric && (lt == Types.FLOAT || rt == Types.FLOAT) -> "(((double)($l)) $c ((double)($r)))"
                         lt == Types.STRING && (op == EQ_EQ || op == BANG_EQ) -> "(${if (op == BANG_EQ) "!" else ""}zyn_str_eq($l, $r))"
                         lt == Types.STRING -> "(zyn_str_cmp($l, $r) $c 0)"
@@ -439,16 +611,17 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 return sb.toString()
             }
             val result = fresh("t")
-            sb.append("({ ${cType(type, e.pos)} $result; if (${expr(e.condition)}) ")
-            sb.append(blockText(e.thenBlock, result))
+            val resultC = cType(type, e.pos)
+            sb.append("({ $resultC $result; if (${expr(e.condition)}) ")
+            sb.append(blockText(e.thenBlock, result, resultC))
             sb.append(" else ")
-            sb.append(blockText(e.elseBlock!!, result))
+            sb.append(blockText(e.elseBlock!!, result, resultC))
             sb.append(" $result; })")
             return sb.toString()
         }
 
         /** A block as C text. With [resultVar], its last expression is stored there. */
-        private fun blockText(b: Block, resultVar: String?): String {
+        private fun blockText(b: Block, resultVar: String?, resultC: String = ""): String {
             val sb = StringBuilder()
             sb.append("{\n")
             scoped {
@@ -458,15 +631,78 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 } else {
                     statements(b.statements.dropLast(1), sb, "    ")
                     if (isNothing(last.expr)) sb.appendLine("    (void)(${expr(last.expr)});")
-                    else sb.appendLine("    $resultVar = ${expr(last.expr)};")
+                    else sb.appendLine("    $resultVar = ${adapt(expr(last.expr), wanted(last.expr), resultC)};")
                 }
             }
             sb.append("}")
             return sb.toString()
         }
 
-        private fun call(e: Call): String {
-            val callee = e.callee as? Variable ?: nativeNotYet("calling methods and function values", "N2", e.pos)
+        private fun call(e: Call): Pair<String, String> {
+            val sig = checker.callSigs[e]
+            val isPrint = e.callee is Variable && (e.callee as Variable).name.let { it == "print" || it == "println" }
+            if (sig != null && sig in checker.builtinSigSet && !isPrint) return builtinCall(e, sig)
+            return userCall(e) to wanted(e)
+        }
+
+        /** The C name of a built-in, like zs_seq_take__i (see zyn_std.h). */
+        private fun builtinName(sig: Sig): String {
+            val kinds = sig.params.joinToString("") { p ->
+                if (p.vararg) "V" else when (norm(p.type)) {
+                    Types.INT -> "i"; Types.FLOAT -> "f"; Types.BOOL -> "b"; Types.CHAR -> "c"; Types.STRING -> "s"
+                    else -> "v"
+                }
+            }
+            return "zs_${stdName(sig)}__$kinds"
+        }
+
+        /** A call to a built-in: list.take(2), take(list, 2), sqrt(x), xs?.size() ... */
+        private fun builtinCall(e: Call, sig: Sig): Pair<String, String> {
+            if (takesFunction(sig)) nativeNotYet("'${sig.name}' (it takes a function)", "N3", e.pos)
+            val receiverExpr: Expr? = when {
+                sig.receiver == null -> null
+                e.callee is Get -> (e.callee as Get).obj
+                else -> e.args[0]
+            }
+            val args = if (sig.receiver != null && e.callee !is Get) e.args.drop(1) else e.args
+            val safe = (e.callee as? Get)?.safe == true
+            val ret = cReturn(sig.ret, e.pos)
+
+            // Everything runs in the order it's written, into temporaries; then the call.
+            val setup = StringBuilder()
+            val values = mutableListOf<String>()
+            val r = fresh("r")
+            val receiverC = sig.receiver?.let { cType(it, e.pos) }
+            if (receiverExpr != null) {
+                if (safe) setup.append("ZynVal $r = ${boxed(receiverExpr)}; ")
+                else setup.append("$receiverC $r = ${adapt(expr(receiverExpr), wanted(receiverExpr), receiverC!!)}; ")
+            }
+            val varargIndex = sig.params.indexOfFirst { it.vararg }
+            if (varargIndex >= 0) {
+                val items = args.drop(varargIndex)
+                values += items.size.toString()
+                values += if (items.isEmpty()) "NULL" else "(ZynVal[]){${items.joinToString(", ") { boxed(it) }}}"
+            } else {
+                val slots = arrayOfNulls<String>(sig.params.size)
+                fun bind(i: Int, arg: Expr) {
+                    val t = fresh("a")
+                    val pc = cType(sig.params[i].type, arg.pos)
+                    setup.append("$pc $t = ${adapt(expr(arg), wanted(arg), pc)}; ")
+                    slots[i] = t
+                }
+                args.forEachIndexed { i, a -> bind(i, a) }
+                for ((name, a) in e.named) bind(sig.params.indexOfFirst { it.name == name }, a)
+                values += slots.map { it!! }
+            }
+            val receiverArg = if (receiverExpr == null) emptyList() else listOf(if (safe) adapt(r, "ZynVal", receiverC!!) else r)
+            val callText = "${builtinName(sig)}(${(receiverArg + values + e.pos.line.toString()).joinToString(", ")})"
+            if (!safe) return "({ $setup$callText; })" to ret
+            val result = if (ret == "void") "({ $callText; ZYN_NULLV; })" else adapt(callText, ret, "ZynVal")
+            return "({ $setup zyn_is_null($r) ? ZYN_NULLV : $result; })" to "ZynVal"
+        }
+
+        private fun userCall(e: Call): String {
+            val callee = e.callee as? Variable ?: nativeNotYet("calling methods and function values", "N5", e.pos)
             val name = callee.name
             if (lookup(name) != null) nativeNotYet("calling function values", "N3", e.pos)
             val fn = functions[name]
@@ -484,13 +720,14 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             val setup = StringBuilder()
             fun bind(i: Int, arg: Expr) {
                 val t = fresh("a")
-                setup.append("${cType(sig.params[i].type, arg.pos)} $t = ${valueOf(arg)}; ")
+                val pc = cType(sig.params[i].type, arg.pos)
+                setup.append("$pc $t = ${adapt(valueOf(arg), valueCType(arg), pc)}; ")
                 temps[i] = t
             }
             e.args.forEachIndexed { i, arg -> bind(i, arg) }
             for ((argName, arg) in e.named) bind(sig.params.indexOfFirst { it.name == argName }, arg)
             val args = sig.params.indices.joinToString(", ") { i ->
-                temps[i] ?: valueOf(fn.params[i].default!!)
+                temps[i] ?: fn.params[i].default!!.let { d -> adapt(valueOf(d), valueCType(d), cType(sig.params[i].type, d.pos)) }
             }
             val callText = "zf_$name($args)"
             return if (setup.isEmpty()) callText else "({ $setup$callText; })"

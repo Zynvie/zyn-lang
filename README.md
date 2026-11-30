@@ -67,7 +67,8 @@ Native builds need [Zig](https://ziglang.org), which compiles the generated C co
 is `pip install ziglang`.
 
 The compilers are being built in steps (see Part 2 of [DESIGN.md](DESIGN.md)). They handle numbers, strings,
-variables, `if`, loops and functions so far; for anything else they say which step adds it.
+variables, `if`, loops, functions, lists, maps, ranges, `null` and the standard library functions that don't
+take lambdas so far; for anything else they say which step adds it.
 
 Run Zyn's own tests with `./gradlew test`.
 

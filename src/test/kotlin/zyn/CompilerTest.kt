@@ -34,7 +34,8 @@ class CompilerTest {
         return Outcome(code, out.toString(), err.toString())
     }
 
-    private val hasZig by lazy { NativeBuild.findZig() != null }
+    /** ZYN_TEST_NATIVE=0 skips native runs (faster while working on the JVM compiler). */
+    private val hasZig by lazy { System.getenv("ZYN_TEST_NATIVE") != "0" && NativeBuild.findZig() != null }
 
     /** All backends must print the same and end the same way. Returns the output. */
     private fun same(source: String): String {
@@ -194,6 +195,271 @@ class CompilerTest {
         """)
     }
 
+    // ---- Milestone 2: collections, null, built-ins ----
+
+    @Test
+    fun `lists`() {
+        same("""
+            let xs = [3, 1, 2]
+            println(xs)
+            println(xs[0] + xs[2])
+            println(xs.size)
+            println(xs.indices)
+            println([[1, 2], [3]])
+            println(["a", "b"])
+            println([1.5, 2.0])
+            println([])
+            let names = mutableListOf<String>()
+            names.add("Ada")
+            names.add("Linus")
+            names.insert(0, "Grace")
+            names[1] = "ADA"
+            println(names)
+            println(names.removeAt(2))
+            println(names)
+            let nums = [1, 2, 3].toMutableList()
+            nums[0] += 10
+            println(nums)
+            println([1, 2] + [3])
+            println([1, 2] == [1, 2])
+        """)
+    }
+
+    @Test
+    fun `maps`() {
+        same("""
+            let ages = ["Ada": 36, "Linus": 54]
+            println(ages)
+            println(ages["Ada"])
+            println(ages["Bob"])
+            println(ages["Bob"] ?? 0)
+            println(ages.keys)
+            println(ages.values)
+            println(ages.size)
+            println([:])
+            let counts = mutableMapOf()
+            for word in "a b a c a".split(" ") {
+                counts[word] = (counts[word] ?? 0) + 1
+            }
+            println(counts)
+            counts["a"] += 10
+            println(counts["a"])
+            println(counts.containsKey("b"))
+            println(counts.remove("b"))
+            println(counts)
+        """)
+    }
+
+    @Test
+    fun `loops over collections`() {
+        same("""
+            for x in [10, 20] { print("{x} ") }
+            println()
+            for i, x in ["a", "b"] { print("{i}={x} ") }
+            println()
+            for name, age in ["Ada": 36, "Linus": 54] { print("{name}:{age} ") }
+            println()
+            for c in "hey" { print("{c}-") }
+            println()
+            let r = 0..4
+            for i in r { print(i) }
+            println()
+            for i in (0..20).step(5) { print("{i} ") }
+            println()
+            for i in (1..3).reversed() { print(i) }
+            println()
+            let changing = mutableListOf(1, 2)
+            for x in changing { changing.add(x) }
+            println(changing)
+        """)
+    }
+
+    @Test
+    fun `null`() {
+        same("""
+            let name: String? = null
+            println(name)
+            println(name?.length)
+            println(name ?? "nobody")
+            let other: String? = "zyn"
+            println(other?.length)
+            println(other?.uppercase() ?? "nobody")
+            fn describe(s: String?): String {
+                if s == null { return "none" }
+                return "{s} has {s.length} letters"
+            }
+            println(describe(null))
+            println(describe("Ada"))
+            let n: Int? = "42".toIntOrNull()
+            let doubled = (n ?? 0) * 2
+            println(doubled)
+            println("x".toIntOrNull())
+            var maybe: Int? = null
+            maybe = 5
+            println(maybe)
+            println(maybe == 5)
+            println(null == maybe)
+        """)
+    }
+
+    @Test
+    fun `built-in functions`() {
+        same("""
+            let xs = [5, 3, 8, 1]
+            println(xs.sorted())
+            println(xs.sortedDescending())
+            println(xs.sum())
+            println(xs.average())
+            println(xs.min())
+            println(xs.max())
+            println(xs.take(2))
+            println(xs.drop(3))
+            println(xs.reversed())
+            println(xs.first())
+            println(xs.last())
+            println(xs.count())
+            println(xs.contains(8))
+            println(xs.indexOf(8))
+            println(xs.joinToString(" - "))
+            println(xs.joinToString())
+            println(xs.chunked(3))
+            println([1, 1, 2].distinct())
+            println([[1], [2, 3]].flatten())
+            println([2.5, 1.5].sum())
+            println([1, 2].isEmpty())
+            println(xs.firstOrNull())
+            println([].firstOrNull())
+            println(sqrt(16))
+            println(abs(-3))
+            println(abs(-2.5))
+            println(pow(2, 10))
+            println(round(2.6))
+            println(minOf(3, 7))
+            println(maxOf("a", "b"))
+            println(listOf(1, 2, 3))
+            println(xs |> sorted |> take(2))
+            println(take(xs, 1))
+        """)
+    }
+
+    @Test
+    fun `string functions`() {
+        same("""
+            let s = "Hello, World"
+            println(s.length)
+            println(s.uppercase())
+            println(s.lowercase())
+            println(s.contains("World"))
+            println(s.contains('W'))
+            println(s.startsWith("Hello"))
+            println(s.endsWith("x"))
+            println(s.indexOf("World"))
+            println(s.split(", "))
+            println(s.replace("World", "Zyn"))
+            println(s.reversed())
+            println(s.substring(7))
+            println(s.substring(0, 5))
+            println("ab".repeat(3))
+            println("  pad  ".trim())
+            println(s[4])
+            println("a,b,,c".split(","))
+            println("line1\nline2".lines())
+            println("3.5".toFloatOrNull())
+            println("x".toFloatOrNull())
+            println("abc".toList())
+            println('a'.uppercase())
+            println('7'.isDigit())
+            println('a'.code)
+            println(5.toFloat())
+            println(2.9.toInt())
+            println(42.toString() + "!")
+        """)
+    }
+
+    @Test
+    fun `ranges`() {
+        same("""
+            let r = 1..10
+            println(r)
+            println(r.contains(5))
+            println(r.step(3))
+            println(r.reversed())
+            println((0..<5).sum())
+            println(r.toList())
+            println((1..4).count())
+        """)
+    }
+
+    @Test
+    fun `collection runtime errors`() {
+        same("println([1, 2][5])")
+        same("let xs = mutableListOf(1)\nxs.removeAt(3)")
+        same("println(\"abc\".substring(2, 9))")
+        same("println([].first())")
+        same("let m = mutableMapOf<String, Int>()\nm[\"x\"] += 1")
+    }
+
+    @Test
+    fun `the runtime has every built-in the compiler can call`() {
+        val checker = Checker()
+        checker.check(emptyList())
+        val std = Class.forName("zyn.runtime.Std")
+        val missing = mutableListOf<String>()
+        for (sig in checker.builtinSigSet) {
+            if (takesFunction(sig) || sig.name == "print" || sig.name == "println") continue
+            fun jvm(t: Type): Class<*> = when (norm(t)) {
+                Types.INT -> Long::class.javaPrimitiveType!!
+                Types.FLOAT -> Double::class.javaPrimitiveType!!
+                Types.BOOL -> Boolean::class.javaPrimitiveType!!
+                Types.CHAR -> Char::class.javaPrimitiveType!!
+                Types.STRING -> String::class.java
+                else -> Any::class.java
+            }
+            val params = (listOfNotNull(sig.receiver) + sig.params.map { it.type }).mapIndexed { i, t ->
+                val isVararg = i >= (if (sig.receiver != null) 1 else 0) && sig.params[i - (if (sig.receiver != null) 1 else 0)].vararg
+                if (isVararg) Array<Any>::class.java else jvm(t)
+            }
+            try {
+                std.getMethod(stdName(sig), *params.toTypedArray())
+            } catch (e: NoSuchMethodException) {
+                missing += "${stdName(sig)}(${params.joinToString { it.simpleName }})"
+            }
+        }
+        assertEquals(emptyList(), missing, "Std.java is missing these")
+    }
+
+    @Test
+    fun `the native runtime has every built-in the compiler can call`() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(hasZig, "Zig is not installed")
+        // A program that calls every built-in (without lambdas) once, compiled with the native runtime:
+        // the C compiler complains if a function is missing or its types don't match zyn_std.h.
+        val checker = Checker()
+        checker.check(emptyList())
+        val calls = StringBuilder()
+        fun cType(t: Type): String = when (norm(t)) {
+            Types.INT -> "int64_t"; Types.FLOAT -> "double"; Types.BOOL -> "bool"; Types.CHAR -> "uint32_t"
+            Types.STRING -> "ZynString*"; Types.UNIT, Types.NOTHING -> "void"
+            else -> "ZynVal"
+        }
+        for (sig in checker.builtinSigSet) {
+            if (takesFunction(sig) || sig.name == "print" || sig.name == "println") continue
+            val kinds = sig.params.joinToString("") { p ->
+                if (p.vararg) "V" else when (norm(p.type)) {
+                    Types.INT -> "i"; Types.FLOAT -> "f"; Types.BOOL -> "b"; Types.CHAR -> "c"; Types.STRING -> "s"
+                    else -> "v"
+                }
+            }
+            val params = listOfNotNull(sig.receiver?.let(::cType)) +
+                sig.params.flatMap { if (it.vararg) listOf("int64_t", "ZynVal*") else listOf(cType(it.type)) } + "int"
+            calls.appendLine("${cType(sig.ret)} (*f_${calls.length})(${params.joinToString(", ")}) = zs_${stdName(sig)}__$kinds;")
+        }
+        val dir = kotlin.io.path.createTempDirectory("zyn-std").toFile()
+        val c = "#include \"zyn.h\"\nstatic void zyn_run(void) {\n$calls}\nint main(void) { return zyn_start(zyn_run); }\n"
+        val problem = NativeBuild.compile(c.replace("-w", ""), dir, File(dir, "check"), null)
+        dir.deleteRecursively()
+        assertEquals(null, problem)
+    }
+
     @Test
     fun `runtime errors`() {
         val c = compiled("let a = 5\nlet b = 0\nprintln(a / b)")
@@ -256,9 +522,9 @@ class CompilerTest {
 
     @Test
     fun `unsupported features say so`() {
-        val c = compiled("let xs = [1, 2]")
+        val c = compiled("let double = { x: Int -> x * 2 }")
         assertEquals(65, c.code)
-        assertContains(c.err, "The compiler can't handle values of type List<Int> yet (coming in C2)")
+        assertContains(c.err, "yet (coming in C3)")
     }
 
     @Test
