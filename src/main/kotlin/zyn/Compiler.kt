@@ -81,6 +81,16 @@ class Compiler(private val checker: Checker, private val file: String) {
     private val shapeDecls = mutableListOf<Triple<String, Any, List<String>>>() // field, info, field names
     /** The declared fields of each data type / variant, for default values. */
     private val recordParams = java.util.IdentityHashMap<Any, List<Param>>()
+
+    /** Classes and interfaces declared in the program. */
+    private val classDecls = mutableListOf<ClassDecl>()
+
+    /** Extension functions: their JVM method names (overloads get different names). */
+    private val extensionNames = java.util.IdentityHashMap<FnDecl, String>()
+    private val sigToDecl by lazy { java.util.IdentityHashMap<Sig, FnDecl>().also { m -> checker.fnSigs.forEach { (d, sig) -> m[sig] = d } } }
+
+    /** The JVM name of a Zyn class: Animal in app.zyn → AppZyn$Animal. */
+    private fun jvmName(info: ClassInfo) = "$className\$${info.name}"
     private var lambdaCount = 0
     private val fnRefClasses = mutableMapOf<String, String>()
 
@@ -98,9 +108,11 @@ class Compiler(private val checker: Checker, private val file: String) {
         for (stmt in program) {
             when (stmt) {
                 is FnDecl -> {
-                    if (stmt.receiver != null) notYet("extension functions", "C5", stmt.pos)
-                    if (stmt.typeParams.isNotEmpty()) notYet("generic functions", "C5", stmt.pos)
-                    functions[stmt.name] = stmt
+                    if (stmt.receiver != null) {
+                        extensionNames[stmt] = "ext\$${stmt.name}\$${extensionNames.size}"
+                    } else {
+                        functions[stmt.name] = stmt
+                    }
                 }
                 is LetStmt -> {
                     val type = valueType(checker.letTypes.getValue(stmt), stmt.pos)
@@ -115,12 +127,14 @@ class Compiler(private val checker: Checker, private val file: String) {
                     val info = checker.enumInfo(stmt.name)!!
                     for ((v, decl) in info.variants.zip(stmt.variants)) addShape("shape\$${stmt.name}\$${v.name}", v, decl.fields ?: emptyList())
                 }
-                is ClassDecl -> notYet("classes", "C5", stmt.pos)
+                is ClassDecl -> classDecls += stmt
                 is ImportStmt -> notYet("imports", "C6", stmt.pos)
                 else -> {}
             }
         }
         for (fn in functions.values) compileFunction(fn)
+        for ((fn, name) in extensionNames) compileFunction(fn, name)
+        for (c in classDecls) compileClass(c)
         compileShapes()
         compileRun(program)
         compileMain()
@@ -142,7 +156,7 @@ class Compiler(private val checker: Checker, private val file: String) {
         else -> when {
             n is NullableType || n is VarType || n is ParamType || n == Types.ANY || n is FnType -> JType.OBJECT
             n is SimpleType && n.name in setOf("List", "MutableList", "Map", "MutableMap", "Range", "Iterable") -> JType.OBJECT
-            n is SimpleType && (checker.dataInfo(n.name) != null || checker.enumInfo(n.name) != null) -> JType.OBJECT
+            n is SimpleType && (checker.dataInfo(n.name) != null || checker.enumInfo(n.name) != null || checker.classInfo(n.name) != null) -> JType.OBJECT
             else -> notYet("values of type ${show(n)}", milestoneFor(n), pos)
         }
     }
@@ -163,13 +177,20 @@ class Compiler(private val checker: Checker, private val file: String) {
 
     // ---- Methods -------------------------------------------------------------
 
-    private fun compileFunction(fn: FnDecl) {
+    private fun compileFunction(fn: FnDecl, jvmMethodName: String = fn.name) {
         val sig = checker.fnSigs[fn] ?: throw compileError("'${fn.name}' was never type-checked", fn.pos)
+        val receiver = sig.receiver?.let { valueType(it, fn.pos) }
         val params = sig.params.map { valueType(it.type, fn.pos) }
         val ret = returnType(sig.ret, fn.pos)
-        val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, fn.name, descriptor(params, ret), null, null)
+        val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, jvmMethodName, descriptor(listOfNotNull(receiver) + params, ret), null, null)
         mv.visitCode()
         val gen = MethodGen(mv, ret, fn.name, topLevel = false, cellNames = FreeVars.capturedInside(fn.body.statements))
+        if (receiver != null) {
+            // In an extension function, `this` is the receiver
+            val slot = gen.declare(null, receiver)
+            gen.thisVar = LocalVar(slot, receiver)
+            gen.thisType = sig.receiver
+        }
         fn.params.zip(params).forEach { (p, t) -> gen.declare(p.name, t) }
 
         if (fn.expressionBody) {
@@ -193,11 +214,121 @@ class Compiler(private val checker: Checker, private val file: String) {
     private fun compileRun(program: List<Stmt>) {
         val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, "zyn\$run", "()V", null, null)
         mv.visitCode()
-        val code = program.filter { it !is FnDecl && it !is TestDecl }
+        val code = program.filter { it !is FnDecl && it !is TestDecl && it !is ClassDecl }
         val gen = MethodGen(mv, JType.VOID, "zyn\$run", topLevel = true, cellNames = FreeVars.capturedInside(code))
         gen.statements(code)
         if ("main" in functions) mv.visitMethodInsn(INVOKESTATIC, className, "main", "()V", false)
         mv.visitInsn(Opcodes.RETURN)
+        mv.visitMaxs(0, 0)
+        mv.visitEnd()
+    }
+
+    // ---- Classes ---------------------------------------------------------------
+
+    /** The topmost declaration of a method: overrides use its JVM signature, so dispatch works with generics. */
+    private fun rootOf(m: MethodInfo): MethodInfo {
+        val owner = m.owner
+        for (s in listOfNotNull(owner.superclass) + owner.interfaces) {
+            val inherited = checker.findMethodInfo(s, m.decl.name)
+            if (inherited != null) return rootOf(inherited)
+        }
+        return m
+    }
+
+    private fun methodDescriptor(m: MethodInfo): Pair<List<JType>, JType> {
+        val sig = checker.methodSigOf(rootOf(m))
+        return sig.params.map { valueType(it.type, m.decl.pos) } to returnType(sig.ret, m.decl.pos)
+    }
+
+    /** True if [info] or a class it extends has a toString() of its own. */
+    private fun hasToString(info: ClassInfo): Boolean =
+        info.methods["toString"]?.decl?.params?.isEmpty() == true ||
+            (info.superclass?.let { checker.classInfo(it.name) }?.let(::hasToString) ?: false)
+
+    /** All fields in the order they're set up: the superclass's first. */
+    private fun allFields(info: ClassInfo): List<Pair<ClassInfo, PropInfo>> =
+        (info.superclass?.let { checker.classInfo(it.name) }?.let(::allFields) ?: emptyList()) +
+            info.properties.values.map { info to it }
+
+    private fun compileClass(decl: ClassDecl) {
+        val info = checker.classInfo(decl.name)!!
+        val name = jvmName(info)
+        val superName = info.superclass?.let { jvmName(checker.classInfo(it.name)!!) } ?: "java/lang/Object"
+        val w = newClassWriter()
+        val access = if (decl.isInterface) ACC_PUBLIC or ACC_INTERFACE or ACC_ABSTRACT
+            else ACC_PUBLIC or ACC_SUPER or (if (decl.isOpen) 0 else ACC_FINAL)
+        w.visit(V17, access, name, null, if (decl.isInterface) "java/lang/Object" else superName,
+            info.interfaces.map { jvmName(checker.classInfo(it.name)!!) }.toTypedArray())
+        w.visitSource(file, null)
+
+        if (!decl.isInterface) {
+            for (prop in info.properties.values) {
+                w.visitField(ACC_PUBLIC, prop.name, valueType(prop.type ?: ErrorType, decl.pos).desc, null, null).visitEnd()
+            }
+            compileConstructor(w, decl, info, name, superName)
+        }
+        for (m in info.methods.values) compileMethod(w, m, info, name, decl.isInterface)
+        if (!decl.isInterface && !hasToString(info)) compileToString(w, info, name)
+        w.visitEnd()
+        extraClasses[name] = w.toByteArray()
+    }
+
+    private fun compileConstructor(w: ClassWriter, decl: ClassDecl, info: ClassInfo, name: String, superName: String) {
+        val sig = info.ctorSig!!
+        val params = sig.params.map { valueType(it.type, decl.pos) }
+        val mv = w.visitMethod(ACC_PUBLIC, "<init>", descriptor(params, JType.VOID), null, null)
+        mv.visitCode()
+        val code = decl.members.flatMap { m -> when (m) { is LetStmt -> listOf(ExprStmt(m.value, m.pos)); is InitBlock -> m.body.statements; else -> emptyList() } }
+        val gen = MethodGen(mv, JType.VOID, "<init>", topLevel = false, cellNames = FreeVars.capturedInside(code), firstSlot = 1)
+        gen.thisVar = LocalVar(0, JType.OBJECT)
+        gen.thisType = info.type()
+        decl.params.zip(params).forEach { (cp, t) -> gen.declare(cp.param.name, t) }
+        gen.constructorBody(decl, info, name, superName)
+        mv.visitInsn(Opcodes.RETURN)
+        mv.visitMaxs(0, 0)
+        mv.visitEnd()
+    }
+
+    private fun compileMethod(w: ClassWriter, m: MethodInfo, info: ClassInfo, owner: String, inInterface: Boolean) {
+        val (rootParams, rootRet) = methodDescriptor(m)
+        val desc = descriptor(rootParams, rootRet)
+        if (m.decl.isAbstract) {
+            w.visitMethod(ACC_PUBLIC or ACC_ABSTRACT, m.decl.name, desc, null, null).visitEnd()
+            return
+        }
+        val sig = checker.methodSigOf(m)
+        val mv = w.visitMethod(ACC_PUBLIC, m.decl.name, desc, null, null)
+        mv.visitCode()
+        val gen = MethodGen(mv, rootRet, m.decl.name, topLevel = false, cellNames = FreeVars.capturedInside(m.decl.body.statements), firstSlot = 1)
+        gen.thisVar = LocalVar(0, JType.OBJECT)
+        gen.thisType = info.type()
+        gen.methodBody(m.decl, sig, rootParams)
+        mv.visitMaxs(0, 0)
+        mv.visitEnd()
+    }
+
+    /** Dog(name=Rex, energy=10), like the interpreter, for classes without their own toString(). */
+    private fun compileToString(w: ClassWriter, info: ClassInfo, owner: String) {
+        val mv = w.visitMethod(ACC_PUBLIC, "toString", "()Ljava/lang/String;", null, null)
+        mv.visitCode()
+        mv.visitTypeInsn(NEW, "java/lang/StringBuilder")
+        mv.visitInsn(DUP)
+        mv.visitLdcInsn("${info.name}(")
+        mv.visitMethodInsn(INVOKESPECIAL, "java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V", false)
+        for ((i, f) in allFields(info).withIndex()) {
+            val (declaring, prop) = f
+            mv.visitLdcInsn((if (i > 0) ", " else "") + prop.name + "=")
+            mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", false)
+            val t = valueType(prop.type ?: ErrorType, Pos(0, 0))
+            mv.visitVarInsn(ALOAD, 0)
+            mv.visitFieldInsn(GETFIELD, jvmName(declaring), prop.name, t.desc)
+            mv.visitMethodInsn(INVOKESTATIC, RT, "str", "(${if (t == JType.STRING) "Ljava/lang/Object;" else t.desc})Ljava/lang/String;", false)
+            mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", false)
+        }
+        mv.visitLdcInsn(")")
+        mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", false)
+        mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;", false)
+        mv.visitInsn(ARETURN)
         mv.visitMaxs(0, 0)
         mv.visitEnd()
     }
@@ -317,6 +448,95 @@ class Compiler(private val checker: Checker, private val file: String) {
         private val scopes = ArrayDeque<MutableMap<String, JVar>>().apply { addLast(mutableMapOf()) }
         private var nextSlot = firstSlot
         private val loops = ArrayDeque<Loop>()
+
+        /** `this`: the object in a method or constructor, the receiver in an extension function. */
+        var thisVar: JVar? = null
+        var thisType: Type? = null
+
+        private fun loadThis(pos: Pos): JType {
+            val v = thisVar ?: throw compileError("'this' isn't available here", pos)
+            return loadVar(v)
+        }
+
+        /** The body of a constructor: the superclass's constructor, then properties and init blocks in order. */
+        fun constructorBody(decl: ClassDecl, info: ClassInfo, owner: String, superName: String) {
+            val superRef = decl.supers.firstOrNull { it.args != null }
+            val superInfo = info.superclass?.let { checker.classInfo(it.name) }
+            mv.visitVarInsn(ALOAD, 0)
+            if (superRef != null && superInfo != null) {
+                val superSig = superInfo.ctorSig!!
+                val superParams = superSig.params.map { valueType(it.type, decl.pos) }
+                val defaults = superInfo.decl.params.map { it.param.default }
+                pushOrderedArgs(superSig.params.map { it.name }, superRef.args!!, superRef.named, superParams, defaults, superRef.pos)
+                mv.visitMethodInsn(INVOKESPECIAL, superName, "<init>", descriptor(superParams, JType.VOID), false)
+            } else {
+                mv.visitMethodInsn(INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false)
+            }
+            for (cp in decl.params) {
+                if (!cp.property) continue
+                val prop = info.properties.getValue(cp.param.name)
+                val t = valueType(prop.type!!, decl.pos)
+                mv.visitVarInsn(ALOAD, 0)
+                coerce(loadVariable(cp.param.name, decl.pos), t, decl.pos)
+                mv.visitFieldInsn(PUTFIELD, owner, cp.param.name, t.desc)
+            }
+            for (member in decl.members) {
+                line(member.pos)
+                when (member) {
+                    is LetStmt -> {
+                        val prop = info.properties.getValue(member.name)
+                        val t = valueType(prop.type!!, member.pos)
+                        mv.visitVarInsn(ALOAD, 0)
+                        coerce(expr(member.value), t, member.value.pos)
+                        mv.visitFieldInsn(PUTFIELD, owner, member.name, t.desc)
+                    }
+                    is InitBlock -> block(member.body)
+                    else -> {}
+                }
+            }
+        }
+
+        /** A method's body. Arguments arrive with the root method's types and are converted to this one's. */
+        fun methodBody(decl: FnDecl, sig: Sig, rootParams: List<JType>) {
+            val incoming = rootParams.map { declare(null, it) }
+            for ((i, p) in decl.params.withIndex()) {
+                val t = valueType(sig.params[i].type, decl.pos)
+                load(incoming[i], rootParams[i])
+                coerce(rootParams[i], t, decl.pos)
+                store(declare(p.name, t), t)
+            }
+            if (decl.expressionBody) {
+                val expr = (decl.body.statements.single() as ExprStmt).expr
+                line(expr.pos)
+                returnValue(expr(expr), expr)
+            } else {
+                statements(decl.body.statements)
+                if (returnType == JType.VOID) mv.visitInsn(Opcodes.RETURN)
+                else throwError("'${decl.name}' reached its end without returning a value")
+            }
+        }
+
+        /**
+         * Pushes arguments for parameters [names] (of types [types]): they run in the order written,
+         * then go in parameter order, with [defaults] for the missing ones.
+         */
+        fun pushOrderedArgs(names: List<String>, positional: List<Expr>, named: List<Pair<String, Expr>>, types: List<JType>, defaults: List<Expr?>, pos: Pos) {
+            val slots = arrayOfNulls<Int>(names.size)
+            for ((i, a) in positional.withIndex()) {
+                coerce(expr(a), types[i], a.pos)
+                slots[i] = declare(null, types[i]).also { store(it, types[i]) }
+            }
+            for ((n, a) in named) {
+                val i = names.indexOf(n)
+                coerce(expr(a), types[i], a.pos)
+                slots[i] = declare(null, types[i]).also { store(it, types[i]) }
+            }
+            for (i in names.indices) {
+                val slot = slots[i]
+                if (slot != null) load(slot, types[i])
+                else coerce(expr(defaults[i] ?: throw compileError("Missing argument '${names[i]}'", pos)), types[i], pos)
+            }
+        }
 
         fun declare(name: String?, type: JType): Int {
             val slot = nextSlot
@@ -575,7 +795,7 @@ class Compiler(private val checker: Checker, private val file: String) {
                 is BreakStmt -> mv.visitJumpInsn(GOTO, loops.last().breakLabel)
                 is ContinueStmt -> mv.visitJumpInsn(GOTO, loops.last().continueLabel)
                 is FnDecl -> {} // handled by statements()
-                is TestDecl, is DataDecl, is EnumDecl -> {} // types are set up when the class loads
+                is TestDecl, is DataDecl, is EnumDecl, is ClassDecl -> {} // types are set up when the class loads
                 else -> notYet("this statement", "a later milestone", s.pos)
             }
         }
@@ -654,9 +874,40 @@ class Compiler(private val checker: Checker, private val file: String) {
             else mv.visitMethodInsn(INVOKESTATIC, RT, "listSet", "(Ljava/lang/Object;JLjava/lang/Object;)V", false)
         }
 
+        /** obj.prop = value, obj.prop += value, or a bare prop inside a method. */
+        private fun assignProperty(s: AssignStmt, objType: Type, name: String, pushObj: () -> Unit) {
+            val t = norm(nonNull(objType)) as SimpleType
+            val owner = checker.propertyOwner(t, name) ?: throw compileError("No property '$name'", s.pos)
+            val jvm = jvmName(owner)
+            val propType = owner.properties.getValue(name).type!!
+            val ft = valueType(propType, s.pos)
+            pushObj()
+            mv.visitTypeInsn(CHECKCAST, jvm)
+            if (s.op.type == EQ) {
+                coerce(expr(s.value), ft, s.value.pos)
+            } else {
+                mv.visitInsn(DUP)
+                mv.visitFieldInsn(GETFIELD, jvm, name, ft.desc)
+                val op = when (s.op.type) {
+                    PLUS_EQ -> PLUS; MINUS_EQ -> MINUS; STAR_EQ -> STAR; SLASH_EQ -> SLASH
+                    else -> PERCENT
+                }
+                val result = valueType(propType, s.pos)
+                var left = ft
+                if (result == JType.DOUBLE && ft != JType.DOUBLE) { coerce(ft, JType.DOUBLE, s.pos); left = JType.DOUBLE }
+                coerce(arithmetic(op, left, expr(s.value), result, s.pos), ft, s.pos)
+            }
+            mv.visitFieldInsn(PUTFIELD, jvm, name, ft.desc)
+        }
+
         private fun assign(s: AssignStmt) {
             if (s.target is Index) return assignIndex(s, s.target)
-            val target = s.target as? Variable ?: notYet("assigning to properties", "C5", s.pos)
+            checker.implicitThis[s]?.let { t -> return assignProperty(s, t, (s.target as Variable).name) { loadThis(s.pos) } }
+            if (s.target is Get) {
+                val g = s.target
+                return assignProperty(s, typeOf(g.obj), g.name) { expr(g.obj) }
+            }
+            val target = s.target as? Variable ?: notYet("this assignment", "a later milestone", s.pos)
             val local = local(target.name)
             val type = local?.type ?: globals[target.name] ?: throw compileError("Unknown variable '${target.name}'", target.pos)
             if (s.op.type == EQ) {
@@ -796,6 +1047,12 @@ class Compiler(private val checker: Checker, private val file: String) {
 
         private fun exprRaw(e: Expr): JType {
             checker.variantRefs[e]?.let { v -> return newRecord(v, emptyList(), e.pos) }
+            if (e is Variable) checker.implicitThis[e]?.let { t ->
+                // A bare name that means this.name
+                loadThis(e.pos)
+                return property(t, (e as Variable).name, e.pos)
+            }
+            if (e is ThisExpr) return loadThis(e.pos)
             return exprRaw2(e)
         }
 
@@ -991,6 +1248,11 @@ class Compiler(private val checker: Checker, private val file: String) {
                 }
                 else -> {
                     val t = target as Type
+                    val classInfo = checker.classInfo((norm(nonNull(t)) as SimpleType).name)
+                    if (classInfo != null) {
+                        mv.visitTypeInsn(INSTANCEOF, jvmName(classInfo))
+                        return JType.BOOL
+                    }
                     mv.visitLdcInsn((norm(nonNull(t)) as SimpleType).name)
                     mv.visitInsn(if (isNullable(t)) ICONST_1 else ICONST_0)
                     mv.visitMethodInsn(INVOKESTATIC, RT, "isType", "(Ljava/lang/Object;Ljava/lang/String;Z)Z", false)
@@ -1132,6 +1394,12 @@ class Compiler(private val checker: Checker, private val file: String) {
                 recordField(info.fields.indexOfFirst { it.first == name })
                 return JType.OBJECT
             }
+            checker.propertyOwner(t, name)?.let { owner ->
+                val ft = valueType(owner.properties.getValue(name).type!!, pos)
+                mv.visitTypeInsn(CHECKCAST, jvmName(owner))
+                mv.visitFieldInsn(GETFIELD, jvmName(owner), name, ft.desc)
+                return ft
+            }
             return when ("${t.name}.$name") {
                 "String.length" -> {
                     mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/String", "length", "()I", false)
@@ -1173,7 +1441,9 @@ class Compiler(private val checker: Checker, private val file: String) {
          */
         fun closure(fnName: String, paramNames: List<String>, type: FnType, body: Block, decl: FnDecl?, pos: Pos): JType {
             val used = FreeVars.usedNames(body.statements) + (decl?.params?.mapNotNull { it.default }?.flatMap { FreeVars.usedNames(it) } ?: emptyList()) - paramNames.toSet()
-            val captures = used.mapNotNull { n -> lookupVar(n)?.let { n to it } }.sortedBy { it.first }
+            // `this` is captured too when there is one, as "this" (not a Zyn name, so it can't clash)
+            val captures = (used.mapNotNull { n -> lookupVar(n)?.let { n to it } } +
+                listOfNotNull(thisVar?.let { "this" to it })).sortedBy { it.first }
             val lambdaClass = "$className\$Lambda${++lambdaCount}"
             val ctorDesc = captures.joinToString("", "(", ")V") { (_, v) -> fieldDesc(v) }
 
@@ -1217,7 +1487,13 @@ class Compiler(private val checker: Checker, private val file: String) {
                 owner = lambdaClass, boxedReturn = true, unitReturn = isUnit,
             )
             for ((n, v) in captures) {
-                gen.bind(n, if (v is CellVar || v is CellFieldVar) CellFieldVar(lambdaClass, "c_$n", v.type, v.nested) else FieldVar(lambdaClass, "c_$n", v.type))
+                val captured = if (v is CellVar || v is CellFieldVar) CellFieldVar(lambdaClass, "c_$n", v.type, v.nested) else FieldVar(lambdaClass, "c_$n", v.type)
+                if (n == "this") {
+                    gen.thisVar = captured
+                    gen.thisType = thisType
+                } else {
+                    gen.bind(n, captured)
+                }
             }
             gen.loadParams(paramNames, type, arity)
             gen.lambdaBody(body, type, decl)
@@ -1438,9 +1714,11 @@ class Compiler(private val checker: Checker, private val file: String) {
 
         private fun call(e: Call): JType {
             checker.constructorTargets[e]?.let { target ->
-                if (target is ClassInfo) notYet("classes", "C5", e.pos)
+                if (target is ClassInfo) return newObject(e, target)
                 return constructorCall(e, target)
             }
+            checker.methodTargets[e]?.let { m -> return methodCall(e, m) }
+            checker.callSigs[e]?.let { sig -> sigToDecl[sig]?.takeIf { it.receiver != null }?.let { return extensionCall(e, it, sig) } }
             val callee0 = e.callee
             if (callee0 is Get && callee0.name == "copy") {
                 val t = norm(nonNull(typeOf(callee0.obj)))
@@ -1506,12 +1784,14 @@ class Compiler(private val checker: Checker, private val file: String) {
 
         /** A call to a built-in: list.take(2), take(list, 2), sqrt(x), "a".uppercase(), xs?.size() ... */
         private fun builtinCall(e: Call, sig: Sig): JType {
+            val implicit = checker.implicitThis[e] != null
             val receiverExpr: Expr? = when {
                 sig.receiver == null -> null
+                implicit -> ThisExpr(e.pos)
                 e.callee is Get -> (e.callee as Get).obj
                 else -> e.args[0]
             }
-            val args = if (sig.receiver != null && e.callee !is Get) e.args.drop(1) else e.args
+            val args = if (sig.receiver != null && e.callee !is Get && !implicit) e.args.drop(1) else e.args
             val safe = (e.callee as? Get)?.safe == true
             val paramTypes = sig.params.map { valueType(it.type, e.pos).let { t -> if (it.vararg) JType.OBJECT else t } }
             val receiverType = sig.receiver?.let { valueType(it, e.pos) }
@@ -1532,6 +1812,8 @@ class Compiler(private val checker: Checker, private val file: String) {
                     mv.visitInsn(DUP)
                     mv.visitJumpInsn(IFNULL, isNull)
                     unbox(receiverType!!)
+                } else if (receiverExpr is ThisExpr) {
+                    coerce(loadThis(e.pos), receiverType!!, e.pos)
                 } else {
                     coerce(expr(receiverExpr), receiverType!!, receiverExpr.pos)
                 }
@@ -1567,6 +1849,96 @@ class Compiler(private val checker: Checker, private val file: String) {
                 slots[i] = declare(null, paramTypes[i]).also { store(it, paramTypes[i]) }
             }
             if (inOrder) for (i in sig.params.indices) slots[i]?.let { load(it, paramTypes[i]) }
+        }
+
+        /** new Dog("Rex") */
+        private fun newObject(e: Call, info: ClassInfo): JType {
+            val jvm = jvmName(info)
+            val sig = info.ctorSig!!
+            val params = sig.params.map { valueType(it.type, e.pos) }
+            mv.visitTypeInsn(NEW, jvm)
+            mv.visitInsn(DUP)
+            pushOrderedArgs(sig.params.map { it.name }, e.args, e.named, params, info.decl.params.map { it.param.default }, e.pos)
+            mv.visitMethodInsn(INVOKESPECIAL, jvm, "<init>", descriptor(params, JType.VOID), false)
+            return JType.OBJECT
+        }
+
+        /** obj.method(...), method(...) on this, or super.method(...): a virtual call (special for super). */
+        private fun methodCall(e: Call, m: MethodInfo): JType {
+            val callee = e.callee
+            val root = rootOf(m)
+            val (params, ret) = methodDescriptor(m)
+            val desc = descriptor(params, ret)
+            val defaults = m.decl.params.map { it.default }
+            val names = checker.methodSigOf(m).params.map { it.name }
+            val isSuper = callee is Get && callee.obj is SuperExpr
+            val safe = callee is Get && callee.safe
+            val receiverType: Type = when {
+                isSuper -> m.owner.type()
+                callee is Get -> nonNull(typeOf(callee.obj))
+                else -> checker.implicitThis[e] ?: thisType!!
+            }
+            val receiverInfo = checker.classInfo((norm(receiverType) as SimpleType).name)!!
+            val isNull = Label()
+            val end = Label()
+            when {
+                isSuper -> loadThis(e.pos)
+                callee is Get && safe -> {
+                    coerce(expr(callee.obj), JType.OBJECT, e.pos)
+                    mv.visitInsn(DUP)
+                    mv.visitJumpInsn(IFNULL, isNull)
+                }
+                callee is Get -> expr(callee.obj)
+                else -> loadThis(e.pos)
+            }
+            if (!isSuper) mv.visitTypeInsn(CHECKCAST, jvmName(receiverInfo))
+            pushOrderedArgs(names, e.args, e.named, params, defaults, e.pos)
+            when {
+                isSuper -> mv.visitMethodInsn(INVOKESPECIAL, jvmName(m.owner), root.decl.name, desc, m.owner.isInterface)
+                receiverInfo.isInterface -> mv.visitMethodInsn(INVOKEINTERFACE, jvmName(receiverInfo), root.decl.name, desc, true)
+                else -> mv.visitMethodInsn(INVOKEVIRTUAL, jvmName(receiverInfo), root.decl.name, desc, false)
+            }
+            if (!safe) return ret
+            coerce(ret, JType.OBJECT, e.pos)
+            mv.visitJumpInsn(GOTO, end)
+            mv.visitLabel(isNull)
+            mv.visitLabel(end)
+            return JType.OBJECT
+        }
+
+        /** "hey".shout(), shout("hey"), "hey" |> shout, or shout() on this: a static call with the receiver first. */
+        private fun extensionCall(e: Call, decl: FnDecl, sig: Sig): JType {
+            val callee = e.callee
+            val receiverJ = valueType(sig.receiver!!, e.pos)
+            val params = sig.params.map { valueType(it.type, e.pos) }
+            val ret = returnType(sig.ret, e.pos)
+            val methodName = extensionNames[decl] ?: notYet("this extension function (it's from the prelude or another file)", "C6", e.pos)
+            val safe = callee is Get && callee.safe
+            val isNull = Label()
+            val end = Label()
+            var args = e.args
+            when {
+                checker.implicitThis[e] != null -> coerce(loadThis(e.pos), receiverJ, e.pos)
+                callee is Get && safe -> {
+                    coerce(expr(callee.obj), JType.OBJECT, e.pos)
+                    mv.visitInsn(DUP)
+                    mv.visitJumpInsn(IFNULL, isNull)
+                    unbox(receiverJ)
+                }
+                callee is Get -> coerce(expr(callee.obj), receiverJ, e.pos)
+                else -> {
+                    coerce(expr(e.args[0]), receiverJ, e.pos)
+                    args = e.args.drop(1)
+                }
+            }
+            pushOrderedArgs(sig.params.map { it.name }, args, e.named, params, decl.params.map { it.default }, e.pos)
+            mv.visitMethodInsn(INVOKESTATIC, className, methodName, descriptor(listOf(receiverJ) + params, ret), false)
+            if (!safe) return ret
+            if (ret == JType.VOID) mv.visitInsn(ACONST_NULL) else coerce(ret, JType.OBJECT, e.pos)
+            mv.visitJumpInsn(GOTO, end)
+            mv.visitLabel(isNull)
+            mv.visitLabel(end)
+            return JType.OBJECT
         }
 
         /** A call to a fn declared inside another one: named and default arguments are sorted out here. */

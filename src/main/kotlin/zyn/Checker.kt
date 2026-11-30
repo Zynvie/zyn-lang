@@ -750,6 +750,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             is Variable -> {
                 val resolved = resolve(target.name)
                 if (resolved is MemberRef) {
+                    implicitThis[stmt] = resolved.thisType
                     assignProperty(resolved.thisType, target.name, stmt, target.pos)
                     return
                 }
@@ -1017,6 +1018,15 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     /** What a pattern or `is` names: a VariantInfo, DataInfo, or (for `is`) a Type. Constants (PI) map to their Type. */
     val patternTargets = java.util.IdentityHashMap<Any, Any>()
 
+    /**
+     * Names that mean a member of `this`: a Variable (read), a Call (method call) or an AssignStmt.
+     * The value is the type of `this`.
+     */
+    val implicitThis = java.util.IdentityHashMap<Any, Type>()
+
+    /** Class method calls: the method found (the compiler dispatches on it). */
+    val methodTargets = java.util.IdentityHashMap<Call, MethodInfo>()
+
     /** The built-in signatures, so the compiler knows which calls go to the runtime library. */
     val builtinSigSet: MutableSet<Sig> = java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
 
@@ -1190,7 +1200,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     /** True if `this.name` exists, so a bare `name` can mean it. Reports no errors. */
     private fun hasMember(t: Type, name: String): Boolean {
         val n = norm(t) as? SimpleType ?: return false
-        if (classInfoOf(n) != null) return findProperty(n, name) != null || findMethod(n, name) != null
+        if (classInfoOf(n) != null) {
+            return findProperty(n, name) != null || findMethod(n, name) != null ||
+                extensionSigs(name).any { sig -> receiverFits(n, sig.receiver!!, sig) }
+        }
         if (quietProperty(n, name) != null) return true
         if (name == "copy" && isData(n)) return true
         return extensionSigs(name).any { sig -> receiverFits(n, sig.receiver!!, sig) } ||
@@ -1394,6 +1407,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private fun variableType(expr: Variable): Type {
         val resolved = resolve(expr.name)
         if (resolved is MemberRef) {
+            implicitThis[expr] = resolved.thisType
             return memberProperty(resolved.thisType, expr.name, expr.pos) ?: run {
                 error("'${expr.name}' is a method, so it needs parentheses: ${expr.name}()", expr.pos)
                 ErrorType
@@ -1900,6 +1914,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             val resolved = resolve(callee.name)
             if (resolved is MemberRef) {
                 // A method of `this`, called by name: speak()
+                implicitThis[call] = resolved.thisType
                 return methodCall(Get(ThisExpr(callee.pos), callee.name, callee.pos), call, implicitThis = resolved.thisType)
             }
             callSymbol((resolved as SymRef?)?.sym, callee, call)?.let { return it }
@@ -2008,6 +2023,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
         val classMethod = (o as? SimpleType)?.let { findMethod(it, callee.name) }
         val result = if (classMethod != null) {
+            methodTargets[call] = classMethod.first
             callSig(methodSig(classMethod.first, classMethod.second), null, call)
         } else if (callee.name == "copy" && isData(o)) {
             val n = norm(o) as SimpleType
@@ -2043,6 +2059,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             return ErrorType
         }
         if (m.first.decl.isAbstract) error("'${callee.name}' has no body in ${m.first.owner.name}, so super.${callee.name}() can't be called", callee.pos)
+        methodTargets[call] = m.first
         return callSig(methodSig(m.first, m.second), null, call)
     }
 
@@ -2388,6 +2405,20 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     fun enumInfo(name: String) = scope.lookupType(name) as? EnumInfo
     fun dataInfo(name: String) = scope.lookupType(name) as? DataInfo
+    fun classInfo(name: String) = scope.lookupType(name) as? ClassInfo
+
+    /** The class that declares property [name] of class type [t] (which may inherit it). */
+    fun propertyOwner(t: SimpleType, name: String): ClassInfo? {
+        val info = classInfoOf(t) ?: return null
+        if (info.properties.containsKey(name)) return info
+        return info.superclass?.let { propertyOwner(it, name) }
+    }
+
+    /** The class's version of method [name]: its own, or inherited (for super calls and dispatch). */
+    fun findMethodInfo(t: SimpleType, name: String): MethodInfo? = findMethod(t, name)?.first
+
+    /** The signature of a method, with its declaring class's type parameters as they are. */
+    fun methodSigOf(m: MethodInfo): Sig = sigOf(m.sym)
     fun isDataName(name: String) = scope.lookupType(name) is DataInfo
 
     /** True if the pattern matches every value: `_`, a binding name, or a data/variant pattern made of those. */

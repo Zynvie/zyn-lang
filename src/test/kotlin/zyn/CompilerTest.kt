@@ -4,6 +4,7 @@ import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 /**
  * Runs programs with the interpreter, the JVM compiler and the native compiler, and checks they all
@@ -40,6 +41,7 @@ class CompilerTest {
     /** All backends must print the same and end the same way. Returns the output. */
     private fun same(source: String): String {
         val i = interpret(source)
+        assertTrue(i.code != 65, "The test program itself doesn't compile:\n${i.err}")
         val c = compiled(source)
         assertEquals(i.code, c.code, "Exit codes differ (JVM).\nInterpreter: ${i.err}\nCompiled: ${c.err}")
         assertEquals(i.out, c.out, "Output differs (JVM)")
@@ -838,15 +840,234 @@ class CompilerTest {
     }
 
     @Test
-    fun `unsupported features say so`() {
-        val c = compiled("class A\nprintln(A())")
-        assertEquals(65, c.code)
-        assertContains(c.err, "yet (coming in C5)")
+    fun `classes with properties, methods and init blocks`() {
+        same("""
+            class Counter(let name: String, var count: Int = 0) {
+                let log = mutableListOf<String>()
+                var doubled = count * 2
+                init {
+                    log.add("start at {count}")
+                }
+                fn bump(by: Int = 1) {
+                    count += by
+                    doubled = count * 2
+                    log.add("+{by}")
+                }
+                fn total(): Int = count
+            }
+            let c = Counter("clicks")
+            c.bump()
+            c.bump(by = 5)
+            c.count += 10
+            c.name |> println
+            println(c.total())
+            println(c.doubled)
+            println(c.log)
+            println(c)
+            println("in a string: {c}")
+            println([Counter("a", 1), Counter("b")])
+            let d = Counter(count = 3, name = "named")
+            println(d.count)
+            class Empty
+            println(Empty())
+        """)
+    }
+
+    @Test
+    fun `inheritance, overriding and super`() {
+        same("""
+            open class Animal(let name: String) {
+                var legs = 4
+                open fn sound(): String = "..."
+                fn intro(): String = "{name} says {sound()} on {legs} legs"
+            }
+            open class Bird(name: String) : Animal(name) {
+                init { legs = 2 }
+                override fn sound(): String = "tweet"
+            }
+            class Parrot(name: String, let word: String) : Bird(name) {
+                override fn sound(): String = super.sound() + " " + word
+            }
+            let animals: List<Animal> = [Animal("thing"), Bird("robin"), Parrot("polly", "hello")]
+            for a in animals {
+                println(a.intro())
+            }
+            println(Parrot("p", "hi"))
+            let p = Parrot("x", "y")
+            println(p is Bird)
+            println(p is Animal)
+            let a: Animal = Animal("z")
+            println(a is Bird)
+            if p is Parrot {
+                println(p.word)
+            }
+            let thing: Animal = Parrot("q", "smart cast")
+            if thing is Parrot {
+                println(thing.word)
+            }
+            for x in animals {
+                println(match {
+                    x is Parrot -> "a parrot"
+                    x is Bird -> "a bird"
+                    _ -> "something"
+                })
+            }
+        """)
+    }
+
+    @Test
+    fun `interfaces with default methods`() {
+        same("""
+            interface Shape {
+                fn area(): Float
+                fn name(): String = "shape"
+                fn describe(): String = "{name()} of {area()}"
+            }
+            class Sq(let side: Float) : Shape {
+                override fn area(): Float = side * side
+                override fn name(): String = "square"
+            }
+            class Blob : Shape {
+                override fn area(): Float = 1.5
+            }
+            let shapes: List<Shape> = [Sq(2.0), Blob()]
+            for s in shapes {
+                println(s.describe())
+            }
+            println(shapes.map { it.area() }.sum())
+            println(Sq(3.0) is Shape)
+        """)
+    }
+
+    @Test
+    fun `generic classes, generic functions and generic overrides`() {
+        same("""
+            class Stack<T> {
+                let items = mutableListOf<T>()
+                fn push(item: T) { items.add(item) }
+                fn pop(): T? = if items.isEmpty() { null } else { items.removeAt(items.size - 1) }
+                fn peek(): T? = items.lastOrNull()
+            }
+            let s = Stack<Int>()
+            s.push(1)
+            s.push(2)
+            println(s.pop())
+            println(s.pop())
+            println(s.pop())
+            println((s.peek() ?? 0) + 1)
+            fn twice<T>(x: T): List<T> = [x, x]
+            fn firstOr<T>(items: List<T>, fallback: T): T = if items.isEmpty() { fallback } else { items[0] }
+            println(twice(4))
+            println(twice("a"))
+            println(firstOr([7, 8], 0) + 1)
+            let none: List<String> = []
+            println(firstOr(none, "none"))
+            interface Source<T> {
+                fn get(): T
+                fn twice(): List<T> = [get(), get()]
+            }
+            class Five : Source<Int> {
+                override fn get(): Int = 5
+            }
+            let f = Five()
+            println(f.get() * 2)
+            println(f.twice())
+            let src: Source<Int> = f
+            println(src.get() + 1)
+        """)
+    }
+
+    @Test
+    fun `extension functions`() {
+        same("""
+            fn String.shout(): String = uppercase() + "!"
+            fn Int.isEven(): Bool = this % 2 == 0
+            fn List<T>.second<T>(): T = this[1]
+            fn String.repeatWith(n: Int, sep: String = "-"): String = [1..n].map { this }.joinToString(sep)
+            class Point(let x: Int, let y: Int)
+            fn Point.sum(): Int = x + y
+            fn Point.describe(): String = "point with sum {sum()}"
+            println("hey".shout())
+            println("hey" |> shout)
+            println(shout("yo"))
+            println(4.isEven())
+            println([1, 2, 3, 4].filter { it.isEven() })
+            println(["a", "b"].second())
+            println("ab".repeatWith(3))
+            println("ab".repeatWith(2, sep = "+"))
+            println(Point(2, 3).describe())
+            let maybe: String? = null
+            println(maybe?.shout())
+            let yes: String? = "ok"
+            println(yes?.shout())
+        """)
+    }
+
+    @Test
+    fun `lambdas in methods use this`() {
+        same("""
+            class Account(var balance: Int) {
+                let history = mutableListOf<Int>()
+                fn depositAll(amounts: List<Int>) {
+                    amounts.forEach { a ->
+                        balance += a
+                        history.add(balance)
+                    }
+                }
+                fn adder(): (Int) -> Int = { x -> x + balance }
+            }
+            let acc = Account(10)
+            acc.depositAll([1, 2, 3])
+            println(acc.balance)
+            println(acc.history)
+            let add = acc.adder()
+            println(add(100))
+            acc.balance = 0
+            println(add(100))
+        """)
+    }
+
+    @Test
+    fun `nullable objects and safe calls`() {
+        same("""
+            class Node(let value: Int, var next: Node? = null) {
+                fn last(): Node = next?.last() ?? this
+            }
+            let a = Node(1, Node(2, Node(3)))
+            println(a.last().value)
+            println(a.next?.value)
+            println(a.next?.next?.next?.value)
+            let n: Node? = null
+            println(n?.last())
+            var count = 0
+            var cur: Node? = a
+            while cur != null {
+                let node = cur
+                if node != null {
+                    count += node.value
+                    cur = node.next
+                }
+            }
+            println(count)
+        """)
+    }
+
+    @Test
+    fun `errors inside methods point at the right line`() {
+        same("""
+            class Divider(let by: Int) {
+                fn divide(x: Int): Int {
+                    return x / by
+                }
+            }
+            println(Divider(2).divide(10))
+            println(Divider(0).divide(10))
+        """)
     }
 
     @Test
     fun `examples that the compiler supports`() {
-        for (name in listOf("m1-calculator.zyn", "hello.zyn", "m2-control-flow.zyn", "m3-functions.zyn", "m4-collections.zyn", "m5-data-types.zyn")) {
+        for (name in listOf("m1-calculator.zyn", "hello.zyn", "m2-control-flow.zyn", "m3-functions.zyn", "m4-collections.zyn", "m5-data-types.zyn", "m6-types.zyn", "m7-classes.zyn")) {
             same(File("examples/$name").readText())
         }
     }
