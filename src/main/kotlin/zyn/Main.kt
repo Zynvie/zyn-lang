@@ -105,8 +105,10 @@ Usage:
   zyn test <file.zyn>    Run the program's test blocks
   zyn repl               Type Zyn code and see results right away
   zyn build <file.zyn>   Compile to a jar that 'java -jar' runs
-      -o <file.jar>          Where to write the jar (default: next to the .zyn file)
+      -o <file>              Where to write the result (default: next to the .zyn file)
       --no-runtime           Leave the Zyn runtime out of the jar
+      --native               Build an executable that runs without Java (needs Zig)
+      --target <system>      With --native: build for linux, windows, macos, linux-arm or macos-arm
   zyn --version          Show the version
 
 Imports are looked up next to the file you run: 'import utils.text' loads utils/text.zyn."""
@@ -133,11 +135,15 @@ private fun build(args: List<String>): Int {
     var input: String? = null
     var output: String? = null
     var includeRuntime = true
+    var native = false
+    var target: String? = null
     var i = 0
     while (i < args.size) {
         when (val a = args[i]) {
             "-o" -> output = args.getOrNull(++i) ?: return usageError("-o needs a file name")
             "--no-runtime" -> includeRuntime = false
+            "--native" -> native = true
+            "--target" -> target = args.getOrNull(++i) ?: return usageError("--target needs a system, like windows")
             else -> if (input == null && a.endsWith(".zyn")) input = a else return usageError("Unexpected '$a'")
         }
         i++
@@ -148,8 +154,10 @@ private fun build(args: List<String>): Int {
         System.err.println("Error: file not found: $path")
         return 66
     }
+    if (target != null && !native) return usageError("--target only works with --native")
     val source = file.readText(Charsets.UTF_8)
     val loader = ModuleLoader(file.absoluteFile.parentFile)
+    if (native) return buildNative(file, source, loader, output, target)
     val result = try {
         compileSource(source, file.name, loader)
     } catch (e: ZynError) {
@@ -166,6 +174,34 @@ private fun build(args: List<String>): Int {
     JarBuilder.write(jar, program, includeRuntime)
     println("Built ${jar.path}")
     println("Run it with: java -jar ${jar.path}")
+    return 0
+}
+
+private fun buildNative(file: File, source: String, loader: ModuleLoader, output: String?, target: String?): Int {
+    val sources = { mapOf(file.name to source) + loader.sources }
+    val (c, result) = try {
+        compileToC(source, file.name, loader)
+    } catch (e: ZynError) {
+        System.err.println(formatError(e, sources(), file.name))
+        return 65
+    }
+    if (result.warnings.isNotEmpty()) System.err.println(result.warnings.joinToString("\n\n") { formatError(it, sources(), file.name) } + "\n")
+    if (c == null) {
+        System.err.println(result.typeErrors.take(10).joinToString("\n\n") { formatError(it, sources(), file.name) })
+        return 65
+    }
+    val defaultName = file.nameWithoutExtension + if (NativeBuild.isWindows(target)) ".exe" else ""
+    val exe = File(output ?: File(file.absoluteFile.parentFile, defaultName).path).absoluteFile
+    val buildDir = File(System.getProperty("java.io.tmpdir"), "zyn-build-${file.nameWithoutExtension}-${ProcessHandle.current().pid()}")
+    try {
+        NativeBuild.compile(c, buildDir, exe, target)?.let { problem ->
+            System.err.println(problem)
+            return if (problem == NativeBuild.NO_ZIG) 69 else 71
+        }
+    } finally {
+        buildDir.deleteRecursively()
+    }
+    println("Built ${exe.path}" + (target?.let { " for $it" } ?: ""))
     return 0
 }
 

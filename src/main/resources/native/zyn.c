@@ -1,0 +1,263 @@
+#include "zyn.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
+const char* zyn_file = "?";
+int64_t zyn_depth = 0;
+
+/* ---- Errors ---- */
+
+_Noreturn void zyn_error(const char* kind, const char* message, int line) {
+    fflush(stdout);
+    fprintf(stderr, "%s: %s\n  --> %s:%d\n", kind, message, zyn_file, line);
+    fflush(stderr);
+    exit(70);
+}
+
+_Noreturn void zyn_overflow(int line) {
+    zyn_error("Runtime error", "Int overflow: the result is too large", line);
+}
+
+_Noreturn void zyn_stack_overflow(int line) {
+    zyn_error("Runtime error", "Stack overflow. Is there a recursion without an end?", line);
+}
+
+void* zyn_alloc(size_t size) {
+    void* p = malloc(size);
+    if (p == NULL) {
+        fprintf(stderr, "Runtime error: out of memory\n");
+        exit(70);
+    }
+    return p;
+}
+
+/* ---- Strings ---- */
+
+ZynString* zyn_string(const char* bytes, int64_t len) {
+    ZynString* s = zyn_alloc(sizeof(ZynString) + (size_t)len + 1);
+    s->len = len;
+    memcpy(s->data, bytes, (size_t)len);
+    s->data[len] = '\0';
+    return s;
+}
+
+ZynString* zyn_lit(ZynString** cache, const char* bytes, int64_t len) {
+    if (*cache == NULL) *cache = zyn_string(bytes, len);
+    return *cache;
+}
+
+ZynString* zyn_concat(ZynString* a, ZynString* b) {
+    ZynString* s = zyn_alloc(sizeof(ZynString) + (size_t)(a->len + b->len) + 1);
+    s->len = a->len + b->len;
+    memcpy(s->data, a->data, (size_t)a->len);
+    memcpy(s->data + a->len, b->data, (size_t)b->len);
+    s->data[s->len] = '\0';
+    return s;
+}
+
+bool zyn_str_eq(ZynString* a, ZynString* b) {
+    return a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0;
+}
+
+int zyn_str_cmp(ZynString* a, ZynString* b) {
+    int64_t n = a->len < b->len ? a->len : b->len;
+    int c = memcmp(a->data, b->data, (size_t)n);
+    if (c != 0) return c;
+    return a->len < b->len ? -1 : (a->len > b->len ? 1 : 0);
+}
+
+ZynString* zyn_str_int(int64_t n) {
+    char buf[32];
+    int len = snprintf(buf, sizeof buf, "%lld", (long long)n);
+    return zyn_string(buf, len);
+}
+
+/**
+ * Formats a Float exactly like Java's Double.toString (and so like the interpreter):
+ * the shortest digits that read back as the same number, as 123.45 between 0.001 and 10 million,
+ * and as 1.2345E7 outside that.
+ */
+ZynString* zyn_str_float(double d) {
+    if (isnan(d)) return zyn_string("NaN", 3);
+    if (isinf(d)) return d > 0 ? zyn_string("Infinity", 8) : zyn_string("-Infinity", 9);
+    if (d == 0) return signbit(d) ? zyn_string("-0.0", 4) : zyn_string("0.0", 3);
+
+    char sci[40];
+    for (int precision = 1; precision <= 17; precision++) {
+        snprintf(sci, sizeof sci, "%.*e", precision - 1, d);
+        if (strtod(sci, NULL) == d) break;
+    }
+    /* sci looks like -1.2345e+05: split into sign, digits and exponent */
+    const char* p = sci;
+    bool negative = *p == '-';
+    if (negative) p++;
+    char digits[24];
+    int nd = 0;
+    while (*p != 'e') {
+        if (*p != '.') digits[nd++] = *p;
+        p++;
+    }
+    int exponent = atoi(p + 1);
+    while (nd > 1 && digits[nd - 1] == '0') nd--; /* drop trailing zeros */
+
+    char out[64];
+    int o = 0;
+    if (negative) out[o++] = '-';
+    double magnitude = fabs(d);
+    if (magnitude >= 1e-3 && magnitude < 1e7) {
+        if (exponent >= 0) {
+            for (int i = 0; i <= exponent; i++) out[o++] = i < nd ? digits[i] : '0';
+            out[o++] = '.';
+            if (nd > exponent + 1) {
+                for (int i = exponent + 1; i < nd; i++) out[o++] = digits[i];
+            } else {
+                out[o++] = '0';
+            }
+        } else {
+            out[o++] = '0';
+            out[o++] = '.';
+            for (int i = 0; i < -exponent - 1; i++) out[o++] = '0';
+            for (int i = 0; i < nd; i++) out[o++] = digits[i];
+        }
+    } else {
+        out[o++] = digits[0];
+        out[o++] = '.';
+        if (nd > 1) {
+            for (int i = 1; i < nd; i++) out[o++] = digits[i];
+        } else {
+            out[o++] = '0';
+        }
+        o += snprintf(out + o, sizeof out - (size_t)o, "E%d", exponent);
+    }
+    return zyn_string(out, o);
+}
+
+ZynString* zyn_str_bool(bool b) {
+    return b ? zyn_string("true", 4) : zyn_string("false", 5);
+}
+
+ZynString* zyn_str_char(uint32_t c) {
+    char buf[4];
+    int n;
+    if (c < 0x80) {
+        buf[0] = (char)c;
+        n = 1;
+    } else if (c < 0x800) {
+        buf[0] = (char)(0xC0 | (c >> 6));
+        buf[1] = (char)(0x80 | (c & 0x3F));
+        n = 2;
+    } else if (c < 0x10000) {
+        buf[0] = (char)(0xE0 | (c >> 12));
+        buf[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+        buf[2] = (char)(0x80 | (c & 0x3F));
+        n = 3;
+    } else {
+        buf[0] = (char)(0xF0 | (c >> 18));
+        buf[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+        buf[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+        buf[3] = (char)(0x80 | (c & 0x3F));
+        n = 4;
+    }
+    return zyn_string(buf, n);
+}
+
+ZynString* zyn_str_unit(void) {
+    return zyn_string("Unit", 4);
+}
+
+void zyn_sb_init(ZynBuilder* sb) {
+    sb->cap = 64;
+    sb->len = 0;
+    sb->buf = zyn_alloc((size_t)sb->cap);
+}
+
+void zyn_sb_add_bytes(ZynBuilder* sb, const char* bytes, int64_t len) {
+    if (sb->len + len > sb->cap) {
+        while (sb->len + len > sb->cap) sb->cap *= 2;
+        char* bigger = zyn_alloc((size_t)sb->cap);
+        memcpy(bigger, sb->buf, (size_t)sb->len);
+        free(sb->buf);
+        sb->buf = bigger;
+    }
+    memcpy(sb->buf + sb->len, bytes, (size_t)len);
+    sb->len += len;
+}
+
+void zyn_sb_add(ZynBuilder* sb, ZynString* s) {
+    zyn_sb_add_bytes(sb, s->data, s->len);
+}
+
+ZynString* zyn_sb_done(ZynBuilder* sb) {
+    ZynString* s = zyn_string(sb->buf, sb->len);
+    free(sb->buf);
+    return s;
+}
+
+/* ---- Printing ---- */
+
+void zyn_print(ZynString* s) {
+    fwrite(s->data, 1, (size_t)s->len, stdout);
+}
+
+void zyn_println(ZynString* s) {
+    fwrite(s->data, 1, (size_t)s->len, stdout);
+    fputc('\n', stdout);
+}
+
+void zyn_println_empty(void) {
+    fputc('\n', stdout);
+}
+
+/* ---- Starting ---- */
+
+static void (*program_run)(void);
+
+#ifdef _WIN32
+static DWORD WINAPI run_thread(LPVOID unused) {
+    (void)unused;
+    program_run();
+    return 0;
+}
+#else
+static void* run_thread(void* unused) {
+    (void)unused;
+    program_run();
+    return NULL;
+}
+#endif
+
+int zyn_start(void (*run)(void)) {
+    program_run = run;
+    size_t stack = (size_t)512 * 1024 * 1024; /* deep recursion needs a big stack */
+#ifdef _WIN32
+    /* Windows prints UTF-8 correctly only when asked */
+    SetConsoleOutputCP(CP_UTF8);
+    HANDLE thread = CreateThread(NULL, stack, run_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread == NULL) {
+        run();
+    } else {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+#else
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, stack);
+    pthread_t thread;
+    if (pthread_create(&thread, &attr, run_thread, NULL) != 0) {
+        run();
+    } else {
+        pthread_join(thread, NULL);
+    }
+#endif
+    fflush(stdout);
+    return 0;
+}

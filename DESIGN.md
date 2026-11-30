@@ -185,16 +185,25 @@
 
 ---
 
-# Part 2: Compiling to the JVM
+# Part 2: Compilers
+
+Zyn has two compilers, sharing the parser and type checker:
+
+- **JVM**: `zyn build` makes a jar. It can use Java libraries (and so make Minecraft plugins).
+- **Native**: `zyn build --native` makes an executable that needs no Java, through C and Zig.
+
+They're built in lockstep: each milestone is done for both, and every program must print the same on the
+interpreter, the JVM and native.
+
+## The JVM compiler
 
 Goal: `zyn build` turns Zyn code into real JVM `.class`/`.jar` files, about as fast as Kotlin, that can use
 any Java library. Zyn stays a general-purpose language: nothing in it is specific to one kind of program.
 (Minecraft plugins are one thing this makes possible; they'll be an example project, not a feature.)
 
-Speed: `fib(27)` plus a 3-million-step loop takes 1.37 s with the interpreter, 0.08 s compiled (after C1),
-and 0.06 s as Java.
+Speed (`fib(27)` plus a 3-million-step loop): interpreter 1.37 s, JVM 0.08 s, native 0.01 s, Java 0.06 s.
 
-## How it fits together
+### How it fits together
 
 ```
 .zyn → Lexer → Parser → Type checker ──→ Interpreter      (zyn run, zyn repl: quick, no build step)
@@ -210,7 +219,7 @@ and 0.06 s as Java.
 - The interpreter stays: it powers `zyn repl` and quick runs, and it's the reference the compiler is tested
   against: programs must print the same thing on both.
 
-## How Zyn maps to the JVM
+### How Zyn maps to the JVM
 
 | Zyn | JVM |
 |---|---|
@@ -228,7 +237,7 @@ and 0.06 s as Java.
 
 Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 
-## Java interop
+### Java interop
 
 - Java classes use the same `import` as Zyn files *(decided)*: `import java.util.{UUID, Random}`,
   `import org.example.Thing`. A `.zyn` file at that path wins; otherwise it's looked up as a Java class.
@@ -241,21 +250,40 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 - Zyn classes can extend Java classes and implement Java interfaces.
 - Annotations, as a general JVM feature: `@Test fn ...`, `@EventHandler fn ...`.
 
-## Building
+### Building
 
 - `zyn build app.zyn` makes `app.jar`. By default the Zyn runtime is included, so `java -jar app.jar` just works.
 - `--classpath lib1.jar:lib2.jar` compiles against Java libraries.
 - Files in a `resources/` folder next to the program are copied into the jar (config files, images, ...).
 
-## Milestones
+## The native compiler
 
-| # | Milestone | Done when |
-|---|---|---|
-| C1 ✅ | Compiler skeleton | Numbers, strings, `let`/`var`, `if`, loops, functions and `println` compile to a jar that `java -jar` runs |
-| C2 | Collections | Lists, maps, ranges, the standard library in the runtime |
-| C3 | Lambdas and closures | Lambdas, captured variables, pipes, higher-order functions |
-| C4 | Data types | `data`, enums with data, `match`, null safety at runtime |
-| C5 | Classes | Classes, interfaces, inheritance, extension functions, generics |
-| C6 | Everything else | `Result`/`try`, modules, tests. **The whole test suite passes on both backends** |
-| J1 | Java interop | Import and use Java classes, extend them, annotations, `--classpath`, resources |
-| J2 | Example: Minecraft | `examples/minecraft-plugin/`: a Paper plugin written in Zyn, tested on a real server |
+```
+.zyn → Lexer → Parser → Type checker → C code → Zig (zig cc) → app / app.exe
+```
+
+- Zyn compiles to C, which **Zig's C compiler** turns into machine code. C is readable (the generated code
+  can be inspected), and Zig gives the same behavior on every system and builds for other systems:
+  `zyn build --native --target windows` makes a Windows `.exe` on Linux.
+- Zig is found through `$ZYN_ZIG`, `zig` on the PATH, or `python3 -m ziglang` (`pip install ziglang`).
+- The runtime is C (`src/main/resources/native/`): strings, printing, Zyn's Int rules, errors with line numbers,
+  and Java-identical number formatting.
+- Programs run on a thread with a 512 MB stack, and count nested calls, so deep recursion works and endless
+  recursion gives a Zyn error instead of a crash.
+- Memory is never freed yet: programs give it back when they exit. A garbage collector is its own milestone.
+- Native programs can't use Java libraries.
+
+## Milestones (each for both compilers)
+
+| # | Milestone | JVM | Native |
+|---|---|---|---|
+| 1 | Numbers, strings, variables, `if`, loops, functions | ✅ C1 | ✅ N1 |
+| 2 | Lists, maps, ranges, `null`, the standard library without lambdas | C2 | N2 |
+| 3 | Lambdas, closures, pipes, the rest of the standard library | C3 | N3 |
+| 4 | `data`, enums with data, `match` | C4 | N4 |
+| 5 | Classes, interfaces, inheritance, extension functions, generics | C5 | N5 |
+| 6 | `Result`/`try`, modules, tests: **the whole test suite passes on all three** | C6 | N6 |
+| 7 | Garbage collector | (the JVM has one) | N7 |
+| 8 | Java interop: Java classes, annotations, `--classpath`, resources | J1 | (JVM only) |
+| 9 | Example: a Minecraft plugin in Zyn, tested on a real server | J2 | (JVM only) |
+| 10 | `zyn build --native` without the user installing Zig (Zyn downloads it) | | N8 |
