@@ -115,4 +115,191 @@ class InterpreterTest {
     fun `unsupported syntax says when it is coming`() {
         assertContains(runError("fn f() = 1"), "coming in M3")
     }
+
+    @Test
+    fun `interpolation replaces the M1 string error`() {
+        assertEquals("x=1\n", run("let x = 1\nprintln(\"x={x}\")"))
+    }
+}
+
+class ControlFlowTest {
+    private fun run(source: String): String {
+        val out = StringBuilder()
+        val err = StringBuilder()
+        val code = Zyn.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
+        assertEquals(0, code, "Program failed:\n$err")
+        return out.toString()
+    }
+
+    private fun runError(source: String): String {
+        val err = StringBuilder()
+        val code = Zyn.run(source.trimIndent(), "test.zyn", {}, { err.append(it) })
+        assert(code != 0) { "Expected an error, but the program succeeded" }
+        return err.toString()
+    }
+
+    @Test
+    fun `if and else`() {
+        val program = """
+            let n = 5
+            if n > 3 {
+                println("big")
+            } else {
+                println("small")
+            }
+            if n > 10 { println("huge") }
+        """
+        assertEquals("big\n", run(program))
+    }
+
+    @Test
+    fun `else can start on the next line`() {
+        val program = """
+            if false {
+                println("a")
+            }
+            else if true {
+                println("b")
+            }
+        """
+        assertEquals("b\n", run(program))
+    }
+
+    @Test
+    fun `if is an expression`() {
+        val code = """
+            let n = -4
+            let sign = if n > 0 { "positive" } else if n < 0 { "negative" } else { "zero" }
+            println(sign)
+        """
+        assertEquals("negative\n", run(code))
+    }
+
+    @Test
+    fun `while loop`() {
+        val program = """
+            var n = 3
+            while n > 0 {
+                print(n)
+                n -= 1
+            }
+            println()
+        """
+        assertEquals("321\n", run(program))
+    }
+
+    @Test
+    fun `for over ranges`() {
+        assertEquals("0123\n", run("for i in 0..3 { print(i) }\nprintln()"))
+        assertEquals("012\n", run("for i in 0..<3 { print(i) }\nprintln()"))
+        assertEquals("0 5 10 \n", run("for i in (0..10).step(5) { print(\"{i} \") }\nprintln()"))
+        assertEquals("321\n", run("for i in (1..3).reversed() { print(i) }\nprintln()"))
+        assertEquals("", run("for i in 5..1 { print(i) }"))
+    }
+
+    @Test
+    fun `for over a string`() {
+        assertEquals("a-b-c-\n", run("for c in \"abc\" { print(\"{c}-\") }\nprintln()"))
+    }
+
+    @Test
+    fun `break and continue`() {
+        val program = """
+            for i in 0..10 {
+                if i == 2 { continue }
+                if i == 5 { break }
+                print(i)
+            }
+            println()
+        """
+        assertEquals("0134\n", run(program))
+    }
+
+    @Test
+    fun `blocks have their own scope`() {
+        val program = """
+            let x = 1
+            if true {
+                let x = 2
+                println(x)
+            }
+            println(x)
+        """
+        assertEquals("2\n1\n", run(program))
+    }
+
+    @Test
+    fun `loop variable is not visible after the loop`() {
+        assertContains(runError("for i in 0..1 { }\nprintln(i)"), "Unknown variable 'i'")
+    }
+
+    @Test
+    fun `string interpolation`() {
+        val program = """
+            let name = "Zyn"
+            let version = 2
+            println("Hello {name} v{version}! {name.length} letters, next is {version + 1}")
+            println("nested: {if version > 1 { "new" } else { "old" }}")
+            println("literal \{braces\}")
+        """
+        assertEquals("Hello Zyn v2! 3 letters, next is 3\nnested: new\nliteral {braces}\n", run(program))
+    }
+
+    @Test
+    fun `multi-line strings`() {
+        val program = "let who = \"you\"\nlet poem = \"\"\"\n    Roses are red,\n      {who} are too.\n    \"\"\"\nprintln(poem)"
+        assertEquals("Roses are red,\n  you are too.\n", run(program))
+    }
+
+    @Test
+    fun `string members`() {
+        assertEquals("HEY! 3 true\n", run("let s = \"hey\"\nprintln(\"{s.uppercase()}! {s.length} {s.contains(\"e\")}\")"))
+    }
+
+    @Test
+    fun `fizzbuzz`() {
+        val program = """
+            for i in 1..15 {
+                let out = if i % 15 == 0 { "FizzBuzz" }
+                    else if i % 3 == 0 { "Fizz" }
+                    else if i % 5 == 0 { "Buzz" }
+                    else { "{i}" }
+                print(out + " ")
+            }
+        """
+        assertEquals("1 2 Fizz 4 Buzz Fizz 7 8 Fizz Buzz 11 Fizz 13 14 FizzBuzz ", run(program))
+    }
+
+    @Test
+    fun `break outside a loop is an error`() {
+        assertContains(runError("break"), "can only be used inside a loop")
+    }
+
+    @Test
+    fun `condition must be a Bool`() {
+        assertContains(runError("if 1 { }"), "must be a Bool, but got Int")
+    }
+
+    @Test
+    fun `interpolation errors point inside the string`() {
+        val error = runError("let x = 1\nprintln(\"value: {x + true}\")")
+        assertContains(error, "test.zyn:2:20")
+    }
+
+    @Test
+    fun `unknown member`() {
+        assertContains(runError("println(\"a\".nope)"), "String has no member 'nope'")
+    }
+}
+
+class RangeTest {
+    @Test
+    fun `contains respects step and direction`() {
+        val r = ZynRange(0, 10, 5)
+        assert(0L in r && 5L in r && 10L in r)
+        assert(3L !in r && 15L !in r && -5L !in r)
+        val down = ZynRange(10, 0, -2)
+        assert(10L in down && 4L in down && 0L in down)
+        assert(5L !in down && 12L !in down)
+    }
 }

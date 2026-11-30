@@ -6,10 +6,11 @@ import zyn.TokenType.*
  * Turns tokens into an AST using recursive descent.
  *
  * Operator precedence, lowest to highest:
- *   ||   &&   == !=   < <= > >=   + -   * / %   unary - !   calls
+ *   ||   &&   == !=   < <= > >=   .. ..<   + -   * / %   unary - !   calls and .member
  */
 class Parser(private val tokens: List<Token>) {
     private var current = 0
+    private var loopDepth = 0
 
     fun parseProgram(): List<Stmt> {
         val statements = mutableListOf<Stmt>()
@@ -22,11 +23,25 @@ class Parser(private val tokens: List<Token>) {
         return statements
     }
 
+    /** Parses the code inside a string interpolation, which must be exactly one expression. */
+    fun parseInterpolation(): Expr {
+        skipNewlines()
+        if (check(EOF)) throw syntaxError("Empty {} in a string", peek().pos)
+        val expr = expression()
+        skipNewlines()
+        if (!check(EOF)) throw syntaxError("Expected '}' to end the interpolation, but found ${peek().describe()}", peek().pos)
+        return expr
+    }
+
     // ---- Statements ------------------------------------------------------
 
     private fun statement(): Stmt = when {
         match(LET) -> letStatement(mutable = false)
         match(VAR) -> letStatement(mutable = true)
+        match(WHILE) -> whileStatement()
+        match(FOR) -> forStatement()
+        check(BREAK) || check(CONTINUE) -> breakOrContinue()
+        check(LBRACE) -> throw syntaxError("A block can't stand on its own. Use it with if, while or for", peek().pos)
         else -> expressionOrAssignment()
     }
 
@@ -39,6 +54,31 @@ class Parser(private val tokens: List<Token>) {
         }
         advance()
         return LetStmt(name.text, mutable, type, expression(), keyword.pos)
+    }
+
+    private fun whileStatement(): Stmt {
+        val keyword = previous()
+        val condition = expression()
+        return WhileStmt(condition, loopBody(), keyword.pos)
+    }
+
+    private fun forStatement(): Stmt {
+        val keyword = previous()
+        val name = consume(IDENTIFIER, "Expected a variable name after 'for'")
+        consume(IN, "Expected 'in' after the loop variable, like: for ${name.text} in 0..10")
+        val iterable = expression()
+        return ForStmt(name.text, iterable, loopBody(), keyword.pos)
+    }
+
+    private fun loopBody(): Block {
+        loopDepth++
+        try { return block() } finally { loopDepth-- }
+    }
+
+    private fun breakOrContinue(): Stmt {
+        val keyword = advance()
+        if (loopDepth == 0) throw syntaxError("'${keyword.text}' can only be used inside a loop", keyword.pos)
+        return if (keyword.type == BREAK) BreakStmt(keyword.pos) else ContinueStmt(keyword.pos)
     }
 
     private val assignmentOps = setOf(EQ, PLUS_EQ, MINUS_EQ, STAR_EQ, SLASH_EQ, PERCENT_EQ)
@@ -56,6 +96,7 @@ class Parser(private val tokens: List<Token>) {
     private fun endOfStatement() {
         if (match(NEWLINE) || check(EOF)) return
         val token = peek()
+        if (token.type == RBRACE) throw syntaxError("Unexpected '}' with no matching '{'", token.pos)
         val upcoming = notSupportedYet[token.type]
         if (upcoming != null) throw syntaxError("${token.describe()} is not supported yet (coming in $upcoming)", token.pos)
         throw syntaxError("Expected a new line after this statement, but found ${token.describe()}", token.pos)
@@ -63,11 +104,35 @@ class Parser(private val tokens: List<Token>) {
 
     /** Syntax the lexer understands but the parser doesn't yet, mapped to the milestone that adds it. */
     private val notSupportedYet = mapOf(
-        DOT_DOT to "M2", DOT_DOT_LT to "M2", LBRACE to "M2",
-        PIPE to "M3", ARROW to "M3",
-        LBRACKET to "M4", DOT to "M4",
+        LBRACE to "M3", PIPE to "M3", ARROW to "M3",
+        LBRACKET to "M4",
         QUESTION_DOT to "M6", QUESTION_QUESTION to "M6", IS to "M6",
     )
+
+    private val keywordMilestones = mapOf(
+        FN to "M3", RETURN to "M3",
+        DATA to "M5", ENUM to "M5", MATCH to "M5",
+        NULL to "M6",
+        CLASS to "M7", INTERFACE to "M7", OPEN to "M7", OVERRIDE to "M7", THIS to "M7",
+        TRY to "M8",
+        IMPORT to "M9", TEST to "M9",
+    )
+
+    // ---- Blocks ----------------------------------------------------------
+
+    private fun block(): Block {
+        val open = consume(LBRACE, "Expected '{'")
+        val statements = mutableListOf<Stmt>()
+        skipNewlines()
+        while (!check(RBRACE)) {
+            if (check(EOF)) throw syntaxError("This '{' is never closed", open.pos)
+            statements += statement()
+            if (!check(RBRACE)) endOfStatement()
+            skipNewlines()
+        }
+        advance()
+        return Block(statements, open.pos)
+    }
 
     // ---- Types -----------------------------------------------------------
 
@@ -89,7 +154,7 @@ class Parser(private val tokens: List<Token>) {
     private fun or() = binaryLeft(::and, OR_OR)
     private fun and() = binaryLeft(::equality, AND_AND)
     private fun equality() = binaryLeft(::comparison, EQ_EQ, BANG_EQ)
-    private fun comparison() = binaryLeft(::additive, LT, LT_EQ, GT, GT_EQ)
+    private fun comparison() = binaryLeft(::range, LT, LT_EQ, GT, GT_EQ)
     private fun additive() = binaryLeft(::multiplicative, PLUS, MINUS)
     private fun multiplicative() = binaryLeft(::unary, STAR, SLASH, PERCENT)
 
@@ -104,29 +169,49 @@ class Parser(private val tokens: List<Token>) {
         return left
     }
 
+    private fun range(): Expr {
+        val start = additive()
+        if (check(DOT_DOT) || check(DOT_DOT_LT)) {
+            val op = advance()
+            val end = additive()
+            return RangeExpr(start, end, inclusive = op.type == DOT_DOT, op.pos)
+        }
+        return start
+    }
+
     private fun unary(): Expr {
         if (check(MINUS) || check(BANG)) {
             val op = advance()
             return Unary(op, unary(), op.pos)
         }
-        return call()
+        return postfix()
     }
 
-    private fun call(): Expr {
+    private fun postfix(): Expr {
         var expr = primary()
-        while (check(LPAREN)) {
-            val paren = advance()
-            val args = mutableListOf<Expr>()
-            if (!check(RPAREN)) {
-                do {
-                    if (check(RPAREN)) break // trailing comma
-                    args += expression()
-                } while (match(COMMA))
+        while (true) {
+            expr = when {
+                check(LPAREN) -> finishCall(expr)
+                match(DOT) -> {
+                    val name = consume(IDENTIFIER, "Expected a name after '.'")
+                    Get(expr, name.text, name.pos)
+                }
+                else -> return expr
             }
-            consume(RPAREN, "Expected ')' after the arguments")
-            expr = Call(expr, args, paren.pos)
         }
-        return expr
+    }
+
+    private fun finishCall(callee: Expr): Expr {
+        val paren = advance()
+        val args = mutableListOf<Expr>()
+        if (!check(RPAREN)) {
+            do {
+                if (check(RPAREN)) break // trailing comma
+                args += expression()
+            } while (match(COMMA))
+        }
+        consume(RPAREN, "Expected ')' after the arguments")
+        return Call(callee, args, paren.pos)
     }
 
     private fun primary(): Expr {
@@ -134,11 +219,12 @@ class Parser(private val tokens: List<Token>) {
         return when (token.type) {
             INT -> { advance(); IntLit(token.literal as Long, token.pos) }
             FLOAT -> { advance(); FloatLit(token.literal as Double, token.pos) }
-            STRING -> { advance(); StringLit(token.literal as String, token.pos) }
+            STRING -> { advance(); stringLiteral(token) }
             CHAR -> { advance(); CharLit(token.literal as Char, token.pos) }
             TRUE -> { advance(); BoolLit(true, token.pos) }
             FALSE -> { advance(); BoolLit(false, token.pos) }
             IDENTIFIER -> { advance(); Variable(token.text, token.pos) }
+            IF -> { advance(); ifExpression(token) }
             LPAREN -> {
                 advance()
                 val expr = expression()
@@ -146,8 +232,7 @@ class Parser(private val tokens: List<Token>) {
                 expr
             }
             else -> {
-                val upcoming = notSupportedYet[token.type]
-                    ?: keywordMilestones[token.type]
+                val upcoming = notSupportedYet[token.type] ?: keywordMilestones[token.type]
                 if (upcoming != null) {
                     throw syntaxError("${token.describe()} is not supported yet (coming in $upcoming)", token.pos)
                 }
@@ -156,15 +241,36 @@ class Parser(private val tokens: List<Token>) {
         }
     }
 
-    private val keywordMilestones = mapOf(
-        IF to "M2", WHILE to "M2", FOR to "M2", BREAK to "M2", CONTINUE to "M2",
-        FN to "M3", RETURN to "M3",
-        DATA to "M5", ENUM to "M5", MATCH to "M5",
-        NULL to "M6",
-        CLASS to "M7", INTERFACE to "M7", OPEN to "M7", OVERRIDE to "M7", THIS to "M7",
-        TRY to "M8",
-        IMPORT to "M9", TEST to "M9",
-    )
+    private fun ifExpression(keyword: Token): Expr {
+        val condition = expression()
+        val thenBlock = block()
+        if (!skipNewlinesBefore(ELSE)) return IfExpr(condition, thenBlock, null, keyword.pos)
+
+        val elseKeyword = advance()
+        val elseBlock = if (check(IF)) {
+            val nestedIf = advance()
+            val nested = ifExpression(nestedIf)
+            Block(listOf(ExprStmt(nested, nested.pos)), elseKeyword.pos)
+        } else {
+            block()
+        }
+        return IfExpr(condition, thenBlock, elseBlock, keyword.pos)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun stringLiteral(token: Token): Expr {
+        val parts = token.literal as List<StringPart>
+        if (parts.all { it is TextPart }) {
+            return StringLit(parts.joinToString("") { (it as TextPart).text }, token.pos)
+        }
+        val exprParts = parts.map { part ->
+            when (part) {
+                is TextPart -> part.text
+                is CodePart -> Parser(Lexer(part.source, part.pos.line, part.pos.col).tokenize()).parseInterpolation()
+            }
+        }
+        return StringTemplate(exprParts, token.pos)
+    }
 
     // ---- Helpers ---------------------------------------------------------
 
@@ -186,5 +292,14 @@ class Parser(private val tokens: List<Token>) {
 
     private fun skipNewlines() {
         while (match(NEWLINE)) { }
+    }
+
+    /** Lets `else` start on the line after `}`. Skips newlines only if [type] comes next. */
+    private fun skipNewlinesBefore(type: TokenType): Boolean {
+        var i = current
+        while (tokens[i].type == NEWLINE) i++
+        if (tokens[i].type != type) return false
+        current = i
+        return true
     }
 }

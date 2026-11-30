@@ -28,6 +28,12 @@ enum class TokenType {
     NEWLINE, EOF,
 }
 
+/** A piece of a string literal: plain text, or the source code inside `{ }`. */
+sealed interface StringPart
+data class TextPart(val text: String) : StringPart
+data class CodePart(val source: String, val pos: Pos) : StringPart
+
+/** For STRING tokens, [literal] is a List<StringPart>. */
 data class Token(
     val type: TokenType,
     val text: String,

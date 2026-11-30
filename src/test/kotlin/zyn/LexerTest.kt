@@ -46,7 +46,26 @@ class LexerTest {
     @Test
     fun `strings with escapes`() {
         val token = Lexer("\"a\\n\\\"b\\{\"").tokenize().first()
-        assertEquals("a\n\"b{", token.literal)
+        assertEquals(listOf(TextPart("a\n\"b{")), token.literal)
+    }
+
+    @Test
+    fun `string interpolation is split into parts`() {
+        val token = Lexer("\"Hi {name}!\"").tokenize().first()
+        assertEquals(listOf(TextPart("Hi "), CodePart("name", Pos(1, 6)), TextPart("!")), token.literal)
+    }
+
+    @Test
+    fun `interpolations can contain strings and braces`() {
+        val token = Lexer("\"a {f(\"}\")} b\"").tokenize().first()
+        assertEquals(listOf(TextPart("a "), CodePart("f(\"}\")", Pos(1, 5)), TextPart(" b")), token.literal)
+    }
+
+    @Test
+    fun `multi-line strings remove shared indentation`() {
+        val source = "let s = \"\"\"\n    one\n      two\n    \"\"\""
+        val token = Lexer(source).tokenize().first { it.type == STRING }
+        assertEquals(listOf(TextPart("one\n  two")), token.literal)
     }
 
     @Test

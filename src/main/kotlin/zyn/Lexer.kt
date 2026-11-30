@@ -11,12 +11,16 @@ import zyn.TokenType.*
  *  - after an operator or comma, e.g. `let x = 1 +` followed by a new line
  *  - before a line starting with `.`, `|>`, `?.`, `??`, `&&` or `||`
  */
-class Lexer(private val source: String) {
+class Lexer(
+    private val source: String,
+    firstLine: Int = 1,
+    firstCol: Int = 1, // lets string interpolations report positions in the enclosing file
+) {
     private val tokens = mutableListOf<Token>()
     private var start = 0
     private var current = 0
-    private var line = 1
-    private var lineStart = 0
+    private var line = firstLine
+    private var lineStart = -(firstCol - 1)
     private var startPos = Pos(1, 1)
     private var nesting = 0 // depth of ( and [
 
@@ -155,23 +159,130 @@ class Lexer(private val source: String) {
         }
     }
 
+    /**
+     * Strings can contain interpolations: "Hi {name}". The lexer only finds where each `{ }` starts
+     * and ends; the parser lexes and parses the code inside it.
+     *
+     * Triple-quoted strings can span lines, and their common indentation is removed.
+     */
     private fun string() {
-        if (match("\"\"")) throw syntaxError("Multi-line strings (\"\"\") are not supported yet", startPos)
-        val sb = StringBuilder()
+        val triple = match("\"\"")
+        val rawParts = mutableListOf<Any>() // raw text (escapes not processed yet) or CodePart
+        val raw = StringBuilder()
         while (true) {
-            if (atEnd() || peek() == '\n') throw syntaxError("Unterminated string", startPos)
-            val c = advance()
-            when (c) {
-                '"' -> break
-                '\\' -> sb.append(escape())
-                '{' -> throw syntaxError(
-                    "String interpolation is not supported yet. Use \\{ for a literal brace",
-                    Pos(line, current - lineStart),
-                )
-                else -> sb.append(c)
+            if (atEnd()) throw syntaxError("Unterminated string", startPos)
+            if (triple && match("\"\"\"")) break
+            val c = peek()
+            when {
+                !triple && c == '"' -> { advance(); break }
+                c == '\n' -> {
+                    if (!triple) throw syntaxError("Unterminated string. Use \"\"\" for strings that span lines", startPos)
+                    advance()
+                    raw.append('\n')
+                    line++
+                    lineStart = current
+                }
+                c == '\\' -> {
+                    advance()
+                    if (atEnd() || peek() == '\n') throw syntaxError("Unterminated string", startPos)
+                    raw.append('\\').append(advance())
+                }
+                c == '{' -> {
+                    val bracePos = Pos(line, current - lineStart + 1)
+                    advance()
+                    val codePos = Pos(line, current - lineStart + 1)
+                    val codeStart = current
+                    skipInterpolation(bracePos)
+                    val code = source.substring(codeStart, current)
+                    advance() // the closing }
+                    if (code.isBlank()) throw syntaxError("Empty {} in a string. Use \\{ for a literal brace", bracePos)
+                    rawParts += raw.toString()
+                    raw.clear()
+                    rawParts += CodePart(code, codePos)
+                }
+                else -> raw.append(advance())
             }
         }
-        add(STRING, sb.toString())
+        rawParts += raw.toString()
+
+        val parts = (if (triple) dedent(rawParts) else rawParts).mapNotNull {
+            when (it) {
+                is String -> if (it.isEmpty()) null else TextPart(unescape(it))
+                else -> it as CodePart
+            }
+        }
+        add(STRING, parts)
+    }
+
+    /** Moves to the `}` that closes an interpolation, skipping nested braces and strings. */
+    private fun skipInterpolation(bracePos: Pos) {
+        var depth = 0
+        while (true) {
+            if (atEnd()) throw syntaxError("Unclosed '{' in string", bracePos)
+            when (peek()) {
+                '{' -> depth++
+                '}' -> if (depth == 0) return else depth--
+                '"' -> { advance(); skipNestedString(bracePos); continue }
+                '\n' -> { line++; lineStart = current + 1 }
+            }
+            advance()
+        }
+    }
+
+    private fun skipNestedString(bracePos: Pos) {
+        while (true) {
+            if (atEnd() || peek() == '\n') throw syntaxError("Unterminated string inside '{ }'", bracePos)
+            when (advance()) {
+                '"' -> return
+                '\\' -> advance()
+                '{' -> { skipInterpolation(bracePos); advance() }
+            }
+        }
+    }
+
+    /**
+     * Removes the first and last line if they're blank, and the indentation shared by all lines.
+     * Interpolations are swapped for a marker character while measuring, then put back.
+     */
+    private fun dedent(rawParts: List<Any>): List<Any> {
+        val marker = '\u0001'
+        val codeParts = rawParts.filterIsInstance<CodePart>()
+        val joined = rawParts.joinToString("") { if (it is String) it else marker.toString() }
+        var lines = joined.split('\n')
+        if (lines.size > 1 && lines.first().isBlank()) lines = lines.drop(1)
+        if (lines.size > 1 && lines.last().isBlank()) lines = lines.dropLast(1)
+        val indent = lines.filter { it.isNotBlank() }
+            .minOfOrNull { l -> l.takeWhile { it == ' ' || it == '\t' }.length } ?: 0
+        val text = lines.joinToString("\n") { if (it.isBlank()) "" else it.drop(indent) }
+
+        val result = mutableListOf<Any>()
+        val pieces = text.split(marker)
+        pieces.forEachIndexed { i, piece ->
+            result += piece
+            if (i < codeParts.size) result += codeParts[i]
+        }
+        return result
+    }
+
+    private fun unescape(raw: String): String {
+        if ('\\' !in raw) return raw
+        val sb = StringBuilder()
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i++]
+            if (c != '\\') { sb.append(c); continue }
+            sb.append(escapeChar(raw[i++]))
+        }
+        return sb.toString()
+    }
+
+    private fun escapeChar(c: Char): Char = when (c) {
+        'n' -> '\n'
+        't' -> '\t'
+        'r' -> '\r'
+        '0' -> '\u0000'
+        '\\', '"', '\'', '{', '}' -> c
+        else -> throw syntaxError("Unknown escape sequence '\\$c'", startPos)
     }
 
     private fun char() {
@@ -183,16 +294,8 @@ class Lexer(private val source: String) {
     }
 
     private fun escape(): Char {
-        val pos = Pos(line, current - lineStart)
-        if (atEnd()) throw syntaxError("Unterminated string", startPos)
-        return when (val c = advance()) {
-            'n' -> '\n'
-            't' -> '\t'
-            'r' -> '\r'
-            '0' -> '\u0000'
-            '\\', '"', '\'', '{', '}' -> c
-            else -> throw syntaxError("Unknown escape sequence '\\$c'", pos)
-        }
+        if (atEnd() || peek() == '\n') throw syntaxError("Unterminated character literal", startPos)
+        return escapeChar(advance())
     }
 
     private fun identifier() {
