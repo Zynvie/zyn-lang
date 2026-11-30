@@ -236,7 +236,7 @@ class DataTest {
 
     @Test
     fun `no matching branch`() {
-        assertContains(runError("match 5 {\n  1 -> \"one\"\n}"), "No branch of 'match' matched 5")
+        assertContains(runError("match 5 {\n  1 -> \"one\"\n}"), "'match' doesn't cover every Int. Add a '_ ->' branch")
     }
 
     @Test

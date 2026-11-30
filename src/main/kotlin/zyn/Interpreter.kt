@@ -490,11 +490,9 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         when (type) {
             is FunctionType -> { type.params.forEach(::validateType); validateType(type.returns) }
             is NamedType -> {
-                if (type.name !in knownTypes && type.name !in userTypes) {
-                    throw runtimeError("Unknown type '${type.name}'", type.pos)
-                }
-                val expected = typeParamCounts[type.name] ?: 0
-                if (type.args.isNotEmpty() && type.args.size != expected) {
+                // Other names (like the T of a generic function) were checked by the type checker.
+                val expected = typeParamCounts[type.name]
+                if (expected != null && type.args.isNotEmpty() && type.args.size != expected) {
                     val example = if (expected == 2) "${type.name}<String, Int>" else if (expected == 1) "${type.name}<Int>" else type.name
                     throw runtimeError("'${type.name}' takes $expected type argument(s), like $example", type.pos)
                 }
@@ -511,7 +509,8 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             type.name == "List" -> value is ZynList
             type.name == "Map" -> value is ZynMap
             type.name in userTypes -> value is ZynRecord && value.shape.typeName == type.name
-            else -> typeName(value) == type.name
+            type.name in knownTypes -> typeName(value) == type.name
+            else -> true // a generic type parameter: the type checker made sure it fits
         }
     }
 
@@ -570,6 +569,26 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             ZynFunction("<lambda>", expr.params ?: emptyList(), expr.params == null, null, expr.body, true, env)
         }
         is MatchExpr -> match(expr)
+        is IsExpr -> isCheck(evaluate(expr.value), expr.target, expr.pos)
+    }
+
+    /** `value is String`, `result is Err`, `shape is Shape.Circle` */
+    private fun isCheck(value: Any, target: NamedType, pos: Pos): Boolean {
+        if (value == ZynNull) return target.nullable
+        val parts = target.name.split(".")
+        val named = env.lookup(parts[0])?.value
+        val variant: Any? = when {
+            parts.size == 2 -> getMember(named ?: throw runtimeError("Unknown enum '${parts[0]}'", pos), parts[1], pos)
+            named is ZynConstructor && named.shape.isVariant -> named
+            named is ZynRecord && named.shape.isVariant -> named
+            named is AmbiguousName -> ambiguous(named, pos)
+            else -> null
+        }
+        return when (variant) {
+            is ZynConstructor -> value is ZynRecord && value.shape === variant.shape
+            is ZynRecord -> value == variant
+            else -> matchesType(target.copy(nullable = false), value)
+        }
     }
 
     // ---- match -----------------------------------------------------------

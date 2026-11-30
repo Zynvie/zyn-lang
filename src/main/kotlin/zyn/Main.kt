@@ -7,6 +7,7 @@ import java.io.PrintStream
 import kotlin.system.exitProcess
 
 const val ZYN_VERSION = "0.1.0"
+private const val MAX_ERRORS = 10
 
 object Zyn {
     /** Runs Zyn source code. Returns 0 on success, or an exit code on error. */
@@ -22,14 +23,26 @@ object Zyn {
             exitCode = try {
                 val tokens = Lexer(source).tokenize()
                 val program = Parser(tokens).parseProgram()
-                Interpreter(output).run(program)
-                0
+                val typeErrors = Checker().check(program)
+                if (typeErrors.isNotEmpty()) {
+                    val shown = typeErrors.take(MAX_ERRORS)
+                    errors(shown.joinToString("\n\n") { formatError(it, source, file) })
+                    if (typeErrors.size > MAX_ERRORS) errors("\n... and ${typeErrors.size - MAX_ERRORS} more errors")
+                    65
+                } else {
+                    Interpreter(output).run(program)
+                    0
+                }
             } catch (e: ZynError) {
                 errors(formatError(e, source, file))
                 if (e.kind == "Runtime error") 70 else 65
             } catch (e: StackOverflowError) {
                 errors("Runtime error: Stack overflow. Is there a recursion without an end?")
                 70
+            } catch (e: Throwable) {
+                // A bug in Zyn itself, not in the program
+                errors("Internal error in Zyn: $e\n" + e.stackTrace.take(8).joinToString("\n") { "    at $it" })
+                71
             }
         }, "zyn-main", 1L shl 30)
         thread.start()

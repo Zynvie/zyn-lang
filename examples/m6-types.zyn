@@ -1,0 +1,68 @@
+// Milestone 6: the type checker. Everything here is checked before the program runs.
+// Try it:  zyn run examples/m6-types.zyn
+// To see type errors, run examples/m6-type-errors.zyn
+
+// ---- Generics ----
+enum Option<T> {
+    Some(value: T)
+    None
+}
+
+data Pair<A, B>(first: A, second: B)
+
+fn firstOrNone<T>(items: List<T>): Option<T> =
+    if items.isEmpty() { None } else { Some(items[0]) }
+
+fn describe<T>(o: Option<T>): String = match o {
+    Some(v) -> "Some({v})"
+    None -> "None"
+}
+
+fn swap<A, B>(p: Pair<A, B>): Pair<B, A> = Pair(p.second, p.first)
+
+// ---- Null safety and smart casts ----
+fn initials(first: String?, last: String?): String {
+    if first == null || last == null {
+        return "?"
+    }
+    // Here Zyn knows first and last aren't null
+    return "{first[0]}{last[0]}"
+}
+
+fn lengthOf(text: String?): Int = text?.length ?? 0
+
+fn main() {
+    // Types are inferred
+    let numbers = [3, 1, 4, 1, 5, 9]       // List<Int>
+    let doubled = numbers.map { it * 2 }   // List<Int>; `it` is an Int
+    let names = ["Ada", "Linus"]           // List<String>
+    println(doubled)
+
+    // Generics
+    println(describe(firstOrNone(numbers)))
+    println(describe(firstOrNone(names)))
+    println(describe(firstOrNone<Int>([])))
+    println(swap(Pair("one", 1)))
+
+    // Null safety
+    println(initials("Ada", "Lovelace"))
+    println(initials(null, "Torvalds"))
+    println(lengthOf("hello"))
+    println(lengthOf(null))
+
+    // Map lookups might be missing, so they're nullable: Int?
+    let ages = ["Ada": 36, "Linus": 54]
+    let age: Int = ages["Grace"] ?? 0
+    println("Grace: {age}")
+
+    // Empty collections learn their types from how they're used
+    let seen = mutableMapOf()
+    for word in "the cat and the hat".split(" ") {
+        seen[word] = (seen[word] ?? 0) + 1   // now seen is MutableMap<String, Int>
+    }
+    println(seen)
+
+    // `is` checks types and variants
+    let result = firstOrNone(names)
+    println(result is Some)
+}

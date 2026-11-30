@@ -202,6 +202,17 @@ class Stdlib(private val interp: Interpreter) {
             l.map { it to call(f, p, it) }.reduce { x, y -> if (compare(y.second, x.second, p) > 0) y else x }.first
         }
 
+        method("minOrNull", *seq) { r, _, p -> list(r).reduceOrNull { x, y -> if (compare(y, x, p) < 0) y else x } ?: ZynNull }
+        method("maxOrNull", *seq) { r, _, p -> list(r).reduceOrNull { x, y -> if (compare(y, x, p) > 0) y else x } ?: ZynNull }
+        method("minByOrNull", *seq, arity = 1..1) { r, a, p ->
+            val f = fn(a[0], "minByOrNull", p)
+            list(r).map { it to call(f, p, it) }.reduceOrNull { x, y -> if (compare(y.second, x.second, p) < 0) y else x }?.first ?: ZynNull
+        }
+        method("maxByOrNull", *seq, arity = 1..1) { r, a, p ->
+            val f = fn(a[0], "maxByOrNull", p)
+            list(r).map { it to call(f, p, it) }.reduceOrNull { x, y -> if (compare(y.second, x.second, p) > 0) y else x }?.first ?: ZynNull
+        }
+
         method("sorted", *seq) { r, _, p -> readOnlyList(list(r).sortedWith { x, y -> compare(x, y, p) }) }
         method("sortedDescending", *seq) { r, _, p -> readOnlyList(list(r).sortedWith { x, y -> compare(y, x, p) }) }
         method("sortedBy", *seq, arity = 1..1) { r, a, p ->

@@ -73,11 +73,30 @@
 22. A variant pattern without parentheses matches any value of that variant: `Circle -> "a circle"`.
 23. Patterns: `_`, literals, negative numbers, ranges (`0..<13`, `'a'..'z'`), names, variants and data types
     with nested patterns (`Login(User(name, _))`), plus guards: `Rect(w, h) if w == h`.
-24. `match` without a subject checks conditions: `match { x > 0 -> "positive"  _ -> "other" }`.
+24. `match` without a subject checks conditions: `match { x > 0 -> "positive", _ -> "other" }`.
+    Branches go on separate lines, or are separated by commas on one line.
 25. A branch after `->` is an expression, a single statement (`break`, `return x`, `x = 1`) or a `{ }` block.
 26. When two enums share a variant name, the plain name is ambiguous and must be written `Shape.Empty`.
-27. Use `_` for the catch-all branch; `else` is not allowed in `match`. If no branch matches, the program
-    stops with an error (M6 will check that every case is covered before the program runs).
+27. Use `_` for the catch-all branch; `else` is not allowed in `match`.
+
+### Type checking (M6)
+
+28. The whole program is type-checked before it runs. All errors are reported at once (up to 10), and
+    nothing runs if there are any.
+29. Every `match` must cover every case: all variants of an enum, `true` and `false`, `null` for nullable
+    values, or have a `_ ->` branch. Branches with a guard (`if ...`) don't count.
+30. Smart casts: after `if x != null`, `if x == null { return }`, `x != null && ...` or `x is String`,
+    `x` has the narrower type. This works for `let` variables and parameters, not `var`.
+31. Lambda parameters need a type unless the call they're passed to provides it:
+    `list.map { it * 2 }` works, but `let add = { a, b -> a + b }` must be `{ a: Int, b: Int -> a + b }`.
+32. Int and Float don't convert automatically: `let x: Float = 1` is an error (write `1.0`).
+    Arithmetic that mixes them gives a Float.
+33. Enum variants have their enum's type (`Circle(1.0)` is a `Shape`), so their fields are read with `match`.
+34. Generics: `fn first<T>(...)`, `data Pair<A, B>(...)`, `enum Option<T> { ... }`. A variant that doesn't
+    use a type parameter fits any of them: `None` is an `Option<Int>`, an `Option<String>`, ...
+35. Empty collections like `mutableMapOf()` learn their types from how they're used later.
+36. A function with `= expr` and no return type gets its type from the expression. A recursive one needs
+    an explicit return type.
 
 ## 4. Execution model (decided)
 
@@ -97,7 +116,7 @@
 3. **M3: Functions.** ✅ `fn`, return values, recursion, closures/lambdas, pipe `|>`.
 4. **M4: Collections.** ✅ Lists and maps, plus a few built-ins (`filter`, `map`, `count`).
 5. **M5: Data types.** ✅ `data`, enums with data, `match`.
-6. **M6: Type checker.** Static types with inference, null safety, generics.
+6. **M6: Type checker.** ✅ Static types with inference, null safety, generics.
 7. **M7: Classes.** Classes, interfaces, inheritance, extension functions.
 8. **M8: Errors.** `Result`, `try` propagation.
 9. **M9: Modules and tests.** `import`, `test` blocks, `zyn test`.

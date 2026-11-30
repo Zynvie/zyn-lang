@@ -93,7 +93,7 @@ class FunctionTest {
     fun `lambdas`() {
         val program = """
             let square = { x: Int -> x * x }
-            let add = { a, b -> a + b }
+            let add = { a: Int, b: Int -> a + b }
             let inc = { it + 1 }
             let hello = { -> "hello" }
             println(square(4))
@@ -102,6 +102,11 @@ class FunctionTest {
             println(hello())
         """
         assertEquals("16\n5\n10\nhello\n", run(program))
+    }
+
+    @Test
+    fun `lambda parameters need types when nothing else tells them`() {
+        assertContains(runError("let add = { a, b -> a + b }"), "Can't work out the type of 'a'")
     }
 
     @Test
@@ -218,7 +223,7 @@ class FunctionTest {
 
     @Test
     fun `missing return is an error`() {
-        assertContains(runError("fn f(x: Int): Int {\n  if x > 0 { return 1 }\n}\nf(0)"), "reached its end without returning")
+        assertContains(runError("fn f(x: Int): Int {\n  if x > 0 { return 1 }\n}\nf(0)"), "can reach its end without returning")
     }
 
     @Test

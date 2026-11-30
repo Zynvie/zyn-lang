@@ -106,7 +106,7 @@ class InterpreterTest {
     @Test
     fun `errors point at the right place`() {
         val error = runError("let a = 1\nlet b = a + true")
-        assertContains(error, "Runtime error: Cannot use '+' on Int and Bool")
+        assertContains(error, "Type error: Cannot use '+' on Int and Bool")
         assertContains(error, "test.zyn:2:11")
         assertContains(error, "2 | let b = a + true")
     }

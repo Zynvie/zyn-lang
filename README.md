@@ -25,10 +25,11 @@ fn main() {
 
 ## Status
 
-Milestones 1 to 5 of 10 are done: numbers, math, `let`/`var`, `if`/`else`, `while`, `for` with ranges,
+Milestones 1 to 6 of 10 are done: numbers, math, `let`/`var`, `if`/`else`, `while`, `for` with ranges,
 `break`/`continue`, strings with `{interpolation}`, functions, lambdas, closures, pipes (`|>`),
 lists, maps, `null` with `?.` and `??`, a standard library (`map`, `filter`, `sorted`, `groupBy`, ...),
-`data` types, enums that carry data, `match` with patterns, and named/default arguments.
+`data` types, enums that carry data, `match` with patterns, named/default arguments, and a static
+type checker with inference, null safety, generics and exhaustive `match`.
 The interpreter is written in Kotlin.
 
 ## Build and run
@@ -37,7 +38,7 @@ You need Java 17 or newer.
 
 ```bash
 ./gradlew installDist
-build/install/zyn/bin/zyn run examples/m5-data-types.zyn
+build/install/zyn/bin/zyn run examples/m6-types.zyn
 ```
 
 Run the tests with `./gradlew test`.
@@ -49,6 +50,9 @@ Run the tests with `./gradlew test`.
 | `src/main/kotlin/zyn/Lexer.kt` | Turns source text into tokens |
 | `src/main/kotlin/zyn/Parser.kt` | Turns tokens into a syntax tree (AST) |
 | `src/main/kotlin/zyn/Ast.kt` | The syntax tree node types |
+| `src/main/kotlin/zyn/Checker.kt` | The type checker: finds type errors before the program runs |
+| `src/main/kotlin/zyn/Types.kt` | Types, and how one type fits another |
+| `src/main/kotlin/zyn/StdlibTypes.kt` | The types of the built-in functions |
 | `src/main/kotlin/zyn/Interpreter.kt` | Runs the syntax tree |
 | `src/main/kotlin/zyn/Values.kt` | How Zyn values (lists, maps, null, ...) are stored |
 | `src/main/kotlin/zyn/Stdlib.kt` | Built-in functions like `map`, `filter` and `sqrt` |

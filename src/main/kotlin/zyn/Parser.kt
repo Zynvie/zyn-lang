@@ -8,7 +8,8 @@ import zyn.TokenType.*
  * Operator precedence, lowest to highest:
  *   |>   ||   &&   == !=   < <= > >=   ??   .. ..<   + -   * / %   unary - !   calls, .member, [index]
  */
-class Parser(private val tokens: List<Token>) {
+/** [signatures] = true parses the built-in function signatures (receivers, vararg, no bodies). */
+class Parser(private val tokens: List<Token>, private val signatures: Boolean = false) {
     private var current = 0
 
     /** What kind of code we're inside, so `break` and `return` can be checked. */
@@ -59,7 +60,8 @@ class Parser(private val tokens: List<Token>) {
         match(WHILE) -> whileStatement()
         match(FOR) -> forStatement()
         check(BREAK) || check(CONTINUE) -> breakOrContinue()
-        check(LBRACE) -> throw syntaxError("A block can't stand on its own. Use it with if, while or for", peek().pos)
+        check(LBRACE) && !startsLambdaWithParams() ->
+            throw syntaxError("A block can't stand on its own. Use it with if, while or for", peek().pos)
         else -> expressionOrAssignment()
     }
 
@@ -74,15 +76,21 @@ class Parser(private val tokens: List<Token>) {
         return LetStmt(name.text, mutable, type, expression(), keyword.pos)
     }
 
-    private fun function(): Stmt {
+    private fun function(): FnDecl {
         val keyword = previous()
+        val receiver = receiverType()
+        if (receiver != null && !signatures) {
+            throw syntaxError("Extension functions are not supported yet (coming in M7)", receiver.pos)
+        }
         val name = consume(IDENTIFIER, "Expected a function name after 'fn'")
-        if (check(LT)) throw syntaxError("Generic functions are not supported yet (coming in M6)", peek().pos)
-        if (check(DOT)) throw syntaxError("Extension functions are not supported yet (coming in M7)", peek().pos)
+        val typeParams = typeParams()
 
         consume(LPAREN, "Expected '(' after the function name")
         val params = parameterList("parameter")
         val returnType = if (match(COLON)) typeRef() else null
+        if (signatures) {
+            return FnDecl(name.text, params, returnType, Block(emptyList(), keyword.pos), false, keyword.pos, typeParams, receiver)
+        }
 
         val wasInFunction = inFunction
         val wasInLambda = inLambda
@@ -94,15 +102,55 @@ class Parser(private val tokens: List<Token>) {
             if (match(EQ)) {
                 skipNewlines()
                 val expr = expression()
-                return FnDecl(name.text, params, returnType, Block(listOf(ExprStmt(expr, expr.pos)), expr.pos), true, keyword.pos)
+                val body = Block(listOf(ExprStmt(expr, expr.pos)), expr.pos)
+                return FnDecl(name.text, params, returnType, body, true, keyword.pos, typeParams)
             }
             if (!check(LBRACE)) throw syntaxError("Expected '{' or '=' to start the function body", peek().pos)
-            return FnDecl(name.text, params, returnType, block(), false, keyword.pos)
+            return FnDecl(name.text, params, returnType, block(), false, keyword.pos, typeParams)
         } finally {
             inFunction = wasInFunction
             inLambda = wasInLambda
             loopDepth = outerLoopDepth
         }
+    }
+
+    /** In `fn String.shout()` or `fn List<T>.second<T>()`, parses the type before the dot. */
+    private fun receiverType(): TypeRef? {
+        val start = current
+        try {
+            val type = typeRef()
+            if (match(DOT)) return type
+        } catch (_: ZynError) {
+            // Not a receiver
+        }
+        current = start
+        return null
+    }
+
+    /** `<T, R>` after a name. Built-in signatures may add a bound: `<N: Number>`. */
+    private fun typeParams(): List<TypeParam> {
+        if (!match(LT)) return emptyList()
+        val params = mutableListOf<TypeParam>()
+        do {
+            val name = consume(IDENTIFIER, "Expected a type parameter name, like T")
+            if (params.any { it.name == name.text }) throw syntaxError("Duplicate type parameter '${name.text}'", name.pos)
+            val bound = if (signatures && match(COLON)) consume(IDENTIFIER, "Expected a bound").text else null
+            params += TypeParam(name.text, bound, name.pos)
+        } while (match(COMMA))
+        consume(GT, "Expected '>' after the type parameters")
+        return params
+    }
+
+    /** Parses the built-in signatures: one `fn` per line, without bodies. */
+    fun parseSignatures(): List<FnDecl> {
+        val result = mutableListOf<FnDecl>()
+        skipNewlines()
+        while (!check(EOF)) {
+            consume(FN, "Expected 'fn'")
+            result += function()
+            skipNewlines()
+        }
+        return result
     }
 
     /** Parses `name: Type = default, ...)` after an opening '('. Used by fn and data. */
@@ -111,6 +159,8 @@ class Parser(private val tokens: List<Token>) {
         if (!check(RPAREN)) {
             do {
                 if (check(RPAREN)) break // trailing comma
+                val vararg = signatures && check(IDENTIFIER) && peek().text == "vararg" && tokens[current + 1].type == IDENTIFIER
+                if (vararg) advance()
                 val name = consume(IDENTIFIER, "Expected a $what name")
                 if (!check(COLON)) {
                     throw syntaxError("The $what '${name.text}' needs a type, like: ${name.text}: Int", peek().pos)
@@ -119,7 +169,7 @@ class Parser(private val tokens: List<Token>) {
                 if (params.any { it.name == name.text }) throw syntaxError("Duplicate $what '${name.text}'", name.pos)
                 val type = typeRef()
                 val default = if (match(EQ)) expression() else null
-                params += Param(name.text, type, name.pos, default)
+                params += Param(name.text, type, name.pos, default, vararg)
             } while (match(COMMA))
         }
         consume(RPAREN, "Expected ')' after the ${what}s")
@@ -130,17 +180,17 @@ class Parser(private val tokens: List<Token>) {
         val keyword = previous()
         if (check(CLASS)) throw syntaxError("Write 'data User(...)' in Zyn, not 'data class'", peek().pos)
         val name = consume(IDENTIFIER, "Expected a name after 'data'")
-        if (check(LT)) throw syntaxError("Generic data types are not supported yet (coming in M6)", peek().pos)
+        val typeParams = typeParams()
         consume(LPAREN, "Expected '(' and the fields, like: data ${name.text}(x: Int)")
         val fields = parameterList("field")
         if (check(LBRACE)) throw syntaxError("Data types can't have a body yet. Methods arrive with extension functions in M7", peek().pos)
-        return DataDecl(name.text, fields, keyword.pos)
+        return DataDecl(name.text, fields, keyword.pos, typeParams)
     }
 
     private fun enumDeclaration(): Stmt {
         val keyword = previous()
         val name = consume(IDENTIFIER, "Expected a name after 'enum'")
-        if (check(LT)) throw syntaxError("Generic enums are not supported yet (coming in M6)", peek().pos)
+        val typeParams = typeParams()
         val open = consume(LBRACE, "Expected '{' and the variants of the enum")
         val variants = mutableListOf<EnumVariantDecl>()
         skipNewlines()
@@ -157,7 +207,7 @@ class Parser(private val tokens: List<Token>) {
         }
         advance()
         if (variants.isEmpty()) throw syntaxError("An enum needs at least one variant", open.pos)
-        return EnumDecl(name.text, variants, keyword.pos)
+        return EnumDecl(name.text, variants, keyword.pos, typeParams)
     }
 
     private fun returnStatement(): Stmt {
@@ -222,9 +272,7 @@ class Parser(private val tokens: List<Token>) {
     }
 
     /** Syntax the lexer understands but the parser doesn't yet, mapped to the milestone that adds it. */
-    private val notSupportedYet = mapOf(
-        IS to "M6",
-    )
+    private val notSupportedYet = mapOf<TokenType, String>()
 
     private val keywordMilestones = mapOf(
         CLASS to "M7", INTERFACE to "M7", OPEN to "M7", OVERRIDE to "M7", THIS to "M7",
@@ -302,7 +350,7 @@ class Parser(private val tokens: List<Token>) {
             val pipe = advance()
             skipNewlines()
             left = when (val right = unary()) {
-                is Call -> Call(right.callee, listOf(left) + right.args, pipe.pos, right.named)
+                is Call -> Call(right.callee, listOf(left) + right.args, pipe.pos, right.named, right.typeArgs)
                 else -> Call(right, listOf(left), pipe.pos)
             }
         }
@@ -312,7 +360,24 @@ class Parser(private val tokens: List<Token>) {
     private fun or() = binaryLeft(::and, OR_OR)
     private fun and() = binaryLeft(::equality, AND_AND)
     private fun equality() = binaryLeft(::comparison, EQ_EQ, BANG_EQ)
-    private fun comparison() = binaryLeft(::elvis, LT, LT_EQ, GT, GT_EQ)
+    private fun comparison() = binaryLeft(::isCheck, LT, LT_EQ, GT, GT_EQ)
+
+    /** `value is String`, `result is Err` or `shape is Shape.Circle` */
+    private fun isCheck(): Expr {
+        val value = elvis()
+        if (!check(IS)) return value
+        val keyword = advance()
+        val name = consume(IDENTIFIER, "Expected a type or variant name after 'is'")
+        var fullName = name.text
+        while (match(DOT)) fullName += "." + consume(IDENTIFIER, "Expected a name after '.'").text
+        val args = mutableListOf<TypeRef>()
+        if (match(LT)) {
+            do { args += typeRef() } while (match(COMMA))
+            consume(GT, "Expected '>'")
+        }
+        val nullable = match(QUESTION)
+        return IsExpr(value, NamedType(fullName, args, nullable, name.pos), keyword.pos)
+    }
 
     /** `a ?? b`: a, or b if a is null. Groups to the right: `a ?? b ?? c`. */
     private fun elvis(): Expr {
@@ -361,7 +426,10 @@ class Parser(private val tokens: List<Token>) {
         while (true) {
             expr = when {
                 check(LPAREN) -> finishCall(expr)
-                check(LT) && expr is Variable && skipTypeArguments() -> finishCall(expr)
+                check(LT) && expr is Variable -> {
+                    val typeArgs = typeArguments() ?: return expr
+                    finishCall(expr, typeArgs)
+                }
                 check(DOT) || check(QUESTION_DOT) -> {
                     val safe = advance().type == QUESTION_DOT
                     val name = consume(IDENTIFIER, "Expected a name after '${if (safe) "?." else "."}'")
@@ -384,20 +452,21 @@ class Parser(private val tokens: List<Token>) {
     }
 
     /**
-     * Skips type arguments in a call like `mutableListOf<String>()`. They're not used until the
-     * type checker (M6). If what follows `<` isn't `Types>(`, it's a comparison: rewind and return false.
+     * Type arguments in a call like `mutableListOf<String>()`. If what follows `<` isn't
+     * `Types>(`, it's a comparison like `a < b`: rewind and return null.
      */
-    private fun skipTypeArguments(): Boolean {
+    private fun typeArguments(): List<TypeRef>? {
         val start = current
         try {
             advance()
-            do { typeRef() } while (match(COMMA))
-            if (match(GT) && check(LPAREN)) return true
+            val args = mutableListOf<TypeRef>()
+            do { args += typeRef() } while (match(COMMA))
+            if (match(GT) && check(LPAREN)) return args
         } catch (_: ZynError) {
             // Not type arguments
         }
         current = start
-        return false
+        return null
     }
 
     /** Inside ( ) and [ ], a { } is always a lambda again. */
@@ -407,7 +476,7 @@ class Parser(private val tokens: List<Token>) {
         try { return parse() } finally { allowTrailingLambda = outer }
     }
 
-    private fun finishCall(callee: Expr): Expr {
+    private fun finishCall(callee: Expr, typeArgs: List<TypeRef> = emptyList()): Expr {
         val paren = advance()
         val args = mutableListOf<Expr>()
         val named = mutableListOf<Pair<String, Expr>>()
@@ -435,7 +504,7 @@ class Parser(private val tokens: List<Token>) {
 
         // `f(x) { ... }` passes the lambda as the last argument
         if (check(LBRACE) && allowTrailingLambda) args += lambda()
-        return Call(callee, args, paren.pos, named)
+        return Call(callee, args, paren.pos, named, typeArgs)
     }
 
     private fun lambda(): Expr {
@@ -452,6 +521,15 @@ class Parser(private val tokens: List<Token>) {
             inLambda = wasInLambda
             loopDepth = outerLoopDepth
         }
+    }
+
+    /** True if the `{` ahead starts a lambda with parameters, like `{ x: Int -> ... }`. */
+    private fun startsLambdaWithParams(): Boolean {
+        val start = current
+        advance()
+        val params = lambdaParams()
+        current = start
+        return params != null
     }
 
     /**

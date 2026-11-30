@@ -20,7 +20,16 @@ data class FunctionType(val params: List<TypeRef>, val returns: TypeRef, overrid
 }
 
 /** A function, lambda or data field parameter. Lambda parameters may leave out the type. */
-data class Param(val name: String, val type: TypeRef?, val pos: Pos, val default: Expr? = null)
+data class Param(
+    val name: String,
+    val type: TypeRef?,
+    val pos: Pos,
+    val default: Expr? = null,
+    val vararg: Boolean = false, // only used by built-in signatures, like listOf(vararg items: T)
+)
+
+/** A generic type parameter: the `T` in `fn first<T>(...)`. [bound] limits what T can be (built-ins only). */
+data class TypeParam(val name: String, val bound: String?, val pos: Pos)
 
 // ---- Expressions ---------------------------------------------------------
 
@@ -42,7 +51,11 @@ data class Call(
     val args: List<Expr>,
     override val pos: Pos,
     val named: List<Pair<String, Expr>> = emptyList(),
+    val typeArgs: List<TypeRef> = emptyList(), // mutableListOf<String>()
 ) : Expr
+
+/** `value is String` or `result is Err`. A qualified variant is written with a dot in [target]'s name. */
+data class IsExpr(val value: Expr, val target: NamedType, override val pos: Pos) : Expr
 
 /** `"Hi {name}!"`: [parts] holds Strings and Exprs. */
 data class StringTemplate(val parts: List<Any>, override val pos: Pos) : Expr
@@ -151,15 +164,27 @@ data class FnDecl(
     val body: Block,
     val expressionBody: Boolean,
     override val pos: Pos,
+    val typeParams: List<TypeParam> = emptyList(),
+    val receiver: TypeRef? = null, // `fn String.shout()` (built-in signatures only until M7)
 ) : Stmt
 
 data class ReturnStmt(val value: Expr?, override val pos: Pos) : Stmt
 
-/** `data User(name: String, age: Int = 0)` */
-data class DataDecl(val name: String, val fields: List<Param>, override val pos: Pos) : Stmt
+/** `data User(name: String, age: Int = 0)` or `data Box<T>(value: T)` */
+data class DataDecl(
+    val name: String,
+    val fields: List<Param>,
+    override val pos: Pos,
+    val typeParams: List<TypeParam> = emptyList(),
+) : Stmt
 
-/** `enum Shape { Circle(radius: Float), Empty }` */
-data class EnumDecl(val name: String, val variants: List<EnumVariantDecl>, override val pos: Pos) : Stmt
+/** `enum Shape { Circle(radius: Float), Empty }` or `enum Option<T> { Some(value: T), None }` */
+data class EnumDecl(
+    val name: String,
+    val variants: List<EnumVariantDecl>,
+    override val pos: Pos,
+    val typeParams: List<TypeParam> = emptyList(),
+) : Stmt
 
 /** One variant. [fields] is null for a variant without data, like `Red`. */
 data class EnumVariantDecl(val name: String, val fields: List<Param>?, val pos: Pos)
