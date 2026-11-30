@@ -126,11 +126,20 @@
 49. Result helpers: `getOrElse`, `getOrNull`, `errorOrNull`, `isOk`, `isErr`, `map`, `mapErr`, `andThen`, `unwrap`.
 50. `panic(message)` stops the program with an error. It's for bugs, not for expected failures (use Result).
 
+### Diagnostics (M10)
+
+57. Unknown names suggest a close match: "String has no member 'lenght'. Did you mean 'length'?".
+    This covers variables, functions, types, members, named arguments, variants and module members.
+58. Warnings don't stop the program: unused variables, `var`s that never change (use `let`), and unused loop
+    variables and pattern bindings (use `_`). Names starting with `_` and top-level variables aren't warned about.
+
 ### Changes to the tour since it was written
 
 - `text.toInt()?` became `try text.toInt()` (decision 7).
 - `version += 1` was removed from the top level, because a file with `fn main()` may only declare things there.
 - `Animal`'s `open fn speak()` became `override fn speak()`, because it implements `Speaker.speak` (decision 38).
+- The new warnings (decision 58) found that `var names = mutableListOf<String>()` should be `let`, and that
+  two demo loops and two demo variables were never used.
 
 ### Modules and tests (M9)
 
