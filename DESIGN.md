@@ -67,7 +67,7 @@
 19. Named arguments and default values work for functions and data types: `Config(port = 3000)`.
     Unnamed arguments must come before named ones.
 20. `data` and `enum` types are declared at the top level of a file, and can be used before their declaration.
-    Data types have no body yet; methods come with extension functions in M7.
+    Data types have no body; add methods with extension functions: `fn User.greet(): String = ...`.
 21. In patterns, lowercase names bind a variable (`Circle(r)`), and uppercase names refer to variants,
     types or constants (`Red`, `PI`). A misspelled variant like `Rde` is an error, not a silent catch-all.
 22. A variant pattern without parentheses matches any value of that variant: `Circle -> "a circle"`.
