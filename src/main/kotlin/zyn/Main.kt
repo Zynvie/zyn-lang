@@ -32,7 +32,13 @@ object Zyn {
             exitCode = try {
                 val program = Parser(Lexer(source, file = file).tokenize()).parseProgram()
                 val prelude = preludeProgram()
-                val typeErrors = Checker(loader).check(program, prelude)
+                val checker = Checker(loader)
+                val typeErrors = checker.check(program, prelude)
+                if (typeErrors.isEmpty() && checker.warnings.isNotEmpty()) {
+                    val sorted = checker.warnings.distinctBy { it.pos to it.message }
+                        .sortedWith(compareBy({ it.pos?.file }, { it.pos?.line }, { it.pos?.col }))
+                    errors(sorted.joinToString("\n\n") { formatError(it, sources(), file) } + "\n")
+                }
                 when {
                     typeErrors.isNotEmpty() -> {
                         val shown = typeErrors.take(MAX_ERRORS)

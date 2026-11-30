@@ -76,9 +76,26 @@ class MethodInfo(val sym: FnSym, val owner: ClassInfo) {
 
 sealed class Sym
 
-class VarSym(val type: Type, val mutable: Boolean, val declaredType: Boolean) : Sym() {
+/**
+ * A variable or parameter. [origin] is the original variable when this one is a narrowed copy (after
+ * `if x != null`). [warnAs] says which warning applies if it's never used (null: no warning).
+ */
+class VarSym(
+    val type: Type,
+    val mutable: Boolean,
+    val declaredType: Boolean,
+    val origin: VarSym? = null,
+    val warnAs: UnusedKind? = null,
+    val name: String = "",
+    val pos: Pos? = null,
+) : Sym() {
     var used = false
+        set(value) { field = value; origin?.used = value }
+    var assigned = false
+        set(value) { field = value; origin?.assigned = value }
 }
+
+enum class UnusedKind { VARIABLE, LOOP, PATTERN }
 
 class FnSym(val decl: FnDecl, val declScope: Scope) : Sym() {
     var sig: Sig? = null
@@ -107,6 +124,9 @@ class Scope(val parent: Scope?) {
     val pendingClasses = mutableListOf<ClassInfo>()
     val pendingTests = mutableListOf<TestDecl>()
 
+    /** The top level of a file. Variables there aren't warned about, since other files may import them. */
+    var fileLevel = false
+
     /** Inside a method or extension function: the type of `this`, whose members can be used by name. */
     var thisType: Type? = null
     var classInfo: ClassInfo? = null
@@ -117,7 +137,7 @@ class Scope(val parent: Scope?) {
 }
 
 /** A narrowed type for a name, from a check like `x != null`. */
-private data class Fact(val name: String, val type: Type)
+private data class Fact(val name: String, val type: Type, val original: VarSym? = null)
 
 private class Facts(val whenTrue: List<Fact>, val whenFalse: List<Fact>)
 
@@ -132,6 +152,9 @@ private class MemberRef(val thisType: Type, val name: String) : Resolved()
 class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private val u = Unifier()
     private var errors = mutableListOf<ZynError>()
+
+    /** Things that are probably mistakes but don't stop the program, like unused variables. */
+    val warnings = mutableListOf<ZynError>()
     private val builtins = Scope(null)
     private var scope = Scope(builtins)
     private val fnStack = ArrayDeque<FnContext>()
@@ -152,7 +175,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         preludeScope = Scope(builtins)
         scope = preludeScope
         checkStatements(prelude, expected = null, used = false)
-        scope = Scope(preludeScope)
+        scope = Scope(preludeScope).also { it.fileLevel = true }
         checkStatements(program, expected = null, used = false)
         return errors
             .distinctBy { Triple(it.pos, it.message, it.kind) }
@@ -265,7 +288,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 is ClassInfo -> if (info.typeParams.isEmpty()) noArgs(name, args, ref) else
                     expectArgs(info.typeParams.size, "$name<${info.typeParams.joinToString(", ") { "Int" }}>")
                 else -> {
-                    error("Unknown type '$name'", ref.pos)
+                    error("Unknown type '$name'${didYouMean(name, typeNames())}", ref.pos)
                     ErrorType
                 }
             }
@@ -303,8 +326,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 if (expr is IfExpr && expr.elseBlock == null && expr in divergingThen) {
                     val facts = facts(expr.condition).whenFalse
                     if (facts.isNotEmpty()) {
-                        scope = Scope(scope)
-                        for (f in facts) scope.symbols[f.name] = VarSym(f.type, mutable = false, declaredType = false)
+                        scope = Scope(scope).also { it.fileLevel = scope.fileLevel }
+                        for (f in facts) scope.symbols[f.name] = narrowed(f)
                     }
                 }
             }
@@ -312,6 +335,13 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             for (fn in base.pendingFunctions) checkFunctionBody(fn)
             for (info in base.pendingClasses) checkClass(info)
             for (test in base.pendingTests) checkBlock(test.body, null, used = false)
+
+            var s: Scope? = scope
+            while (s != null) {
+                warnUnused(s)
+                if (s === base) break
+                s = s.parent
+            }
         } finally {
             scope = base
         }
@@ -320,6 +350,33 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             used && statements.lastOrNull() is ExprStmt -> result
             else -> Types.UNIT
         }
+    }
+
+    private fun warn(message: String, pos: Pos) {
+        warnings += ZynError("Warning", message, pos)
+    }
+
+    /** Warns about variables in [s] that are never used, or never changed. */
+    private fun warnUnused(s: Scope) {
+        if (s.fileLevel) return
+        for (sym in s.symbols.values) {
+            if (sym !is VarSym || sym.warnAs == null || sym.origin != null || sym.name.startsWith("_")) continue
+            val pos = sym.pos ?: continue
+            when {
+                !sym.used -> when (sym.warnAs) {
+                    UnusedKind.VARIABLE -> warn("'${sym.name}' is never used", pos)
+                    UnusedKind.LOOP -> warn("The loop variable '${sym.name}' is never used. Name it _ if you don't need it", pos)
+                    UnusedKind.PATTERN -> warn("'${sym.name}' is never used. Use _ in the pattern if you don't need it", pos)
+                }
+                sym.mutable && !sym.assigned && sym.warnAs == UnusedKind.VARIABLE ->
+                    warn("'${sym.name}' never changes, so it can be 'let' instead of 'var'", pos)
+            }
+        }
+    }
+
+    private fun narrowed(f: Fact): VarSym {
+        val original = f.original
+        return VarSym(f.type, mutable = false, declaredType = false, origin = original)
     }
 
     private fun checkBlock(block: Block, expected: Type?, used: Boolean, newScope: Scope = Scope(scope)): Type =
@@ -370,6 +427,90 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         checkInheritanceCycles(classes)
     }
 
+    // ---- "Did you mean ...?" ----------------------------------------------------
+
+    /** ". Did you mean 'length'?" if a candidate is close to [name], otherwise "". */
+    private fun didYouMean(name: String, candidates: Collection<String>): String {
+        val best = candidates
+            .filter { it != name && !it.startsWith("<") }
+            .map { it to editDistance(name.lowercase(), it.lowercase()) }
+            .filter { (c, d) -> d <= maxOf(1, minOf(name.length, c.length) / 3) }
+            .minByOrNull { it.second }
+        return if (best == null) "" else ". Did you mean '${best.first}'?"
+    }
+
+    /** How many single-letter changes turn [a] into [b]. Swapping two neighbors counts as one ("nmae" → "name"). */
+    private fun editDistance(a: String, b: String): Int {
+        val d = Array(a.length + 1) { IntArray(b.length + 1) }
+        for (i in 0..a.length) d[i][0] = i
+        for (j in 0..b.length) d[0][j] = j
+        for (i in 1..a.length) {
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                d[i][j] = minOf(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+                if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+                    d[i][j] = minOf(d[i][j], d[i - 2][j - 2] + 1)
+                }
+            }
+        }
+        return d[a.length][b.length]
+    }
+
+    /** Every name that can be used here: variables, functions, types, and members of `this`. */
+    private fun visibleNames(): Set<String> {
+        val names = mutableSetOf<String>()
+        var s: Scope? = scope
+        while (s != null) {
+            names += s.symbols.keys
+            s.thisType?.let { names += memberNames(it) }
+            s = s.parent
+        }
+        return names
+    }
+
+    private fun typeNames(): Set<String> {
+        val names = mutableSetOf<String>()
+        names += builtinTypes
+        names += genericBuiltins.keys
+        var s: Scope? = scope
+        while (s != null) {
+            names += s.types.keys
+            names += s.typeParams
+            s = s.parent
+        }
+        return names
+    }
+
+    /** The properties and methods a value of type [t] has. */
+    private fun memberNames(t: Type): Set<String> {
+        val n = norm(nonNull(t)) as? SimpleType ?: return emptySet()
+        val names = mutableSetOf<String>()
+        val info = classInfoOf(n)
+        if (info != null) {
+            names += info.properties.keys
+            names += info.methods.keys
+            supertypesOf(n).forEach { names += memberNames(it) }
+            return names
+        }
+        names += when (n.name) {
+            "String" -> listOf("length", "indices")
+            "List", "MutableList" -> listOf("size", "indices")
+            "Map", "MutableMap" -> listOf("size", "keys", "values")
+            "Char" -> listOf("code")
+            else -> emptyList()
+        }
+        (scope.lookupType(n.name) as? DataInfo)?.let { d -> names += d.fields.map { it.first }; names += "copy" }
+        for ((name, sigs) in methods) if (sigs.any { receiverFits(n, it.receiver!!, it) }) names += name
+        var s: Scope? = scope
+        while (s != null) {
+            for ((name, sym) in s.symbols) {
+                if (sym is ExtensionSym && sym.functions.any { f -> sigOf(f).receiver?.let { receiverFits(n, it, sigOf(f)) } == true }) names += name
+            }
+            s = s.parent
+        }
+        return names
+    }
+
     // ---- Modules -------------------------------------------------------------
 
     /** Checks an imported file (once) and brings the names asked for into the current scope. */
@@ -387,7 +528,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 return
             }
             modulesBeingChecked += module.file
-            val s = Scope(preludeScope)
+            val s = Scope(preludeScope).also { it.fileLevel = true }
             val savedFns = fnStack.toList()
             fnStack.clear()
             inScope(s) { checkStatements(module.program, null, used = false) }
@@ -406,7 +547,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             val type = moduleScope.types[name]
             val sym = moduleScope.symbols[name]
             if (type == null && sym == null) {
-                error("'${module.name}' has nothing named '$name'", pos)
+                error("'${module.name}' has nothing named '$name'${didYouMean(name, moduleScope.symbols.keys + moduleScope.types.keys)}", pos)
                 continue
             }
             if (type != null) {
@@ -557,7 +698,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             error("'${stmt.name}' is already defined", stmt.pos)
             return
         }
-        scope.symbols[stmt.name] = VarSym(type, stmt.mutable, declared != null)
+        scope.symbols[stmt.name] = VarSym(type, stmt.mutable, declared != null, warnAs = UnusedKind.VARIABLE, name = stmt.name, pos = stmt.pos)
     }
 
     private fun showValue(t: Type) = if (norm(t) == Types.NULL) "null" else show(t)
@@ -576,10 +717,12 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 }
                 when (val sym = (resolved as SymRef?)?.sym) {
                     null -> {
-                        error("Unknown variable '${target.name}'", target.pos)
+                        error("Unknown variable '${target.name}'${didYouMean(target.name, visibleNames())}", target.pos)
                         checkExpr(stmt.value)
                     }
                     is VarSym -> {
+                        sym.assigned = true
+                        if (stmt.op.type != EQ) sym.used = true // x += 1 reads x
                         if (!sym.mutable) {
                             error("Cannot change '${target.name}' because it was declared with 'let'. Use 'var' if it needs to change", stmt.pos)
                         }
@@ -710,8 +853,11 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             }
         }
         val loopScope = Scope(scope)
-        stmt.names.zip(types).forEach { (n, type) -> loopScope.symbols[n] = VarSym(type, mutable = false, declaredType = false) }
+        stmt.names.zip(types).forEach { (n, type) ->
+            loopScope.symbols[n] = VarSym(type, mutable = false, declaredType = false, warnAs = UnusedKind.LOOP, name = n, pos = stmt.pos)
+        }
         checkBlock(stmt.body, null, used = false, newScope = loopScope)
+        warnUnused(loopScope)
     }
 
     // ---- Functions -----------------------------------------------------------
@@ -1183,7 +1329,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     private fun symbolType(sym: Sym?, expr: Variable): Type = when (sym) {
         null -> {
-            error("Unknown variable '${expr.name}'", expr.pos)
+            error("Unknown variable '${expr.name}'${didYouMean(expr.name, visibleNames())}", expr.pos)
             ErrorType
         }
         is InterfaceSym -> {
@@ -1388,7 +1534,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             if (e !is Variable) return emptyList()
             val sym = scope.lookup(e.name) as? VarSym ?: return emptyList()
             if (sym.mutable || !isNullable(sym.type)) return emptyList()
-            return listOf(Fact(e.name, nonNull(sym.type)))
+            return listOf(Fact(e.name, nonNull(sym.type), sym))
         }
         return when {
             cond is Binary && (cond.op.type == BANG_EQ || cond.op.type == EQ_EQ) &&
@@ -1412,7 +1558,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 val sym = scope.lookup(cond.value.name) as? VarSym
                 val target = isTargetType(cond.target)
                 if (sym == null || sym.mutable || target == null) Facts(emptyList(), emptyList())
-                else Facts(listOf(Fact(cond.value.name, target)), emptyList())
+                else Facts(listOf(Fact(cond.value.name, target, sym)), emptyList())
             }
             else -> Facts(emptyList(), emptyList())
         }
@@ -1420,7 +1566,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     private fun narrowedScope(facts: List<Fact>): Scope {
         val s = Scope(scope)
-        for (f in facts) s.symbols[f.name] = VarSym(f.type, mutable = false, declaredType = false)
+        for (f in facts) s.symbols[f.name] = narrowed(f)
         return s
     }
 
@@ -1562,7 +1708,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             if (sym is EnumTypeSym) return enumMember(sym.info, expr.name, expr.pos)
             if (sym is ModuleSym) {
                 val member = sym.scope.symbols[expr.name] ?: run {
-                    error("'${sym.name}' has nothing named '${expr.name}'", expr.pos)
+                    error("'${sym.name}' has nothing named '${expr.name}'${didYouMean(expr.name, sym.scope.symbols.keys)}", expr.pos)
                     return ErrorType
                 }
                 return symbolType(member, Variable(expr.name, expr.pos))
@@ -1575,7 +1721,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             if (isMethod) {
                 error("'${expr.name}' is a method, so it needs parentheses: .${expr.name}()", expr.pos)
             } else {
-                error("${show(o)} has no member '${expr.name}'", expr.pos)
+                error("${show(o)} has no member '${expr.name}'${didYouMean(expr.name, memberNames(o))}", expr.pos)
             }
             return ErrorType
         }
@@ -1657,7 +1803,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             val moduleSym = scope.lookup(callee.obj.name) as? ModuleSym
             if (moduleSym != null) {
                 val member = moduleSym.scope.symbols[callee.name] ?: run {
-                    error("'${moduleSym.name}' has nothing named '${callee.name}'", callee.pos)
+                    error("'${moduleSym.name}' has nothing named '${callee.name}'${didYouMean(callee.name, moduleSym.scope.symbols.keys)}", callee.pos)
                     checkArgsLoosely(call)
                     return ErrorType
                 }
@@ -1712,7 +1858,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private fun callSymbol(sym: Sym?, callee: Variable, call: Call): Type? {
         when (sym) {
                 null -> {
-                    error("Unknown function '${callee.name}'", callee.pos)
+                    error("Unknown function '${callee.name}'${didYouMean(callee.name, visibleNames())}", callee.pos)
                     checkArgsLoosely(call)
                     return ErrorType
                 }
@@ -1788,7 +1934,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             // User extension functions come before built-ins
             val candidates = (extensionSigs(callee.name) + (methods[callee.name] ?: emptyList())).ifEmpty { null }
             if (candidates == null) {
-                error("${show(o)} has no member '${callee.name}'", callee.pos)
+                error("${show(o)} has no member '${callee.name}'${didYouMean(callee.name, memberNames(o))}", callee.pos)
                 checkArgsLoosely(call)
                 ErrorType
             } else {
@@ -1850,7 +1996,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
         for ((name, arg) in call.named) {
             val i = params.indexOfFirst { it.name == name }
-            if (i < 0) return Binding(result, "'${sig.name}' has no parameter named '$name'")
+            if (i < 0) return Binding(result, "'${sig.name}' has no parameter named '$name'${didYouMean(name, params.map { it.name })}")
             if (result.containsKey(i)) return Binding(result, "'$name' is given twice")
             result[i] = mutableListOf(arg)
         }
@@ -1901,7 +2047,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 val make = if (r.name == "List") "mutableListOf() or call .toMutableList()" else "mutableMapOf() or call .toMutableMap()"
                 error("Can't $name: this ${r.name} is read-only. Create it with $make", call.pos)
             } else {
-                error("${show(receiver)} has no member '$name'", call.pos)
+                error("${show(receiver)} has no member '$name'${didYouMean(name, memberNames(receiver))}", call.pos)
             }
             checkArgsLoosely(call)
             return ErrorType
@@ -2100,6 +2246,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             } else armScope
             arm.guard?.let { g -> requireBool(inScope(armScope) { checkExpr(g, Types.BOOL) }, "The guard after 'if'", g.pos) }
             armTypes += checkBlock(arm.body, if (used) expected else null, used, bodyScope)
+            warnUnused(armScope)
         }
 
         if (subject == null) {
@@ -2190,11 +2337,11 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             is NamePattern -> {
                 if (!p.name[0].isUpperCase()) {
                     if (scope.symbols.containsKey(p.name)) error("'${p.name}' is bound twice in this pattern", p.pos)
-                    scope.symbols[p.name] = VarSym(subject, mutable = false, declaredType = false)
+                    scope.symbols[p.name] = VarSym(subject, mutable = false, declaredType = false, warnAs = UnusedKind.PATTERN, name = p.name, pos = p.pos)
                     return
                 }
                 when (val sym = scope.lookup(p.name)) {
-                    null -> error("Unknown variant or type '${p.name}' in pattern", p.pos)
+                    null -> error("Unknown variant or type '${p.name}' in pattern${didYouMean(p.name, visibleNames().filter { it[0].isUpperCase() })}", p.pos)
                     is AmbiguousSym -> ambiguous(sym, p.pos)
                     is UnitVariantSym -> checkVariantSubject(sym.variant.enum.name, p.name, subject, p.pos)
                     is ConstructorSym -> {
@@ -2262,7 +2409,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             else -> null
         }
         when (target) {
-            null -> error("Unknown variant or type '$shown' in pattern", p.pos)
+            null -> error("Unknown variant or type '$shown' in pattern${didYouMean(shown, visibleNames().filter { it[0].isUpperCase() })}", p.pos)
             is AmbiguousSym -> ambiguous(target, p.pos)
             is UnitVariantSym -> {
                 if (!p.args.isNullOrEmpty()) error("'$shown' has no fields to match", p.pos)
