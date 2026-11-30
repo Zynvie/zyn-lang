@@ -11,6 +11,7 @@ package zyn
  *   Several lines with the same name are overloads; the first that fits is used.
  */
 val STDLIB_SIGNATURES = """
+fn panic(message: String): Nothing
 fn print(value: Any?): Unit
 fn println(): Unit
 fn println(value: Any?): Unit

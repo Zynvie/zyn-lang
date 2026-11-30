@@ -74,6 +74,9 @@ data class MapLit(val entries: List<Pair<Expr, Expr>>, override val pos: Pos) : 
 
 data class NullLit(override val pos: Pos) : Expr
 
+/** `try result`: the value of an Ok, or returns the Err from the current function. */
+data class TryExpr(val value: Expr, override val pos: Pos) : Expr
+
 /** `this`: the object a method was called on, or the receiver of an extension function. */
 data class ThisExpr(override val pos: Pos) : Expr
 

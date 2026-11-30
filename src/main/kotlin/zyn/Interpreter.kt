@@ -84,14 +84,15 @@ class ZynClass(
     override fun toString() = "<class $name>"
 }
 
-/** All extension functions with one name, like `fn String.size()` and `fn List<T>.size()`. Picks by receiver. */
-class ExtensionGroup(override val name: String) : ZynCallable {
+/**
+ * All extension functions with one name in one scope, like `fn String.size()` and `fn List<T>.size()`.
+ * Picks by receiver; if none fits, the same name in an outer scope is tried (e.g. the built-in `map`).
+ */
+class ExtensionGroup(override val name: String, val scope: Environment) : ZynCallable {
     val functions = mutableListOf<Pair<FnDecl, Environment>>()
     override val arity = 1..Int.MAX_VALUE
-    override fun call(interpreter: Interpreter, args: List<Any>, pos: Pos): Any {
-        val bound = interpreter.bindExtension(this, args[0], pos)
-        return interpreter.callValue(bound, args.drop(1), pos)
-    }
+    override fun call(interpreter: Interpreter, args: List<Any>, pos: Pos): Any =
+        interpreter.callExtension(this, args, pos)
 }
 
 /** `user.copy(age = 37)`: fields that aren't passed keep their current values. */
@@ -136,6 +137,9 @@ class Environment(
 
     fun lookupHere(name: String): Binding? = values[name]
 
+    /** Looks [name] up starting from the enclosing scope. */
+    fun lookupOuter(name: String): Binding? = parent?.lookup(name)
+
     fun replace(name: String, value: Any) {
         values[name] = Binding(value, mutable = false, type = null)
     }
@@ -145,7 +149,8 @@ class Environment(
 class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     /** Built-ins live in their own scope, so programs can reuse their names. */
     private val builtins = Environment()
-    private val globals = Environment(builtins)
+    private val prelude = Environment(builtins)
+    private val globals = Environment(prelude)
     private var env = globals
     private var callDepth = 0
     private val stdlib = Stdlib(this)
@@ -166,7 +171,11 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
      * Runs a program. If it declares `fn main()`, the top level may only declare things
      * (fn, let, var); those run first, then main is called.
      */
-    fun run(program: List<Stmt>) {
+    fun run(program: List<Stmt>, preludeProgram: List<Stmt> = emptyList()) {
+        env = prelude
+        executeStatements(preludeProgram)
+        env = globals
+
         val main = program.filterIsInstance<FnDecl>().firstOrNull { it.name == "main" }
         if (main != null) {
             val loose = program.firstOrNull { it !is FnDecl && it !is LetStmt && it !is DataDecl && it !is EnumDecl && it !is ClassDecl }
@@ -217,7 +226,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             else -> return
         }
         if (name in knownTypes) throw runtimeError("'$name' is a built-in type name", pos)
-        if (!userTypes.add(name)) throw runtimeError("The type '$name' is already defined", pos)
+        userTypes.add(name) // the type checker already rejected duplicates; a program may redefine a prelude type
     }
 
     private fun defineType(stmt: Stmt) {
@@ -332,7 +341,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         if (decl.receiver != null) {
             // Extension functions with the same name share one group, picked by receiver
             val group = env.lookupHere(decl.name)?.value as? ExtensionGroup
-                ?: ExtensionGroup(decl.name).also { env.define(decl.name, it, mutable = false, decl.pos) }
+                ?: ExtensionGroup(decl.name, env).also { env.define(decl.name, it, mutable = false, decl.pos) }
             group.functions += decl to env
             return
         }
@@ -425,17 +434,26 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
 
     // ---- Extension functions ---------------------------------------------
 
-    /** Finds the extension function [name] for [receiver], already bound to it. */
+    /** Finds the extension function [name] for [receiver], already bound to it. Looks through outer scopes too. */
     private fun findExtension(name: String, receiver: Any, scope: Environment = env): ZynFunction? {
-        val group = scope.lookup(name)?.value as? ExtensionGroup ?: return null
-        val (decl, defScope) = group.functions.firstOrNull { matchesType(it.first.receiver!!, receiver) } ?: return null
-        return ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, thisScope(receiver, defScope, null))
+        var group = scope.lookup(name)?.value as? ExtensionGroup
+        while (group != null) {
+            val found = group.functions.firstOrNull { matchesType(it.first.receiver!!, receiver) }
+            if (found != null) {
+                val (decl, defScope) = found
+                return ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, thisScope(receiver, defScope, null))
+            }
+            group = group.scope.lookupOuter(name)?.value as? ExtensionGroup
+        }
+        return null
     }
 
-    fun bindExtension(group: ExtensionGroup, receiver: Any, pos: Pos): ZynFunction {
-        val (decl, defScope) = group.functions.firstOrNull { matchesType(it.first.receiver!!, receiver) }
-            ?: throw runtimeError("'${group.name}' can't be used on a ${typeName(receiver)}", pos)
-        return ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, thisScope(receiver, defScope, null))
+    /** A plain call like `shout("hey")`: the first argument is the receiver. Falls back to outer names, like the built-in `map`. */
+    fun callExtension(group: ExtensionGroup, args: List<Any>, pos: Pos): Any {
+        findExtension(group.name, args[0], group.scope)?.let { return callValue(it, args.drop(1), pos) }
+        val outer = group.scope.lookupOuter(group.name)?.value as? ZynCallable
+            ?: throw runtimeError("'${group.name}' can't be used on a ${typeName(args[0])}", pos)
+        return callValue(outer, args, pos)
     }
 
     private fun forLoop(stmt: ForStmt) {
@@ -750,6 +768,14 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         }
         is MatchExpr -> match(expr)
         is IsExpr -> isCheck(evaluate(expr.value), expr.target, expr.pos)
+        is TryExpr -> {
+            val result = evaluate(expr.value)
+            if (result !is ZynRecord || result.shape.typeName != "Result") {
+                throw runtimeError("'try' needs a Result, but got ${typeName(result)}", expr.pos)
+            }
+            if (result.shape.name == "Err") throw ReturnSignal(result) // pass the error on to the caller
+            result.values[0]
+        }
         is ThisExpr -> env.findThis()?.thisValue ?: throw runtimeError("'this' can only be used inside a class or extension function", expr.pos)
         is SuperExpr -> {
             val scope = env.findThis()

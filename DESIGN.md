@@ -115,6 +115,17 @@
 44. Classes can't be used as `match` patterns; use `is` in a match without a subject.
 45. Data types never change (use `copy`); classes can have `var` properties.
 
+### Errors (M8)
+
+46. `Result<T, E>` with `Ok(value)` and `Err(error)` is written in Zyn itself, in the *prelude*: Zyn code
+    every program can use (`src/main/kotlin/zyn/Prelude.kt`). A program may define its own `Result`.
+47. `try r` gives the value of an `Ok`. For an `Err`, it returns that `Err` from the current function at once.
+    It only works in a `fn` with a declared `Result` return type whose error type fits; not in lambdas or
+    at the top level.
+48. `"42".toInt()` returns `Result<Int, String>`; `toIntOrNull()` returns `Int?`.
+49. Result helpers: `getOrElse`, `getOrNull`, `errorOrNull`, `isOk`, `isErr`, `map`, `mapErr`, `andThen`, `unwrap`.
+50. `panic(message)` stops the program with an error. It's for bugs, not for expected failures (use Result).
+
 ## 4. Execution model (decided)
 
 - **Stage 1:** tree-walking interpreter (runs the AST directly). Simple, and gets programs running fast.
@@ -135,6 +146,6 @@
 5. **M5: Data types.** ✅ `data`, enums with data, `match`.
 6. **M6: Type checker.** ✅ Static types with inference, null safety, generics.
 7. **M7: Classes.** ✅ Classes, interfaces, inheritance, extension functions.
-8. **M8: Errors.** `Result`, `try` propagation.
+8. **M8: Errors.** ✅ `Result`, `try` propagation.
 9. **M9: Modules and tests.** `import`, `test` blocks, `zyn test`.
 10. **M10: Polish.** REPL, nice error messages, VS Code syntax highlighting.

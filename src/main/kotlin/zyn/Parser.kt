@@ -374,7 +374,6 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
     private val notSupportedYet = mapOf<TokenType, String>()
 
     private val keywordMilestones = mapOf(
-        TRY to "M8",
         IMPORT to "M9", TEST to "M9",
     )
 
@@ -512,6 +511,10 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
     }
 
     private fun unary(): Expr {
+        if (check(TRY)) {
+            val keyword = advance()
+            return TryExpr(unary(), keyword.pos)
+        }
         if (check(MINUS) || check(BANG)) {
             val op = advance()
             return Unary(op, unary(), op.pos)

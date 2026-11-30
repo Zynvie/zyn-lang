@@ -64,6 +64,7 @@ class ZynRecord(val shape: RecordShape, val values: List<Any>) {
     override fun hashCode() = 31 * shape.hashCode() + values.hashCode()
     override fun toString() =
         if (shape.fields.isEmpty() && shape.isVariant) shape.name
+        else if (shape.typeName == "Result" && values.size == 1) "${shape.name}(${stringify(values[0])})"
         else shape.fieldNames.zip(values).joinToString(", ", "${shape.name}(", ")") { (n, v) -> "$n=${stringify(v)}" }
 }
 
