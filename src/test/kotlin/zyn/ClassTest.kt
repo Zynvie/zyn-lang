@@ -8,14 +8,14 @@ class ClassTest {
     private fun run(source: String): String {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Zyn.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
+        val code = Backends.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
         assertEquals(0, code, "Program failed:\n$err")
         return out.toString()
     }
 
     private fun typeError(source: String): String {
         val err = StringBuilder()
-        val code = Zyn.run(source.trimIndent(), "test.zyn", {}, { err.append(it) })
+        val code = Backends.run(source.trimIndent(), "test.zyn", {}, { err.append(it) })
         assertEquals(65, code, "Expected a type or syntax error, but got exit code $code:\n$err")
         return err.toString()
     }

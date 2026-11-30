@@ -20,11 +20,50 @@ class CompileResult(val program: CompiledProgram?, val typeErrors: List<ZynError
 
 fun compileSource(source: String, file: String, loader: ModuleLoader = ModuleLoader(null)): CompileResult {
     val program = Parser(Lexer(source, file = file).tokenize()).parseProgram()
+    val prelude = preludeProgram()
     val checker = Checker(loader)
-    val errors = checker.check(program, preludeProgram())
+    val errors = checker.check(program, prelude)
     if (errors.isNotEmpty()) return CompileResult(null, errors, checker.warnings)
-    val compiler = Compiler(checker, file)
-    return CompileResult(CompiledProgram(compiler.compile(program), compiler.className), emptyList(), checker.warnings)
+    checkCompilable(checker)
+
+    // The prelude, the imported files (in the order they first run), then the program: one class each
+    val files = programFiles(checker, program, prelude, file)
+    val jvm = JvmProgram(checker)
+    for (f in files) jvm.classes[f.key] = jvm.classFor(f.key, file)
+    val compilers = files.map { f -> Compiler(checker, f.name, f.key, jvm).also { it.declare(f.statements) } }
+    val classes = compilers.flatMap { it.compile().entries }.associate { it.key to it.value }
+    return CompileResult(CompiledProgram(classes, jvm.classes.getValue("")), emptyList(), checker.warnings)
+}
+
+/** One file of a program, for the compilers. [key] is "" for the main file, PRELUDE_FILE, or the module's file. */
+class ProgramFile(val key: String, val name: String, val statements: List<Stmt>)
+
+fun programFiles(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, file: String): List<ProgramFile> =
+    listOf(ProgramFile(PRELUDE_FILE, PRELUDE_FILE, prelude)) +
+        checker.moduleOrder.map { ProgramFile(it.file, it.file, it.program) } +
+        ProgramFile("", file, program)
+
+/**
+ * A file with fn main() may only declare things at the top level, and main() takes no parameters.
+ * Like the interpreter, compiled programs stop with this error when they start. Returns (message, where).
+ */
+fun mainProblem(stmts: List<Stmt>): Pair<String, Pos>? {
+    val main = stmts.filterIsInstance<FnDecl>().firstOrNull { it.name == "main" && it.receiver == null } ?: return null
+    val loose = stmts.firstOrNull {
+        it !is FnDecl && it !is LetStmt && it !is DataDecl && it !is EnumDecl && it !is ClassDecl && it !is ImportStmt && it !is TestDecl
+    }
+    if (loose != null) {
+        return "This file has fn main(), so the top level can only declare things (fn, let, var, data, enum, class, interface). Move this code into main()" to loose.pos
+    }
+    if (main.params.isNotEmpty()) return "main() can't take parameters" to main.pos
+    return null
+}
+
+/** Things the type checker allows that the compilers can't handle yet. */
+fun checkCompilable(checker: Checker) {
+    checker.duplicateTypes.firstOrNull()?.let { name ->
+        throw ZynError("Compile error", "Two files declare a type named '$name'. The compilers can't tell them apart yet; rename one of them. 'zyn run' can run it", null)
+    }
 }
 
 object JarBuilder {
@@ -78,15 +117,23 @@ class BytesClassLoader(private val classes: Map<String, ByteArray>, parent: Clas
  * Compiles a program and runs it in this JVM, capturing its output. Used to test the compiler
  * against the interpreter. Returns the exit code: 0, 65 (errors before running) or 70 (runtime error).
  */
-fun runCompiled(source: String, file: String, output: (String) -> Unit, errors: (String) -> Unit, loader: ModuleLoader = ModuleLoader(null)): Int {
+fun runCompiled(
+    source: String,
+    file: String,
+    output: (String) -> Unit,
+    errors: (String) -> Unit,
+    loader: ModuleLoader = ModuleLoader(null),
+    mode: Mode = Mode.RUN,
+): Int {
+    val sources = { mapOf(file to source) + loader.sources }
     val result = try {
         compileSource(source, file, loader)
     } catch (e: ZynError) {
-        errors(formatError(e, source, file))
+        errors(formatError(e, sources(), file))
         return 65
     }
     if (result.program == null) {
-        errors(result.typeErrors.joinToString("\n\n") { formatError(it, source, file) })
+        errors(result.typeErrors.joinToString("\n\n") { formatError(it, sources(), file) })
         return 65
     }
     val classLoader = BytesClassLoader(result.program.classes, Zyn::class.java.classLoader)
@@ -96,7 +143,10 @@ fun runCompiled(source: String, file: String, output: (String) -> Unit, errors: 
     var code = 0
     zyn.runtime.Zyn.output = java.util.function.Consumer { output(it) }
     try {
-        val thread = Thread(null, { code = zyn.runtime.Zyn.run(main, PrintStream(err, true, Charsets.UTF_8)) }, "zyn-compiled", 1L shl 30)
+        val errStream = PrintStream(err, true, Charsets.UTF_8)
+        val thread = Thread(null, {
+            code = if (mode == Mode.TEST) zyn.runtime.Zyn.runTests(main, file, errStream) else zyn.runtime.Zyn.run(main, errStream)
+        }, "zyn-compiled", 1L shl 30)
         thread.start()
         thread.join()
     } finally {

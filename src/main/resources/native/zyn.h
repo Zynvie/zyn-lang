@@ -22,7 +22,13 @@ typedef struct ZynString {
 } ZynString;
 
 extern const char* zyn_file;
+/** The program's files (the main file first): an error's line says which one it's in. */
+extern const char* const* zyn_files;
+extern int zyn_nfiles;
 extern int64_t zyn_depth;
+
+/** Line numbers of imported files are file * ZYN_FILE_LINES + line, so errors can name the file. */
+#define ZYN_FILE_LINES 1000000
 
 #define ZYN_MAX_DEPTH 200000
 
@@ -104,6 +110,8 @@ void zyn_println_empty(void);
 
 /** Runs the program on a thread with a big stack, and returns the exit code. */
 int zyn_start(void (*run)(void));
+/** For `zyn test`: runs [init] (imports and top-level variables), then each test, and prints the results. */
+int zyn_start_tests(void (*init)(void), int64_t count, const char* const* names, void (*const* fns)(void), const char* file);
 
 /* ==== Values of any type ====
  * Lists, maps, nullable and generic values hold a ZynVal: a tag saying what it is, and the value.

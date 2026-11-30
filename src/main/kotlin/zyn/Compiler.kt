@@ -8,12 +8,14 @@ import org.objectweb.asm.Opcodes.*
 import zyn.TokenType.*
 
 /*
- * The compiler: turns a type-checked Zyn file into a JVM class.
+ * The compiler: turns each type-checked Zyn file of a program into a JVM class.
  *
- *   geometry.zyn → class GeometryZyn
+ *   geometry.zyn → class GeometryZyn (utils/text.zyn → utils/TextZyn, the prelude → ZynPrelude)
  *     - each top-level fn      → a static method
  *     - each top-level let/var → a static field
- *     - the top-level code     → static method zyn$run()
+ *     - the top-level code     → zyn$run() for the main file; zyn$init() for an imported file, which runs
+ *                                once, when it's first imported (like the interpreter)
+ *     - test blocks            → test$0(), test$1(), ... and zyn$testInit() (see Zyn.runTests)
  *     - main(String[])         → starts zyn$run() through the runtime (zyn.runtime.Zyn)
  *
  * Bytecode is written with ASM. Types come from the type checker, which must run first.
@@ -54,8 +56,36 @@ private fun callMethod(arity: Int): Pair<String, String> =
 
 fun compileError(message: String, pos: Pos) = ZynError("Compile error", message, pos)
 
+/** Something the type checker allows but the compiler can't handle: a gap in Zyn ([milestone] is where it began). */
+@Suppress("UNUSED_PARAMETER")
 private fun notYet(what: String, milestone: String, pos: Pos): Nothing =
-    throw compileError("The compiler can't handle $what yet (coming in $milestone). 'zyn run' can run it", pos)
+    throw compileError("The compiler can't handle $what yet. 'zyn run' can run it (please report this as a bug)", pos)
+
+/**
+ * What the compilers of a program's files share: where each declaration lives on the JVM.
+ * Every file is declared (registered here) before any is compiled, so files can use each other.
+ */
+class JvmProgram(val checker: Checker) {
+    /** File key ("" for the main file, PRELUDE_FILE, or a module's file) → its JVM class. */
+    val classes = mutableMapOf<String, String>()
+
+    /** FnDecl, LetStmt, DataInfo, VariantInfo, ClassInfo → the JVM class of the file declaring it. */
+    val owners = java.util.IdentityHashMap<Any, String>()
+
+    /** Top-level fns and extension functions → their method names (extension overloads get different names). */
+    val methodNames = java.util.IdentityHashMap<FnDecl, String>()
+
+    /** Data types and variants → the static field holding their shape, and their declared fields (for defaults). */
+    val shapeFields = java.util.IdentityHashMap<Any, String>()
+    val recordParams = java.util.IdentityHashMap<Any, List<Param>>()
+
+    /** The JVM class for a file: the main file by its name, modules in packages by their folders. */
+    fun classFor(fileKey: String, mainFile: String): String = when (fileKey) {
+        "" -> classNameFor(mainFile)
+        PRELUDE_FILE -> "ZynPrelude"
+        else -> fileKey.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" } + classNameFor(fileKey)
+    }
+}
 
 /** The JVM class name for a file: "bench.zyn" → "BenchZyn". */
 fun classNameFor(file: String): String {
@@ -66,8 +96,9 @@ fun classNameFor(file: String): String {
     return (if (base.isEmpty() || !base[0].isLetter()) "Program$base" else base) + "Zyn"
 }
 
-class Compiler(private val checker: Checker, private val file: String) {
-    val className = classNameFor(file)
+/** Compiles one file: [fileKey] is "" for the main file, PRELUDE_FILE, or the module's file. */
+class Compiler(private val checker: Checker, private val file: String, private val fileKey: String, private val program: JvmProgram) {
+    val className = program.classes.getValue(fileKey)
 
     private val globals = mutableMapOf<String, JType>()
     private val functions = mutableMapOf<String, FnDecl>()
@@ -76,68 +107,80 @@ class Compiler(private val checker: Checker, private val file: String) {
     /** Classes made for lambdas and function values, besides the main class. */
     private val extraClasses = mutableMapOf<String, ByteArray>()
 
-    /** Data types and variants → the static field holding their shape. */
-    private val shapeFields = java.util.IdentityHashMap<Any, String>()
     private val shapeDecls = mutableListOf<Triple<String, Any, List<String>>>() // field, info, field names
-    /** The declared fields of each data type / variant, for default values. */
-    private val recordParams = java.util.IdentityHashMap<Any, List<Param>>()
+    private val recordParams get() = program.recordParams
 
     /** Classes and interfaces declared in the program. */
     private val classDecls = mutableListOf<ClassDecl>()
 
-    /** Extension functions: their JVM method names (overloads get different names). */
+    /** This file's extension functions, with their JVM method names. */
     private val extensionNames = java.util.IdentityHashMap<FnDecl, String>()
     private val sigToDecl by lazy { java.util.IdentityHashMap<Sig, FnDecl>().also { m -> checker.fnSigs.forEach { (d, sig) -> m[sig] = d } } }
 
     /** The JVM name of a Zyn class: Animal in app.zyn → AppZyn$Animal. */
-    private fun jvmName(info: ClassInfo) = "$className\$${info.name}"
+    private fun jvmName(info: ClassInfo) = "${program.owners[info] ?: className}\$${info.name}"
     private var lambdaCount = 0
-    private val fnRefClasses = mutableMapOf<String, String>()
+    private val fnRefClasses = java.util.IdentityHashMap<FnDecl, String>()
+    private lateinit var statements: List<Stmt>
 
     private fun newClassWriter() = object : ClassWriter(COMPUTE_FRAMES) {
         override fun getCommonSuperClass(type1: String, type2: String) = if (type1 == type2) type1 else "java/lang/Object"
     }
 
-    /** Compiles the program. Returns the class files: JVM internal name → bytes. */
-    fun compile(program: List<Stmt>): Map<String, ByteArray> {
+    /** Registers this file's declarations in [program], so other files can use them. Runs before [compile]. */
+    fun declare(stmts: List<Stmt>) {
+        statements = stmts
         // Frames only need a common superclass when branches leave different types on the stack: Object fits both.
         cw = newClassWriter()
         cw.visit(V17, ACC_PUBLIC or ACC_FINAL or ACC_SUPER, className, null, "java/lang/Object", null)
         cw.visitSource(file, null)
 
-        for (stmt in program) {
+        for (stmt in stmts) {
             when (stmt) {
                 is FnDecl -> {
                     if (stmt.receiver != null) {
                         extensionNames[stmt] = "ext\$${stmt.name}\$${extensionNames.size}"
+                        program.methodNames[stmt] = extensionNames.getValue(stmt)
                     } else {
                         functions[stmt.name] = stmt
+                        program.methodNames[stmt] = stmt.name
                     }
+                    program.owners[stmt] = className
                 }
                 is LetStmt -> {
                     val type = valueType(checker.letTypes.getValue(stmt), stmt.pos)
                     globals[stmt.name] = type
+                    program.owners[stmt] = className
                     cw.visitField(ACC_PUBLIC or ACC_STATIC, stmt.name, type.desc, null, null).visitEnd()
                 }
                 is DataDecl -> {
-                    val info = checker.dataInfo(stmt.name)!!
+                    val info = checker.declInfos.getValue(stmt) as DataInfo
                     addShape("shape\$${stmt.name}", info, stmt.fields)
                 }
                 is EnumDecl -> {
-                    val info = checker.enumInfo(stmt.name)!!
+                    val info = checker.declInfos.getValue(stmt) as EnumInfo
                     for ((v, decl) in info.variants.zip(stmt.variants)) addShape("shape\$${stmt.name}\$${v.name}", v, decl.fields ?: emptyList())
                 }
-                is ClassDecl -> classDecls += stmt
-                is ImportStmt -> notYet("imports", "C6", stmt.pos)
+                is ClassDecl -> {
+                    classDecls += stmt
+                    program.owners[checker.classInfo(stmt.name)!!] = className
+                }
                 else -> {}
             }
         }
+    }
+
+    /** Compiles the file. Returns the class files: JVM internal name → bytes. */
+    fun compile(): Map<String, ByteArray> {
         for (fn in functions.values) compileFunction(fn)
         for ((fn, name) in extensionNames) compileFunction(fn, name)
         for (c in classDecls) compileClass(c)
         compileShapes()
-        compileRun(program)
-        compileMain()
+        compileRun(statements)
+        if (fileKey == "") {
+            compileTests(statements)
+            compileMain()
+        }
         cw.visitEnd()
         return mapOf(className to cw.toByteArray()) + extraClasses
     }
@@ -206,21 +249,88 @@ class Compiler(private val checker: Checker, private val file: String) {
                 gen.throwError("'${fn.name}' reached its end without returning a value")
             }
         }
+        try { mv.visitMaxs(0, 0) } catch (ex: RuntimeException) { throw IllegalStateException("Bad bytecode in ${fn.name} (${file})", ex) }
+        mv.visitEnd()
+    }
+
+    /** Runs the zyn$init() of each file this one imports, in order (each runs once). */
+    private fun initImports(mv: MethodVisitor) {
+        for (f in checker.importsOf[fileKey] ?: emptyList()) {
+            mv.visitMethodInsn(INVOKESTATIC, program.classes.getValue(f), "zyn\$init", "()V", false)
+        }
+    }
+
+    /**
+     * The main file's zyn$run(): its imports, its top-level code, then main() if there is one.
+     * An imported file's zyn$init() runs its imports and its top-level code the first time it's called.
+     */
+    private fun compileRun(stmts: List<Stmt>) {
+        if (fileKey == PRELUDE_FILE) return // only declarations
+        val isMain = fileKey == ""
+        val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, if (isMain) "zyn\$run" else "zyn\$init", "()V", null, null)
+        mv.visitCode()
+        if (!isMain) {
+            cw.visitField(ACC_PRIVATE or ACC_STATIC, "zyn\$started", "Z", null, null).visitEnd()
+            val first = Label()
+            mv.visitFieldInsn(GETSTATIC, className, "zyn\$started", "Z")
+            mv.visitJumpInsn(IFEQ, first)
+            mv.visitInsn(Opcodes.RETURN)
+            mv.visitLabel(first)
+            mv.visitInsn(ICONST_1)
+            mv.visitFieldInsn(PUTSTATIC, className, "zyn\$started", "Z")
+        }
+        val code = stmts.filter { it !is FnDecl && it !is TestDecl && it !is ClassDecl && it !is ImportStmt }
+        val gen = MethodGen(mv, JType.VOID, "zyn\$run", topLevel = true, cellNames = FreeVars.capturedInside(code))
+        if (isMain) mainProblem(stmts)?.let { (message, pos) ->
+            gen.line(pos)
+            gen.throwError(message)
+        }
+        initImports(mv)
+        gen.statements(code)
+        if (isMain && "main" in functions) mv.visitMethodInsn(INVOKESTATIC, className, "main", "()V", false)
+        mv.visitInsn(Opcodes.RETURN)
         mv.visitMaxs(0, 0)
         mv.visitEnd()
     }
 
-    /** zyn$run(): the top-level code, then main() if there is one. */
-    private fun compileRun(program: List<Stmt>) {
-        val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, "zyn\$run", "()V", null, null)
-        mv.visitCode()
-        val code = program.filter { it !is FnDecl && it !is TestDecl && it !is ClassDecl }
-        val gen = MethodGen(mv, JType.VOID, "zyn\$run", topLevel = true, cellNames = FreeVars.capturedInside(code))
-        gen.statements(code)
-        if ("main" in functions) mv.visitMethodInsn(INVOKESTATIC, className, "main", "()V", false)
-        mv.visitInsn(Opcodes.RETURN)
-        mv.visitMaxs(0, 0)
-        mv.visitEnd()
+    /**
+     * For `zyn test`: zyn$testInit() runs the imports and the top-level let/vars (not the loose code, and
+     * not main), zyn$testNames() lists the tests, and test$0(), test$1(), ... run them.
+     */
+    private fun compileTests(stmts: List<Stmt>) {
+        val init = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, "zyn\$testInit", "()V", null, null)
+        init.visitCode()
+        initImports(init)
+        val lets = stmts.filterIsInstance<LetStmt>()
+        MethodGen(init, JType.VOID, "zyn\$testInit", topLevel = true, cellNames = FreeVars.capturedInside(lets)).statements(lets)
+        init.visitInsn(Opcodes.RETURN)
+        init.visitMaxs(0, 0)
+        init.visitEnd()
+
+        val tests = stmts.filterIsInstance<TestDecl>()
+        val names = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, "zyn\$testNames", "()[Ljava/lang/String;", null, null)
+        names.visitCode()
+        names.visitLdcInsn(tests.size)
+        names.visitTypeInsn(ANEWARRAY, "java/lang/String")
+        for ((i, t) in tests.withIndex()) {
+            names.visitInsn(DUP)
+            names.visitLdcInsn(i)
+            names.visitLdcInsn(t.name)
+            names.visitInsn(AASTORE)
+        }
+        names.visitInsn(ARETURN)
+        names.visitMaxs(0, 0)
+        names.visitEnd()
+
+        for ((i, t) in tests.withIndex()) {
+            val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, "test\$$i", "()V", null, null)
+            mv.visitCode()
+            val gen = MethodGen(mv, JType.VOID, "test \"${t.name}\"", topLevel = false, cellNames = FreeVars.capturedInside(t.body.statements))
+            gen.statements(t.body.statements)
+            mv.visitInsn(Opcodes.RETURN)
+            mv.visitMaxs(0, 0)
+            mv.visitEnd()
+        }
     }
 
     // ---- Classes ---------------------------------------------------------------
@@ -334,7 +444,8 @@ class Compiler(private val checker: Checker, private val file: String) {
     }
 
     private fun addShape(field: String, info: Any, params: List<Param>) {
-        shapeFields[info] = field
+        program.shapeFields[info] = field
+        program.owners[info] = className
         recordParams[info] = params
         shapeDecls += Triple(field, info, params.map { it.name })
         cw.visitField(ACC_PUBLIC or ACC_STATIC or ACC_FINAL, field, "Lzyn/runtime/RecordShape;", null, null).visitEnd()
@@ -373,7 +484,7 @@ class Compiler(private val checker: Checker, private val file: String) {
     }
 
     private fun shapeField(info: Any, pos: Pos): String =
-        shapeFields[info] ?: notYet("this type here (it's from the prelude or another file)", "C6", pos)
+        program.shapeFields[info] ?: throw compileError("This type was never declared", pos)
 
     private fun functionTypeOf(fn: FnDecl): FnType {
         val sig = checker.fnSigs.getValue(fn)
@@ -381,9 +492,9 @@ class Compiler(private val checker: Checker, private val file: String) {
     }
 
     /** A class whose objects call a top-level fn: for using the fn as a value, like map(::double). */
-    private fun fnRefClass(fn: FnDecl): String = fnRefClasses.getOrPut(fn.name) {
+    private fun fnRefClass(fn: FnDecl): String = fnRefClasses.getOrPut(fn) {
         val sig = checker.fnSigs.getValue(fn)
-        val refClass = "$className\$Ref\$${fn.name}"
+        val refClass = "$className\$Ref\$${fn.name}" + if (fnRefClasses.values.any { it == "$className\$Ref\$${fn.name}" }) "\$${fnRefClasses.size}" else ""
         val w = newClassWriter()
         w.visit(V17, ACC_FINAL or ACC_SUPER, refClass, null, FN, null)
         w.visitSource(file, null)
@@ -406,7 +517,7 @@ class Compiler(private val checker: Checker, private val file: String) {
             gen.unboxPublic(t)
         }
         val ret = returnType(sig.ret, fn.pos)
-        mv.visitMethodInsn(INVOKESTATIC, className, fn.name, descriptor(params, ret), false)
+        mv.visitMethodInsn(INVOKESTATIC, program.owners.getValue(fn), program.methodNames.getValue(fn), descriptor(params, ret), false)
         MethodGen(mv, JType.OBJECT, fn.name, false).boxResult(ret)
         mv.visitInsn(ARETURN)
         mv.visitMaxs(0, 0)
@@ -838,7 +949,22 @@ class Compiler(private val checker: Checker, private val file: String) {
                 statements(stmts.dropLast(1))
                 line(last.pos)
                 val t = expr(last.expr)
-                if (!isNothing(last.expr)) coerce(t, type, last.pos)
+                if (!isNothing(last.expr)) coerce(t, type, last.pos) else unreachableValue(t, type)
+            }
+        }
+
+        /**
+         * After something that never finishes (panic, return, ...): the code after it never runs, but the
+         * JVM still checks that every path leaves the same kind of value, so put a placeholder there.
+         */
+        private fun unreachableValue(produced: JType, wanted: JType) {
+            if (produced != JType.VOID) pop(produced)
+            when (wanted) {
+                JType.LONG -> mv.visitInsn(LCONST_0)
+                JType.DOUBLE -> mv.visitInsn(DCONST_0)
+                JType.BOOL, JType.CHAR -> mv.visitInsn(ICONST_0)
+                JType.VOID -> {}
+                else -> mv.visitInsn(ACONST_NULL)
             }
         }
 
@@ -908,12 +1034,14 @@ class Compiler(private val checker: Checker, private val file: String) {
                 return assignProperty(s, typeOf(g.obj), g.name) { expr(g.obj) }
             }
             val target = s.target as? Variable ?: notYet("this assignment", "a later milestone", s.pos)
-            val local = local(target.name)
-            val type = local?.type ?: globals[target.name] ?: throw compileError("Unknown variable '${target.name}'", target.pos)
+            val top = checker.topRefs[s] as? LetStmt
+            val local = if (top != null) null else local(target.name)
+            val type = local?.type ?: top?.let { valueType(checker.letTypes.getValue(it), it.pos) }
+                ?: throw compileError("Unknown variable '${target.name}'", target.pos)
             if (s.op.type == EQ) {
                 coerce(expr(s.value), type, s.value.pos)
             } else {
-                loadVariable(target.name, target.pos)
+                if (top != null) loadTop(top) else loadVariable(target.name, target.pos)
                 val right = expr(s.value)
                 val op = when (s.op.type) {
                     PLUS_EQ -> PLUS; MINUS_EQ -> MINUS; STAR_EQ -> STAR; SLASH_EQ -> SLASH
@@ -921,7 +1049,7 @@ class Compiler(private val checker: Checker, private val file: String) {
                 }
                 arithmetic(op, type, right, type, s.pos)
             }
-            if (local != null) storeVar(local, s.pos) else mv.visitFieldInsn(PUTSTATIC, className, target.name, type.desc)
+            if (local != null) storeVar(local, s.pos) else mv.visitFieldInsn(PUTSTATIC, program.owners.getValue(top!!), target.name, type.desc)
         }
 
         /** for x in list / string / range, for i, x in list, for key, value in map. */
@@ -1060,7 +1188,7 @@ class Compiler(private val checker: Checker, private val file: String) {
         private fun newRecord(info: Any, values: List<() -> Unit>, pos: Pos): JType {
             mv.visitTypeInsn(NEW, "zyn/runtime/Record")
             mv.visitInsn(DUP)
-            mv.visitFieldInsn(GETSTATIC, className, shapeField(info, pos), "Lzyn/runtime/RecordShape;")
+            mv.visitFieldInsn(GETSTATIC, program.owners.getValue(info), shapeField(info, pos), "Lzyn/runtime/RecordShape;")
             pushInt(values.size)
             mv.visitTypeInsn(ANEWARRAY, "java/lang/Object")
             for ((i, push) in values.withIndex()) {
@@ -1121,6 +1249,21 @@ class Compiler(private val checker: Checker, private val file: String) {
         }
 
         /** Replaces the Record on the stack with its field number [i] (as an object). */
+        /** try value: an Err is returned from the fn right away; an Ok gives its value. */
+        private fun tryValue(e: TryExpr): JType {
+            val err = checker.enumInfo((norm(typeOf(e.value)) as SimpleType).name)!!.variants.first { it.name == "Err" }
+            val ok = Label()
+            coerce(expr(e.value), JType.OBJECT, e.pos)
+            mv.visitInsn(DUP)
+            mv.visitFieldInsn(GETSTATIC, program.owners.getValue(err), shapeField(err, e.pos), "Lzyn/runtime/RecordShape;")
+            mv.visitMethodInsn(INVOKESTATIC, RT, "hasShape", "(Ljava/lang/Object;Lzyn/runtime/RecordShape;)Z", false)
+            mv.visitJumpInsn(IFEQ, ok)
+            mv.visitInsn(ARETURN) // functions returning a Result return objects
+            mv.visitLabel(ok)
+            recordField(0)
+            return JType.OBJECT
+        }
+
         private fun recordField(i: Int) {
             mv.visitTypeInsn(CHECKCAST, "zyn/runtime/Record")
             mv.visitFieldInsn(GETFIELD, "zyn/runtime/Record", "values", "[Ljava/lang/Object;")
@@ -1181,7 +1324,7 @@ class Compiler(private val checker: Checker, private val file: String) {
             }
             fun shapeTest(info: Any) {
                 loadBoxed()
-                mv.visitFieldInsn(GETSTATIC, className, shapeField(info, p.pos), "Lzyn/runtime/RecordShape;")
+                mv.visitFieldInsn(GETSTATIC, program.owners.getValue(info), shapeField(info, p.pos), "Lzyn/runtime/RecordShape;")
                 mv.visitMethodInsn(INVOKESTATIC, RT, "hasShape", "(Ljava/lang/Object;Lzyn/runtime/RecordShape;)Z", false)
                 mv.visitJumpInsn(IFEQ, fail)
             }
@@ -1243,7 +1386,7 @@ class Compiler(private val checker: Checker, private val file: String) {
             coerce(expr(e.value), JType.OBJECT, e.pos)
             when (val target = checker.patternTargets.getValue(e.target)) {
                 is VariantInfo -> {
-                    mv.visitFieldInsn(GETSTATIC, className, shapeField(target, e.pos), "Lzyn/runtime/RecordShape;")
+                    mv.visitFieldInsn(GETSTATIC, program.owners.getValue(target), shapeField(target, e.pos), "Lzyn/runtime/RecordShape;")
                     mv.visitMethodInsn(INVOKESTATIC, RT, "hasShape", "(Ljava/lang/Object;Lzyn/runtime/RecordShape;)Z", false)
                 }
                 else -> {
@@ -1267,7 +1410,7 @@ class Compiler(private val checker: Checker, private val file: String) {
             is BoolLit -> { mv.visitInsn(if (e.value) ICONST_1 else ICONST_0); JType.BOOL }
             is CharLit -> { pushInt(e.value.code); JType.CHAR }
             is StringLit -> { mv.visitLdcInsn(e.value); JType.STRING }
-            is Variable -> loadVariable(e.name, e.pos)
+            is Variable -> checker.topRefs[e]?.let { loadTop(it) } ?: loadVariable(e.name, e.pos)
             is StringTemplate -> {
                 mv.visitTypeInsn(NEW, "java/lang/StringBuilder")
                 mv.visitInsn(DUP)
@@ -1310,6 +1453,7 @@ class Compiler(private val checker: Checker, private val file: String) {
             }
             is MatchExpr -> matchExpr(e)
             is IsExpr -> isCheck(e)
+            is TryExpr -> tryValue(e)
             else -> notYet("this expression", "a later milestone", e.pos)
         }
 
@@ -1349,6 +1493,7 @@ class Compiler(private val checker: Checker, private val file: String) {
 
         /** obj.name, or obj?.name: null when obj is null. */
         private fun get(e: Get): JType {
+            checker.topRefs[e]?.let { return loadTop(it) } // geometry.origin
             // Color.entries
             if (e.name == "entries" && e.obj is Variable) {
                 checker.enumInfo((e.obj as Variable).name)?.let { info ->
@@ -1412,6 +1557,22 @@ class Compiler(private val checker: Checker, private val file: String) {
                 "Map.keys", "MutableMap.keys" -> rt("keys", "(Ljava/lang/Object;)Ljava/util/List;", JType.OBJECT)
                 "Map.values", "MutableMap.values" -> rt("values", "(Ljava/lang/Object;)Ljava/util/List;", JType.OBJECT)
                 else -> notYet("the member '$name' of ${show(t)}", if (checker.isDataName(t.name)) "C4" else "C5", pos)
+            }
+        }
+
+        /** A top-level let/var (a static field) or fn (a function value), from this file or another. */
+        private fun loadTop(decl: Any): JType = when (decl) {
+            is LetStmt -> {
+                val t = valueType(checker.letTypes.getValue(decl), decl.pos)
+                mv.visitFieldInsn(GETSTATIC, program.owners.getValue(decl), decl.name, t.desc)
+                t
+            }
+            else -> {
+                val refClass = fnRefClass(decl as FnDecl)
+                mv.visitTypeInsn(NEW, refClass)
+                mv.visitInsn(DUP)
+                mv.visitMethodInsn(INVOKESPECIAL, refClass, "<init>", "()V", false)
+                JType.OBJECT
             }
         }
 
@@ -1718,7 +1879,12 @@ class Compiler(private val checker: Checker, private val file: String) {
                 return constructorCall(e, target)
             }
             checker.methodTargets[e]?.let { m -> return methodCall(e, m) }
-            checker.callSigs[e]?.let { sig -> sigToDecl[sig]?.takeIf { it.receiver != null }?.let { return extensionCall(e, it, sig) } }
+            checker.callSigs[e]?.let { sig ->
+                val decl = sigToDecl[sig]
+                if (decl != null && decl.receiver != null) return extensionCall(e, decl, sig)
+                // A top-level fn, maybe from another file: distance(a, b), geometry.distance(a, b)
+                if (decl != null && checker.topFile.containsKey(decl)) return topCall(e, decl)
+            }
             val callee0 = e.callee
             if (callee0 is Get && callee0.name == "copy") {
                 val t = norm(nonNull(typeOf(callee0.obj)))
@@ -1739,9 +1905,9 @@ class Compiler(private val checker: Checker, private val file: String) {
             val name = callee.name
             val v = lookupVar(name)
             if (v != null && v.nested != null) return nestedCall(e, v)
-            if (v != null || name in globals) {
+            if (v != null || checker.topRefs[callee] is LetStmt) {
                 val fnType = norm(typeOf(callee)) as FnType
-                loadVariable(name, e.pos)
+                expr(callee)
                 return callValue(e.args, fnType.params, fnType.ret, e.pos)
             }
 
@@ -1750,6 +1916,11 @@ class Compiler(private val checker: Checker, private val file: String) {
                 if (name == "println" || name == "print") return printCall(e, name)
                 notYet("the built-in function '$name'", "C2", e.pos)
             }
+            return topCall(e, fn)
+        }
+
+        /** A call to a top-level fn: arguments run in the order written, then go to their parameters. */
+        private fun topCall(e: Call, fn: FnDecl): JType {
 
             val sig = checker.fnSigs.getValue(fn)
             val paramTypes = sig.params.map { valueType(it.type, fn.pos) }
@@ -1778,7 +1949,7 @@ class Compiler(private val checker: Checker, private val file: String) {
                 }
             }
             val ret = returnType(sig.ret, e.pos)
-            mv.visitMethodInsn(INVOKESTATIC, className, name, descriptor(paramTypes, ret), false)
+            mv.visitMethodInsn(INVOKESTATIC, program.owners.getValue(fn), program.methodNames.getValue(fn), descriptor(paramTypes, ret), false)
             return ret
         }
 
@@ -1922,7 +2093,7 @@ class Compiler(private val checker: Checker, private val file: String) {
             val receiverJ = valueType(sig.receiver!!, e.pos)
             val params = sig.params.map { valueType(it.type, e.pos) }
             val ret = returnType(sig.ret, e.pos)
-            val methodName = extensionNames[decl] ?: notYet("this extension function (it's from the prelude or another file)", "C6", e.pos)
+            val methodName = program.methodNames.getValue(decl)
             val safe = callee is Get && callee.safe
             val isNull = Label()
             val end = Label()
@@ -1942,7 +2113,7 @@ class Compiler(private val checker: Checker, private val file: String) {
                 }
             }
             pushOrderedArgs(sig.params.map { it.name }, args, e.named, params, decl.params.map { it.default }, e.pos)
-            mv.visitMethodInsn(INVOKESTATIC, className, methodName, descriptor(listOf(receiverJ) + params, ret), false)
+            mv.visitMethodInsn(INVOKESTATIC, program.owners.getValue(decl), methodName, descriptor(listOf(receiverJ) + params, ret), false)
             if (!safe) return ret
             if (ret == JType.VOID) mv.visitInsn(ACONST_NULL) else coerce(ret, JType.OBJECT, e.pos)
             mv.visitJumpInsn(GOTO, end)

@@ -1,5 +1,6 @@
 #include "zyn.h"
 
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,13 +12,28 @@
 #endif
 
 const char* zyn_file = "?";
+const char* const* zyn_files = NULL;
+int zyn_nfiles = 0;
 int64_t zyn_depth = 0;
+static int exit_code = 0;
+
+/* While a test runs: where an error jumps back to, and the error's text */
+static jmp_buf* test_jump = NULL;
+static char test_error[4096];
 
 /* ---- Errors ---- */
 
 _Noreturn void zyn_error(const char* kind, const char* message, int line) {
+    /* Lines of imported files carry the file's number: ZYN_LINE(file, line) */
+    int f = line / ZYN_FILE_LINES;
+    const char* file = f > 0 && f < zyn_nfiles ? zyn_files[f] : zyn_file;
+    line %= ZYN_FILE_LINES;
+    if (test_jump != NULL) {
+        snprintf(test_error, sizeof test_error, "%s: %s\n  --> %s:%d", kind, message, file, line);
+        longjmp(*test_jump, 1);
+    }
     fflush(stdout);
-    fprintf(stderr, "%s: %s\n  --> %s:%d\n", kind, message, zyn_file, line);
+    fprintf(stderr, "%s: %s\n  --> %s:%d\n", kind, message, file, line);
     fflush(stderr);
     exit(70);
 }
@@ -259,5 +275,76 @@ int zyn_start(void (*run)(void)) {
     }
 #endif
     fflush(stdout);
-    return 0;
+    return exit_code;
+}
+
+/* ---- Tests ---- */
+
+static void (*tests_init)(void);
+static int64_t tests_count;
+static const char* const* tests_names;
+static void (*const* tests_fns)(void);
+static const char* tests_file;
+
+static void add_bytes(ZynBuilder* sb, const char* text) { zyn_sb_add_bytes(sb, text, (int64_t)strlen(text)); }
+
+/** Runs each test, catching its errors, then prints the results like the interpreter does. */
+static void run_tests(void) {
+    tests_init();
+    char** failures = zyn_alloc(sizeof(char*) * (size_t)(tests_count + 1));
+    for (int64_t i = 0; i < tests_count; i++) {
+        jmp_buf jump;
+        failures[i] = NULL;
+        zyn_depth = 0;
+        if (setjmp(jump) == 0) {
+            test_jump = &jump;
+            tests_fns[i]();
+        } else {
+            failures[i] = zyn_alloc(strlen(test_error) + 1);
+            strcpy(failures[i], test_error);
+        }
+        test_jump = NULL;
+    }
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    if (tests_count == 0) {
+        add_bytes(&sb, "No tests in ");
+        add_bytes(&sb, tests_file);
+        add_bytes(&sb, ". Add some with: test \"name\" { ... }\n");
+        zyn_print(zyn_sb_done(&sb));
+        return;
+    }
+    char buf[64];
+    snprintf(buf, sizeof buf, "Running %lld test%s in ", (long long)tests_count, tests_count == 1 ? "" : "s");
+    add_bytes(&sb, buf);
+    add_bytes(&sb, tests_file);
+    add_bytes(&sb, "\n");
+    int64_t failed = 0;
+    for (int64_t i = 0; i < tests_count; i++) {
+        add_bytes(&sb, failures[i] == NULL ? "  \xe2\x9c\x93 " : "  \xe2\x9c\x97 ");
+        add_bytes(&sb, tests_names[i]);
+        add_bytes(&sb, "\n");
+        if (failures[i] == NULL) continue;
+        failed++;
+        /* The error, each line indented */
+        add_bytes(&sb, "      ");
+        for (const char* c = failures[i]; *c; c++) {
+            zyn_sb_add_bytes(&sb, c, 1);
+            if (*c == '\n') add_bytes(&sb, "      ");
+        }
+        add_bytes(&sb, "\n");
+    }
+    snprintf(buf, sizeof buf, "\n%lld passed, %lld failed\n", (long long)(tests_count - failed), (long long)failed);
+    add_bytes(&sb, buf);
+    zyn_print(zyn_sb_done(&sb));
+    exit_code = failed == 0 ? 0 : 1;
+}
+
+int zyn_start_tests(void (*init)(void), int64_t count, const char* const* names, void (*const* fns)(void), const char* file) {
+    tests_init = init;
+    tests_count = count;
+    tests_names = names;
+    tests_fns = fns;
+    tests_file = file;
+    return zyn_start(run_tests);
 }

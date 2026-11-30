@@ -8,7 +8,7 @@ class ResultTest {
     private fun run(source: String): String {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Zyn.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
+        val code = Backends.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
         assertEquals(0, code, "Program failed:\n$err")
         return out.toString()
     }
@@ -16,7 +16,7 @@ class ResultTest {
     private fun fails(source: String, expectedCode: Int): String {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Zyn.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
+        val code = Backends.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
         assertEquals(expectedCode, code, "Unexpected exit code. Output: $out\nErrors: $err")
         return err.toString()
     }

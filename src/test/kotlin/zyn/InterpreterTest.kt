@@ -9,7 +9,7 @@ class InterpreterTest {
     private fun run(source: String): String {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Zyn.run(source, "test.zyn", { out.append(it) }, { err.append(it) })
+        val code = Backends.run(source, "test.zyn", { out.append(it) }, { err.append(it) })
         assertEquals(0, code, "Program failed:\n$err")
         return out.toString()
     }
@@ -17,7 +17,7 @@ class InterpreterTest {
     /** Runs a program that should fail and returns the error message. */
     private fun runError(source: String): String {
         val err = StringBuilder()
-        val code = Zyn.run(source, "test.zyn", {}, { err.append(it) })
+        val code = Backends.run(source, "test.zyn", {}, { err.append(it) })
         assert(code != 0) { "Expected an error, but the program succeeded" }
         return err.toString()
     }
@@ -126,14 +126,14 @@ class ControlFlowTest {
     private fun run(source: String): String {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Zyn.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
+        val code = Backends.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
         assertEquals(0, code, "Program failed:\n$err")
         return out.toString()
     }
 
     private fun runError(source: String): String {
         val err = StringBuilder()
-        val code = Zyn.run(source.trimIndent(), "test.zyn", {}, { err.append(it) })
+        val code = Backends.run(source.trimIndent(), "test.zyn", {}, { err.append(it) })
         assert(code != 0) { "Expected an error, but the program succeeded" }
         return err.toString()
     }

@@ -223,7 +223,10 @@ Speed (`fib(27)` plus a 3-million-step loop): interpreter 1.37 s, JVM 0.08 s, na
 
 | Zyn | JVM |
 |---|---|
-| A file `geometry.zyn` | A class `GeometryZyn` with static methods and fields |
+| A file `geometry.zyn` | A class `GeometryZyn` with static methods and fields (`utils/text.zyn` → `utils/TextZyn`) |
+| The prelude (`Result`, `toInt`, ...) | A class `ZynPrelude`, compiled into every program |
+| Imports | Each imported file's `zyn$init()` runs its top-level code once, the first time it's imported (like the interpreter). Uses of another file's names are static calls and field reads on its class |
+| `test` blocks | Static methods `test$0()`, `test$1()`, ...; `zyn test --jvm` runs them through `Zyn.runTests` |
 | `Int`, `Float`, `Bool`, `Char` | `long`, `double`, `boolean`, `char` (boxed when generic or nullable) |
 | `String` | `java.lang.String` |
 | `List`, `Map` | `java.util.List`, `java.util.Map`, so they work with Java code directly *(decided)* |
@@ -235,6 +238,7 @@ Speed (`fib(27)` plus a 3-million-step loop): interpreter 1.37 s, JVM 0.08 s, na
 | Generics | Erased to `Object`, like Java |
 | `match` | `instanceof` checks and jumps |
 | `try` | Check for `Err`, return it early |
+| `fn main()` with loose code beside it | The same runtime error as the interpreter, when the program starts |
 
 Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 
@@ -284,8 +288,23 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   so overriding works; `super.method()` calls the function directly. Methods take and return `ZynVal`s, which
   also makes generic classes simple. Extension functions are ordinary C functions taking the receiver first.
   `match` becomes pattern tests that `goto` the next branch when something doesn't match.
+- A program's files (the prelude, imported files, the main file) become one C file. Names of other files get a
+  prefix (`zf_m2_distance`); each imported file has a `zyn_init_N()` that runs its code once. Line numbers
+  in the C code carry the file's number (`ZYN_FILE_LINES`), so errors name the right file.
+- `zyn test --native` builds an executable that runs the tests; errors in a test jump back to the test runner
+  (setjmp/longjmp) instead of ending the program.
 - Memory is never freed yet: programs give it back when they exit. A garbage collector is its own milestone.
 - Native programs can't use Java libraries.
+
+### Testing the compilers
+
+Every test that runs a program (in `src/test/kotlin`) runs it with the interpreter, the JVM compiler and
+the native compiler, and checks they print the same and end with the same exit code (`Backends.kt`).
+Error messages aren't compared, since compiled programs know an error's line but not its column; the
+CLI shows that line of code under the error.
+
+Known gap: two files declaring types with the same name (other than a program's own `Result`, which hides
+the prelude's) can't be compiled yet, since types are told apart by name. The compilers say so.
 
 ## Milestones (each for both compilers)
 
@@ -296,7 +315,7 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 | 3 | Lambdas, closures, pipes, the rest of the standard library | ✅ C3 | ✅ N3 |
 | 4 | `data`, enums with data, `match` | ✅ C4 | ✅ N4 |
 | 5 | Classes, interfaces, inheritance, extension functions, generics | ✅ C5 | ✅ N5 |
-| 6 | `Result`/`try`, modules, tests: **the whole test suite passes on all three** | C6 | N6 |
+| 6 | `Result`/`try`, modules, tests: **the whole test suite passes on all three** | ✅ C6 | ✅ N6 |
 | 7 | Garbage collector | (the JVM has one) | N7 |
 | 8 | Java interop: Java classes, annotations, `--classpath`, resources | J1 | (JVM only) |
 | 9 | Example: a Minecraft plugin in Zyn, tested on a real server | J2 | (JVM only) |

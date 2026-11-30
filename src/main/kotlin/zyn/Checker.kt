@@ -166,6 +166,45 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     /** Checks a program. Returns the errors found, sorted by position. */
     private var preludeScope = Scope(builtins)
     private val moduleScopes = mutableMapOf<String, Scope>()
+
+    // ---- For the compilers: which file things come from ----
+
+    /** The file being checked: "" for the main file, PRELUDE_FILE, or a module's file like "utils/text.zyn". */
+    private var currentFile = ""
+
+    /** Top-level fns and let/vars (FnDecl / LetStmt) → the file they're in. */
+    val topFile = java.util.IdentityHashMap<Any, String>()
+
+    /** Variables, module members (geometry.origin) and assignments that mean a top-level let/var or fn → its LetStmt or FnDecl. */
+    val topRefs = java.util.IdentityHashMap<Any, Any>()
+    private val varDecls = java.util.IdentityHashMap<VarSym, LetStmt>()
+
+    /** Every data type, enum and class in the program, from any file. Type names are unique across files. */
+    private val allTypes = mutableMapOf<String, Any>()
+
+    private val typeFiles = mutableMapOf<String, String>()
+
+    /** Each data and enum declaration → its DataInfo / EnumInfo (names can repeat: a program can have its own Result). */
+    val declInfos = java.util.IdentityHashMap<Stmt, Any>()
+
+    /** Type names declared in more than one file (the compilers can't tell those apart yet). */
+    val duplicateTypes = mutableSetOf<String>()
+
+    /** Imported files in the order they first run (the order the interpreter runs them in). */
+    val moduleOrder = mutableListOf<Module>()
+
+    /** Each file's imports: "" (the main file) or a module's file → the files it imports, in order. */
+    val importsOf = mutableMapOf<String, MutableList<String>>()
+
+    private fun isTopLevel() = scope.fileLevel || scope === preludeScope
+
+    private fun recordRef(node: Any, sym: Sym?) {
+        when (sym) {
+            is VarSym -> varDecls[generateSequence(sym) { it.origin }.last()]?.let { topRefs[node] = it }
+            is FnSym -> if (topFile.containsKey(sym.decl)) topRefs[node] = sym.decl
+            else -> {}
+        }
+    }
     private val modulesBeingChecked = mutableListOf<String>()
 
     // ---- REPL sessions: each entry is checked in a new scope on top of the previous ones ----
@@ -210,7 +249,9 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         // The prelude (Result, toInt, ...) gets its own scope between the built-ins and the program
         preludeScope = Scope(builtins)
         scope = preludeScope
+        currentFile = PRELUDE_FILE
         checkStatements(prelude, expected = null, used = false)
+        currentFile = ""
         scope = Scope(preludeScope).also { it.fileLevel = true }
         checkStatements(program, expected = null, used = false)
         return errors
@@ -428,8 +469,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         val enumDecls = statements.filterIsInstance<EnumDecl>()
         val infos = mutableListOf<Pair<Stmt, Any>>()
 
-        for (d in dataDecls) registerType(d.name, d.pos, DataInfo(d.name, d.typeParams.map { it.name }))?.let { infos += d to it }
-        for (e in enumDecls) registerType(e.name, e.pos, EnumInfo(e.name, e.typeParams.map { it.name }))?.let { infos += e to it }
+        for (d in dataDecls) registerType(d.name, d.pos, DataInfo(d.name, d.typeParams.map { it.name }))?.let { infos += d to it; declInfos[d] = it }
+        for (e in enumDecls) registerType(e.name, e.pos, EnumInfo(e.name, e.typeParams.map { it.name }))?.let { infos += e to it; declInfos[e] = it }
         val classes = statements.filterIsInstance<ClassDecl>().mapNotNull { c ->
             registerType(c.name, c.pos, ClassInfo(c.name, c.typeParams.map { it.name }, c, scope)) as ClassInfo?
         }
@@ -437,6 +478,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         for (stmt in statements.filterIsInstance<FnDecl>()) {
             val existing = scope.symbols[stmt.name]
             val sym = FnSym(stmt, scope)
+            if (isTopLevel()) topFile[stmt] = currentFile
             if (stmt.receiver != null) {
                 when (existing) {
                     null -> scope.symbols[stmt.name] = ExtensionSym(mutableListOf(sym))
@@ -568,12 +610,17 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             val s = Scope(preludeScope).also { it.fileLevel = true }
             val savedFns = fnStack.toList()
             fnStack.clear()
+            val savedFile = currentFile
+            currentFile = module.file
             inScope(s) { checkStatements(module.program, null, used = false) }
+            currentFile = savedFile
             fnStack.addAll(savedFns)
             modulesBeingChecked.removeLast()
             moduleScopes[module.file] = s
+            moduleOrder += module
             s
         }
+        importsOf.getOrPut(currentFile) { mutableListOf() }.let { if (module.file !in it) it += module.file }
 
         val names = stmt.names
         if (names == null) {
@@ -621,6 +668,11 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             return null
         }
         scope.types[name] = info
+        // A program may declare its own Result: it hides the prelude's
+        when (typeFiles[name]) {
+            null, PRELUDE_FILE -> { allTypes[name] = info; typeFiles[name] = currentFile }
+            else -> duplicateTypes += name
+        }
         return info
     }
 
@@ -736,7 +788,12 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             return
         }
         letTypes[stmt] = type
-        scope.symbols[stmt.name] = VarSym(type, stmt.mutable, declared != null, warnAs = UnusedKind.VARIABLE, name = stmt.name, pos = stmt.pos)
+        val varSym = VarSym(type, stmt.mutable, declared != null, warnAs = UnusedKind.VARIABLE, name = stmt.name, pos = stmt.pos)
+        scope.symbols[stmt.name] = varSym
+        if (isTopLevel()) {
+            varDecls[varSym] = stmt
+            topFile[stmt] = currentFile
+        }
     }
 
     private fun showValue(t: Type) = if (norm(t) == Types.NULL) "null" else show(t)
@@ -760,6 +817,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                         checkExpr(stmt.value)
                     }
                     is VarSym -> {
+                        recordRef(stmt, sym)
                         sym.assigned = true
                         if (stmt.op.type != EQ) sym.used = true // x += 1 reads x
                         if (!sym.mutable) {
@@ -1139,7 +1197,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     // ---- Classes -------------------------------------------------------------
 
-    private fun classInfoOf(t: Type): ClassInfo? = (norm(t) as? SimpleType)?.let { scope.lookupType(it.name) as? ClassInfo }
+    private fun classInfoOf(t: Type): ClassInfo? = (norm(t) as? SimpleType)?.let { (scope.lookupType(it.name) ?: allTypes[it.name]) as? ClassInfo }
 
     private fun argsMap(info: ClassInfo, t: SimpleType): Map<String, Type> = info.typeParams.zip(t.args).toMap()
 
@@ -1413,7 +1471,9 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 ErrorType
             }
         }
-        return symbolType((resolved as SymRef?)?.sym, expr)
+        val sym = (resolved as SymRef?)?.sym
+        recordRef(expr, sym)
+        return symbolType(sym, expr)
     }
 
     private fun symbolType(sym: Sym?, expr: Variable): Type = when (sym) {
@@ -1806,6 +1866,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                     error("'${sym.name}' has nothing named '${expr.name}'${didYouMean(expr.name, sym.scope.symbols.keys)}", expr.pos)
                     return ErrorType
                 }
+                recordRef(expr, member)
                 return symbolType(member, Variable(expr.name, expr.pos))
             }
         }
@@ -2403,9 +2464,9 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
     }
 
-    fun enumInfo(name: String) = scope.lookupType(name) as? EnumInfo
-    fun dataInfo(name: String) = scope.lookupType(name) as? DataInfo
-    fun classInfo(name: String) = scope.lookupType(name) as? ClassInfo
+    fun enumInfo(name: String) = (scope.lookupType(name) ?: allTypes[name]) as? EnumInfo
+    fun dataInfo(name: String) = (scope.lookupType(name) ?: allTypes[name]) as? DataInfo
+    fun classInfo(name: String) = (scope.lookupType(name) ?: allTypes[name]) as? ClassInfo
 
     /** The class that declares property [name] of class type [t] (which may inherit it). */
     fun propertyOwner(t: SimpleType, name: String): ClassInfo? {

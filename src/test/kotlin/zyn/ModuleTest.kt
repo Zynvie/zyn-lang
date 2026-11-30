@@ -10,7 +10,7 @@ class ModuleTest {
     private fun run(source: String, files: Map<String, String> = emptyMap(), mode: Mode = Mode.RUN): Result {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Zyn.run(source.trimIndent(), "main.zyn", { out.append(it) }, { err.append(it) }, mode,
+        val code = Backends.run(source.trimIndent(), "main.zyn", { out.append(it) }, { err.append(it) }, mode,
             ModuleLoader(null, files.mapValues { it.value.trimIndent() }))
         return Result(code, out.toString(), err.toString())
     }

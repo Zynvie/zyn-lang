@@ -72,5 +72,8 @@ fn String.toFloat(): Result<Float, String> {
 }
 """
 
+/** The file name the prelude's code has (in error messages, and for the compilers). */
+const val PRELUDE_FILE = "<prelude>"
+
 /** The prelude, parsed. */
-fun preludeProgram(): List<Stmt> = Parser(Lexer(PRELUDE, file = "<prelude>").tokenize()).parseProgram()
+fun preludeProgram(): List<Stmt> = Parser(Lexer(PRELUDE, file = PRELUDE_FILE).tokenize()).parseProgram()
