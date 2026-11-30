@@ -25,7 +25,7 @@
 - [x] Enums with data (sum types)
 - [x] `data` types
 - [x] Ranges: `0..10`, `0..<10`
-- [x] Errors as values: `Result`, `?` propagation
+- [x] Errors as values: `Result`, `try` propagation
 - [x] Extension functions
 - [x] Built-in `test` blocks
 
@@ -40,7 +40,7 @@
 - **Entry point:** both. A file with top-level code runs as a script; larger programs use `fn main()`.
 - **Modules:** one `.zyn` file = one module; `import` between files.
 
-### Syntax choices made in `examples/tour.zyn` (need confirmation)
+### Syntax choices from `examples/tour.zyn` (confirmed)
 
 1. `if`/`while`/`for` take no parentheses around the condition; braces are always required.
 2. Block-bodied functions need `return`; `= expr` gives a one-line body.
@@ -48,30 +48,29 @@
 4. Iterating a map: `for key, value in map`.
 5. Enum variants can be used unqualified: `Circle(2.0)`, not `Shape.Circle(2.0)`.
 6. Literal braces in strings are escaped as `\{`.
-7. Result propagation uses postfix `?` (`text.toInt()?`). Open issue: `x?.y` already means a safe call.
-   The alternative is a `try` keyword: `try text.toInt()`.
+7. Result propagation uses a `try` keyword: `let n = try text.toInt()`. On `Err`, the function returns that `Err`.
 8. A file is either a script (top-level statements) or has `fn main()`, not both.
 
-## 4. Execution model (proposed)
+## 4. Execution model (decided)
 
 - **Stage 1:** tree-walking interpreter (runs the AST directly). Simple, and gets programs running fast.
 - **Later (optional):** bytecode VM, or compile to JVM bytecode for speed.
 
-## 5. Implementation plan (proposed)
+## 5. Implementation plan (decided)
 
 - **Host language:** Kotlin (JVM), built with Gradle. *(decided)*
 - **Pipeline:** source → Lexer (tokens) → Parser (AST) → Resolver → Type checker → Interpreter
 - **CLI:** `zyn run file.zyn`, `zyn test file.zyn`, `zyn repl`
 
-## 6. Milestones (proposed)
+## 6. Milestones
 
-1. **M1: Calculator.** Lexer, parser, interpreter for numbers, math, `let`/`var`, `println`.
+1. **M1: Calculator.** ✅ Lexer, parser, interpreter for numbers, math, `let`/`var`, `println`.
 2. **M2: Control flow.** `if`, `while`, `for`, ranges, booleans, strings with interpolation.
 3. **M3: Functions.** `fn`, return values, recursion, closures/lambdas, pipe `|>`.
 4. **M4: Collections.** Lists and maps, plus a few built-ins (`filter`, `map`, `count`).
 5. **M5: Data types.** `data`, enums with data, `match`.
 6. **M6: Type checker.** Static types with inference, null safety, generics.
 7. **M7: Classes.** Classes, interfaces, inheritance, extension functions.
-8. **M8: Errors.** `Result`, `?` propagation.
+8. **M8: Errors.** `Result`, `try` propagation.
 9. **M9: Modules and tests.** `import`, `test` blocks, `zyn test`.
 10. **M10: Polish.** REPL, nice error messages, VS Code syntax highlighting.
