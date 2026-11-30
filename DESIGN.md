@@ -65,7 +65,7 @@
 ## 6. Milestones
 
 1. **M1: Calculator.** ✅ Lexer, parser, interpreter for numbers, math, `let`/`var`, `println`.
-2. **M2: Control flow.** `if`, `while`, `for`, ranges, booleans, strings with interpolation.
+2. **M2: Control flow.** ✅ `if`, `while`, `for`, ranges, booleans, strings with interpolation.
 3. **M3: Functions.** `fn`, return values, recursion, closures/lambdas, pipe `|>`.
 4. **M4: Collections.** Lists and maps, plus a few built-ins (`filter`, `map`, `count`).
 5. **M5: Data types.** `data`, enums with data, `match`.

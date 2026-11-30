@@ -20,6 +20,32 @@ class NativeFunction(
 
 class Binding(var value: Any, val mutable: Boolean)
 
+/** An Int range like `0..10`, `0..<10` or `(0..10).step(2)`. Stored inclusively. */
+data class ZynRange(val first: Long, val last: Long, val step: Long = 1) : Iterable<Long> {
+    override fun iterator(): Iterator<Long> = iterator {
+        var i = first
+        if (step > 0) {
+            while (i <= last) { yield(i); if (i > last - step) break; i += step }
+        } else {
+            while (i >= last) { yield(i); if (i < last - step) break; i += step }
+        }
+    }
+
+    operator fun contains(x: Long): Boolean {
+        val inBounds = if (step > 0) x in first..last else x in last..first
+        return inBounds && (x - first) % step == 0L
+    }
+
+    override fun toString() = when (step) {
+        1L -> "$first..$last"
+        else -> "$first..$last step $step"
+    }
+}
+
+// Thrown to unwind out of a loop body. Stack traces are disabled because they're not errors.
+private object BreakSignal : RuntimeException(null, null, false, false) { private fun readResolve(): Any = BreakSignal }
+private object ContinueSignal : RuntimeException(null, null, false, false) { private fun readResolve(): Any = ContinueSignal }
+
 /** A scope holding variables. Each block will get its own child scope (M2). */
 class Environment(private val parent: Environment? = null) {
     private val values = mutableMapOf<String, Binding>()
@@ -36,7 +62,8 @@ class Environment(private val parent: Environment? = null) {
  * Runs a program by walking the AST.
  *
  * Runtime values are plain Kotlin values:
- *   Int → Long, Float → Double, Bool → Boolean, String → String, Char → Char, Unit → Unit
+ *   Int → Long, Float → Double, Bool → Boolean, String → String, Char → Char, Unit → Unit,
+ *   Range → ZynRange
  */
 class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     private val globals = Environment()
@@ -67,6 +94,54 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             }
             is AssignStmt -> assign(stmt)
             is ExprStmt -> evaluate(stmt.expr)
+            is WhileStmt -> {
+                while (requireBool(evaluate(stmt.condition), "while", stmt.condition.pos)) {
+                    try {
+                        executeBlock(stmt.body)
+                    } catch (_: BreakSignal) {
+                        break
+                    } catch (_: ContinueSignal) {
+                        continue
+                    }
+                }
+            }
+            is ForStmt -> forLoop(stmt)
+            is BreakStmt -> throw BreakSignal
+            is ContinueStmt -> throw ContinueSignal
+        }
+    }
+
+    /** Runs a block in a new scope and returns the value of its last expression (or Unit). */
+    private fun executeBlock(block: Block, scope: Environment = Environment(env)): Any {
+        val previous = env
+        env = scope
+        try {
+            var last: Any = Unit
+            for (stmt in block.statements) {
+                last = if (stmt is ExprStmt) evaluate(stmt.expr) else { execute(stmt); Unit }
+            }
+            return last
+        } finally {
+            env = previous
+        }
+    }
+
+    private fun forLoop(stmt: ForStmt) {
+        val items: Iterable<Any> = when (val iterable = evaluate(stmt.iterable)) {
+            is ZynRange -> iterable
+            is String -> iterable.asIterable()
+            else -> throw runtimeError("Cannot loop over a ${typeName(iterable)}", stmt.iterable.pos)
+        }
+        for (item in items) {
+            val scope = Environment(env)
+            scope.define(stmt.name, item, mutable = false, stmt.pos)
+            try {
+                executeBlock(stmt.body, scope)
+            } catch (_: BreakSignal) {
+                break
+            } catch (_: ContinueSignal) {
+                continue
+            }
         }
     }
 
@@ -121,7 +196,81 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         is Unary -> unary(expr)
         is Binary -> binary(expr)
         is Call -> call(expr)
+        is StringTemplate -> expr.parts.joinToString("") { if (it is Expr) stringify(evaluate(it)) else it as String }
+        is IfExpr -> {
+            if (requireBool(evaluate(expr.condition), "if", expr.condition.pos)) executeBlock(expr.thenBlock)
+            else expr.elseBlock?.let { executeBlock(it) } ?: Unit
+        }
+        is RangeExpr -> {
+            val start = evaluate(expr.start)
+            val end = evaluate(expr.end)
+            if (start !is Long || end !is Long) {
+                throw runtimeError("Ranges need Int values, but got ${typeName(start)} and ${typeName(end)}", expr.pos)
+            }
+            if (expr.inclusive) ZynRange(start, end)
+            else exact(expr.pos) { ZynRange(start, Math.subtractExact(end, 1)) }
+        }
+        is Get -> getMember(evaluate(expr.obj), expr.name, expr.pos)
     }
+
+    private fun requireBool(value: Any, keyword: String, pos: Pos): Boolean =
+        value as? Boolean ?: throw runtimeError("The condition of '$keyword' must be a Bool, but got ${typeName(value)}", pos)
+
+    // ---- Built-in members ------------------------------------------------
+    // A small hard-coded set for now. A proper standard library comes with M4 and M7.
+
+    private fun method(name: String, arity: IntRange, body: (List<Any>, Pos) -> Any) =
+        NativeFunction(name, arity) { _, args, pos -> body(args, pos) }
+
+    private fun getMember(obj: Any, name: String, pos: Pos): Any = when (obj) {
+        is String -> when (name) {
+            "length" -> obj.length.toLong()
+            "uppercase" -> method(name, 0..0) { _, _ -> obj.uppercase() }
+            "lowercase" -> method(name, 0..0) { _, _ -> obj.lowercase() }
+            "isEmpty" -> method(name, 0..0) { _, _ -> obj.isEmpty() }
+            "trim" -> method(name, 0..0) { _, _ -> obj.trim() }
+            "contains" -> method(name, 1..1) { args, p -> obj.contains(args[0] as? String ?: throw runtimeError("contains needs a String", p)) }
+            "repeat" -> method(name, 1..1) { args, p ->
+                val n = args[0] as? Long ?: throw runtimeError("repeat needs an Int", p)
+                if (n < 0) throw runtimeError("repeat count can't be negative", p)
+                obj.repeat(n.toInt())
+            }
+            else -> null
+        }
+        is ZynRange -> when (name) {
+            "first" -> obj.first
+            "last" -> obj.last
+            "step" -> method(name, 1..1) { args, p ->
+                val n = args[0] as? Long ?: throw runtimeError("step needs an Int", p)
+                if (n <= 0) throw runtimeError("step must be positive, but got $n", p)
+                obj.copy(step = if (obj.step > 0) n else -n)
+            }
+            "reversed" -> method(name, 0..0) { _, _ -> ZynRange(obj.last, obj.first, -obj.step) }
+            "contains" -> method(name, 1..1) { args, _ ->
+                val x = args[0]
+                x is Long && x in obj
+            }
+            else -> null
+        }
+        is Char -> when (name) {
+            "isDigit" -> method(name, 0..0) { _, _ -> obj.isDigit() }
+            "isLetter" -> method(name, 0..0) { _, _ -> obj.isLetter() }
+            "uppercase" -> method(name, 0..0) { _, _ -> obj.uppercaseChar() }
+            "code" -> obj.code.toLong()
+            else -> null
+        }
+        is Long -> when (name) {
+            "toFloat" -> method(name, 0..0) { _, _ -> obj.toDouble() }
+            "toString" -> method(name, 0..0) { _, _ -> obj.toString() }
+            else -> null
+        }
+        is Double -> when (name) {
+            "toInt" -> method(name, 0..0) { _, _ -> obj.toLong() }
+            "toString" -> method(name, 0..0) { _, _ -> obj.toString() }
+            else -> null
+        }
+        else -> null
+    } ?: throw runtimeError("${typeName(obj)} has no member '$name'", pos)
 
     private fun unary(expr: Unary): Any {
         val value = evaluate(expr.operand)
@@ -244,6 +393,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             is Char -> "Char"
             is Unit -> "Unit"
             is ZynCallable -> "Function"
+            is ZynRange -> "Range"
             else -> value::class.simpleName ?: "?"
         }
 
