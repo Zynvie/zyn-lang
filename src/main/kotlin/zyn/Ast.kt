@@ -1,13 +1,26 @@
 package zyn
 
-/** A type written in source code, e.g. `Int`, `String?` or `List<Int>`. */
-data class TypeRef(val name: String, val args: List<TypeRef>, val nullable: Boolean, val pos: Pos) {
+/** A type written in source code. */
+sealed interface TypeRef {
+    val pos: Pos
+}
+
+/** `Int`, `String?` or `List<Int>` */
+data class NamedType(val name: String, val args: List<TypeRef>, val nullable: Boolean, override val pos: Pos) : TypeRef {
     override fun toString(): String = buildString {
         append(name)
         if (args.isNotEmpty()) append(args.joinToString(", ", "<", ">"))
         if (nullable) append("?")
     }
 }
+
+/** `(Int, Int) -> Int` */
+data class FunctionType(val params: List<TypeRef>, val returns: TypeRef, override val pos: Pos) : TypeRef {
+    override fun toString() = params.joinToString(", ", "(", ")") + " -> " + returns
+}
+
+/** A function or lambda parameter. Lambda parameters may leave out the type. */
+data class Param(val name: String, val type: TypeRef?, val pos: Pos)
 
 // ---- Expressions ---------------------------------------------------------
 
@@ -40,6 +53,12 @@ data class RangeExpr(val start: Expr, val end: Expr, val inclusive: Boolean, ove
  */
 data class IfExpr(val condition: Expr, val thenBlock: Block, val elseBlock: Block?, override val pos: Pos) : Expr
 
+/**
+ * `{ x: Int -> x * 2 }`, `{ a, b -> a + b }` or `{ it + 1 }`.
+ * [params] is null when no `->` was written: the lambda then takes 0 or 1 arguments, named `it`.
+ */
+data class Lambda(val params: List<Param>?, val body: Block, override val pos: Pos) : Expr
+
 /** `{ statements }`. Each block has its own scope. */
 data class Block(val statements: List<Stmt>, val pos: Pos)
 
@@ -70,3 +89,18 @@ data class ForStmt(val name: String, val iterable: Expr, val body: Block, overri
 
 data class BreakStmt(override val pos: Pos) : Stmt
 data class ContinueStmt(override val pos: Pos) : Stmt
+
+/**
+ * `fn name(a: Int): Int { ... }` or `fn name(a: Int): Int = expr`.
+ * Block bodies need `return`; expression bodies return their value.
+ */
+data class FnDecl(
+    val name: String,
+    val params: List<Param>,
+    val returnType: TypeRef?,
+    val body: Block,
+    val expressionBody: Boolean,
+    override val pos: Pos,
+) : Stmt
+
+data class ReturnStmt(val value: Expr?, override val pos: Pos) : Stmt

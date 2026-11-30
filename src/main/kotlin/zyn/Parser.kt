@@ -6,11 +6,21 @@ import zyn.TokenType.*
  * Turns tokens into an AST using recursive descent.
  *
  * Operator precedence, lowest to highest:
- *   ||   &&   == !=   < <= > >=   .. ..<   + -   * / %   unary - !   calls and .member
+ *   |>   ||   &&   == !=   < <= > >=   .. ..<   + -   * / %   unary - !   calls and .member
  */
 class Parser(private val tokens: List<Token>) {
     private var current = 0
+
+    /** What kind of code we're inside, so `break` and `return` can be checked. */
     private var loopDepth = 0
+    private var inFunction = false
+    private var inLambda = false
+
+    /**
+     * False while parsing an `if`/`while`/`for` header, where `{` starts the body,
+     * not a trailing lambda. Parentheses turn it back on: `if list.any({ it > 3 }) { ... }`
+     */
+    private var allowTrailingLambda = true
 
     fun parseProgram(): List<Stmt> {
         val statements = mutableListOf<Stmt>()
@@ -38,6 +48,8 @@ class Parser(private val tokens: List<Token>) {
     private fun statement(): Stmt = when {
         match(LET) -> letStatement(mutable = false)
         match(VAR) -> letStatement(mutable = true)
+        match(FN) -> function()
+        match(RETURN) -> returnStatement()
         match(WHILE) -> whileStatement()
         match(FOR) -> forStatement()
         check(BREAK) || check(CONTINUE) -> breakOrContinue()
@@ -56,9 +68,65 @@ class Parser(private val tokens: List<Token>) {
         return LetStmt(name.text, mutable, type, expression(), keyword.pos)
     }
 
+    private fun function(): Stmt {
+        val keyword = previous()
+        val name = consume(IDENTIFIER, "Expected a function name after 'fn'")
+        if (check(LT)) throw syntaxError("Generic functions are not supported yet (coming in M6)", peek().pos)
+        if (check(DOT)) throw syntaxError("Extension functions are not supported yet (coming in M7)", peek().pos)
+
+        consume(LPAREN, "Expected '(' after the function name")
+        val params = mutableListOf<Param>()
+        if (!check(RPAREN)) {
+            do {
+                if (check(RPAREN)) break // trailing comma
+                val paramName = consume(IDENTIFIER, "Expected a parameter name")
+                if (!check(COLON)) {
+                    throw syntaxError("Parameter '${paramName.text}' needs a type, like: ${paramName.text}: Int", peek().pos)
+                }
+                advance()
+                if (params.any { it.name == paramName.text }) {
+                    throw syntaxError("Duplicate parameter '${paramName.text}'", paramName.pos)
+                }
+                params += Param(paramName.text, typeRef(), paramName.pos)
+            } while (match(COMMA))
+        }
+        consume(RPAREN, "Expected ')' after the parameters")
+        val returnType = if (match(COLON)) typeRef() else null
+
+        val wasInFunction = inFunction
+        val wasInLambda = inLambda
+        val outerLoopDepth = loopDepth
+        inFunction = true
+        inLambda = false
+        loopDepth = 0
+        try {
+            if (match(EQ)) {
+                skipNewlines()
+                val expr = expression()
+                return FnDecl(name.text, params, returnType, Block(listOf(ExprStmt(expr, expr.pos)), expr.pos), true, keyword.pos)
+            }
+            if (!check(LBRACE)) throw syntaxError("Expected '{' or '=' to start the function body", peek().pos)
+            return FnDecl(name.text, params, returnType, block(), false, keyword.pos)
+        } finally {
+            inFunction = wasInFunction
+            inLambda = wasInLambda
+            loopDepth = outerLoopDepth
+        }
+    }
+
+    private fun returnStatement(): Stmt {
+        val keyword = previous()
+        if (inLambda) {
+            throw syntaxError("'return' can't be used in a lambda. The last expression is the lambda's value", keyword.pos)
+        }
+        if (!inFunction) throw syntaxError("'return' can only be used inside a function", keyword.pos)
+        val value = if (check(NEWLINE) || check(RBRACE) || check(EOF)) null else expression()
+        return ReturnStmt(value, keyword.pos)
+    }
+
     private fun whileStatement(): Stmt {
         val keyword = previous()
-        val condition = expression()
+        val condition = header { expression() }
         return WhileStmt(condition, loopBody(), keyword.pos)
     }
 
@@ -66,7 +134,7 @@ class Parser(private val tokens: List<Token>) {
         val keyword = previous()
         val name = consume(IDENTIFIER, "Expected a variable name after 'for'")
         consume(IN, "Expected 'in' after the loop variable, like: for ${name.text} in 0..10")
-        val iterable = expression()
+        val iterable = header { expression() }
         return ForStmt(name.text, iterable, loopBody(), keyword.pos)
     }
 
@@ -104,13 +172,11 @@ class Parser(private val tokens: List<Token>) {
 
     /** Syntax the lexer understands but the parser doesn't yet, mapped to the milestone that adds it. */
     private val notSupportedYet = mapOf(
-        LBRACE to "M3", PIPE to "M3", ARROW to "M3",
         LBRACKET to "M4",
         QUESTION_DOT to "M6", QUESTION_QUESTION to "M6", IS to "M6",
     )
 
     private val keywordMilestones = mapOf(
-        FN to "M3", RETURN to "M3",
         DATA to "M5", ENUM to "M5", MATCH to "M5",
         NULL to "M6",
         CLASS to "M7", INTERFACE to "M7", OPEN to "M7", OVERRIDE to "M7", THIS to "M7",
@@ -122,7 +188,14 @@ class Parser(private val tokens: List<Token>) {
 
     private fun block(): Block {
         val open = consume(LBRACE, "Expected '{'")
+        return Block(statementsUntilBrace(open), open.pos)
+    }
+
+    /** Parses statements up to and including the `}` matching [open]. */
+    private fun statementsUntilBrace(open: Token): List<Stmt> {
         val statements = mutableListOf<Stmt>()
+        val outerTrailing = allowTrailingLambda
+        allowTrailingLambda = true
         skipNewlines()
         while (!check(RBRACE)) {
             if (check(EOF)) throw syntaxError("This '{' is never closed", open.pos)
@@ -131,12 +204,30 @@ class Parser(private val tokens: List<Token>) {
             skipNewlines()
         }
         advance()
-        return Block(statements, open.pos)
+        allowTrailingLambda = outerTrailing
+        return statements
+    }
+
+    /** Parses an if/while/for header, where `{` means the body starts. */
+    private fun <T> header(parse: () -> T): T {
+        val outer = allowTrailingLambda
+        allowTrailingLambda = false
+        try { return parse() } finally { allowTrailingLambda = outer }
     }
 
     // ---- Types -----------------------------------------------------------
 
     private fun typeRef(): TypeRef {
+        if (check(LPAREN)) {
+            val open = advance()
+            val params = mutableListOf<TypeRef>()
+            if (!check(RPAREN)) {
+                do { params += typeRef() } while (match(COMMA))
+            }
+            consume(RPAREN, "Expected ')' after the parameter types")
+            consume(ARROW, "Expected '->' and a return type, like: (Int) -> Int")
+            return FunctionType(params, typeRef(), open.pos)
+        }
         val name = consume(IDENTIFIER, "Expected a type name")
         val args = mutableListOf<TypeRef>()
         if (match(LT)) {
@@ -144,12 +235,29 @@ class Parser(private val tokens: List<Token>) {
             consume(GT, "Expected '>' to close the type arguments")
         }
         val nullable = match(QUESTION)
-        return TypeRef(name.text, args, nullable, name.pos)
+        return NamedType(name.text, args, nullable, name.pos)
     }
 
     // ---- Expressions -----------------------------------------------------
 
-    private fun expression(): Expr = or()
+    private fun expression(): Expr = pipe()
+
+    /**
+     * `x |> f` becomes `f(x)`, and `x |> f(a, b)` becomes `f(x, a, b)`.
+     * The right side is parsed at call level, so `x |> f { ... }` and `x |> obj.method` work.
+     */
+    private fun pipe(): Expr {
+        var left = or()
+        while (check(PIPE)) {
+            val pipe = advance()
+            skipNewlines()
+            left = when (val right = unary()) {
+                is Call -> Call(right.callee, listOf(left) + right.args, pipe.pos)
+                else -> Call(right, listOf(left), pipe.pos)
+            }
+        }
+        return left
+    }
 
     private fun or() = binaryLeft(::and, OR_OR)
     private fun and() = binaryLeft(::equality, AND_AND)
@@ -196,6 +304,11 @@ class Parser(private val tokens: List<Token>) {
                     val name = consume(IDENTIFIER, "Expected a name after '.'")
                     Get(expr, name.text, name.pos)
                 }
+                // `f { ... }` calls f with a lambda
+                check(LBRACE) && allowTrailingLambda -> {
+                    val pos = peek().pos
+                    Call(expr, listOf(lambda()), pos)
+                }
                 else -> return expr
             }
         }
@@ -204,6 +317,8 @@ class Parser(private val tokens: List<Token>) {
     private fun finishCall(callee: Expr): Expr {
         val paren = advance()
         val args = mutableListOf<Expr>()
+        val outerTrailing = allowTrailingLambda
+        allowTrailingLambda = true
         if (!check(RPAREN)) {
             do {
                 if (check(RPAREN)) break // trailing comma
@@ -211,7 +326,51 @@ class Parser(private val tokens: List<Token>) {
             } while (match(COMMA))
         }
         consume(RPAREN, "Expected ')' after the arguments")
+        allowTrailingLambda = outerTrailing
+
+        // `f(x) { ... }` passes the lambda as the last argument
+        if (check(LBRACE) && allowTrailingLambda) args += lambda()
         return Call(callee, args, paren.pos)
+    }
+
+    private fun lambda(): Expr {
+        val open = consume(LBRACE, "Expected '{'")
+        val params = lambdaParams()
+
+        val wasInLambda = inLambda
+        val outerLoopDepth = loopDepth
+        inLambda = true
+        loopDepth = 0
+        try {
+            return Lambda(params, Block(statementsUntilBrace(open), open.pos), open.pos)
+        } finally {
+            inLambda = wasInLambda
+            loopDepth = outerLoopDepth
+        }
+    }
+
+    /**
+     * Looks for `a, b: Int ->` at the start of a lambda. If it isn't there, rewinds and returns
+     * null, meaning the lambda uses `it`.
+     */
+    private fun lambdaParams(): List<Param>? {
+        val start = current
+        try {
+            skipNewlines()
+            if (match(ARROW)) return emptyList()
+            val params = mutableListOf<Param>()
+            while (check(IDENTIFIER)) {
+                val name = advance()
+                val type = if (match(COLON)) typeRef() else null
+                params += Param(name.text, type, name.pos)
+                if (!match(COMMA)) break
+            }
+            if (params.isNotEmpty() && match(ARROW)) return params
+        } catch (_: ZynError) {
+            // Not a parameter list
+        }
+        current = start
+        return null
     }
 
     private fun primary(): Expr {
@@ -225,10 +384,16 @@ class Parser(private val tokens: List<Token>) {
             FALSE -> { advance(); BoolLit(false, token.pos) }
             IDENTIFIER -> { advance(); Variable(token.text, token.pos) }
             IF -> { advance(); ifExpression(token) }
+            LBRACE -> lambda()
             LPAREN -> {
                 advance()
+                val outerTrailing = allowTrailingLambda
+                allowTrailingLambda = true
+                skipNewlines()
                 val expr = expression()
+                skipNewlines()
                 consume(RPAREN, "Expected ')'")
+                allowTrailingLambda = outerTrailing
                 expr
             }
             else -> {
@@ -242,7 +407,7 @@ class Parser(private val tokens: List<Token>) {
     }
 
     private fun ifExpression(keyword: Token): Expr {
-        val condition = expression()
+        val condition = header { expression() }
         val thenBlock = block()
         if (!skipNewlinesBefore(ELSE)) return IfExpr(condition, thenBlock, null, keyword.pos)
 

@@ -13,15 +13,25 @@ object Zyn {
         output: (String) -> Unit = { print(it) },
         errors: (String) -> Unit = { System.err.println(it) },
     ): Int {
-        return try {
-            val tokens = Lexer(source).tokenize()
-            val program = Parser(tokens).parseProgram()
-            Interpreter(output).run(program)
-            0
-        } catch (e: ZynError) {
-            errors(formatError(e, source, file))
-            if (e.kind == "Runtime error") 70 else 65
-        }
+        var exitCode = 0
+        // Each Zyn call uses many JVM stack frames, so run on a thread with a large stack.
+        val thread = Thread(null, {
+            exitCode = try {
+                val tokens = Lexer(source).tokenize()
+                val program = Parser(tokens).parseProgram()
+                Interpreter(output).run(program)
+                0
+            } catch (e: ZynError) {
+                errors(formatError(e, source, file))
+                if (e.kind == "Runtime error") 70 else 65
+            } catch (e: StackOverflowError) {
+                errors("Runtime error: Stack overflow. Is there a recursion without an end?")
+                70
+            }
+        }, "zyn-main", 1L shl 30)
+        thread.start()
+        thread.join()
+        return exitCode
     }
 }
 

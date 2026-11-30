@@ -113,7 +113,7 @@ class InterpreterTest {
 
     @Test
     fun `unsupported syntax says when it is coming`() {
-        assertContains(runError("fn f() = 1"), "coming in M3")
+        assertContains(runError("let xs = [1, 2]"), "coming in M4")
     }
 
     @Test

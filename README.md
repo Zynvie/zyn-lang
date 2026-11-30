@@ -25,8 +25,8 @@ fn main() {
 
 ## Status
 
-Milestones 1 and 2 of 10 are done: numbers, math, `let`/`var`, `if`/`else`, `while`, `for` with ranges,
-`break`/`continue`, and strings with `{interpolation}`.
+Milestones 1 to 3 of 10 are done: numbers, math, `let`/`var`, `if`/`else`, `while`, `for` with ranges,
+`break`/`continue`, strings with `{interpolation}`, functions, lambdas, closures and pipes (`|>`).
 The interpreter is written in Kotlin.
 
 ## Build and run
@@ -35,7 +35,7 @@ You need Java 17 or newer.
 
 ```bash
 ./gradlew installDist
-build/install/zyn/bin/zyn run examples/m2-control-flow.zyn
+build/install/zyn/bin/zyn run examples/m3-functions.zyn
 ```
 
 Run the tests with `./gradlew test`.
