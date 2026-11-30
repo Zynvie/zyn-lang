@@ -98,6 +98,23 @@
 36. A function with `= expr` and no return type gets its type from the expression. A recursive one needs
     an explicit return type.
 
+### Classes (M7)
+
+37. `class Name(let x: Int, var y: Int, z: Int)`: `let`/`var` constructor parameters become properties.
+    Plain ones (`z`) are only visible in property initializers, `init { }` blocks and the superclass call.
+38. Classes are final unless declared `open class`. Methods can only be overridden if they are `open fn`.
+    Overriding always needs `override` (also for interface methods), and an `override fn` is itself open.
+39. One superclass, called with its constructor (`: Animal(name)`), plus any number of interfaces.
+    Interfaces contain only methods, with or without a default body.
+40. Objects are compared by identity. They print as `Dog(name=Rex, energy=10)` unless they define `toString()`.
+41. Inside a method, members can be used without `this.`. Local names come first, then members of `this`,
+    then top-level names.
+42. Extension functions: `fn String.shout()`, `fn List<T>.second<T>()`. They work as methods, in pipes
+    (`"hey" |> shout`) and as plain calls. Class members win over extensions; user extensions win over built-ins.
+43. `super.method()` calls the superclass's version.
+44. Classes can't be used as `match` patterns; use `is` in a match without a subject.
+45. Data types never change (use `copy`); classes can have `var` properties.
+
 ## 4. Execution model (decided)
 
 - **Stage 1:** tree-walking interpreter (runs the AST directly). Simple, and gets programs running fast.
@@ -117,7 +134,7 @@
 4. **M4: Collections.** ✅ Lists and maps, plus a few built-ins (`filter`, `map`, `count`).
 5. **M5: Data types.** ✅ `data`, enums with data, `match`.
 6. **M6: Type checker.** ✅ Static types with inference, null safety, generics.
-7. **M7: Classes.** Classes, interfaces, inheritance, extension functions.
+7. **M7: Classes.** ✅ Classes, interfaces, inheritance, extension functions.
 8. **M8: Errors.** `Result`, `try` propagation.
 9. **M9: Modules and tests.** `import`, `test` blocks, `zyn test`.
 10. **M10: Polish.** REPL, nice error messages, VS Code syntax highlighting.

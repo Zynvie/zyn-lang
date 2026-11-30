@@ -51,11 +51,18 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         match(LET) -> letStatement(mutable = false)
         match(VAR) -> letStatement(mutable = true)
         match(FN) -> function()
-        check(DATA) || check(ENUM) -> {
+        check(DATA) || check(ENUM) || check(CLASS) || check(INTERFACE) || (check(OPEN) && tokens[current + 1].type == CLASS) -> {
             val keyword = advance()
             if (blockDepth > 0) throw syntaxError("'${keyword.text}' types must be declared at the top level of a file", keyword.pos)
-            if (keyword.type == DATA) dataDeclaration() else enumDeclaration()
+            when (keyword.type) {
+                DATA -> dataDeclaration()
+                ENUM -> enumDeclaration()
+                OPEN -> { advance(); classDeclaration(keyword, isOpen = true, isInterface = false) }
+                CLASS -> classDeclaration(keyword, isOpen = false, isInterface = false)
+                else -> classDeclaration(keyword, isOpen = false, isInterface = true)
+            }
         }
+        check(OPEN) || check(OVERRIDE) -> throw syntaxError("'${peek().text}' can only be used inside a class", peek().pos)
         match(RETURN) -> returnStatement()
         match(WHILE) -> whileStatement()
         match(FOR) -> forStatement()
@@ -76,12 +83,15 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         return LetStmt(name.text, mutable, type, expression(), keyword.pos)
     }
 
-    private fun function(): FnDecl {
+    private fun function(
+        isOpen: Boolean = false,
+        isOverride: Boolean = false,
+        allowAbstract: Boolean = false,
+        inClass: Boolean = false,
+    ): FnDecl {
         val keyword = previous()
         val receiver = receiverType()
-        if (receiver != null && !signatures) {
-            throw syntaxError("Extension functions are not supported yet (coming in M7)", receiver.pos)
-        }
+        if (receiver != null && inClass) throw syntaxError("Extension functions can't be declared inside a class", receiver.pos)
         val name = consume(IDENTIFIER, "Expected a function name after 'fn'")
         val typeParams = typeParams()
 
@@ -90,6 +100,11 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         val returnType = if (match(COLON)) typeRef() else null
         if (signatures) {
             return FnDecl(name.text, params, returnType, Block(emptyList(), keyword.pos), false, keyword.pos, typeParams, receiver)
+        }
+        if (allowAbstract && !check(EQ) && !check(LBRACE)) {
+            if (returnType == null) throw syntaxError("A method without a body needs a return type, like: fn ${name.text}(): Unit", peek().pos)
+            return FnDecl(name.text, params, returnType, Block(emptyList(), keyword.pos), false, keyword.pos, typeParams, null,
+                isOpen = true, isAbstract = true)
         }
 
         val wasInFunction = inFunction
@@ -103,10 +118,10 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
                 skipNewlines()
                 val expr = expression()
                 val body = Block(listOf(ExprStmt(expr, expr.pos)), expr.pos)
-                return FnDecl(name.text, params, returnType, body, true, keyword.pos, typeParams)
+                return FnDecl(name.text, params, returnType, body, true, keyword.pos, typeParams, receiver, isOpen, isOverride)
             }
             if (!check(LBRACE)) throw syntaxError("Expected '{' or '=' to start the function body", peek().pos)
-            return FnDecl(name.text, params, returnType, block(), false, keyword.pos, typeParams)
+            return FnDecl(name.text, params, returnType, block(), false, keyword.pos, typeParams, receiver, isOpen, isOverride)
         } finally {
             inFunction = wasInFunction
             inLambda = wasInLambda
@@ -153,8 +168,11 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         return result
     }
 
-    /** Parses `name: Type = default, ...)` after an opening '('. Used by fn and data. */
-    private fun parameterList(what: String): List<Param> {
+    /**
+     * Parses `name: Type = default, ...)` after an opening '('. Used by fn and data.
+     * With [stopAfterOne], parses a single parameter and doesn't consume the ')'.
+     */
+    private fun parameterList(what: String, stopAfterOne: Boolean = false): List<Param> {
         val params = mutableListOf<Param>()
         if (!check(RPAREN)) {
             do {
@@ -170,6 +188,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
                 val type = typeRef()
                 val default = if (match(EQ)) expression() else null
                 params += Param(name.text, type, name.pos, default, vararg)
+                if (stopAfterOne) return params
             } while (match(COMMA))
         }
         consume(RPAREN, "Expected ')' after the ${what}s")
@@ -183,7 +202,9 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         val typeParams = typeParams()
         consume(LPAREN, "Expected '(' and the fields, like: data ${name.text}(x: Int)")
         val fields = parameterList("field")
-        if (check(LBRACE)) throw syntaxError("Data types can't have a body yet. Methods arrive with extension functions in M7", peek().pos)
+        if (check(LBRACE)) {
+            throw syntaxError("Data types can't have a body. Add methods with extension functions: fn ${name.text}.describe(): String = ...", peek().pos)
+        }
         return DataDecl(name.text, fields, keyword.pos, typeParams)
     }
 
@@ -208,6 +229,84 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         advance()
         if (variants.isEmpty()) throw syntaxError("An enum needs at least one variant", open.pos)
         return EnumDecl(name.text, variants, keyword.pos, typeParams)
+    }
+
+    // ---- Classes -----------------------------------------------------------
+
+    private fun classDeclaration(keyword: Token, isOpen: Boolean, isInterface: Boolean): Stmt {
+        val what = if (isInterface) "interface" else "class"
+        val name = consume(IDENTIFIER, "Expected a name after '$what'")
+        val typeParams = typeParams()
+
+        val params = mutableListOf<ClassParam>()
+        if (check(LPAREN)) {
+            if (isInterface) throw syntaxError("Interfaces don't have constructors", peek().pos)
+            advance()
+            while (!check(RPAREN)) {
+                val property = check(LET) || check(VAR)
+                val mutable = check(VAR)
+                if (property) advance()
+                val p = parameterList("parameter", stopAfterOne = true).single()
+                if (params.any { it.param.name == p.name }) throw syntaxError("Duplicate parameter '${p.name}'", p.pos)
+                params += ClassParam(p, property, mutable)
+                if (!match(COMMA)) break
+            }
+            consume(RPAREN, "Expected ')' after the constructor parameters")
+        }
+
+        val supers = mutableListOf<SuperRef>()
+        if (match(COLON)) {
+            do {
+                val type = typeRef()
+                if (type !is NamedType) throw syntaxError("Expected a class or interface name", type.pos)
+                if (check(LPAREN)) {
+                    // `{` after the arguments starts the class body, not a trailing lambda
+                    val call = header { finishCall(Variable(type.name, type.pos)) } as Call
+                    supers += SuperRef(type, call.args, call.named, type.pos)
+                } else {
+                    supers += SuperRef(type, null, emptyList(), type.pos)
+                }
+            } while (match(COMMA))
+        }
+
+        val members = mutableListOf<Stmt>()
+        if (check(LBRACE)) {
+            val open = advance()
+            skipNewlines()
+            while (!check(RBRACE)) {
+                if (check(EOF)) throw syntaxError("This '{' is never closed", open.pos)
+                members += classMember(isInterface)
+                if (!check(RBRACE)) endOfStatement()
+                skipNewlines()
+            }
+            advance()
+        }
+        return ClassDecl(name.text, typeParams, params, supers, members, isOpen, isInterface, keyword.pos)
+    }
+
+    private fun classMember(isInterface: Boolean): Stmt {
+        val token = peek()
+        val isOpen = match(OPEN)
+        val isOverride = !isOpen && match(OVERRIDE)
+        return when {
+            match(FN) -> withFunctionContext { function(isOpen, isOverride, allowAbstract = isInterface, inClass = true) }
+            isOpen || isOverride -> throw syntaxError("Expected 'fn' after '${token.text}'", peek().pos)
+            isInterface -> throw syntaxError("Interfaces can only contain methods (fn)", token.pos)
+            match(LET) -> letStatement(mutable = false)
+            match(VAR) -> letStatement(mutable = true)
+            check(IDENTIFIER) && token.text == "init" && tokens[current + 1].type == LBRACE -> {
+                advance()
+                InitBlock(withFunctionContext { block() }, token.pos)
+            }
+            else -> throw syntaxError("A class body can only contain properties (let, var), methods (fn) and init { } blocks", token.pos)
+        }
+    }
+
+    /** Class members are parsed like the inside of a function (for `return` checks). */
+    private fun <T> withFunctionContext(parse: () -> T): T {
+        val outerDepth = blockDepth
+        blockDepth = 1 // types can't be declared in a class body
+        try { return parse() } finally { blockDepth = outerDepth }
     }
 
     private fun returnStatement(): Stmt {
@@ -254,8 +353,8 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
             val op = advance()
             when (expr) {
                 is Variable, is Index -> {}
-                is Get -> throw syntaxError("Assigning to properties is not supported yet (coming in M7)", expr.pos)
-                else -> throw syntaxError("Only variables and items like list[0] can be assigned to", expr.pos)
+                is Get -> if (expr.safe) throw syntaxError("Can't assign through '?.'", expr.pos)
+                else -> throw syntaxError("Only variables, properties and items like list[0] can be assigned to", expr.pos)
             }
             return AssignStmt(expr, op, expression(), expr.pos)
         }
@@ -275,7 +374,6 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
     private val notSupportedYet = mapOf<TokenType, String>()
 
     private val keywordMilestones = mapOf(
-        CLASS to "M7", INTERFACE to "M7", OPEN to "M7", OVERRIDE to "M7", THIS to "M7",
         TRY to "M8",
         IMPORT to "M9", TEST to "M9",
     )
@@ -567,6 +665,12 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
             FALSE -> { advance(); BoolLit(false, token.pos) }
             IDENTIFIER -> { advance(); Variable(token.text, token.pos) }
             NULL -> { advance(); NullLit(token.pos) }
+            THIS -> { advance(); ThisExpr(token.pos) }
+            SUPER -> {
+                advance()
+                if (!check(DOT)) throw syntaxError("'super' must be followed by a method call, like super.speak()", peek().pos)
+                SuperExpr(token.pos)
+            }
             IF -> { advance(); ifExpression(token) }
             MATCH -> { advance(); matchExpression(token) }
             LBRACE -> lambda()
