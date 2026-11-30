@@ -1,0 +1,54 @@
+// Milestone 9: a project split into modules, with tests.
+// Try it:  zyn run examples/m9-project/main.zyn
+//          zyn test examples/m9-project/main.zyn
+//
+// Imports are found from this file's folder:
+//   import library.books   loads library/books.zyn
+
+import library.books.{Book, Genre, catalog}
+import library.search
+
+fn main() {
+    println("The library has {catalog.size} books")
+
+    for book in search.byGenre(catalog, Mystery) {
+        println("  mystery: {book.title} ({book.year})")
+    }
+
+    match search.findByTitle(catalog, "Dune") {
+        Ok(book) -> println("Found {book.title} by {book.author}")
+        Err(message) -> println(message)
+    }
+    match search.findByTitle(catalog, "Twilight") {
+        Ok(book) -> println("Found {book.title}")
+        Err(message) -> println(message)
+    }
+
+    let oldest = catalog.minBy { it.year }
+    println("Oldest: {oldest.title}, {oldest.year}")
+    println("Authors: {search.authors(catalog).joinToString(", ")}")
+}
+
+test "byGenre finds every mystery" {
+    let mysteries = search.byGenre(catalog, Mystery)
+    assertEq(mysteries.size, 2)
+    assert(mysteries.all { it.genre == Mystery })
+}
+
+test "findByTitle ignores case" {
+    let result = search.findByTitle(catalog, "dune")
+    assert(result is Ok, "dune should be found")
+}
+
+test "findByTitle explains what's missing" {
+    assertEq(search.findByTitle(catalog, "Nope").errorOrNull(), "No book called 'Nope'")
+}
+
+test "authors are sorted and unique" {
+    let authors = search.authors([
+        Book("A", "Zed", 2000, Poetry),
+        Book("B", "Amy", 2001, Poetry),
+        Book("C", "Zed", 2002, Poetry),
+    ])
+    assertEq(authors, ["Amy", "Zed"])
+}

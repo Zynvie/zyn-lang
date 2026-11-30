@@ -28,6 +28,9 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         val statements = mutableListOf<Stmt>()
         skipNewlines()
         while (!check(EOF)) {
+            if (check(IMPORT) && statements.any { it !is ImportStmt }) {
+                throw syntaxError("Imports must come at the top of the file", peek().pos)
+            }
             statements += statement()
             endOfStatement()
             skipNewlines()
@@ -51,6 +54,8 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         match(LET) -> letStatement(mutable = false)
         match(VAR) -> letStatement(mutable = true)
         match(FN) -> function()
+        check(IMPORT) -> importStatement()
+        check(TEST) -> testDeclaration()
         check(DATA) || check(ENUM) || check(CLASS) || check(INTERFACE) || (check(OPEN) && tokens[current + 1].type == CLASS) -> {
             val keyword = advance()
             if (blockDepth > 0) throw syntaxError("'${keyword.text}' types must be declared at the top level of a file", keyword.pos)
@@ -309,6 +314,38 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         try { return parse() } finally { blockDepth = outerDepth }
     }
 
+    private fun importStatement(): Stmt {
+        val keyword = advance()
+        if (blockDepth > 0) throw syntaxError("Imports must be at the top level of a file", keyword.pos)
+        val path = mutableListOf(consume(IDENTIFIER, "Expected a module name after 'import'").text)
+        var names: MutableList<Pair<String, Pos>>? = null
+        while (match(DOT)) {
+            if (match(LBRACE)) {
+                names = mutableListOf()
+                do {
+                    if (check(RBRACE)) break
+                    val name = consume(IDENTIFIER, "Expected a name to import")
+                    names += name.text to name.pos
+                } while (match(COMMA))
+                consume(RBRACE, "Expected '}' after the imported names")
+                if (names.isEmpty()) throw syntaxError("Name at least one thing to import inside { }", keyword.pos)
+                break
+            }
+            path += consume(IDENTIFIER, "Expected a module name after '.'").text
+        }
+        return ImportStmt(path, names, keyword.pos)
+    }
+
+    private fun testDeclaration(): Stmt {
+        val keyword = advance()
+        if (blockDepth > 0) throw syntaxError("Tests must be at the top level of a file", keyword.pos)
+        val nameToken = consume(STRING, "Expected the test's name as a string, like: test \"adds numbers\" { ... }")
+        val name = (stringLiteral(nameToken) as? StringLit)?.value
+            ?: throw syntaxError("A test's name can't contain {interpolation}", nameToken.pos)
+        if (!check(LBRACE)) throw syntaxError("Expected '{' to start the test", peek().pos)
+        return TestDecl(name, block(), keyword.pos)
+    }
+
     private fun returnStatement(): Stmt {
         val keyword = previous()
         if (inLambda) {
@@ -373,9 +410,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
     /** Syntax the lexer understands but the parser doesn't yet, mapped to the milestone that adds it. */
     private val notSupportedYet = mapOf<TokenType, String>()
 
-    private val keywordMilestones = mapOf(
-        IMPORT to "M9", TEST to "M9",
-    )
+    private val keywordMilestones = mapOf<TokenType, String>()
 
     // ---- Blocks ----------------------------------------------------------
 
@@ -860,7 +895,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         val exprParts = parts.map { part ->
             when (part) {
                 is TextPart -> part.text
-                is CodePart -> Parser(Lexer(part.source, part.pos.line, part.pos.col).tokenize()).parseInterpolation()
+                is CodePart -> Parser(Lexer(part.source, part.pos.line, part.pos.col, part.pos.file).tokenize()).parseInterpolation()
             }
         }
         return StringTemplate(exprParts, token.pos)

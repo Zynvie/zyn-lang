@@ -262,6 +262,9 @@ class Stdlib(private val interp: Interpreter) {
         method("toMutableList", *seq, "String") { r, _, _ -> ZynList(items(r).toMutableList(), mutable = true) }
     }
 
+    /** Strings are shown in quotes in assertion messages, so "1" and 1 look different. */
+    private fun show(v: Any): String = if (v is String) "\"$v\"" else stringify(v)
+
     private fun nonNegative(v: Any, name: String, pos: Pos): Int {
         val n = int(v, name, pos)
         if (n < 0) throw runtimeError("'$name' needs a count of 0 or more, but got $n", pos)
@@ -401,6 +404,14 @@ class Stdlib(private val interp: Interpreter) {
 
     private fun globals() {
         function("panic", 1..1) { a, p -> throw ZynError("Panic", stringify(a[0]), p) }
+        function("assert", 1..2) { a, p ->
+            if (a[0] != true) throw ZynError("Assertion failed", if (a.size > 1) stringify(a[1]) else "the condition was false", p)
+        }
+        function("assertEq", 2..2) { a, p ->
+            if (!interp.valuesEqual(a[0], a[1])) {
+                throw ZynError("Assertion failed", "expected ${show(a[1])}, but got ${show(a[0])}", p)
+            }
+        }
         function("listOf", 0..Int.MAX_VALUE) { a, _ -> readOnlyList(a) }
         function("mutableListOf", 0..Int.MAX_VALUE) { a, _ -> ZynList(a.toMutableList(), mutable = true) }
         function("mutableMapOf", 0..0) { _, _ -> ZynMap(LinkedHashMap(), mutable = true) }

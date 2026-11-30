@@ -19,8 +19,14 @@ fun runtimeError(message: String, pos: Pos) = ZynError("Runtime error", message,
  *     3 | x = 5
  *       | ^
  */
-fun formatError(error: ZynError, source: String, file: String): String {
+fun formatError(error: ZynError, source: String, file: String): String =
+    formatError(error, mapOf(file to source), file)
+
+/** Formats an error from any of several files. [sources] maps file names to their text. */
+fun formatError(error: ZynError, sources: Map<String, String>, mainFile: String): String {
     val pos = error.pos ?: return "${error.kind}: ${error.message}"
+    val file = pos.file.ifEmpty { mainFile }
+    val source = sources[file] ?: sources[mainFile] ?: ""
     val lines = source.lines()
     val lineText = lines.getOrNull(pos.line - 1) ?: ""
     val gutter = " ".repeat(pos.line.toString().length)

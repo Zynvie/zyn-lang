@@ -15,23 +15,26 @@ class Lexer(
     private val source: String,
     firstLine: Int = 1,
     firstCol: Int = 1, // lets string interpolations report positions in the enclosing file
+    private val file: String = "",
 ) {
+    private fun at(line: Int, col: Int) = Pos(line, col, file)
+
     private val tokens = mutableListOf<Token>()
     private var start = 0
     private var current = 0
     private var line = firstLine
     private var lineStart = -(firstCol - 1)
-    private var startPos = Pos(1, 1)
+    private var startPos = at(1, 1)
     /** Open brackets. Newlines are ignored when the innermost one is ( or [. */
     private val brackets = ArrayDeque<Char>()
 
     fun tokenize(): List<Token> {
         while (!atEnd()) {
             start = current
-            startPos = Pos(line, current - lineStart + 1)
+            startPos = at(line, current - lineStart + 1)
             scanToken()
         }
-        startPos = Pos(line, current - lineStart + 1)
+        startPos = at(line, current - lineStart + 1)
         if (tokens.isNotEmpty() && tokens.last().type != NEWLINE) {
             tokens += Token(NEWLINE, "\n", null, startPos)
         }
@@ -189,9 +192,9 @@ class Lexer(
                     raw.append('\\').append(advance())
                 }
                 c == '{' -> {
-                    val bracePos = Pos(line, current - lineStart + 1)
+                    val bracePos = at(line, current - lineStart + 1)
                     advance()
-                    val codePos = Pos(line, current - lineStart + 1)
+                    val codePos = at(line, current - lineStart + 1)
                     val codeStart = current
                     skipInterpolation(bracePos)
                     val code = source.substring(codeStart, current)

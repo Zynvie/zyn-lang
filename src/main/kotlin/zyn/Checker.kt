@@ -96,12 +96,16 @@ class EnumTypeSym(val info: EnumInfo) : Sym()
 class AmbiguousSym(val name: String, val owners: List<String>) : Sym()
 class BuiltinSym(val sigs: List<Sig>) : Sym()
 
+/** `import geometry`: the module itself, used as geometry.distance(...). */
+class ModuleSym(val name: String, val scope: Scope) : Sym()
+
 class Scope(val parent: Scope?) {
     val symbols = mutableMapOf<String, Sym>()
     val types = mutableMapOf<String, Any>() // DataInfo or EnumInfo
     val typeParams = mutableSetOf<String>()
     val pendingFunctions = mutableListOf<FnSym>()
     val pendingClasses = mutableListOf<ClassInfo>()
+    val pendingTests = mutableListOf<TestDecl>()
 
     /** Inside a method or extension function: the type of `this`, whose members can be used by name. */
     var thisType: Type? = null
@@ -125,7 +129,7 @@ private sealed class Resolved
 private class SymRef(val sym: Sym) : Resolved()
 private class MemberRef(val thisType: Type, val name: String) : Resolved()
 
-class Checker {
+class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private val u = Unifier()
     private var errors = mutableListOf<ZynError>()
     private val builtins = Scope(null)
@@ -137,11 +141,15 @@ class Checker {
     private val divergingThen = HashSet<IfExpr>()
 
     /** Checks a program. Returns the errors found, sorted by position. */
+    private var preludeScope = Scope(builtins)
+    private val moduleScopes = mutableMapOf<String, Scope>()
+    private val modulesBeingChecked = mutableListOf<String>()
+
     fun check(program: List<Stmt>, prelude: List<Stmt> = emptyList()): List<ZynError> {
         u.supertypes = ::supertypesOf
         loadBuiltins()
         // The prelude (Result, toInt, ...) gets its own scope between the built-ins and the program
-        val preludeScope = Scope(builtins)
+        preludeScope = Scope(builtins)
         scope = preludeScope
         checkStatements(prelude, expected = null, used = false)
         scope = Scope(preludeScope)
@@ -303,6 +311,7 @@ class Checker {
             // Function and class bodies are checked last, so they can use everything declared around them.
             for (fn in base.pendingFunctions) checkFunctionBody(fn)
             for (info in base.pendingClasses) checkClass(info)
+            for (test in base.pendingTests) checkBlock(test.body, null, used = false)
         } finally {
             scope = base
         }
@@ -318,6 +327,9 @@ class Checker {
 
     /** Defines the types and functions declared in a block, so they can be used before their line. */
     private fun hoist(statements: List<Stmt>) {
+        for (stmt in statements) if (stmt is ImportStmt) importModule(stmt)
+        scope.pendingTests += statements.filterIsInstance<TestDecl>()
+
         val dataDecls = statements.filterIsInstance<DataDecl>()
         val enumDecls = statements.filterIsInstance<EnumDecl>()
         val infos = mutableListOf<Pair<Stmt, Any>>()
@@ -356,6 +368,69 @@ class Checker {
         }
         for (info in classes) defineClass(info)
         checkInheritanceCycles(classes)
+    }
+
+    // ---- Modules -------------------------------------------------------------
+
+    /** Checks an imported file (once) and brings the names asked for into the current scope. */
+    private fun importModule(stmt: ImportStmt) {
+        val module = try {
+            loader.load(stmt.path, stmt.pos)
+        } catch (e: ZynError) {
+            errors += e
+            return
+        }
+        val moduleScope = moduleScopes[module.file] ?: run {
+            if (module.file in modulesBeingChecked) {
+                val cycle = (modulesBeingChecked.dropWhile { it != module.file } + module.file).joinToString(" -> ")
+                error("These files import each other in a circle: $cycle", stmt.pos)
+                return
+            }
+            modulesBeingChecked += module.file
+            val s = Scope(preludeScope)
+            val savedFns = fnStack.toList()
+            fnStack.clear()
+            inScope(s) { checkStatements(module.program, null, used = false) }
+            fnStack.addAll(savedFns)
+            modulesBeingChecked.removeLast()
+            moduleScopes[module.file] = s
+            s
+        }
+
+        val names = stmt.names
+        if (names == null) {
+            defineSymbol(scope, stmt.path.last(), ModuleSym(module.name, moduleScope), stmt.pos)
+            return
+        }
+        for ((name, pos) in names) {
+            val type = moduleScope.types[name]
+            val sym = moduleScope.symbols[name]
+            if (type == null && sym == null) {
+                error("'${module.name}' has nothing named '$name'", pos)
+                continue
+            }
+            if (type != null) {
+                if (scope.types.containsKey(name)) error("The type '$name' is already defined", pos) else scope.types[name] = type
+            }
+            if (sym != null) defineSymbol(scope, name, sym, pos)
+            // Importing an enum brings its variants too, so they can be used without the enum's name
+            if (type is EnumInfo) {
+                for (v in type.variants) {
+                    val vSym = moduleScope.symbols[v.name] ?: continue
+                    when (val existing = scope.symbols[v.name]) {
+                        null -> scope.symbols[v.name] = vSym
+                        is AmbiguousSym -> scope.symbols[v.name] = AmbiguousSym(v.name, existing.owners + type.name)
+                        else -> scope.symbols[v.name] = AmbiguousSym(v.name, listOfNotNull(variantOwnerName(existing), type.name))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun variantOwnerName(sym: Sym): String? = when (sym) {
+        is UnitVariantSym -> sym.variant.enum.name
+        is ConstructorSym -> sym.variant?.enum?.name
+        else -> null
     }
 
     private fun registerType(name: String, pos: Pos, info: Any): Any? {
@@ -445,7 +520,7 @@ class Checker {
             is ExprStmt -> return norm(checkExpr(stmt.expr, null, used = false)) == Types.NOTHING
             is LetStmt -> checkLet(stmt)
             is AssignStmt -> checkAssign(stmt)
-            is FnDecl, is DataDecl, is EnumDecl, is ClassDecl -> {} // handled by hoist
+            is FnDecl, is DataDecl, is EnumDecl, is ClassDecl, is ImportStmt, is TestDecl -> {} // handled by hoist
             is InitBlock -> {} // checked with its class
             is ReturnStmt -> {
                 checkReturn(stmt)
@@ -1119,6 +1194,10 @@ class Checker {
             error("'${expr.name}' is an extension function. Call it: x.${expr.name}() or x |> ${expr.name}", expr.pos)
             ErrorType
         }
+        is ModuleSym -> {
+            error("'${expr.name}' is a module. Use what's in it, like ${expr.name}.something", expr.pos)
+            ErrorType
+        }
         is VarSym -> {
             sym.used = true
             sym.type
@@ -1477,10 +1556,17 @@ class Checker {
     }
 
     private fun getType(expr: Get): Type {
-        // Shape.Circle, Color.entries
+        // Shape.Circle, Color.entries, geometry.origin
         if (expr.obj is Variable) {
             val sym = scope.lookup(expr.obj.name)
             if (sym is EnumTypeSym) return enumMember(sym.info, expr.name, expr.pos)
+            if (sym is ModuleSym) {
+                val member = sym.scope.symbols[expr.name] ?: run {
+                    error("'${sym.name}' has nothing named '${expr.name}'", expr.pos)
+                    return ErrorType
+                }
+                return symbolType(member, Variable(expr.name, expr.pos))
+            }
         }
         val o = receiverType(checkExpr(expr.obj), expr.name, expr.safe, expr.pos) ?: return ErrorType
         val result = property(o, expr.name, expr.pos) ?: run {
@@ -1566,42 +1652,32 @@ class Checker {
 
     private fun callType(call: Call, expected: Type?): Type {
         val callee = call.callee
+        // geometry.distance(a, b): a function from a module
+        if (callee is Get && callee.obj is Variable) {
+            val moduleSym = scope.lookup(callee.obj.name) as? ModuleSym
+            if (moduleSym != null) {
+                val member = moduleSym.scope.symbols[callee.name] ?: run {
+                    error("'${moduleSym.name}' has nothing named '${callee.name}'", callee.pos)
+                    checkArgsLoosely(call)
+                    return ErrorType
+                }
+                callSymbol(member, Variable(callee.name, callee.pos), call)?.let { return it }
+                // A variable in the module that holds a function
+                val t = norm((member as VarSym).type)
+                if (t is FnType) return callFunctionValue(t, call, callee.name)
+                error("'${callee.name}' is a ${show(t)}, not a function", call.pos)
+                return ErrorType
+            }
+        }
         if (callee is Variable) {
             val resolved = resolve(callee.name)
             if (resolved is MemberRef) {
                 // A method of `this`, called by name: speak()
                 return methodCall(Get(ThisExpr(callee.pos), callee.name, callee.pos), call, implicitThis = resolved.thisType)
             }
-            when (val sym = (resolved as SymRef?)?.sym) {
-                null -> {
-                    error("Unknown function '${callee.name}'", callee.pos)
-                    checkArgsLoosely(call)
-                    return ErrorType
-                }
-                is InterfaceSym -> {
-                    error("'${callee.name}' is an interface, so it can't be created. Create a class that implements it", call.pos)
-                    checkArgsLoosely(call)
-                    return ErrorType
-                }
-                is ExtensionSym -> return callOverloads(callableSigs(callee.name), callee.name, null, call)
-                is FnSym -> return callSig(sigOf(sym), null, call)
-                is ConstructorSym -> return callSig(sym.sig, null, call)
-                is BuiltinSym -> return callOverloads(callableSigs(callee.name), callee.name, null, call)
-                is AmbiguousSym -> {
-                    checkArgsLoosely(call)
-                    return ambiguous(sym, callee.pos)
-                }
-                is UnitVariantSym -> {
-                    error("'${callee.name}' has no fields, so it isn't called with ( )", call.pos)
-                    return variantValueType(sym.variant)
-                }
-                is EnumTypeSym -> {
-                    error("'${callee.name}' is an enum type and can't be called. Use one of its variants", call.pos)
-                    return ErrorType
-                }
-                is VarSym -> {} // a variable holding a function: handled below
-            }
+            callSymbol((resolved as SymRef?)?.sym, callee, call)?.let { return it }
         }
+
         if (callee is Get) {
             if (callee.obj is Variable) {
                 val sym = scope.lookup(callee.obj.name)
@@ -1630,6 +1706,44 @@ class Checker {
                 ErrorType
             }
         }
+    }
+
+    /** Calls a named thing (fn, constructor, built-in, ...). Returns null for a variable holding a function. */
+    private fun callSymbol(sym: Sym?, callee: Variable, call: Call): Type? {
+        when (sym) {
+                null -> {
+                    error("Unknown function '${callee.name}'", callee.pos)
+                    checkArgsLoosely(call)
+                    return ErrorType
+                }
+                is InterfaceSym -> {
+                    error("'${callee.name}' is an interface, so it can't be created. Create a class that implements it", call.pos)
+                    checkArgsLoosely(call)
+                    return ErrorType
+                }
+                is ExtensionSym -> return callOverloads(callableSigs(callee.name), callee.name, null, call)
+                is FnSym -> return callSig(sigOf(sym), null, call)
+                is ConstructorSym -> return callSig(sym.sig, null, call)
+                is BuiltinSym -> return callOverloads(callableSigs(callee.name), callee.name, null, call)
+                is AmbiguousSym -> {
+                    checkArgsLoosely(call)
+                    return ambiguous(sym, callee.pos)
+                }
+                is UnitVariantSym -> {
+                    error("'${callee.name}' has no fields, so it isn't called with ( )", call.pos)
+                    return variantValueType(sym.variant)
+                }
+                is EnumTypeSym -> {
+                    error("'${callee.name}' is an enum type and can't be called. Use one of its variants", call.pos)
+                    return ErrorType
+                }
+                is ModuleSym -> {
+                    error("'${callee.name}' is a module and can't be called", call.pos)
+                    checkArgsLoosely(call)
+                    return ErrorType
+                }
+                is VarSym -> return null // a variable holding a function: handled by the caller
+            }
     }
 
     private fun describe(e: Expr) = when (e) {

@@ -9,34 +9,46 @@ import kotlin.system.exitProcess
 const val ZYN_VERSION = "0.1.0"
 private const val MAX_ERRORS = 10
 
+enum class Mode { RUN, TEST }
+
 object Zyn {
-    /** Runs Zyn source code. Returns 0 on success, or an exit code on error. */
+    /**
+     * Runs (or tests) Zyn source code. Returns 0 on success, or an exit code on error:
+     * 1 failed tests, 65 errors found before running, 70 errors while running, 71 a bug in Zyn.
+     * [loader] finds imported files; by default there are none.
+     */
     fun run(
         source: String,
         file: String = "<input>",
         output: (String) -> Unit = { print(it) },
         errors: (String) -> Unit = { System.err.println(it) },
+        mode: Mode = Mode.RUN,
+        loader: ModuleLoader = ModuleLoader(null),
     ): Int {
         var exitCode = 0
         // Each Zyn call uses many JVM stack frames, so run on a thread with a large stack.
         val thread = Thread(null, {
+            val sources = { mapOf(file to source) + loader.sources }
             exitCode = try {
-                val tokens = Lexer(source).tokenize()
-                val program = Parser(tokens).parseProgram()
+                val program = Parser(Lexer(source, file = file).tokenize()).parseProgram()
                 val prelude = preludeProgram()
-                val typeErrors = Checker().check(program, prelude)
-                if (typeErrors.isNotEmpty()) {
-                    val shown = typeErrors.take(MAX_ERRORS)
-                    errors(shown.joinToString("\n\n") { formatError(it, source, file) })
-                    if (typeErrors.size > MAX_ERRORS) errors("\n... and ${typeErrors.size - MAX_ERRORS} more errors")
-                    65
-                } else {
-                    Interpreter(output).run(program, prelude)
-                    0
+                val typeErrors = Checker(loader).check(program, prelude)
+                when {
+                    typeErrors.isNotEmpty() -> {
+                        val shown = typeErrors.take(MAX_ERRORS)
+                        errors(shown.joinToString("\n\n") { formatError(it, sources(), file) })
+                        if (typeErrors.size > MAX_ERRORS) errors("\n... and ${typeErrors.size - MAX_ERRORS} more errors")
+                        65
+                    }
+                    mode == Mode.TEST -> runTests(program, prelude, file, output, loader, sources)
+                    else -> {
+                        Interpreter(output, loader).run(program, prelude)
+                        0
+                    }
                 }
             } catch (e: ZynError) {
-                errors(formatError(e, source, file))
-                if (e.kind == "Runtime error" || e.kind == "Panic") 70 else 65
+                errors(formatError(e, sources(), file))
+                if (e.kind == "Runtime error" || e.kind == "Panic" || e.kind == "Assertion failed") 70 else 65
             } catch (e: StackOverflowError) {
                 errors("Runtime error: Stack overflow. Is there a recursion without an end?")
                 70
@@ -50,14 +62,44 @@ object Zyn {
         thread.join()
         return exitCode
     }
+
+    private fun runTests(
+        program: List<Stmt>,
+        prelude: List<Stmt>,
+        file: String,
+        output: (String) -> Unit,
+        loader: ModuleLoader,
+        sources: () -> Map<String, String>,
+    ): Int {
+        val results = Interpreter(output, loader).runTests(program, prelude)
+        if (results.isEmpty()) {
+            output("No tests in $file. Add some with: test \"name\" { ... }\n")
+            return 0
+        }
+        output("Running ${results.size} test${if (results.size == 1) "" else "s"} in $file\n")
+        for (r in results) {
+            if (r.error == null) {
+                output("  ✓ ${r.name}\n")
+            } else {
+                output("  ✗ ${r.name}\n")
+                output(formatError(r.error, sources(), file).prependIndent("      ") + "\n")
+            }
+        }
+        val failed = results.count { it.error != null }
+        output("\n${results.size - failed} passed, $failed failed\n")
+        return if (failed == 0) 0 else 1
+    }
 }
 
 private const val USAGE = """Zyn $ZYN_VERSION
 
 Usage:
-  zyn run <file.zyn>    Run a Zyn program
-  zyn <file.zyn>        Same as 'zyn run'
-  zyn --version         Show the version"""
+  zyn run <file.zyn>     Run a Zyn program
+  zyn <file.zyn>         Same as 'zyn run'
+  zyn test <file.zyn>    Run the program's test blocks
+  zyn --version          Show the version
+
+Imports are looked up next to the file you run: 'import utils.text' loads utils/text.zyn."""
 
 fun main(args: Array<String>) {
     // Always print UTF-8, whatever the system's default encoding is
@@ -66,19 +108,21 @@ fun main(args: Array<String>) {
     val code = when {
         args.isEmpty() || args[0] in setOf("-h", "--help", "help") -> { println(USAGE); 0 }
         args[0] in setOf("-v", "--version") -> { println("zyn $ZYN_VERSION"); 0 }
-        args[0] == "run" && args.size == 2 -> runFile(args[1])
-        args.size == 1 && args[0].endsWith(".zyn") -> runFile(args[0])
+        args[0] == "run" && args.size == 2 -> runFile(args[1], Mode.RUN)
+        args[0] == "test" && args.size == 2 -> runFile(args[1], Mode.TEST)
+        args.size == 1 && args[0].endsWith(".zyn") -> runFile(args[0], Mode.RUN)
         else -> { System.err.println(USAGE); 64 }
     }
     System.out.flush()
     exitProcess(code)
 }
 
-private fun runFile(path: String): Int {
+private fun runFile(path: String, mode: Mode): Int {
     val file = File(path)
     if (!file.isFile) {
         System.err.println("Error: file not found: $path")
         return 66
     }
-    return Zyn.run(file.readText(Charsets.UTF_8), file.name)
+    val loader = ModuleLoader(file.absoluteFile.parentFile)
+    return Zyn.run(file.readText(Charsets.UTF_8), file.name, mode = mode, loader = loader)
 }

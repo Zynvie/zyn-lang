@@ -126,6 +126,27 @@
 49. Result helpers: `getOrElse`, `getOrNull`, `errorOrNull`, `isOk`, `isErr`, `map`, `mapErr`, `andThen`, `unwrap`.
 50. `panic(message)` stops the program with an error. It's for bugs, not for expected failures (use Result).
 
+### Changes to the tour since it was written
+
+- `text.toInt()?` became `try text.toInt()` (decision 7).
+- `version += 1` was removed from the top level, because a file with `fn main()` may only declare things there.
+- `Animal`'s `open fn speak()` became `override fn speak()`, because it implements `Speaker.speak` (decision 38).
+
+### Modules and tests (M9)
+
+51. `import geometry.{Point, distance}` brings names in; `import geometry` brings the module, used as
+    `geometry.distance(...)`. Types can only be imported by name (`{Point}`).
+52. Module paths start at the project folder (the folder of the file being run): `import library.books`
+    loads `library/books.zyn`, whichever file the import is in.
+53. Imports come first in a file. Everything at a module's top level can be imported.
+54. Importing an enum brings its variants too. Each module runs once, the first time it's imported.
+    Files that import each other in a circle are an error.
+55. `test "name" { ... }` blocks are checked but skipped by `zyn run`. `zyn test file.zyn` runs the file's
+    declarations and `let`s (not its loose code or `main`), then each test on its own: a failing or crashing
+    test doesn't stop the others. The exit code is 1 if any test failed.
+56. `assert(condition)`, `assert(condition, message)` and `assertEq(actual, expected)` work in tests and in
+    normal code.
+
 ## 4. Execution model (decided)
 
 - **Stage 1:** tree-walking interpreter (runs the AST directly). Simple, and gets programs running fast.
@@ -147,5 +168,5 @@
 6. **M6: Type checker.** ✅ Static types with inference, null safety, generics.
 7. **M7: Classes.** ✅ Classes, interfaces, inheritance, extension functions.
 8. **M8: Errors.** ✅ `Result`, `try` propagation.
-9. **M9: Modules and tests.** `import`, `test` blocks, `zyn test`.
+9. **M9: Modules and tests.** ✅ `import`, `test` blocks, `zyn test`.
 10. **M10: Polish.** REPL, nice error messages, VS Code syntax highlighting.

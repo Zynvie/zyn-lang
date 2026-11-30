@@ -112,8 +112,8 @@ class InterpreterTest {
     }
 
     @Test
-    fun `unsupported syntax says when it is coming`() {
-        assertContains(runError("import math"), "coming in M9")
+    fun `importing a missing module`() {
+        assertContains(runError("import math"), "Can't find the module 'math'. Looked for math.zyn")
     }
 
     @Test

@@ -224,3 +224,12 @@ data class SuperRef(val type: NamedType, val args: List<Expr>?, val named: List<
 
 /** `init { ... }` in a class body: runs when an object is created. */
 data class InitBlock(val body: Block, override val pos: Pos) : Stmt
+
+/**
+ * `import geometry` (use it as geometry.distance(...)) or `import geometry.{Point, distance}`.
+ * [path] `utils.text` means the file utils/text.zyn. [names] is null for the first form.
+ */
+data class ImportStmt(val path: List<String>, val names: List<Pair<String, Pos>>?, override val pos: Pos) : Stmt
+
+/** `test "name" { ... }`: runs with `zyn test`, skipped by `zyn run`. */
+data class TestDecl(val name: String, val body: Block, override val pos: Pos) : Stmt
