@@ -32,3 +32,9 @@ Put `HelloZyn.jar` in the server's `plugins` folder and start the server. Then:
 - the console shows `Hello from Zyn! Running on ...` and, once the world is loaded, `The server is ready (STARTUP)`
 - players who join get a golden welcome message
 - `/hello` (or `hello` in the console) answers with how long the server has been up
+
+## Tested
+
+On a Paper 1.21.11 server (build 132): the plugin loads and enables, logs when the server is ready, answers
+`hello` and `hello Zyn fans` in the console with the scheduler's running count, and says goodbye on `stop`.
+The join greeting needs a player, so it hasn't been tried on that server yet.
