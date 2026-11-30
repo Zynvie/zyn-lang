@@ -46,19 +46,10 @@ _Noreturn void zyn_stack_overflow(int line) {
     zyn_error("Runtime error", "Stack overflow. Is there a recursion without an end?", line);
 }
 
-void* zyn_alloc(size_t size) {
-    void* p = malloc(size);
-    if (p == NULL) {
-        fprintf(stderr, "Runtime error: out of memory\n");
-        exit(70);
-    }
-    return p;
-}
-
 /* ---- Strings ---- */
 
 ZynString* zyn_string(const char* bytes, int64_t len) {
-    ZynString* s = zyn_alloc(sizeof(ZynString) + (size_t)len + 1);
+    ZynString* s = zyn_alloc_atomic(sizeof(ZynString) + (size_t)len + 1);
     s->len = len;
     memcpy(s->data, bytes, (size_t)len);
     s->data[len] = '\0';
@@ -71,7 +62,7 @@ ZynString* zyn_lit(ZynString** cache, const char* bytes, int64_t len) {
 }
 
 ZynString* zyn_concat(ZynString* a, ZynString* b) {
-    ZynString* s = zyn_alloc(sizeof(ZynString) + (size_t)(a->len + b->len) + 1);
+    ZynString* s = zyn_alloc_atomic(sizeof(ZynString) + (size_t)(a->len + b->len) + 1);
     s->len = a->len + b->len;
     memcpy(s->data, a->data, (size_t)a->len);
     memcpy(s->data + a->len, b->data, (size_t)b->len);
@@ -192,15 +183,15 @@ ZynString* zyn_str_unit(void) {
 void zyn_sb_init(ZynBuilder* sb) {
     sb->cap = 64;
     sb->len = 0;
-    sb->buf = zyn_alloc((size_t)sb->cap);
+    sb->buf = zyn_alloc_atomic((size_t)sb->cap);
 }
 
 void zyn_sb_add_bytes(ZynBuilder* sb, const char* bytes, int64_t len) {
     if (sb->len + len > sb->cap) {
         while (sb->len + len > sb->cap) sb->cap *= 2;
-        char* bigger = zyn_alloc((size_t)sb->cap);
+        char* bigger = zyn_alloc_atomic((size_t)sb->cap);
         memcpy(bigger, sb->buf, (size_t)sb->len);
-        free(sb->buf);
+        zyn_free(sb->buf);
         sb->buf = bigger;
     }
     memcpy(sb->buf + sb->len, bytes, (size_t)len);
@@ -213,7 +204,7 @@ void zyn_sb_add(ZynBuilder* sb, ZynString* s) {
 
 ZynString* zyn_sb_done(ZynBuilder* sb) {
     ZynString* s = zyn_string(sb->buf, sb->len);
-    free(sb->buf);
+    zyn_free(sb->buf);
     return s;
 }
 
@@ -239,12 +230,14 @@ static void (*program_run)(void);
 #ifdef _WIN32
 static DWORD WINAPI run_thread(LPVOID unused) {
     (void)unused;
+    zyn_gc_set_stack_base(__builtin_frame_address(0));
     program_run();
     return 0;
 }
 #else
 static void* run_thread(void* unused) {
     (void)unused;
+    zyn_gc_set_stack_base(__builtin_frame_address(0));
     program_run();
     return NULL;
 }
@@ -258,6 +251,7 @@ int zyn_start(void (*run)(void)) {
     SetConsoleOutputCP(CP_UTF8);
     HANDLE thread = CreateThread(NULL, stack, run_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (thread == NULL) {
+        zyn_gc_set_stack_base(__builtin_frame_address(0));
         run();
     } else {
         WaitForSingleObject(thread, INFINITE);
@@ -269,6 +263,7 @@ int zyn_start(void (*run)(void)) {
     pthread_attr_setstacksize(&attr, stack);
     pthread_t thread;
     if (pthread_create(&thread, &attr, run_thread, NULL) != 0) {
+        zyn_gc_set_stack_base(__builtin_frame_address(0));
         run();
     } else {
         pthread_join(thread, NULL);
@@ -300,7 +295,7 @@ static void run_tests(void) {
             test_jump = &jump;
             tests_fns[i]();
         } else {
-            failures[i] = zyn_alloc(strlen(test_error) + 1);
+            failures[i] = zyn_alloc_atomic(strlen(test_error) + 1);
             strcpy(failures[i], test_error);
         }
         test_jump = NULL;

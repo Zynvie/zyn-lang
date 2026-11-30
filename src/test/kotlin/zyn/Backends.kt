@@ -11,6 +11,8 @@ import kotlin.test.assertEquals
  * compilers share its parser and type checker. Error messages aren't compared: compiled programs only
  * know an error's line, not its column.
  *
+ * Native programs run with their garbage collector collecting very often, to test it too.
+ *
  * ZYN_TEST_COMPILERS=0 skips the compilers; ZYN_TEST_NATIVE=0 skips just the native one (it needs Zig).
  */
 object Backends {
@@ -41,7 +43,8 @@ object Backends {
             assertEquals(normalize(out.toString(), mode), normalize(cOut.toString(), mode), "Output differs ($backend)$context")
         }
         compare("JVM") { o, e -> runCompiled(source, file, o, e, loader, mode) }
-        if (native) compare("native") { o, e -> runNative(source, file, o, e, loader, mode) }
+        // Native programs collect garbage after every 16 KB here, so anything the collector frees too early shows up
+        if (native) compare("native") { o, e -> runNative(source, file, o, e, loader, mode, mapOf("ZYN_GC_THRESHOLD" to "16384")) }
         return code
     }
 

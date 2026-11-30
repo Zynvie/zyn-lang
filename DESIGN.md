@@ -293,7 +293,14 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   in the C code carry the file's number (`ZYN_FILE_LINES`), so errors name the right file.
 - `zyn test --native` builds an executable that runs the tests; errors in a test jump back to the test runner
   (setjmp/longjmp) instead of ending the program.
-- Memory is never freed yet: programs give it back when they exit. A garbage collector is its own milestone.
+- Memory is managed by a **conservative mark-and-sweep garbage collector** (`zyn_gc.c`). It treats every
+  word on the stack, in the program's globals (which the generated code registers) and inside objects as a
+  possible pointer, so the C code needs no bookkeeping. Small objects live in 256 KB chunks of same-sized
+  slots, big ones in regions of their own; a table from 256 KB segments to chunks makes "does this word point
+  into the heap?" quick, including pointers into the middle of an object. Strings and number arrays aren't
+  scanned. A collection happens after max(32 MB, the live heap) of new allocations, so the heap stays within
+  about twice what's live. `ZYN_GC_STATS=1` prints what it did; `ZYN_GC_THRESHOLD=<bytes>` collects more often
+  (the tests run every native program this way, to check that nothing in use is ever freed).
 - Native programs can't use Java libraries.
 
 ### Testing the compilers
@@ -316,7 +323,7 @@ the prelude's) can't be compiled yet, since types are told apart by name. The co
 | 4 | `data`, enums with data, `match` | ✅ C4 | ✅ N4 |
 | 5 | Classes, interfaces, inheritance, extension functions, generics | ✅ C5 | ✅ N5 |
 | 6 | `Result`/`try`, modules, tests: **the whole test suite passes on all three** | ✅ C6 | ✅ N6 |
-| 7 | Garbage collector | (the JVM has one) | N7 |
+| 7 | Garbage collector | (the JVM has one) | ✅ N7 |
 | 8 | Java interop: Java classes, annotations, `--classpath`, resources | J1 | (JVM only) |
 | 9 | Example: a Minecraft plugin in Zyn, tested on a real server | J2 | (JVM only) |
 | 10 | `zyn build --native` without the user installing Zig (Zyn downloads it) | | N8 |

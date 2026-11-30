@@ -145,6 +145,9 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         out.appendLine("    zyn_file = ${cString(file)};")
         out.appendLine("    zyn_files = zyn_file_names;")
         out.appendLine("    zyn_nfiles = ${fileNames.size};")
+        // Globals that may point into the heap, for the garbage collector
+        for (lit in literals) out.appendLine("    zyn_gc_root(&$lit, sizeof $lit);")
+        for (v in globals.values) if (v.storage == "ZynVal" || v.storage == "ZynString*") out.appendLine("    zyn_gc_root(&${v.c}, sizeof ${v.c});")
         if (testMode) {
             val n = main.statements.count { it is TestDecl }
             out.appendLine("    return zyn_start_tests(zyn_test_init, $n, ${if (n == 0) "NULL" else "zyn_test_names"}, ${if (n == 0) "NULL" else "zyn_tests"}, ${cString(file)});")

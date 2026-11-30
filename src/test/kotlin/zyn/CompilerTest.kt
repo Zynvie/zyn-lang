@@ -1223,6 +1223,66 @@ class CompilerTest {
         for (e in errors) assertContains(e, "--> math/safe.zyn:2")
     }
 
+    // ---- The native garbage collector ----
+
+    /** Makes lots of garbage of every kind: strings, lists, maps, objects, closures, records. */
+    private val garbage = """
+        class Node(let value: Int, var next: Node? = null)
+        data Pair(a: String, b: Int)
+        fn build(round: Int): Node? {
+            var head: Node? = null
+            for i in 1..300 {
+                head = Node(i * round, head)
+            }
+            return head
+        }
+        fn deep(n: Int): List<Int> = if n == 0 { [] } else { deep(n - 1) + [n] }
+        var kept = mutableListOf<String>()
+        var total = 0
+        for round in 1..ROUNDS {
+            let words = (1..500).map { "word {it} in round {round}" }
+            let byLength = words.groupBy { it.length }
+            let pairs = words.map { Pair(it, it.length) }.filter { it.b % 2 == 0 }
+            let head = build(round)
+            let add = { x: Int -> x + round }
+            total += words.size + byLength.size + pairs.size + (head?.value ?? 0) + add(1)
+            if round % 25 == 0 {
+                kept.add(words[round % 500].uppercase())
+            }
+        }
+        println(total)
+        println(kept)
+        println(deep(2000).sum())
+    """.trimIndent()
+
+    @Test
+    fun `native programs give back memory`() {
+        if (!hasZig) return
+        val err = StringBuilder()
+        val out = StringBuilder()
+        val code = runNative(garbage.replace("ROUNDS", "2000"), "test.zyn", { out.append(it) }, { err.append(it) },
+            environment = mapOf("ZYN_GC_STATS" to "1"))
+        assertEquals(0, code, err.toString())
+        // About 260 MB of garbage in all (without collecting, the heap would grow that big), while the heap stays small
+        val stats = Regex("""gc: (\d+) collections, peak heap ([\d.]+) MB""").find(err)
+        assertTrue(stats != null, err.toString())
+        assertTrue(stats.groupValues[1].toInt() > 5, err.toString())
+        assertTrue(stats.groupValues[2].toDouble() < 100, err.toString())
+    }
+
+    @Test
+    fun `the garbage collector keeps everything that's used`() {
+        if (!hasZig) return
+        // Collect after every 4 KB, so anything the collector missed would show up as wrong output
+        val program = garbage.replace("ROUNDS", "100")
+        val expected = interpret(program)
+        val out = StringBuilder()
+        val err = StringBuilder()
+        val code = runNative(program, "test.zyn", { out.append(it) }, { err.append(it) }, environment = mapOf("ZYN_GC_THRESHOLD" to "4096"))
+        assertEquals(0, code, err.toString())
+        assertEquals(expected.out, out.toString())
+    }
+
     @Test
     fun `examples with imports and tests`() {
         for ((dir, name) in listOf("examples" to "tour.zyn", "examples/m9-project" to "main.zyn")) {

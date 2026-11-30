@@ -2,8 +2,7 @@
  * The Zyn native runtime: what compiled Zyn programs use when built with `zyn build --native`.
  * It mirrors the interpreter and the JVM runtime, so programs behave the same everywhere.
  *
- * Memory: for now, memory is never freed (programs give it back when they exit).
- * A garbage collector comes in a later milestone.
+ * Memory: zyn_alloc'd memory is freed by the garbage collector (zyn_gc.c) once nothing points to it.
  */
 #ifndef ZYN_H
 #define ZYN_H
@@ -36,7 +35,20 @@ _Noreturn void zyn_error(const char* kind, const char* message, int line);
 _Noreturn void zyn_overflow(int line);
 _Noreturn void zyn_stack_overflow(int line);
 
+/* ---- Memory (zyn_gc.c) ---- */
+
+/** Memory the garbage collector frees when nothing points to it any more. Starts zeroed. */
 void* zyn_alloc(size_t size);
+/** The same, for memory that holds no pointers (string bytes, numbers): the collector doesn't look inside. */
+void* zyn_alloc_atomic(size_t size);
+/** Frees memory right away, when the runtime knows nothing else points to it (a temporary buffer). */
+void zyn_free(void* p);
+/** Registers a global variable that may hold pointers into the heap. */
+void zyn_gc_root(void* p, size_t size);
+/** Where the program's stack starts: the collector looks for pointers between here and the current frame. */
+void zyn_gc_set_stack_base(void* base);
+void zyn_gc_collect(void);
+int64_t zyn_gc_collections(void);
 
 /* ---- Int arithmetic: overflow and division by zero are errors ---- */
 
