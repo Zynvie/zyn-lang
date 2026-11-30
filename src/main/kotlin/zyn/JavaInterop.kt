@@ -58,6 +58,24 @@ class JavaClasses(classpath: List<File>) {
 }
 
 object JavaInterop {
+    /**
+     * Runs reflection on [c], turning "a class it needs is missing" into a Zyn error that says which jar
+     * to add, instead of a crash.
+     */
+    fun <T> reflect(c: Class<*>, block: () -> T): T = try {
+        block()
+    } catch (e: LinkageError) {
+        throw missing(c, e.message)
+    } catch (e: TypeNotPresentException) {
+        throw missing(c, e.typeName())
+    }
+
+    private fun missing(c: Class<*>, what: String?): ZynError {
+        val name = what?.replace('/', '.')?.removePrefix("L")?.removeSuffix(";")
+        return ZynError("Import error", "Java's ${shortName(c.name)} needs the class $name, which isn't on the classpath. " +
+            "Add the jar that has it to --classpath", null)
+    }
+
     /** Zyn's type names have no dots, so a dotted name is a Java class. */
     fun isJava(t: Type): Boolean = (norm(t) as? SimpleType)?.name?.contains('.') == true
 
@@ -107,16 +125,88 @@ object JavaInterop {
         else -> Types.ANY
     }
 
+    private val nullableNames = setOf("Nullable", "CheckForNull")
+    private val notNullNames = setOf("NotNull", "NonNull", "Nonnull")
+
     /** True if Java says this may be null: an annotation named Nullable or CheckForNull. */
     fun nullableResult(m: Method): Boolean =
-        (m.annotations.asList() + m.annotatedReturnType.annotations).any { it.annotationClass.java.simpleName in setOf("Nullable", "CheckForNull") }
+        (m.annotations.asList() + m.annotatedReturnType.annotations).any { it.annotationClass.java.simpleName in nullableNames } ||
+            ClassFileAnnotations.of(m.declaringClass).nullableResults.contains(m.name + org.objectweb.asm.Type.getMethodDescriptor(m))
 
     fun nullableField(f: Field): Boolean =
-        (f.annotations.asList() + f.annotatedType.annotations).any { it.annotationClass.java.simpleName in setOf("Nullable", "CheckForNull") }
+        (f.annotations.asList() + f.annotatedType.annotations).any { it.annotationClass.java.simpleName in nullableNames } ||
+            ClassFileAnnotations.of(f.declaringClass).nullableFields.contains(f.name)
 
-    private fun notNullParam(e: Executable, i: Int): Boolean =
-        (e.parameterAnnotations[i].asList() + e.annotatedParameterTypes[i].annotations)
-            .any { it.annotationClass.java.simpleName in setOf("NotNull", "NonNull", "Nonnull") }
+    private fun notNullParam(e: Executable, i: Int): Boolean {
+        if ((e.parameterAnnotations[i].asList() + e.annotatedParameterTypes[i].annotations).any { it.annotationClass.java.simpleName in notNullNames }) return true
+        val desc = when (e) {
+            is Method -> e.name + org.objectweb.asm.Type.getMethodDescriptor(e)
+            else -> "<init>" + org.objectweb.asm.Type.getConstructorDescriptor(e as Constructor<*>)
+        }
+        return ClassFileAnnotations.of(e.declaringClass).notNullParams[desc]?.contains(i) == true
+    }
+
+    /**
+     * Nullability annotations that reflection can't see: many libraries (JetBrains' @Nullable, used by Paper,
+     * for example) keep them only in the class file. Read with ASM, once per class.
+     */
+    private class ClassFileAnnotations {
+        val nullableResults = mutableSetOf<String>() // name + descriptor
+        val nullableFields = mutableSetOf<String>()
+        val notNullParams = mutableMapOf<String, MutableSet<Int>>()
+
+        companion object {
+            private val cache = java.util.concurrent.ConcurrentHashMap<Class<*>, ClassFileAnnotations>()
+            private fun simple(desc: String) = desc.removeSuffix(";").substringAfterLast('/').substringAfterLast('$')
+
+            fun of(c: Class<*>): ClassFileAnnotations = cache.getOrPut(c) {
+                val info = ClassFileAnnotations()
+                val bytes = try {
+                    (c.classLoader ?: ClassLoader.getPlatformClassLoader()).getResourceAsStream(c.name.replace('.', '/') + ".class")?.use { it.readBytes() }
+                } catch (e: Exception) {
+                    null
+                } ?: return@getOrPut info
+                val api = org.objectweb.asm.Opcodes.ASM9
+                org.objectweb.asm.ClassReader(bytes).accept(object : org.objectweb.asm.ClassVisitor(api) {
+                    override fun visitField(access: Int, name: String, descriptor: String, signature: String?, value: Any?) =
+                        object : org.objectweb.asm.FieldVisitor(api) {
+                            override fun visitAnnotation(d: String, visible: Boolean): org.objectweb.asm.AnnotationVisitor? {
+                                if (simple(d) in nullableNames) info.nullableFields += name
+                                return null
+                            }
+                            override fun visitTypeAnnotation(typeRef: Int, typePath: org.objectweb.asm.TypePath?, d: String, visible: Boolean): org.objectweb.asm.AnnotationVisitor? {
+                                if (typePath == null && simple(d) in nullableNames) info.nullableFields += name
+                                return null
+                            }
+                        }
+
+                    override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?) =
+                        object : org.objectweb.asm.MethodVisitor(api) {
+                            val key = name + descriptor
+                            override fun visitAnnotation(d: String, visible: Boolean): org.objectweb.asm.AnnotationVisitor? {
+                                if (simple(d) in nullableNames) info.nullableResults += key
+                                return null
+                            }
+                            override fun visitParameterAnnotation(parameter: Int, d: String, visible: Boolean): org.objectweb.asm.AnnotationVisitor? {
+                                if (simple(d) in notNullNames) info.notNullParams.getOrPut(key) { mutableSetOf() } += parameter
+                                return null
+                            }
+                            override fun visitTypeAnnotation(typeRef: Int, typePath: org.objectweb.asm.TypePath?, d: String, visible: Boolean): org.objectweb.asm.AnnotationVisitor? {
+                                if (typePath != null) return null // an annotation inside the type, like List<@Nullable T>
+                                val ref = org.objectweb.asm.TypeReference(typeRef)
+                                when (ref.sort) {
+                                    org.objectweb.asm.TypeReference.METHOD_RETURN -> if (simple(d) in nullableNames) info.nullableResults += key
+                                    org.objectweb.asm.TypeReference.METHOD_FORMAL_PARAMETER ->
+                                        if (simple(d) in notNullNames) info.notNullParams.getOrPut(key) { mutableSetOf() } += ref.formalParameterIndex
+                                }
+                                return null
+                            }
+                        }
+                }, org.objectweb.asm.ClassReader.SKIP_CODE)
+                info
+            }
+        }
+    }
 
     /** The type a parameter accepts: object types also accept null, unless annotated @NotNull. */
     fun paramType(e: Executable, i: Int, vars: Map<String, Type>, vararg: Boolean): Type {
@@ -138,7 +228,9 @@ object JavaInterop {
     private fun usable(modifiers: Int) = Modifier.isPublic(modifiers) || Modifier.isProtected(modifiers)
 
     /** The methods named [name] that Zyn can call on [c] (static or not), including inherited ones. */
-    fun methods(c: Class<*>, name: String, static: Boolean): List<Method> {
+    fun methods(c: Class<*>, name: String, static: Boolean): List<Method> = reflect(c) { methodsOf(c, name, static) }
+
+    private fun methodsOf(c: Class<*>, name: String, static: Boolean): List<Method> {
         val found = LinkedHashMap<List<Class<*>>, Method>()
         fun add(m: Method) {
             if (m.name != name || m.isBridge || m.isSynthetic || !usable(m.modifiers) || Modifier.isStatic(m.modifiers) != static) return
@@ -156,9 +248,11 @@ object JavaInterop {
     }
 
     /** All names of methods and fields Zyn can use on [c], for "did you mean". */
-    fun memberNames(c: Class<*>): Set<String> = (c.methods.map { it.name } + c.fields.map { it.name }).toSet()
+    fun memberNames(c: Class<*>): Set<String> = reflect(c) { (c.methods.map { it.name } + c.fields.map { it.name }).toSet() }
 
-    fun field(c: Class<*>, name: String, static: Boolean): Field? {
+    fun field(c: Class<*>, name: String, static: Boolean): Field? = reflect(c) { fieldOf(c, name, static) }
+
+    private fun fieldOf(c: Class<*>, name: String, static: Boolean): Field? {
         var k: Class<*>? = c
         while (k != null) {
             k.declaredFields.firstOrNull { it.name == name && usable(it.modifiers) && Modifier.isStatic(it.modifiers) == static }?.let { return it }
@@ -167,11 +261,14 @@ object JavaInterop {
         return c.fields.firstOrNull { it.name == name && Modifier.isStatic(it.modifiers) == static }
     }
 
-    fun constructors(c: Class<*>, forSubclass: Boolean): List<Constructor<*>> =
+    fun constructors(c: Class<*>, forSubclass: Boolean): List<Constructor<*>> = reflect(c) {
         c.declaredConstructors.filter { Modifier.isPublic(it.modifiers) || (forSubclass && Modifier.isProtected(it.modifiers)) }
+    }
 
     /** The one abstract method of a functional interface (Runnable.run, Comparator.compare, ...), or null. */
-    fun samMethod(c: Class<*>): Method? {
+    fun samMethod(c: Class<*>): Method? = reflect(c) { samMethodOf(c) }
+
+    private fun samMethodOf(c: Class<*>): Method? {
         if (!c.isInterface) return null
         val objectMethods = Any::class.java.methods.map { it.name to it.parameterTypes.toList() }.toSet()
         val abstract = c.methods.filter { Modifier.isAbstract(it.modifiers) && (it.name to it.parameterTypes.toList()) !in objectMethods }
@@ -184,7 +281,9 @@ object JavaInterop {
         c.typeParameters.map { it.name }.zip(t.args).toMap()
 
     /** The direct supertypes of a Java class type, with type arguments filled in. */
-    fun supertypes(c: Class<*>, t: SimpleType): List<SimpleType> {
+    fun supertypes(c: Class<*>, t: SimpleType): List<SimpleType> = reflect(c) { supertypesOf(c, t) }
+
+    private fun supertypesOf(c: Class<*>, t: SimpleType): List<SimpleType> {
         val vars = classVars(c, t)
         val result = mutableListOf<SimpleType>()
         val supers = listOfNotNull(c.genericSuperclass) + c.genericInterfaces

@@ -186,8 +186,7 @@ private fun build(args: List<String>): Int {
         println("Run it with: java -jar ${jar.path}")
     } else {
         // The libraries aren't copied into the jar (a plugin's server provides them, for example)
-        val cp = (listOf(jar.path) + classpath.map { it.path }).joinToString(File.pathSeparator)
-        println("Run it with: java -cp $cp ${program.mainClass.replace('/', '.')}")
+        println("The Java libraries it uses aren't inside it. Run it with: java -cp ${jar.path}${File.pathSeparator}<the same classpath> ${program.mainClass.replace('/', '.')}")
     }
     return 0
 }
@@ -280,12 +279,27 @@ fun withCodeLines(text: String, sources: Map<String, String>): String {
     }
 }
 
-/** "lib/a.jar:lib/b.jar" → files. Prints an error and returns null if one doesn't exist. */
+/**
+ * "lib/a.jar:lib/b.jar" → files. Like Java, "libs/\*" means every jar in libs; "libs/\*\*" also those in its
+ * subfolders (handy for a server's libraries folder). Prints an error and returns null if one doesn't exist.
+ */
 private fun parseClasspath(text: String): List<File>? {
-    val files = text.split(File.pathSeparator).filter { it.isNotBlank() }.map { File(it) }
-    files.firstOrNull { !it.exists() }?.let {
-        System.err.println("Error: classpath entry not found: ${it.path}")
-        return null
+    val files = mutableListOf<File>()
+    for (entry in text.split(File.pathSeparator).filter { it.isNotBlank() }) {
+        val recursive = entry.endsWith("/**") || entry.endsWith("\\**")
+        val wildcard = recursive || entry.endsWith("/*") || entry.endsWith("\\*")
+        val file = File(if (wildcard) entry.trimEnd('*').dropLast(1) else entry)
+        if (!file.exists()) {
+            System.err.println("Error: classpath entry not found: ${file.path}")
+            return null
+        }
+        if (!wildcard) {
+            files += file
+            continue
+        }
+        val jars = (if (recursive) file.walkTopDown() else file.listFiles().orEmpty().asSequence())
+            .filter { it.isFile && it.name.endsWith(".jar") }.sortedBy { it.path }
+        files += jars
     }
     return files
 }

@@ -1,0 +1,50 @@
+// A Minecraft plugin for Paper servers, written in Zyn.
+// It greets players, counts their visits, and adds a /hello command.
+// Build it: see README.md next to this file.
+
+import org.bukkit.plugin.java.JavaPlugin
+import org.bukkit.event.{EventHandler, Listener}
+import org.bukkit.event.player.PlayerJoinEvent
+import org.bukkit.event.server.ServerLoadEvent
+import org.bukkit.command.{Command, CommandSender}
+import net.kyori.adventure.text.Component
+import net.kyori.adventure.text.format.NamedTextColor
+
+// Paper creates this class when the server starts (plugin.yml names it)
+class HelloPlugin : JavaPlugin(), Listener {
+    let visits = mutableMapOf<String, Int>()
+    var seconds = 0
+
+    override fn onEnable() {
+        // Java getters read like properties: server is getServer(), pluginManager is getPluginManager()
+        server.pluginManager.registerEvents(this, this)
+        // A Zyn lambda where Java wants a Runnable: runs every 20 ticks (one second)
+        server.scheduler.runTaskTimer(this, { seconds += 1 }, 20, 20)
+        logger.info("Hello from Zyn! Running on {server.version}")
+    }
+
+    override fn onDisable() {
+        logger.info("Goodbye after {seconds} seconds")
+    }
+
+    @EventHandler
+    fn onServerLoad(event: ServerLoadEvent) {
+        logger.info("The server is ready ({event.type})")
+    }
+
+    @EventHandler
+    fn onJoin(event: PlayerJoinEvent) {
+        let name = event.player.name
+        let count = (visits[name] ?? 0) + 1
+        visits[name] = count
+        let message = if count == 1 { "Welcome, {name}!" } else { "Welcome back, {name}! Visit number {count}." }
+        event.player.sendMessage(Component.text(message, NamedTextColor.GOLD))
+    }
+
+    // /hello [name]
+    override fn onCommand(sender: CommandSender, command: Command, label: String, args: List<String>): Bool {
+        let who = if args.isEmpty() { sender.name } else { args.joinToString(" ") }
+        sender.sendMessage("Hello, {who}! This server has been up for {seconds} seconds, and {visits.size} players have visited.")
+        return true
+    }
+}

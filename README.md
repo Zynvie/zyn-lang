@@ -92,6 +92,7 @@ Thread { println("hello from a thread") }.start()
 Java classes and implement Java interfaces, and declarations can have Java annotations (`@EventHandler`).
 Programs that use Java need the JVM: `zyn run` compiles them first, and native builds aren't possible.
 Files in a `resources/` folder next to the program go into the jar.
+[examples/minecraft-plugin](examples/minecraft-plugin) is a Minecraft (Paper) plugin written in Zyn.
 
 Run Zyn's own tests with `./gradlew test`. They run every test program on all three backends;
 `ZYN_TEST_NATIVE=0` skips the native one, `ZYN_TEST_COMPILERS=0` skips both compilers.

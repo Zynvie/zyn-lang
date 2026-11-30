@@ -187,6 +187,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     val javaCalls = java.util.IdentityHashMap<Call, JavaCall>()
     /** Java fields read or set: Get, Variable (a field of `this`) or AssignStmt → the field. */
     val javaFields = java.util.IdentityHashMap<Any, java.lang.reflect.Field>()
+    /** Java getters read like properties: event.player → getPlayer(), player.isOp → isOp(). Get or Variable → the getter. */
+    val javaGetters = java.util.IdentityHashMap<Any, java.lang.reflect.Method>()
     /** Lambdas and function values passed where Java wants an interface like Runnable → that interface. */
     val samConversions = java.util.IdentityHashMap<Expr, Class<*>>()
     /** Zyn classes extending Java classes → the superclass constructor they call. */
@@ -1140,8 +1142,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private fun checkExpr(expr: Expr, expected: Type? = null, used: Boolean = true): Type {
         var t = checkExprInner(expr, expected, used)
         // A Java object result may be null where null is fine (let x: T? = map.get(k)), or isn't used at all
-        if (expr is Call && (!used || (expected != null && isNullable(expected)))) {
-            val m = javaCalls[expr]?.target as? java.lang.reflect.Method
+        if (!used || (expected != null && isNullable(expected))) {
+            val m = (if (expr is Call) javaCalls[expr]?.target as? java.lang.reflect.Method else null) ?: javaGetters[expr]
             if (m != null && !m.returnType.isPrimitive) t = nullable(t)
         }
         exprTypes[expr] = t
@@ -1315,7 +1317,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         val n = norm(t) as? SimpleType ?: return false
         if (classInfoOf(n) != null) {
             return findProperty(n, name) != null || findMethod(n, name) != null ||
-                javaFieldOf(n, name) != null || javaMethods(n, name).isNotEmpty() ||
+                javaFieldOf(n, name) != null || javaMethods(n, name).isNotEmpty() || javaGetterOf(n, name) != null ||
                 extensionSigs(name).any { sig -> receiverFits(n, sig.receiver!!, sig) }
         }
         if (quietProperty(n, name) != null) return true
@@ -2507,16 +2509,39 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     }
 
     private fun javaFieldType(t: SimpleType, name: String): Type? {
-        val f = javaFieldOf(t, name) ?: return null
+        val f = javaFieldOf(t, name) ?: return javaGetterOf(t, name)?.let { m ->
+            val type = JavaInterop.type(m.genericReturnType, varsFor(t, m.declaringClass))
+            if (JavaInterop.nullableResult(m)) nullable(type) else type
+        }
         val type = JavaInterop.type(f.genericType, varsFor(t, f.declaringClass))
         return if (JavaInterop.nullableField(f)) nullable(type) else type
+    }
+
+    /** For `x.name`: Java's getName() (or isName() for a Bool), when there's no field called name. */
+    private fun javaGetterOf(t: SimpleType, name: String): java.lang.reflect.Method? {
+        if (name.isEmpty()) return null
+        val cap = name.replaceFirstChar { it.uppercaseChar() }
+        for (js in javaSupers(t)) {
+            val c = loader.java.find(js.name) ?: continue
+            JavaInterop.methods(c, "get$cap", static = false).firstOrNull { it.parameterCount == 0 && it.returnType != Void.TYPE }?.let { return it }
+            JavaInterop.methods(c, "is$cap", static = false).firstOrNull { it.parameterCount == 0 && it.returnType == Boolean::class.javaPrimitiveType }?.let { return it }
+        }
+        // isOp → isOp(), as Kotlin does
+        if (name.length > 2 && name.startsWith("is") && name[2].isUpperCase()) {
+            for (js in javaSupers(t)) {
+                val c = loader.java.find(js.name) ?: continue
+                JavaInterop.methods(c, name, static = false).firstOrNull { it.parameterCount == 0 && it.returnType == Boolean::class.javaPrimitiveType }?.let { return it }
+            }
+        }
+        return null
     }
 
     /** Remembers that [node] reads a Java field (not a Zyn property). */
     private fun recordJavaField(node: Any, objType: Type, name: String) {
         val t = norm(objType) as? SimpleType ?: return
         if (classInfoOf(t) != null && findProperty(t, name) != null) return
-        javaFieldOf(t, name)?.let { javaFields[node] = it; usesJava = true }
+        javaFieldOf(t, name)?.let { javaFields[node] = it; usesJava = true; return }
+        javaGetterOf(t, name)?.let { javaGetters[node] = it; usesJava = true }
     }
 
     /** UUID.randomUUID() */
@@ -2622,8 +2647,24 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             return ErrorType
         }
         val argTypes = call.args.map { if (it is Lambda) null else quietType(it) }
+        // A lambda fits interfaces whose method takes as many parameters: { ... } a Runnable, { task -> ... } a Consumer
+        fun lambdaCost(pc: Class<*>, lam: Lambda): Int {
+            val arity = JavaInterop.samMethod(pc)?.parameterCount ?: return 6
+            val explicit = lam.params?.size
+            return when {
+                explicit != null -> if (explicit == arity) 0 else 6
+                arity == 0 -> 0
+                arity == 1 -> 1
+                else -> 6
+            }
+        }
         fun cost(e: java.lang.reflect.Executable): Int = e.parameterTypes.withIndex().sumOf { (i, pc) ->
-            if (e.isVarArgs && i == e.parameterCount - 1) 3 else JavaInterop.cost(pc, argTypes.getOrNull(i), loader.java)
+            val arg = call.args.getOrNull(i)
+            when {
+                e.isVarArgs && i == e.parameterCount - 1 -> 3
+                arg is Lambda -> lambdaCost(pc, arg)
+                else -> JavaInterop.cost(pc, argTypes.getOrNull(i), loader.java)
+            }
         } + if (e.isVarArgs) 20 else 0
         val ranked = fitting.sortedBy(::cost)
         fun run(e: java.lang.reflect.Executable): Type {
