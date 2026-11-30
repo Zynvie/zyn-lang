@@ -46,7 +46,7 @@ build/install/zyn/bin/zyn test examples/tour.zyn
 ```
 
 `zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
-right away. Imports are found next to the file you run.
+right away. For VS Code, [editors/vscode](editors/vscode) adds syntax highlighting. Imports are found next to the file you run.
 
 ### Compiling
 
@@ -118,6 +118,7 @@ Run Zyn's own tests with `./gradlew test`. They run every test program on all th
 | `src/main/kotlin/zyn/NativeBuild.kt` | Runs Zig to turn the C code into an executable |
 | `src/main/resources/native/` | The runtime native programs use (C) |
 | `src/main/kotlin/zyn/Main.kt` | The `zyn` command-line tool, and the test runner |
+| `editors/vscode/` | Syntax highlighting for VS Code (see its README to install it) |
 
 - [DESIGN.md](DESIGN.md): the language design and roadmap
 - [examples/tour.zyn](examples/tour.zyn): a tour of every planned feature
