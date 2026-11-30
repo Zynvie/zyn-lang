@@ -19,8 +19,8 @@ data class FunctionType(val params: List<TypeRef>, val returns: TypeRef, overrid
     override fun toString() = params.joinToString(", ", "(", ")") + " -> " + returns
 }
 
-/** A function or lambda parameter. Lambda parameters may leave out the type. */
-data class Param(val name: String, val type: TypeRef?, val pos: Pos)
+/** A function, lambda or data field parameter. Lambda parameters may leave out the type. */
+data class Param(val name: String, val type: TypeRef?, val pos: Pos, val default: Expr? = null)
 
 // ---- Expressions ---------------------------------------------------------
 
@@ -36,7 +36,13 @@ data class BoolLit(val value: Boolean, override val pos: Pos) : Expr
 data class Variable(val name: String, override val pos: Pos) : Expr
 data class Unary(val op: Token, val operand: Expr, override val pos: Pos) : Expr
 data class Binary(val left: Expr, val op: Token, val right: Expr, override val pos: Pos) : Expr
-data class Call(val callee: Expr, val args: List<Expr>, override val pos: Pos) : Expr
+/** `f(a, b)` or with named arguments: `user.copy(age = 37)` */
+data class Call(
+    val callee: Expr,
+    val args: List<Expr>,
+    override val pos: Pos,
+    val named: List<Pair<String, Expr>> = emptyList(),
+) : Expr
 
 /** `"Hi {name}!"`: [parts] holds Strings and Exprs. */
 data class StringTemplate(val parts: List<Any>, override val pos: Pos) : Expr
@@ -69,6 +75,39 @@ data class IfExpr(val condition: Expr, val thenBlock: Block, val elseBlock: Bloc
  * [params] is null when no `->` was written: the lambda then takes 0 or 1 arguments, named `it`.
  */
 data class Lambda(val params: List<Param>?, val body: Block, override val pos: Pos) : Expr
+
+/**
+ * `match subject { pattern -> value ... }`, or without a subject:
+ * `match { x > 0 -> "positive"  _ -> "other" }`
+ */
+data class MatchExpr(val subject: Expr?, val arms: List<MatchArm>, override val pos: Pos) : Expr
+
+/** One branch of a match. With a subject it has a [pattern]; without one, a [condition]. */
+data class MatchArm(val pattern: Pattern?, val condition: Expr?, val guard: Expr?, val body: Block, val pos: Pos)
+
+// ---- Patterns (used by match) --------------------------------------------
+
+sealed interface Pattern {
+    val pos: Pos
+}
+
+/** `_` matches anything. */
+data class WildcardPattern(override val pos: Pos) : Pattern
+
+/** `42`, `"hi"`, `'c'`, `true` or `null`. [value] is the runtime value. */
+data class LiteralPattern(val value: Any, override val pos: Pos) : Pattern
+
+/** `0..<13` or `'a'..'z'` */
+data class RangePattern(val start: Any, val end: Any, val inclusive: Boolean, override val pos: Pos) : Pattern
+
+/**
+ * A bare name. If it names an enum variant without fields (`Red`), it matches that variant.
+ * Otherwise it matches anything and binds the value to the name (`x`).
+ */
+data class NamePattern(val name: String, override val pos: Pos) : Pattern
+
+/** `Circle(r)`, `Rect(w, _)`, `Shape.Circle(r)` or `Color.Red`. [args] is null when there are no parentheses. */
+data class ConstructorPattern(val path: List<String>, val args: List<Pattern>?, override val pos: Pos) : Pattern
 
 /** `{ statements }`. Each block has its own scope. */
 data class Block(val statements: List<Stmt>, val pos: Pos)
@@ -115,3 +154,12 @@ data class FnDecl(
 ) : Stmt
 
 data class ReturnStmt(val value: Expr?, override val pos: Pos) : Stmt
+
+/** `data User(name: String, age: Int = 0)` */
+data class DataDecl(val name: String, val fields: List<Param>, override val pos: Pos) : Stmt
+
+/** `enum Shape { Circle(radius: Float), Empty }` */
+data class EnumDecl(val name: String, val variants: List<EnumVariantDecl>, override val pos: Pos) : Stmt
+
+/** One variant. [fields] is null for a variant without data, like `Red`. */
+data class EnumVariantDecl(val name: String, val fields: List<Param>?, val pos: Pos)
