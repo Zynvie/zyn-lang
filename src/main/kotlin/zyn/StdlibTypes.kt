@@ -12,6 +12,9 @@ package zyn
  */
 val STDLIB_SIGNATURES = """
 fn panic(message: String): Nothing
+fn assert(condition: Bool): Unit
+fn assert(condition: Bool, message: String): Unit
+fn assertEq<T>(actual: T, expected: T): Unit
 fn print(value: Any?): Unit
 fn println(): Unit
 fn println(value: Any?): Unit

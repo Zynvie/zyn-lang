@@ -146,7 +146,18 @@ class Environment(
 }
 
 /** Runs a program by walking the AST. See Values.kt for how Zyn values are represented. */
-class Interpreter(private val output: (String) -> Unit = { print(it) }) {
+/** The result of one test block. [error] is the formatted failure, or null if it passed. */
+class TestResult(val name: String, val error: ZynError?)
+
+class Interpreter(
+    private val output: (String) -> Unit = { print(it) },
+    private val loader: ModuleLoader = ModuleLoader(null),
+) {
+    /** Modules that were already run, by file. Each runs once, however often it's imported. */
+    private val moduleEnvs = mutableMapOf<String, Environment>()
+
+    /** In test mode, loose top-level code (like a script's println calls) is skipped. */
+    private var testMode = false
     /** Built-ins live in their own scope, so programs can reuse their names. */
     private val builtins = Environment()
     private val prelude = Environment(builtins)
@@ -178,7 +189,10 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
 
         val main = program.filterIsInstance<FnDecl>().firstOrNull { it.name == "main" }
         if (main != null) {
-            val loose = program.firstOrNull { it !is FnDecl && it !is LetStmt && it !is DataDecl && it !is EnumDecl && it !is ClassDecl }
+            val loose = program.firstOrNull {
+                it !is FnDecl && it !is LetStmt && it !is DataDecl && it !is EnumDecl && it !is ClassDecl &&
+                    it !is ImportStmt && it !is TestDecl
+            }
             if (loose != null) {
                 throw runtimeError(
                     "This file has fn main(), so the top level can only declare things (fn, let, var, data, enum, class, interface). Move this code into main()",
@@ -200,6 +214,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
      * Types and functions are defined first, so they can be used before the line that declares them.
      */
     private fun executeStatements(statements: List<Stmt>): Any {
+        for (stmt in statements) if (stmt is ImportStmt) import(stmt)
         val types = statements.filter { it is DataDecl || it is EnumDecl || it is ClassDecl }
         for (stmt in types) registerTypeName(stmt)
         for (stmt in types) defineType(stmt)
@@ -208,12 +223,76 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         var last: Any = Unit
         for (stmt in statements) {
             last = when (stmt) {
-                is ExprStmt -> evaluate(stmt.expr)
-                is FnDecl, is DataDecl, is EnumDecl, is ClassDecl -> Unit
-                else -> { execute(stmt); Unit }
+                is FnDecl, is DataDecl, is EnumDecl, is ClassDecl, is ImportStmt, is TestDecl -> Unit
+                is ExprStmt -> if (testMode && env === globals) Unit else evaluate(stmt.expr)
+                is LetStmt -> { execute(stmt); Unit }
+                else -> if (testMode && env === globals) Unit else { execute(stmt); Unit }
             }
         }
         return last
+    }
+
+    /** Runs the program's declarations (not main, not loose code), then each test. */
+    fun runTests(program: List<Stmt>, preludeProgram: List<Stmt>): List<TestResult> {
+        env = prelude
+        executeStatements(preludeProgram)
+        env = globals
+        testMode = true
+        executeStatements(program)
+        return program.filterIsInstance<TestDecl>().map { test ->
+            env = globals
+            try {
+                executeBlock(test.body, Environment(globals))
+                TestResult(test.name, null)
+            } catch (e: ZynError) {
+                TestResult(test.name, e)
+            } catch (e: StackOverflowError) {
+                TestResult(test.name, ZynError("Runtime error", "Stack overflow. Is there a recursion without an end?", test.pos))
+            }
+        }
+    }
+
+    // ---- Modules ---------------------------------------------------------
+
+    private fun import(stmt: ImportStmt) {
+        val module = loader.load(stmt.path, stmt.pos)
+        val moduleEnv = moduleEnvs[module.file] ?: run {
+            val e = Environment(prelude)
+            moduleEnvs[module.file] = e
+            val saved = env
+            val savedMode = testMode
+            env = e
+            testMode = false
+            try {
+                executeStatements(module.program)
+            } finally {
+                env = saved
+                testMode = savedMode
+            }
+            e
+        }
+        val names = stmt.names
+        if (names == null) {
+            env.define(stmt.path.last(), ZynModule(module.name, moduleEnv), mutable = false, stmt.pos)
+            return
+        }
+        for ((name, pos) in names) {
+            val value = moduleEnv.lookupHere(name)?.value
+                ?: throw runtimeError("'${module.name}' has nothing named '$name'", pos)
+            env.define(name, value, mutable = false, pos)
+            // Importing an enum brings its variants too
+            if (value is ZynEnumType) {
+                for (variant in value.variants.keys) {
+                    val v = moduleEnv.lookupHere(variant)?.value ?: continue
+                    val existing = env.lookupHere(variant)?.value
+                    when {
+                        existing == null -> env.define(variant, v, mutable = false, pos)
+                        existing is AmbiguousName -> env.replace(variant, AmbiguousName(variant, existing.owners + value.name))
+                        else -> env.replace(variant, AmbiguousName(variant, listOfNotNull(variantOwner(existing), value.name)))
+                    }
+                }
+            }
+        }
     }
 
     // ---- Data types and enums --------------------------------------------
@@ -302,7 +381,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
                 env.define(stmt.name, value, stmt.mutable, stmt.pos, stmt.type)
             }
             is FnDecl -> defineFunction(stmt)
-            is DataDecl, is EnumDecl, is ClassDecl -> {} // defined up front by executeStatements
+            is DataDecl, is EnumDecl, is ClassDecl, is ImportStmt, is TestDecl -> {} // handled by executeStatements
             is InitBlock -> {} // only runs when an object is created
             is ReturnStmt -> throw ReturnSignal(stmt.value?.let { evaluate(it) } ?: Unit)
             is AssignStmt -> assign(stmt)
@@ -936,6 +1015,9 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             val (decl, owner) = obj.klass.findMethod(name) ?: throw runtimeError("${obj.klass.name} has no method '$name'", pos)
             return bindMethod(obj.obj, decl, owner)
         }
+        if (obj is ZynModule) {
+            return obj.env.lookupHere(name)?.value ?: throw runtimeError("'${obj.name}' has nothing named '$name'", pos)
+        }
         if (obj is ZynObject) {
             obj.fields[name]?.let { return it.value }
             obj.klass.findMethod(name)?.let { (decl, owner) -> return bindMethod(obj, decl, owner) }
@@ -1040,7 +1122,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     private fun <T> exact(pos: Pos, block: () -> T): T =
         try { block() } catch (e: ArithmeticException) { throw runtimeError("Int overflow: the result is too large", pos) }
 
-    private fun valuesEqual(a: Any, b: Any): Boolean =
+    fun valuesEqual(a: Any, b: Any): Boolean =
         if (a is Number && b is Number) a.toDouble() == b.toDouble() else a == b
 
     /** Compares numbers, strings, chars and bools. Used by < > and by sorting. */

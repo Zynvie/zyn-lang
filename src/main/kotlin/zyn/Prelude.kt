@@ -73,4 +73,4 @@ fn String.toFloat(): Result<Float, String> {
 """
 
 /** The prelude, parsed. */
-fun preludeProgram(): List<Stmt> = Parser(Lexer(PRELUDE).tokenize()).parseProgram()
+fun preludeProgram(): List<Stmt> = Parser(Lexer(PRELUDE, file = "<prelude>").tokenize()).parseProgram()

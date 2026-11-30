@@ -1,7 +1,7 @@
 package zyn
 
-/** A position in a source file. Lines and columns start at 1. */
-data class Pos(val line: Int, val col: Int)
+/** A position in a source file. Lines and columns start at 1. [file] is empty for code that isn't from a file. */
+data class Pos(val line: Int, val col: Int, val file: String = "")
 
 enum class TokenType {
     // Literals

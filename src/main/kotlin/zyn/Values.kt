@@ -82,6 +82,11 @@ class ZynObject(val klass: ZynClass, private val show: (ZynObject) -> String) {
 /** `super` inside a method: looks up methods starting at [klass] (the superclass), called on [obj]. */
 class SuperValue(val obj: Any, val klass: ZynClass)
 
+/** `import geometry`: the module, used as geometry.distance(...). */
+class ZynModule(val name: String, val env: Environment) {
+    override fun toString() = "<module $name>"
+}
+
 /** Stands in for a variant name used by two enums, so using it unqualified gives a clear error. */
 class AmbiguousName(val name: String, val owners: List<String>)
 
@@ -103,6 +108,7 @@ fun typeName(value: Any): String = when (value) {
     is ZynEnumType -> "Enum"
     is ZynObject -> value.klass.name
     is ZynClass -> "Class"
+    is ZynModule -> "Module"
     is ZynCallable -> "Function"
     else -> value::class.simpleName ?: "?"
 }
