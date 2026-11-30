@@ -63,16 +63,15 @@ examples/m1-calculator
 build/install/zyn/bin/zyn build --native --target windows examples/m1-calculator.zyn   # makes a .exe
 ```
 
-Native builds need [Zig](https://ziglang.org), which compiles the generated C code. The easiest way to get it
-is `pip install ziglang`.
+Native builds use [Zig](https://ziglang.org) to compile the generated C code. If it isn't installed, Zyn
+downloads it the first time (about 80 MB, once, into `~/.zyn`), so there's nothing to set up.
 
 `zyn run --jvm` and `zyn run --native` compile and run in one step, and `zyn test --jvm` / `zyn test --native`
 run a program's tests compiled.
 
 Both compilers handle the whole language: every program in Zyn's test suite prints the same with the
 interpreter, the JVM compiler and the native compiler (the tests check this). Native programs free memory
-with their own garbage collector. Still to come: a Minecraft plugin example, and Zyn downloading Zig by itself
-(see Part 2 of [DESIGN.md](DESIGN.md)).
+with their own garbage collector. All the milestones in Part 2 of [DESIGN.md](DESIGN.md) are done.
 
 ### Java libraries
 

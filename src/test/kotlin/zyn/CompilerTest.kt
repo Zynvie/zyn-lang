@@ -1294,6 +1294,19 @@ class CompilerTest {
     }
 
     @Test
+    fun `Zyn can download Zig`() {
+        // Downloads 80 MB, so only when asked: ZYN_TEST_ZIG_DOWNLOAD=1
+        if (System.getenv("ZYN_TEST_ZIG_DOWNLOAD") != "1") return
+        val dir = kotlin.io.path.createTempDirectory("zyn-zig").toFile()
+        val zig = ZigDownload.install(File(dir, "zig"), log = {})
+        val p = ProcessBuilder(zig.path, "version").redirectErrorStream(true).start()
+        assertEquals(ZigDownload.VERSION, p.inputStream.bufferedReader().readText().trim())
+        // A second time, it's already there
+        assertEquals(zig, ZigDownload.install(File(dir, "zig"), log = { throw AssertionError("downloaded again") }))
+        dir.deleteRecursively()
+    }
+
+    @Test
     fun `a built jar runs with java -jar`() {
         val dir = kotlin.io.path.createTempDirectory("zyn").toFile()
         val result = compileSource("fn main() {\n  println(\"from a jar: {6 * 7}\")\n}", "app.zyn")

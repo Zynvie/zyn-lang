@@ -210,7 +210,7 @@ private fun buildNative(file: File, source: String, loader: ModuleLoader, output
     try {
         NativeBuild.compile(c, buildDir, exe, target)?.let { problem ->
             System.err.println(problem)
-            return if (problem == NativeBuild.NO_ZIG) 69 else 71
+            return if (NativeBuild.NO_ZIG in problem) 69 else 71
         }
     } finally {
         buildDir.deleteRecursively()
