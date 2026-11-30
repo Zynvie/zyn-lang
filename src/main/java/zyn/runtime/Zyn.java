@@ -26,10 +26,28 @@ public final class Zyn {
     public static void println(String text) { output.accept(text + "\n"); }
     public static void println() { output.accept("\n"); }
 
-    /** How values print, matching the interpreter. */
+    /** How values print, matching the interpreter: lists as [1, 2], maps as [a: 1] (or [:] when empty). */
     public static String str(Object value) {
         if (value == null) return "null";
-        if (value == Unit.INSTANCE) return "Unit";
+        if (value instanceof java.util.List<?> list) {
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < list.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(str(list.get(i)));
+            }
+            return sb.append("]").toString();
+        }
+        if (value instanceof java.util.Map<?, ?> map) {
+            if (map.isEmpty()) return "[:]";
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (var e : map.entrySet()) {
+                if (!first) sb.append(", ");
+                first = false;
+                sb.append(str(e.getKey())).append(": ").append(str(e.getValue()));
+            }
+            return sb.append("]").toString();
+        }
         return value.toString();
     }
     public static String str(long value) { return Long.toString(value); }
@@ -60,6 +78,130 @@ public final class Zyn {
         try { return Math.negateExact(a); } catch (ArithmeticException e) { throw overflow(); }
     }
     private static ZynException overflow() { return new ZynException("Int overflow: the result is too large"); }
+
+    // ---- Comparing ----------------------------------------------------------
+
+    /** == for any two values. Numbers compare by value, so 1 == 1.0, like the interpreter. */
+    public static boolean eq(Object a, Object b) {
+        if (a instanceof Number x && b instanceof Number y && (a instanceof Double || b instanceof Double)) {
+            return x.doubleValue() == y.doubleValue();
+        }
+        return java.util.Objects.equals(a, b);
+    }
+
+    /** Compares numbers, strings, chars and bools: used by sorting, min and max. */
+    @SuppressWarnings("unchecked")
+    public static int compare(Object a, Object b) {
+        if (a instanceof Long x && b instanceof Long y) return Long.compare(x, y);
+        if (a instanceof Number x && b instanceof Number y) return Double.compare(x.doubleValue(), y.doubleValue());
+        if (a instanceof Comparable && a.getClass() == b.getClass()) return ((Comparable<Object>) a).compareTo(b);
+        throw new ZynException("Cannot compare " + typeName(a) + " and " + typeName(b));
+    }
+
+    public static String typeName(Object v) {
+        if (v == null) return "Null";
+        if (v instanceof Long) return "Int";
+        if (v instanceof Double) return "Float";
+        if (v instanceof Boolean) return "Bool";
+        if (v instanceof String) return "String";
+        if (v instanceof Character) return "Char";
+        if (v instanceof java.util.List) return "List";
+        if (v instanceof java.util.Map) return "Map";
+        if (v instanceof Range) return "Range";
+        return v.getClass().getSimpleName();
+    }
+
+    // ---- Creating collections and ranges --------------------------------------
+
+    /** A read-only list, for list literals like [1, 2, 3]. */
+    public static java.util.List<Object> list(Object[] items) {
+        return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(java.util.Arrays.asList(items)));
+    }
+
+    /** A read-only map, for map literals. [keysAndValues] alternates key, value, key, value... */
+    public static java.util.Map<Object, Object> map(Object[] keysAndValues) {
+        var map = new java.util.LinkedHashMap<Object, Object>();
+        for (int i = 0; i < keysAndValues.length; i += 2) map.put(keysAndValues[i], keysAndValues[i + 1]);
+        return java.util.Collections.unmodifiableMap(map);
+    }
+
+    public static Range range(long start, long end, boolean inclusive) {
+        return new Range(start, inclusive ? end : sub(end, 1), 1);
+    }
+
+    // ---- Indexing ---------------------------------------------------------
+
+    public static Object listGet(Object list, long index) {
+        var l = (java.util.List<?>) list;
+        return l.get(checkIndex(l, index));
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void listSet(Object list, long index, Object value) {
+        var l = (java.util.List<Object>) list;
+        l.set(checkIndex(l, index), value);
+    }
+
+    public static int checkIndex(java.util.List<?> list, long index) {
+        if (index < 0 || index >= list.size()) {
+            throw new ZynException("Index " + index + " is out of bounds for a List of size " + list.size());
+        }
+        return (int) index;
+    }
+
+    public static char charAt(String s, long index) {
+        if (index < 0 || index >= s.length()) {
+            throw new ZynException("Index " + index + " is out of bounds for a String of length " + s.length());
+        }
+        return s.charAt((int) index);
+    }
+
+    /** A missing key gives null. */
+    public static Object mapGet(Object map, Object key) { return ((java.util.Map<?, ?>) map).get(key); }
+
+    @SuppressWarnings("unchecked")
+    public static void mapPut(Object map, Object key, Object value) { ((java.util.Map<Object, Object>) map).put(key, value); }
+
+    /** For `map[key] += 1`: the current value, which must exist. */
+    public static Object mapGetExisting(Object map, Object key) {
+        Object v = ((java.util.Map<?, ?>) map).get(key);
+        if (v == null) throw new ZynException("Key " + str(key) + " is not in the map");
+        return v;
+    }
+
+    // ---- Properties ---------------------------------------------------------
+
+    public static long size(Object collection) {
+        if (collection instanceof java.util.Map<?, ?> m) return m.size();
+        return ((java.util.Collection<?>) collection).size();
+    }
+
+    public static Range indices(Object listOrString) {
+        long n = listOrString instanceof String s ? s.length() : ((java.util.List<?>) listOrString).size();
+        return new Range(0, n - 1, 1);
+    }
+
+    public static java.util.List<Object> keys(Object map) {
+        return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(((java.util.Map<?, ?>) map).keySet()));
+    }
+
+    public static java.util.List<Object> values(Object map) {
+        return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(((java.util.Map<?, ?>) map).values()));
+    }
+
+    // ---- Loops ----------------------------------------------------------------
+
+    /**
+     * What a for loop goes through: list items (a copy, so changing the list in the loop is safe),
+     * range numbers, string characters, or map entries.
+     */
+    public static java.util.Iterator<?> iterator(Object value) {
+        if (value instanceof java.util.List<?> l) return new java.util.ArrayList<>(l).iterator();
+        if (value instanceof Range r) return r.iterator();
+        if (value instanceof String s) return s.chars().mapToObj(c -> (Object) (char) c).iterator();
+        if (value instanceof java.util.Map<?, ?> m) return new java.util.ArrayList<>(m.entrySet()).iterator();
+        throw new ZynException("Cannot loop over a " + typeName(value));
+    }
 
     // ---- Starting a program --------------------------------------------------
 
