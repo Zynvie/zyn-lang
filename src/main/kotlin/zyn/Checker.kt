@@ -252,6 +252,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         inScope(builtins) {
             for (decl in decls) {
                 val sig = signatureOf(decl, allowBounds = true)
+                builtinSigSet += sig
                 if (decl.receiver != null) methods.getOrPut(decl.name) { mutableListOf() } += sig
                 else functions.getOrPut(decl.name) { mutableListOf() } += sig
             }
@@ -1000,6 +1001,12 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     /** The signature of every fn. */
     val fnSigs = java.util.IdentityHashMap<FnDecl, Sig>()
+
+    /** For each call, the signature it uses (which overload, for built-ins). */
+    val callSigs = java.util.IdentityHashMap<Call, Sig>()
+
+    /** The built-in signatures, so the compiler knows which calls go to the runtime library. */
+    val builtinSigSet: MutableSet<Sig> = java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
 
     private fun checkExpr(expr: Expr, expected: Type? = null, used: Boolean = true): Type {
         val t = checkExprInner(expr, expected, used)
@@ -2131,6 +2138,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     /** Checks a call against a signature and returns the result type. */
     private fun callSig(sig: Sig, receiver: Type?, call: Call, receiverChecked: Boolean = false): Type {
+        callSigs[call] = sig
         val map = sig.typeParams.associate { it.name to (u.fresh() as Type) }.toMutableMap()
 
         if (call.typeArgs.isNotEmpty()) {

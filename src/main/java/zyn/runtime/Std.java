@@ -1,0 +1,383 @@
+package zyn.runtime;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * The standard library for compiled programs. It mirrors Stdlib.kt (the interpreter's version), and
+ * must give the same results and error messages.
+ *
+ * Names follow a pattern the compiler works out from each built-in signature:
+ *   fn_NAME       a plain function, like listOf
+ *   seq_NAME      on Iterable (List or Range), like take
+ *   list_NAME     on List / MutableList
+ *   map_NAME      on Map / MutableMap
+ *   range_, string_, char_, int_, float_, bool_   on those types
+ * Generic values are Objects; Int, Float, Bool and Char are long, double, boolean and char.
+ */
+@SuppressWarnings({"unchecked", "unused"})
+public final class Std {
+    private Std() {}
+
+    // ---- Helpers ----------------------------------------------------------------
+
+    private static List<Object> items(Object seq) {
+        if (seq instanceof List<?> l) return (List<Object>) l;
+        List<Object> result = new ArrayList<>();
+        for (Object x : (Iterable<?>) seq) result.add(x);
+        return result;
+    }
+
+    private static List<Object> readOnly(List<Object> items) { return Collections.unmodifiableList(items); }
+
+    private static void requireNotEmpty(List<?> items, String name) {
+        if (items.isEmpty()) throw new ZynException("'" + name + "' was called on an empty list");
+    }
+
+    private static int count(long n, String name) {
+        if (n < 0) throw new ZynException("'" + name + "' needs a count of 0 or more, but got " + n);
+        return (int) Math.min(n, Integer.MAX_VALUE);
+    }
+
+    private static double num(Object v) { return ((Number) v).doubleValue(); }
+
+    // ---- Plain functions --------------------------------------------------------------
+
+    public static void fn_panic(String message) { throw new ZynException("Panic", message); }
+
+    public static void fn_assert(boolean condition) {
+        if (!condition) throw new ZynException("Assertion failed", "the condition was false");
+    }
+
+    public static void fn_assert(boolean condition, String message) {
+        if (!condition) throw new ZynException("Assertion failed", message);
+    }
+
+    public static void fn_assertEq(Object actual, Object expected) {
+        if (!Zyn.eq(actual, expected)) {
+            throw new ZynException("Assertion failed", "expected " + quoted(expected) + ", but got " + quoted(actual));
+        }
+    }
+
+    private static String quoted(Object v) { return v instanceof String s ? "\"" + s + "\"" : Zyn.str(v); }
+
+    public static Object fn_listOf(Object[] items) { return Zyn.list(items); }
+    public static Object fn_mutableListOf(Object[] items) { return new ArrayList<>(List.of(items).isEmpty() ? List.of() : java.util.Arrays.asList(items)); }
+    public static Object fn_mutableMapOf() { return new LinkedHashMap<>(); }
+
+    public static double fn_sqrt(Object x) { return Math.sqrt(num(x)); }
+    public static double fn_pow(Object base, Object exponent) { return Math.pow(num(base), num(exponent)); }
+
+    public static Object fn_abs(Object x) {
+        if (x instanceof Long n) {
+            if (n == Long.MIN_VALUE) throw new ZynException("Int overflow");
+            return Math.abs(n);
+        }
+        return Math.abs(num(x));
+    }
+
+    public static long fn_floor(Object x) { return (long) Math.floor(num(x)); }
+    public static long fn_ceil(Object x) { return (long) Math.ceil(num(x)); }
+    public static long fn_round(Object x) { return Math.round(num(x)); }
+    public static Object fn_minOf(Object a, Object b) { return Zyn.compare(b, a) < 0 ? b : a; }
+    public static Object fn_maxOf(Object a, Object b) { return Zyn.compare(b, a) > 0 ? b : a; }
+
+    // ---- Lists and ranges (Iterable) ----------------------------------------------------
+
+    public static long seq_count(Object seq) { return items(seq).size(); }
+    public static boolean seq_any(Object seq) { return !items(seq).isEmpty(); }
+    public static boolean seq_none(Object seq) { return items(seq).isEmpty(); }
+    public static boolean seq_isEmpty(Object seq) { return items(seq).isEmpty(); }
+    public static boolean seq_isNotEmpty(Object seq) { return !items(seq).isEmpty(); }
+
+    public static Object seq_first(Object seq) {
+        List<Object> l = items(seq);
+        requireNotEmpty(l, "first");
+        return l.get(0);
+    }
+
+    public static Object seq_last(Object seq) {
+        List<Object> l = items(seq);
+        requireNotEmpty(l, "last");
+        return l.get(l.size() - 1);
+    }
+
+    public static Object seq_firstOrNull(Object seq) {
+        List<Object> l = items(seq);
+        return l.isEmpty() ? null : l.get(0);
+    }
+
+    public static Object seq_lastOrNull(Object seq) {
+        List<Object> l = items(seq);
+        return l.isEmpty() ? null : l.get(l.size() - 1);
+    }
+
+    public static Object seq_sum(Object seq) {
+        List<Object> l = items(seq);
+        boolean allInts = l.stream().allMatch(x -> x instanceof Long);
+        if (allInts) {
+            long total = 0;
+            for (Object x : l) {
+                try {
+                    total = Math.addExact(total, (Long) x);
+                } catch (ArithmeticException e) {
+                    throw new ZynException("Int overflow in sum");
+                }
+            }
+            return total;
+        }
+        double total = 0;
+        for (Object x : l) total += num(x);
+        return total;
+    }
+
+    public static double seq_average(Object seq) {
+        List<Object> l = items(seq);
+        requireNotEmpty(l, "average");
+        double total = 0;
+        for (Object x : l) total += num(x);
+        return total / l.size();
+    }
+
+    public static Object seq_min(Object seq) {
+        List<Object> l = items(seq);
+        requireNotEmpty(l, "min");
+        return seq_minOrNull(l);
+    }
+
+    public static Object seq_max(Object seq) {
+        List<Object> l = items(seq);
+        requireNotEmpty(l, "max");
+        return seq_maxOrNull(l);
+    }
+
+    public static Object seq_minOrNull(Object seq) {
+        Object best = null;
+        boolean first = true;
+        for (Object x : items(seq)) {
+            if (first || Zyn.compare(x, best) < 0) best = x;
+            first = false;
+        }
+        return best;
+    }
+
+    public static Object seq_maxOrNull(Object seq) {
+        Object best = null;
+        boolean first = true;
+        for (Object x : items(seq)) {
+            if (first || Zyn.compare(x, best) > 0) best = x;
+            first = false;
+        }
+        return best;
+    }
+
+    public static Object seq_sorted(Object seq) {
+        List<Object> copy = new ArrayList<>(items(seq));
+        copy.sort(Zyn::compare);
+        return readOnly(copy);
+    }
+
+    public static Object seq_sortedDescending(Object seq) {
+        List<Object> copy = new ArrayList<>(items(seq));
+        copy.sort((a, b) -> Zyn.compare(b, a));
+        return readOnly(copy);
+    }
+
+    public static Object seq_take(Object seq, long n) {
+        List<Object> l = items(seq);
+        return readOnly(new ArrayList<>(l.subList(0, Math.min(count(n, "take"), l.size()))));
+    }
+
+    public static Object seq_drop(Object seq, long n) {
+        List<Object> l = items(seq);
+        return readOnly(new ArrayList<>(l.subList(Math.min(count(n, "drop"), l.size()), l.size())));
+    }
+
+    public static Object seq_chunked(Object seq, long size) {
+        if (size <= 0) throw new ZynException("chunked needs a size above 0");
+        List<Object> l = items(seq);
+        List<Object> result = new ArrayList<>();
+        for (int i = 0; i < l.size(); i += (int) size) {
+            result.add(readOnly(new ArrayList<>(l.subList(i, (int) Math.min(l.size(), i + size)))));
+        }
+        return readOnly(result);
+    }
+
+    public static Object seq_distinct(Object seq) { return readOnly(new ArrayList<>(new LinkedHashSet<>(items(seq)))); }
+
+    public static String seq_joinToString(Object seq) { return seq_joinToString(seq, ", "); }
+
+    public static String seq_joinToString(Object seq, String separator) {
+        StringBuilder sb = new StringBuilder();
+        boolean first = true;
+        for (Object x : items(seq)) {
+            if (!first) sb.append(separator);
+            first = false;
+            sb.append(Zyn.str(x));
+        }
+        return sb.toString();
+    }
+
+    public static Object seq_toList(Object seq) { return readOnly(new ArrayList<>(items(seq))); }
+    public static Object seq_toMutableList(Object seq) { return new ArrayList<>(items(seq)); }
+
+    public static long list_indexOf(Object list, Object item) { return ((List<?>) list).indexOf(item); }
+    public static boolean list_contains(Object list, Object item) { return ((List<?>) list).contains(item); }
+
+    public static Object list_reversed(Object list) {
+        List<Object> copy = new ArrayList<>((List<Object>) list);
+        Collections.reverse(copy);
+        return readOnly(copy);
+    }
+
+    public static Object list_flatten(Object list) {
+        List<Object> result = new ArrayList<>();
+        for (Object inner : (List<?>) list) result.addAll((List<?>) inner);
+        return readOnly(result);
+    }
+
+    // ---- Mutable lists ----------------------------------------------------------------
+
+    public static void list_add(Object list, Object item) { ((List<Object>) list).add(item); }
+    public static void list_addAll(Object list, Object items) { ((List<Object>) list).addAll((List<?>) items); }
+
+    public static void list_insert(Object list, long index, Object item) {
+        List<Object> l = (List<Object>) list;
+        if (index < 0 || index > l.size()) {
+            throw new ZynException("Index " + index + " is out of bounds for inserting into a List of size " + l.size());
+        }
+        l.add((int) index, item);
+    }
+
+    public static Object list_removeAt(Object list, long index) {
+        List<Object> l = (List<Object>) list;
+        return l.remove(Zyn.checkIndex(l, index));
+    }
+
+    public static boolean list_remove(Object list, Object item) { return ((List<Object>) list).remove(item); }
+    public static void list_clear(Object list) { ((List<Object>) list).clear(); }
+
+    // ---- Ranges -----------------------------------------------------------------------
+
+    public static boolean range_contains(Object range, long value) { return ((Range) range).contains(value); }
+
+    public static Object range_reversed(Object range) {
+        Range r = (Range) range;
+        return new Range(r.last, r.first, -r.step);
+    }
+
+    public static Object range_step(Object range, long n) {
+        Range r = (Range) range;
+        if (n <= 0) throw new ZynException("step must be positive, but got " + n);
+        return new Range(r.first, r.last, r.step > 0 ? n : -n);
+    }
+
+    // ---- Maps ---------------------------------------------------------------------------
+
+    public static boolean map_containsKey(Object map, Object key) { return ((Map<?, ?>) map).containsKey(key); }
+    public static boolean map_contains(Object map, Object key) { return ((Map<?, ?>) map).containsKey(key); }
+
+    public static Object map_getOrDefault(Object map, Object key, Object fallback) {
+        Object v = ((Map<?, ?>) map).get(key);
+        return v == null ? fallback : v;
+    }
+
+    public static boolean map_isEmpty(Object map) { return ((Map<?, ?>) map).isEmpty(); }
+    public static boolean map_isNotEmpty(Object map) { return !((Map<?, ?>) map).isEmpty(); }
+    public static Object map_toMutableMap(Object map) { return new LinkedHashMap<>((Map<?, ?>) map); }
+    public static long map_count(Object map) { return ((Map<?, ?>) map).size(); }
+    public static Object map_remove(Object map, Object key) { return ((Map<?, ?>) map).remove(key); }
+    public static void map_clear(Object map) { ((Map<?, ?>) map).clear(); }
+
+    // ---- Strings --------------------------------------------------------------------------
+
+    public static Object string_toList(String s) {
+        List<Object> chars = new ArrayList<>();
+        for (char c : s.toCharArray()) chars.add(c);
+        return readOnly(chars);
+    }
+
+    public static Object string_toMutableList(String s) { return new ArrayList<>((List<Object>) string_toList(s)); }
+    public static String string_uppercase(String s) { return s.toUpperCase(); }
+    public static String string_lowercase(String s) { return s.toLowerCase(); }
+    public static String string_trim(String s) { return s.trim(); }
+    public static boolean string_isEmpty(String s) { return s.isEmpty(); }
+    public static boolean string_isNotEmpty(String s) { return !s.isEmpty(); }
+    public static boolean string_isBlank(String s) { return s.isBlank(); }
+    public static boolean string_contains(String s, String text) { return s.contains(text); }
+    public static boolean string_contains(String s, char c) { return s.indexOf(c) >= 0; }
+    public static boolean string_startsWith(String s, String prefix) { return s.startsWith(prefix); }
+    public static boolean string_endsWith(String s, String suffix) { return s.endsWith(suffix); }
+    public static long string_indexOf(String s, String text) { return s.indexOf(text); }
+
+    public static Object string_split(String s, String separator) {
+        List<Object> parts = new ArrayList<>();
+        if (separator.isEmpty()) {
+            // Like Kotlin: an empty separator splits between every character, with empty ends
+            parts.add("");
+            for (char c : s.toCharArray()) parts.add(String.valueOf(c));
+            parts.add("");
+        } else {
+            int start = 0;
+            int i;
+            while ((i = s.indexOf(separator, start)) >= 0) {
+                parts.add(s.substring(start, i));
+                start = i + separator.length();
+            }
+            parts.add(s.substring(start));
+        }
+        return readOnly(parts);
+    }
+
+    public static Object string_lines(String s) { return readOnly(new ArrayList<>(List.of(s.split("\r\n|\n|\r", -1)))); }
+    public static String string_replace(String s, String old, String replacement) { return s.replace(old, replacement); }
+    public static String string_reversed(String s) { return new StringBuilder(s).reverse().toString(); }
+    public static String string_repeat(String s, long times) { return s.repeat(count(times, "repeat")); }
+
+    public static String string_substring(String s, long start) { return string_substring(s, start, s.length()); }
+
+    public static String string_substring(String s, long start, long end) {
+        if (start < 0 || end > s.length() || start > end) {
+            throw new ZynException("substring(" + start + ", " + end + ") is out of bounds for a String of length " + s.length());
+        }
+        return s.substring((int) start, (int) end);
+    }
+
+    public static Object string_toIntOrNull(String s) {
+        try {
+            return Long.parseLong(s.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    public static Object string_toFloatOrNull(String s) {
+        try {
+            String t = s.trim();
+            // Java accepts "1f" and "1d"; Zyn (like Kotlin's toDoubleOrNull) doesn't
+            if (t.isEmpty() || Character.isLetter(t.charAt(t.length() - 1)) && !t.endsWith("Infinity") && !t.equals("NaN")) return null;
+            return Double.parseDouble(t);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    // ---- Characters and numbers --------------------------------------------------------------
+
+    public static boolean char_isDigit(char c) { return Character.isDigit(c); }
+    public static boolean char_isLetter(char c) { return Character.isLetter(c); }
+    public static boolean char_isWhitespace(char c) { return Character.isWhitespace(c); }
+    public static char char_uppercase(char c) { return Character.toUpperCase(c); }
+    public static char char_lowercase(char c) { return Character.toLowerCase(c); }
+    public static String char_toString(char c) { return String.valueOf(c); }
+
+    public static double int_toFloat(long n) { return n; }
+    public static String int_toString(long n) { return Long.toString(n); }
+    public static long float_toInt(double x) { return (long) x; }
+    public static String float_toString(double x) { return Double.toString(x); }
+    public static String bool_toString(boolean b) { return Boolean.toString(b); }
+}
