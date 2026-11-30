@@ -1,0 +1,81 @@
+package dev.zyn.intellij
+
+import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.psi.TokenType
+import com.intellij.testFramework.fixtures.BasePlatformTestCase
+
+/** Runs in a headless IntelliJ. */
+class ZynPluginTest : BasePlatformTestCase() {
+    private fun tokens(text: String): List<Pair<String, String>> {
+        val lexer = ZynLexer()
+        lexer.start(text, 0, text.length, 0)
+        val out = mutableListOf<Pair<String, String>>()
+        var covered = 0
+        while (lexer.tokenType != null) {
+            assertEquals("tokens must cover the text with no gaps", covered, lexer.tokenStart)
+            covered = lexer.tokenEnd
+            if (lexer.tokenType != TokenType.WHITE_SPACE) out += text.substring(lexer.tokenStart, lexer.tokenEnd) to lexer.tokenType.toString()
+            lexer.advance()
+        }
+        assertEquals(text.length, covered)
+        return out
+    }
+
+    fun testZynFilesAreZyn() {
+        myFixture.configureByText("app.zyn", "let x = 1")
+        assertEquals(ZynFileType, myFixture.file.fileType)
+        assertTrue(myFixture.file is ZynFile)
+    }
+
+    fun testLexer() {
+        assertEquals(
+            listOf(
+                "@Deprecated" to "ANNOTATION", "fn" to "KEYWORD", "greet" to "IDENTIFIER", "(" to "(", "u" to "IDENTIFIER",
+                ":" to "OPERATOR", "User" to "TYPE_NAME", ")" to ")", "=" to "OPERATOR",
+                "\"" to "STRING", "Hi, " to "STRING", "{" to "INTERPOLATION", "u" to "IDENTIFIER", "." to ".",
+                "name" to "IDENTIFIER", "}" to "INTERPOLATION", "\\n" to "ESCAPE", "\\q" to "BAD_ESCAPE", "\"" to "STRING",
+                "/* a /* nested */ comment */" to "BLOCK_COMMENT", "|>" to "OPERATOR", "1_000" to "NUMBER", "2.5" to "NUMBER",
+                "0" to "NUMBER", "..<" to "OPERATOR", "9" to "NUMBER", "// done" to "LINE_COMMENT",
+            ),
+            tokens("@Deprecated fn greet(u: User) = \"Hi, {u.name}\\n\\q\" /* a /* nested */ comment */ |> 1_000 2.5 0..<9 // done"),
+        )
+    }
+
+    fun testBracesInsideInterpolation() {
+        // A lambda's braces inside "{...}" are code; the string continues after the closing }
+        val t = tokens("\"a {xs.map { it * 2 }} b\"")
+        assertEquals(listOf("{" to "INTERPOLATION", "{" to "{", "}" to "}", "}" to "INTERPOLATION", " b" to "STRING"),
+            t.filter { it.first in setOf("{", "}", " b") })
+    }
+
+    fun testInitIsAKeywordOnlyBeforeABrace() {
+        assertEquals("KEYWORD", tokens("init {").first().second)
+        assertEquals("IDENTIFIER", tokens("let init = 1")[1].second)
+    }
+
+    fun testCommentToggling() {
+        myFixture.configureByText("app.zyn", "let x = 1<caret>\n")
+        myFixture.performEditorAction(IdeActions.ACTION_COMMENT_LINE)
+        myFixture.checkResult("//let x = 1\n")
+    }
+
+    fun testHighlightingColors() {
+        val h = ZynSyntaxHighlighter()
+        assertEquals(ZynColors.KEYWORD, h.getTokenHighlights(ZynTokens.KEYWORD).single())
+        assertEquals(ZynColors.INTERPOLATION, h.getTokenHighlights(ZynTokens.INTERPOLATION).single())
+    }
+
+    fun testLanguageServerCommand() {
+        val settings = ZynSettings.getInstance().state
+        settings.zynPath = "/opt/zyn/bin/zyn"
+        settings.classpath = "libs/*"
+        try {
+            val descriptor = ZynLspServerDescriptor(project)
+            assertEquals("/opt/zyn/bin/zyn lsp", descriptor.createCommandLine().commandLineString)
+            assertEquals(mapOf("classpath" to "libs/*"), descriptor.createInitializationOptions())
+        } finally {
+            settings.zynPath = ""
+            settings.classpath = ""
+        }
+    }
+}

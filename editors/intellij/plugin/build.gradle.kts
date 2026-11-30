@@ -1,0 +1,53 @@
+import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
+
+plugins {
+    id("org.jetbrains.kotlin.jvm") version "2.4.21"
+    id("org.jetbrains.intellij.platform") version "2.20.1"
+}
+
+group = "dev.zyn"
+version = "0.1.0"
+
+kotlin {
+    jvmToolchain(21)
+    // A new compiler (it reads newer IDEs' libraries), producing code for the Kotlin that IntelliJ 2025.2 bundles
+    compilerOptions {
+        languageVersion = KotlinVersion.KOTLIN_2_2
+        apiVersion = KotlinVersion.KOTLIN_2_2
+    }
+}
+
+repositories {
+    intellijPlatform {
+        defaultRepositories()
+    }
+    mavenCentral()
+}
+
+dependencies {
+    intellijPlatform {
+        intellijIdeaUltimate(providers.gradleProperty("platformVersion"))
+        testFramework(TestFrameworkType.Platform)
+    }
+    testImplementation("junit:junit:4.13.2")
+}
+
+intellijPlatform {
+    pluginConfiguration {
+        ideaVersion {
+            sinceBuild = providers.gradleProperty("pluginSinceBuild")
+            untilBuild = provider { null } // keep working in newer versions
+        }
+    }
+    // Searchable options need the whole IDE started headless: not worth it for one settings page
+    buildSearchableOptions = false
+    // Instrumentation adds checks for Java's @NotNull annotations; this plugin is Kotlin, which has its own
+    instrumentCode = false
+}
+
+tasks.test {
+    // The real zyn, for the test that talks to its language server (it's skipped if zyn isn't built)
+    val zyn = rootDir.resolve("../../../build/install/zyn/bin/zyn").canonicalFile
+    if (zyn.exists()) systemProperty("zyn.command", zyn.path)
+}
