@@ -55,7 +55,7 @@ void zyn_list_push(ZynList* l, ZynVal v) {
         l->cap *= 2;
         ZynVal* bigger = zyn_alloc(sizeof(ZynVal) * (size_t)l->cap);
         memcpy(bigger, l->items, sizeof(ZynVal) * (size_t)l->len);
-        free(l->items);
+        zyn_free(l->items);
         l->items = bigger;
     }
     l->items[l->len++] = v;
@@ -77,7 +77,7 @@ static ZynMap* map_new(void) {
     m->cap = 8;
     m->entries = zyn_alloc(sizeof(ZynEntry) * (size_t)m->cap);
     m->index_cap = 16;
-    m->index = zyn_alloc(sizeof(int64_t) * (size_t)m->index_cap);
+    m->index = zyn_alloc_atomic(sizeof(int64_t) * (size_t)m->index_cap);
     for (int64_t i = 0; i < m->index_cap; i++) m->index[i] = -1;
     return m;
 }
@@ -91,8 +91,8 @@ static void map_reindex(ZynMap* m) {
     }
     m->len = w;
     while (m->index_cap < m->len * 2 + 2) m->index_cap *= 2;
-    free(m->index);
-    m->index = zyn_alloc(sizeof(int64_t) * (size_t)m->index_cap);
+    zyn_free(m->index);
+    m->index = zyn_alloc_atomic(sizeof(int64_t) * (size_t)m->index_cap);
     for (int64_t i = 0; i < m->index_cap; i++) m->index[i] = -1;
     for (int64_t e = 0; e < m->len; e++) {
         uint64_t h = hash_val(m->entries[e].key) & (uint64_t)(m->index_cap - 1);
@@ -122,7 +122,7 @@ static void map_put(ZynMap* m, ZynVal key, ZynVal value) {
         m->cap *= 2;
         ZynEntry* bigger = zyn_alloc(sizeof(ZynEntry) * (size_t)m->cap);
         memcpy(bigger, m->entries, sizeof(ZynEntry) * (size_t)m->len);
-        free(m->entries);
+        zyn_free(m->entries);
         m->entries = bigger;
     }
     m->entries[m->len] = (ZynEntry){key, value, false};
@@ -173,7 +173,7 @@ ZynVal zyn_map_copy(ZynVal map) {
 }
 
 ZynVal zyn_range(int64_t start, int64_t end, bool inclusive, int line) {
-    ZynRange* r = zyn_alloc(sizeof(ZynRange));
+    ZynRange* r = zyn_alloc_atomic(sizeof(ZynRange));
     r->first = start;
     r->last = inclusive ? end : zyn_sub(end, 1, line);
     r->step = 1;
@@ -347,13 +347,13 @@ int64_t zyn_size(ZynVal c) {
 }
 
 ZynVal zyn_indices(ZynVal list) {
-    ZynRange* r = zyn_alloc(sizeof(ZynRange));
+    ZynRange* r = zyn_alloc_atomic(sizeof(ZynRange));
     *r = (ZynRange){0, ((ZynList*)list.p)->len - 1, 1};
     return zyn_v_range(r);
 }
 
 ZynVal zyn_string_indices(ZynString* s) {
-    ZynRange* r = zyn_alloc(sizeof(ZynRange));
+    ZynRange* r = zyn_alloc_atomic(sizeof(ZynRange));
     *r = (ZynRange){0, zyn_str_length(s) - 1, 1};
     return zyn_v_range(r);
 }

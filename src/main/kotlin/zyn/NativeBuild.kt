@@ -61,7 +61,7 @@ object NativeBuild {
     }
 
     /** The C runtime, in src/main/resources/native. */
-    val RUNTIME_FILES = listOf("zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c")
+    val RUNTIME_FILES = listOf("zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c", "zyn_gc.c")
 
     /** True if [target] builds Windows programs, which need the .exe ending. */
     fun isWindows(target: String?) = target != null && (target == "windows" || "windows" in target)
@@ -90,6 +90,7 @@ fun runNative(
     errors: (String) -> Unit,
     loader: ModuleLoader = ModuleLoader(null),
     mode: Mode = Mode.RUN,
+    environment: Map<String, String> = emptyMap(),
 ): Int {
     val sources = { mapOf(file to source) + loader.sources }
     val (c, result) = try {
@@ -109,7 +110,7 @@ fun runNative(
             errors(problem)
             return 71
         }
-        val process = ProcessBuilder(exe.absolutePath).start()
+        val process = ProcessBuilder(exe.absolutePath).also { it.environment().putAll(environment) }.start()
         val out = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
         val err = process.errorStream.bufferedReader(Charsets.UTF_8).readText()
         process.waitFor()

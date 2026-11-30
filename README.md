@@ -70,9 +70,9 @@ is `pip install ziglang`.
 run a program's tests compiled.
 
 Both compilers handle the whole language: every program in Zyn's test suite prints the same with the
-interpreter, the JVM compiler and the native compiler (the tests check this). Still to come: a garbage
-collector for native programs, Java libraries from Zyn, and Zyn downloading Zig by itself (see Part 2 of
-[DESIGN.md](DESIGN.md)).
+interpreter, the JVM compiler and the native compiler (the tests check this). Native programs free memory
+with their own garbage collector. Still to come: Java libraries from Zyn, and Zyn downloading Zig by itself
+(see Part 2 of [DESIGN.md](DESIGN.md)).
 
 Run Zyn's own tests with `./gradlew test`. They run every test program on all three backends;
 `ZYN_TEST_NATIVE=0` skips the native one, `ZYN_TEST_COMPILERS=0` skips both compilers.

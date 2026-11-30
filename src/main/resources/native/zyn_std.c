@@ -79,7 +79,7 @@ static ZynVal sorted(ZynVal seq, bool descending, int line) {
     sort_line = line;
     sort_descending = descending;
     merge_sort(c->items, tmp, c->len);
-    free(tmp);
+    zyn_free(tmp);
     return zyn_v_list(c);
 }
 
@@ -357,7 +357,7 @@ bool zs_range_contains__i(ZynVal range, int64_t x, int line) {
 ZynVal zs_range_reversed__(ZynVal range, int line) {
     (void)line;
     ZynRange* r = range.p;
-    ZynRange* n = zyn_alloc(sizeof(ZynRange));
+    ZynRange* n = zyn_alloc_atomic(sizeof(ZynRange));
     *n = (ZynRange){r->last, r->first, -r->step};
     return zyn_v_range(n);
 }
@@ -369,7 +369,7 @@ ZynVal zs_range_step__i(ZynVal range, int64_t step, int line) {
         fail(msg, line);
     }
     ZynRange* r = range.p;
-    ZynRange* n = zyn_alloc(sizeof(ZynRange));
+    ZynRange* n = zyn_alloc_atomic(sizeof(ZynRange));
     *n = (ZynRange){r->first, r->last, r->step > 0 ? step : -step};
     return zyn_v_range(n);
 }
@@ -803,8 +803,8 @@ static ZynVal sorted_by(ZynVal s, ZynVal f, bool descending, int line) {
     merge_pairs(pairs, tmp, l->len);
     ZynList* r = zyn_list_new(l->len);
     for (int64_t i = 0; i < l->len; i++) zyn_list_push(r, ((ZynList*)pairs[i].p)->items[1]);
-    free(pairs);
-    free(tmp);
+    zyn_free(pairs);
+    zyn_free(tmp);
     return zyn_v_list(r);
 }
 
