@@ -41,8 +41,19 @@ data class Call(val callee: Expr, val args: List<Expr>, override val pos: Pos) :
 /** `"Hi {name}!"`: [parts] holds Strings and Exprs. */
 data class StringTemplate(val parts: List<Any>, override val pos: Pos) : Expr
 
-/** `obj.name`, e.g. `text.length` or the `step` in `(0..10).step(2)`. */
-data class Get(val obj: Expr, val name: String, override val pos: Pos) : Expr
+/** `obj.name` or `obj?.name`, e.g. `text.length` or the `step` in `(0..10).step(2)`. */
+data class Get(val obj: Expr, val name: String, override val pos: Pos, val safe: Boolean = false) : Expr
+
+/** `items[0]` or `ages["Ada"]` */
+data class Index(val obj: Expr, val index: Expr, override val pos: Pos) : Expr
+
+/** `[1, 2, 3]` */
+data class ListLit(val items: List<Expr>, override val pos: Pos) : Expr
+
+/** `["Ada": 36, "Linus": 54]`, or `[:]` for an empty map */
+data class MapLit(val entries: List<Pair<Expr, Expr>>, override val pos: Pos) : Expr
+
+data class NullLit(override val pos: Pos) : Expr
 
 /** `start..end` (inclusive) or `start..<end` (exclusive). */
 data class RangeExpr(val start: Expr, val end: Expr, val inclusive: Boolean, override val pos: Pos) : Expr
@@ -77,15 +88,15 @@ data class LetStmt(
     override val pos: Pos,
 ) : Stmt
 
-/** `x = ...`, `x += ...` and the other compound assignments. */
-data class AssignStmt(val name: String, val op: Token, val value: Expr, override val pos: Pos) : Stmt
+/** `x = ...`, `items[0] += ...` and so on. [target] is a Variable or an Index. */
+data class AssignStmt(val target: Expr, val op: Token, val value: Expr, override val pos: Pos) : Stmt
 
 data class ExprStmt(val expr: Expr, override val pos: Pos) : Stmt
 
 data class WhileStmt(val condition: Expr, val body: Block, override val pos: Pos) : Stmt
 
-/** `for name in iterable { ... }` */
-data class ForStmt(val name: String, val iterable: Expr, val body: Block, override val pos: Pos) : Stmt
+/** `for x in items { ... }`, or with two names: `for key, value in map` / `for index, item in list` */
+data class ForStmt(val names: List<String>, val iterable: Expr, val body: Block, override val pos: Pos) : Stmt
 
 data class BreakStmt(override val pos: Pos) : Stmt
 data class ContinueStmt(override val pos: Pos) : Stmt

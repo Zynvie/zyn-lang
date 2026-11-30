@@ -7,7 +7,7 @@ import zyn.TokenType.*
  *
  * Newlines end statements, so the lexer emits NEWLINE tokens, except where a line
  * clearly continues:
- *  - inside ( ) or [ ]
+ *  - inside ( ) or [ ], unless a { } inside them starts its own lines
  *  - after an operator or comma, e.g. `let x = 1 +` followed by a new line
  *  - before a line starting with `.`, `|>`, `?.`, `??`, `&&` or `||`
  */
@@ -22,7 +22,8 @@ class Lexer(
     private var line = firstLine
     private var lineStart = -(firstCol - 1)
     private var startPos = Pos(1, 1)
-    private var nesting = 0 // depth of ( and [
+    /** Open brackets. Newlines are ignored when the innermost one is ( or [. */
+    private val brackets = ArrayDeque<Char>()
 
     fun tokenize(): List<Token> {
         while (!atEnd()) {
@@ -42,12 +43,12 @@ class Lexer(
         when (val c = advance()) {
             ' ', '\t', '\r' -> {}
             '\n' -> newline()
-            '(' -> { nesting++; add(LPAREN) }
-            ')' -> { nesting = (nesting - 1).coerceAtLeast(0); add(RPAREN) }
-            '[' -> { nesting++; add(LBRACKET) }
-            ']' -> { nesting = (nesting - 1).coerceAtLeast(0); add(RBRACKET) }
-            '{' -> add(LBRACE)
-            '}' -> add(RBRACE)
+            '(' -> { brackets.addLast('('); add(LPAREN) }
+            ')' -> { brackets.removeLastOrNull(); add(RPAREN) }
+            '[' -> { brackets.addLast('['); add(LBRACKET) }
+            ']' -> { brackets.removeLastOrNull(); add(RBRACKET) }
+            '{' -> { brackets.addLast('{'); add(LBRACE) }
+            '}' -> { brackets.removeLastOrNull(); add(RBRACE) }
             ',' -> add(COMMA)
             ':' -> add(COLON)
             '.' -> when {
@@ -104,7 +105,7 @@ class Lexer(
         val pos = startPos
         line++
         lineStart = current
-        if (nesting > 0) return
+        if (brackets.lastOrNull() == '(' || brackets.lastOrNull() == '[') return
         val last = tokens.lastOrNull() ?: return
         if (last.type == NEWLINE || last.type in continuesOnNextLine) return
         if (nextLineContinues()) return

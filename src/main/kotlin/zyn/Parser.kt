@@ -6,7 +6,7 @@ import zyn.TokenType.*
  * Turns tokens into an AST using recursive descent.
  *
  * Operator precedence, lowest to highest:
- *   |>   ||   &&   == !=   < <= > >=   .. ..<   + -   * / %   unary - !   calls and .member
+ *   |>   ||   &&   == !=   < <= > >=   ??   .. ..<   + -   * / %   unary - !   calls, .member, [index]
  */
 class Parser(private val tokens: List<Token>) {
     private var current = 0
@@ -132,10 +132,11 @@ class Parser(private val tokens: List<Token>) {
 
     private fun forStatement(): Stmt {
         val keyword = previous()
-        val name = consume(IDENTIFIER, "Expected a variable name after 'for'")
-        consume(IN, "Expected 'in' after the loop variable, like: for ${name.text} in 0..10")
+        val names = mutableListOf(consume(IDENTIFIER, "Expected a variable name after 'for'").text)
+        if (match(COMMA)) names += consume(IDENTIFIER, "Expected a second variable name after ','").text
+        consume(IN, "Expected 'in' after the loop variable, like: for ${names[0]} in 0..10")
         val iterable = header { expression() }
-        return ForStmt(name.text, iterable, loopBody(), keyword.pos)
+        return ForStmt(names, iterable, loopBody(), keyword.pos)
     }
 
     private fun loopBody(): Block {
@@ -155,8 +156,12 @@ class Parser(private val tokens: List<Token>) {
         val expr = expression()
         if (peek().type in assignmentOps) {
             val op = advance()
-            if (expr !is Variable) throw syntaxError("Only variables can be assigned to", expr.pos)
-            return AssignStmt(expr.name, op, expression(), expr.pos)
+            when (expr) {
+                is Variable, is Index -> {}
+                is Get -> throw syntaxError("Assigning to properties is not supported yet (coming in M7)", expr.pos)
+                else -> throw syntaxError("Only variables and items like list[0] can be assigned to", expr.pos)
+            }
+            return AssignStmt(expr, op, expression(), expr.pos)
         }
         return ExprStmt(expr, expr.pos)
     }
@@ -172,13 +177,11 @@ class Parser(private val tokens: List<Token>) {
 
     /** Syntax the lexer understands but the parser doesn't yet, mapped to the milestone that adds it. */
     private val notSupportedYet = mapOf(
-        LBRACKET to "M4",
-        QUESTION_DOT to "M6", QUESTION_QUESTION to "M6", IS to "M6",
+        IS to "M6",
     )
 
     private val keywordMilestones = mapOf(
         DATA to "M5", ENUM to "M5", MATCH to "M5",
-        NULL to "M6",
         CLASS to "M7", INTERFACE to "M7", OPEN to "M7", OVERRIDE to "M7", THIS to "M7",
         TRY to "M8",
         IMPORT to "M9", TEST to "M9",
@@ -262,7 +265,18 @@ class Parser(private val tokens: List<Token>) {
     private fun or() = binaryLeft(::and, OR_OR)
     private fun and() = binaryLeft(::equality, AND_AND)
     private fun equality() = binaryLeft(::comparison, EQ_EQ, BANG_EQ)
-    private fun comparison() = binaryLeft(::range, LT, LT_EQ, GT, GT_EQ)
+    private fun comparison() = binaryLeft(::elvis, LT, LT_EQ, GT, GT_EQ)
+
+    /** `a ?? b`: a, or b if a is null. Groups to the right: `a ?? b ?? c`. */
+    private fun elvis(): Expr {
+        val left = range()
+        if (check(QUESTION_QUESTION)) {
+            val op = advance()
+            skipNewlines()
+            return Binary(left, op, elvis(), op.pos)
+        }
+        return left
+    }
     private fun additive() = binaryLeft(::multiplicative, PLUS, MINUS)
     private fun multiplicative() = binaryLeft(::unary, STAR, SLASH, PERCENT)
 
@@ -300,9 +314,17 @@ class Parser(private val tokens: List<Token>) {
         while (true) {
             expr = when {
                 check(LPAREN) -> finishCall(expr)
-                match(DOT) -> {
-                    val name = consume(IDENTIFIER, "Expected a name after '.'")
-                    Get(expr, name.text, name.pos)
+                check(LT) && expr is Variable && skipTypeArguments() -> finishCall(expr)
+                check(DOT) || check(QUESTION_DOT) -> {
+                    val safe = advance().type == QUESTION_DOT
+                    val name = consume(IDENTIFIER, "Expected a name after '${if (safe) "?." else "."}'")
+                    Get(expr, name.text, name.pos, safe)
+                }
+                check(LBRACKET) -> {
+                    val open = advance()
+                    val index = inBrackets { expression() }
+                    consume(RBRACKET, "Expected ']' after the index")
+                    Index(expr, index, open.pos)
                 }
                 // `f { ... }` calls f with a lambda
                 check(LBRACE) && allowTrailingLambda -> {
@@ -312,6 +334,30 @@ class Parser(private val tokens: List<Token>) {
                 else -> return expr
             }
         }
+    }
+
+    /**
+     * Skips type arguments in a call like `mutableListOf<String>()`. They're not used until the
+     * type checker (M6). If what follows `<` isn't `Types>(`, it's a comparison: rewind and return false.
+     */
+    private fun skipTypeArguments(): Boolean {
+        val start = current
+        try {
+            advance()
+            do { typeRef() } while (match(COMMA))
+            if (match(GT) && check(LPAREN)) return true
+        } catch (_: ZynError) {
+            // Not type arguments
+        }
+        current = start
+        return false
+    }
+
+    /** Inside ( ) and [ ], a { } is always a lambda again. */
+    private fun <T> inBrackets(parse: () -> T): T {
+        val outer = allowTrailingLambda
+        allowTrailingLambda = true
+        try { return parse() } finally { allowTrailingLambda = outer }
     }
 
     private fun finishCall(callee: Expr): Expr {
@@ -383,8 +429,10 @@ class Parser(private val tokens: List<Token>) {
             TRUE -> { advance(); BoolLit(true, token.pos) }
             FALSE -> { advance(); BoolLit(false, token.pos) }
             IDENTIFIER -> { advance(); Variable(token.text, token.pos) }
+            NULL -> { advance(); NullLit(token.pos) }
             IF -> { advance(); ifExpression(token) }
             LBRACE -> lambda()
+            LBRACKET -> { advance(); collectionLiteral(token) }
             LPAREN -> {
                 advance()
                 val outerTrailing = allowTrailingLambda
@@ -403,6 +451,36 @@ class Parser(private val tokens: List<Token>) {
                 }
                 throw syntaxError("Expected an expression, but found ${token.describe()}", token.pos)
             }
+        }
+    }
+
+    /** `[1, 2]` is a list, `["a": 1]` is a map, `[]` is an empty list and `[:]` an empty map. */
+    private fun collectionLiteral(open: Token): Expr = inBrackets {
+        if (match(COLON)) {
+            consume(RBRACKET, "Expected ']' after '[:'")
+            return@inBrackets MapLit(emptyList(), open.pos)
+        }
+        if (match(RBRACKET)) return@inBrackets ListLit(emptyList(), open.pos)
+
+        val first = expression()
+        if (match(COLON)) {
+            val entries = mutableListOf(first to expression())
+            while (match(COMMA)) {
+                if (check(RBRACKET)) break // trailing comma
+                val key = expression()
+                consume(COLON, "Expected ':' between the key and value, like: [\"a\": 1]")
+                entries += key to expression()
+            }
+            consume(RBRACKET, "Expected ']' to close the map")
+            MapLit(entries, open.pos)
+        } else {
+            val items = mutableListOf(first)
+            while (match(COMMA)) {
+                if (check(RBRACKET)) break // trailing comma
+                items += expression()
+            }
+            consume(RBRACKET, "Expected ']' to close the list")
+            ListLit(items, open.pos)
         }
     }
 

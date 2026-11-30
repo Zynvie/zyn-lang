@@ -113,7 +113,7 @@ class InterpreterTest {
 
     @Test
     fun `unsupported syntax says when it is coming`() {
-        assertContains(runError("let xs = [1, 2]"), "coming in M4")
+        assertContains(runError("enum Color { Red }"), "coming in M5")
     }
 
     @Test
