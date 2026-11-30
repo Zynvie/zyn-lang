@@ -6,7 +6,8 @@ import java.util.concurrent.TimeUnit
 /**
  * Builds native executables: Zyn → C (NativeCompiler) → Zig's C compiler → an executable.
  *
- * Zig is found as: $ZYN_ZIG, then `zig` on the PATH, then `python3 -m ziglang` (from `pip install ziglang`).
+ * Zig is found as: $ZYN_ZIG, then `zig` on the PATH, then the one Zyn downloaded (ZigDownload), then
+ * `python3 -m ziglang` (from `pip install ziglang`). If there's none, Zyn downloads it.
  * Zig can also build for other systems, e.g. a Windows .exe on Linux.
  */
 object NativeBuild {
@@ -23,6 +24,7 @@ object NativeBuild {
     fun findZig(): List<String>? {
         System.getenv("ZYN_ZIG")?.takeIf { it.isNotBlank() }?.let { return listOf(it) }
         if (works(listOf("zig", "version"))) return listOf("zig")
+        ZigDownload.installed()?.let { return listOf(it.path) }
         for (python in listOf("python3", "python")) {
             if (works(listOf(python, "-m", "ziglang", "version"))) return listOf(python, "-m", "ziglang")
         }
@@ -41,9 +43,21 @@ object NativeBuild {
         "    pip install ziglang\n" +
         "or download it from https://ziglang.org/download and put it on your PATH (or set ZYN_ZIG to it)."
 
+    /** Finds Zig, or downloads it (unless ZYN_NO_ZIG_DOWNLOAD is set). Returns the command, or an explanation of what failed. */
+    fun zigOrDownload(log: (String) -> Unit): Pair<List<String>?, String?> {
+        findZig()?.let { return it to null }
+        if (System.getenv("ZYN_NO_ZIG_DOWNLOAD").let { it != null && it != "0" }) return null to NO_ZIG
+        return try {
+            listOf(ZigDownload.install(log = log).path) to null
+        } catch (e: Exception) {
+            null to "Couldn't download Zig: ${e.message ?: e}\n\n$NO_ZIG"
+        }
+    }
+
     /** Writes the C code and the runtime into [dir], then compiles them to [output]. Returns Zig's output on failure. */
-    fun compile(cCode: String, dir: File, output: File, target: String?): String? {
-        val zig = findZig() ?: return NO_ZIG
+    fun compile(cCode: String, dir: File, output: File, target: String?, log: (String) -> Unit = { System.err.println(it) }): String? {
+        val (zig, problem) = zigOrDownload(log)
+        if (zig == null) return problem
         dir.mkdirs()
         File(dir, "program.c").writeText(cCode)
         for (name in RUNTIME_FILES) {
