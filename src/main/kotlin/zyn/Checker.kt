@@ -168,6 +168,42 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private val moduleScopes = mutableMapOf<String, Scope>()
     private val modulesBeingChecked = mutableListOf<String>()
 
+    // ---- REPL sessions: each entry is checked in a new scope on top of the previous ones ----
+
+    fun startSession(prelude: List<Stmt>) {
+        u.supertypes = ::supertypesOf
+        loadBuiltins()
+        preludeScope = Scope(builtins)
+        scope = preludeScope
+        checkStatements(prelude, expected = null, used = false)
+        scope = Scope(preludeScope).also { it.fileLevel = true }
+    }
+
+    /**
+     * Checks one REPL entry. Returns its errors (the entry is then forgotten) and the type of its
+     * last expression, so the REPL can show the value.
+     */
+    fun checkEntry(statements: List<Stmt>): Pair<List<ZynError>, Type?> {
+        errors = mutableListOf()
+        warnings.clear()
+        val previous = scope
+        val entry = Scope(previous).also { it.fileLevel = true }
+        scope = entry
+        val last = statements.lastOrNull()
+        val showValue = last is ExprStmt && last.expr !is IfExpr && last.expr !is MatchExpr
+        val type = checkStatements(statements, expected = null, used = showValue)
+        if (errors.isNotEmpty()) {
+            scope = previous
+            return errors.sortedWith(compareBy({ it.pos?.line ?: 0 }, { it.pos?.col ?: 0 })) to null
+        }
+        return emptyList<ZynError>() to (if (showValue) type else null)
+    }
+
+    /** Forgets the last entry, e.g. because it failed while running. */
+    fun forgetEntry() {
+        scope = scope.parent ?: scope
+    }
+
     fun check(program: List<Stmt>, prelude: List<Stmt> = emptyList()): List<ZynError> {
         u.supertypes = ::supertypesOf
         loadBuiltins()

@@ -103,6 +103,7 @@ Usage:
   zyn run <file.zyn>     Run a Zyn program
   zyn <file.zyn>         Same as 'zyn run'
   zyn test <file.zyn>    Run the program's test blocks
+  zyn repl               Type Zyn code and see results right away
   zyn --version          Show the version
 
 Imports are looked up next to the file you run: 'import utils.text' loads utils/text.zyn."""
@@ -116,11 +117,21 @@ fun main(args: Array<String>) {
         args[0] in setOf("-v", "--version") -> { println("zyn $ZYN_VERSION"); 0 }
         args[0] == "run" && args.size == 2 -> runFile(args[1], Mode.RUN)
         args[0] == "test" && args.size == 2 -> runFile(args[1], Mode.TEST)
+        args[0] == "repl" && args.size == 1 -> runRepl()
         args.size == 1 && args[0].endsWith(".zyn") -> runFile(args[0], Mode.RUN)
         else -> { System.err.println(USAGE); 64 }
     }
     System.out.flush()
     exitProcess(code)
+}
+
+private fun runRepl(): Int {
+    val thread = Thread(null, {
+        Repl(readLine = { readlnOrNull() }, output = { print(it); System.out.flush() }).run()
+    }, "zyn-repl", 1L shl 30)
+    thread.start()
+    thread.join()
+    return 0
 }
 
 private fun runFile(path: String, mode: Mode): Int {

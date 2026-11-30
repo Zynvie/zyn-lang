@@ -133,6 +133,9 @@
 58. Warnings don't stop the program: unused variables, `var`s that never change (use `let`), and unused loop
     variables and pattern bindings (use `_`). Names starting with `_` and top-level variables aren't warned about.
 
+59. `zyn repl` reads, checks and runs one entry at a time. Each entry is a new scope over the previous ones,
+    so names can be redefined. Expressions show their value; an entry that fails is forgotten.
+
 ### Changes to the tour since it was written
 
 - `text.toInt()?` became `try text.toInt()` (decision 7).

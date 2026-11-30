@@ -45,7 +45,8 @@ build/install/zyn/bin/zyn run examples/tour.zyn
 build/install/zyn/bin/zyn test examples/tour.zyn
 ```
 
-`zyn run` runs a program; `zyn test` runs its `test` blocks. Imports are found next to the file you run.
+`zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
+right away. Imports are found next to the file you run.
 
 Run Zyn's own tests with `./gradlew test`.
 
