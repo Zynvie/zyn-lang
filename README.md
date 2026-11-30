@@ -25,7 +25,29 @@ fn main() {
 
 ## Status
 
-In design. The interpreter is written in Kotlin.
+Milestone 1 of 10 is done: numbers, math, `let`/`var`, strings and `println`.
+The interpreter is written in Kotlin.
+
+## Build and run
+
+You need Java 17 or newer.
+
+```bash
+./gradlew installDist
+build/install/zyn/bin/zyn run examples/m1-calculator.zyn
+```
+
+Run the tests with `./gradlew test`.
+
+## Project layout
+
+| File | What it does |
+|---|---|
+| `src/main/kotlin/zyn/Lexer.kt` | Turns source text into tokens |
+| `src/main/kotlin/zyn/Parser.kt` | Turns tokens into a syntax tree (AST) |
+| `src/main/kotlin/zyn/Ast.kt` | The syntax tree node types |
+| `src/main/kotlin/zyn/Interpreter.kt` | Runs the syntax tree |
+| `src/main/kotlin/zyn/Main.kt` | The `zyn` command-line tool |
 
 - [DESIGN.md](DESIGN.md): the language design and roadmap
 - [examples/tour.zyn](examples/tour.zyn): a tour of every planned feature

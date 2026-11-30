@@ -1,0 +1,54 @@
+package zyn
+
+import java.io.File
+import kotlin.system.exitProcess
+
+const val ZYN_VERSION = "0.1.0"
+
+object Zyn {
+    /** Runs Zyn source code. Returns 0 on success, or an exit code on error. */
+    fun run(
+        source: String,
+        file: String = "<input>",
+        output: (String) -> Unit = { print(it) },
+        errors: (String) -> Unit = { System.err.println(it) },
+    ): Int {
+        return try {
+            val tokens = Lexer(source).tokenize()
+            val program = Parser(tokens).parseProgram()
+            Interpreter(output).run(program)
+            0
+        } catch (e: ZynError) {
+            errors(formatError(e, source, file))
+            if (e.kind == "Runtime error") 70 else 65
+        }
+    }
+}
+
+private const val USAGE = """Zyn $ZYN_VERSION
+
+Usage:
+  zyn run <file.zyn>    Run a Zyn program
+  zyn <file.zyn>        Same as 'zyn run'
+  zyn --version         Show the version"""
+
+fun main(args: Array<String>) {
+    val code = when {
+        args.isEmpty() || args[0] in setOf("-h", "--help", "help") -> { println(USAGE); 0 }
+        args[0] in setOf("-v", "--version") -> { println("zyn $ZYN_VERSION"); 0 }
+        args[0] == "run" && args.size == 2 -> runFile(args[1])
+        args.size == 1 && args[0].endsWith(".zyn") -> runFile(args[0])
+        else -> { System.err.println(USAGE); 64 }
+    }
+    System.out.flush()
+    exitProcess(code)
+}
+
+private fun runFile(path: String): Int {
+    val file = File(path)
+    if (!file.isFile) {
+        System.err.println("Error: file not found: $path")
+        return 66
+    }
+    return Zyn.run(file.readText(), file.name)
+}
