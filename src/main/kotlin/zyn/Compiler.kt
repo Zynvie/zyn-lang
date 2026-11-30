@@ -96,7 +96,12 @@ class Compiler(private val checker: Checker, private val file: String) {
         Types.CHAR -> JType.CHAR
         Types.STRING -> JType.STRING
         Types.UNIT -> JType.OBJECT
-        else -> notYet("values of type ${show(n)}", milestoneFor(n), pos)
+        // Collections, ranges, nullable values and generic values are objects (numbers boxed as Long, Double, ...)
+        else -> when {
+            n is NullableType || n is VarType || n is ParamType || n == Types.ANY -> JType.OBJECT
+            n is SimpleType && n.name in setOf("List", "MutableList", "Map", "MutableMap", "Range", "Iterable") -> JType.OBJECT
+            else -> notYet("values of type ${show(n)}", milestoneFor(n), pos)
+        }
     }
 
     /** The JVM type for a function's result: Unit (and Nothing) return nothing. */
@@ -106,9 +111,8 @@ class Compiler(private val checker: Checker, private val file: String) {
     }
 
     private fun milestoneFor(t: Type): String = when {
-        t is NullableType -> "C4"
         t is FnType -> "C3"
-        t is SimpleType && t.name in setOf("List", "MutableList", "Map", "MutableMap", "Range") -> "C2"
+        t is SimpleType && (checker.isDataName(t.name) || checker.enumInfo(t.name) != null) -> "C4"
         else -> "C5"
     }
 
@@ -247,16 +251,44 @@ class Compiler(private val checker: Checker, private val file: String) {
             else -> mv.visitLdcInsn(v)
         }
 
-        /** Converts the value on the stack from one type to another. */
+        /** Converts the value on the stack from one type to another, boxing and unboxing as needed. */
         private fun coerce(from: JType, to: JType, pos: Pos) {
             when {
                 from == to -> {}
+                to == JType.VOID -> pop(from)
                 from == JType.VOID && to == JType.OBJECT -> pushUnit()
                 from == JType.LONG && to == JType.DOUBLE -> mv.visitInsn(L2D)
                 from == JType.STRING && to == JType.OBJECT -> {}
+                to == JType.OBJECT -> box(from)
+                from == JType.OBJECT -> unbox(to)
                 else -> throw compileError("Can't convert $from to $to here", pos)
             }
         }
+
+        private fun box(type: JType) {
+            val (owner, desc) = when (type) {
+                JType.LONG -> "java/lang/Long" to "(J)Ljava/lang/Long;"
+                JType.DOUBLE -> "java/lang/Double" to "(D)Ljava/lang/Double;"
+                JType.BOOL -> "java/lang/Boolean" to "(Z)Ljava/lang/Boolean;"
+                else -> "java/lang/Character" to "(C)Ljava/lang/Character;"
+            }
+            mv.visitMethodInsn(INVOKESTATIC, owner, "valueOf", desc, false)
+        }
+
+        private fun unbox(type: JType) {
+            when (type) {
+                // Through Number, so an Int that arrives where a Float is wanted still works
+                JType.LONG -> { mv.visitTypeInsn(CHECKCAST, "java/lang/Number"); mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Number", "longValue", "()J", false) }
+                JType.DOUBLE -> { mv.visitTypeInsn(CHECKCAST, "java/lang/Number"); mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Number", "doubleValue", "()D", false) }
+                JType.BOOL -> { mv.visitTypeInsn(CHECKCAST, "java/lang/Boolean"); mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false) }
+                JType.CHAR -> { mv.visitTypeInsn(CHECKCAST, "java/lang/Character"); mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Character", "charValue", "()C", false) }
+                JType.STRING -> mv.visitTypeInsn(CHECKCAST, "java/lang/String")
+                else -> {}
+            }
+        }
+
+        /** What an expression's value should be on the stack: VOID for Unit and Nothing. */
+        private fun wanted(e: Expr): JType = returnType(typeOf(e), e.pos)
 
         private fun pushUnit() = mv.visitFieldInsn(GETSTATIC, "zyn/runtime/Unit", "INSTANCE", "Lzyn/runtime/Unit;")
 
@@ -349,8 +381,41 @@ class Compiler(private val checker: Checker, private val file: String) {
             }
         }
 
+        private fun assignIndex(s: AssignStmt, target: Index) {
+            val objType = norm(typeOf(target.obj)) as SimpleType
+            val isMap = objType.name == "Map" || objType.name == "MutableMap"
+            val elemType = valueType(elementType(objType), s.pos)
+            val obj = declare(null, JType.OBJECT)
+            expr(target.obj)
+            store(obj, JType.OBJECT)
+            val key = declare(null, if (isMap) JType.OBJECT else JType.LONG)
+            if (isMap) coerce(expr(target.index), JType.OBJECT, target.index.pos) else expr(target.index)
+            store(key, if (isMap) JType.OBJECT else JType.LONG)
+
+            load(obj, JType.OBJECT)
+            load(key, if (isMap) JType.OBJECT else JType.LONG)
+            if (s.op.type == EQ) {
+                coerce(expr(s.value), JType.OBJECT, s.value.pos)
+            } else {
+                // items[i] += x: read the current value first
+                load(obj, JType.OBJECT)
+                load(key, if (isMap) JType.OBJECT else JType.LONG)
+                if (isMap) mv.visitMethodInsn(INVOKESTATIC, RT, "mapGetExisting", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false)
+                else mv.visitMethodInsn(INVOKESTATIC, RT, "listGet", "(Ljava/lang/Object;J)Ljava/lang/Object;", false)
+                unbox(elemType)
+                val op = when (s.op.type) {
+                    PLUS_EQ -> PLUS; MINUS_EQ -> MINUS; STAR_EQ -> STAR; SLASH_EQ -> SLASH
+                    else -> PERCENT
+                }
+                coerce(arithmetic(op, elemType, expr(s.value), elemType, s.pos), JType.OBJECT, s.pos)
+            }
+            if (isMap) mv.visitMethodInsn(INVOKESTATIC, RT, "mapPut", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V", false)
+            else mv.visitMethodInsn(INVOKESTATIC, RT, "listSet", "(Ljava/lang/Object;JLjava/lang/Object;)V", false)
+        }
+
         private fun assign(s: AssignStmt) {
-            val target = s.target as? Variable ?: notYet("assigning to list items and properties", "C2", s.pos)
+            if (s.target is Index) return assignIndex(s, s.target)
+            val target = s.target as? Variable ?: notYet("assigning to properties", "C5", s.pos)
             val local = local(target.name)
             val type = local?.second ?: globals[target.name] ?: throw compileError("Unknown variable '${target.name}'", target.pos)
             if (s.op.type == EQ) {
@@ -367,10 +432,68 @@ class Compiler(private val checker: Checker, private val file: String) {
             if (local != null) store(local.first, type) else mv.visitFieldInsn(PUTSTATIC, className, target.name, type.desc)
         }
 
-        /** for i in a..b / a..<b. Other loops come with collections in C2. */
+        /** for x in list / string / range, for i, x in list, for key, value in map. */
+        private fun iteratorLoop(s: ForStmt) = scoped {
+            val iterType = typeOf(s.iterable)
+            val isMap = (norm(iterType) as SimpleType).name.let { it == "Map" || it == "MutableMap" }
+            val types = loopTypes(iterType, s.names.size).map { valueType(it, s.pos) }
+            val iterator = declare(null, JType.OBJECT)
+            expr(s.iterable)
+            mv.visitMethodInsn(INVOKESTATIC, RT, "iterator", "(Ljava/lang/Object;)Ljava/util/Iterator;", false)
+            store(iterator, JType.OBJECT)
+            val withIndex = s.names.size == 2 && !isMap
+            val index = if (withIndex) declare(null, JType.LONG) else -1
+            if (withIndex) { mv.visitInsn(LCONST_0); store(index, JType.LONG) }
+
+            val top = Label()
+            val next = Label()
+            val done = Label()
+            mv.visitLabel(top)
+            load(iterator, JType.OBJECT)
+            mv.visitMethodInsn(INVOKEINTERFACE, "java/util/Iterator", "hasNext", "()Z", true)
+            mv.visitJumpInsn(IFEQ, done)
+            scoped {
+                load(iterator, JType.OBJECT)
+                mv.visitMethodInsn(INVOKEINTERFACE, "java/util/Iterator", "next", "()Ljava/lang/Object;", true)
+                if (isMap) {
+                    mv.visitTypeInsn(CHECKCAST, "java/util/Map\$Entry")
+                    val entry = declare(null, JType.OBJECT)
+                    store(entry, JType.OBJECT)
+                    for ((i, method) in listOf("getKey", "getValue").withIndex()) {
+                        load(entry, JType.OBJECT)
+                        mv.visitMethodInsn(INVOKEINTERFACE, "java/util/Map\$Entry", method, "()Ljava/lang/Object;", true)
+                        unbox(types[i])
+                        store(declare(s.names[i], types[i]), types[i])
+                    }
+                } else {
+                    val itemType = types.last()
+                    unbox(itemType)
+                    val item = declare(s.names.last(), itemType)
+                    store(item, itemType)
+                    if (withIndex) {
+                        load(index, JType.LONG)
+                        store(declare(s.names[0], JType.LONG), JType.LONG)
+                    }
+                }
+                loops.addLast(Loop(next, done))
+                block(s.body)
+                loops.removeLast()
+            }
+            mv.visitLabel(next)
+            if (withIndex) {
+                load(index, JType.LONG)
+                mv.visitInsn(LCONST_1)
+                mv.visitInsn(LADD)
+                store(index, JType.LONG)
+            }
+            mv.visitJumpInsn(GOTO, top)
+            mv.visitLabel(done)
+        }
+
+        /** for i in a..b / a..<b is compiled to a plain counting loop; anything else uses an iterator. */
         private fun forLoop(s: ForStmt) {
-            val range = s.iterable as? RangeExpr ?: notYet("loops over lists, strings and range variables", "C2", s.iterable.pos)
-            if (s.names.size != 1) notYet("loops with two names", "C2", s.pos)
+            val range = s.iterable as? RangeExpr
+            if (range == null || s.names.size != 1) return iteratorLoop(s)
             scoped {
                 val counter = declare(null, JType.LONG)
                 val end = declare(null, JType.LONG)
@@ -422,7 +545,15 @@ class Compiler(private val checker: Checker, private val file: String) {
 
         // ---- Expressions: each pushes its value and returns its JVM type ----
 
-        fun expr(e: Expr): JType = when (e) {
+        /** Pushes the value of [e] as the JVM type of its Zyn type (unboxing after smart casts, for example). */
+        fun expr(e: Expr): JType {
+            val produced = exprRaw(e)
+            val want = wanted(e)
+            coerce(produced, want, e.pos)
+            return want
+        }
+
+        private fun exprRaw(e: Expr): JType = when (e) {
             is IntLit -> { pushLong(e.value); JType.LONG }
             is FloatLit -> { mv.visitLdcInsn(e.value); JType.DOUBLE }
             is BoolLit -> { mv.visitInsn(if (e.value) ICONST_1 else ICONST_0); JType.BOOL }
@@ -444,12 +575,106 @@ class Compiler(private val checker: Checker, private val file: String) {
             is Binary -> binary(e)
             is IfExpr -> ifExpr(e)
             is Call -> call(e)
-            is NullLit -> notYet("null", "C4", e.pos)
-            is ListLit, is MapLit, is Index, is RangeExpr -> notYet("lists, maps and ranges", "C2", e.pos)
+            is NullLit -> { mv.visitInsn(ACONST_NULL); JType.OBJECT }
+            is ListLit -> {
+                objectArray(e.items)
+                mv.visitMethodInsn(INVOKESTATIC, RT, "list", "([Ljava/lang/Object;)Ljava/util/List;", false)
+                JType.OBJECT
+            }
+            is MapLit -> {
+                objectArray(e.entries.flatMap { listOf(it.first, it.second) })
+                mv.visitMethodInsn(INVOKESTATIC, RT, "map", "([Ljava/lang/Object;)Ljava/util/Map;", false)
+                JType.OBJECT
+            }
+            is RangeExpr -> {
+                expr(e.start)
+                expr(e.end)
+                mv.visitInsn(if (e.inclusive) ICONST_1 else ICONST_0)
+                mv.visitMethodInsn(INVOKESTATIC, RT, "range", "(JJZ)Lzyn/runtime/Range;", false)
+                JType.OBJECT
+            }
+            is Index -> index(e)
+            is Get -> get(e)
             is Lambda -> notYet("lambdas", "C3", e.pos)
             is MatchExpr -> notYet("match", "C4", e.pos)
-            is Get -> notYet("members like .length", "C2", e.pos)
+            is IsExpr -> notYet("'is'", "C4", e.pos)
             else -> notYet("this expression", "a later milestone", e.pos)
+        }
+
+        /** Pushes an Object[] holding the (boxed) values of [items]. */
+        private fun objectArray(items: List<Expr>) {
+            pushInt(items.size)
+            mv.visitTypeInsn(ANEWARRAY, "java/lang/Object")
+            for ((i, item) in items.withIndex()) {
+                mv.visitInsn(DUP)
+                pushInt(i)
+                coerce(expr(item), JType.OBJECT, item.pos)
+                mv.visitInsn(AASTORE)
+            }
+        }
+
+        private fun index(e: Index): JType {
+            val objType = norm(typeOf(e.obj)) as SimpleType
+            expr(e.obj)
+            return when (objType.name) {
+                "String" -> {
+                    expr(e.index)
+                    mv.visitMethodInsn(INVOKESTATIC, RT, "charAt", "(Ljava/lang/String;J)C", false)
+                    JType.CHAR
+                }
+                "Map", "MutableMap" -> {
+                    coerce(expr(e.index), JType.OBJECT, e.index.pos)
+                    mv.visitMethodInsn(INVOKESTATIC, RT, "mapGet", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false)
+                    JType.OBJECT
+                }
+                else -> {
+                    expr(e.index)
+                    mv.visitMethodInsn(INVOKESTATIC, RT, "listGet", "(Ljava/lang/Object;J)Ljava/lang/Object;", false)
+                    JType.OBJECT
+                }
+            }
+        }
+
+        /** obj.name, or obj?.name: null when obj is null. */
+        private fun get(e: Get): JType {
+            val objType = nonNull(typeOf(e.obj))
+            if (!e.safe) {
+                expr(e.obj)
+                return property(objType, e.name, e.pos)
+            }
+            val isNull = Label()
+            val end = Label()
+            coerce(expr(e.obj), JType.OBJECT, e.pos)
+            mv.visitInsn(DUP)
+            mv.visitJumpInsn(IFNULL, isNull)
+            unbox(valueType(objType, e.pos))
+            coerce(property(objType, e.name, e.pos), JType.OBJECT, e.pos)
+            mv.visitJumpInsn(GOTO, end)
+            mv.visitLabel(isNull) // the null from DUP is the result
+            mv.visitLabel(end)
+            return JType.OBJECT
+        }
+
+        /** Reads a property of the value on the stack. */
+        private fun property(objType: Type, name: String, pos: Pos): JType {
+            val t = norm(objType) as? SimpleType ?: notYet("this member", "C5", pos)
+            fun rt(method: String, desc: String, result: JType): JType {
+                mv.visitMethodInsn(INVOKESTATIC, RT, method, desc, false)
+                return result
+            }
+            return when ("${t.name}.$name") {
+                "String.length" -> {
+                    mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/String", "length", "()I", false)
+                    mv.visitInsn(I2L)
+                    JType.LONG
+                }
+                "Char.code" -> { mv.visitInsn(I2L); JType.LONG }
+                "String.indices", "List.indices", "MutableList.indices" -> rt("indices", "(Ljava/lang/Object;)Lzyn/runtime/Range;", JType.OBJECT)
+                "List.size", "MutableList.size", "Map.size", "MutableMap.size" -> rt("size", "(Ljava/lang/Object;)J", JType.LONG)
+                "Map.keys", "MutableMap.keys" -> rt("keys", "(Ljava/lang/Object;)Ljava/util/List;", JType.OBJECT)
+                "Map.values", "MutableMap.values" -> rt("values", "(Ljava/lang/Object;)Ljava/util/List;", JType.OBJECT)
+                else -> notYet("the member '$name' of ${show(t)}", if (checker.isDataName(t.name)) "C4" else "C5", pos)
+            }
         }
 
         private fun loadVariable(name: String, pos: Pos): JType {
@@ -485,6 +710,10 @@ class Compiler(private val checker: Checker, private val file: String) {
                 mv.visitMethodInsn(INVOKEVIRTUAL, "java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;", false)
                 return JType.STRING
             }
+            if (result == JType.OBJECT) { // list + list
+                mv.visitMethodInsn(INVOKESTATIC, RT, "concat", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;", false)
+                return JType.OBJECT
+            }
             if (result == JType.LONG) {
                 val method = mapOf(PLUS to "add", MINUS to "sub", STAR to "mul", SLASH to "div", PERCENT to "rem").getValue(op)
                 mv.visitMethodInsn(INVOKESTATIC, RT, method, "(JJ)J", false)
@@ -510,7 +739,17 @@ class Compiler(private val checker: Checker, private val file: String) {
                 mv.visitLabel(end)
                 return JType.BOOL
             }
-            if (op == QUESTION_QUESTION) notYet("null and ??", "C4", e.pos)
+            if (op == QUESTION_QUESTION) {
+                // left ?? right: the left value unless it's null
+                val end = Label()
+                coerce(expr(e.left), JType.OBJECT, e.left.pos)
+                mv.visitInsn(DUP)
+                mv.visitJumpInsn(IFNONNULL, end)
+                mv.visitInsn(POP)
+                coerce(expr(e.right), JType.OBJECT, e.right.pos)
+                mv.visitLabel(end)
+                return JType.OBJECT
+            }
 
             if (op in setOf(PLUS, MINUS, STAR, SLASH, PERCENT)) {
                 val result = valueType(typeOf(e), e.pos)
@@ -552,7 +791,7 @@ class Compiler(private val checker: Checker, private val file: String) {
                 op == EQ_EQ || op == BANG_EQ -> {
                     coerce(expr(e.left), JType.OBJECT, e.pos)
                     coerce(expr(e.right), JType.OBJECT, e.pos)
-                    mv.visitMethodInsn(INVOKESTATIC, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z", false)
+                    mv.visitMethodInsn(INVOKESTATIC, RT, "eq", "(Ljava/lang/Object;Ljava/lang/Object;)Z", false)
                     mv.visitJumpInsn(if (op == EQ_EQ) IFNE else IFEQ, trueLabel)
                 }
                 else -> { // String < String
@@ -587,7 +826,10 @@ class Compiler(private val checker: Checker, private val file: String) {
         }
 
         private fun call(e: Call): JType {
-            val callee = e.callee as? Variable ?: notYet("calling methods and function values", "C2", e.pos)
+            val usedSig = checker.callSigs[e]
+            val isPrint = e.callee is Variable && (e.callee as Variable).name.let { it == "print" || it == "println" }
+            if (usedSig != null && usedSig in checker.builtinSigSet && !isPrint) return builtinCall(e, usedSig)
+            val callee = e.callee as? Variable ?: notYet("calling methods and function values", "C5", e.pos)
             val name = callee.name
             if (local(name) != null || name in globals) notYet("calling function values", "C3", e.pos)
 
@@ -626,6 +868,72 @@ class Compiler(private val checker: Checker, private val file: String) {
             val ret = returnType(sig.ret, e.pos)
             mv.visitMethodInsn(INVOKESTATIC, className, name, descriptor(paramTypes, ret), false)
             return ret
+        }
+
+        /** A call to a built-in: list.take(2), take(list, 2), sqrt(x), "a".uppercase(), xs?.size() ... */
+        private fun builtinCall(e: Call, sig: Sig): JType {
+            if (takesFunction(sig)) notYet("'${sig.name}' (it takes a function)", "C3", e.pos)
+            val receiverExpr: Expr? = when {
+                sig.receiver == null -> null
+                e.callee is Get -> (e.callee as Get).obj
+                else -> e.args[0]
+            }
+            val args = if (sig.receiver != null && e.callee !is Get) e.args.drop(1) else e.args
+            val safe = (e.callee as? Get)?.safe == true
+            val paramTypes = sig.params.map { valueType(it.type, e.pos).let { t -> if (it.vararg) JType.OBJECT else t } }
+            val receiverType = sig.receiver?.let { valueType(it, e.pos) }
+            val ret = returnType(sig.ret, e.pos)
+            val desc = buildString {
+                append("(")
+                receiverType?.let { append(it.desc) }
+                sig.params.forEachIndexed { i, p -> append(if (p.vararg) "[Ljava/lang/Object;" else paramTypes[i].desc) }
+                append(")")
+                append(ret.desc)
+            }
+
+            val isNull = Label()
+            val end = Label()
+            if (receiverExpr != null) {
+                if (safe) {
+                    coerce(expr(receiverExpr), JType.OBJECT, e.pos)
+                    mv.visitInsn(DUP)
+                    mv.visitJumpInsn(IFNULL, isNull)
+                    unbox(receiverType!!)
+                } else {
+                    coerce(expr(receiverExpr), receiverType!!, receiverExpr.pos)
+                }
+            }
+            pushArgs(sig, args, e.named, paramTypes)
+            mv.visitMethodInsn(INVOKESTATIC, "zyn/runtime/Std", stdName(sig), desc, false)
+            if (!safe) return ret
+            coerce(ret, JType.OBJECT, e.pos)
+            mv.visitJumpInsn(GOTO, end)
+            mv.visitLabel(isNull)
+            mv.visitLabel(end)
+            return JType.OBJECT
+        }
+
+        /** Pushes arguments in parameter order. They run in the order they're written. vararg ones go into an array. */
+        private fun pushArgs(sig: Sig, positional: List<Expr>, named: List<Pair<String, Expr>>, paramTypes: List<JType>) {
+            val varargIndex = sig.params.indexOfFirst { it.vararg }
+            if (varargIndex >= 0) {
+                // Only built-ins like listOf have vararg, and they have nothing after it
+                positional.take(varargIndex).forEachIndexed { i, a -> coerce(expr(a), paramTypes[i], a.pos) }
+                objectArray(positional.drop(varargIndex))
+                return
+            }
+            val inOrder = named.isNotEmpty()
+            val slots = arrayOfNulls<Int>(sig.params.size)
+            for ((i, arg) in positional.withIndex()) {
+                coerce(expr(arg), paramTypes[i], arg.pos)
+                if (inOrder) slots[i] = declare(null, paramTypes[i]).also { store(it, paramTypes[i]) }
+            }
+            for ((argName, arg) in named) {
+                val i = sig.params.indexOfFirst { it.name == argName }
+                coerce(expr(arg), paramTypes[i], arg.pos)
+                slots[i] = declare(null, paramTypes[i]).also { store(it, paramTypes[i]) }
+            }
+            if (inOrder) for (i in sig.params.indices) slots[i]?.let { load(it, paramTypes[i]) }
         }
 
         private fun printCall(e: Call, name: String): JType {

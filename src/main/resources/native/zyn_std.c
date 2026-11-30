@@ -1,0 +1,660 @@
+/* The standard library for native programs. It mirrors Std.java and Stdlib.kt: same results, same errors. */
+#include "zyn.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+uint32_t zyn_utf8_next(ZynString* s, int64_t* pos);
+int64_t zyn_utf8_offset(ZynString* s, int64_t index);
+ZynVal zyn_map_new_value(void);
+ZynVal zyn_map_remove(ZynVal map, ZynVal key);
+void zyn_map_clear(ZynVal map);
+ZynVal zyn_map_copy(ZynVal map);
+
+/* ---- Helpers ---- */
+
+/** The items of a list or range. Lists are returned as they are; don't change them. */
+static ZynList* items(ZynVal seq) {
+    if (seq.tag == ZYN_LIST) return seq.p;
+    ZynList* l = zyn_list_new(8);
+    ZynIter it;
+    zyn_iter_init(&it, seq, 0);
+    ZynVal v;
+    while (zyn_iter_next(&it, NULL, &v)) zyn_list_push(l, v);
+    return l;
+}
+
+static ZynList* copy(ZynList* l) {
+    ZynList* c = zyn_list_new(l->len);
+    for (int64_t i = 0; i < l->len; i++) zyn_list_push(c, l->items[i]);
+    return c;
+}
+
+_Noreturn static void fail(const char* message, int line) { zyn_error("Runtime error", message, line); }
+
+static void require_not_empty(ZynList* l, const char* name, int line) {
+    if (l->len == 0) {
+        char msg[100];
+        snprintf(msg, sizeof msg, "'%s' was called on an empty list", name);
+        fail(msg, line);
+    }
+}
+
+static int64_t count_arg(int64_t n, const char* name, int line) {
+    if (n < 0) {
+        char msg[120];
+        snprintf(msg, sizeof msg, "'%s' needs a count of 0 or more, but got %lld", name, (long long)n);
+        fail(msg, line);
+    }
+    return n;
+}
+
+static ZynString* cstr(const char* s) { return zyn_string(s, (int64_t)strlen(s)); }
+
+/** Stable merge sort, like Java's List.sort. */
+static int sort_line;
+static bool sort_descending;
+
+static int cmp(ZynVal a, ZynVal b) {
+    int c = zyn_compare(a, b, sort_line);
+    return sort_descending ? -c : c;
+}
+
+static void merge_sort(ZynVal* a, ZynVal* tmp, int64_t n) {
+    if (n < 2) return;
+    int64_t mid = n / 2;
+    merge_sort(a, tmp, mid);
+    merge_sort(a + mid, tmp, n - mid);
+    int64_t i = 0, j = mid, k = 0;
+    while (i < mid && j < n) tmp[k++] = cmp(a[j], a[i]) < 0 ? a[j++] : a[i++];
+    while (i < mid) tmp[k++] = a[i++];
+    while (j < n) tmp[k++] = a[j++];
+    memcpy(a, tmp, sizeof(ZynVal) * (size_t)n);
+}
+
+static ZynVal sorted(ZynVal seq, bool descending, int line) {
+    ZynList* c = copy(items(seq));
+    ZynVal* tmp = zyn_alloc(sizeof(ZynVal) * (size_t)(c->len + 1));
+    sort_line = line;
+    sort_descending = descending;
+    merge_sort(c->items, tmp, c->len);
+    free(tmp);
+    return zyn_v_list(c);
+}
+
+/* ---- Plain functions ---- */
+
+_Noreturn void zs_fn_panic__s(ZynString* message, int line) { zyn_error("Panic", message->data, line); }
+
+void zs_fn_assert__b(bool condition, int line) {
+    if (!condition) zyn_error("Assertion failed", "the condition was false", line);
+}
+
+void zs_fn_assert__bs(bool condition, ZynString* message, int line) {
+    if (!condition) zyn_error("Assertion failed", message->data, line);
+}
+
+static void add_quoted(ZynBuilder* sb, ZynVal v) {
+    if (v.tag == ZYN_STRING) {
+        zyn_sb_add_bytes(sb, "\"", 1);
+        zyn_sb_add(sb, v.p);
+        zyn_sb_add_bytes(sb, "\"", 1);
+    } else {
+        zyn_sb_add(sb, zyn_to_str(v));
+    }
+}
+
+void zs_fn_assertEq__vv(ZynVal actual, ZynVal expected, int line) {
+    if (zyn_eq(actual, expected)) return;
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    zyn_sb_add_bytes(&sb, "expected ", 9);
+    add_quoted(&sb, expected);
+    zyn_sb_add_bytes(&sb, ", but got ", 10);
+    add_quoted(&sb, actual);
+    zyn_error("Assertion failed", zyn_sb_done(&sb)->data, line);
+}
+
+ZynVal zs_fn_listOf__V(int64_t n, ZynVal* xs, int line) { (void)line; return zyn_list_lit(n, xs); }
+ZynVal zs_fn_mutableListOf__V(int64_t n, ZynVal* xs, int line) { (void)line; return zyn_list_lit(n, xs); }
+ZynVal zs_fn_mutableMapOf__(int line) { (void)line; return zyn_map_new_value(); }
+double zs_fn_sqrt__v(ZynVal x, int line) { (void)line; return sqrt(zyn_as_float(x)); }
+double zs_fn_pow__vv(ZynVal b, ZynVal e, int line) { (void)line; return pow(zyn_as_float(b), zyn_as_float(e)); }
+
+ZynVal zs_fn_abs__v(ZynVal x, int line) {
+    if (x.tag == ZYN_INT) {
+        if (x.i == INT64_MIN) fail("Int overflow", line);
+        return zyn_v_int(x.i < 0 ? -x.i : x.i);
+    }
+    return zyn_v_float(fabs(x.f));
+}
+
+int64_t zs_fn_floor__v(ZynVal x, int line) { (void)line; return (int64_t)floor(zyn_as_float(x)); }
+int64_t zs_fn_ceil__v(ZynVal x, int line) { (void)line; return (int64_t)ceil(zyn_as_float(x)); }
+/* Java's Math.round: halves round up (toward positive infinity) */
+int64_t zs_fn_round__v(ZynVal x, int line) { (void)line; return (int64_t)floor(zyn_as_float(x) + 0.5); }
+ZynVal zs_fn_minOf__vv(ZynVal a, ZynVal b, int line) { return zyn_compare(b, a, line) < 0 ? b : a; }
+ZynVal zs_fn_maxOf__vv(ZynVal a, ZynVal b, int line) { return zyn_compare(b, a, line) > 0 ? b : a; }
+
+/* ---- Lists and ranges ---- */
+
+int64_t zs_seq_count__(ZynVal s, int line) { (void)line; return items(s)->len; }
+bool zs_seq_any__(ZynVal s, int line) { (void)line; return items(s)->len > 0; }
+bool zs_seq_none__(ZynVal s, int line) { (void)line; return items(s)->len == 0; }
+bool zs_seq_isEmpty__(ZynVal s, int line) { (void)line; return items(s)->len == 0; }
+bool zs_seq_isNotEmpty__(ZynVal s, int line) { (void)line; return items(s)->len > 0; }
+
+ZynVal zs_seq_first__(ZynVal s, int line) {
+    ZynList* l = items(s);
+    require_not_empty(l, "first", line);
+    return l->items[0];
+}
+
+ZynVal zs_seq_last__(ZynVal s, int line) {
+    ZynList* l = items(s);
+    require_not_empty(l, "last", line);
+    return l->items[l->len - 1];
+}
+
+ZynVal zs_seq_firstOrNull__(ZynVal s, int line) {
+    (void)line;
+    ZynList* l = items(s);
+    return l->len == 0 ? ZYN_NULLV : l->items[0];
+}
+
+ZynVal zs_seq_lastOrNull__(ZynVal s, int line) {
+    (void)line;
+    ZynList* l = items(s);
+    return l->len == 0 ? ZYN_NULLV : l->items[l->len - 1];
+}
+
+ZynVal zs_seq_sum__(ZynVal s, int line) {
+    ZynList* l = items(s);
+    bool all_ints = true;
+    for (int64_t i = 0; i < l->len; i++) if (l->items[i].tag != ZYN_INT) all_ints = false;
+    if (all_ints) {
+        int64_t total = 0;
+        for (int64_t i = 0; i < l->len; i++) {
+            if (__builtin_add_overflow(total, l->items[i].i, &total)) fail("Int overflow in sum", line);
+        }
+        return zyn_v_int(total);
+    }
+    double total = 0;
+    for (int64_t i = 0; i < l->len; i++) total += zyn_as_float(l->items[i]);
+    return zyn_v_float(total);
+}
+
+double zs_seq_average__(ZynVal s, int line) {
+    ZynList* l = items(s);
+    require_not_empty(l, "average", line);
+    double total = 0;
+    for (int64_t i = 0; i < l->len; i++) total += zyn_as_float(l->items[i]);
+    return total / (double)l->len;
+}
+
+ZynVal zs_seq_minOrNull__(ZynVal s, int line) {
+    ZynList* l = items(s);
+    if (l->len == 0) return ZYN_NULLV;
+    ZynVal best = l->items[0];
+    for (int64_t i = 1; i < l->len; i++) if (zyn_compare(l->items[i], best, line) < 0) best = l->items[i];
+    return best;
+}
+
+ZynVal zs_seq_maxOrNull__(ZynVal s, int line) {
+    ZynList* l = items(s);
+    if (l->len == 0) return ZYN_NULLV;
+    ZynVal best = l->items[0];
+    for (int64_t i = 1; i < l->len; i++) if (zyn_compare(l->items[i], best, line) > 0) best = l->items[i];
+    return best;
+}
+
+ZynVal zs_seq_min__(ZynVal s, int line) {
+    require_not_empty(items(s), "min", line);
+    return zs_seq_minOrNull__(s, line);
+}
+
+ZynVal zs_seq_max__(ZynVal s, int line) {
+    require_not_empty(items(s), "max", line);
+    return zs_seq_maxOrNull__(s, line);
+}
+
+ZynVal zs_seq_sorted__(ZynVal s, int line) { return sorted(s, false, line); }
+ZynVal zs_seq_sortedDescending__(ZynVal s, int line) { return sorted(s, true, line); }
+
+ZynVal zs_seq_take__i(ZynVal s, int64_t n, int line) {
+    ZynList* l = items(s);
+    int64_t k = count_arg(n, "take", line);
+    if (k > l->len) k = l->len;
+    return zyn_list_lit(k, l->items);
+}
+
+ZynVal zs_seq_drop__i(ZynVal s, int64_t n, int line) {
+    ZynList* l = items(s);
+    int64_t k = count_arg(n, "drop", line);
+    if (k > l->len) k = l->len;
+    return zyn_list_lit(l->len - k, l->items + k);
+}
+
+ZynVal zs_seq_chunked__i(ZynVal s, int64_t size, int line) {
+    if (size <= 0) fail("chunked needs a size above 0", line);
+    ZynList* l = items(s);
+    ZynList* result = zyn_list_new(8);
+    for (int64_t i = 0; i < l->len; i += size) {
+        int64_t n = l->len - i < size ? l->len - i : size;
+        zyn_list_push(result, zyn_list_lit(n, l->items + i));
+    }
+    return zyn_v_list(result);
+}
+
+ZynVal zs_seq_distinct__(ZynVal s, int line) {
+    (void)line;
+    ZynList* l = items(s);
+    ZynVal seen = zyn_map_new_value();
+    ZynList* result = zyn_list_new(l->len);
+    for (int64_t i = 0; i < l->len; i++) {
+        if (zyn_map_get(seen, l->items[i]).tag == ZYN_NULL) {
+            zyn_map_put(seen, l->items[i], zyn_v_bool(true));
+            zyn_list_push(result, l->items[i]);
+        }
+    }
+    return zyn_v_list(result);
+}
+
+ZynString* zs_seq_joinToString__s(ZynVal s, ZynString* separator, int line) {
+    (void)line;
+    ZynList* l = items(s);
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    for (int64_t i = 0; i < l->len; i++) {
+        if (i > 0) zyn_sb_add(&sb, separator);
+        zyn_sb_add(&sb, zyn_to_str(l->items[i]));
+    }
+    return zyn_sb_done(&sb);
+}
+
+ZynString* zs_seq_joinToString__(ZynVal s, int line) { return zs_seq_joinToString__s(s, cstr(", "), line); }
+ZynVal zs_seq_toList__(ZynVal s, int line) { (void)line; return zyn_v_list(copy(items(s))); }
+ZynVal zs_seq_toMutableList__(ZynVal s, int line) { (void)line; return zyn_v_list(copy(items(s))); }
+
+int64_t zs_list_indexOf__v(ZynVal list, ZynVal item, int line) {
+    (void)line;
+    ZynList* l = list.p;
+    for (int64_t i = 0; i < l->len; i++) {
+        /* Strict, like Java's equals: 1 and 1.0 differ */
+        if (l->items[i].tag == item.tag && zyn_eq(l->items[i], item)) return i;
+    }
+    return -1;
+}
+
+bool zs_list_contains__v(ZynVal list, ZynVal item, int line) { return zs_list_indexOf__v(list, item, line) >= 0; }
+
+ZynVal zs_list_reversed__(ZynVal list, int line) {
+    (void)line;
+    ZynList* l = list.p;
+    ZynList* r = zyn_list_new(l->len);
+    for (int64_t i = l->len - 1; i >= 0; i--) zyn_list_push(r, l->items[i]);
+    return zyn_v_list(r);
+}
+
+ZynVal zs_list_flatten__(ZynVal list, int line) {
+    (void)line;
+    ZynList* l = list.p;
+    ZynList* r = zyn_list_new(l->len);
+    for (int64_t i = 0; i < l->len; i++) {
+        ZynList* inner = l->items[i].p;
+        for (int64_t j = 0; j < inner->len; j++) zyn_list_push(r, inner->items[j]);
+    }
+    return zyn_v_list(r);
+}
+
+void zs_list_add__v(ZynVal list, ZynVal item, int line) { (void)line; zyn_list_push(list.p, item); }
+
+void zs_list_addAll__v(ZynVal list, ZynVal more, int line) {
+    (void)line;
+    ZynList* m = copy(more.p); /* copy first, in case a list is added to itself */
+    for (int64_t i = 0; i < m->len; i++) zyn_list_push(list.p, m->items[i]);
+}
+
+void zs_list_insert__iv(ZynVal list, int64_t index, ZynVal item, int line) {
+    ZynList* l = list.p;
+    if (index < 0 || index > l->len) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "Index %lld is out of bounds for inserting into a List of size %lld", (long long)index, (long long)l->len);
+        fail(msg, line);
+    }
+    zyn_list_push(l, item);
+    memmove(l->items + index + 1, l->items + index, sizeof(ZynVal) * (size_t)(l->len - 1 - index));
+    l->items[index] = item;
+}
+
+ZynVal zs_list_removeAt__i(ZynVal list, int64_t index, int line) {
+    ZynVal removed = zyn_list_get(list, index, line); /* checks the index */
+    ZynList* l = list.p;
+    memmove(l->items + index, l->items + index + 1, sizeof(ZynVal) * (size_t)(l->len - 1 - index));
+    l->len--;
+    return removed;
+}
+
+bool zs_list_remove__v(ZynVal list, ZynVal item, int line) {
+    int64_t i = zs_list_indexOf__v(list, item, line);
+    if (i < 0) return false;
+    zs_list_removeAt__i(list, i, line);
+    return true;
+}
+
+void zs_list_clear__(ZynVal list, int line) { (void)line; ((ZynList*)list.p)->len = 0; }
+
+/* ---- Ranges ---- */
+
+bool zs_range_contains__i(ZynVal range, int64_t x, int line) {
+    (void)line;
+    ZynRange* r = range.p;
+    bool in_bounds = r->step > 0 ? (x >= r->first && x <= r->last) : (x <= r->first && x >= r->last);
+    return in_bounds && (x - r->first) % r->step == 0;
+}
+
+ZynVal zs_range_reversed__(ZynVal range, int line) {
+    (void)line;
+    ZynRange* r = range.p;
+    ZynRange* n = zyn_alloc(sizeof(ZynRange));
+    *n = (ZynRange){r->last, r->first, -r->step};
+    return zyn_v_range(n);
+}
+
+ZynVal zs_range_step__i(ZynVal range, int64_t step, int line) {
+    if (step <= 0) {
+        char msg[80];
+        snprintf(msg, sizeof msg, "step must be positive, but got %lld", (long long)step);
+        fail(msg, line);
+    }
+    ZynRange* r = range.p;
+    ZynRange* n = zyn_alloc(sizeof(ZynRange));
+    *n = (ZynRange){r->first, r->last, r->step > 0 ? step : -step};
+    return zyn_v_range(n);
+}
+
+/* ---- Maps ---- */
+
+bool zs_map_containsKey__v(ZynVal map, ZynVal key, int line) {
+    (void)line;
+    ZynMap* m = map.p;
+    for (int64_t i = 0; i < m->len; i++) {
+        if (!m->entries[i].removed && m->entries[i].key.tag == key.tag && zyn_eq(m->entries[i].key, key)) return true;
+    }
+    return false;
+}
+
+bool zs_map_contains__v(ZynVal map, ZynVal key, int line) { return zs_map_containsKey__v(map, key, line); }
+
+ZynVal zs_map_getOrDefault__vv(ZynVal map, ZynVal key, ZynVal fallback, int line) {
+    (void)line;
+    ZynVal v = zyn_map_get(map, key);
+    return v.tag == ZYN_NULL ? fallback : v;
+}
+
+bool zs_map_isEmpty__(ZynVal map, int line) { (void)line; return ((ZynMap*)map.p)->count == 0; }
+bool zs_map_isNotEmpty__(ZynVal map, int line) { (void)line; return ((ZynMap*)map.p)->count > 0; }
+ZynVal zs_map_toMutableMap__(ZynVal map, int line) { (void)line; return zyn_map_copy(map); }
+int64_t zs_map_count__(ZynVal map, int line) { (void)line; return ((ZynMap*)map.p)->count; }
+ZynVal zs_map_remove__v(ZynVal map, ZynVal key, int line) { (void)line; return zyn_map_remove(map, key); }
+void zs_map_clear__(ZynVal map, int line) { (void)line; zyn_map_clear(map); }
+
+/* ---- Strings ---- */
+
+ZynVal zs_string_toList__(ZynString* s, int line) {
+    (void)line;
+    ZynList* l = zyn_list_new(s->len);
+    int64_t pos = 0;
+    while (pos < s->len) zyn_list_push(l, zyn_v_char(zyn_utf8_next(s, &pos)));
+    return zyn_v_list(l);
+}
+
+ZynVal zs_string_toMutableList__(ZynString* s, int line) { return zs_string_toList__(s, line); }
+
+/* Upper and lower case for ASCII and Latin-1 letters (é → É) */
+static uint32_t upper(uint32_t c) {
+    if (c >= 'a' && c <= 'z') return c - 32;
+    if (c >= 0xE0 && c <= 0xFE && c != 0xF7) return c - 32;
+    return c;
+}
+
+static uint32_t lower(uint32_t c) {
+    if (c >= 'A' && c <= 'Z') return c + 32;
+    if (c >= 0xC0 && c <= 0xDE && c != 0xD7) return c + 32;
+    return c;
+}
+
+static ZynString* map_chars(ZynString* s, uint32_t (*f)(uint32_t)) {
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    int64_t pos = 0;
+    while (pos < s->len) zyn_sb_add(&sb, zyn_str_char(f(zyn_utf8_next(s, &pos))));
+    return zyn_sb_done(&sb);
+}
+
+ZynString* zs_string_uppercase__(ZynString* s, int line) { (void)line; return map_chars(s, upper); }
+ZynString* zs_string_lowercase__(ZynString* s, int line) { (void)line; return map_chars(s, lower); }
+
+ZynString* zs_string_trim__(ZynString* s, int line) {
+    (void)line;
+    int64_t a = 0, b = s->len;
+    while (a < b && (unsigned char)s->data[a] <= ' ') a++;
+    while (b > a && (unsigned char)s->data[b - 1] <= ' ') b--;
+    return zyn_string(s->data + a, b - a);
+}
+
+bool zs_string_isEmpty__(ZynString* s, int line) { (void)line; return s->len == 0; }
+bool zs_string_isNotEmpty__(ZynString* s, int line) { (void)line; return s->len > 0; }
+
+bool zs_string_isBlank__(ZynString* s, int line) {
+    (void)line;
+    for (int64_t i = 0; i < s->len; i++) if ((unsigned char)s->data[i] > ' ') return false;
+    return true;
+}
+
+/** The byte position of [text] in [s] at or after [from], or -1. */
+static int64_t find(ZynString* s, ZynString* text, int64_t from) {
+    if (text->len == 0) return from <= s->len ? from : -1;
+    for (int64_t i = from; i + text->len <= s->len; i++) {
+        if (memcmp(s->data + i, text->data, (size_t)text->len) == 0) return i;
+    }
+    return -1;
+}
+
+static int64_t char_index_of_byte(ZynString* s, int64_t byte) {
+    int64_t n = 0;
+    for (int64_t i = 0; i < byte; i++) if (((unsigned char)s->data[i] & 0xC0) != 0x80) n++;
+    return n;
+}
+
+bool zs_string_contains__s(ZynString* s, ZynString* t, int line) { (void)line; return find(s, t, 0) >= 0; }
+bool zs_string_contains__c(ZynString* s, uint32_t c, int line) { (void)line; return find(s, zyn_str_char(c), 0) >= 0; }
+
+bool zs_string_startsWith__s(ZynString* s, ZynString* p, int line) {
+    (void)line;
+    return p->len <= s->len && memcmp(s->data, p->data, (size_t)p->len) == 0;
+}
+
+bool zs_string_endsWith__s(ZynString* s, ZynString* p, int line) {
+    (void)line;
+    return p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, (size_t)p->len) == 0;
+}
+
+int64_t zs_string_indexOf__s(ZynString* s, ZynString* t, int line) {
+    (void)line;
+    int64_t b = find(s, t, 0);
+    return b < 0 ? -1 : char_index_of_byte(s, b);
+}
+
+ZynVal zs_string_split__s(ZynString* s, ZynString* sep, int line) {
+    (void)line;
+    ZynList* parts = zyn_list_new(4);
+    if (sep->len == 0) {
+        /* Like Kotlin: an empty separator splits between every character, with empty ends */
+        zyn_list_push(parts, zyn_v_str(zyn_string("", 0)));
+        int64_t pos = 0;
+        while (pos < s->len) zyn_list_push(parts, zyn_v_str(zyn_str_char(zyn_utf8_next(s, &pos))));
+        zyn_list_push(parts, zyn_v_str(zyn_string("", 0)));
+        return zyn_v_list(parts);
+    }
+    int64_t start = 0, at;
+    while ((at = find(s, sep, start)) >= 0) {
+        zyn_list_push(parts, zyn_v_str(zyn_string(s->data + start, at - start)));
+        start = at + sep->len;
+    }
+    zyn_list_push(parts, zyn_v_str(zyn_string(s->data + start, s->len - start)));
+    return zyn_v_list(parts);
+}
+
+ZynVal zs_string_lines__(ZynString* s, int line) {
+    (void)line;
+    ZynList* parts = zyn_list_new(4);
+    int64_t start = 0;
+    for (int64_t i = 0; i < s->len; i++) {
+        if (s->data[i] == '\n' || s->data[i] == '\r') {
+            zyn_list_push(parts, zyn_v_str(zyn_string(s->data + start, i - start)));
+            if (s->data[i] == '\r' && i + 1 < s->len && s->data[i + 1] == '\n') i++;
+            start = i + 1;
+        }
+    }
+    zyn_list_push(parts, zyn_v_str(zyn_string(s->data + start, s->len - start)));
+    return zyn_v_list(parts);
+}
+
+ZynString* zs_string_replace__ss(ZynString* s, ZynString* old, ZynString* rep, int line) {
+    (void)line;
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    if (old->len == 0) {
+        /* Like Java: insert between every character */
+        int64_t pos = 0;
+        zyn_sb_add(&sb, rep);
+        while (pos < s->len) {
+            int64_t before = pos;
+            zyn_utf8_next(s, &pos);
+            zyn_sb_add_bytes(&sb, s->data + before, pos - before);
+            zyn_sb_add(&sb, rep);
+        }
+        return zyn_sb_done(&sb);
+    }
+    int64_t start = 0, at;
+    while ((at = find(s, old, start)) >= 0) {
+        zyn_sb_add_bytes(&sb, s->data + start, at - start);
+        zyn_sb_add(&sb, rep);
+        start = at + old->len;
+    }
+    zyn_sb_add_bytes(&sb, s->data + start, s->len - start);
+    return zyn_sb_done(&sb);
+}
+
+ZynString* zs_string_reversed__(ZynString* s, int line) {
+    (void)line;
+    ZynVal chars = zs_string_toList__(s, line);
+    ZynList* l = chars.p;
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    for (int64_t i = l->len - 1; i >= 0; i--) zyn_sb_add(&sb, zyn_str_char(l->items[i].c));
+    return zyn_sb_done(&sb);
+}
+
+ZynString* zs_string_repeat__i(ZynString* s, int64_t times, int line) {
+    int64_t n = count_arg(times, "repeat", line);
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    for (int64_t i = 0; i < n; i++) zyn_sb_add(&sb, s);
+    return zyn_sb_done(&sb);
+}
+
+ZynString* zs_string_substring__ii(ZynString* s, int64_t start, int64_t end, int line) {
+    int64_t length = zyn_str_length(s);
+    if (start < 0 || end > length || start > end) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "substring(%lld, %lld) is out of bounds for a String of length %lld",
+                 (long long)start, (long long)end, (long long)length);
+        fail(msg, line);
+    }
+    int64_t a = zyn_utf8_offset(s, start);
+    int64_t b = zyn_utf8_offset(s, end);
+    return zyn_string(s->data + a, b - a);
+}
+
+ZynString* zs_string_substring__i(ZynString* s, int64_t start, int line) {
+    return zs_string_substring__ii(s, start, zyn_str_length(s), line);
+}
+
+ZynVal zs_string_toIntOrNull__(ZynString* s, int line) {
+    ZynString* t = zs_string_trim__(s, line);
+    int64_t i = 0;
+    bool negative = false;
+    if (t->len == 0) return ZYN_NULLV;
+    if (t->data[0] == '-' || t->data[0] == '+') {
+        negative = t->data[0] == '-';
+        i = 1;
+    }
+    if (i == t->len) return ZYN_NULLV;
+    int64_t value = 0;
+    for (; i < t->len; i++) {
+        char c = t->data[i];
+        if (c < '0' || c > '9') return ZYN_NULLV;
+        /* Build it negatively, so the smallest Int fits */
+        if (__builtin_mul_overflow(value, 10, &value) || __builtin_sub_overflow(value, c - '0', &value)) return ZYN_NULLV;
+    }
+    if (!negative) {
+        if (value == INT64_MIN) return ZYN_NULLV;
+        value = -value;
+    }
+    return zyn_v_int(value);
+}
+
+ZynVal zs_string_toFloatOrNull__(ZynString* s, int line) {
+    ZynString* t = zs_string_trim__(s, line);
+    if (t->len == 0) return ZYN_NULLV;
+    const char* d = t->data;
+    /* Only Java's spellings of the special values */
+    if (strcmp(d, "NaN") == 0) return zyn_v_float(NAN);
+    if (strcmp(d, "Infinity") == 0 || strcmp(d, "+Infinity") == 0) return zyn_v_float(INFINITY);
+    if (strcmp(d, "-Infinity") == 0) return zyn_v_float(-INFINITY);
+    for (int64_t i = 0; i < t->len; i++) {
+        char c = d[i];
+        bool ok = (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-';
+        if (!ok) return ZYN_NULLV;
+    }
+    char* end;
+    double v = strtod(d, &end);
+    if (end != d + t->len) return ZYN_NULLV;
+    return zyn_v_float(v);
+}
+
+/* ---- Characters and numbers ---- */
+
+bool zs_char_isDigit__(uint32_t c, int line) { (void)line; return c >= '0' && c <= '9'; }
+
+bool zs_char_isLetter__(uint32_t c, int line) {
+    (void)line;
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7) || (c >= 0x370 && c <= 0x3FF) || (c >= 0x400 && c <= 0x4FF);
+}
+
+bool zs_char_isWhitespace__(uint32_t c, int line) {
+    (void)line;
+    return c == ' ' || (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x1F);
+}
+
+uint32_t zs_char_uppercase__(uint32_t c, int line) { (void)line; return upper(c); }
+uint32_t zs_char_lowercase__(uint32_t c, int line) { (void)line; return lower(c); }
+ZynString* zs_char_toString__(uint32_t c, int line) { (void)line; return zyn_str_char(c); }
+double zs_int_toFloat__(int64_t n, int line) { (void)line; return (double)n; }
+ZynString* zs_int_toString__(int64_t n, int line) { (void)line; return zyn_str_int(n); }
+
+int64_t zs_float_toInt__(double x, int line) {
+    (void)line;
+    /* Like the JVM: NaN becomes 0, and too-big values stop at the largest Int */
+    if (isnan(x)) return 0;
+    if (x >= 9223372036854775807.0) return INT64_MAX;
+    if (x <= -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)x;
+}
+
+ZynString* zs_float_toString__(double x, int line) { (void)line; return zyn_str_float(x); }
+ZynString* zs_bool_toString__(bool b, int line) { (void)line; return zyn_str_bool(b); }

@@ -46,19 +46,22 @@ object NativeBuild {
         val zig = findZig() ?: return NO_ZIG
         dir.mkdirs()
         File(dir, "program.c").writeText(cCode)
-        for (name in listOf("zyn.h", "zyn.c")) {
+        for (name in RUNTIME_FILES) {
             val text = NativeBuild::class.java.getResource("/native/$name")?.readText()
                 ?: return "Internal error: the native runtime file $name is missing"
             File(dir, name).writeText(text)
         }
         val command = zig + listOf("cc", "-O2", "-std=gnu11", "-w") +
             (if (target != null) listOf("-target", targets[target] ?: target) else emptyList()) +
-            listOf("-o", output.absolutePath, "program.c", "zyn.c", "-lm")
+            listOf("-o", output.absolutePath, "program.c") + RUNTIME_FILES.filter { it.endsWith(".c") } + listOf("-lm")
         val process = ProcessBuilder(command).directory(dir).redirectErrorStream(true).start()
         val text = process.inputStream.bufferedReader().readText()
         process.waitFor()
         return if (process.exitValue() == 0) null else "The C compiler failed (this is a bug in Zyn):\n$text"
     }
+
+    /** The C runtime, in src/main/resources/native. */
+    val RUNTIME_FILES = listOf("zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c")
 
     /** True if [target] builds Windows programs, which need the .exe ending. */
     fun isWindows(target: String?) = target != null && (target == "windows" || "windows" in target)

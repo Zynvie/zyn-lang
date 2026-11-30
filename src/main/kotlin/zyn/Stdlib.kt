@@ -4,7 +4,6 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.pow
-import kotlin.math.round
 import kotlin.math.sqrt
 
 /**
@@ -394,7 +393,8 @@ class Stdlib(private val interp: Interpreter) {
         }
         function("floor", 1..1) { a, p -> floor(num(a[0], "floor", p)).toLong() }
         function("ceil", 1..1) { a, p -> ceil(num(a[0], "ceil", p)).toLong() }
-        function("round", 1..1) { a, p -> round(num(a[0], "round", p)).toLong() }
+        // Halves round up (2.5 → 3), the same on every backend
+        function("round", 1..1) { a, p -> Math.round(num(a[0], "round", p)) }
         function("minOf", 2..2) { a, p -> if (compare(a[1], a[0], p) < 0) a[1] else a[0] }
         function("maxOf", 2..2) { a, p -> if (compare(a[1], a[0], p) > 0) a[1] else a[0] }
         constants["PI"] = Math.PI

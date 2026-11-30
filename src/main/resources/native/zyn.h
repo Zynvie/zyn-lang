@@ -105,4 +105,92 @@ void zyn_println_empty(void);
 /** Runs the program on a thread with a big stack, and returns the exit code. */
 int zyn_start(void (*run)(void));
 
+/* ==== Values of any type ====
+ * Lists, maps, nullable and generic values hold a ZynVal: a tag saying what it is, and the value.
+ * (Like the JVM's boxed objects, but without allocating for numbers.)
+ */
+
+typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, ZYN_STRING, ZYN_LIST, ZYN_MAP, ZYN_RANGE } ZynTag;
+
+typedef struct ZynVal {
+    uint8_t tag;
+    union {
+        int64_t i;
+        double f;
+        bool b;
+        uint32_t c;
+        void* p;
+    };
+} ZynVal;
+
+typedef struct { int64_t len, cap; ZynVal* items; } ZynList;
+typedef struct { ZynVal key, value; bool removed; } ZynEntry;
+/** A map that keeps insertion order: entries in order, plus a hash index into them. */
+typedef struct { int64_t count, len, cap; ZynEntry* entries; int64_t* index; int64_t index_cap; } ZynMap;
+typedef struct { int64_t first, last, step; } ZynRange;
+
+#define ZYN_NULLV ((ZynVal){.tag = ZYN_NULL})
+static inline ZynVal zyn_v_int(int64_t x) { ZynVal v = {.tag = ZYN_INT}; v.i = x; return v; }
+static inline ZynVal zyn_v_float(double x) { ZynVal v = {.tag = ZYN_FLOAT}; v.f = x; return v; }
+static inline ZynVal zyn_v_bool(bool x) { ZynVal v = {.tag = ZYN_BOOL}; v.b = x; return v; }
+static inline ZynVal zyn_v_char(uint32_t x) { ZynVal v = {.tag = ZYN_CHAR}; v.c = x; return v; }
+static inline ZynVal zyn_v_str(ZynString* x) { ZynVal v = {.tag = ZYN_STRING}; v.p = x; return v; }
+static inline ZynVal zyn_v_unit(void) { ZynVal v = {.tag = ZYN_UNIT}; v.i = 0; return v; }
+static inline ZynVal zyn_v_list(ZynList* x) { ZynVal v = {.tag = ZYN_LIST}; v.p = x; return v; }
+static inline ZynVal zyn_v_map(ZynMap* x) { ZynVal v = {.tag = ZYN_MAP}; v.p = x; return v; }
+static inline ZynVal zyn_v_range(ZynRange* x) { ZynVal v = {.tag = ZYN_RANGE}; v.p = x; return v; }
+
+/* Unboxing. An Int stored where a Float is wanted still works, like on the JVM. */
+static inline int64_t zyn_as_int(ZynVal v) { return v.tag == ZYN_FLOAT ? (int64_t)v.f : v.i; }
+static inline double zyn_as_float(ZynVal v) { return v.tag == ZYN_INT ? (double)v.i : v.f; }
+static inline bool zyn_as_bool(ZynVal v) { return v.b; }
+static inline uint32_t zyn_as_char(ZynVal v) { return v.c; }
+static inline ZynString* zyn_as_str(ZynVal v) { return (ZynString*)v.p; }
+static inline bool zyn_is_null(ZynVal v) { return v.tag == ZYN_NULL; }
+
+ZynString* zyn_to_str(ZynVal v);
+bool zyn_eq(ZynVal a, ZynVal b);
+int zyn_compare(ZynVal a, ZynVal b, int line);
+const char* zyn_type_name(ZynVal v);
+
+ZynList* zyn_list_new(int64_t cap);
+void zyn_list_push(ZynList* l, ZynVal v);
+ZynVal zyn_list_lit(int64_t n, ZynVal* items);
+ZynVal zyn_map_lit(int64_t n, ZynVal* keys_and_values);
+ZynVal zyn_range(int64_t start, int64_t end, bool inclusive, int line);
+ZynVal zyn_concat_lists(ZynVal a, ZynVal b);
+
+ZynVal zyn_list_get(ZynVal list, int64_t index, int line);
+void zyn_list_set(ZynVal list, int64_t index, ZynVal value, int line);
+uint32_t zyn_char_at(ZynString* s, int64_t index, int line);
+ZynVal zyn_map_get(ZynVal map, ZynVal key);
+void zyn_map_put(ZynVal map, ZynVal key, ZynVal value);
+ZynVal zyn_map_get_existing(ZynVal map, ZynVal key, int line);
+
+int64_t zyn_size(ZynVal collection);
+ZynVal zyn_indices(ZynVal list);
+ZynVal zyn_string_indices(ZynString* s);
+ZynVal zyn_keys(ZynVal map);
+ZynVal zyn_values(ZynVal map);
+int64_t zyn_str_length(ZynString* s);
+
+/** Goes through a list (a copy), range, string or map, for `for` loops. */
+typedef struct {
+    ZynVal* keys;
+    ZynVal* values;
+    int64_t len, pos;
+    bool is_range, done;
+    int64_t next, last, step;
+} ZynIter;
+
+void zyn_iter_init(ZynIter* it, ZynVal v, int line);
+void zyn_iter_init_str(ZynIter* it, ZynString* s);
+bool zyn_iter_next(ZynIter* it, ZynVal* key, ZynVal* value);
+
+/* ==== The standard library ====
+ * Named zs_<prefix>_<name>__<parameter kinds>, with the kinds i Int, f Float, b Bool, c Char,
+ * s String, v any other value, V vararg. The receiver comes first and the line last.
+ */
+#include "zyn_std.h"
+
 #endif

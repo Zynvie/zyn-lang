@@ -125,6 +125,13 @@ public final class Zyn {
         return java.util.Collections.unmodifiableMap(map);
     }
 
+    /** [1, 2] + [3] */
+    public static java.util.List<Object> concat(Object a, Object b) {
+        var result = new java.util.ArrayList<Object>((java.util.List<?>) a);
+        result.addAll((java.util.List<?>) b);
+        return java.util.Collections.unmodifiableList(result);
+    }
+
     public static Range range(long start, long end, boolean inclusive) {
         return new Range(start, inclusive ? end : sub(end, 1), 1);
     }
