@@ -161,11 +161,24 @@ object JavaInterop {
 
             fun of(c: Class<*>): ClassFileAnnotations = cache.getOrPut(c) {
                 val info = ClassFileAnnotations()
+                // The JDK's own classes don't use these annotations (and are in the newest class file format)
+                val loader = c.classLoader
+                if (loader == null || loader === ClassLoader.getPlatformClassLoader()) return@getOrPut info
                 val bytes = try {
-                    (c.classLoader ?: ClassLoader.getPlatformClassLoader()).getResourceAsStream(c.name.replace('.', '/') + ".class")?.use { it.readBytes() }
+                    loader.getResourceAsStream(c.name.replace('.', '/') + ".class")?.use { it.readBytes() }
                 } catch (e: Exception) {
                     null
                 } ?: return@getOrPut info
+                try {
+                    read(bytes, info)
+                } catch (e: Exception) {
+                    // A class file newer than this ASM knows, or a damaged one: go without its annotations
+                    // (its results are then treated as not null, and checked when they arrive)
+                }
+                info
+            }
+
+            private fun read(bytes: ByteArray, info: ClassFileAnnotations) {
                 val api = org.objectweb.asm.Opcodes.ASM9
                 org.objectweb.asm.ClassReader(bytes).accept(object : org.objectweb.asm.ClassVisitor(api) {
                     override fun visitField(access: Int, name: String, descriptor: String, signature: String?, value: Any?) =
@@ -203,7 +216,6 @@ object JavaInterop {
                             }
                         }
                 }, org.objectweb.asm.ClassReader.SKIP_CODE)
-                info
             }
         }
     }

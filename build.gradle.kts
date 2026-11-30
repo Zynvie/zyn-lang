@@ -14,7 +14,7 @@ repositories {
 
 dependencies {
     // Writes JVM bytecode for the compiler
-    implementation("org.ow2.asm:asm:9.7.1")
+    implementation("org.ow2.asm:asm:9.11.1")
     testImplementation(kotlin("test"))
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
