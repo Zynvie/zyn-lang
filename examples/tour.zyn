@@ -1,0 +1,289 @@
+// ============================================================
+//  A tour of Zyn
+//  This program uses every planned Zyn feature. It's the target
+//  we build toward: when it runs, Zyn 1.0 is done.
+// ============================================================
+
+import geometry.{Point, distance}     // one file = one module (geometry.zyn)
+
+
+// ------------------------------------------------------------
+// 1. Variables and basic types
+// ------------------------------------------------------------
+
+let language = "Zyn"         // inferred: String (can't be changed)
+var version = 1              // inferred: Int (can be changed)
+version += 1
+
+let pi: Float = 3.14159      // type written explicitly
+let ready: Bool = true
+let letter: Char = 'z'
+
+let poem = """
+    Multi-line strings
+    use triple quotes.
+    """
+
+
+// ------------------------------------------------------------
+// 2. String interpolation: {expression}, no $
+// ------------------------------------------------------------
+
+fn greet(name: String): String = "Hello, {name}! You have {name.length} letters."
+
+// Literal braces are escaped: "\{not interpolated\}"
+
+
+// ------------------------------------------------------------
+// 3. Null safety
+// ------------------------------------------------------------
+
+fn findNickname(name: String): String? {
+    if name == "Robert" { return "Bob" }
+    return null
+}
+
+fn describeNickname(name: String): String {
+    let nick = findNickname(name)       // type: String?
+
+    // nick.length                      // compile error: nick might be null
+    let size = nick?.length ?? 0        // safe call + default value
+
+    if nick != null {
+        return "{name} goes by {nick} ({nick.length} letters)"   // smart cast: nick is String here
+    }
+    return "{name} has no nickname (size {size})"
+}
+
+
+// ------------------------------------------------------------
+// 4. Control flow: no parentheses, braces required
+// ------------------------------------------------------------
+
+fn sign(n: Int): String = if n > 0 { "positive" } else if n < 0 { "negative" } else { "zero" }
+
+fn countdown() {
+    var n = 3
+    while n > 0 {
+        println(n)
+        n -= 1
+    }
+
+    for i in 0..10 { }               // 0 to 10, inclusive
+    for i in 0..<10 { }              // 0 to 9
+    for i in (0..20).step(5) {       // 0, 5, 10, 15, 20
+        if i == 15 { break }
+        if i == 5 { continue }
+        println(i)
+    }
+}
+
+
+// ------------------------------------------------------------
+// 5. Functions, lambdas and pipes
+// ------------------------------------------------------------
+
+fn double(x: Int): Int = x * 2
+fn addOne(x: Int): Int = x + 1
+
+fn applyTwice(x: Int, f: (Int) -> Int): Int = f(f(x))
+
+fn functionsDemo() {
+    let square = { x: Int -> x * x }     // lambda
+    println(applyTwice(3, square))       // 81
+    println(applyTwice(3) { it + 10 })   // trailing lambda, `it` = single parameter → 23
+
+    // Pipe: the left value becomes the FIRST argument of the right function
+    5 |> double |> addOne |> println     // 11
+
+    let evens = (1..20)
+        |> filter { it % 2 == 0 }
+        |> map { it * it }
+        |> take(3)                       // same as take(..., 3)
+    println(evens)                       // [4, 16, 36]
+}
+
+
+// ------------------------------------------------------------
+// 6. Collections
+// ------------------------------------------------------------
+
+fn collectionsDemo() {
+    let numbers = [3, 1, 4, 1, 5]                  // List<Int> (read-only)
+    var names = mutableListOf<String>()            // MutableList<String>
+    names.add("Ada")
+
+    let ages = ["Ada": 36, "Linus": 54]            // Map<String, Int>
+    let empty: Map<String, Int> = [:]
+
+    for name, age in ages {
+        println("{name} is {age}")
+    }
+
+    println(numbers.sorted())          // [1, 1, 3, 4, 5]
+    println(ages["Ada"] ?? 0)          // map lookups return Int?
+}
+
+
+// ------------------------------------------------------------
+// 7. Data types
+// ------------------------------------------------------------
+
+data User(name: String, age: Int)      // fields, ==, toString and copy for free
+
+fn dataDemo() {
+    let ada = User("Ada", 36)
+    let older = ada.copy(age = 37)
+    println(older)                     // User(name=Ada, age=37)
+    println(ada == User("Ada", 36))    // true (compared by value)
+}
+
+
+// ------------------------------------------------------------
+// 8. Enums with data + match
+// ------------------------------------------------------------
+
+enum Color { Red, Green, Blue }
+
+enum Shape {
+    Circle(radius: Float)
+    Rect(width: Float, height: Float)
+    Empty
+}
+
+fn area(shape: Shape): Float = match shape {
+    Circle(r)  -> pi * r * r
+    Rect(w, h) -> w * h
+    Empty      -> 0.0
+}                                      // type checker ensures every case is covered
+
+fn describe(shape: Shape): String = match shape {
+    Rect(w, h) if w == h -> "a square"            // guard
+    Rect(_, _)           -> "a rectangle"
+    Circle(_)            -> "a circle"
+    Empty                -> "nothing"
+}
+
+fn ageGroup(age: Int): String = match age {
+    0..<13  -> "child"
+    13..<20 -> "teen"
+    _       -> "adult"
+}
+
+
+// ------------------------------------------------------------
+// 9. Classes, interfaces and inheritance
+// ------------------------------------------------------------
+
+interface Speaker {
+    fn speak(): String
+}
+
+open class Animal(let name: String) : Speaker {     // `let` in constructor = property
+    var energy = 10                                 // mutable property
+
+    open fn speak(): String = "..."
+
+    fn eat() {
+        energy += 5
+    }
+}
+
+class Dog(name: String) : Animal(name) {           // classes are final unless `open`
+    override fn speak(): String = "{name} says woof"
+}
+
+
+// ------------------------------------------------------------
+// 10. Extension functions
+// ------------------------------------------------------------
+
+fn String.shout(): String = this.uppercase() + "!"
+fn Int.isEven(): Bool = this % 2 == 0
+
+// "hey".shout()   → "HEY!"
+// 4.isEven()      → true
+// "hey" |> shout  → pipes work with extensions too
+
+
+// ------------------------------------------------------------
+// 11. Generics
+// ------------------------------------------------------------
+
+fn firstOrNull<T>(items: List<T>): T? {
+    if items.isEmpty() { return null }
+    return items[0]
+}
+
+class Box<T>(let value: T) {
+    fn map<R>(f: (T) -> R): Box<R> = Box(f(value))
+}
+
+
+// ------------------------------------------------------------
+// 12. Errors as values: Result + ?
+// ------------------------------------------------------------
+//  Built in:  enum Result<T, E> { Ok(value: T)  Err(error: E) }
+
+fn parseAge(text: String): Result<Int, String> {
+    let n = text.toInt()?               // on Err, stop here and return that Err
+    if n < 0 { return Err("age can't be negative") }
+    return Ok(n)
+}
+
+fn resultDemo() {
+    match parseAge("42") {
+        Ok(age)  -> println("Age is {age}")
+        Err(msg) -> println("Error: {msg}")
+    }
+
+    let age = parseAge("oops").getOrElse(0)
+}
+
+
+// ------------------------------------------------------------
+// 13. Entry point
+// ------------------------------------------------------------
+
+fn main() {
+    println(greet(language))
+    println(describeNickname("Robert"))
+    println(sign(-5))
+
+    countdown()
+    functionsDemo()
+    collectionsDemo()
+    dataDemo()
+
+    let shapes = [Circle(2.0), Rect(3.0, 3.0), Empty]
+    for s in shapes {
+        println("{describe(s)} with area {area(s)}")
+    }
+
+    let rex = Dog("Rex")
+    rex.eat()
+    println(rex.speak())
+    println("go".shout())
+
+    let home = Point(0.0, 0.0)
+    println(distance(home, Point(3.0, 4.0)))        // 5.0
+
+    resultDemo()
+}
+
+
+// ------------------------------------------------------------
+// 14. Tests: run with `zyn test tour.zyn`
+// ------------------------------------------------------------
+
+test "area of a square" {
+    assertEq(area(Rect(2.0, 2.0)), 4.0)
+}
+
+test "parseAge rejects negative numbers" {
+    assert(parseAge("-1") is Err)
+}
+
+test "pipes" {
+    assertEq(5 |> double |> addOne, 11)
+}
