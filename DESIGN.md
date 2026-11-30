@@ -56,6 +56,14 @@
     Use parentheses: `if list.any({ it > 3 }) { ... }`.
 11. `return` isn't allowed inside lambdas. A lambda's value is its last expression.
 12. Functions can be called before the line that declares them.
+13. List and map literals are read-only. `mutableListOf()`, `mutableMapOf()`, `.toMutableList()` and
+    `.toMutableMap()` give mutable ones.
+14. Looking up a missing map key gives `null`, so `ages["Bob"] ?? 0` works.
+15. Every built-in method works three ways: `list.filter { }`, `list |> filter { }` and `filter(list) { }`.
+16. Lambdas passed to map functions (`filter`, `map`, `forEach`, ...) get two parameters: `{ key, value -> }`.
+17. `for i, item in list` gives the index too; `for key, value in map` loops over a map.
+18. `null`, `?.` and `??` arrived early (M4), because map lookups need them. They're checked while the
+    program runs for now; M6 adds compile-time null safety.
 
 ## 4. Execution model (decided)
 
@@ -73,7 +81,7 @@
 1. **M1: Calculator.** ✅ Lexer, parser, interpreter for numbers, math, `let`/`var`, `println`.
 2. **M2: Control flow.** ✅ `if`, `while`, `for`, ranges, booleans, strings with interpolation.
 3. **M3: Functions.** ✅ `fn`, return values, recursion, closures/lambdas, pipe `|>`.
-4. **M4: Collections.** Lists and maps, plus a few built-ins (`filter`, `map`, `count`).
+4. **M4: Collections.** ✅ Lists and maps, plus a few built-ins (`filter`, `map`, `count`).
 5. **M5: Data types.** `data`, enums with data, `match`.
 6. **M6: Type checker.** Static types with inference, null safety, generics.
 7. **M7: Classes.** Classes, interfaces, inheritance, extension functions.

@@ -33,31 +33,10 @@ class ZynFunction(
     override fun toString() = if (name == "<lambda>") "<lambda>" else "<fn $name>"
 }
 
-class Binding(var value: Any, val mutable: Boolean)
+/** A variable. [type] is the declared type, if one was written. */
+class Binding(var value: Any, val mutable: Boolean, val type: TypeRef?)
 
-/** An Int range like `0..10`, `0..<10` or `(0..10).step(2)`. Stored inclusively. */
-data class ZynRange(val first: Long, val last: Long, val step: Long = 1) : Iterable<Long> {
-    override fun iterator(): Iterator<Long> = iterator {
-        var i = first
-        if (step > 0) {
-            while (i <= last) { yield(i); if (i > last - step) break; i += step }
-        } else {
-            while (i >= last) { yield(i); if (i < last - step) break; i += step }
-        }
-    }
-
-    operator fun contains(x: Long): Boolean {
-        val inBounds = if (step > 0) x in first..last else x in last..first
-        return inBounds && (x - first) % step == 0L
-    }
-
-    override fun toString() = when (step) {
-        1L -> "$first..$last"
-        else -> "$first..$last step $step"
-    }
-}
-
-// Thrown to unwind out of a loop body. Stack traces are disabled because they're not errors.
+// Thrown to unwind out of a loop body or function. Stack traces are disabled because they're not errors.
 private object BreakSignal : RuntimeException(null, null, false, false) { private fun readResolve(): Any = BreakSignal }
 private object ContinueSignal : RuntimeException(null, null, false, false) { private fun readResolve(): Any = ContinueSignal }
 private class ReturnSignal(val value: Any) : RuntimeException(null, null, false, false)
@@ -66,27 +45,22 @@ private class ReturnSignal(val value: Any) : RuntimeException(null, null, false,
 class Environment(private val parent: Environment? = null) {
     private val values = mutableMapOf<String, Binding>()
 
-    fun define(name: String, value: Any, mutable: Boolean, pos: Pos) {
+    fun define(name: String, value: Any, mutable: Boolean, pos: Pos, type: TypeRef? = null) {
         if (name in values) throw runtimeError("'$name' is already defined", pos)
-        values[name] = Binding(value, mutable)
+        values[name] = Binding(value, mutable, type)
     }
 
     fun lookup(name: String): Binding? = values[name] ?: parent?.lookup(name)
 }
 
-/**
- * Runs a program by walking the AST.
- *
- * Runtime values are plain Kotlin values:
- *   Int → Long, Float → Double, Bool → Boolean, String → String, Char → Char, Unit → Unit,
- *   Range → ZynRange, functions → ZynCallable
- */
+/** Runs a program by walking the AST. See Values.kt for how Zyn values are represented. */
 class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     /** Built-ins live in their own scope, so programs can reuse their names. */
     private val builtins = Environment()
     private val globals = Environment(builtins)
     private var env = globals
     private var callDepth = 0
+    private val stdlib = Stdlib(this)
 
     init {
         fun builtin(name: String, arity: IntRange, body: (List<Any>, Pos) -> Any) =
@@ -94,11 +68,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
 
         builtin("print", 1..1) { args, _ -> output(stringify(args[0])) }
         builtin("println", 0..1) { args, _ -> output((args.firstOrNull()?.let(::stringify) ?: "") + "\n") }
-        builtin("repeat", 2..2) { args, pos ->
-            val times = args[0] as? Long ?: throw runtimeError("repeat needs an Int count", pos)
-            val action = args[1] as? ZynCallable ?: throw runtimeError("repeat needs a function to run", pos)
-            for (i in 0 until times) callValue(action, listOf(i), pos)
-        }
+        stdlib.install(builtins)
     }
 
     /**
@@ -123,6 +93,8 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         }
     }
 
+    // ---- Statements ------------------------------------------------------
+
     /**
      * Runs statements in the current scope and returns the last expression's value.
      * Functions are defined first, so they can be called before the line that declares them.
@@ -140,22 +112,13 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         return last
     }
 
-    private fun defineFunction(decl: FnDecl) {
-        decl.params.forEach { it.type?.let(::validateType) }
-        decl.returnType?.let(::validateType)
-        val fn = ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, env)
-        env.define(decl.name, fn, mutable = false, decl.pos)
-    }
-
-    // ---- Statements ------------------------------------------------------
-
     private fun execute(stmt: Stmt) {
         when (stmt) {
             is LetStmt -> {
                 stmt.type?.let(::validateType)
                 val value = evaluate(stmt.value)
                 if (stmt.type != null) checkType(stmt.type, value, stmt.value.pos) { "Expected a value of type $it" }
-                env.define(stmt.name, value, stmt.mutable, stmt.pos)
+                env.define(stmt.name, value, stmt.mutable, stmt.pos, stmt.type)
             }
             is FnDecl -> defineFunction(stmt)
             is ReturnStmt -> throw ReturnSignal(stmt.value?.let { evaluate(it) } ?: Unit)
@@ -186,6 +149,123 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             return executeStatements(block.statements)
         } finally {
             env = previous
+        }
+    }
+
+    private fun defineFunction(decl: FnDecl) {
+        decl.params.forEach { it.type?.let(::validateType) }
+        decl.returnType?.let(::validateType)
+        val fn = ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, env)
+        env.define(decl.name, fn, mutable = false, decl.pos)
+    }
+
+    private fun forLoop(stmt: ForStmt) {
+        val iterable = evaluate(stmt.iterable)
+        val twoNames = stmt.names.size == 2
+
+        // Each row holds the values for the loop variables.
+        val rows: Iterable<List<Any>> = when (iterable) {
+            is ZynMap -> {
+                if (!twoNames) {
+                    throw runtimeError("Loop over a Map with two names: for key, value in ...", stmt.pos)
+                }
+                iterable.entries.entries.toList().map { listOf(it.key, it.value) }
+            }
+            is ZynList, is ZynRange, is String -> {
+                val items: Iterable<Any> = when (iterable) {
+                    is ZynList -> iterable.items.toList() // a copy, so changing the list in the loop is safe
+                    is ZynRange -> iterable
+                    else -> (iterable as String).asIterable()
+                }
+                if (twoNames) {
+                    items.asSequence().withIndex().map { listOf<Any>(it.index.toLong(), it.value) }.asIterable()
+                } else {
+                    items.asSequence().map { listOf(it) }.asIterable()
+                }
+            }
+            else -> throw runtimeError("Cannot loop over a ${typeName(iterable)}", stmt.iterable.pos)
+        }
+
+        for (row in rows) {
+            val scope = Environment(env)
+            stmt.names.zip(row).forEach { (name, value) -> scope.define(name, value, mutable = false, stmt.pos) }
+            try {
+                executeBlock(stmt.body, scope)
+            } catch (_: BreakSignal) {
+                break
+            } catch (_: ContinueSignal) {
+                continue
+            }
+        }
+    }
+
+    private fun assign(stmt: AssignStmt) {
+        when (val target = stmt.target) {
+            is Variable -> assignVariable(target, stmt)
+            is Index -> assignIndex(target, stmt)
+            else -> error("Invalid assignment target")
+        }
+    }
+
+    /** Works out the new value for `=`, `+=`, `-=` and so on. */
+    private fun combine(stmt: AssignStmt, old: () -> Any, right: Any): Any {
+        val op = when (stmt.op.type) {
+            EQ -> return right
+            PLUS_EQ -> PLUS
+            MINUS_EQ -> MINUS
+            STAR_EQ -> STAR
+            SLASH_EQ -> SLASH
+            PERCENT_EQ -> PERCENT
+            else -> error("Unknown assignment operator ${stmt.op.type}")
+        }
+        return arithmetic(op, old(), right, stmt.op.pos)
+    }
+
+    private fun assignVariable(target: Variable, stmt: AssignStmt) {
+        val binding = env.lookup(target.name)
+            ?: throw runtimeError("Unknown variable '${target.name}'", stmt.pos)
+        if (!binding.mutable) {
+            throw runtimeError(
+                "Cannot change '${target.name}' because it was declared with 'let'. Use 'var' if it needs to change",
+                stmt.pos,
+            )
+        }
+        val newValue = combine(stmt, { binding.value }, evaluate(stmt.value))
+
+        // Variables keep their type. The type checker (M6) will catch this before the program runs.
+        if (binding.type != null) {
+            checkType(binding.type, newValue, stmt.value.pos) { "'${target.name}' has type $it, so it can't hold this value" }
+        } else if (kindName(newValue) != kindName(binding.value)) {
+            val hint = if (binding.value == ZynNull) ". To allow other values, give it a type: var ${target.name}: String? = null" else ""
+            throw runtimeError(
+                "'${target.name}' is ${typeName(binding.value)}, so it can't hold ${typeName(newValue)}$hint",
+                stmt.value.pos,
+            )
+        }
+        binding.value = newValue
+    }
+
+    private fun assignIndex(target: Index, stmt: AssignStmt) {
+        val obj = evaluate(target.obj)
+        val index = evaluate(target.index)
+        when (obj) {
+            is ZynList -> {
+                if (!obj.mutable) {
+                    throw runtimeError("This List is read-only. Create it with mutableListOf() or call .toMutableList()", target.pos)
+                }
+                val i = index as? Long ?: throw runtimeError("List index must be an Int, but got ${typeName(index)}", target.index.pos)
+                val at = stdlib.checkIndex(obj, i, target.pos)
+                obj.items[at] = combine(stmt, { obj.items[at] }, evaluate(stmt.value))
+            }
+            is ZynMap -> {
+                if (!obj.mutable) {
+                    throw runtimeError("This Map is read-only. Create it with mutableMapOf() or call .toMutableMap()", target.pos)
+                }
+                obj.entries[index] = combine(stmt, {
+                    obj.entries[index] ?: throw runtimeError("Key ${stringify(index)} is not in the map", target.pos)
+                }, evaluate(stmt.value))
+            }
+            else -> throw runtimeError("Cannot assign to an index of a ${typeName(obj)}", target.pos)
         }
     }
 
@@ -232,89 +312,61 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
 
     private fun isUnit(type: TypeRef) = type is NamedType && type.name == "Unit" && !type.nullable
 
-    private fun callValue(callee: ZynCallable, args: List<Any>, pos: Pos): Any {
+    /** Calls any function value with already evaluated arguments. Used by the standard library too. */
+    fun callValue(callee: ZynCallable, args: List<Any>, pos: Pos): Any {
         if (args.size !in callee.arity) {
-            val expected = if (callee.arity.first == callee.arity.last) "${callee.arity.first}" else
-                "${callee.arity.first} to ${callee.arity.last}"
+            val expected = when {
+                callee.arity.first == callee.arity.last -> "${callee.arity.first}"
+                callee.arity.last == Int.MAX_VALUE -> "at least ${callee.arity.first}"
+                else -> "${callee.arity.first} to ${callee.arity.last}"
+            }
             val noun = if (expected == "1") "argument" else "arguments"
             throw runtimeError("'${callee.name}' takes $expected $noun, but got ${args.size}", pos)
         }
         return callee.call(this, args, pos)
     }
 
-    private fun forLoop(stmt: ForStmt) {
-        val items: Iterable<Any> = when (val iterable = evaluate(stmt.iterable)) {
-            is ZynRange -> iterable
-            is String -> iterable.asIterable()
-            else -> throw runtimeError("Cannot loop over a ${typeName(iterable)}", stmt.iterable.pos)
-        }
-        for (item in items) {
-            val scope = Environment(env)
-            scope.define(stmt.name, item, mutable = false, stmt.pos)
-            try {
-                executeBlock(stmt.body, scope)
-            } catch (_: BreakSignal) {
-                break
-            } catch (_: ContinueSignal) {
-                continue
-            }
-        }
-    }
-
-    private fun assign(stmt: AssignStmt) {
-        val binding = env.lookup(stmt.name)
-            ?: throw runtimeError("Unknown variable '${stmt.name}'", stmt.pos)
-        if (!binding.mutable) {
-            throw runtimeError(
-                "Cannot change '${stmt.name}' because it was declared with 'let'. Use 'var' if it needs to change",
-                stmt.pos,
-            )
-        }
-        val right = evaluate(stmt.value)
-        val newValue = when (stmt.op.type) {
-            EQ -> right
-            PLUS_EQ -> arithmetic(PLUS, binding.value, right, stmt.op.pos)
-            MINUS_EQ -> arithmetic(MINUS, binding.value, right, stmt.op.pos)
-            STAR_EQ -> arithmetic(STAR, binding.value, right, stmt.op.pos)
-            SLASH_EQ -> arithmetic(SLASH, binding.value, right, stmt.op.pos)
-            PERCENT_EQ -> arithmetic(PERCENT, binding.value, right, stmt.op.pos)
-            else -> error("Unknown assignment operator ${stmt.op.type}")
-        }
-        // Variables keep their type. The type checker (M6) will catch this before the program runs.
-        if (typeName(newValue) != typeName(binding.value)) {
-            throw runtimeError(
-                "'${stmt.name}' is ${typeName(binding.value)}, so it can't hold ${typeName(newValue)}",
-                stmt.value.pos,
-            )
-        }
-        binding.value = newValue
-    }
-
     // ---- Types -----------------------------------------------------------
     // Until the type checker arrives (M6), types are checked while the program runs.
+    // Element types, like the Int in List<Int>, aren't checked yet.
 
-    private val knownTypes = setOf("Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any")
+    private val knownTypes = setOf(
+        "Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any",
+        "List", "MutableList", "Map", "MutableMap",
+    )
+    private val typeParamCounts = mapOf("List" to 1, "MutableList" to 1, "Map" to 2, "MutableMap" to 2)
 
     private fun validateType(type: TypeRef) {
         when (type) {
             is FunctionType -> { type.params.forEach(::validateType); validateType(type.returns) }
             is NamedType -> {
-                if (type.nullable) throw runtimeError("Nullable types are not supported yet (coming in M6)", type.pos)
-                if (type.args.isNotEmpty()) throw runtimeError("Generic types are not supported yet (coming in M6)", type.pos)
                 if (type.name !in knownTypes) throw runtimeError("Unknown type '${type.name}'", type.pos)
+                val expected = typeParamCounts[type.name] ?: 0
+                if (type.args.isNotEmpty() && type.args.size != expected) {
+                    val example = if (expected == 2) "${type.name}<String, Int>" else if (expected == 1) "${type.name}<Int>" else type.name
+                    throw runtimeError("'${type.name}' takes $expected type argument(s), like $example", type.pos)
+                }
+                type.args.forEach(::validateType)
             }
         }
     }
 
     private fun matchesType(type: TypeRef, value: Any): Boolean = when (type) {
         is FunctionType -> value is ZynCallable
-        is NamedType -> type.name == "Any" || typeName(value) == type.name
+        is NamedType -> when {
+            value == ZynNull -> type.nullable
+            type.name == "Any" -> true
+            type.name == "List" -> value is ZynList
+            type.name == "Map" -> value is ZynMap
+            else -> typeName(value) == type.name
+        }
     }
 
     /** Throws if [value] isn't a [type]. [describe] gets the type and returns the start of the message. */
     private fun checkType(type: TypeRef, value: Any, pos: Pos, describe: (String) -> String) {
         if (!matchesType(type, value)) {
-            throw runtimeError("${describe(type.toString())}, but got ${typeName(value)}", pos)
+            val got = if (value == ZynNull) "null" else typeName(value)
+            throw runtimeError("${describe(type.toString())}, but got $got", pos)
         }
     }
 
@@ -326,6 +378,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
         is StringLit -> expr.value
         is CharLit -> expr.value
         is BoolLit -> expr.value
+        is NullLit -> ZynNull
         is Variable -> env.lookup(expr.name)?.value
             ?: throw runtimeError("Unknown variable '${expr.name}'", expr.pos)
         is Unary -> unary(expr)
@@ -345,7 +398,17 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             if (expr.inclusive) ZynRange(start, end)
             else exact(expr.pos) { ZynRange(start, Math.subtractExact(end, 1)) }
         }
-        is Get -> getMember(evaluate(expr.obj), expr.name, expr.pos)
+        is Get -> {
+            val obj = evaluate(expr.obj)
+            if (expr.safe && obj == ZynNull) ZynNull else getMember(obj, expr.name, expr.pos)
+        }
+        is Index -> index(evaluate(expr.obj), evaluate(expr.index), expr)
+        is ListLit -> readOnlyList(expr.items.map { evaluate(it) })
+        is MapLit -> {
+            val entries = LinkedHashMap<Any, Any>()
+            for ((k, v) in expr.entries) entries[evaluate(k)] = evaluate(v)
+            ZynMap(entries, mutable = false)
+        }
         is Lambda -> {
             expr.params?.forEach { it.type?.let(::validateType) }
             ZynFunction("<lambda>", expr.params ?: emptyList(), expr.params == null, null, expr.body, true, env)
@@ -355,61 +418,56 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     private fun requireBool(value: Any, keyword: String, pos: Pos): Boolean =
         value as? Boolean ?: throw runtimeError("The condition of '$keyword' must be a Bool, but got ${typeName(value)}", pos)
 
-    // ---- Built-in members ------------------------------------------------
-    // A small hard-coded set for now. A proper standard library comes with M4 and M7.
+    private fun index(obj: Any, index: Any, expr: Index): Any = when (obj) {
+        is ZynList -> {
+            val i = index as? Long ?: throw runtimeError("List index must be an Int, but got ${typeName(index)}", expr.index.pos)
+            obj.items[stdlib.checkIndex(obj, i, expr.pos)]
+        }
+        is String -> {
+            val i = index as? Long ?: throw runtimeError("String index must be an Int, but got ${typeName(index)}", expr.index.pos)
+            if (i < 0 || i >= obj.length) throw runtimeError("Index $i is out of bounds for a String of length ${obj.length}", expr.pos)
+            obj[i.toInt()]
+        }
+        // A missing key gives null, so `ages["Bob"] ?? 0` works.
+        is ZynMap -> obj.entries[index] ?: ZynNull
+        is ZynNull -> throw runtimeError("Cannot index into null", expr.pos)
+        else -> throw runtimeError("Cannot use [ ] on a ${typeName(obj)}", expr.pos)
+    }
 
-    private fun method(name: String, arity: IntRange, body: (List<Any>, Pos) -> Any) =
-        NativeFunction(name, arity) { _, args, pos -> body(args, pos) }
+    // ---- Members ---------------------------------------------------------
 
-    private fun getMember(obj: Any, name: String, pos: Pos): Any = when (obj) {
+    /** Properties stored on values. Methods come from the standard library. */
+    private fun property(obj: Any, name: String): Any? = when (obj) {
         is String -> when (name) {
             "length" -> obj.length.toLong()
-            "uppercase" -> method(name, 0..0) { _, _ -> obj.uppercase() }
-            "lowercase" -> method(name, 0..0) { _, _ -> obj.lowercase() }
-            "isEmpty" -> method(name, 0..0) { _, _ -> obj.isEmpty() }
-            "trim" -> method(name, 0..0) { _, _ -> obj.trim() }
-            "contains" -> method(name, 1..1) { args, p -> obj.contains(args[0] as? String ?: throw runtimeError("contains needs a String", p)) }
-            "repeat" -> method(name, 1..1) { args, p ->
-                val n = args[0] as? Long ?: throw runtimeError("repeat needs an Int", p)
-                if (n < 0) throw runtimeError("repeat count can't be negative", p)
-                obj.repeat(n.toInt())
-            }
+            "indices" -> ZynRange(0, obj.length - 1L)
             else -> null
         }
-        is ZynRange -> when (name) {
-            "first" -> obj.first
-            "last" -> obj.last
-            "step" -> method(name, 1..1) { args, p ->
-                val n = args[0] as? Long ?: throw runtimeError("step needs an Int", p)
-                if (n <= 0) throw runtimeError("step must be positive, but got $n", p)
-                obj.copy(step = if (obj.step > 0) n else -n)
-            }
-            "reversed" -> method(name, 0..0) { _, _ -> ZynRange(obj.last, obj.first, -obj.step) }
-            "contains" -> method(name, 1..1) { args, _ ->
-                val x = args[0]
-                x is Long && x in obj
-            }
+        is ZynList -> when (name) {
+            "size" -> obj.items.size.toLong()
+            "indices" -> ZynRange(0, obj.items.size - 1L)
             else -> null
         }
-        is Char -> when (name) {
-            "isDigit" -> method(name, 0..0) { _, _ -> obj.isDigit() }
-            "isLetter" -> method(name, 0..0) { _, _ -> obj.isLetter() }
-            "uppercase" -> method(name, 0..0) { _, _ -> obj.uppercaseChar() }
-            "code" -> obj.code.toLong()
+        is ZynMap -> when (name) {
+            "size" -> obj.entries.size.toLong()
+            "keys" -> readOnlyList(obj.entries.keys.toList())
+            "values" -> readOnlyList(obj.entries.values.toList())
             else -> null
         }
-        is Long -> when (name) {
-            "toFloat" -> method(name, 0..0) { _, _ -> obj.toDouble() }
-            "toString" -> method(name, 0..0) { _, _ -> obj.toString() }
-            else -> null
-        }
-        is Double -> when (name) {
-            "toInt" -> method(name, 0..0) { _, _ -> obj.toLong() }
-            "toString" -> method(name, 0..0) { _, _ -> obj.toString() }
-            else -> null
-        }
+        is Char -> if (name == "code") obj.code.toLong() else null
         else -> null
-    } ?: throw runtimeError("${typeName(obj)} has no member '$name'", pos)
+    }
+
+    private fun getMember(obj: Any, name: String, pos: Pos): Any {
+        if (obj == ZynNull) {
+            throw runtimeError("Cannot use '.$name' on null. Use '?.$name' to get null instead, or '??' for a default", pos)
+        }
+        return property(obj, name)
+            ?: stdlib.bind(obj, name)
+            ?: throw runtimeError("${typeName(obj)} has no member '$name'", pos)
+    }
+
+    // ---- Operators -------------------------------------------------------
 
     private fun unary(expr: Unary): Any {
         val value = evaluate(expr.operand)
@@ -431,12 +489,16 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     private fun binary(expr: Binary): Any {
         val op = expr.op.type
 
-        // && and || only evaluate the right side when needed.
+        // &&, || and ?? only evaluate the right side when needed.
         if (op == AND_AND || op == OR_OR) {
             val left = requireBool(evaluate(expr.left), expr.op)
             if (op == AND_AND && !left) return false
             if (op == OR_OR && left) return true
             return requireBool(evaluate(expr.right), expr.op)
+        }
+        if (op == QUESTION_QUESTION) {
+            val left = evaluate(expr.left)
+            return if (left == ZynNull) evaluate(expr.right) else left
         }
 
         val left = evaluate(expr.left)
@@ -446,7 +508,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
             EQ_EQ -> valuesEqual(left, right)
             BANG_EQ -> !valuesEqual(left, right)
             LT, LT_EQ, GT, GT_EQ -> {
-                val cmp = compare(left, right, expr.op)
+                val cmp = compareValues(left, right, expr.op.pos, expr.op.text)
                 when (op) {
                     LT -> cmp < 0
                     LT_EQ -> cmp <= 0
@@ -463,6 +525,7 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
 
     fun arithmetic(op: TokenType, left: Any, right: Any, pos: Pos): Any {
         if (op == PLUS && left is String) return left + stringify(right)
+        if (op == PLUS && left is ZynList && right is ZynList) return readOnlyList(left.items + right.items)
 
         if (left is Long && right is Long) {
             return exact(pos) {
@@ -501,42 +564,32 @@ class Interpreter(private val output: (String) -> Unit = { print(it) }) {
     private fun valuesEqual(a: Any, b: Any): Boolean =
         if (a is Number && b is Number) a.toDouble() == b.toDouble() else a == b
 
-    private fun compare(a: Any, b: Any, op: Token): Int = when {
+    /** Compares numbers, strings, chars and bools. Used by < > and by sorting. */
+    fun compareValues(a: Any, b: Any, pos: Pos, op: String = "compare"): Int = when {
         a is Number && b is Number ->
             if (a is Long && b is Long) a.compareTo(b) else a.toDouble().compareTo(b.toDouble())
         a is String && b is String -> a.compareTo(b)
         a is Char && b is Char -> a.compareTo(b)
-        else -> throw runtimeError("Cannot compare ${typeName(a)} and ${typeName(b)} with '${op.text}'", op.pos)
+        a is Boolean && b is Boolean -> a.compareTo(b)
+        else -> {
+            val how = if (op == "compare") "" else " with '$op'"
+            throw runtimeError("Cannot compare ${typeName(a)} and ${typeName(b)}$how", pos)
+        }
     }
 
     private fun call(expr: Call): Any {
-        if (expr.callee is Variable && env.lookup(expr.callee.name) == null) {
-            throw runtimeError("Unknown function '${expr.callee.name}'", expr.callee.pos)
+        val callee = when (val c = expr.callee) {
+            is Variable -> env.lookup(c.name)?.value ?: throw runtimeError("Unknown function '${c.name}'", c.pos)
+            is Get -> {
+                // `a?.f()` is null when a is null, without calling anything.
+                val obj = evaluate(c.obj)
+                if (c.safe && obj == ZynNull) return ZynNull
+                getMember(obj, c.name, c.pos)
+            }
+            else -> evaluate(c)
         }
-        val callee = evaluate(expr.callee)
         if (callee !is ZynCallable) throw runtimeError("A ${typeName(callee)} is not a function", expr.pos)
         val args = expr.args.map { evaluate(it) }
         return callValue(callee, args, expr.pos)
-    }
-
-    // ---- Values ----------------------------------------------------------
-
-    companion object {
-        fun typeName(value: Any): String = when (value) {
-            is Long -> "Int"
-            is Double -> "Float"
-            is Boolean -> "Bool"
-            is String -> "String"
-            is Char -> "Char"
-            is Unit -> "Unit"
-            is ZynCallable -> "Function"
-            is ZynRange -> "Range"
-            else -> value::class.simpleName ?: "?"
-        }
-
-        fun stringify(value: Any): String = when (value) {
-            is Unit -> "Unit"
-            else -> value.toString()
-        }
     }
 }
