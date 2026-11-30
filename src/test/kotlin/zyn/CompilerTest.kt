@@ -1053,6 +1053,68 @@ class CompilerTest {
     }
 
     @Test
+    fun `objects in collections, equality and toString`() {
+        same("""
+            class Tag(let name: String) {
+                fn toString(): String = "#{name}"
+            }
+            open class Base(let id: Int) {
+                fn toString(): String = "Base {id}"
+            }
+            class Child(id: Int, let extra: String) : Base(id)
+            let a = Tag("zyn")
+            let b = Tag("zyn")
+            println(a == b)
+            println(a == a)
+            println([a, b])
+            println("tag: {a}")
+            let counts = mutableMapOf<Tag, Int>()
+            counts[a] = 1
+            counts[b] = 2
+            counts[a] = (counts[a] ?? 0) + 10
+            println(counts.size)
+            println(counts[a])
+            println(Child(7, "x"))
+            println([Child(1, "y")].map { it.extra })
+        """)
+    }
+
+    @Test
+    fun `overrides through several levels and interfaces`() {
+        same("""
+            interface Greeter {
+                fn name(): String
+                fn greet(): String = "Hello from {name()}"
+            }
+            open class A : Greeter {
+                override fn name(): String = "A"
+            }
+            open class B : A() {
+                override fn greet(): String = super.greet() + " (via B)"
+            }
+            class C : B() {
+                override fn name(): String = "C"
+            }
+            let gs: List<Greeter> = [A(), B(), C()]
+            for g in gs {
+                println(g.greet())
+            }
+            let namer: (Greeter) -> String = { g -> g.name() }
+            println(gs.map(namer))
+        """)
+    }
+
+    @Test
+    fun `runaway recursion in methods is a Zyn error`() {
+        same("""
+            class Looper {
+                fn forever(n: Int): Int = forever(n + 1)
+            }
+            println(Looper().forever(0))
+        """)
+    }
+
+    @Test
     fun `errors inside methods point at the right line`() {
         same("""
             class Divider(let by: Int) {
@@ -1063,6 +1125,15 @@ class CompilerTest {
             println(Divider(2).divide(10))
             println(Divider(0).divide(10))
         """)
+    }
+
+    @Test
+    fun `unsupported features say so`() {
+        val loader = ModuleLoader(null, mapOf("helper.zyn" to "fn twice(x: Int): Int = x * 2\n"))
+        val error = kotlin.test.assertFailsWith<ZynError> {
+            compileSource("import helper\nprintln(helper.twice(2))\n", "main.zyn", loader)
+        }
+        assertContains(error.message ?: "", "yet (coming in C6)")
     }
 
     @Test

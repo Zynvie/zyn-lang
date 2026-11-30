@@ -1894,7 +1894,17 @@ class Compiler(private val checker: Checker, private val file: String) {
             if (!isSuper) mv.visitTypeInsn(CHECKCAST, jvmName(receiverInfo))
             pushOrderedArgs(names, e.args, e.named, params, defaults, e.pos)
             when {
-                isSuper -> mv.visitMethodInsn(INVOKESPECIAL, jvmName(m.owner), root.decl.name, desc, m.owner.isInterface)
+                isSuper -> {
+                    // Through the direct superclass when there is one (the method may be an interface's default
+                    // that the superclass inherits); otherwise straight to the interface
+                    val current = checker.classInfo((norm(thisType!!) as SimpleType).name)!!
+                    val viaClass = current.superclass?.let { checker.classInfo(it.name) }
+                    if (viaClass != null && !(m.owner.isInterface && m.owner in current.interfaces.map { checker.classInfo(it.name) })) {
+                        mv.visitMethodInsn(INVOKESPECIAL, jvmName(viaClass), root.decl.name, desc, false)
+                    } else {
+                        mv.visitMethodInsn(INVOKESPECIAL, jvmName(m.owner), root.decl.name, desc, m.owner.isInterface)
+                    }
+                }
                 receiverInfo.isInterface -> mv.visitMethodInsn(INVOKEINTERFACE, jvmName(receiverInfo), root.decl.name, desc, true)
                 else -> mv.visitMethodInsn(INVOKEVIRTUAL, jvmName(receiverInfo), root.decl.name, desc, false)
             }

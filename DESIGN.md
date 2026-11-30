@@ -227,7 +227,9 @@ Speed (`fib(27)` plus a 3-million-step loop): interpreter 1.37 s, JVM 0.08 s, na
 | `Int`, `Float`, `Bool`, `Char` | `long`, `double`, `boolean`, `char` (boxed when generic or nullable) |
 | `String` | `java.lang.String` |
 | `List`, `Map` | `java.util.List`, `java.util.Map`, so they work with Java code directly *(decided)* |
-| `class`, `interface` | JVM classes and interfaces |
+| `class`, `interface` | JVM classes and interfaces (`AppZyn$Dog`), with public fields. Classes without their own `toString()` get one printing `Dog(name=Rex, legs=4)`, like the interpreter |
+| Overriding | Overrides use the JVM signature of the topmost declaration, so a generic interface method (`fn get(): T`) and its `Int` override dispatch correctly |
+| Extension functions | Static methods taking the receiver first |
 | `data`, enum variants | A `zyn.runtime.Record`: a shape (type name, variant name, field names) and the values. Like the interpreter, so printing, `==` and `copy` behave the same |
 | Lambdas | A small class per lambda extending `zyn.runtime.Fn`; captured values are fields, captured `var`s are shared `Ref` cells |
 | Generics | Erased to `Object`, like Java |
@@ -277,6 +279,10 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 - Lambdas are a C function plus a `ZynFn` holding what they captured; captured `var`s live in heap cells.
   Nested fns are stored the same way, in cells made before the block runs, so they can call each other.
 - `data` values and enum variants are `ZynRecord`s (a `ZynShape` plus values), like on the JVM.
+- Objects of classes are `ZynObject`s: a `ZynClass` plus their fields (the superclass's first). Every method
+  name in the program gets a slot number, and each class has a table of which C function runs for each slot,
+  so overriding works; `super.method()` calls the function directly. Methods take and return `ZynVal`s, which
+  also makes generic classes simple. Extension functions are ordinary C functions taking the receiver first.
   `match` becomes pattern tests that `goto` the next branch when something doesn't match.
 - Memory is never freed yet: programs give it back when they exit. A garbage collector is its own milestone.
 - Native programs can't use Java libraries.
@@ -289,7 +295,7 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 | 2 | Lists, maps, ranges, `null`, the standard library without lambdas | ✅ C2 | ✅ N2 |
 | 3 | Lambdas, closures, pipes, the rest of the standard library | ✅ C3 | ✅ N3 |
 | 4 | `data`, enums with data, `match` | ✅ C4 | ✅ N4 |
-| 5 | Classes, interfaces, inheritance, extension functions, generics | C5 | N5 |
+| 5 | Classes, interfaces, inheritance, extension functions, generics | ✅ C5 | ✅ N5 |
 | 6 | `Result`/`try`, modules, tests: **the whole test suite passes on all three** | C6 | N6 |
 | 7 | Garbage collector | (the JVM has one) | N7 |
 | 8 | Java interop: Java classes, annotations, `--classpath`, resources | J1 | (JVM only) |
