@@ -1,41 +1,49 @@
 # Zyn in IntelliJ IDEA
 
-IntelliJ (Community or Ultimate, and the other JetBrains IDEs) gets Zyn support from two things it can
-already load, so there's no plugin to build:
+There are two ways to get Zyn support in IntelliJ. Use one, not both, or you'll get every error twice.
 
-- **Highlighting** from Zyn's TextMate grammar (the one in [`../vscode`](../vscode))
-- **Errors as you type, hover, go to definition, completion and the file structure** from Zyn's language
-  server (`zyn lsp`), through [LSP4IJ](https://plugins.jetbrains.com/plugin/23257-lsp4ij), Red Hat's free
-  plugin for language servers
+## The Zyn plugin (recommended)
 
-## Setting it up
+[`plugin`](plugin) is an IntelliJ plugin for Zyn. It needs **IntelliJ IDEA 2025.2.1 or newer** (or another
+commercial JetBrains IDE such as WebStorm or PyCharm), because it uses IntelliJ's built-in language server support.
+It's checked against 2025.2.6.5 and 2026.3.
 
-1. **Build Zyn** if you haven't: `./gradlew installDist` in the Zyn folder. The `zyn` command is then in
-   `build/install/zyn/bin/`.
+It gives `.zyn` files:
 
-2. **Highlighting**: *Settings → Editor → TextMate Bundles → +*, and choose the `editors/vscode` folder.
-   `.zyn` files are now colored.
+- their own file type and icon, highlighting (colors adjustable in *Settings → Editor → Color Scheme → Zyn*),
+  comment toggling (Ctrl+/ / Cmd+/) and brace matching
+- from Zyn's language server (`zyn lsp`): errors and warnings as you type, types and signatures in quick
+  documentation (Ctrl+Q / F1 on macOS, or hover), go to declaration (Ctrl+B / Cmd+B), completion
+  (also after a `.`), and the structure view (Alt+7 / Cmd+7)
 
-3. **Install LSP4IJ**: *Settings → Plugins → Marketplace*, search for `LSP4IJ`, install it and restart.
+### Installing it
 
-4. **Add the language server**: *Settings → Languages & Frameworks → Language Servers → +*. In the dialog,
-   click **Import template…** and choose the `editors/intellij/lsp4ij-template` folder. If `zyn` isn't on
-   your PATH, change the **Command** to its full path, for example
-   `/path/to/zyn-lang/build/install/zyn/bin/zyn lsp`. Click **OK**.
+1. Build Zyn (`./gradlew installDist` in the Zyn folder).
+2. Build the plugin:
 
-## Using it
+   ```bash
+   cd editors/intellij/plugin && ./gradlew buildPlugin
+   ```
 
-Open a `.zyn` file:
+   This downloads IntelliJ to compile against the first time (about 1 GB), and makes
+   `build/distributions/zyn-intellij-0.1.0.zip`.
+3. In IntelliJ: *Settings → Plugins → ⚙ → Install Plugin from Disk…*, choose that zip, and restart.
+4. If `zyn` isn't on your PATH: *Settings → Languages & Frameworks → Zyn*, and set the **Zyn command** to it,
+   for example `/path/to/zyn-lang/build/install/zyn/bin/zyn` (on Windows, `zyn.bat`). Programs that import
+   Java classes from jars also need the **Java classpath** there, like zyn's `--classpath`.
 
-| | |
-|---|---|
-| Errors and warnings | underlined as you type |
-| Type of something | hover over it, or *View → Quick Documentation* (Ctrl+Q / F1 on macOS) |
-| Go to definition | Ctrl+B / Cmd+B, or Ctrl/Cmd+click |
-| Completion | Ctrl+Space, and after a `.` |
-| File structure | *View → Tool Windows → Structure* (Alt+7 / Cmd+7) |
+If you set up the LSP4IJ way below before, remove the Zyn language server from LSP4IJ, and the TextMate bundle.
 
-The *Language Servers* tool window (from LSP4IJ) shows whether the server is running, and its messages.
+## Without a plugin: LSP4IJ and TextMate
+
+This works in every IntelliJ edition, including the free Community one.
+
+1. **Highlighting**: *Settings → Editor → TextMate Bundles → +*, and choose the `editors/vscode` folder.
+2. **Install LSP4IJ** (Red Hat's free plugin for language servers): *Settings → Plugins → Marketplace*,
+   search for `LSP4IJ`.
+3. **Add the language server**: *Settings → Languages & Frameworks → Language Servers → +*, click
+   **Import template…** and choose the `editors/intellij/lsp4ij-template` folder. If `zyn` isn't on your PATH,
+   change the **Command** to its full path, for example `/path/to/zyn-lang/build/install/zyn/bin/zyn lsp`.
 
 Programs that import Java classes from jars: in the language server's *Configuration* tab, set the
-**Initialization Options** to `{ "classpath": "libs/*" }` (like zyn's `--classpath`).
+**Initialization Options** to `{ "classpath": "libs/*" }`.

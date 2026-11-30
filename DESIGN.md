@@ -183,7 +183,10 @@
 9. **M9: Modules and tests.** ✅ `import`, `test` blocks, `zyn test`.
 10. **M10: Polish.** REPL, nice error messages, VS Code syntax highlighting (`editors/vscode`). ✅
     Since then: a language server (`zyn lsp`) that runs the real parser and type checker on every change, for errors
-    as you type, hover, go to definition, completion and an outline, in any editor that speaks LSP.
+    as you type, hover, go to definition, completion and an outline, in any editor that speaks LSP. Used by the
+    VS Code extension and by an IntelliJ plugin (`editors/intellij/plugin`), which adds a file type, highlighting,
+    comments and brace matching, and connects the server through IntelliJ's built-in LSP support (2025.2.1+;
+    tested in headless IntelliJ 2025.2 and 2026.3, including the real server's errors reaching the editor).
 
 ---
 
