@@ -140,6 +140,8 @@ class Environment(
     /** Looks [name] up starting from the enclosing scope. */
     fun lookupOuter(name: String): Binding? = parent?.lookup(name)
 
+    val enclosing: Environment? get() = parent
+
     fun replace(name: String, value: Any) {
         values[name] = Binding(value, mutable = false, type = null)
     }
@@ -230,6 +232,26 @@ class Interpreter(
             }
         }
         return last
+    }
+
+    // ---- REPL sessions -----------------------------------------------------
+
+    fun startSession(preludeProgram: List<Stmt>) {
+        env = prelude
+        executeStatements(preludeProgram)
+        env = globals
+    }
+
+    /** Runs one REPL entry in a new scope and returns its last value. If it fails, the entry is forgotten. */
+    fun runEntry(statements: List<Stmt>): Any {
+        val previous = env
+        env = Environment(previous)
+        try {
+            return executeStatements(statements)
+        } catch (e: Throwable) {
+            env = previous
+            throw e
+        }
     }
 
     /** Runs the program's declarations (not main, not loose code), then each test. */
