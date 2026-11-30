@@ -400,6 +400,7 @@ class Stdlib(private val interp: Interpreter) {
     // ---- Creating collections --------------------------------------------
 
     private fun globals() {
+        function("panic", 1..1) { a, p -> throw ZynError("Panic", stringify(a[0]), p) }
         function("listOf", 0..Int.MAX_VALUE) { a, _ -> readOnlyList(a) }
         function("mutableListOf", 0..Int.MAX_VALUE) { a, _ -> ZynList(a.toMutableList(), mutable = true) }
         function("mutableMapOf", 0..0) { _, _ -> ZynMap(LinkedHashMap(), mutable = true) }

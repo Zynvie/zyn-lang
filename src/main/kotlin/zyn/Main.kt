@@ -23,19 +23,20 @@ object Zyn {
             exitCode = try {
                 val tokens = Lexer(source).tokenize()
                 val program = Parser(tokens).parseProgram()
-                val typeErrors = Checker().check(program)
+                val prelude = preludeProgram()
+                val typeErrors = Checker().check(program, prelude)
                 if (typeErrors.isNotEmpty()) {
                     val shown = typeErrors.take(MAX_ERRORS)
                     errors(shown.joinToString("\n\n") { formatError(it, source, file) })
                     if (typeErrors.size > MAX_ERRORS) errors("\n... and ${typeErrors.size - MAX_ERRORS} more errors")
                     65
                 } else {
-                    Interpreter(output).run(program)
+                    Interpreter(output).run(program, prelude)
                     0
                 }
             } catch (e: ZynError) {
                 errors(formatError(e, source, file))
-                if (e.kind == "Runtime error") 70 else 65
+                if (e.kind == "Runtime error" || e.kind == "Panic") 70 else 65
             } catch (e: StackOverflowError) {
                 errors("Runtime error: Stack overflow. Is there a recursion without an end?")
                 70

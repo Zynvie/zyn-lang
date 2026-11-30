@@ -117,7 +117,8 @@ private data class Fact(val name: String, val type: Type)
 
 private class Facts(val whenTrue: List<Fact>, val whenFalse: List<Fact>)
 
-private class FnContext(val name: String, val returnType: Type)
+/** The function being checked. [inferring]: its return type is being worked out from its body. */
+private class FnContext(val name: String, val returnType: Type, val isLambda: Boolean = false, val inferring: Boolean = false)
 
 /** What a name refers to: a symbol, or a member of `this`. */
 private sealed class Resolved
@@ -136,9 +137,14 @@ class Checker {
     private val divergingThen = HashSet<IfExpr>()
 
     /** Checks a program. Returns the errors found, sorted by position. */
-    fun check(program: List<Stmt>): List<ZynError> {
+    fun check(program: List<Stmt>, prelude: List<Stmt> = emptyList()): List<ZynError> {
         u.supertypes = ::supertypesOf
         loadBuiltins()
+        // The prelude (Result, toInt, ...) gets its own scope between the built-ins and the program
+        val preludeScope = Scope(builtins)
+        scope = preludeScope
+        checkStatements(prelude, expected = null, used = false)
+        scope = Scope(preludeScope)
         checkStatements(program, expected = null, used = false)
         return errors
             .distinctBy { Triple(it.pos, it.message, it.kind) }
@@ -694,7 +700,7 @@ class Checker {
                 }
                 scope.symbols[p.name] = VarSym(sp.type, mutable = false, declaredType = true)
             }
-            fnStack.addLast(FnContext(decl.name, if (inferred) ErrorType else sig.ret))
+            fnStack.addLast(FnContext(decl.name, if (inferred) ErrorType else sig.ret, inferring = inferred))
             try {
                 if (decl.expressionBody) {
                     val expr = (decl.body.statements.single() as ExprStmt).expr
@@ -759,6 +765,7 @@ class Checker {
             resolveIsTarget(expr.target)
             Types.BOOL
         }
+        is TryExpr -> tryType(expr)
         is ThisExpr -> thisType() ?: run {
             error("'this' can only be used inside a class or extension function", expr.pos)
             ErrorType
@@ -767,6 +774,32 @@ class Checker {
             error("'super' must be followed by a method call, like super.speak()", expr.pos)
             ErrorType
         }
+    }
+
+    /** `try r`: r must be a Result, and the function must return a Result whose error type fits. */
+    private fun tryType(expr: TryExpr): Type {
+        val t = norm(checkExpr(expr.value))
+        if (t is ErrorType) return ErrorType
+        if (t !is SimpleType || t.name != "Result" || t.args.size != 2) {
+            error("'try' needs a Result, but got ${show(t)}", expr.pos)
+            return ErrorType
+        }
+        val ctx = fnStack.lastOrNull()
+        when {
+            ctx == null -> error("'try' can only be used inside a fn that returns a Result", expr.pos)
+            ctx.isLambda -> error("'try' can't be used in a lambda. Use match, or getOrElse()", expr.pos)
+            ctx.inferring -> error("'${ctx.name}' uses 'try', so it needs a return type, like: fn ${ctx.name}(...): Result<Int, String>", expr.pos)
+            else -> {
+                val ret = norm(ctx.returnType)
+                if (ret is ErrorType) return t.args[0]
+                if (ret !is SimpleType || ret.name != "Result" || ret.args.size != 2) {
+                    error("'try' passes errors on to the caller, so '${ctx.name}' must return a Result, like Result<${show(ret)}, ${show(t.args[1])}>", expr.pos)
+                } else if (!u.assignable(t.args[1], ret.args[1])) {
+                    error("This error is a ${show(t.args[1])}, but '${ctx.name}' returns errors of type ${show(ret.args[1])}", expr.pos)
+                }
+            }
+        }
+        return t.args[0]
     }
 
     private fun thisType(): Type? {
@@ -879,15 +912,28 @@ class Checker {
     /** The type of `this.name` as a value (not a call), or null if it's a method. */
     private fun memberProperty(thisType: Type, name: String, pos: Pos): Type? = property(thisType, name, pos)
 
-    private fun extensionSigs(name: String): List<Sig> {
+    /** User extension functions named [name], from the innermost scope outwards. */
+    private fun extensionSigs(name: String): List<Sig> = callableSigs(name).filter { it.kind == SigKind.METHOD && it !in builtinSigs(name) }
+
+    private fun builtinSigs(name: String): List<Sig> = (builtins.symbols[name] as? BuiltinSym)?.sigs ?: emptyList()
+
+    /**
+     * Everything callable named [name] that extension functions and built-ins provide, innermost first.
+     * Stops at any other kind of name (a local variable or fn hides outer ones).
+     */
+    private fun callableSigs(name: String): List<Sig> {
+        val result = mutableListOf<Sig>()
         var s: Scope? = scope
         while (s != null) {
-            val sym = s.symbols[name]
-            if (sym is ExtensionSym) return sym.functions.map { sigOf(it) }
-            if (sym != null) return emptyList()
+            when (val sym = s.symbols[name]) {
+                null -> {}
+                is ExtensionSym -> result += sym.functions.map { sigOf(it) }
+                is BuiltinSym -> result += sym.sigs
+                else -> return result
+            }
             s = s.parent
         }
-        return emptyList()
+        return result
     }
 
     private fun defineClass(info: ClassInfo) {
@@ -1237,6 +1283,13 @@ class Checker {
             val inner = join2(nonNull(na), nonNull(nb)) ?: return null
             return nullable(inner)
         }
+        // Ok(1) and Err("x") join to Result<Int, String>; [1] and [] to List<Int>
+        if (na is SimpleType && nb is SimpleType && na.name == nb.name && na.args.size == nb.args.size &&
+            na.args.isNotEmpty() && !na.name.startsWith("Mutable")
+        ) {
+            val args = na.args.zip(nb.args).map { (x, y) -> join2(x, y) }
+            if (args.all { it != null }) return SimpleType(na.name, args.map { it!! })
+        }
         // Dog and Cat join to Animal: the nearest supertype both fit
         if (na is SimpleType && nb is SimpleType) {
             var frontier = supertypesOf(na)
@@ -1304,6 +1357,7 @@ class Checker {
         if (elseType == null) return Types.UNIT
         if (norm(thenType) == Types.NOTHING && norm(elseType) == Types.NOTHING) return Types.NOTHING
         if (!used) return Types.UNIT
+        if (expected != null && u.assignable(thenType, expected) && u.assignable(elseType, expected)) return expected
         return join(listOf(thenType, elseType)) ?: run {
             error("The branches of 'if' have different types: ${show(thenType)} and ${show(elseType)}", expr.pos)
             ErrorType
@@ -1529,10 +1583,10 @@ class Checker {
                     checkArgsLoosely(call)
                     return ErrorType
                 }
-                is ExtensionSym -> return callOverloads(sym.functions.map { sigOf(it) }, callee.name, null, call)
+                is ExtensionSym -> return callOverloads(callableSigs(callee.name), callee.name, null, call)
                 is FnSym -> return callSig(sigOf(sym), null, call)
                 is ConstructorSym -> return callSig(sym.sig, null, call)
-                is BuiltinSym -> return callOverloads(sym.sigs, callee.name, null, call)
+                is BuiltinSym -> return callOverloads(callableSigs(callee.name), callee.name, null, call)
                 is AmbiguousSym -> {
                     checkArgsLoosely(call)
                     return ambiguous(sym, callee.pos)
@@ -1884,7 +1938,12 @@ class Checker {
 
         val retExpected = exp?.ret
         val returnsValue = retExpected == null || norm(retExpected) != Types.UNIT
-        val bodyType = checkBlock(lam.body, if (returnsValue) retExpected else null, used = returnsValue, newScope = lambdaScope)
+        fnStack.addLast(FnContext("lambda", ErrorType, isLambda = true))
+        val bodyType = try {
+            checkBlock(lam.body, if (returnsValue) retExpected else null, used = returnsValue, newScope = lambdaScope)
+        } finally {
+            fnStack.removeLast()
+        }
         if (retExpected != null && returnsValue && !u.assignable(bodyType, retExpected)) {
             error("This lambda must return ${show(retExpected)}, but returns ${showValue(bodyType)}", lam.pos)
         }
@@ -1938,6 +1997,7 @@ class Checker {
 
         if (armTypes.all { norm(it) == Types.NOTHING }) return Types.NOTHING
         if (!used) return Types.UNIT
+        if (expected != null && armTypes.all { u.assignable(it, expected) }) return expected
         return join(armTypes) ?: run {
             error("The branches of 'match' have different types: ${armTypes.filter { norm(it) != Types.NOTHING }.map { show(it) }.distinct().joinToString(" and ")}", expr.pos)
             ErrorType
