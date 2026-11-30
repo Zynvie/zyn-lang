@@ -399,6 +399,141 @@ class CompilerTest {
         same("let m = mutableMapOf<String, Int>()\nm[\"x\"] += 1")
     }
 
+    // ---- Milestone 3: lambdas and closures ----
+
+    @Test
+    fun `lambdas`() {
+        same("""
+            let square = { x: Int -> x * x }
+            let add = { a: Int, b: Int -> a + b }
+            let inc: (Int) -> Int = { it + 1 }
+            let hello = { -> "hello" }
+            println(square(4))
+            println(add(2, 3))
+            println(inc(9))
+            println(hello())
+            let describe = { n: Int ->
+                let doubled = n * 2
+                "{n} doubled is {doubled}"
+            }
+            println(describe(21))
+            println(square)
+            let shout = { s: String -> s.uppercase() + "!" }
+            println("hey" |> shout)
+            println(5 |> { it * 100 })
+        """)
+    }
+
+    @Test
+    fun `closures`() {
+        same("""
+            fn makeCounter(): () -> Int {
+                var count = 0
+                return {
+                    count += 1
+                    count
+                }
+            }
+            let counter = makeCounter()
+            counter()
+            counter()
+            println(counter())
+            let other = makeCounter()
+            println(other())
+            fn makeAdder(amount: Int): (Int) -> Int = { it + amount }
+            let add10 = makeAdder(10)
+            println(add10(5))
+            println(makeAdder(1)(2))
+            var total = 0
+            [1, 2, 3].forEach { total += it }
+            println(total)
+            let fns = mutableListOf<() -> Int>()
+            for i in 0..2 { fns.add({ i * 10 }) }
+            println(fns.map { it() })
+            let compose = { f: (Int) -> Int, g: (Int) -> Int -> { x: Int -> g(f(x)) } }
+            println(compose(add10, { it * 2 })(1))
+        """)
+    }
+
+    @Test
+    fun `functions as values and higher-order functions`() {
+        same("""
+            fn double(x: Int): Int = x * 2
+            fn applyTwice(x: Int, f: (Int) -> Int): Int = f(f(x))
+            fn times(n: Int, action: (Int) -> Unit) {
+                for i in 1..n { action(i) }
+            }
+            println(applyTwice(3, double))
+            println(applyTwice(3) { it + 10 })
+            times(3) { i -> print("{i} ") }
+            println()
+            println([1, 2, 3].map(double))
+            println(double)
+            5 |> double |> println
+        """)
+    }
+
+    @Test
+    fun `nested functions`() {
+        same("""
+            fn outer(n: Int): Int {
+                fn helper(x: Int, extra: Int = 1): Int = x * n + extra
+                fn fact(k: Int): Int = if k <= 1 { 1 } else { k * fact(k - 1) }
+                fn isEven(k: Int): Bool = if k == 0 { true } else { isOdd(k - 1) }
+                fn isOdd(k: Int): Bool = if k == 0 { false } else { isEven(k - 1) }
+                println(isEven(10))
+                return helper(2) + helper(1, extra = 100) + fact(5)
+            }
+            println(outer(3))
+        """)
+    }
+
+    @Test
+    fun `built-ins that take functions`() {
+        same("""
+            let xs = [5, 3, 8, 1, 4]
+            println(xs.map { it * 2 })
+            println(xs.filter { it > 3 })
+            println(xs.count { it % 2 == 0 })
+            println(xs.any { it > 7 })
+            println(xs.all { it > 0 })
+            println(xs.none { it > 10 })
+            println(xs.find { it > 4 })
+            println(xs.find { it > 40 })
+            println(xs.first { it > 4 })
+            println(xs.last { it < 5 })
+            println(xs.sumOf { it * 10 })
+            println(xs.sumOf { it * 0.5 })
+            println(xs.minBy { -it })
+            println(xs.maxBy { -it })
+            println(xs.sortedBy { -it })
+            println(["bb", "a", "ccc"].sortedByDescending { it.length })
+            println(xs.joinToString("|") { "<{it}>" })
+            println(xs.fold(0) { acc, x -> acc + x })
+            println(xs.fold("") { acc, x -> acc + x })
+            println(xs.reduce { a, b -> a * b })
+            println(xs.groupBy { if it % 2 == 0 { "even" } else { "odd" } })
+            println(xs.mapIndexed { i, x -> i * x })
+            println([[1, 2], [3]].flatMap { it.map { x -> x * 10 } })
+            println([].minByOrNull { it })
+            let ages = ["Ada": 36, "Linus": 54, "Tim": 12]
+            ages.forEach { name, age -> print("{name}={age} ") }
+            println()
+            println(ages.map { name, age -> "{name}:{age}" })
+            println(ages.filter { name, age -> age > 18 })
+            println(ages.count { name, age -> age > 18 })
+            println(ages.any { name, age -> age > 50 })
+            println(ages.all { name, age -> age > 50 })
+            repeat(3) { i -> print(i) }
+            println()
+            let evens = (1..20)
+                |> filter { it % 2 == 0 }
+                |> map { it * it }
+                |> take(3)
+            println(evens)
+        """)
+    }
+
     @Test
     fun `the runtime has every built-in the compiler can call`() {
         val checker = Checker()
@@ -406,7 +541,7 @@ class CompilerTest {
         val std = Class.forName("zyn.runtime.Std")
         val missing = mutableListOf<String>()
         for (sig in checker.builtinSigSet) {
-            if (takesFunction(sig) || sig.name == "print" || sig.name == "println") continue
+            if (sig.name == "print" || sig.name == "println") continue
             fun jvm(t: Type): Class<*> = when (norm(t)) {
                 Types.INT -> Long::class.javaPrimitiveType!!
                 Types.FLOAT -> Double::class.javaPrimitiveType!!
@@ -442,7 +577,7 @@ class CompilerTest {
             else -> "ZynVal"
         }
         for (sig in checker.builtinSigSet) {
-            if (takesFunction(sig) || sig.name == "print" || sig.name == "println") continue
+            if (sig.name == "print" || sig.name == "println") continue
             val kinds = sig.params.joinToString("") { p ->
                 if (p.vararg) "V" else when (norm(p.type)) {
                     Types.INT -> "i"; Types.FLOAT -> "f"; Types.BOOL -> "b"; Types.CHAR -> "c"; Types.STRING -> "s"
@@ -522,14 +657,14 @@ class CompilerTest {
 
     @Test
     fun `unsupported features say so`() {
-        val c = compiled("let double = { x: Int -> x * 2 }")
+        val c = compiled("data P(x: Int)\nprintln(P(1))")
         assertEquals(65, c.code)
-        assertContains(c.err, "yet (coming in C3)")
+        assertContains(c.err, "yet (coming in C4)")
     }
 
     @Test
     fun `examples that the compiler supports`() {
-        for (name in listOf("m1-calculator.zyn", "hello.zyn")) {
+        for (name in listOf("m1-calculator.zyn", "hello.zyn", "m2-control-flow.zyn", "m3-functions.zyn", "m4-collections.zyn")) {
             same(File("examples/$name").readText())
         }
     }

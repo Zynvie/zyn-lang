@@ -180,6 +180,32 @@ ZynVal zyn_range(int64_t start, int64_t end, bool inclusive, int line) {
     return zyn_v_range(r);
 }
 
+ZynVal zyn_closure(ZynVal (*call)(ZynFn*, ZynVal*), const char* name, int64_t ncaps, ZynVal* caps) {
+    ZynFn* f = zyn_alloc(sizeof(ZynFn));
+    f->call = call;
+    f->name = name;
+    f->ncaps = ncaps;
+    f->caps = ncaps > 0 ? zyn_alloc(sizeof(ZynVal) * (size_t)ncaps) : NULL;
+    if (ncaps > 0) memcpy(f->caps, caps, sizeof(ZynVal) * (size_t)ncaps);
+    ZynVal v = {.tag = ZYN_FN};
+    v.p = f;
+    return v;
+}
+
+ZynVal zyn_call(ZynVal f, ZynVal* args, int line) {
+    zyn_enter(line);
+    ZynFn* fn = f.p;
+    ZynVal result = fn->call(fn, args);
+    zyn_depth--;
+    return result;
+}
+
+ZynVal* zyn_cell(ZynVal initial) {
+    ZynVal* c = zyn_alloc(sizeof(ZynVal));
+    *c = initial;
+    return c;
+}
+
 ZynVal zyn_concat_lists(ZynVal a, ZynVal b) {
     ZynList* x = a.p;
     ZynList* y = b.p;
@@ -311,6 +337,7 @@ static bool key_eq(ZynVal a, ZynVal b) {
             ZynRange* y = b.p;
             return x->first == y->first && x->last == y->last && x->step == y->step;
         }
+        case ZYN_FN: case ZYN_CELL: return a.p == b.p;
     }
     return false;
 }
@@ -368,6 +395,8 @@ const char* zyn_type_name(ZynVal v) {
         case ZYN_LIST: return "List";
         case ZYN_MAP: return "Map";
         case ZYN_RANGE: return "Range";
+        case ZYN_FN: return "Function";
+        case ZYN_CELL: return "Cell";
     }
     return "?";
 }
@@ -437,6 +466,18 @@ static void add_val(ZynBuilder* sb, ZynVal v) {
             zyn_sb_add_bytes(sb, buf, n);
             return;
         }
+        case ZYN_FN: {
+            ZynFn* f = v.p;
+            if (strcmp(f->name, "<lambda>") == 0) {
+                zyn_sb_add_bytes(sb, "<lambda>", 8);
+            } else {
+                zyn_sb_add_bytes(sb, "<fn ", 4);
+                zyn_sb_add_bytes(sb, f->name, (int64_t)strlen(f->name));
+                zyn_sb_add_bytes(sb, ">", 1);
+            }
+            return;
+        }
+        case ZYN_CELL: zyn_sb_add_bytes(sb, "<cell>", 6); return;
     }
 }
 

@@ -230,7 +230,7 @@ Speed (`fib(27)` plus a 3-million-step loop): interpreter 1.37 s, JVM 0.08 s, na
 | `class`, `interface` | JVM classes and interfaces |
 | `data` | A final class with `equals`, `hashCode`, `toString`, `copy` |
 | `enum` with data | An abstract class with one subclass per variant |
-| Lambdas | `invokedynamic`, like Java lambdas; captured `var`s are boxed |
+| Lambdas | A small class per lambda extending `zyn.runtime.Fn`; captured values are fields, captured `var`s are shared `Ref` cells |
 | Generics | Erased to `Object`, like Java |
 | `match` | `instanceof` checks and jumps |
 | `try` | Check for `Err`, return it early |
@@ -275,6 +275,8 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   but numbers don't need allocating). Maps keep insertion order with a hash index.
 - Strings are UTF-8 and indexed by character. `uppercase`/`lowercase` and `isLetter` handle ASCII and
   Latin-1 (é → É), not every alphabet yet.
+- Lambdas are a C function plus a `ZynFn` holding what they captured; captured `var`s live in heap cells.
+  Nested fns are stored the same way, in cells made before the block runs, so they can call each other.
 - Memory is never freed yet: programs give it back when they exit. A garbage collector is its own milestone.
 - Native programs can't use Java libraries.
 
@@ -284,7 +286,7 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 |---|---|---|---|
 | 1 | Numbers, strings, variables, `if`, loops, functions | ✅ C1 | ✅ N1 |
 | 2 | Lists, maps, ranges, `null`, the standard library without lambdas | ✅ C2 | ✅ N2 |
-| 3 | Lambdas, closures, pipes, the rest of the standard library | C3 | N3 |
+| 3 | Lambdas, closures, pipes, the rest of the standard library | ✅ C3 | ✅ N3 |
 | 4 | `data`, enums with data, `match` | C4 | N4 |
 | 5 | Classes, interfaces, inheritance, extension functions, generics | C5 | N5 |
 | 6 | `Result`/`try`, modules, tests: **the whole test suite passes on all three** | C6 | N6 |

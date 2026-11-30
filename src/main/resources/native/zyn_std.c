@@ -658,3 +658,244 @@ int64_t zs_float_toInt__(double x, int line) {
 
 ZynString* zs_float_toString__(double x, int line) { (void)line; return zyn_str_float(x); }
 ZynString* zs_bool_toString__(bool b, int line) { (void)line; return zyn_str_bool(b); }
+
+/* ---- Functions that take functions ---- */
+
+static ZynVal call1(ZynVal f, ZynVal a, int line) { return zyn_call(f, &a, line); }
+static ZynVal call2(ZynVal f, ZynVal a, ZynVal b, int line) {
+    ZynVal args[2] = {a, b};
+    return zyn_call(f, args, line);
+}
+
+ZynVal zs_seq_map__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    ZynList* r = zyn_list_new(l->len);
+    for (int64_t i = 0; i < l->len; i++) zyn_list_push(r, call1(f, l->items[i], line));
+    return zyn_v_list(r);
+}
+
+ZynVal zs_seq_mapIndexed__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    ZynList* r = zyn_list_new(l->len);
+    for (int64_t i = 0; i < l->len; i++) zyn_list_push(r, call2(f, zyn_v_int(i), l->items[i], line));
+    return zyn_v_list(r);
+}
+
+ZynVal zs_seq_flatMap__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    ZynList* r = zyn_list_new(l->len);
+    for (int64_t i = 0; i < l->len; i++) {
+        ZynList* inner = call1(f, l->items[i], line).p;
+        for (int64_t j = 0; j < inner->len; j++) zyn_list_push(r, inner->items[j]);
+    }
+    return zyn_v_list(r);
+}
+
+ZynVal zs_seq_filter__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    ZynList* r = zyn_list_new(l->len);
+    for (int64_t i = 0; i < l->len; i++) if (call1(f, l->items[i], line).b) zyn_list_push(r, l->items[i]);
+    return zyn_v_list(r);
+}
+
+void zs_seq_forEach__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = copy(items(s));
+    for (int64_t i = 0; i < l->len; i++) call1(f, l->items[i], line);
+}
+
+int64_t zs_seq_count__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    int64_t n = 0;
+    for (int64_t i = 0; i < l->len; i++) if (call1(f, l->items[i], line).b) n++;
+    return n;
+}
+
+bool zs_seq_any__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    for (int64_t i = 0; i < l->len; i++) if (call1(f, l->items[i], line).b) return true;
+    return false;
+}
+
+bool zs_seq_all__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    for (int64_t i = 0; i < l->len; i++) if (!call1(f, l->items[i], line).b) return false;
+    return true;
+}
+
+bool zs_seq_none__v(ZynVal s, ZynVal f, int line) { return !zs_seq_any__v(s, f, line); }
+
+ZynVal zs_seq_find__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    for (int64_t i = 0; i < l->len; i++) if (call1(f, l->items[i], line).b) return l->items[i];
+    return ZYN_NULLV;
+}
+
+ZynVal zs_seq_first__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    for (int64_t i = 0; i < l->len; i++) if (call1(f, l->items[i], line).b) return l->items[i];
+    fail("'first' found no matching item", line);
+}
+
+ZynVal zs_seq_last__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    for (int64_t i = l->len - 1; i >= 0; i--) if (call1(f, l->items[i], line).b) return l->items[i];
+    fail("'last' found no matching item", line);
+}
+
+ZynVal zs_seq_sumOf__v(ZynVal s, ZynVal f, int line) { return zs_seq_sum__(zs_seq_map__v(s, f, line), line); }
+
+static ZynVal best_by(ZynVal s, ZynVal f, const char* name, bool max, bool or_null, int line) {
+    ZynList* l = items(s);
+    if (l->len == 0) {
+        if (or_null) return ZYN_NULLV;
+        require_not_empty(l, name, line);
+    }
+    ZynVal best = l->items[0];
+    ZynVal best_key = call1(f, best, line);
+    for (int64_t i = 1; i < l->len; i++) {
+        ZynVal key = call1(f, l->items[i], line);
+        int c = zyn_compare(key, best_key, line);
+        if (max ? c > 0 : c < 0) {
+            best = l->items[i];
+            best_key = key;
+        }
+    }
+    return best;
+}
+
+ZynVal zs_seq_minBy__v(ZynVal s, ZynVal f, int line) { return best_by(s, f, "minBy", false, false, line); }
+ZynVal zs_seq_maxBy__v(ZynVal s, ZynVal f, int line) { return best_by(s, f, "maxBy", true, false, line); }
+ZynVal zs_seq_minByOrNull__v(ZynVal s, ZynVal f, int line) { return best_by(s, f, "minByOrNull", false, true, line); }
+ZynVal zs_seq_maxByOrNull__v(ZynVal s, ZynVal f, int line) { return best_by(s, f, "maxByOrNull", true, true, line); }
+
+/* Sorting by a key: sort (key, item) pairs, stored as 2-item lists, by their keys */
+static int pair_cmp_line;
+static bool pair_descending;
+
+static void merge_pairs(ZynVal* a, ZynVal* tmp, int64_t n) {
+    if (n < 2) return;
+    int64_t mid = n / 2;
+    merge_pairs(a, tmp, mid);
+    merge_pairs(a + mid, tmp, n - mid);
+    int64_t i = 0, j = mid, k = 0;
+    while (i < mid && j < n) {
+        ZynVal ka = ((ZynList*)a[i].p)->items[0];
+        ZynVal kb = ((ZynList*)a[j].p)->items[0];
+        int c = zyn_compare(kb, ka, pair_cmp_line);
+        if (pair_descending) c = -c;
+        tmp[k++] = c < 0 ? a[j++] : a[i++];
+    }
+    while (i < mid) tmp[k++] = a[i++];
+    while (j < n) tmp[k++] = a[j++];
+    memcpy(a, tmp, sizeof(ZynVal) * (size_t)n);
+}
+
+static ZynVal sorted_by(ZynVal s, ZynVal f, bool descending, int line) {
+    ZynList* l = items(s);
+    ZynVal* pairs = zyn_alloc(sizeof(ZynVal) * (size_t)(l->len + 1));
+    ZynVal* tmp = zyn_alloc(sizeof(ZynVal) * (size_t)(l->len + 1));
+    for (int64_t i = 0; i < l->len; i++) {
+        ZynVal pair[2] = {call1(f, l->items[i], line), l->items[i]};
+        pairs[i] = zyn_list_lit(2, pair);
+    }
+    pair_cmp_line = line;
+    pair_descending = descending;
+    merge_pairs(pairs, tmp, l->len);
+    ZynList* r = zyn_list_new(l->len);
+    for (int64_t i = 0; i < l->len; i++) zyn_list_push(r, ((ZynList*)pairs[i].p)->items[1]);
+    free(pairs);
+    free(tmp);
+    return zyn_v_list(r);
+}
+
+ZynVal zs_seq_sortedBy__v(ZynVal s, ZynVal f, int line) { return sorted_by(s, f, false, line); }
+ZynVal zs_seq_sortedByDescending__v(ZynVal s, ZynVal f, int line) { return sorted_by(s, f, true, line); }
+
+ZynString* zs_seq_joinToString__sv(ZynVal s, ZynString* separator, ZynVal transform, int line) {
+    ZynList* l = items(s);
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    for (int64_t i = 0; i < l->len; i++) {
+        if (i > 0) zyn_sb_add(&sb, separator);
+        zyn_sb_add(&sb, zyn_to_str(call1(transform, l->items[i], line)));
+    }
+    return zyn_sb_done(&sb);
+}
+
+ZynVal zs_seq_fold__vv(ZynVal s, ZynVal initial, ZynVal f, int line) {
+    ZynList* l = items(s);
+    ZynVal acc = initial;
+    for (int64_t i = 0; i < l->len; i++) acc = call2(f, acc, l->items[i], line);
+    return acc;
+}
+
+ZynVal zs_seq_reduce__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    require_not_empty(l, "reduce", line);
+    ZynVal acc = l->items[0];
+    for (int64_t i = 1; i < l->len; i++) acc = call2(f, acc, l->items[i], line);
+    return acc;
+}
+
+ZynVal zs_seq_groupBy__v(ZynVal s, ZynVal f, int line) {
+    ZynList* l = items(s);
+    ZynVal groups = zyn_map_new_value();
+    for (int64_t i = 0; i < l->len; i++) {
+        ZynVal key = call1(f, l->items[i], line);
+        ZynVal group = zyn_map_get(groups, key);
+        if (group.tag == ZYN_NULL) {
+            group = zyn_v_list(zyn_list_new(4));
+            zyn_map_put(groups, key, group);
+        }
+        zyn_list_push(group.p, l->items[i]);
+    }
+    return groups;
+}
+
+void zs_map_forEach__v(ZynVal map, ZynVal f, int line) {
+    ZynIter it;
+    zyn_iter_init(&it, map, line);
+    ZynVal k, v;
+    while (zyn_iter_next(&it, &k, &v)) call2(f, k, v, line);
+}
+
+ZynVal zs_map_map__v(ZynVal map, ZynVal f, int line) {
+    ZynList* r = zyn_list_new(8);
+    ZynIter it;
+    zyn_iter_init(&it, map, line);
+    ZynVal k, v;
+    while (zyn_iter_next(&it, &k, &v)) zyn_list_push(r, call2(f, k, v, line));
+    return zyn_v_list(r);
+}
+
+ZynVal zs_map_filter__v(ZynVal map, ZynVal f, int line) {
+    ZynVal r = zyn_map_new_value();
+    ZynIter it;
+    zyn_iter_init(&it, map, line);
+    ZynVal k, v;
+    while (zyn_iter_next(&it, &k, &v)) if (call2(f, k, v, line).b) zyn_map_put(r, k, v);
+    return r;
+}
+
+int64_t zs_map_count__v(ZynVal map, ZynVal f, int line) {
+    int64_t n = 0;
+    ZynIter it;
+    zyn_iter_init(&it, map, line);
+    ZynVal k, v;
+    while (zyn_iter_next(&it, &k, &v)) if (call2(f, k, v, line).b) n++;
+    return n;
+}
+
+bool zs_map_any__v(ZynVal map, ZynVal f, int line) { return zs_map_count__v(map, f, line) > 0; }
+
+bool zs_map_all__v(ZynVal map, ZynVal f, int line) {
+    ZynIter it;
+    zyn_iter_init(&it, map, line);
+    ZynVal k, v;
+    while (zyn_iter_next(&it, &k, &v)) if (!call2(f, k, v, line).b) return false;
+    return true;
+}
+
+void zs_int_repeat__v(int64_t times, ZynVal f, int line) {
+    for (int64_t i = 0; i < times; i++) call1(f, zyn_v_int(i), line);
+}

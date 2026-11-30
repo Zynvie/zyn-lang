@@ -31,6 +31,27 @@ private const val RT = "zyn/runtime/Zyn"
 /** Where `continue` and `break` jump to in a loop. */
 private class Loop(val continueLabel: Label, val breakLabel: Label)
 
+/**
+ * Where a variable lives. [nested] is set for a fn declared inside another one (stored as a function value).
+ *   LocalVar      a JVM local
+ *   CellVar       a JVM local holding a Ref: a `var` that a lambda captures, shared with it
+ *   FieldVar      a field of the running lambda: a captured value
+ *   CellFieldVar  a field of the running lambda holding a Ref: a captured `var`
+ */
+private sealed class JVar(val type: JType, val nested: FnDecl? = null)
+private class LocalVar(val slot: Int, type: JType) : JVar(type)
+private class CellVar(val slot: Int, type: JType, nested: FnDecl? = null) : JVar(type, nested)
+private class FieldVar(val owner: String, val field: String, type: JType) : JVar(type)
+private class CellFieldVar(val owner: String, val field: String, type: JType, nested: FnDecl? = null) : JVar(type, nested)
+
+private const val REF = "zyn/runtime/Ref"
+private const val FN = "zyn/runtime/Fn"
+
+/** The name and descriptor of Fn's call method for [arity] arguments. */
+private fun callMethod(arity: Int): Pair<String, String> =
+    if (arity <= 3) "call$arity" to "(${"Ljava/lang/Object;".repeat(arity)})Ljava/lang/Object;"
+    else "callN" to "([Ljava/lang/Object;)Ljava/lang/Object;"
+
 fun compileError(message: String, pos: Pos) = ZynError("Compile error", message, pos)
 
 private fun notYet(what: String, milestone: String, pos: Pos): Nothing =
@@ -52,12 +73,19 @@ class Compiler(private val checker: Checker, private val file: String) {
     private val functions = mutableMapOf<String, FnDecl>()
     private lateinit var cw: ClassWriter
 
+    /** Classes made for lambdas and function values, besides the main class. */
+    private val extraClasses = mutableMapOf<String, ByteArray>()
+    private var lambdaCount = 0
+    private val fnRefClasses = mutableMapOf<String, String>()
+
+    private fun newClassWriter() = object : ClassWriter(COMPUTE_FRAMES) {
+        override fun getCommonSuperClass(type1: String, type2: String) = if (type1 == type2) type1 else "java/lang/Object"
+    }
+
     /** Compiles the program. Returns the class files: JVM internal name → bytes. */
     fun compile(program: List<Stmt>): Map<String, ByteArray> {
-        cw = object : ClassWriter(COMPUTE_FRAMES) {
-            // Only needed when two branches leave different types on the stack: Object fits both.
-            override fun getCommonSuperClass(type1: String, type2: String) = if (type1 == type2) type1 else "java/lang/Object"
-        }
+        // Frames only need a common superclass when branches leave different types on the stack: Object fits both.
+        cw = newClassWriter()
         cw.visit(V17, ACC_PUBLIC or ACC_FINAL or ACC_SUPER, className, null, "java/lang/Object", null)
         cw.visitSource(file, null)
 
@@ -83,7 +111,7 @@ class Compiler(private val checker: Checker, private val file: String) {
         compileRun(program)
         compileMain()
         cw.visitEnd()
-        return mapOf(className to cw.toByteArray())
+        return mapOf(className to cw.toByteArray()) + extraClasses
     }
 
     // ---- Types ---------------------------------------------------------------
@@ -96,9 +124,9 @@ class Compiler(private val checker: Checker, private val file: String) {
         Types.CHAR -> JType.CHAR
         Types.STRING -> JType.STRING
         Types.UNIT -> JType.OBJECT
-        // Collections, ranges, nullable values and generic values are objects (numbers boxed as Long, Double, ...)
+        // Collections, ranges, functions, nullable values and generic values are objects (numbers boxed as Long, Double, ...)
         else -> when {
-            n is NullableType || n is VarType || n is ParamType || n == Types.ANY -> JType.OBJECT
+            n is NullableType || n is VarType || n is ParamType || n == Types.ANY || n is FnType -> JType.OBJECT
             n is SimpleType && n.name in setOf("List", "MutableList", "Map", "MutableMap", "Range", "Iterable") -> JType.OBJECT
             else -> notYet("values of type ${show(n)}", milestoneFor(n), pos)
         }
@@ -126,7 +154,7 @@ class Compiler(private val checker: Checker, private val file: String) {
         val ret = returnType(sig.ret, fn.pos)
         val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, fn.name, descriptor(params, ret), null, null)
         mv.visitCode()
-        val gen = MethodGen(mv, ret, fn.name, topLevel = false)
+        val gen = MethodGen(mv, ret, fn.name, topLevel = false, cellNames = FreeVars.capturedInside(fn.body.statements))
         fn.params.zip(params).forEach { (p, t) -> gen.declare(p.name, t) }
 
         if (fn.expressionBody) {
@@ -150,12 +178,54 @@ class Compiler(private val checker: Checker, private val file: String) {
     private fun compileRun(program: List<Stmt>) {
         val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, "zyn\$run", "()V", null, null)
         mv.visitCode()
-        val gen = MethodGen(mv, JType.VOID, "zyn\$run", topLevel = true)
-        gen.statements(program.filter { it !is FnDecl && it !is TestDecl })
+        val code = program.filter { it !is FnDecl && it !is TestDecl }
+        val gen = MethodGen(mv, JType.VOID, "zyn\$run", topLevel = true, cellNames = FreeVars.capturedInside(code))
+        gen.statements(code)
         if ("main" in functions) mv.visitMethodInsn(INVOKESTATIC, className, "main", "()V", false)
         mv.visitInsn(Opcodes.RETURN)
         mv.visitMaxs(0, 0)
         mv.visitEnd()
+    }
+
+    private fun functionTypeOf(fn: FnDecl): FnType {
+        val sig = checker.fnSigs.getValue(fn)
+        return FnType(sig.params.map { it.type }, sig.ret)
+    }
+
+    /** A class whose objects call a top-level fn: for using the fn as a value, like map(::double). */
+    private fun fnRefClass(fn: FnDecl): String = fnRefClasses.getOrPut(fn.name) {
+        val sig = checker.fnSigs.getValue(fn)
+        val refClass = "$className\$Ref\$${fn.name}"
+        val w = newClassWriter()
+        w.visit(V17, ACC_FINAL or ACC_SUPER, refClass, null, FN, null)
+        w.visitSource(file, null)
+        val ctor = w.visitMethod(0, "<init>", "()V", null, null)
+        ctor.visitCode()
+        ctor.visitVarInsn(ALOAD, 0)
+        ctor.visitLdcInsn(fn.name)
+        ctor.visitMethodInsn(INVOKESPECIAL, FN, "<init>", "(Ljava/lang/String;)V", false)
+        ctor.visitInsn(Opcodes.RETURN)
+        ctor.visitMaxs(0, 0)
+        ctor.visitEnd()
+        val arity = sig.params.size
+        val (method, desc) = callMethod(arity)
+        val mv = w.visitMethod(ACC_PUBLIC, method, desc, null, null)
+        mv.visitCode()
+        val params = sig.params.map { valueType(it.type, fn.pos) }
+        for ((i, t) in params.withIndex()) {
+            if (arity <= 3) mv.visitVarInsn(ALOAD, 1 + i) else { mv.visitVarInsn(ALOAD, 1); mv.visitLdcInsn(i); mv.visitInsn(AALOAD) }
+            val gen = MethodGen(mv, JType.OBJECT, fn.name, false)
+            gen.unboxPublic(t)
+        }
+        val ret = returnType(sig.ret, fn.pos)
+        mv.visitMethodInsn(INVOKESTATIC, className, fn.name, descriptor(params, ret), false)
+        MethodGen(mv, JType.OBJECT, fn.name, false).boxResult(ret)
+        mv.visitInsn(ARETURN)
+        mv.visitMaxs(0, 0)
+        mv.visitEnd()
+        w.visitEnd()
+        extraClasses[refClass] = w.toByteArray()
+        refClass
     }
 
     /** The standard Java entry point, so `java -jar` can run the program. */
@@ -170,26 +240,108 @@ class Compiler(private val checker: Checker, private val file: String) {
     }
 
     /** Writes the bytecode of one method. */
+    /**
+     * Writes the bytecode of one method: a fn, the top-level code, or a lambda's call method.
+     * In a lambda, [owner] is the lambda's class, [firstSlot] skips `this` and the arguments, and
+     * [boxedReturn] means results are returned as objects (with Unit as zyn.runtime.Unit).
+     */
     private inner class MethodGen(
         val mv: MethodVisitor,
         val returnType: JType,
         val name: String,
         val topLevel: Boolean,
+        /** Names that inner lambdas use: `var`s with these names are stored in cells. */
+        val cellNames: Set<String> = emptySet(),
+        firstSlot: Int = 0,
+        val owner: String? = null,
+        val boxedReturn: Boolean = false,
+        val unitReturn: Boolean = false,
     ) {
-        private val scopes = ArrayDeque<MutableMap<String, Pair<Int, JType>>>().apply { addLast(mutableMapOf()) }
-        private var nextSlot = 0
+        private val scopes = ArrayDeque<MutableMap<String, JVar>>().apply { addLast(mutableMapOf()) }
+        private var nextSlot = firstSlot
         private val loops = ArrayDeque<Loop>()
 
         fun declare(name: String?, type: JType): Int {
             val slot = nextSlot
             nextSlot += maxOf(1, type.slots)
-            if (name != null) scopes.last()[name] = slot to type
+            if (name != null) scopes.last()[name] = LocalVar(slot, type)
             return slot
         }
 
-        private fun local(name: String): Pair<Int, JType>? {
+        fun bind(name: String, v: JVar) {
+            scopes.last()[name] = v
+        }
+
+        private fun lookupVar(name: String): JVar? {
             for (scope in scopes.reversed()) scope[name]?.let { return it }
             return null
+        }
+
+        private fun local(name: String): JVar? = lookupVar(name)
+
+        /** Pushes a variable's value (unboxed to its type). */
+        private fun loadVar(v: JVar): JType {
+            when (v) {
+                is LocalVar -> load(v.slot, v.type)
+                is CellVar -> {
+                    mv.visitVarInsn(ALOAD, v.slot)
+                    mv.visitFieldInsn(GETFIELD, REF, "value", "Ljava/lang/Object;")
+                    unbox(v.type)
+                }
+                is FieldVar -> {
+                    mv.visitVarInsn(ALOAD, 0)
+                    mv.visitFieldInsn(GETFIELD, v.owner, v.field, v.type.desc)
+                }
+                is CellFieldVar -> {
+                    mv.visitVarInsn(ALOAD, 0)
+                    mv.visitFieldInsn(GETFIELD, v.owner, v.field, "L$REF;")
+                    mv.visitFieldInsn(GETFIELD, REF, "value", "Ljava/lang/Object;")
+                    unbox(v.type)
+                }
+            }
+            return v.type
+        }
+
+        /** Stores the value on the stack (of the variable's type) into the variable. */
+        private fun storeVar(v: JVar, pos: Pos) {
+            when (v) {
+                is LocalVar -> store(v.slot, v.type)
+                is CellVar -> {
+                    coerce(v.type, JType.OBJECT, pos)
+                    mv.visitVarInsn(ALOAD, v.slot)
+                    mv.visitInsn(SWAP)
+                    mv.visitFieldInsn(PUTFIELD, REF, "value", "Ljava/lang/Object;")
+                }
+                is CellFieldVar -> {
+                    coerce(v.type, JType.OBJECT, pos)
+                    mv.visitVarInsn(ALOAD, 0)
+                    mv.visitFieldInsn(GETFIELD, v.owner, v.field, "L$REF;")
+                    mv.visitInsn(SWAP)
+                    mv.visitFieldInsn(PUTFIELD, REF, "value", "Ljava/lang/Object;")
+                }
+                is FieldVar -> throw compileError("A captured value can't be changed", pos)
+            }
+        }
+
+        /** Declares a new variable holding the value on the stack. A `var` that lambdas capture goes into a cell. */
+        private fun declareWithValue(name: String, type: JType, mutable: Boolean, pos: Pos) {
+            if (mutable && name in cellNames) {
+                coerce(type, JType.OBJECT, pos)
+                newRef()
+                val slot = declare(null, JType.OBJECT)
+                store(slot, JType.OBJECT)
+                bind(name, CellVar(slot, type))
+            } else {
+                store(declare(name, type), type)
+            }
+        }
+
+        /** Wraps the object on the stack in a new Ref. */
+        private fun newRef() {
+            mv.visitTypeInsn(NEW, REF)
+            mv.visitInsn(DUP_X1)
+            mv.visitInsn(SWAP)
+            mv.visitMethodInsn(INVOKESPECIAL, REF, "<init>", "(Ljava/lang/Object;)V", false)
         }
 
         private inline fun <T> scoped(block: () -> T): T {
@@ -287,6 +439,11 @@ class Compiler(private val checker: Checker, private val file: String) {
             }
         }
 
+        fun unboxPublic(type: JType) = unbox(type)
+
+        /** Turns a result on the stack into an object (Unit for nothing). */
+        fun boxResult(type: JType) = if (type == JType.VOID) pushUnit() else coerce(type, JType.OBJECT, Pos(0, 0))
+
         /** What an expression's value should be on the stack: VOID for Unit and Nothing. */
         private fun wanted(e: Expr): JType = returnType(typeOf(e), e.pos)
 
@@ -304,7 +461,21 @@ class Compiler(private val checker: Checker, private val file: String) {
         // ---- Statements ----
 
         fun statements(list: List<Stmt>) {
-            for (s in list) statement(s)
+            // Nested fns can be called before their line, and can call each other: make all their cells first
+            val nested = list.filterIsInstance<FnDecl>()
+            for (fn in nested) {
+                mv.visitInsn(ACONST_NULL)
+                newRef()
+                val slot = declare(null, JType.OBJECT)
+                store(slot, JType.OBJECT)
+                bind(fn.name, CellVar(slot, JType.OBJECT, fn))
+            }
+            for (fn in nested) {
+                line(fn.pos)
+                closure(fn.name, fn.params.map { it.name }, functionTypeOf(fn), fn.body, fn, fn.pos)
+                storeVar(lookupVar(fn.name)!!, fn.pos)
+            }
+            for (s in list) if (s !is FnDecl) statement(s)
         }
 
         fun statement(s: Stmt) {
@@ -318,12 +489,15 @@ class Compiler(private val checker: Checker, private val file: String) {
                         mv.visitFieldInsn(PUTSTATIC, className, s.name, type.desc)
                     } else {
                         // Declared after the value, so `let x = x + 1` uses the outer x
-                        store(declare(s.name, type), type)
+                        declareWithValue(s.name, type, s.mutable, s.pos)
                     }
                 }
                 is AssignStmt -> assign(s)
                 is ReturnStmt -> {
-                    if (s.value == null) {
+                    if (s.value == null && boxedReturn) {
+                        pushUnit()
+                        mv.visitInsn(ARETURN)
+                    } else if (s.value == null) {
                         mv.visitInsn(Opcodes.RETURN)
                     } else {
                         returnValue(expr(s.value), s.value)
@@ -343,7 +517,7 @@ class Compiler(private val checker: Checker, private val file: String) {
                 is ForStmt -> forLoop(s)
                 is BreakStmt -> mv.visitJumpInsn(GOTO, loops.last().breakLabel)
                 is ContinueStmt -> mv.visitJumpInsn(GOTO, loops.last().continueLabel)
-                is FnDecl -> notYet("functions inside functions", "C3", s.pos)
+                is FnDecl -> {} // handled by statements()
                 is TestDecl -> {}
                 else -> notYet("this statement", "a later milestone", s.pos)
             }
@@ -351,6 +525,16 @@ class Compiler(private val checker: Checker, private val file: String) {
 
         fun returnValue(type: JType, value: Expr) {
             if (isNothing(value)) return
+            if (boxedReturn) {
+                if (unitReturn) {
+                    pop(type)
+                    pushUnit()
+                } else {
+                    coerce(type, JType.OBJECT, value.pos)
+                }
+                mv.visitInsn(ARETURN)
+                return
+            }
             if (returnType == JType.VOID) {
                 pop(type)
                 mv.visitInsn(Opcodes.RETURN)
@@ -417,7 +601,7 @@ class Compiler(private val checker: Checker, private val file: String) {
             if (s.target is Index) return assignIndex(s, s.target)
             val target = s.target as? Variable ?: notYet("assigning to properties", "C5", s.pos)
             val local = local(target.name)
-            val type = local?.second ?: globals[target.name] ?: throw compileError("Unknown variable '${target.name}'", target.pos)
+            val type = local?.type ?: globals[target.name] ?: throw compileError("Unknown variable '${target.name}'", target.pos)
             if (s.op.type == EQ) {
                 coerce(expr(s.value), type, s.value.pos)
             } else {
@@ -429,7 +613,7 @@ class Compiler(private val checker: Checker, private val file: String) {
                 }
                 arithmetic(op, type, right, type, s.pos)
             }
-            if (local != null) store(local.first, type) else mv.visitFieldInsn(PUTSTATIC, className, target.name, type.desc)
+            if (local != null) storeVar(local, s.pos) else mv.visitFieldInsn(PUTSTATIC, className, target.name, type.desc)
         }
 
         /** for x in list / string / range, for i, x in list, for key, value in map. */
@@ -595,7 +779,11 @@ class Compiler(private val checker: Checker, private val file: String) {
             }
             is Index -> index(e)
             is Get -> get(e)
-            is Lambda -> notYet("lambdas", "C3", e.pos)
+            is Lambda -> {
+                val type = norm(typeOf(e)) as FnType
+                val names = e.params?.map { it.name } ?: if (type.params.size == 1) listOf("it") else emptyList()
+                closure("<lambda>", names, type, e.body, null, e.pos)
+            }
             is MatchExpr -> notYet("match", "C4", e.pos)
             is IsExpr -> notYet("'is'", "C4", e.pos)
             else -> notYet("this expression", "a later milestone", e.pos)
@@ -678,10 +866,147 @@ class Compiler(private val checker: Checker, private val file: String) {
         }
 
         private fun loadVariable(name: String, pos: Pos): JType {
-            local(name)?.let { (slot, type) -> load(slot, type); return type }
+            lookupVar(name)?.let { return loadVar(it) }
             globals[name]?.let { type -> mv.visitFieldInsn(GETSTATIC, className, name, type.desc); return type }
-            if (name in functions) notYet("functions as values", "C3", pos)
+            functions[name]?.let { fn ->
+                // A fn used as a value: an object of a small class that calls it
+                val refClass = fnRefClass(fn)
+                mv.visitTypeInsn(NEW, refClass)
+                mv.visitInsn(DUP)
+                mv.visitMethodInsn(INVOKESPECIAL, refClass, "<init>", "()V", false)
+                return JType.OBJECT
+            }
             notYet("'$name' here", "a later milestone", pos)
+        }
+
+        // ---- Lambdas and closures ----
+
+        /**
+         * Makes a function value: a new class extending Fn whose call method runs [body], with the
+         * outer variables it uses passed to its constructor and kept in fields.
+         */
+        fun closure(fnName: String, paramNames: List<String>, type: FnType, body: Block, decl: FnDecl?, pos: Pos): JType {
+            val used = FreeVars.usedNames(body.statements) + (decl?.params?.mapNotNull { it.default }?.flatMap { FreeVars.usedNames(it) } ?: emptyList()) - paramNames.toSet()
+            val captures = used.mapNotNull { n -> lookupVar(n)?.let { n to it } }.sortedBy { it.first }
+            val lambdaClass = "$className\$Lambda${++lambdaCount}"
+            val ctorDesc = captures.joinToString("", "(", ")V") { (_, v) -> fieldDesc(v) }
+
+            // Make the object: new LambdaN(captures...)
+            mv.visitTypeInsn(NEW, lambdaClass)
+            mv.visitInsn(DUP)
+            for ((_, v) in captures) pushCapture(v)
+            mv.visitMethodInsn(INVOKESPECIAL, lambdaClass, "<init>", ctorDesc, false)
+
+            // Write the class
+            val lw = newClassWriter()
+            lw.visit(V17, ACC_FINAL or ACC_SUPER, lambdaClass, null, FN, null)
+            lw.visitSource(file, null)
+            for ((n, v) in captures) lw.visitField(ACC_FINAL, "c_$n", fieldDesc(v), null, null).visitEnd()
+            val ctor = lw.visitMethod(0, "<init>", ctorDesc, null, null)
+            ctor.visitCode()
+            ctor.visitVarInsn(ALOAD, 0)
+            ctor.visitLdcInsn(if (decl != null) fnName else "<lambda>")
+            ctor.visitMethodInsn(INVOKESPECIAL, FN, "<init>", "(Ljava/lang/String;)V", false)
+            var slot = 1
+            for ((n, v) in captures) {
+                ctor.visitVarInsn(ALOAD, 0)
+                val t = if (v is CellVar || v is CellFieldVar) JType.OBJECT else v.type
+                ctor.visitVarInsn(when (t) { JType.LONG -> LLOAD; JType.DOUBLE -> DLOAD; JType.BOOL, JType.CHAR -> ILOAD; else -> ALOAD }, slot)
+                ctor.visitFieldInsn(PUTFIELD, lambdaClass, "c_$n", fieldDesc(v))
+                slot += maxOf(1, t.slots)
+            }
+            ctor.visitInsn(Opcodes.RETURN)
+            ctor.visitMaxs(0, 0)
+            ctor.visitEnd()
+
+            val arity = type.params.size
+            val (method, desc) = callMethod(arity)
+            val cm = lw.visitMethod(ACC_PUBLIC, method, desc, null, null)
+            cm.visitCode()
+            val isUnit = norm(type.ret) == Types.UNIT || norm(type.ret) == Types.NOTHING
+            val gen = MethodGen(
+                cm, JType.OBJECT, fnName, topLevel = false,
+                cellNames = FreeVars.capturedInside(body.statements),
+                firstSlot = if (arity <= 3) 1 + arity else 2,
+                owner = lambdaClass, boxedReturn = true, unitReturn = isUnit,
+            )
+            for ((n, v) in captures) {
+                gen.bind(n, if (v is CellVar || v is CellFieldVar) CellFieldVar(lambdaClass, "c_$n", v.type, v.nested) else FieldVar(lambdaClass, "c_$n", v.type))
+            }
+            gen.loadParams(paramNames, type, arity)
+            gen.lambdaBody(body, type, decl)
+            cm.visitMaxs(0, 0)
+            cm.visitEnd()
+            lw.visitEnd()
+            extraClasses[lambdaClass] = lw.toByteArray()
+            return JType.OBJECT
+        }
+
+        private fun fieldDesc(v: JVar) = if (v is CellVar || v is CellFieldVar) "L$REF;" else v.type.desc
+
+        /** Pushes what a lambda keeps for an outer variable: its value, or its cell. */
+        private fun pushCapture(v: JVar) {
+            when (v) {
+                is LocalVar -> load(v.slot, v.type)
+                is CellVar -> mv.visitVarInsn(ALOAD, v.slot)
+                is FieldVar -> { mv.visitVarInsn(ALOAD, 0); mv.visitFieldInsn(GETFIELD, v.owner, v.field, v.type.desc) }
+                is CellFieldVar -> { mv.visitVarInsn(ALOAD, 0); mv.visitFieldInsn(GETFIELD, v.owner, v.field, "L$REF;") }
+            }
+        }
+
+        /** In a lambda's call method: unboxes the arguments into typed locals. */
+        fun loadParams(names: List<String>, type: FnType, arity: Int) {
+            for ((i, n) in names.withIndex()) {
+                val t = valueType(type.params[i], Pos(0, 0))
+                if (arity <= 3) {
+                    mv.visitVarInsn(ALOAD, 1 + i)
+                } else {
+                    mv.visitVarInsn(ALOAD, 1)
+                    pushInt(i)
+                    mv.visitInsn(AALOAD)
+                }
+                unbox(t)
+                store(declare(n, t), t)
+            }
+        }
+
+        /** In a lambda's call method: runs the body and returns its value as an object. */
+        fun lambdaBody(body: Block, type: FnType, decl: FnDecl?) {
+            val isUnit = norm(type.ret) == Types.UNIT || norm(type.ret) == Types.NOTHING
+            if (decl != null && !decl.expressionBody) {
+                // A nested fn with a block body: it returns with `return`
+                statements(body.statements)
+                if (isUnit) {
+                    pushUnit()
+                    mv.visitInsn(ARETURN)
+                } else {
+                    throwError("'${decl.name}' reached its end without returning a value")
+                }
+                return
+            }
+            if (isUnit) {
+                statements(body.statements)
+                pushUnit()
+            } else {
+                blockValue(body, valueType(type.ret, body.pos))
+                coerce(valueType(type.ret, body.pos), JType.OBJECT, body.pos)
+            }
+            mv.visitInsn(ARETURN)
+        }
+
+        /** Calls the function value on the stack (an Fn) with [args], and converts the result to [ret]. */
+        private fun callValue(args: List<Expr>, paramTypes: List<Type>?, ret: Type, pos: Pos): JType {
+            mv.visitTypeInsn(CHECKCAST, FN)
+            val (method, desc) = callMethod(args.size)
+            if (args.size <= 3) {
+                for (a in args) coerce(expr(a), JType.OBJECT, a.pos)
+            } else {
+                objectArray(args)
+            }
+            mv.visitMethodInsn(INVOKEVIRTUAL, FN, method, desc, false)
+            val r = returnType(ret, pos)
+            if (r == JType.VOID) mv.visitInsn(POP) else unbox(r)
+            return r
         }
 
         private fun unary(e: Unary): JType {
@@ -827,11 +1152,25 @@ class Compiler(private val checker: Checker, private val file: String) {
 
         private fun call(e: Call): JType {
             val usedSig = checker.callSigs[e]
-            val isPrint = e.callee is Variable && (e.callee as Variable).name.let { it == "print" || it == "println" }
+            val isPrint = e.callee is Variable && (e.callee as Variable).name.let { it == "print" || it == "println" } &&
+                lookupVar((e.callee as Variable).name) == null && (e.callee as Variable).name !in functions
             if (usedSig != null && usedSig in checker.builtinSigSet && !isPrint) return builtinCall(e, usedSig)
-            val callee = e.callee as? Variable ?: notYet("calling methods and function values", "C5", e.pos)
+            val callee = e.callee as? Variable
+            if (callee == null) {
+                // Calling any expression that gives a function: makeAdder(1)(2), { it * 2 }(5)
+                if (e.callee is Get) notYet("calling methods", "C5", e.pos)
+                val fnType = norm(typeOf(e.callee)) as FnType
+                expr(e.callee)
+                return callValue(e.args, fnType.params, fnType.ret, e.pos)
+            }
             val name = callee.name
-            if (local(name) != null || name in globals) notYet("calling function values", "C3", e.pos)
+            val v = lookupVar(name)
+            if (v != null && v.nested != null) return nestedCall(e, v)
+            if (v != null || name in globals) {
+                val fnType = norm(typeOf(callee)) as FnType
+                loadVariable(name, e.pos)
+                return callValue(e.args, fnType.params, fnType.ret, e.pos)
+            }
 
             val fn = functions[name]
             if (fn == null) {
@@ -872,7 +1211,6 @@ class Compiler(private val checker: Checker, private val file: String) {
 
         /** A call to a built-in: list.take(2), take(list, 2), sqrt(x), "a".uppercase(), xs?.size() ... */
         private fun builtinCall(e: Call, sig: Sig): JType {
-            if (takesFunction(sig)) notYet("'${sig.name}' (it takes a function)", "C3", e.pos)
             val receiverExpr: Expr? = when {
                 sig.receiver == null -> null
                 e.callee is Get -> (e.callee as Get).obj
@@ -934,6 +1272,41 @@ class Compiler(private val checker: Checker, private val file: String) {
                 slots[i] = declare(null, paramTypes[i]).also { store(it, paramTypes[i]) }
             }
             if (inOrder) for (i in sig.params.indices) slots[i]?.let { load(it, paramTypes[i]) }
+        }
+
+        /** A call to a fn declared inside another one: named and default arguments are sorted out here. */
+        private fun nestedCall(e: Call, v: JVar): JType {
+            val fn = v.nested!!
+            val sig = checker.fnSigs.getValue(fn)
+            // Arguments run in the order they're written, into temporaries; then go in parameter order
+            val slots = arrayOfNulls<Int>(sig.params.size)
+            for ((i, a) in e.args.withIndex()) {
+                coerce(expr(a), JType.OBJECT, a.pos)
+                slots[i] = declare(null, JType.OBJECT).also { store(it, JType.OBJECT) }
+            }
+            for ((n, a) in e.named) {
+                val i = sig.params.indexOfFirst { it.name == n }
+                coerce(expr(a), JType.OBJECT, a.pos)
+                slots[i] = declare(null, JType.OBJECT).also { store(it, JType.OBJECT) }
+            }
+            loadVar(v)
+            mv.visitTypeInsn(CHECKCAST, FN)
+            val arity = sig.params.size
+            if (arity > 3) {
+                pushInt(arity)
+                mv.visitTypeInsn(ANEWARRAY, "java/lang/Object")
+            }
+            for (i in sig.params.indices) {
+                if (arity > 3) { mv.visitInsn(DUP); pushInt(i) }
+                val slot = slots[i]
+                if (slot != null) load(slot, JType.OBJECT) else coerce(expr(fn.params[i].default!!), JType.OBJECT, e.pos)
+                if (arity > 3) mv.visitInsn(AASTORE)
+            }
+            val (method, desc) = callMethod(arity)
+            mv.visitMethodInsn(INVOKEVIRTUAL, FN, method, desc, false)
+            val r = returnType(sig.ret, e.pos)
+            if (r == JType.VOID) mv.visitInsn(POP) else unbox(r)
+            return r
         }
 
         private fun printCall(e: Call, name: String): JType {

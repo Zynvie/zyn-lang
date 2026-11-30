@@ -104,4 +104,36 @@ int64_t zs_float_toInt__(double x, int line);
 ZynString* zs_float_toString__(double x, int line);
 ZynString* zs_bool_toString__(bool b, int line);
 
+/* Functions that take functions */
+ZynVal zs_seq_map__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_mapIndexed__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_flatMap__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_filter__v(ZynVal seq, ZynVal f, int line);
+void zs_seq_forEach__v(ZynVal seq, ZynVal f, int line);
+int64_t zs_seq_count__v(ZynVal seq, ZynVal f, int line);
+bool zs_seq_any__v(ZynVal seq, ZynVal f, int line);
+bool zs_seq_all__v(ZynVal seq, ZynVal f, int line);
+bool zs_seq_none__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_find__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_first__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_last__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_sumOf__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_minBy__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_maxBy__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_minByOrNull__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_maxByOrNull__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_sortedBy__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_sortedByDescending__v(ZynVal seq, ZynVal f, int line);
+ZynString* zs_seq_joinToString__sv(ZynVal seq, ZynString* separator, ZynVal transform, int line);
+ZynVal zs_seq_fold__vv(ZynVal seq, ZynVal initial, ZynVal f, int line);
+ZynVal zs_seq_reduce__v(ZynVal seq, ZynVal f, int line);
+ZynVal zs_seq_groupBy__v(ZynVal seq, ZynVal f, int line);
+void zs_map_forEach__v(ZynVal map, ZynVal f, int line);
+ZynVal zs_map_map__v(ZynVal map, ZynVal f, int line);
+ZynVal zs_map_filter__v(ZynVal map, ZynVal f, int line);
+int64_t zs_map_count__v(ZynVal map, ZynVal f, int line);
+bool zs_map_any__v(ZynVal map, ZynVal f, int line);
+bool zs_map_all__v(ZynVal map, ZynVal f, int line);
+void zs_int_repeat__v(int64_t times, ZynVal f, int line);
+
 #endif
