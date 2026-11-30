@@ -71,8 +71,27 @@ run a program's tests compiled.
 
 Both compilers handle the whole language: every program in Zyn's test suite prints the same with the
 interpreter, the JVM compiler and the native compiler (the tests check this). Native programs free memory
-with their own garbage collector. Still to come: Java libraries from Zyn, and Zyn downloading Zig by itself
+with their own garbage collector. Still to come: a Minecraft plugin example, and Zyn downloading Zig by itself
 (see Part 2 of [DESIGN.md](DESIGN.md)).
+
+### Java libraries
+
+Programs can use Java classes with the same `import` as Zyn files:
+
+```zyn
+import java.util.{UUID, ArrayList}
+import java.lang.Thread
+
+let names = ArrayList<String>()
+names.add("Ada")
+println("{UUID.randomUUID()} {names.size()}")
+Thread { println("hello from a thread") }.start()
+```
+
+`--classpath` adds jars (`zyn run --classpath lib.jar app.zyn`, same for `test` and `build`). Zyn classes can extend
+Java classes and implement Java interfaces, and declarations can have Java annotations (`@EventHandler`).
+Programs that use Java need the JVM: `zyn run` compiles them first, and native builds aren't possible.
+Files in a `resources/` folder next to the program go into the jar.
 
 Run Zyn's own tests with `./gradlew test`. They run every test program on all three backends;
 `ZYN_TEST_NATIVE=0` skips the native one, `ZYN_TEST_COMPILERS=0` skips both compilers.

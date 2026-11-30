@@ -89,7 +89,10 @@ fun substitute(t: Type, map: Map<String, Type>): Type = when (val n = norm(t)) {
 
 /** How a type is written in error messages. Unknown types show as `?`. */
 fun show(t: Type): String = when (val n = norm(t)) {
-    is SimpleType -> if (n.args.isEmpty()) n.name else n.name + n.args.joinToString(", ", "<", ">") { show(it) }
+    is SimpleType -> {
+        val name = if ('.' in n.name) JavaInterop.shortName(n.name) else n.name // a Java class
+        if (n.args.isEmpty()) name else name + n.args.joinToString(", ", "<", ">") { show(it) }
+    }
     is FnType -> n.params.joinToString(", ", "(", ")") { show(it) } + " -> " + show(n.ret)
     is NullableType -> when (val inner = norm(n.inner)) {
         Types.NOTHING -> "null"

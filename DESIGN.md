@@ -245,20 +245,36 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 ### Java interop
 
 - Java classes use the same `import` as Zyn files *(decided)*: `import java.util.{UUID, Random}`,
-  `import org.example.Thing`. A `.zyn` file at that path wins; otherwise it's looked up as a Java class.
-  If neither exists, the error says where it looked.
-- The type checker reads Java classes (methods, fields, constructors, superclasses) from the classpath.
-- Nullability: Java values annotated `@Nullable` are nullable, `@NotNull` ones aren't. Unannotated values are
-  treated as not null, but checked when they arrive.
-- Numbers: Zyn's `Int` converts to Java's `int`/`short`/`byte` and `Float` to `float` automatically when
-  calling Java, with an overflow check.
-- Zyn classes can extend Java classes and implement Java interfaces.
-- Annotations, as a general JVM feature: `@Test fn ...`, `@EventHandler fn ...`.
+  `import org.example.Thing`. A `.zyn` file at that path wins; otherwise it's a Java class. `--classpath`
+  adds jars and folders; the JDK's classes are always there.
+- The type checker reads Java classes through reflection: constructors (`Random(42)`), static members
+  (`Math.max(1, 2)`, `Integer.MAX_VALUE`), methods and public fields, including generic ones (`ArrayList<String>()`).
+  Java types are named by their full name inside the checker and shown by their short one.
+- Types: `int`/`long`/`short`/`byte` (and boxed) → `Int`, `double`/`float` → `Float`, `boolean` → `Bool`,
+  `char` → `Char`, `String` → `String`, `Object` → `Any`, `java.util.List`/`Map` → `MutableList`/`MutableMap`
+  (parameters accept read-only ones too), arrays → `List` (copied in and out), `void` → `Unit`.
+- Numbers: Zyn's 64-bit `Int` passed to an `int`, `short` or `byte` is checked: too big is a runtime error.
+  Overloads are chosen by how well the arguments fit (`println(long)` over `println(int)` for an `Int`).
+- Nullability: results annotated `@Nullable` (any annotation with that name) are nullable. Other object results
+  are treated as not null and checked when they arrive, except where null is allowed anyway (`let x: T? = map.get(k)`,
+  or a result that isn't used). Parameters of object types accept null unless annotated `@NotNull`.
+- Lambdas and function values can be passed where Java wants an interface with one abstract method
+  (`Runnable`, `Comparator<T>`, `Consumer<T>`, ...): `Thread { println("hi") }`, `list.sort { a, b -> ... }`.
+- Zyn classes can extend Java classes (calling their constructors) and implement Java interfaces. Overriding a
+  Java method checks the parameters; when Java's signature differs from Zyn's (`int` vs `long`), the compiler adds a
+  bridge method with Java's signature. A class must implement the abstract methods it inherits.
+- Annotations, as a general JVM feature, on classes, methods, fns and properties:
+  `@EventHandler fn onJoin(event: PlayerJoinEvent)`, `@Deprecated(since = "2")`. Values are constants: numbers,
+  strings, booleans, Java enum constants and lists of them. An annotated method with Java-typed parameters gets a
+  twin with the real parameter classes in its signature (Java tools look for those), which carries the annotations.
+- Zyn classes are nested classes of the file's class (`AppZyn$Square`), so Java sees their simple names.
+- Programs that use Java run through the JVM compiler, also with `zyn run`; the interpreter, the REPL and the
+  native compiler can't use Java (they say so).
 
 ### Building
 
 - `zyn build app.zyn` makes `app.jar`. By default the Zyn runtime is included, so `java -jar app.jar` just works.
-- `--classpath lib1.jar:lib2.jar` compiles against Java libraries.
+- `--classpath lib1.jar:lib2.jar` compiles against Java libraries (they aren't copied into the jar).
 - Files in a `resources/` folder next to the program are copied into the jar (config files, images, ...).
 
 ## The native compiler
@@ -324,6 +340,6 @@ the prelude's) can't be compiled yet, since types are told apart by name. The co
 | 5 | Classes, interfaces, inheritance, extension functions, generics | ✅ C5 | ✅ N5 |
 | 6 | `Result`/`try`, modules, tests: **the whole test suite passes on all three** | ✅ C6 | ✅ N6 |
 | 7 | Garbage collector | (the JVM has one) | ✅ N7 |
-| 8 | Java interop: Java classes, annotations, `--classpath`, resources | J1 | (JVM only) |
+| 8 | Java interop: Java classes, annotations, `--classpath`, resources | ✅ J1 | (JVM only) |
 | 9 | Example: a Minecraft plugin in Zyn, tested on a real server | J2 | (JVM only) |
 | 10 | `zyn build --native` without the user installing Zig (Zyn downloads it) | | N8 |

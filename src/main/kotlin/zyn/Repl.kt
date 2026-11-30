@@ -73,6 +73,12 @@ class Repl(
             output(errors.take(5).joinToString("\n\n") { formatError(it, source, FILE) } + "\n")
             return
         }
+        if (checker.usesJava) {
+            checker.forgetEntry()
+            checker.usesJava = false
+            output("Java classes can't be used in the REPL yet. Put the code in a .zyn file and run it with: zyn run\n")
+            return
+        }
         try {
             val value = interpreter.runEntry(program)
             val t = type?.let { norm(it) }

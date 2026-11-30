@@ -1,0 +1,228 @@
+package zyn
+
+import java.io.File
+import java.util.jar.JarFile
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+/**
+ * Java interop: using JDK classes, and a small Java library (src/test/resources/javalib) that the test
+ * compiles with javac. Programs that use Java run through the JVM compiler, also with `zyn run`.
+ */
+class JavaTest {
+    private class Outcome(val code: Int, val out: String, val err: String)
+
+    /** The test library, compiled once. */
+    private val library: File by lazy {
+        val out = kotlin.io.path.createTempDirectory("zyn-javalib").toFile()
+        val sources = File("src/test/resources/javalib/demo").listFiles()!!.filter { it.name.endsWith(".java") }.map { it.path }
+        val javac = javax.tools.ToolProvider.getSystemJavaCompiler()
+        assertEquals(0, javac.run(null, null, null, *(listOf("-d", out.path) + sources).toTypedArray()), "javac failed")
+        out
+    }
+
+    private fun run(source: String, mode: Mode = Mode.RUN): Outcome {
+        val out = StringBuilder()
+        val err = StringBuilder()
+        val code = Zyn.run(source.trimIndent(), "app.zyn", { out.append(it) }, { err.append(it) }, mode, ModuleLoader(null, classpath = listOf(library)))
+        return Outcome(code, out.toString(), err.toString())
+    }
+
+    private fun ok(source: String): String {
+        val r = run(source)
+        assertEquals(0, r.code, "Program failed:\n${r.err}")
+        return r.out
+    }
+
+    private fun typeError(source: String): String {
+        val r = run(source)
+        assertEquals(65, r.code, "Expected an error before running, but got exit code ${r.code}:\n${r.out}${r.err}")
+        return r.err
+    }
+
+    @Test
+    fun `JDK classes`() {
+        val out = ok("""
+            import java.util.{Random, ArrayList, HashMap, UUID}
+            import java.lang.{Math, Integer, StringBuilder, Thread}
+            import java.util.function.Function
+
+            println(Random(42).nextInt(100) == Random(42).nextInt(100))
+            println(Math.max(3, 7))
+            println(Math.abs(-2.5))
+            println(Integer.MAX_VALUE)
+            println(Integer.parseInt("123") + 1)
+            let sb = StringBuilder()
+            sb.append("Hello").append(", ").append(42).append('!')
+            println(sb.toString())
+            println(sb.length())
+            let list = ArrayList<String>()
+            list.add("b")
+            list.add("a")
+            list.sort { a, b -> if a < b { -1 } else if a > b { 1 } else { 0 } }
+            println(list)
+            let m = HashMap<String, Int>()
+            m.put("x", 1)
+            let found: Int? = m.get("x")
+            let missing: Int? = m.get("nope")
+            println("{found} {missing} {m.getOrDefault("y", 7)}")
+            println(UUID.fromString("123e4567-e89b-12d3-a456-426614174000").toString().length)
+            let t = Thread { println("in a thread") }
+            t.start()
+            t.join()
+            fn twice(f: Function<Int, Int>, x: Int): Int = f.apply(f.apply(x))
+            println(twice({ x -> x * 3 }, 2))
+            println(list.stream().map { it.uppercase() }.toList())
+        """)
+        assertEquals("true\n7\n2.5\n2147483647\n124\nHello, 42!\n10\n[a, b]\n1 null 7\n36\nin a thread\n18\n[A, B]\n", out)
+    }
+
+    private val library1 = """
+        import demo.{Greeter, Shape, Event, Handler, Priority, Listen, Bus}
+
+        class LoudGreeter(prefix: String) : Greeter(prefix) {
+            override fn hook(): String = "!"
+            override fn greet(name: String): String = super.greet(name).uppercase()
+            fn times(): Int = count
+        }
+
+        class Square(let side: Float) : Shape() {
+            override fn area(): Float = side * side
+            override fn corners(): Int = 4
+        }
+
+        @Listen("main")
+        class Listener : Handler {
+            let seen = mutableListOf<String>()
+            override fn handle(e: Event) {
+                seen.add(e.what)
+            }
+
+            @Listen(level = 3, priority = Priority.HIGH, tags = ["a", "b"])
+            fn onEvent(e: Event) {
+                println("listener got {e.what}")
+            }
+        }
+    """
+
+    @Test
+    fun `a Java library`() {
+        val out = ok(library1 + """
+            let g = Greeter("Hello")
+            println(g.greet("Ada"))
+            g.count += 10
+            println(g.count)
+            println(Greeter.shout("hi"))
+            println(g.twice(21))
+            println(g.sum(1, 2, 3))
+            println(g.maybe(true))
+            println(g.maybe(false) ?? "nothing")
+            println(g.letters("abc"))
+            println(Greeter.join(["x", "y"]))
+        """.trimIndent())
+        assertEquals("Hello, Ada\n11\nHI\n42\n6\nyes\nnothing\n[a, b, c]\nx+y\n", out)
+    }
+
+    @Test
+    fun `Zyn classes extend Java classes and implement Java interfaces`() {
+        val out = ok(library1 + """
+            let loud = LoudGreeter("hey")
+            println(loud.greet("bob"))
+            println(loud.times())
+            let sq = Square(3.0)
+            println(sq.describe())
+            println(Bus.describe(sq))
+            let bus = Bus()
+            let l = Listener()
+            bus.register(l)
+            bus.add(l)
+            bus.add { e -> println("lambda got {e.what}") }
+            println(bus.fire(Event("start")))
+            println(l.seen)
+            println(l.name())
+            println(Bus.mapAll([1, 2, 3]) { it * 10 })
+            let h: Handler = l
+            println(h is Listener)
+        """.trimIndent())
+        assertEquals("HEY, BOB!\n1\nSquare with area 9.0 and 4 corners\nSquare with area 9.0 and 4 corners\n" +
+            "listener got start\nlambda got start\n3\n[start]\na handler\n[10, 20, 30]\ntrue\n", out)
+    }
+
+    @Test
+    fun `annotations are in the class files`() {
+        val program = compileSource(library1.trimIndent(), "app.zyn", ModuleLoader(null, classpath = listOf(library))).program!!
+        val loader = BytesClassLoader(program.classes, java.net.URLClassLoader(arrayOf(library.toURI().toURL()), Zyn::class.java.classLoader))
+        @Suppress("UNCHECKED_CAST")
+        val listen = loader.loadClass("demo.Listen") as Class<out kotlin.Annotation>
+        val listener = loader.loadClass("AppZyn\$Listener")
+        assertEquals("Listener", listener.simpleName)
+        val onClass = listener.getAnnotation(listen)!!
+        assertEquals("main", listen.getMethod("value").invoke(onClass))
+        // The handler has the real parameter type, so Java tools can find it
+        val handler = listener.declaredMethods.single { it.isAnnotationPresent(listen) }
+        assertEquals("demo.Event", handler.parameterTypes.single().name)
+        val a = handler.getAnnotation(listen)
+        assertEquals(3, listen.getMethod("level").invoke(a))
+        assertEquals("HIGH", listen.getMethod("priority").invoke(a).toString())
+        assertEquals(listOf("a", "b"), (listen.getMethod("tags").invoke(a) as Array<*>).toList())
+    }
+
+    @Test
+    fun `mistakes with Java are type errors`() {
+        val base = "import demo.{Greeter, Shape, Handler, Listen}\n"
+        assertContains(typeError(base + "class Bad : Shape() {\n  override fn area(): Float = 1.0\n}"), "Bad must implement 'corners()' from Shape")
+        assertContains(typeError(base + "class Bad : Handler {\n  override fn handle(x: Int) {}\n}"), "must take the same parameters as in Handler")
+        assertContains(typeError(base + "import demo.Event\nclass Bad : Handler {\n  fn handle(e: Event) {}\n}"), "Mark it 'override' to replace it")
+        assertContains(typeError(base + "println(Greeter.nope())"), "Greeter has no static method 'nope'")
+        assertContains(typeError(base + "println(Greeter(\"a\").twice(\"x\"))"), "must be Int, but got String")
+        assertContains(typeError(base + "println(Greeter(prefix = \"a\"))"), "has no parameter names")
+        assertContains(typeError(base + "let s = Shape()"), "'Shape' is abstract in Java")
+        assertContains(typeError(base + "@Nope fn f() {}"), "Unknown annotation '@Nope'")
+        assertContains(typeError(base + "let n = 3\n@Listen(level = n) fn f() {}"), "must be a constant")
+        assertContains(typeError(base + "@Listen(levels = 3) fn f() {}"), "@Listen has no element 'levels'. Did you mean 'level'?")
+        assertContains(typeError("import java.util.Nope"), "Can't find the module 'java.util.Nope'")
+    }
+
+    @Test
+    fun `values from Java are checked`() {
+        val tooBig = run("import demo.Greeter\nprintln(Greeter(\"a\").twice(3000000000))")
+        assertEquals(70, tooBig.code)
+        assertContains(tooBig.err, "3000000000 is too big for a Java int")
+        val nothing = run("import demo.Greeter\nlet s: String = Greeter(\"a\").broken()\nprintln(s.length)")
+        assertEquals(70, nothing.code)
+        assertContains(nothing.err, "Greeter.broken() returned null")
+    }
+
+    @Test
+    fun `tests can use Java`() {
+        val r = run("import java.lang.Math\ntest \"max\" {\n  assertEq(Math.max(1, 2), 2)\n}", Mode.TEST)
+        assertEquals(0, r.code, r.err)
+        assertContains(r.out, "1 passed, 0 failed")
+    }
+
+    @Test
+    fun `Java needs the JVM`() {
+        val err = StringBuilder()
+        assertEquals(65, runNative("import java.lang.Math\nprintln(Math.max(1, 2))", "app.zyn", {}, { err.append(it) }))
+        assertContains(err.toString(), "Native programs can't use Java classes")
+        val out = StringBuilder()
+        Repl({ null }, { out.append(it) }).evaluate("import java.lang.Math")
+        assertContains(out.toString(), "Java classes can't be used in the REPL yet")
+    }
+
+    @Test
+    fun `jars get the resources folder`() {
+        val dir = kotlin.io.path.createTempDirectory("zyn-jar").toFile()
+        File(dir, "resources").mkdirs()
+        File(dir, "resources/plugin.yml").writeText("name: Demo\n")
+        File(dir, "resources/data/info.txt").also { it.parentFile.mkdirs() }.writeText("hi")
+        val result = compileSource("println(1)", "app.zyn")
+        val jar = File(dir, "app.jar")
+        JarBuilder.write(jar, result.program!!, includeRuntime = false, resources = File(dir, "resources"))
+        val names = JarFile(jar).use { j -> j.entries().toList().map { it.name } }
+        assertTrue("plugin.yml" in names && "data/info.txt" in names && "AppZyn.class" in names, names.toString())
+        dir.deleteRecursively()
+    }
+}

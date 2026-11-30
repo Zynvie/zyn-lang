@@ -14,7 +14,7 @@ enum class TokenType {
 
     // Punctuation
     LPAREN, RPAREN, LBRACE, RBRACE, LBRACKET, RBRACKET,
-    COMMA, DOT, COLON, ARROW,
+    COMMA, DOT, COLON, ARROW, AT,
 
     // Operators
     PLUS, MINUS, STAR, SLASH, PERCENT,

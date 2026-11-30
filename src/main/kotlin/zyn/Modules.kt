@@ -10,9 +10,23 @@ class Module(val name: String, val file: String, val program: List<Stmt>)
  * program being run (the project folder), whichever file the import is in.
  * Each module is parsed once, and its text is kept for error messages.
  */
-class ModuleLoader(private val baseDir: File?, private val virtualFiles: Map<String, String> = emptyMap()) {
+class ModuleLoader(
+    private val baseDir: File?,
+    private val virtualFiles: Map<String, String> = emptyMap(),
+    /** Jars and folders with Java classes that programs can import (the JDK's classes always can be). */
+    val classpath: List<File> = emptyList(),
+) {
     val sources = mutableMapOf<String, String>()
     private val cache = mutableMapOf<String, Module>()
+
+    /** Java classes, for `import java.util.UUID` when there's no java/util/UUID.zyn. */
+    val java by lazy { JavaClasses(classpath) }
+
+    /** True if `import` of [path] finds a .zyn file. */
+    fun exists(path: List<String>): Boolean {
+        val file = path.joinToString("/") + ".zyn"
+        return cache.containsKey(file) || virtualFiles.containsKey(file) || baseDir?.resolve(file)?.isFile == true
+    }
 
     fun load(path: List<String>, pos: Pos): Module {
         val file = path.joinToString("/") + ".zyn"

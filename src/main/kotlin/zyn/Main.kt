@@ -46,6 +46,8 @@ object Zyn {
                         if (typeErrors.size > MAX_ERRORS) errors("\n... and ${typeErrors.size - MAX_ERRORS} more errors")
                         65
                     }
+                    // Java classes are used through the JVM compiler: the program is compiled, then run
+                    checker.usesJava -> runCompiled(source, file, output, errors, loader, mode)
                     mode == Mode.TEST -> runTests(program, prelude, file, output, loader, sources)
                     else -> {
                         Interpreter(output, loader).run(program, prelude)
@@ -109,11 +111,14 @@ Usage:
   zyn build <file.zyn>   Compile to a jar that 'java -jar' runs
       -o <file>              Where to write the result (default: next to the .zyn file)
       --no-runtime           Leave the Zyn runtime out of the jar
+      --classpath <jars>     (run, test and build) Java libraries to use, separated by ':' (';' on Windows)
       --native               Build an executable that runs without Java (needs Zig)
       --target <system>      With --native: build for linux, windows, macos, linux-arm or macos-arm
   zyn --version          Show the version
 
-Imports are looked up next to the file you run: 'import utils.text' loads utils/text.zyn."""
+Imports are looked up next to the file you run: 'import utils.text' loads utils/text.zyn, and
+'import java.util.UUID' (when there's no such file) imports a Java class. A resources/ folder next to
+the program goes into the jar as it is."""
 
 fun main(args: Array<String>) {
     // Always print UTF-8, whatever the system's default encoding is
@@ -139,10 +144,12 @@ private fun build(args: List<String>): Int {
     var includeRuntime = true
     var native = false
     var target: String? = null
+    var classpath = emptyList<File>()
     var i = 0
     while (i < args.size) {
         when (val a = args[i]) {
             "-o" -> output = args.getOrNull(++i) ?: return usageError("-o needs a file name")
+            "--classpath", "-cp" -> classpath = parseClasspath(args.getOrNull(++i) ?: return usageError("$a needs jars or folders")) ?: return 66
             "--no-runtime" -> includeRuntime = false
             "--native" -> native = true
             "--target" -> target = args.getOrNull(++i) ?: return usageError("--target needs a system, like windows")
@@ -158,7 +165,7 @@ private fun build(args: List<String>): Int {
     }
     if (target != null && !native) return usageError("--target only works with --native")
     val source = file.readText(Charsets.UTF_8)
-    val loader = ModuleLoader(file.absoluteFile.parentFile)
+    val loader = ModuleLoader(file.absoluteFile.parentFile, classpath = classpath)
     if (native) return buildNative(file, source, loader, output, target)
     val result = try {
         compileSource(source, file.name, loader)
@@ -173,9 +180,15 @@ private fun build(args: List<String>): Int {
         return 65
     }
     val jar = File(output ?: File(file.absoluteFile.parentFile, file.nameWithoutExtension + ".jar").path)
-    JarBuilder.write(jar, program, includeRuntime)
+    JarBuilder.write(jar, program, includeRuntime, File(file.absoluteFile.parentFile, "resources"))
     println("Built ${jar.path}")
-    println("Run it with: java -jar ${jar.path}")
+    if (classpath.isEmpty()) {
+        println("Run it with: java -jar ${jar.path}")
+    } else {
+        // The libraries aren't copied into the jar (a plugin's server provides them, for example)
+        val cp = (listOf(jar.path) + classpath.map { it.path }).joinToString(File.pathSeparator)
+        println("Run it with: java -cp $cp ${program.mainClass.replace('/', '.')}")
+    }
     return 0
 }
 
@@ -225,19 +238,24 @@ private fun runRepl(): Int {
 private fun runFile(args: List<String>, mode: Mode): Int {
     var path: String? = null
     var backend = "interpreter"
-    for (a in args) {
+    var classpath = emptyList<File>()
+    var i = 0
+    while (i < args.size) {
+        val a = args[i]
         when {
             a == "--jvm" || a == "--native" -> backend = a.removePrefix("--")
+            a == "--classpath" || a == "-cp" -> classpath = parseClasspath(args.getOrNull(++i) ?: return usageError("$a needs jars or folders")) ?: return 66
             path == null && a.endsWith(".zyn") -> path = a
             else -> return usageError("Unexpected '$a'")
         }
+        i++
     }
     val file = File(path ?: return usageError("Name the .zyn file to ${if (mode == Mode.TEST) "test" else "run"}"))
     if (!file.isFile) {
         System.err.println("Error: file not found: $path")
         return 66
     }
-    val loader = ModuleLoader(file.absoluteFile.parentFile)
+    val loader = ModuleLoader(file.absoluteFile.parentFile, classpath = classpath)
     val source = file.readText(Charsets.UTF_8)
     // Compiled programs know only the line of an error: show that line of code, like the interpreter does
     val sources = { mapOf(file.name to source) + loader.sources }
@@ -260,4 +278,14 @@ fun withCodeLines(text: String, sources: Map<String, String>): String {
         val gutter = " ".repeat(n.length)
         "$line\n$indent$gutter |\n$indent$n | $code"
     }
+}
+
+/** "lib/a.jar:lib/b.jar" → files. Prints an error and returns null if one doesn't exist. */
+private fun parseClasspath(text: String): List<File>? {
+    val files = text.split(File.pathSeparator).filter { it.isNotBlank() }.map { File(it) }
+    files.firstOrNull { !it.exists() }?.let {
+        System.err.println("Error: classpath entry not found: ${it.path}")
+        return null
+    }
+    return files
 }
