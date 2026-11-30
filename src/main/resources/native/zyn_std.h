@@ -7,6 +7,7 @@ void zs_fn_assert__b(bool condition, int line);
 void zs_fn_assert__bs(bool condition, ZynString* message, int line);
 void zs_fn_assertEq__vv(ZynVal actual, ZynVal expected, int line);
 ZynVal zs_fn_listOf__V(int64_t n, ZynVal* items, int line);
+ZynVal zs_fn_args__(int line);
 ZynVal zs_fn_mutableListOf__V(int64_t n, ZynVal* items, int line);
 ZynVal zs_fn_mutableMapOf__(int line);
 double zs_fn_sqrt__v(ZynVal x, int line);

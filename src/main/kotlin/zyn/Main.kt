@@ -24,6 +24,8 @@ object Zyn {
         errors: (String) -> Unit = { System.err.println(it) },
         mode: Mode = Mode.RUN,
         loader: ModuleLoader = ModuleLoader(null),
+        /** The program's command-line arguments: args() and fn main(args: List<String>) get them. */
+        args: List<String> = emptyList(),
     ): Int {
         var exitCode = 0
         // Each Zyn call uses many JVM stack frames, so run on a thread with a large stack.
@@ -47,10 +49,10 @@ object Zyn {
                         65
                     }
                     // Java classes are used through the JVM compiler: the program is compiled, then run
-                    checker.usesJava -> runCompiled(source, file, output, errors, loader, mode)
-                    mode == Mode.TEST -> runTests(program, prelude, file, output, loader, sources)
+                    checker.usesJava -> runCompiled(source, file, output, errors, loader, mode, args)
+                    mode == Mode.TEST -> runTests(program, prelude, file, output, loader, sources, args)
                     else -> {
-                        Interpreter(output, loader).run(program, prelude)
+                        Interpreter(output, loader).also { it.programArgs = args }.run(program, prelude)
                         0
                     }
                 }
@@ -78,8 +80,9 @@ object Zyn {
         output: (String) -> Unit,
         loader: ModuleLoader,
         sources: () -> Map<String, String>,
+        args: List<String>,
     ): Int {
-        val results = Interpreter(output, loader).runTests(program, prelude)
+        val results = Interpreter(output, loader).also { it.programArgs = args }.runTests(program, prelude)
         if (results.isEmpty()) {
             output("No tests in $file. Add some with: test \"name\" { ... }\n")
             return 0
@@ -102,8 +105,8 @@ object Zyn {
 private const val USAGE = """Zyn $ZYN_VERSION
 
 Usage:
-  zyn run <file.zyn>     Run a Zyn program
-  zyn <file.zyn>         Same as 'zyn run'
+  zyn run <file.zyn> [args...]   Run a Zyn program; what comes after the file goes to the program
+  zyn <file.zyn> [args...]       Same as 'zyn run'
   zyn test <file.zyn>    Run the program's test blocks
       --jvm                  (run and test) Compile to JVM bytecode first, instead of interpreting
       --native               (run and test) Compile to a native executable first (needs Zig)
@@ -133,7 +136,7 @@ fun main(args: Array<String>) {
         args[0] == "repl" && args.size == 1 -> runRepl()
         args[0] == "lsp" && args.size == 1 -> runLsp()
         args[0] == "build" && args.size >= 2 -> build(args.drop(1))
-        args.size == 1 && args[0].endsWith(".zyn") -> runFile(args.toList(), Mode.RUN)
+        args[0].endsWith(".zyn") -> runFile(args.toList(), Mode.RUN)
         else -> { System.err.println(USAGE); 64 }
     }
     System.out.flush()
@@ -240,14 +243,20 @@ private fun runFile(args: List<String>, mode: Mode): Int {
     var path: String? = null
     var backend = "interpreter"
     var classpath = emptyList<File>()
+    var programArgs = emptyList<String>()
     var i = 0
     while (i < args.size) {
         val a = args[i]
         when {
             a == "--jvm" || a == "--native" -> backend = a.removePrefix("--")
             a == "--classpath" || a == "-cp" -> classpath = parseClasspath(args.getOrNull(++i) ?: return usageError("$a needs jars or folders")) ?: return 66
-            path == null && a.endsWith(".zyn") -> path = a
-            else -> return usageError("Unexpected '$a'")
+            a.endsWith(".zyn") -> {
+                // Everything after the file is the program's: zyn run app.zyn --verbose input.txt
+                path = a
+                programArgs = args.drop(i + 1)
+                break
+            }
+            else -> return usageError("Unexpected '$a' (options for zyn go before the .zyn file; what comes after it goes to the program)")
         }
         i++
     }
@@ -263,9 +272,9 @@ private fun runFile(args: List<String>, mode: Mode): Int {
     val out: (String) -> Unit = { print(withCodeLines(it, sources())); System.out.flush() }
     val err: (String) -> Unit = { System.err.println(withCodeLines(it, sources()).trimEnd('\n')) }
     return when (backend) {
-        "jvm" -> runCompiled(source, file.name, out, err, loader, mode)
-        "native" -> runNative(source, file.name, out, err, loader, mode)
-        else -> Zyn.run(source, file.name, mode = mode, loader = loader)
+        "jvm" -> runCompiled(source, file.name, out, err, loader, mode, programArgs)
+        "native" -> runNative(source, file.name, out, err, loader, mode, programArgs = programArgs)
+        else -> Zyn.run(source, file.name, mode = mode, loader = loader, args = programArgs)
     }
 }
 

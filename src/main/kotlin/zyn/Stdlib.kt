@@ -383,6 +383,8 @@ class Stdlib(private val interp: Interpreter) {
         method("toInt", "Float") { r, _, _ -> (r as Double).toLong() }
         method("toString", "Int", "Float", "Bool", "Char") { r, _, _ -> stringify(r) }
 
+        // The command-line arguments: zyn run app.zyn a b c → [a, b, c]
+        function("args", 0..0) { _, _ -> readOnlyList(interp.programArgs) }
         function("sqrt", 1..1) { a, p -> sqrt(num(a[0], "sqrt", p)) }
         function("pow", 2..2) { a, p -> num(a[0], "pow", p).pow(num(a[1], "pow", p)) }
         function("abs", 1..1) { a, p ->

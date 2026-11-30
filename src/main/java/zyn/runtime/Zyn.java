@@ -337,6 +337,20 @@ public final class Zyn {
      * Runs a compiled program's `zyn$run` method on a thread with a big stack, and turns errors
      * into Zyn-style messages and exit codes. Used by the generated `main(String[])`.
      */
+    /** The program's command-line arguments, for args() and fn main(args: List<String>). */
+    public static String[] args = new String[0];
+
+    /** The arguments as a Zyn list (read-only). */
+    public static java.util.List<Object> argsList() {
+        return list(args.clone());
+    }
+
+    /** Like start(Class), with the command-line arguments: the generated main(String[]) calls this. */
+    public static void start(Class<?> program, String[] commandLine) {
+        args = commandLine;
+        start(program);
+    }
+
     public static void start(Class<?> program) {
         int[] exitCode = {0};
         Thread thread = new Thread(null, () -> exitCode[0] = run(program, System.err), "zyn-main", 1L << 30);

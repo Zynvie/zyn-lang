@@ -141,7 +141,8 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         out.append(body)
         out.appendLine("static const char* const zyn_file_names[] = {${fileNames.joinToString(", ") { cString(it) }}};")
         out.appendLine()
-        out.appendLine("int main(void) {")
+        out.appendLine("int main(int argc, char** argv) {")
+        out.appendLine("    zyn_set_args(argc, argv);")
         out.appendLine("    zyn_file = ${cString(file)};")
         out.appendLine("    zyn_files = zyn_file_names;")
         out.appendLine("    zyn_nfiles = ${fileNames.size};")
@@ -326,7 +327,10 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         val code = f.statements.filter { it !is FnDecl && it !is TestDecl && it !is ClassDecl && it !is ImportStmt }
         val gen = Gen("zyn_run", topLevel = true, cellNames = FreeVars.capturedInside(code))
         gen.statements(code, sb, "    ")
-        if (isMain && "main" in functions) sb.appendLine("    zf_main();")
+        if (isMain) functions["main"]?.let { main ->
+            // fn main() or fn main(args: List<String>)
+            sb.appendLine(if (main.params.size == 1) "    (void)zf_main(zs_fn_args__(0));" else "    (void)zf_main();")
+        }
         sb.appendLine("}")
         sb.appendLine()
         return sb.toString()

@@ -326,9 +326,22 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         currentFile = ""
         scope = Scope(preludeScope).also { it.fileLevel = true }
         checkStatements(program, expected = null, used = false)
+        checkMain(program)
         return errors
             .distinctBy { Triple(it.pos, it.message, it.kind) }
             .sortedWith(compareBy({ it.pos?.line ?: 0 }, { it.pos?.col ?: 0 }))
+    }
+
+    /** fn main() or fn main(args: List<String>): the command-line arguments are the only thing main can take. */
+    private fun checkMain(program: List<Stmt>) {
+        val main = program.filterIsInstance<FnDecl>().firstOrNull { it.name == "main" && it.receiver == null } ?: return
+        val sig = fnSigs[main] ?: return
+        val ok = when (sig.params.size) {
+            0 -> true
+            1 -> u.same(sig.params[0].type, Types.list(Types.STRING)) && !main.params[0].vararg
+            else -> false
+        }
+        if (!ok) error("main() takes no parameters, or the command-line arguments: fn main(args: List<String>)", main.pos)
     }
 
     private fun error(message: String, pos: Pos) {

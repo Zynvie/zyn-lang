@@ -302,7 +302,18 @@ class Compiler(private val checker: Checker, private val file: String, private v
             gen.throwError(message)
         }
         run.visitMethodInsn(INVOKESTATIC, className, "zyn\$init", "()V", false)
-        if ("main" in functions) run.visitMethodInsn(INVOKESTATIC, className, "main", "()V", false)
+        functions["main"]?.let { main ->
+            // fn main() or fn main(args: List<String>)
+            val sig = checker.fnSigs.getValue(main)
+            val params = sig.params.map { valueType(it.type, main.pos) }
+            val ret = returnType(sig.ret, main.pos)
+            if (params.size == 1) run.visitMethodInsn(INVOKESTATIC, RT, "argsList", "()Ljava/util/List;", false)
+            run.visitMethodInsn(INVOKESTATIC, className, "main", descriptor(params, ret), false)
+            when (ret.slots) {
+                2 -> run.visitInsn(POP2)
+                1 -> run.visitInsn(POP)
+            }
+        }
         run.visitInsn(Opcodes.RETURN)
         run.visitMaxs(0, 0)
         run.visitEnd()
@@ -674,7 +685,8 @@ class Compiler(private val checker: Checker, private val file: String, private v
         val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, "main", "([Ljava/lang/String;)V", null, null)
         mv.visitCode()
         mv.visitLdcInsn(org.objectweb.asm.Type.getObjectType(className))
-        mv.visitMethodInsn(INVOKESTATIC, RT, "start", "(Ljava/lang/Class;)V", false)
+        mv.visitVarInsn(ALOAD, 0)
+        mv.visitMethodInsn(INVOKESTATIC, RT, "start", "(Ljava/lang/Class;[Ljava/lang/String;)V", false)
         mv.visitInsn(Opcodes.RETURN)
         mv.visitMaxs(0, 0)
         mv.visitEnd()

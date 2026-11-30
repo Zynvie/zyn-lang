@@ -158,6 +158,9 @@ class Interpreter(
     /** Modules that were already run, by file. Each runs once, however often it's imported. */
     private val moduleEnvs = mutableMapOf<String, Environment>()
 
+    /** The command-line arguments, for args() and fn main(args: List<String>). */
+    var programArgs: List<String> = emptyList()
+
     /** In test mode, loose top-level code (like a script's println calls) is skipped. */
     private var testMode = false
     /** Built-ins live in their own scope, so programs can reuse their names. */
@@ -201,11 +204,12 @@ class Interpreter(
                     loose.pos,
                 )
             }
-            if (main.params.isNotEmpty()) throw runtimeError("main() can't take parameters", main.pos)
+            if (main.params.size > 1) throw runtimeError("main() takes no parameters, or one: fn main(args: List<String>)", main.pos)
         }
         executeStatements(program)
         if (main != null) {
-            callValue(globals.lookup("main")!!.value as ZynCallable, emptyList(), main.pos)
+            val args = if (main.params.size == 1) listOf(readOnlyList(programArgs)) else emptyList()
+            callValue(globals.lookup("main")!!.value as ZynCallable, args, main.pos)
         }
     }
 

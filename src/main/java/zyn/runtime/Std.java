@@ -66,6 +66,7 @@ public final class Std {
     private static String quoted(Object v) { return v instanceof String s ? "\"" + s + "\"" : Zyn.str(v); }
 
     public static Object fn_listOf(Object[] items) { return Zyn.list(items); }
+    public static Object fn_args() { return Zyn.argsList(); }
     public static Object fn_mutableListOf(Object[] items) { return new ArrayList<>(List.of(items).isEmpty() ? List.of() : java.util.Arrays.asList(items)); }
     public static Object fn_mutableMapOf() { return new LinkedHashMap<>(); }
 

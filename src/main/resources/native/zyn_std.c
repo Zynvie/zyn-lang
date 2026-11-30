@@ -117,6 +117,24 @@ void zs_fn_assertEq__vv(ZynVal actual, ZynVal expected, int line) {
 }
 
 ZynVal zs_fn_listOf__V(int64_t n, ZynVal* xs, int line) { (void)line; return zyn_list_lit(n, xs); }
+
+/* ---- Command-line arguments ---- */
+
+static int program_argc;
+static char** program_argv;
+
+void zyn_set_args(int argc, char** argv) {
+    program_argc = argc;
+    program_argv = argv;
+}
+
+/** The arguments after the program's own name, as a read-only list of strings. */
+ZynVal zs_fn_args__(int line) {
+    (void)line;
+    ZynList* l = zyn_list_new(program_argc);
+    for (int i = 1; i < program_argc; i++) zyn_list_push(l, zyn_v_str(zyn_string(program_argv[i], (int64_t)strlen(program_argv[i]))));
+    return zyn_v_list(l);
+}
 ZynVal zs_fn_mutableListOf__V(int64_t n, ZynVal* xs, int line) { (void)line; return zyn_list_lit(n, xs); }
 ZynVal zs_fn_mutableMapOf__(int line) { (void)line; return zyn_map_new_value(); }
 double zs_fn_sqrt__v(ZynVal x, int line) { (void)line; return sqrt(zyn_as_float(x)); }

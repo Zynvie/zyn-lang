@@ -18,6 +18,7 @@ fn assertEq<T>(actual: T, expected: T): Unit
 fn print(value: Any?): Unit
 fn println(): Unit
 fn println(value: Any?): Unit
+fn args(): List<String>
 fn listOf<T>(vararg items: T): List<T>
 fn mutableListOf<T>(vararg items: T): MutableList<T>
 fn mutableMapOf<K, V>(): MutableMap<K, V>
