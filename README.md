@@ -48,6 +48,18 @@ build/install/zyn/bin/zyn test examples/tour.zyn
 `zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
 right away. Imports are found next to the file you run.
 
+### Compiling to the JVM
+
+`zyn build` compiles a program to a jar that runs on any Java 17+ JVM, much faster than `zyn run`:
+
+```bash
+build/install/zyn/bin/zyn build examples/m1-calculator.zyn
+java -jar examples/m1-calculator.jar
+```
+
+The compiler is being built in steps (see Part 2 of [DESIGN.md](DESIGN.md)). It handles numbers, strings,
+variables, `if`, loops and functions so far; for anything else it says which step adds it.
+
 Run Zyn's own tests with `./gradlew test`.
 
 ## Project layout
@@ -65,6 +77,9 @@ Run Zyn's own tests with `./gradlew test`.
 | `src/main/kotlin/zyn/Stdlib.kt` | Built-in functions like `map`, `filter` and `sqrt` |
 | `src/main/kotlin/zyn/Prelude.kt` | Zyn code every program can use, like `Result` (written in Zyn) |
 | `src/main/kotlin/zyn/Modules.kt` | Finds and loads imported files |
+| `src/main/kotlin/zyn/Compiler.kt` | Compiles Zyn to JVM bytecode |
+| `src/main/kotlin/zyn/Build.kt` | Builds jars, and runs compiled code for tests |
+| `src/main/java/zyn/runtime/` | The runtime compiled programs use (plain Java) |
 | `src/main/kotlin/zyn/Main.kt` | The `zyn` command-line tool, and the test runner |
 
 - [DESIGN.md](DESIGN.md): the language design and roadmap

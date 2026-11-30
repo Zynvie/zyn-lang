@@ -104,6 +104,9 @@ Usage:
   zyn <file.zyn>         Same as 'zyn run'
   zyn test <file.zyn>    Run the program's test blocks
   zyn repl               Type Zyn code and see results right away
+  zyn build <file.zyn>   Compile to a jar that 'java -jar' runs
+      -o <file.jar>          Where to write the jar (default: next to the .zyn file)
+      --no-runtime           Leave the Zyn runtime out of the jar
   zyn --version          Show the version
 
 Imports are looked up next to the file you run: 'import utils.text' loads utils/text.zyn."""
@@ -118,11 +121,57 @@ fun main(args: Array<String>) {
         args[0] == "run" && args.size == 2 -> runFile(args[1], Mode.RUN)
         args[0] == "test" && args.size == 2 -> runFile(args[1], Mode.TEST)
         args[0] == "repl" && args.size == 1 -> runRepl()
+        args[0] == "build" && args.size >= 2 -> build(args.drop(1))
         args.size == 1 && args[0].endsWith(".zyn") -> runFile(args[0], Mode.RUN)
         else -> { System.err.println(USAGE); 64 }
     }
     System.out.flush()
     exitProcess(code)
+}
+
+private fun build(args: List<String>): Int {
+    var input: String? = null
+    var output: String? = null
+    var includeRuntime = true
+    var i = 0
+    while (i < args.size) {
+        when (val a = args[i]) {
+            "-o" -> output = args.getOrNull(++i) ?: return usageError("-o needs a file name")
+            "--no-runtime" -> includeRuntime = false
+            else -> if (input == null && a.endsWith(".zyn")) input = a else return usageError("Unexpected '$a'")
+        }
+        i++
+    }
+    val path = input ?: return usageError("Name the .zyn file to build")
+    val file = File(path)
+    if (!file.isFile) {
+        System.err.println("Error: file not found: $path")
+        return 66
+    }
+    val source = file.readText(Charsets.UTF_8)
+    val loader = ModuleLoader(file.absoluteFile.parentFile)
+    val result = try {
+        compileSource(source, file.name, loader)
+    } catch (e: ZynError) {
+        System.err.println(formatError(e, mapOf(file.name to source) + loader.sources, file.name))
+        return 65
+    }
+    val sources = mapOf(file.name to source) + loader.sources
+    if (result.warnings.isNotEmpty()) System.err.println(result.warnings.joinToString("\n\n") { formatError(it, sources, file.name) } + "\n")
+    val program = result.program ?: run {
+        System.err.println(result.typeErrors.take(10).joinToString("\n\n") { formatError(it, sources, file.name) })
+        return 65
+    }
+    val jar = File(output ?: File(file.absoluteFile.parentFile, file.nameWithoutExtension + ".jar").path)
+    JarBuilder.write(jar, program, includeRuntime)
+    println("Built ${jar.path}")
+    println("Run it with: java -jar ${jar.path}")
+    return 0
+}
+
+private fun usageError(message: String): Int {
+    System.err.println("Error: $message\n\n$USAGE")
+    return 64
 }
 
 private fun runRepl(): Int {

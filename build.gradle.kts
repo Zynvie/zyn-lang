@@ -11,6 +11,8 @@ repositories {
 }
 
 dependencies {
+    // Writes JVM bytecode for the compiler
+    implementation("org.ow2.asm:asm:9.7.1")
     testImplementation(kotlin("test"))
 }
 
