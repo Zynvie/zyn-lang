@@ -24,14 +24,28 @@ private class NativeLoop(val continueLabel: String, val breakLabel: String)
  */
 private data class NVar(val c: String, val type: Type, val storage: String, val cell: String? = null, val nested: FnDecl? = null)
 
+/** Something the type checker allows but the native compiler can't handle: a gap in Zyn. */
+@Suppress("UNUSED_PARAMETER")
 private fun nativeNotYet(what: String, milestone: String, pos: Pos): Nothing =
-    throw compileError("The native compiler can't handle $what yet (coming in $milestone). 'zyn run' can run it", pos)
+    throw compileError("The native compiler can't handle $what yet. 'zyn run' can run it (please report this as a bug)", pos)
 
 class NativeCompiler(private val checker: Checker, private val file: String) {
     private val out = StringBuilder()
     private val literals = mutableListOf<String>() // C names of cached string literals
-    private val globals = mutableMapOf<String, String>() // Zyn name → C type
-    private val globalTypes = mutableMapOf<String, Type>()
+
+    /** Top-level let/vars of every file → their C global, and each file's by name (for match patterns). */
+    private val globals = java.util.IdentityHashMap<LetStmt, NVar>()
+    private val fileGlobals = mutableMapOf<String, MutableMap<String, LetStmt>>()
+
+    /** The program's files: an error's line number says which one (see ZYN_FILE_LINES in zyn.h). */
+    private val fileNumbers = mutableMapOf<String, Int>()
+    private val fileNames = mutableListOf<String>()
+
+    /** The file being compiled ("" for the main file, PRELUDE_FILE, or a module's file). */
+    private var currentFile = ""
+
+    /** A line number for the C code: lines of imported files carry the file's number. */
+    private fun ln(pos: Pos): Int = (fileNumbers[pos.file] ?: 0) * 1_000_000 + pos.line
 
     /** C functions made for lambdas, nested fns and fns used as values. */
     private val lambdaPrototypes = StringBuilder()
@@ -54,8 +68,10 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     }
 
     private fun shape(info: Any, pos: Pos): String =
-        shapes[info] ?: nativeNotYet("this type here (it's from the prelude or another file)", "N6", pos)
+        shapes[info] ?: throw compileError("This type was never declared", pos)
+    /** The main file's fns by name (for main()), and every top-level fn's C name. */
     private val functions = mutableMapOf<String, FnDecl>()
+    private val fnNames = java.util.IdentityHashMap<FnDecl, String>()
     private var counter = 0
 
     /** Classes and interfaces, and the C text made for them. */
@@ -72,50 +88,50 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
     private val sigToDecl by lazy { java.util.IdentityHashMap<Sig, FnDecl>().also { m -> checker.fnSigs.forEach { (d, sig) -> m[sig] = d } } }
 
     /** The C name of a top-level fn or extension function. */
-    private fun cName(fn: FnDecl) = extensionNames[fn] ?: "zf_${fn.name}"
+    private fun cName(fn: FnDecl) = fnNames[fn] ?: extensionNames[fn] ?: throw compileError("'${fn.name}' was never declared", fn.pos)
+
+    /** The prefix for a file's C names: none for the main file, m1_, m2_, ... for the others. */
+    private fun prefix(fileKey: String) = if (fileKey == "") "" else "m${fileNumbers.getValue(fileKey)}_"
 
     private fun fresh(prefix: String) = "${prefix}_${counter++}"
 
-    /** Compiles the program to the text of a C file. */
-    fun compile(program: List<Stmt>): String {
-        for (stmt in program) {
-            when (stmt) {
-                is FnDecl -> {
-                    if (stmt.receiver != null) extensionNames[stmt] = "zx_${stmt.name}_${extensionNames.size}"
-                    else functions[stmt.name] = stmt
-                }
-                is LetStmt -> {
-                    globals[stmt.name] = cType(checker.letTypes.getValue(stmt), stmt.pos)
-                    globalTypes[stmt.name] = checker.letTypes.getValue(stmt)
-                }
-                is DataDecl -> addShape("zshape_${stmt.name}", checker.dataInfo(stmt.name)!!, stmt.name, stmt.name, stmt.fields, false)
-                is EnumDecl -> {
-                    val info = checker.enumInfo(stmt.name)!!
-                    for ((v, decl) in info.variants.zip(stmt.variants)) {
-                        addShape("zshape_${stmt.name}_${v.name}", v, stmt.name, v.name, decl.fields ?: emptyList(), true)
-                    }
-                }
-                is ClassDecl -> classDecls += stmt
-                is ImportStmt -> nativeNotYet("imports", "N6", stmt.pos)
-                else -> {}
-            }
+    /**
+     * Compiles a program's files (the prelude, the imported files in the order they first run, then the
+     * main file) to the text of one C file. With [testMode], main() runs the main file's tests instead.
+     */
+    fun compile(files: List<ProgramFile>, testMode: Boolean = false): String {
+        val main = files.single { it.key == "" }
+        fileNumbers[file] = 0
+        fileNames += file
+        for (f in files) if (f.key != "") {
+            fileNumbers[f.name] = fileNames.size
+            fileNames += f.name
         }
+        for (f in files) declare(f)
 
         for (c in classDecls) for (name in checker.classInfo(c.name)!!.methods.keys) slots.getOrPut(name) { slots.size }
         val body = StringBuilder()
-        for (fn in functions.values) body.append(function(fn))
-        for (fn in extensionNames.keys) body.append(function(fn))
+        for (f in files) {
+            currentFile = f.key
+            for (fn in f.statements.filterIsInstance<FnDecl>()) body.append(function(fn))
+        }
+        currentFile = ""
         compileClasses()
-        body.append(runFunction(program))
+        for (f in files) {
+            currentFile = f.key
+            body.append(runFunction(f))
+        }
+        currentFile = ""
+        if (testMode) body.append(testFunctions(main))
 
         out.appendLine("// Generated by Zyn $ZYN_VERSION from $file. Don't edit; change the .zyn file instead.")
         out.appendLine("#include \"zyn.h\"")
         out.appendLine()
         for (lit in literals) out.appendLine("static ZynString* $lit;")
         out.append(shapeText)
-        for ((name, type) in globals) out.appendLine("static $type zg_$name;")
-        for (fn in functions.values) out.appendLine(prototype(fn) + ";")
-        for (fn in extensionNames.keys) out.appendLine(prototype(fn) + ";")
+        for (v in globals.values) out.appendLine("static ${v.storage} ${v.c};")
+        for (f in files) for (fn in f.statements.filterIsInstance<FnDecl>()) out.appendLine(prototype(fn) + ";")
+        for (f in files) if (f.key != "") out.appendLine("static void zyn_init_${fileNumbers.getValue(f.name)}(void);")
         out.append(classPrototypes)
         out.append(classTables)
         out.append(lambdaPrototypes)
@@ -123,11 +139,51 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         out.append(lambdaBodies)
         out.append(classBodies)
         out.append(body)
+        out.appendLine("static const char* const zyn_file_names[] = {${fileNames.joinToString(", ") { cString(it) }}};")
+        out.appendLine()
         out.appendLine("int main(void) {")
         out.appendLine("    zyn_file = ${cString(file)};")
-        out.appendLine("    return zyn_start(zyn_run);")
+        out.appendLine("    zyn_files = zyn_file_names;")
+        out.appendLine("    zyn_nfiles = ${fileNames.size};")
+        if (testMode) {
+            val n = main.statements.count { it is TestDecl }
+            out.appendLine("    return zyn_start_tests(zyn_test_init, $n, ${if (n == 0) "NULL" else "zyn_test_names"}, ${if (n == 0) "NULL" else "zyn_tests"}, ${cString(file)});")
+        } else {
+            out.appendLine("    return zyn_start(zyn_run);")
+        }
         out.appendLine("}")
         return out.toString()
+    }
+
+    /** Registers a file's declarations: C names for its fns and globals, shapes for its types. */
+    private fun declare(f: ProgramFile) {
+        currentFile = f.key
+        val pre = prefix(f.key)
+        val lets = fileGlobals.getOrPut(f.key) { mutableMapOf() }
+        for (stmt in f.statements) {
+            when (stmt) {
+                is FnDecl -> {
+                    if (stmt.receiver != null) extensionNames[stmt] = "zx_${stmt.name}_${extensionNames.size}"
+                    else fnNames[stmt] = "zf_$pre${stmt.name}"
+                    if (stmt.receiver == null && f.key == "") functions[stmt.name] = stmt
+                }
+                is LetStmt -> {
+                    val type = checker.letTypes.getValue(stmt)
+                    globals[stmt] = NVar("zg_$pre${stmt.name}", type, cType(type, stmt.pos))
+                    lets[stmt.name] = stmt
+                }
+                is DataDecl -> addShape("zshape_$pre${stmt.name}", checker.declInfos.getValue(stmt), stmt.name, stmt.name, stmt.fields, false)
+                is EnumDecl -> {
+                    val info = checker.declInfos.getValue(stmt) as EnumInfo
+                    for ((v, decl) in info.variants.zip(stmt.variants)) {
+                        addShape("zshape_$pre${stmt.name}_${v.name}", v, stmt.name, v.name, decl.fields ?: emptyList(), true)
+                    }
+                }
+                is ClassDecl -> classDecls += stmt
+                else -> {}
+            }
+        }
+        currentFile = ""
     }
 
     // ---- Types -------------------------------------------------------------
@@ -220,13 +276,13 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             if (ret == "void") sb.appendLine("    $value;") else sb.appendLine("    return ${gen.adaptPublic(value, gen.wantedPublic(expr), ret)};")
         } else {
             gen.statements(fn.body.statements, sb, "    ")
-            if (ret != "void") sb.appendLine("    zyn_error(\"Runtime error\", \"'${fn.name}' reached its end without returning a value\", ${fn.pos.line});")
+            if (ret != "void") sb.appendLine("    zyn_error(\"Runtime error\", \"'${fn.name}' reached its end without returning a value\", ${ln(fn.pos)});")
         }
         sb.appendLine("}")
 
         val args = (listOfNotNull(sig.receiver?.let { "pr" }) + sig.params.indices.map { "p$it" }).joinToString(", ")
         sb.appendLine(prototype(fn) + " {")
-        sb.appendLine("    zyn_enter(${fn.pos.line});")
+        sb.appendLine("    zyn_enter(${ln(fn.pos)});")
         if (ret == "void") {
             sb.appendLine("    ${cName(fn)}_body($args);")
             sb.appendLine("    zyn_depth--;")
@@ -240,15 +296,59 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         return sb.toString()
     }
 
-    private fun runFunction(program: List<Stmt>): String {
+    /** Calls the init function of each file [fileKey] imports, in order (each runs once). */
+    private fun initImports(fileKey: String, sb: StringBuilder) {
+        for (f in checker.importsOf[fileKey] ?: emptyList()) sb.appendLine("    zyn_init_${fileNumbers.getValue(f)}();")
+    }
+
+    /**
+     * The main file's zyn_run(): its imports, its top-level code, then main() if there is one.
+     * An imported file's zyn_init_N() runs its imports and its top-level code the first time it's called.
+     */
+    private fun runFunction(f: ProgramFile): String {
         val sb = StringBuilder()
-        sb.appendLine("static void zyn_run(void) {")
-        val code = program.filter { it !is FnDecl && it !is TestDecl && it !is ClassDecl }
+        val isMain = f.key == ""
+        if (isMain) {
+            sb.appendLine("static void zyn_run(void) {")
+        } else {
+            sb.appendLine("static void zyn_init_${fileNumbers.getValue(f.name)}(void) {")
+            sb.appendLine("    static bool started = false;")
+            sb.appendLine("    if (started) return;")
+            sb.appendLine("    started = true;")
+        }
+        if (isMain) mainProblem(f.statements)?.let { (message, pos) ->
+            sb.appendLine("    zyn_error(\"Runtime error\", ${cString(message)}, ${ln(pos)});")
+        }
+        initImports(f.key, sb)
+        val code = f.statements.filter { it !is FnDecl && it !is TestDecl && it !is ClassDecl && it !is ImportStmt }
         val gen = Gen("zyn_run", topLevel = true, cellNames = FreeVars.capturedInside(code))
         gen.statements(code, sb, "    ")
-        if ("main" in functions) sb.appendLine("    zf_main();")
+        if (isMain && "main" in functions) sb.appendLine("    zf_main();")
         sb.appendLine("}")
         sb.appendLine()
+        return sb.toString()
+    }
+
+    /** For `zyn test`: zyn_test_init() runs the imports and the top-level let/vars, then each test is a function. */
+    private fun testFunctions(main: ProgramFile): String {
+        val sb = StringBuilder()
+        sb.appendLine("static void zyn_test_init(void) {")
+        initImports("", sb)
+        val lets = main.statements.filterIsInstance<LetStmt>()
+        Gen("zyn_test_init", topLevel = true, cellNames = FreeVars.capturedInside(lets)).statements(lets, sb, "    ")
+        sb.appendLine("}")
+        sb.appendLine()
+        val tests = main.statements.filterIsInstance<TestDecl>()
+        for ((i, t) in tests.withIndex()) {
+            sb.appendLine("static void zyn_test_$i(void) {")
+            Gen("test", cellNames = FreeVars.capturedInside(t.body.statements)).statements(t.body.statements, sb, "    ")
+            sb.appendLine("}")
+            sb.appendLine()
+        }
+        if (tests.isNotEmpty()) {
+            sb.appendLine("static const char* const zyn_test_names[] = {${tests.joinToString(", ") { cString(it.name) }}};")
+            sb.appendLine("static void (*const zyn_tests[])(void) = {${tests.indices.joinToString(", ") { "zyn_test_$it" }}};")
+        }
         return sb.toString()
     }
 
@@ -341,7 +441,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         } else {
             gen.statements(decl.body.statements, sb, "    ")
             if (isUnit) sb.appendLine("    return zyn_v_unit();")
-            else sb.appendLine("    zyn_error(\"Runtime error\", \"'${decl.name}' reached its end without returning a value\", ${decl.pos.line});")
+            else sb.appendLine("    zyn_error(\"Runtime error\", \"'${decl.name}' reached its end without returning a value\", ${ln(decl.pos)});")
         }
         sb.appendLine("}")
         sb.appendLine()
@@ -420,19 +520,19 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
 
     /** Writes the C code of one function body. */
     /** A fn used as a value: a small C function that unboxes the arguments and calls it. */
-    private fun fnRef(fn: FnDecl): String = fnRefs.getOrPut(fn.name) {
+    private fun fnRef(fn: FnDecl): String = fnRefs.getOrPut(cName(fn)) {
         val sig = checker.fnSigs.getValue(fn)
-        val name = "zfref_${fn.name}"
+        val name = "zfref_${cName(fn)}"
         val args = sig.params.mapIndexed { i, p -> adaptStatic("args[$i]", "ZynVal", cType(p.type, fn.pos)) }.joinToString(", ")
         val ret = cReturn(sig.ret, fn.pos)
         lambdaPrototypes.appendLine("static ZynVal $name(ZynFn* self, ZynVal* args);")
         lambdaBodies.appendLine("static ZynVal $name(ZynFn* self, ZynVal* args) {")
         lambdaBodies.appendLine("    (void)self; (void)args;")
         if (ret == "void") {
-            lambdaBodies.appendLine("    zf_${fn.name}($args);")
+            lambdaBodies.appendLine("    ${cName(fn)}($args);")
             lambdaBodies.appendLine("    return zyn_v_unit();")
         } else {
-            lambdaBodies.appendLine("    return ${adaptStatic("zf_${fn.name}($args)", ret, "ZynVal")};")
+            lambdaBodies.appendLine("    return ${adaptStatic("${cName(fn)}($args)", ret, "ZynVal")};")
         }
         lambdaBodies.appendLine("}")
         lambdaBodies.appendLine()
@@ -453,6 +553,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         val cellNames: Set<String> = emptySet(),
         val boxedReturn: Boolean = false,
         val unitReturn: Boolean = false,
+        val fileKey: String = currentFile,
     ) {
         private val scopes = ArrayDeque<MutableMap<String, NVar>>().apply { addLast(mutableMapOf()) }
         private val loops = ArrayDeque<NativeLoop>()
@@ -505,7 +606,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
 
         private fun lookupTyped(name: String): NVar? {
             for (s in scopes.reversed()) s[name]?.let { return it }
-            globals[name]?.let { return NVar("zg_$name", globalTypes.getValue(name), it) }
+            fileGlobals[fileKey]?.get(name)?.let { return globals.getValue(it) }
             return null
         }
 
@@ -550,7 +651,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                     val type = cType(checker.letTypes.getValue(s), s.pos)
                     val value = adapt(valueOf(s.value), valueCType(s.value), type)
                     if (topLevel && scopes.size == 1) {
-                        sb.appendLine("${indent}zg_${s.name} = $value;")
+                        sb.appendLine("$indent${globals.getValue(s).c} = $value;")
                     } else if (s.mutable && s.name in cellNames) {
                         // A var that a lambda captures lives in a cell, shared with the lambda
                         val cell = fresh("zl_${s.name}")
@@ -617,7 +718,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             val value = if (s.op.type == EQ) {
                 boxed(s.value)
             } else {
-                val current = if (isMap) "zyn_map_get_existing($obj, $key, ${s.pos.line})" else "zyn_list_get($obj, $key, ${s.pos.line})"
+                val current = if (isMap) "zyn_map_get_existing($obj, $key, ${ln(s.pos)})" else "zyn_list_get($obj, $key, ${ln(s.pos)})"
                 val op = when (s.op.type) {
                     PLUS_EQ -> PLUS; MINUS_EQ -> MINUS; STAR_EQ -> STAR; SLASH_EQ -> SLASH
                     else -> PERCENT
@@ -625,7 +726,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 val elemC = cType(elemType, s.pos)
                 adapt(arithmetic(op, adapt(current, "ZynVal", elemC), elemType, expr(s.value), typeOf(s.value), elemType, s.pos), elemC, "ZynVal")
             }
-            sb.appendLine(if (isMap) "$indent    zyn_map_put($obj, $key, $value);" else "$indent    zyn_list_set($obj, $key, $value, ${s.pos.line});")
+            sb.appendLine(if (isMap) "$indent    zyn_map_put($obj, $key, $value);" else "$indent    zyn_list_set($obj, $key, $value, ${ln(s.pos)});")
             sb.appendLine("$indent}")
         }
 
@@ -655,7 +756,8 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             checker.implicitThis[s]?.let { t -> return assignProperty(s, t, (s.target as Variable).name, adapt(thisCode(s.pos).first, thisCode(s.pos).second, "ZynVal"), sb, indent) }
             if (s.target is Get) return assignProperty(s, typeOf(s.target.obj), s.target.name, boxed(s.target.obj), sb, indent)
             val target = s.target as? Variable ?: nativeNotYet("this assignment", "a later milestone", s.pos)
-            val v = lookupTyped(target.name) ?: throw compileError("Unknown variable '${target.name}'", target.pos)
+            val v = (checker.topRefs[s] as? LetStmt)?.let { globals.getValue(it) } ?: lookupTyped(target.name)
+                ?: throw compileError("Unknown variable '${target.name}'", target.pos)
             val cName = v.c
             val varType = v.type
             if (s.op.type == EQ) {
@@ -686,7 +788,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             sb.appendLine("$indent{")
             sb.appendLine("$indent    ZynIter $it;")
             if (iterType.name == "String") sb.appendLine("$indent    zyn_iter_init_str(&$it, ${expr(s.iterable)});")
-            else sb.appendLine("$indent    zyn_iter_init(&$it, ${expr(s.iterable)}, ${s.pos.line});")
+            else sb.appendLine("$indent    zyn_iter_init(&$it, ${expr(s.iterable)}, ${ln(s.pos)});")
             sb.appendLine("$indent    ZynVal $k, $v;")
             sb.appendLine("$indent    int64_t $index = -1;")
             sb.appendLine("$indent    while (zyn_iter_next(&$it, &$k, &$v)) {")
@@ -717,7 +819,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             val counter = fresh("i")
             val end = fresh("end")
             val loop = NativeLoop(fresh("cont"), fresh("brk"))
-            val endValue = if (range.inclusive) expr(range.end) else "zyn_sub(${expr(range.end)}, 1, ${range.pos.line})"
+            val endValue = if (range.inclusive) expr(range.end) else "zyn_sub(${expr(range.end)}, 1, ${ln(range.pos)})"
             sb.appendLine("$indent{")
             sb.appendLine("$indent    int64_t $counter = ${expr(range.start)};")
             sb.appendLine("$indent    int64_t $end = $endValue;")
@@ -759,17 +861,25 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             return raw2(e)
         }
 
+        /** A top-level let/var or fn, from this file or another. */
+        private fun top(decl: Any, name: String): Pair<String, String> = when (decl) {
+            is LetStmt -> globals.getValue(decl).let { it.c to it.storage }
+            else -> "zyn_closure(${fnRef(decl as FnDecl)}, ${cString(name)}, 0, NULL)" to "ZynVal"
+        }
+
         private fun raw2(e: Expr): Pair<String, String> = when (e) {
             is Variable -> {
                 val v = lookupTyped(e.name)
+                val topDecl = checker.topRefs[e]
                 when {
+                    topDecl != null -> top(topDecl, e.name)
                     v != null -> v.c to v.storage
-                    e.name in functions -> "zyn_closure(${fnRef(functions.getValue(e.name))}, ${cString(e.name)}, 0, NULL)" to "ZynVal"
                     e.name == "PI" -> floatLiteral(Math.PI) to "double"
                     else -> throw compileError("Unknown variable '${e.name}'", e.pos)
                 }
             }
             is NullLit -> "ZYN_NULLV" to "ZynVal"
+            is TryExpr -> tryValue(e)
             is Index -> index(e)
             is Get -> get(e)
             is Call -> call(e)
@@ -797,7 +907,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 "({ ZynBuilder $sb; zyn_sb_init(&$sb); $parts zyn_sb_done(&$sb); })"
             }
             is Unary -> when (e.op.type) {
-                MINUS -> if (norm(typeOf(e.operand)) == Types.INT) "zyn_neg(${expr(e.operand)}, ${e.pos.line})" else "(-(${expr(e.operand)}))"
+                MINUS -> if (norm(typeOf(e.operand)) == Types.INT) "zyn_neg(${expr(e.operand)}, ${ln(e.pos)})" else "(-(${expr(e.operand)}))"
                 else -> "(!(${expr(e.operand)}))"
             }
             is Binary -> binary(e)
@@ -806,7 +916,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 "zyn_list_lit(${e.items.size}, (ZynVal[]){${e.items.joinToString(", ") { boxed(it) }}})"
             is MapLit -> if (e.entries.isEmpty()) "zyn_map_lit(0, NULL)" else
                 "zyn_map_lit(${e.entries.size}, (ZynVal[]){${e.entries.joinToString(", ") { "${boxed(it.first)}, ${boxed(it.second)}" }}})"
-            is RangeExpr -> ordered(e.start, e.end) { a, b -> "zyn_range($a, $b, ${e.inclusive}, ${e.pos.line})" }
+            is RangeExpr -> ordered(e.start, e.end) { a, b -> "zyn_range($a, $b, ${e.inclusive}, ${ln(e.pos)})" }
             is Lambda -> {
                 val type = norm(typeOf(e)) as FnType
                 val names = e.params?.map { it.name } ?: if (type.params.size == 1) listOf("it") else emptyList()
@@ -837,17 +947,26 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         private fun index(e: Index): Pair<String, String> {
             val objType = norm(typeOf(e.obj)) as SimpleType
             return when (objType.name) {
-                "String" -> ordered(e.obj, e.index) { s, i -> "zyn_char_at($s, $i, ${e.pos.line})" } to "uint32_t"
+                "String" -> ordered(e.obj, e.index) { s, i -> "zyn_char_at($s, $i, ${ln(e.pos)})" } to "uint32_t"
                 "Map", "MutableMap" -> {
                     val m = fresh("m")
                     "({ ZynVal $m = ${expr(e.obj)}; zyn_map_get($m, ${boxed(e.index)}); })" to "ZynVal"
                 }
-                else -> ordered(e.obj, e.index) { l, i -> "zyn_list_get($l, $i, ${e.pos.line})" } to "ZynVal"
+                else -> ordered(e.obj, e.index) { l, i -> "zyn_list_get($l, $i, ${ln(e.pos)})" } to "ZynVal"
             }
+        }
+
+        /** try value: an Err is returned from the fn right away; an Ok gives its value. */
+        private fun tryValue(e: TryExpr): Pair<String, String> {
+            val err = checker.enumInfo((norm(typeOf(e.value)) as SimpleType).name)!!.variants.first { it.name == "Err" }
+            val r = fresh("res")
+            val ret = if (boxedReturn) r else adapt(r, "ZynVal", returnCType)
+            return "({ ZynVal $r = ${boxed(e.value)}; if (zyn_has_shape($r, &${shape(err, e.pos)})) return $ret; zyn_field($r, 0); })" to "ZynVal"
         }
 
         /** obj.name, or obj?.name: null when obj is null. */
         private fun get(e: Get): Pair<String, String> {
+            checker.topRefs[e]?.let { return top(it, e.name) } // geometry.origin
             if (e.name == "entries" && e.obj is Variable) {
                 checker.enumInfo((e.obj as Variable).name)?.let { info ->
                     val units = info.variants.filter { it.fields == null }.map { "zyn_record(&${shape(it, e.pos)}, NULL)" }
@@ -930,7 +1049,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             if (lt is SimpleType && lt.name in setOf("List", "MutableList")) return "zyn_concat_lists($l, $r)"
             if (norm(result) == Types.INT) {
                 val fn = mapOf(PLUS to "zyn_add", MINUS to "zyn_sub", STAR to "zyn_mul", SLASH to "zyn_div", PERCENT to "zyn_rem").getValue(op)
-                return "$fn($l, $r, ${pos.line})"
+                return "$fn($l, $r, ${ln(pos)})"
             }
             val a = "((double)($l))"
             val b = "((double)($r))"
@@ -1014,7 +1133,12 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 return constructorCall(e, target) to "ZynVal"
             }
             checker.methodTargets[e]?.let { m -> return methodCall(e, m) }
-            checker.callSigs[e]?.let { sig -> sigToDecl[sig]?.takeIf { it.receiver != null }?.let { return extensionCall(e, it) } }
+            checker.callSigs[e]?.let { sig ->
+                val decl = sigToDecl[sig]
+                if (decl != null && decl.receiver != null) return extensionCall(e, decl)
+                // A top-level fn, maybe from another file: distance(a, b), geometry.distance(a, b)
+                if (decl != null && checker.topFile.containsKey(decl)) return topCall(e, decl)
+            }
             val callee0 = e.callee
             if (callee0 is Get && callee0.name == "copy") {
                 val t = norm(nonNull(typeOf(callee0.obj)))
@@ -1023,12 +1147,13 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             val sig = checker.callSigs[e]
             val callee = e.callee
             val isPrint = callee is Variable && callee.name.let { it == "print" || it == "println" } &&
-                lookupTyped(callee.name) == null && callee.name !in functions
+                lookupTyped(callee.name) == null && checker.topRefs[callee] == null
             if (sig != null && sig in checker.builtinSigSet && !isPrint) return builtinCall(e, sig)
             if (callee is Variable) {
                 val v = lookupTyped(callee.name)
                 if (v?.nested != null) return nestedCall(e, v)
                 if (v != null) return callValue(adapt(v.c, v.storage, "ZynVal"), e.args, e.pos)
+                if (checker.topRefs[callee] is LetStmt) return callValue(boxed(callee), e.args, e.pos)
                 return userCall(e)
             }
             if (callee is Get) nativeNotYet("calling methods", "N5", e.pos)
@@ -1045,13 +1170,13 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             val receiver = when {
                 callee is Get && callee.obj is SuperExpr -> {
                     val (setup, args) = orderedArgs(names, e.args, e.named, m.decl.params.map { it.default }, e.pos)
-                    return "({ ${setup}zyn_invoke(${methodFn(m)}, ${adapt(thisCode(e.pos).first, thisCode(e.pos).second, "ZynVal")}, $args, ${e.pos.line}); })" to "ZynVal"
+                    return "({ ${setup}zyn_invoke(${methodFn(m)}, ${adapt(thisCode(e.pos).first, thisCode(e.pos).second, "ZynVal")}, $args, ${ln(e.pos)}); })" to "ZynVal"
                 }
                 callee is Get -> boxed(callee.obj)
                 else -> adapt(thisCode(e.pos).first, thisCode(e.pos).second, "ZynVal")
             }
             val (setup, args) = orderedArgs(names, e.args, e.named, m.decl.params.map { it.default }, e.pos)
-            val call = "zyn_method($r, ${slots.getValue(m.decl.name)}, $args, ${e.pos.line})"
+            val call = "zyn_method($r, ${slots.getValue(m.decl.name)}, $args, ${ln(e.pos)})"
             if (!safe) return "({ ZynVal $r = $receiver; $setup$call; })" to "ZynVal"
             return "({ ZynVal $r = $receiver; zyn_is_null($r) ? ZYN_NULLV : ({ $setup$call; }); })" to "ZynVal"
         }
@@ -1062,7 +1187,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             val sig = checker.fnSigs.getValue(decl) // the declared types: generic ones are ZynVals
             val recvC = cType(sig.receiver!!, e.pos)
             val ret = cReturn(sig.ret, e.pos)
-            val fn = extensionNames[decl] ?: nativeNotYet("this extension function (it's from the prelude or another file)", "N6", e.pos)
+            val fn = extensionNames[decl] ?: throw compileError("'${decl.name}' was never declared", e.pos)
             val safe = callee is Get && callee.safe
             val r = fresh("recv")
             var args = e.args
@@ -1097,7 +1222,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             val setup = StringBuilder("ZynVal $f = $fn; ")
             val temps = args.map { a -> fresh("a").also { setup.append("ZynVal $it = ${boxed(a)}; ") } }
             val argArray = if (temps.isEmpty()) "NULL" else "(ZynVal[]){${temps.joinToString(", ")}}"
-            return "({ ${setup}zyn_call($f, $argArray, ${pos.line}); })" to "ZynVal"
+            return "({ ${setup}zyn_call($f, $argArray, ${ln(pos)}); })" to "ZynVal"
         }
 
         /** A call to a fn declared inside another: named and default arguments are sorted out here. */
@@ -1113,7 +1238,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             for ((n, a) in e.named) bind(sig.params.indexOfFirst { it.name == n }, a)
             val args = sig.params.indices.map { i -> temps[i] ?: boxed(fn.params[i].default!!) }
             val argArray = if (args.isEmpty()) "NULL" else "(ZynVal[]){${args.joinToString(", ")}}"
-            return "({ ${setup}zyn_call(${v.c}, $argArray, ${e.pos.line}); })" to "ZynVal"
+            return "({ ${setup}zyn_call(${v.c}, $argArray, ${ln(e.pos)}); })" to "ZynVal"
         }
 
         /**
@@ -1153,7 +1278,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             if (decl != null && !decl.expressionBody) {
                 gen.statements(body.statements, sb, "    ")
                 if (isUnit) sb.appendLine("    return zyn_v_unit();")
-                else sb.appendLine("    zyn_error(\"Runtime error\", \"'${decl.name}' reached its end without returning a value\", ${decl.pos.line});")
+                else sb.appendLine("    zyn_error(\"Runtime error\", \"'${decl.name}' reached its end without returning a value\", ${ln(decl.pos)});")
             } else if (isUnit) {
                 gen.statements(body.statements, sb, "    ")
                 sb.appendLine("    return zyn_v_unit();")
@@ -1240,7 +1365,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                     sb.append(" goto $done; } $next: ; ")
                 }
             }
-            sb.append("zyn_error(\"Runtime error\", \"No branch of 'match' matched\", ${e.pos.line}); $done: ; ")
+            sb.append("zyn_error(\"Runtime error\", \"No branch of 'match' matched\", ${ln(e.pos)}); $done: ; ")
             if (resultC != "void") sb.append("$result; ")
             sb.append("})")
             return sb.toString()
@@ -1265,7 +1390,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                     sb.append("if (!zyn_eq($boxedSubj, ${constant(p.value)})) goto $fail; ")
                 }
                 is RangePattern ->
-                    sb.append("if (!zyn_in_range($boxedSubj, ${constant(p.start)}, ${constant(p.end)}, ${p.inclusive}, ${p.pos.line})) goto $fail; ")
+                    sb.append("if (!zyn_in_range($boxedSubj, ${constant(p.start)}, ${constant(p.end)}, ${p.inclusive}, ${ln(p.pos)})) goto $fail; ")
                 is NamePattern -> if (!p.name[0].isUpperCase()) {
                     val t = checker.patternTypes.getValue(p)
                     val c = cType(t, p.pos)
@@ -1344,7 +1469,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 values += slots.map { it!! }
             }
             val receiverArg = if (receiverExpr == null) emptyList() else listOf(if (safe) adapt(r, "ZynVal", receiverC!!) else r)
-            val callText = "${builtinName(sig)}(${(receiverArg + values + e.pos.line.toString()).joinToString(", ")})"
+            val callText = "${builtinName(sig)}(${(receiverArg + values + ln(e.pos).toString()).joinToString(", ")})"
             if (!safe) return "({ $setup$callText; })" to ret
             val result = if (ret == "void") "({ $callText; ZYN_NULLV; })" else adapt(callText, ret, "ZynVal")
             return "({ $setup zyn_is_null($r) ? ZYN_NULLV : $result; })" to "ZynVal"
@@ -1354,14 +1479,15 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             val callee = e.callee as? Variable ?: nativeNotYet("calling methods and function values", "N5", e.pos)
             val name = callee.name
             if (lookup(name) != null) nativeNotYet("calling function values", "N3", e.pos)
-            val fn = functions[name]
-            if (fn == null) {
-                if (name == "println" || name == "print") {
-                    if (e.args.isEmpty()) return "zyn_println_empty()" to "void"
-                    return "zyn_$name(${toStr(e.args[0])})" to "void"
-                }
-                nativeNotYet("the built-in function '$name'", "N2", e.pos)
+            if (name == "println" || name == "print") {
+                if (e.args.isEmpty()) return "zyn_println_empty()" to "void"
+                return "zyn_$name(${toStr(e.args[0])})" to "void"
             }
+            nativeNotYet("the built-in function '$name'", "N2", e.pos)
+        }
+
+        /** A call to a top-level fn: arguments run in the order written, then go to their parameters. */
+        private fun topCall(e: Call, fn: FnDecl): Pair<String, String> {
             val sig = checker.fnSigs.getValue(fn)
 
             // Arguments run in the order they're written, then go to their parameters.
@@ -1378,7 +1504,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
             val args = sig.params.indices.joinToString(", ") { i ->
                 temps[i] ?: fn.params[i].default!!.let { d -> adapt(valueOf(d), valueCType(d), cType(sig.params[i].type, d.pos)) }
             }
-            val callText = "zf_$name($args)"
+            val callText = "${cName(fn)}($args)"
             val ret = cReturn(sig.ret, e.pos)
             return (if (setup.isEmpty()) callText else "({ $setup$callText; })") to ret
         }

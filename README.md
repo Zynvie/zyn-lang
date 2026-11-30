@@ -66,12 +66,16 @@ build/install/zyn/bin/zyn build --native --target windows examples/m1-calculator
 Native builds need [Zig](https://ziglang.org), which compiles the generated C code. The easiest way to get it
 is `pip install ziglang`.
 
-The compilers are being built in steps (see Part 2 of [DESIGN.md](DESIGN.md)). They handle numbers, strings,
-variables, `if`, loops, functions, lists, maps, ranges, `null`, lambdas, closures, the standard library,
-`data` types, enums, `match`, classes, interfaces, inheritance, extension functions and generics so far; for
-anything else (like imports or `try`) they say which step adds it.
+`zyn run --jvm` and `zyn run --native` compile and run in one step, and `zyn test --jvm` / `zyn test --native`
+run a program's tests compiled.
 
-Run Zyn's own tests with `./gradlew test`.
+Both compilers handle the whole language: every program in Zyn's test suite prints the same with the
+interpreter, the JVM compiler and the native compiler (the tests check this). Still to come: a garbage
+collector for native programs, Java libraries from Zyn, and Zyn downloading Zig by itself (see Part 2 of
+[DESIGN.md](DESIGN.md)).
+
+Run Zyn's own tests with `./gradlew test`. They run every test program on all three backends;
+`ZYN_TEST_NATIVE=0` skips the native one, `ZYN_TEST_COMPILERS=0` skips both compilers.
 
 ## Project layout
 

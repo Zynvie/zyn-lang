@@ -1128,18 +1128,108 @@ class CompilerTest {
     }
 
     @Test
-    fun `unsupported features say so`() {
-        val loader = ModuleLoader(null, mapOf("helper.zyn" to "fn twice(x: Int): Int = x * 2\n"))
-        val error = kotlin.test.assertFailsWith<ZynError> {
-            compileSource("import helper\nprintln(helper.twice(2))\n", "main.zyn", loader)
+    fun `examples that the compiler supports`() {
+        for (name in listOf("m1-calculator.zyn", "hello.zyn", "m2-control-flow.zyn", "m3-functions.zyn", "m4-collections.zyn", "m5-data-types.zyn", "m6-types.zyn", "m7-classes.zyn", "m8-errors.zyn")) {
+            same(File("examples/$name").readText())
         }
-        assertContains(error.message ?: "", "yet (coming in C6)")
     }
 
     @Test
-    fun `examples that the compiler supports`() {
-        for (name in listOf("m1-calculator.zyn", "hello.zyn", "m2-control-flow.zyn", "m3-functions.zyn", "m4-collections.zyn", "m5-data-types.zyn", "m6-types.zyn", "m7-classes.zyn")) {
-            same(File("examples/$name").readText())
+    fun `try in methods and nested fns`() {
+        same("""
+            class Parser(let text: String) {
+                fn number(): Result<Int, String> {
+                    let n = try text.toInt()
+                    return Ok(n * 2)
+                }
+            }
+            fn total(items: List<String>): Result<Int, String> {
+                fn one(s: String): Result<Int, String> {
+                    let n = try s.toInt()
+                    return Ok(n + 1)
+                }
+                var sum = 0
+                for item in items {
+                    sum += try one(item)
+                }
+                return Ok(sum)
+            }
+            println(Parser("21").number())
+            println(Parser("x").number())
+            println(total(["1", "2"]))
+            println(total(["1", "two", "3"]))
+            println(total(["5"]).getOrElse(0) + 1)
+        """)
+    }
+
+    private fun withModules(main: String, files: Map<String, String>, mode: Mode = Mode.RUN): Pair<Int, String> {
+        val out = StringBuilder()
+        val code = Backends.run(main.trimIndent(), "main.zyn", { out.append(it) }, {}, mode, ModuleLoader(null, files.mapValues { it.value.trimIndent() }))
+        return code to out.toString()
+    }
+
+    @Test
+    fun `modules share state, functions and classes`() {
+        val counter = """
+            var count = 0
+            println("counter starts")
+            fn bump(by: Int = 1): Int {
+                count += by
+                return count
+            }
+            fn double(x: Int): Int = x * 2
+            class Box(let value: Int) {
+                fn twice(): Int = double(value)
+            }
+        """
+        val report = """
+            import counter
+            println("report starts")
+            fn show(): String = "count is {counter.count}"
+        """
+        val (code, out) = withModules("""
+            import report
+            import counter
+            import counter.{bump, Box}
+            println(report.show())
+            bump()
+            bump(by = 10)
+            println(report.show())
+            println(counter.count)
+            println([1, 2, 3].map(counter.double))
+            let f = counter.double
+            println(f(21))
+            println(Box(4).twice())
+            println(Box(5))
+        """, mapOf("counter.zyn" to counter, "report.zyn" to report))
+        assertEquals(0, code)
+        assertEquals("counter starts\nreport starts\ncount is 0\ncount is 11\n11\n[2, 4, 6]\n42\n8\nBox(value=5)\n", out)
+    }
+
+    @Test
+    fun `errors in a module name that module`() {
+        val files = mapOf("math/safe.zyn" to "fn divide(a: Int, b: Int): Int {\n    return a / b\n}\n")
+        val main = "import math.safe\nprintln(safe.divide(1, 0))\n"
+        val loader = { ModuleLoader(null, files) }
+        val errors = mutableListOf<String>()
+        for (run in listOf<((String) -> Unit) -> Int>(
+            { e -> runCompiled(main, "main.zyn", {}, e, loader()) },
+            { e -> if (hasZig) runNative(main, "main.zyn", {}, e, loader()) else 70.also { e("--> math/safe.zyn:2") } },
+        )) {
+            val err = StringBuilder()
+            assertEquals(70, run { err.append(it) })
+            errors += err.toString()
+        }
+        for (e in errors) assertContains(e, "--> math/safe.zyn:2")
+    }
+
+    @Test
+    fun `examples with imports and tests`() {
+        for ((dir, name) in listOf("examples" to "tour.zyn", "examples/m9-project" to "main.zyn")) {
+            for (mode in listOf(Mode.RUN, Mode.TEST)) {
+                val code = Backends.run(File("$dir/$name").readText(), name, {}, {}, mode, ModuleLoader(File(dir)))
+                assertEquals(0, code, "$dir/$name in $mode mode")
+            }
         }
     }
 

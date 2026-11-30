@@ -67,28 +67,39 @@ object NativeBuild {
     fun isWindows(target: String?) = target != null && (target == "windows" || "windows" in target)
 }
 
-/** Compiles a checked program to C. */
-fun compileToC(source: String, file: String, loader: ModuleLoader = ModuleLoader(null)): Pair<String?, CompileResult> {
+/** Compiles a program (and the files it imports) to C. With [testMode], the executable runs the tests. */
+fun compileToC(source: String, file: String, loader: ModuleLoader = ModuleLoader(null), testMode: Boolean = false): Pair<String?, CompileResult> {
     val program = Parser(Lexer(source, file = file).tokenize()).parseProgram()
+    val prelude = preludeProgram()
     val checker = Checker(loader)
-    val errors = checker.check(program, preludeProgram())
+    val errors = checker.check(program, prelude)
     if (errors.isNotEmpty()) return null to CompileResult(null, errors, checker.warnings)
-    return NativeCompiler(checker, file).compile(program) to CompileResult(null, emptyList(), checker.warnings)
+    checkCompilable(checker)
+    val c = NativeCompiler(checker, file).compile(programFiles(checker, program, prelude, file), testMode)
+    return c to CompileResult(null, emptyList(), checker.warnings)
 }
 
 /**
  * Compiles a program to a native executable in a temporary folder, runs it and captures its output.
  * Used to test the native compiler against the interpreter. Returns the exit code (65 for errors before running).
  */
-fun runNative(source: String, file: String, output: (String) -> Unit, errors: (String) -> Unit): Int {
+fun runNative(
+    source: String,
+    file: String,
+    output: (String) -> Unit,
+    errors: (String) -> Unit,
+    loader: ModuleLoader = ModuleLoader(null),
+    mode: Mode = Mode.RUN,
+): Int {
+    val sources = { mapOf(file to source) + loader.sources }
     val (c, result) = try {
-        compileToC(source, file)
+        compileToC(source, file, loader, mode == Mode.TEST)
     } catch (e: ZynError) {
-        errors(formatError(e, source, file))
+        errors(formatError(e, sources(), file))
         return 65
     }
     if (c == null) {
-        errors(result.typeErrors.joinToString("\n\n") { formatError(it, source, file) })
+        errors(result.typeErrors.joinToString("\n\n") { formatError(it, sources(), file) })
         return 65
     }
     val dir = kotlin.io.path.createTempDirectory("zyn-native").toFile()

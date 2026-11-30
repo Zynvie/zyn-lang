@@ -103,6 +103,8 @@ Usage:
   zyn run <file.zyn>     Run a Zyn program
   zyn <file.zyn>         Same as 'zyn run'
   zyn test <file.zyn>    Run the program's test blocks
+      --jvm                  (run and test) Compile to JVM bytecode first, instead of interpreting
+      --native               (run and test) Compile to a native executable first (needs Zig)
   zyn repl               Type Zyn code and see results right away
   zyn build <file.zyn>   Compile to a jar that 'java -jar' runs
       -o <file>              Where to write the result (default: next to the .zyn file)
@@ -120,11 +122,11 @@ fun main(args: Array<String>) {
     val code = when {
         args.isEmpty() || args[0] in setOf("-h", "--help", "help") -> { println(USAGE); 0 }
         args[0] in setOf("-v", "--version") -> { println("zyn $ZYN_VERSION"); 0 }
-        args[0] == "run" && args.size == 2 -> runFile(args[1], Mode.RUN)
-        args[0] == "test" && args.size == 2 -> runFile(args[1], Mode.TEST)
+        args[0] == "run" && args.size >= 2 -> runFile(args.drop(1), Mode.RUN)
+        args[0] == "test" && args.size >= 2 -> runFile(args.drop(1), Mode.TEST)
         args[0] == "repl" && args.size == 1 -> runRepl()
         args[0] == "build" && args.size >= 2 -> build(args.drop(1))
-        args.size == 1 && args[0].endsWith(".zyn") -> runFile(args[0], Mode.RUN)
+        args.size == 1 && args[0].endsWith(".zyn") -> runFile(args.toList(), Mode.RUN)
         else -> { System.err.println(USAGE); 64 }
     }
     System.out.flush()
@@ -219,12 +221,43 @@ private fun runRepl(): Int {
     return 0
 }
 
-private fun runFile(path: String, mode: Mode): Int {
-    val file = File(path)
+/** zyn run / zyn test, with the interpreter, or compiled with --jvm or --native. */
+private fun runFile(args: List<String>, mode: Mode): Int {
+    var path: String? = null
+    var backend = "interpreter"
+    for (a in args) {
+        when {
+            a == "--jvm" || a == "--native" -> backend = a.removePrefix("--")
+            path == null && a.endsWith(".zyn") -> path = a
+            else -> return usageError("Unexpected '$a'")
+        }
+    }
+    val file = File(path ?: return usageError("Name the .zyn file to ${if (mode == Mode.TEST) "test" else "run"}"))
     if (!file.isFile) {
         System.err.println("Error: file not found: $path")
         return 66
     }
     val loader = ModuleLoader(file.absoluteFile.parentFile)
-    return Zyn.run(file.readText(Charsets.UTF_8), file.name, mode = mode, loader = loader)
+    val source = file.readText(Charsets.UTF_8)
+    // Compiled programs know only the line of an error: show that line of code, like the interpreter does
+    val sources = { mapOf(file.name to source) + loader.sources }
+    val out: (String) -> Unit = { print(withCodeLines(it, sources())); System.out.flush() }
+    val err: (String) -> Unit = { System.err.println(withCodeLines(it, sources()).trimEnd('\n')) }
+    return when (backend) {
+        "jvm" -> runCompiled(source, file.name, out, err, loader, mode)
+        "native" -> runNative(source, file.name, out, err, loader, mode)
+        else -> Zyn.run(source, file.name, mode = mode, loader = loader)
+    }
+}
+
+/** After each "  --> file.zyn:12" line in [text], adds that line of code. */
+fun withCodeLines(text: String, sources: Map<String, String>): String {
+    val location = Regex("""^(\s*)--> (.+\.zyn):(\d+)$""")
+    return text.split('\n').joinToString("\n") { line ->
+        val m = location.matchEntire(line) ?: return@joinToString line
+        val (indent, file, n) = m.destructured
+        val code = sources[file]?.lines()?.getOrNull(n.toInt() - 1) ?: return@joinToString line
+        val gutter = " ".repeat(n.length)
+        "$line\n$indent$gutter |\n$indent$n | $code"
+    }
 }

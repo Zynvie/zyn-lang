@@ -10,7 +10,7 @@ class DiagnosticsTest {
     private fun run(source: String): Result {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Zyn.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
+        val code = Backends.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
         return Result(code, out.toString(), err.toString())
     }
 

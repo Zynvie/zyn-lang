@@ -8,7 +8,7 @@ class TypeCheckTest {
     private fun run(source: String): String {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Zyn.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
+        val code = Backends.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
         assertEquals(0, code, "Program failed:\n$err")
         return out.toString()
     }
@@ -17,7 +17,7 @@ class TypeCheckTest {
     private fun typeError(source: String): String {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Zyn.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
+        val code = Backends.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
         assertEquals(65, code, "Expected a type error, but got exit code $code. Output: $out $err")
         assertEquals("", out.toString(), "Nothing should run when there are type errors")
         assertContains(err, "Type error")

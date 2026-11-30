@@ -23,4 +23,6 @@ application {
 
 tasks.test {
     useJUnitPlatform()
+    // Tests run programs on threads with big stacks (deep recursion); keep the heap modest beside them
+    maxHeapSize = "1g"
 }

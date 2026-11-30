@@ -280,6 +280,54 @@ public final class Zyn {
         }
     }
 
+    /**
+     * Runs a compiled program's tests (for `zyn test`) and returns the exit code: 0 if they all pass,
+     * 1 if any fail, 70 if setting up fails. Prints like the interpreter's test runner.
+     */
+    public static int runTests(Class<?> program, String file, PrintStream errors) {
+        String[] names;
+        try {
+            program.getMethod("zyn$testInit").invoke(null);
+            names = (String[]) program.getMethod("zyn$testNames").invoke(null);
+        } catch (InvocationTargetException wrapped) {
+            errors.println(describe(wrapped.getCause()));
+            return 70;
+        } catch (ReflectiveOperationException e) {
+            errors.println("Internal error in Zyn: " + e);
+            return 71;
+        }
+        String[] failures = new String[names.length];
+        for (int i = 0; i < names.length; i++) {
+            try {
+                program.getMethod("test$" + i).invoke(null);
+            } catch (InvocationTargetException wrapped) {
+                failures[i] = describe(wrapped.getCause());
+            } catch (ReflectiveOperationException e) {
+                errors.println("Internal error in Zyn: " + e);
+                return 71;
+            }
+        }
+        if (names.length == 0) {
+            print("No tests in " + file + ". Add some with: test \"name\" { ... }\n");
+            return 0;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("Running ").append(names.length).append(names.length == 1 ? " test" : " tests").append(" in ").append(file).append("\n");
+        int failed = 0;
+        for (int i = 0; i < names.length; i++) {
+            if (failures[i] == null) {
+                sb.append("  \u2713 ").append(names[i]).append("\n");
+            } else {
+                failed++;
+                sb.append("  \u2717 ").append(names[i]).append("\n");
+                for (String line : failures[i].split("\n")) sb.append("      ").append(line).append("\n");
+            }
+        }
+        sb.append("\n").append(names.length - failed).append(" passed, ").append(failed).append(" failed\n");
+        print(sb.toString());
+        return failed == 0 ? 0 : 1;
+    }
+
     /** "Runtime error: Division by zero\n  --> bench.zyn:5" using the Zyn line from the stack trace. */
     public static String describe(Throwable e) {
         String message;
