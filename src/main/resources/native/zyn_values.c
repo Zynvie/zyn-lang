@@ -201,6 +201,30 @@ ZynVal zyn_record(const ZynShape* shape, ZynVal* values) {
     return v;
 }
 
+ZynVal zyn_object(const ZynClass* klass) {
+    ZynObject* o = zyn_alloc(sizeof(ZynObject) + sizeof(ZynVal) * (size_t)klass->nfields);
+    o->klass = klass;
+    for (int64_t i = 0; i < klass->nfields; i++) o->fields[i] = ZYN_NULLV;
+    ZynVal v = {.tag = ZYN_OBJECT};
+    v.p = o;
+    return v;
+}
+
+ZynVal zyn_method(ZynVal self, int64_t slot, ZynVal* args, int line) {
+    ZynMethod m = ((ZynObject*)self.p)->klass->vtable[slot];
+    zyn_enter(line);
+    ZynVal result = m(self, args);
+    zyn_depth--;
+    return result;
+}
+
+ZynVal zyn_invoke(ZynMethod m, ZynVal self, ZynVal* args, int line) {
+    zyn_enter(line);
+    ZynVal result = m(self, args);
+    zyn_depth--;
+    return result;
+}
+
 bool zyn_has_shape(ZynVal v, const ZynShape* shape) {
     return v.tag == ZYN_RECORD && ((ZynRecord*)v.p)->shape == shape;
 }
@@ -219,6 +243,12 @@ bool zyn_is_type(ZynVal v, const char* type, bool nullable) {
         case ZYN_MAP: return strcmp(type, "Map") == 0 || strcmp(type, "MutableMap") == 0;
         case ZYN_RANGE: return strcmp(type, "Range") == 0;
         case ZYN_RECORD: return strcmp(((ZynRecord*)v.p)->shape->type_name, type) == 0;
+        case ZYN_OBJECT: {
+            const ZynClass* k = ((ZynObject*)v.p)->klass;
+            if (strcmp(k->name, type) == 0) return true;
+            for (int64_t i = 0; i < k->nsupers; i++) if (strcmp(k->supers[i], type) == 0) return true;
+            return false;
+        }
         default: return false;
     }
 }
@@ -377,7 +407,7 @@ static bool key_eq(ZynVal a, ZynVal b) {
             ZynRange* y = b.p;
             return x->first == y->first && x->last == y->last && x->step == y->step;
         }
-        case ZYN_FN: case ZYN_CELL: return a.p == b.p;
+        case ZYN_FN: case ZYN_CELL: case ZYN_OBJECT: return a.p == b.p;
         case ZYN_RECORD: {
             ZynRecord* x = a.p;
             ZynRecord* y = b.p;
@@ -432,6 +462,7 @@ static uint64_t hash_val(ZynVal v) {
             for (int64_t i = 0; i < r->shape->nfields; i++) h = h * 31 + hash_val(r->values[i]);
             return mix(h);
         }
+        case ZYN_OBJECT: case ZYN_FN: return mix((uint64_t)(uintptr_t)v.p);
         default: return (uint64_t)v.tag;
     }
 }
@@ -451,6 +482,7 @@ const char* zyn_type_name(ZynVal v) {
         case ZYN_FN: return "Function";
         case ZYN_CELL: return "Cell";
         case ZYN_RECORD: return ((ZynRecord*)v.p)->shape->type_name;
+        case ZYN_OBJECT: return ((ZynObject*)v.p)->klass->name;
     }
     return "?";
 }
@@ -547,6 +579,25 @@ static void add_val(ZynBuilder* sb, ZynVal v) {
                     zyn_sb_add_bytes(sb, "=", 1);
                 }
                 add_val(sb, r->values[i]);
+            }
+            zyn_sb_add_bytes(sb, ")", 1);
+            return;
+        }
+        case ZYN_OBJECT: {
+            /* Its own toString(), or Dog(name=Rex, energy=10) */
+            ZynObject* o = v.p;
+            const ZynClass* k = o->klass;
+            if (k->to_string) {
+                zyn_sb_add(sb, zyn_as_str(zyn_invoke(k->to_string, v, NULL, 0)));
+                return;
+            }
+            zyn_sb_add_bytes(sb, k->name, (int64_t)strlen(k->name));
+            zyn_sb_add_bytes(sb, "(", 1);
+            for (int64_t i = 0; i < k->nfields; i++) {
+                if (i > 0) zyn_sb_add_bytes(sb, ", ", 2);
+                zyn_sb_add_bytes(sb, k->fields[i], (int64_t)strlen(k->fields[i]));
+                zyn_sb_add_bytes(sb, "=", 1);
+                add_val(sb, o->fields[i]);
             }
             zyn_sb_add_bytes(sb, ")", 1);
             return;

@@ -110,7 +110,7 @@ int zyn_start(void (*run)(void));
  * (Like the JVM's boxed objects, but without allocating for numbers.)
  */
 
-typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, ZYN_STRING, ZYN_LIST, ZYN_MAP, ZYN_RANGE, ZYN_FN, ZYN_CELL, ZYN_RECORD } ZynTag;
+typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, ZYN_STRING, ZYN_LIST, ZYN_MAP, ZYN_RANGE, ZYN_FN, ZYN_CELL, ZYN_RECORD, ZYN_OBJECT } ZynTag;
 
 typedef struct ZynVal {
     uint8_t tag;
@@ -178,6 +178,40 @@ bool zyn_has_shape(ZynVal v, const ZynShape* shape);
 bool zyn_is_type(ZynVal v, const char* type, bool nullable);
 /** For range patterns like 0..<13 or 'a'..'z'. */
 bool zyn_in_range(ZynVal v, ZynVal start, ZynVal end, bool inclusive, int line);
+
+/* ---- Objects of classes ----
+ * Every method takes `this` and its arguments as ZynVals, and returns a ZynVal.
+ * Each method name in the program has a slot number; a class's vtable says which function runs
+ * for each slot (NULL where the class has no such method), so overriding works.
+ */
+typedef ZynVal (*ZynMethod)(ZynVal self, ZynVal* args);
+
+typedef struct ZynClass {
+    const char* name;
+    /** Names of every class and interface it extends, directly or not (for `is`). */
+    int64_t nsupers;
+    const char* const* supers;
+    /** All fields, the superclass's first: the layout of its objects, and how they print. */
+    int64_t nfields;
+    const char* const* fields;
+    const ZynMethod* vtable;
+    /** Its toString(), or NULL to print as Name(field=value, ...). */
+    ZynMethod to_string;
+} ZynClass;
+
+typedef struct ZynObject {
+    const ZynClass* klass;
+    ZynVal fields[];
+} ZynObject;
+
+/** A new object with every field null (the constructor fills them in). */
+ZynVal zyn_object(const ZynClass* klass);
+static inline ZynVal zyn_oget(ZynVal obj, int64_t i) { return ((ZynObject*)obj.p)->fields[i]; }
+static inline void zyn_oset(ZynVal obj, int64_t i, ZynVal value) { ((ZynObject*)obj.p)->fields[i] = value; }
+/** Calls the method in [slot] of the object's class (a virtual call). */
+ZynVal zyn_method(ZynVal self, int64_t slot, ZynVal* args, int line);
+/** Calls a known method (for super.method()). Counts nested calls, like zyn_method. */
+ZynVal zyn_invoke(ZynMethod m, ZynVal self, ZynVal* args, int line);
 
 /** Makes a function value. [caps] is copied. */
 ZynVal zyn_closure(ZynVal (*call)(ZynFn*, ZynVal*), const char* name, int64_t ncaps, ZynVal* caps);

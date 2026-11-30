@@ -68,7 +68,8 @@ is `pip install ziglang`.
 
 The compilers are being built in steps (see Part 2 of [DESIGN.md](DESIGN.md)). They handle numbers, strings,
 variables, `if`, loops, functions, lists, maps, ranges, `null`, lambdas, closures, the standard library,
-`data` types, enums and `match` so far; for anything else (like classes) they say which step adds it.
+`data` types, enums, `match`, classes, interfaces, inheritance, extension functions and generics so far; for
+anything else (like imports or `try`) they say which step adds it.
 
 Run Zyn's own tests with `./gradlew test`.
 
