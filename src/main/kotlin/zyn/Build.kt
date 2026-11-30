@@ -68,7 +68,7 @@ fun checkCompilable(checker: Checker) {
 
 object JarBuilder {
     /** Writes a runnable jar. With [includeRuntime], the Zyn runtime goes inside, so `java -jar` works on its own. */
-    fun write(out: File, program: CompiledProgram, includeRuntime: Boolean) {
+    fun write(out: File, program: CompiledProgram, includeRuntime: Boolean, resources: File? = null) {
         val manifest = Manifest()
         manifest.mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
         manifest.mainAttributes[Attributes.Name.MAIN_CLASS] = program.mainClass.replace('/', '.')
@@ -76,7 +76,10 @@ object JarBuilder {
         JarOutputStream(out.outputStream(), manifest).use { jar ->
             val classes = if (includeRuntime) runtimeClasses() + program.classes.mapKeys { "${it.key}.class" }
                 else program.classes.mapKeys { "${it.key}.class" }
-            for ((path, bytes) in classes.toSortedMap()) {
+            // Files in resources/ (config files, plugin.yml, images, ...) go into the jar as they are
+            val extra = resources?.takeIf { it.isDirectory }?.walkTopDown()?.filter { it.isFile }
+                ?.associate { it.relativeTo(resources).invariantSeparatorsPath to it.readBytes() } ?: emptyMap()
+            for ((path, bytes) in (extra + classes).toSortedMap()) {
                 jar.putNextEntry(JarEntry(path))
                 jar.write(bytes)
                 jar.closeEntry()
@@ -136,7 +139,10 @@ fun runCompiled(
         errors(result.typeErrors.joinToString("\n\n") { formatError(it, sources(), file) })
         return 65
     }
-    val classLoader = BytesClassLoader(result.program.classes, Zyn::class.java.classLoader)
+    // The program's classes, over the classpath's Java classes, over Zyn's runtime
+    val parent = if (loader.classpath.isEmpty()) Zyn::class.java.classLoader
+        else java.net.URLClassLoader(loader.classpath.map { it.toURI().toURL() }.toTypedArray(), Zyn::class.java.classLoader)
+    val classLoader = BytesClassLoader(result.program.classes, parent)
     val main = classLoader.loadClass(result.program.mainClass.replace('/', '.'))
     val previous = zyn.runtime.Zyn.output
     val err = ByteArrayOutputStream()

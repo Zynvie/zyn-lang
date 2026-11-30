@@ -26,6 +26,9 @@ import zyn.TokenType.*
 enum class JType(val desc: String, val slots: Int) {
     LONG("J", 2), DOUBLE("D", 2), BOOL("Z", 1), CHAR("C", 1),
     STRING("Ljava/lang/String;", 1), OBJECT("Ljava/lang/Object;", 1), VOID("V", 0);
+
+    fun load() = when (this) { LONG -> LLOAD; DOUBLE -> DLOAD; BOOL, CHAR -> ILOAD; else -> ALOAD }
+    fun ret() = when (this) { LONG -> LRETURN; DOUBLE -> DRETURN; BOOL, CHAR -> IRETURN; VOID -> Opcodes.RETURN; else -> ARETURN }
 }
 
 private const val RT = "zyn/runtime/Zyn"
@@ -200,6 +203,7 @@ class Compiler(private val checker: Checker, private val file: String, private v
             n is NullableType || n is VarType || n is ParamType || n == Types.ANY || n is FnType -> JType.OBJECT
             n is SimpleType && n.name in setOf("List", "MutableList", "Map", "MutableMap", "Range", "Iterable") -> JType.OBJECT
             n is SimpleType && (checker.dataInfo(n.name) != null || checker.enumInfo(n.name) != null || checker.classInfo(n.name) != null) -> JType.OBJECT
+            JavaInterop.isJava(n) -> JType.OBJECT
             else -> notYet("values of type ${show(n)}", milestoneFor(n), pos)
         }
     }
@@ -225,7 +229,9 @@ class Compiler(private val checker: Checker, private val file: String, private v
         val receiver = sig.receiver?.let { valueType(it, fn.pos) }
         val params = sig.params.map { valueType(it.type, fn.pos) }
         val ret = returnType(sig.ret, fn.pos)
+        annotatedBridge(cw, fn, listOfNotNull(sig.receiver) + sig.params.map { it.type }, sig.ret, className, jvmMethodName, static = true)
         val mv = cw.visitMethod(ACC_PUBLIC or ACC_STATIC, jvmMethodName, descriptor(listOfNotNull(receiver) + params, ret), null, null)
+        if (!hasTypedBridge(fn, listOfNotNull(sig.receiver) + sig.params.map { it.type }, sig.ret)) writeAnnotations(fn, mv::visitAnnotation)
         mv.visitCode()
         val gen = MethodGen(mv, ret, fn.name, topLevel = false, cellNames = FreeVars.capturedInside(fn.body.statements))
         if (receiver != null) {
@@ -363,22 +369,30 @@ class Compiler(private val checker: Checker, private val file: String, private v
     private fun compileClass(decl: ClassDecl) {
         val info = checker.classInfo(decl.name)!!
         val name = jvmName(info)
-        val superName = info.superclass?.let { jvmName(checker.classInfo(it.name)!!) } ?: "java/lang/Object"
+        val superName = info.superclass?.let { superJvmName(it) } ?: "java/lang/Object"
         val w = newClassWriter()
         val access = if (decl.isInterface) ACC_PUBLIC or ACC_INTERFACE or ACC_ABSTRACT
             else ACC_PUBLIC or ACC_SUPER or (if (decl.isOpen) 0 else ACC_FINAL)
         w.visit(V17, access, name, null, if (decl.isInterface) "java/lang/Object" else superName,
-            info.interfaces.map { jvmName(checker.classInfo(it.name)!!) }.toTypedArray())
+            info.interfaces.map { superJvmName(it) }.toTypedArray())
         w.visitSource(file, null)
+        // A nested class of the file's class, so Java sees its simple name (Square, not AppZyn$Square)
+        val nestedAccess = ACC_PUBLIC or ACC_STATIC or (if (decl.isInterface) ACC_INTERFACE or ACC_ABSTRACT else 0)
+        w.visitInnerClass(name, className, info.name, nestedAccess)
+        cw.visitInnerClass(name, className, info.name, nestedAccess)
+        writeAnnotations(decl, w::visitAnnotation)
 
         if (!decl.isInterface) {
             for (prop in info.properties.values) {
-                w.visitField(ACC_PUBLIC, prop.name, valueType(prop.type ?: ErrorType, decl.pos).desc, null, null).visitEnd()
+                val fv = w.visitField(ACC_PUBLIC, prop.name, valueType(prop.type ?: ErrorType, decl.pos).desc, null, null)
+                decl.members.firstOrNull { it is LetStmt && it.name == prop.name }?.let { member -> writeAnnotations(member, fv::visitAnnotation) }
+                fv.visitEnd()
             }
             compileConstructor(w, decl, info, name, superName)
         }
         for (m in info.methods.values) compileMethod(w, m, info, name, decl.isInterface)
-        if (!decl.isInterface && !hasToString(info)) compileToString(w, info, name)
+        // Classes extending Java classes keep Java's toString()
+        if (!decl.isInterface && !hasToString(info) && !extendsJava(info)) compileToString(w, info, name)
         w.visitEnd()
         extraClasses[name] = w.toByteArray()
     }
@@ -402,12 +416,17 @@ class Compiler(private val checker: Checker, private val file: String, private v
     private fun compileMethod(w: ClassWriter, m: MethodInfo, info: ClassInfo, owner: String, inInterface: Boolean) {
         val (rootParams, rootRet) = methodDescriptor(m)
         val desc = descriptor(rootParams, rootRet)
+        val bridged = checker.javaOverrides[m]?.let { jm -> javaOverrideBridge(w, m, jm, owner, desc, inInterface) } ?: false
+        val sig0 = checker.methodSigOf(m)
+        val typedBridge = checker.javaOverrides[m] == null && hasTypedBridge(m.decl, sig0.params.map { it.type }, sig0.ret)
+        if (!m.decl.isAbstract && typedBridge) annotatedBridge(w, m.decl, sig0.params.map { it.type }, sig0.ret, owner, m.decl.name, static = false, ownerIsInterface = inInterface)
         if (m.decl.isAbstract) {
             w.visitMethod(ACC_PUBLIC or ACC_ABSTRACT, m.decl.name, desc, null, null).visitEnd()
             return
         }
         val sig = checker.methodSigOf(m)
         val mv = w.visitMethod(ACC_PUBLIC, m.decl.name, desc, null, null)
+        if (!bridged && !typedBridge) writeAnnotations(m.decl, mv::visitAnnotation)
         mv.visitCode()
         val gen = MethodGen(mv, rootRet, m.decl.name, topLevel = false, cellNames = FreeVars.capturedInside(m.decl.body.statements), firstSlot = 1)
         gen.thisVar = LocalVar(0, JType.OBJECT)
@@ -441,6 +460,108 @@ class Compiler(private val checker: Checker, private val file: String, private v
         mv.visitInsn(ARETURN)
         mv.visitMaxs(0, 0)
         mv.visitEnd()
+    }
+
+    // ---- Java ---------------------------------------------------------------------
+
+    private fun internalName(c: Class<*>) = c.name.replace('.', '/')
+
+    /** The JVM name of a superclass or interface: a Zyn class, or a Java one. */
+    private fun superJvmName(t: SimpleType): String =
+        if (JavaInterop.isJava(t)) t.name.replace('.', '/') else jvmName(checker.classInfo(t.name)!!)
+
+    private fun extendsJava(info: ClassInfo): Boolean {
+        val s = info.superclass ?: return false
+        return JavaInterop.isJava(s) || checker.classInfo(s.name)?.let(::extendsJava) == true
+    }
+
+    /** The descriptor type for a Zyn type when Java needs the real class (Lorg/bukkit/Player; instead of Object). */
+    private fun typedDesc(t: Type, pos: Pos): String {
+        val n = norm(t)
+        if (n is SimpleType && JavaInterop.isJava(n)) return "L${n.name.replace('.', '/')};"
+        if (n == Types.UNIT || n == Types.NOTHING) return "V"
+        return valueType(t, pos).desc
+    }
+
+    private fun hasTypedBridge(decl: FnDecl, params: List<Type>, ret: Type): Boolean =
+        decl.annotations.isNotEmpty() && (params + ret).any { JavaInterop.isJava(nonNull(it)) }
+
+    /**
+     * Annotated fns with Java-typed parameters get a twin whose signature has the real Java classes (Java tools
+     * like event systems look for those), carrying the annotations. It calls the fn.
+     */
+    private fun annotatedBridge(w: ClassWriter, decl: FnDecl, params: List<Type>, ret: Type, owner: String, name: String, static: Boolean, ownerIsInterface: Boolean = false) {
+        if (!hasTypedBridge(decl, params, ret)) return
+        val typed = params.joinToString("", "(", ")") { typedDesc(it, decl.pos) } + typedDesc(ret, decl.pos)
+        val zynParams = params.map { valueType(it, decl.pos) }
+        val zynRet = returnType(ret, decl.pos)
+        val mv = w.visitMethod(ACC_PUBLIC or (if (static) ACC_STATIC else 0), name, typed, null, null)
+        writeAnnotations(decl, mv::visitAnnotation)
+        mv.visitCode()
+        var slot = 0
+        if (!static) { mv.visitVarInsn(ALOAD, 0); slot = 1 }
+        for (t in zynParams) {
+            mv.visitVarInsn(t.load(), slot)
+            slot += t.slots
+        }
+        mv.visitMethodInsn(if (static) INVOKESTATIC else if (ownerIsInterface) INVOKEINTERFACE else INVOKEVIRTUAL, owner, name, descriptor(zynParams, zynRet), ownerIsInterface)
+        val retDesc = typedDesc(ret, decl.pos)
+        if (retDesc.startsWith("L") && zynRet == JType.OBJECT) mv.visitTypeInsn(CHECKCAST, retDesc.substring(1, retDesc.length - 1))
+        mv.visitInsn(zynRet.ret())
+        mv.visitMaxs(0, 0)
+        mv.visitEnd()
+    }
+
+    /**
+     * A method overriding a Java method: when the Java signature differs from Zyn's (int instead of long, ...),
+     * a method with Java's signature converts the arguments, calls the Zyn version and converts the result.
+     */
+    private fun javaOverrideBridge(w: ClassWriter, m: MethodInfo, jm: java.lang.reflect.Method, owner: String, zynDesc: String, inInterface: Boolean): Boolean {
+        val javaDesc = org.objectweb.asm.Type.getMethodDescriptor(jm)
+        if (javaDesc == zynDesc) return false
+        val (zynParams, zynRet) = methodDescriptor(m)
+        val mv = w.visitMethod(ACC_PUBLIC, m.decl.name, javaDesc, null, null)
+        writeAnnotations(m.decl, mv::visitAnnotation)
+        mv.visitCode()
+        val gen = MethodGen(mv, zynRet, m.decl.name, topLevel = false)
+        mv.visitVarInsn(ALOAD, 0)
+        var slot = 1
+        for ((i, pc) in jm.parameterTypes.withIndex()) {
+            gen.loadJavaArg(pc, slot, zynParams[i], m.decl.pos)
+            slot += if (pc == Long::class.javaPrimitiveType || pc == Double::class.javaPrimitiveType) 2 else 1
+        }
+        mv.visitMethodInsn(if (inInterface) INVOKEINTERFACE else INVOKEVIRTUAL, owner, m.decl.name, zynDesc, inInterface)
+        gen.returnToJava(zynRet, jm.returnType, m.decl.pos)
+        mv.visitMaxs(0, 0)
+        mv.visitEnd()
+        return true
+    }
+
+    /** Writes the checked annotations of [decl] with [visit] (a class's, method's or field's visitAnnotation). */
+    private fun writeAnnotations(decl: Any, visit: (String, Boolean) -> org.objectweb.asm.AnnotationVisitor?) {
+        for (a in checker.annotationsOf[decl] ?: return) {
+            val retention = a.c.getAnnotation(java.lang.annotation.Retention::class.java)?.value ?: java.lang.annotation.RetentionPolicy.CLASS
+            if (retention == java.lang.annotation.RetentionPolicy.SOURCE) continue
+            val av = visit(org.objectweb.asm.Type.getDescriptor(a.c), retention == java.lang.annotation.RetentionPolicy.RUNTIME) ?: continue
+            for ((name, value) in a.values) writeAnnotationValue(av, name, value, a.c.getMethod(name).returnType)
+            av.visitEnd()
+        }
+    }
+
+    private fun writeAnnotationValue(av: org.objectweb.asm.AnnotationVisitor, name: String?, value: Any, type: Class<*>) {
+        when {
+            type.isArray -> {
+                val array = av.visitArray(name)
+                for (item in value as List<*>) writeAnnotationValue(array, null, item!!, type.componentType)
+                array.visitEnd()
+            }
+            value is JavaEnumConstant -> av.visitEnum(name, org.objectweb.asm.Type.getDescriptor(value.c), value.name)
+            type == Int::class.javaPrimitiveType -> av.visit(name, (value as Long).toInt())
+            type == Short::class.javaPrimitiveType -> av.visit(name, (value as Long).toInt().toShort())
+            type == Byte::class.javaPrimitiveType -> av.visit(name, (value as Long).toInt().toByte())
+            type == Float::class.javaPrimitiveType -> av.visit(name, (value as Double).toFloat())
+            else -> av.visit(name, value) // Long, Double, Boolean, Char, String
+        }
     }
 
     private fun addShape(field: String, info: Any, params: List<Param>) {
@@ -574,7 +695,11 @@ class Compiler(private val checker: Checker, private val file: String, private v
             val superRef = decl.supers.firstOrNull { it.args != null }
             val superInfo = info.superclass?.let { checker.classInfo(it.name) }
             mv.visitVarInsn(ALOAD, 0)
-            if (superRef != null && superInfo != null) {
+            val javaSuper = checker.javaSuperCtors[info]
+            if (superRef != null && javaSuper != null) {
+                javaArgs(javaSuper.target, superRef.args!!)
+                mv.visitMethodInsn(INVOKESPECIAL, superName, "<init>", org.objectweb.asm.Type.getConstructorDescriptor(javaSuper.target as java.lang.reflect.Constructor<*>), false)
+            } else if (superRef != null && superInfo != null) {
                 val superSig = superInfo.ctorSig!!
                 val superParams = superSig.params.map { valueType(it.type, decl.pos) }
                 val defaults = superInfo.decl.params.map { it.param.default }
@@ -1028,6 +1153,7 @@ class Compiler(private val checker: Checker, private val file: String, private v
 
         private fun assign(s: AssignStmt) {
             if (s.target is Index) return assignIndex(s, s.target)
+            checker.javaFields[s]?.let { f -> return javaFieldSet(s, f) }
             checker.implicitThis[s]?.let { t -> return assignProperty(s, t, (s.target as Variable).name) { loadThis(s.pos) } }
             if (s.target is Get) {
                 val g = s.target
@@ -1175,6 +1301,8 @@ class Compiler(private val checker: Checker, private val file: String, private v
 
         private fun exprRaw(e: Expr): JType {
             checker.variantRefs[e]?.let { v -> return newRecord(v, emptyList(), e.pos) }
+            checker.samConversions[e]?.let { iface -> return samValue(e, iface) }
+            checker.javaFields[e]?.let { f -> return javaFieldGet(e, f) }
             if (e is Variable) checker.implicitThis[e]?.let { t ->
                 // A bare name that means this.name
                 loadThis(e.pos)
@@ -1394,6 +1522,10 @@ class Compiler(private val checker: Checker, private val file: String, private v
                     val classInfo = checker.classInfo((norm(nonNull(t)) as SimpleType).name)
                     if (classInfo != null) {
                         mv.visitTypeInsn(INSTANCEOF, jvmName(classInfo))
+                        return JType.BOOL
+                    }
+                    if (JavaInterop.isJava(nonNull(t))) {
+                        mv.visitTypeInsn(INSTANCEOF, (norm(nonNull(t)) as SimpleType).name.replace('.', '/'))
                         return JType.BOOL
                     }
                     mv.visitLdcInsn((norm(nonNull(t)) as SimpleType).name)
@@ -1874,6 +2006,7 @@ class Compiler(private val checker: Checker, private val file: String, private v
         }
 
         private fun call(e: Call): JType {
+            checker.javaCalls[e]?.let { jc -> return javaCall(e, jc) }
             checker.constructorTargets[e]?.let { target ->
                 if (target is ClassInfo) return newObject(e, target)
                 return constructorCall(e, target)
@@ -2020,6 +2153,245 @@ class Compiler(private val checker: Checker, private val file: String, private v
                 slots[i] = declare(null, paramTypes[i]).also { store(it, paramTypes[i]) }
             }
             if (inOrder) for (i in sig.params.indices) slots[i]?.let { load(it, paramTypes[i]) }
+        }
+
+        // ---- Java ----
+
+        /** A Zyn value of type [produced] on the stack → what Java wants for a parameter of class [pc]. */
+        private fun toJava(produced: JType, pc: Class<*>, pos: Pos) {
+            when (pc) {
+                Long::class.javaPrimitiveType -> coerce(produced, JType.LONG, pos)
+                Int::class.javaPrimitiveType -> { coerce(produced, JType.LONG, pos); mv.visitMethodInsn(INVOKESTATIC, RT, "javaInt", "(J)I", false) }
+                Short::class.javaPrimitiveType -> { coerce(produced, JType.LONG, pos); mv.visitMethodInsn(INVOKESTATIC, RT, "javaShort", "(J)S", false) }
+                Byte::class.javaPrimitiveType -> { coerce(produced, JType.LONG, pos); mv.visitMethodInsn(INVOKESTATIC, RT, "javaByte", "(J)B", false) }
+                Double::class.javaPrimitiveType -> coerce(produced, JType.DOUBLE, pos)
+                Float::class.javaPrimitiveType -> { coerce(produced, JType.DOUBLE, pos); mv.visitInsn(D2F) }
+                Boolean::class.javaPrimitiveType -> coerce(produced, JType.BOOL, pos)
+                Char::class.javaPrimitiveType -> coerce(produced, JType.CHAR, pos)
+                else -> {
+                    coerce(produced, JType.OBJECT, pos)
+                    val needsConverting = pc.isArray || pc.name in setOf("java.lang.Integer", "java.lang.Short", "java.lang.Byte", "java.lang.Float")
+                    if (needsConverting) {
+                        mv.visitLdcInsn(org.objectweb.asm.Type.getType(pc))
+                        mv.visitMethodInsn(INVOKESTATIC, RT, "toJava", "(Ljava/lang/Object;Ljava/lang/Class;)Ljava/lang/Object;", false)
+                    }
+                    if (pc != Any::class.java) mv.visitTypeInsn(CHECKCAST, org.objectweb.asm.Type.getInternalName(pc))
+                }
+            }
+        }
+
+        /** A Java value of class [jc] on the stack → a Zyn value. Returns its JType. [nullable]: Zyn's type allows null. */
+        private fun fromJava(jc: Class<*>, nullable: Boolean, what: String): JType = when (jc) {
+            Void.TYPE -> JType.VOID
+            Long::class.javaPrimitiveType -> JType.LONG
+            Int::class.javaPrimitiveType, Short::class.javaPrimitiveType, Byte::class.javaPrimitiveType -> { mv.visitInsn(I2L); JType.LONG }
+            Double::class.javaPrimitiveType -> JType.DOUBLE
+            Float::class.javaPrimitiveType -> { mv.visitInsn(F2D); JType.DOUBLE }
+            Boolean::class.javaPrimitiveType -> JType.BOOL
+            Char::class.javaPrimitiveType -> JType.CHAR
+            else -> {
+                mv.visitMethodInsn(INVOKESTATIC, RT, "fromJava", "(Ljava/lang/Object;)Ljava/lang/Object;", false)
+                if (!nullable) {
+                    mv.visitLdcInsn(what)
+                    mv.visitMethodInsn(INVOKESTATIC, RT, "notNull", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;", false)
+                }
+                JType.OBJECT
+            }
+        }
+
+        /** Loads an argument a Java caller passed (in [slot], of class [pc]) as the Zyn type [want]. */
+        fun loadJavaArg(pc: Class<*>, slot: Int, want: JType, pos: Pos) {
+            val op = when (pc) {
+                Long::class.javaPrimitiveType -> LLOAD
+                Double::class.javaPrimitiveType -> DLOAD
+                Float::class.javaPrimitiveType -> FLOAD
+                Int::class.javaPrimitiveType, Short::class.javaPrimitiveType, Byte::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType, Char::class.javaPrimitiveType -> ILOAD
+                else -> ALOAD
+            }
+            mv.visitVarInsn(op, slot)
+            coerce(fromJava(pc, nullable = true, what = ""), want, pos)
+        }
+
+        /** Returns a Zyn result of type [produced] to a Java caller wanting [rc]. */
+        fun returnToJava(produced: JType, rc: Class<*>, pos: Pos) {
+            if (rc == Void.TYPE) {
+                if (produced != JType.VOID) pop(produced)
+                mv.visitInsn(Opcodes.RETURN)
+                return
+            }
+            toJava(produced, rc, pos)
+            mv.visitInsn(org.objectweb.asm.Type.getType(rc).getOpcode(IRETURN))
+        }
+
+        /** Pushes the arguments of a call to Java's [target], converted; varargs go into an array. */
+        fun javaArgs(target: java.lang.reflect.Executable, args: List<Expr>) {
+            val pcs = target.parameterTypes
+            val fixed = if (target.isVarArgs) pcs.size - 1 else pcs.size
+            for (i in 0 until fixed) toJava(expr(args[i]), pcs[i], args[i].pos)
+            if (!target.isVarArgs) return
+            val component = pcs.last().componentType
+            val rest = args.drop(fixed)
+            pushInt(rest.size)
+            if (component.isPrimitive) mv.visitIntInsn(NEWARRAY, primitiveArrayCode(component)) else mv.visitTypeInsn(ANEWARRAY, org.objectweb.asm.Type.getInternalName(component))
+            for ((i, a) in rest.withIndex()) {
+                mv.visitInsn(DUP)
+                pushInt(i)
+                toJava(expr(a), component, a.pos)
+                mv.visitInsn(org.objectweb.asm.Type.getType(component).getOpcode(IASTORE))
+            }
+        }
+
+        private fun primitiveArrayCode(c: Class<*>) = when (c) {
+            Int::class.javaPrimitiveType -> T_INT; Long::class.javaPrimitiveType -> T_LONG; Double::class.javaPrimitiveType -> T_DOUBLE
+            Float::class.javaPrimitiveType -> T_FLOAT; Short::class.javaPrimitiveType -> T_SHORT; Byte::class.javaPrimitiveType -> T_BYTE
+            Char::class.javaPrimitiveType -> T_CHAR; else -> T_BOOLEAN
+        }
+
+        /** The JVM class a receiver is called through: its Java class, or its Zyn class. */
+        private fun receiverOwner(t: Type, fallback: Class<*>): Pair<String, Boolean> {
+            val n = norm(nonNull(t)) as? SimpleType
+            if (n != null && JavaInterop.isJava(n)) {
+                val c = javaClassFor(n.name) ?: fallback
+                return internalName(c) to c.isInterface
+            }
+            if (n != null) checker.classInfo(n.name)?.let { return jvmName(it) to it.isInterface }
+            return internalName(fallback) to fallback.isInterface
+        }
+
+        private fun javaClassFor(name: String): Class<*>? = checker.javaClass(name)
+
+        /** A call to Java: a constructor, a static method, a method of an object, or super.method(). */
+        private fun javaCall(e: Call, jc: JavaCall): JType {
+            val target = jc.target
+            val callee = e.callee
+            val what = when (target) {
+                is java.lang.reflect.Method -> "Java's ${JavaInterop.shortName(target.declaringClass.name)}.${target.name}()"
+                else -> "Java"
+            }
+            when (jc.kind) {
+                JavaCallKind.CONSTRUCTOR -> {
+                    val owner = internalName(jc.owner)
+                    mv.visitTypeInsn(NEW, owner)
+                    mv.visitInsn(DUP)
+                    javaArgs(target, e.args)
+                    mv.visitMethodInsn(INVOKESPECIAL, owner, "<init>", org.objectweb.asm.Type.getConstructorDescriptor(target as java.lang.reflect.Constructor<*>), false)
+                    return JType.OBJECT
+                }
+                JavaCallKind.STATIC -> {
+                    val m = target as java.lang.reflect.Method
+                    javaArgs(m, e.args)
+                    mv.visitMethodInsn(INVOKESTATIC, internalName(m.declaringClass), m.name, org.objectweb.asm.Type.getMethodDescriptor(m), m.declaringClass.isInterface)
+                    return fromJava(m.returnType, isNullable(typeOf(e)), what)
+                }
+                JavaCallKind.SUPER -> {
+                    val m = target as java.lang.reflect.Method
+                    loadThis(e.pos)
+                    javaArgs(m, e.args)
+                    mv.visitMethodInsn(INVOKESPECIAL, internalName(jc.owner), m.name, org.objectweb.asm.Type.getMethodDescriptor(m), jc.owner.isInterface)
+                    return fromJava(m.returnType, isNullable(typeOf(e)), what)
+                }
+                JavaCallKind.INSTANCE -> {
+                    val m = target as java.lang.reflect.Method
+                    val implicit = checker.implicitThis[e]
+                    val receiverType: Type = implicit ?: typeOf((callee as Get).obj)
+                    val (owner, isInterface) = receiverOwner(receiverType, m.declaringClass)
+                    val safe = callee is Get && callee.safe
+                    val isNull = Label()
+                    val end = Label()
+                    if (implicit != null) loadThis(e.pos) else coerce(expr((callee as Get).obj), JType.OBJECT, e.pos)
+                    if (safe) {
+                        mv.visitInsn(DUP)
+                        mv.visitJumpInsn(IFNULL, isNull)
+                    }
+                    mv.visitTypeInsn(CHECKCAST, owner)
+                    javaArgs(m, e.args)
+                    mv.visitMethodInsn(if (isInterface) INVOKEINTERFACE else INVOKEVIRTUAL, owner, m.name, org.objectweb.asm.Type.getMethodDescriptor(m), isInterface)
+                    val result = fromJava(m.returnType, safe || isNullable(typeOf(e)), what)
+                    if (!safe) return result
+                    if (result == JType.VOID) pushUnit() else coerce(result, JType.OBJECT, e.pos)
+                    mv.visitJumpInsn(GOTO, end)
+                    mv.visitLabel(isNull)
+                    mv.visitLabel(end)
+                    return JType.OBJECT
+                }
+            }
+        }
+
+        /** Integer.MAX_VALUE, point.x (a Java field), or a field of `this` from a Java superclass. */
+        private fun javaFieldGet(e: Expr, f: java.lang.reflect.Field): JType {
+            val static = java.lang.reflect.Modifier.isStatic(f.modifiers)
+            val desc = org.objectweb.asm.Type.getDescriptor(f.type)
+            val what = "Java's ${JavaInterop.shortName(f.declaringClass.name)}.${f.name}"
+            if (static) {
+                mv.visitFieldInsn(GETSTATIC, internalName(f.declaringClass), f.name, desc)
+                return fromJava(f.type, isNullable(typeOf(e)), what)
+            }
+            val safe = e is Get && e.safe
+            val isNull = Label()
+            val end = Label()
+            val receiverType: Type = if (e is Get) typeOf(e.obj) else checker.implicitThis[e]!!
+            val (owner, _) = receiverOwner(receiverType, f.declaringClass)
+            if (e is Get) coerce(expr(e.obj), JType.OBJECT, e.pos) else loadThis(e.pos)
+            if (safe) {
+                mv.visitInsn(DUP)
+                mv.visitJumpInsn(IFNULL, isNull)
+            }
+            mv.visitTypeInsn(CHECKCAST, owner)
+            mv.visitFieldInsn(GETFIELD, owner, f.name, desc)
+            val result = fromJava(f.type, safe || isNullable(typeOf(e)), what)
+            if (!safe) return result
+            coerce(result, JType.OBJECT, e.pos)
+            mv.visitJumpInsn(GOTO, end)
+            mv.visitLabel(isNull)
+            mv.visitLabel(end)
+            return JType.OBJECT
+        }
+
+        /** point.x = 3, point.x += 1 for Java fields. */
+        private fun javaFieldSet(s: AssignStmt, f: java.lang.reflect.Field) {
+            val static = java.lang.reflect.Modifier.isStatic(f.modifiers)
+            val desc = org.objectweb.asm.Type.getDescriptor(f.type)
+            val target = s.target
+            var owner = internalName(f.declaringClass)
+            if (!static) {
+                val receiverType: Type = if (target is Get) typeOf(target.obj) else checker.implicitThis[s]!!
+                owner = receiverOwner(receiverType, f.declaringClass).first
+                if (target is Get) coerce(expr(target.obj), JType.OBJECT, s.pos) else loadThis(s.pos)
+                mv.visitTypeInsn(CHECKCAST, owner)
+            }
+            if (s.op.type == EQ) {
+                toJava(expr(s.value), f.type, s.value.pos)
+            } else {
+                val zt = valueType(JavaInterop.classType(f.type), s.pos)
+                if (static) mv.visitFieldInsn(GETSTATIC, owner, f.name, desc) else {
+                    mv.visitInsn(DUP)
+                    mv.visitFieldInsn(GETFIELD, owner, f.name, desc)
+                }
+                coerce(fromJava(f.type, false, f.name), zt, s.pos)
+                val op = when (s.op.type) {
+                    PLUS_EQ -> PLUS; MINUS_EQ -> MINUS; STAR_EQ -> STAR; SLASH_EQ -> SLASH
+                    else -> PERCENT
+                }
+                toJava(arithmetic(op, zt, expr(s.value), zt, s.pos), f.type, s.pos)
+            }
+            mv.visitFieldInsn(if (static) PUTSTATIC else PUTFIELD, owner, f.name, desc)
+        }
+
+        /** A lambda or function value where Java wants an interface (Runnable, Comparator, ...). */
+        private fun samValue(e: Expr, iface: Class<*>): JType {
+            mv.visitLdcInsn(org.objectweb.asm.Type.getType(iface))
+            coerce(exprRaw2Sam(e), JType.OBJECT, e.pos)
+            mv.visitTypeInsn(CHECKCAST, FN)
+            mv.visitMethodInsn(INVOKESTATIC, RT, "sam", "(Ljava/lang/Class;Lzyn/runtime/Fn;)Ljava/lang/Object;", false)
+            mv.visitTypeInsn(CHECKCAST, internalName(iface))
+            return JType.OBJECT
+        }
+
+        /** The function value itself, before it's wrapped for Java. */
+        private fun exprRaw2Sam(e: Expr): JType {
+            val saved = checker.samConversions.remove(e)
+            try { return expr(e) } finally { if (saved != null) checker.samConversions[e] = saved }
         }
 
         /** new Dog("Rex") */

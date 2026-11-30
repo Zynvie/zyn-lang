@@ -116,6 +116,19 @@ class BuiltinSym(val sigs: List<Sig>) : Sym()
 /** `import geometry`: the module itself, used as geometry.distance(...). */
 class ModuleSym(val name: String, val scope: Scope) : Sym()
 
+/** `import java.util.UUID`: a Java class, used to create objects (UUID(...)) and for static members (UUID.randomUUID()). */
+class JavaClassSym(val c: Class<*>) : Sym()
+
+enum class JavaCallKind { STATIC, INSTANCE, CONSTRUCTOR, SUPER }
+
+/** A call to Java, for the compiler: the method or constructor, and the Java class it's called on. */
+class JavaCall(val target: java.lang.reflect.Executable, val kind: JavaCallKind, val owner: Class<*>)
+
+/** An annotation, checked: its class and element values (Long, Double, Boolean, Char, String, JavaEnumConstant, or lists of them). */
+class ResolvedAnnotation(val c: Class<*>, val values: List<Pair<String, Any>>, val element: java.lang.reflect.Method?)
+
+class JavaEnumConstant(val c: Class<*>, val name: String)
+
 class Scope(val parent: Scope?) {
     val symbols = mutableMapOf<String, Sym>()
     val types = mutableMapOf<String, Any>() // DataInfo or EnumInfo
@@ -167,6 +180,22 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private var preludeScope = Scope(builtins)
     private val moduleScopes = mutableMapOf<String, Scope>()
 
+    // ---- For the compilers: Java ----
+
+    /** True if the program uses Java classes (then it needs the JVM). */
+    var usesJava = false
+    val javaCalls = java.util.IdentityHashMap<Call, JavaCall>()
+    /** Java fields read or set: Get, Variable (a field of `this`) or AssignStmt → the field. */
+    val javaFields = java.util.IdentityHashMap<Any, java.lang.reflect.Field>()
+    /** Lambdas and function values passed where Java wants an interface like Runnable → that interface. */
+    val samConversions = java.util.IdentityHashMap<Expr, Class<*>>()
+    /** Zyn classes extending Java classes → the superclass constructor they call. */
+    val javaSuperCtors = java.util.IdentityHashMap<ClassInfo, JavaCall>()
+    /** Methods overriding Java methods → the Java method (its JVM signature must be kept). */
+    val javaOverrides = java.util.IdentityHashMap<MethodInfo, java.lang.reflect.Method>()
+    /** Annotations of FnDecl, ClassDecl and LetStmt declarations. */
+    val annotationsOf = java.util.IdentityHashMap<Any, List<ResolvedAnnotation>>()
+
     // ---- For the compilers: which file things come from ----
 
     /** The file being checked: "" for the main file, PRELUDE_FILE, or a module's file like "utils/text.zyn". */
@@ -210,7 +239,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     // ---- REPL sessions: each entry is checked in a new scope on top of the previous ones ----
 
     fun startSession(prelude: List<Stmt>) {
-        u.supertypes = ::supertypesOf
+        u.supertypes = { t -> supertypesOf(t) + builtinJavaSupers(t) }
         loadBuiltins()
         preludeScope = Scope(builtins)
         scope = preludeScope
@@ -244,7 +273,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     }
 
     fun check(program: List<Stmt>, prelude: List<Stmt> = emptyList()): List<ZynError> {
-        u.supertypes = ::supertypesOf
+        u.supertypes = { t -> supertypesOf(t) + builtinJavaSupers(t) }
         loadBuiltins()
         // The prelude (Result, toInt, ...) gets its own scope between the built-ins and the program
         preludeScope = Scope(builtins)
@@ -365,6 +394,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                     expectArgs(info.typeParams.size, "$name<${info.typeParams.joinToString(", ") { "Int" }}>")
                 is ClassInfo -> if (info.typeParams.isEmpty()) noArgs(name, args, ref) else
                     expectArgs(info.typeParams.size, "$name<${info.typeParams.joinToString(", ") { "Int" }}>")
+                is Class<*> -> javaTypeNamed(info, args, ref)
                 else -> {
                     error("Unknown type '$name'${didYouMean(name, typeNames())}", ref.pos)
                     ErrorType
@@ -504,6 +534,13 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
         for (info in classes) defineClass(info)
         checkInheritanceCycles(classes)
+        for (stmt in statements) {
+            when (stmt) {
+                is FnDecl -> checkAnnotations(stmt, stmt.annotations, java.lang.annotation.ElementType.METHOD)
+                is LetStmt -> checkAnnotations(stmt, stmt.annotations, java.lang.annotation.ElementType.FIELD)
+                else -> {}
+            }
+        }
     }
 
     // ---- "Did you mean ...?" ----------------------------------------------------
@@ -571,6 +608,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             supertypesOf(n).forEach { names += memberNames(it) }
             return names
         }
+        if (JavaInterop.isJava(n)) loader.java.find(n.name)?.let { names += JavaInterop.memberNames(it) }
         names += when (n.name) {
             "String" -> listOf("length", "indices")
             "List", "MutableList" -> listOf("size", "indices")
@@ -594,6 +632,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     /** Checks an imported file (once) and brings the names asked for into the current scope. */
     private fun importModule(stmt: ImportStmt) {
+        if (!loader.exists(stmt.path) && importJava(stmt)) return
         val module = try {
             loader.load(stmt.path, stmt.pos)
         } catch (e: ZynError) {
@@ -887,6 +926,16 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             return
         }
         val found = (o as? SimpleType)?.let { findProperty(it, name) }
+        if (found == null && o is SimpleType) {
+            javaFieldOf(o, name)?.let { f ->
+                javaFields[stmt] = f
+                if (java.lang.reflect.Modifier.isFinal(f.modifiers)) error("'$name' is final in Java, so it can't be changed", pos)
+                val type = javaFieldType(o, name)!!
+                val newType = assignedType(stmt, type)
+                if (!u.assignable(newType, type)) error("'$name' has type ${show(type)}, so it can't hold ${showValue(newType)}", stmt.value.pos)
+                return
+            }
+        }
         if (found == null) {
             error("${show(o)} has no property '$name'", pos)
             checkExpr(stmt.value)
@@ -1089,7 +1138,12 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     val builtinSigSet: MutableSet<Sig> = java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
 
     private fun checkExpr(expr: Expr, expected: Type? = null, used: Boolean = true): Type {
-        val t = checkExprInner(expr, expected, used)
+        var t = checkExprInner(expr, expected, used)
+        // A Java object result may be null where null is fine (let x: T? = map.get(k)), or isn't used at all
+        if (expr is Call && (!used || (expected != null && isNullable(expected)))) {
+            val m = javaCalls[expr]?.target as? java.lang.reflect.Method
+            if (m != null && !m.returnType.isPrimitive) t = nullable(t)
+        }
         exprTypes[expr] = t
         return t
     }
@@ -1203,6 +1257,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     /** The superclass and interfaces of a class type, with its type arguments filled in. */
     fun supertypesOf(t: SimpleType): List<SimpleType> {
+        if (JavaInterop.isJava(t)) return loader.java.find(t.name)?.let { JavaInterop.supertypes(it, t) } ?: emptyList()
         val info = classInfoOf(t) ?: return emptyList()
         val map = argsMap(info, t)
         return (listOfNotNull(info.superclass) + info.interfaces).map { substitute(it, map) as SimpleType }
@@ -1260,6 +1315,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         val n = norm(t) as? SimpleType ?: return false
         if (classInfoOf(n) != null) {
             return findProperty(n, name) != null || findMethod(n, name) != null ||
+                javaFieldOf(n, name) != null || javaMethods(n, name).isNotEmpty() ||
                 extensionSigs(name).any { sig -> receiverFits(n, sig.receiver!!, sig) }
         }
         if (quietProperty(n, name) != null) return true
@@ -1309,6 +1365,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         withTypeParams(info.typeParams) {
             for (ref in decl.supers) {
                 val t = norm(resolveType(ref.type)) as? SimpleType ?: continue
+                if (JavaInterop.isJava(t)) {
+                    javaSuper(info, t, ref)
+                    continue
+                }
                 val target = scope.lookupType(t.name) as? ClassInfo
                 when {
                     target == null -> error("Can't extend '${t.name}'. Only open classes and interfaces can be extended", ref.pos)
@@ -1380,7 +1440,9 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             // The superclass's constructor
             val superRef = decl.supers.firstOrNull { it.args != null }
             val superclass = info.superclass
-            if (superRef != null && superclass != null) {
+            if (superRef != null && superclass != null && JavaInterop.isJava(superclass)) {
+                javaSuperConstructor(info, superclass, superRef)
+            } else if (superRef != null && superclass != null) {
                 val superSym = scope.lookup(superclass.name) as? ConstructorSym
                 if (superSym != null) {
                     val ret = callSig(superSym.sig, null, Call(Variable(superclass.name, superRef.pos), superRef.args!!, superRef.pos, superRef.named))
@@ -1412,6 +1474,14 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
         for (m in info.methods.values) checkFunctionBody(m.sym)
         checkOverrides(info)
+        checkAnnotations(decl, decl.annotations, java.lang.annotation.ElementType.TYPE)
+        for (member in decl.members) {
+            when (member) {
+                is FnDecl -> checkAnnotations(member, member.annotations, java.lang.annotation.ElementType.METHOD)
+                is LetStmt -> checkAnnotations(member, member.annotations, java.lang.annotation.ElementType.FIELD)
+                else -> {}
+            }
+        }
     }
 
     private fun checkOverrides(info: ClassInfo) {
@@ -1420,6 +1490,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         for (m in info.methods.values) {
             val inherited = supers.firstNotNullOfOrNull { findMethod(it, m.decl.name) }
             if (inherited == null) {
+                if (javaOverride(info, m)) continue
                 if (m.decl.isOverride) error("'${m.decl.name}' doesn't override anything. Remove 'override'", m.decl.pos)
                 continue
             }
@@ -1446,6 +1517,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
         // A class must implement every interface method that has no default body
         if (info.isInterface) return
+        checkJavaAbstract(info)
         for (required in abstractMethods(self)) {
             val (m, _) = required
             val impl = findMethod(self, m.decl.name)
@@ -1466,6 +1538,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         val resolved = resolve(expr.name)
         if (resolved is MemberRef) {
             implicitThis[expr] = resolved.thisType
+            recordJavaField(expr, resolved.thisType, expr.name)
             return memberProperty(resolved.thisType, expr.name, expr.pos) ?: run {
                 error("'${expr.name}' is a method, so it needs parentheses: ${expr.name}()", expr.pos)
                 ErrorType
@@ -1491,6 +1564,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
         is ModuleSym -> {
             error("'${expr.name}' is a module. Use what's in it, like ${expr.name}.something", expr.pos)
+            ErrorType
+        }
+        is JavaClassSym -> {
+            error("'${expr.name}' is a Java class. Create one with ${expr.name}(...), or use its static members like ${expr.name}.something", expr.pos)
             ErrorType
         }
         is VarSym -> {
@@ -1829,7 +1906,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     private fun property(o: Type, name: String, pos: Pos): Type? {
         val n = norm(o) as? SimpleType ?: return null
-        if (classInfoOf(n) != null) return findProperty(n, name)?.second
+        if (classInfoOf(n) != null) return findProperty(n, name)?.second ?: javaFieldType(n, name)
+        if (JavaInterop.isJava(n)) return javaFieldType(n, name)
         return when (n.name) {
             "String" -> when (name) { "length" -> Types.INT; "indices" -> Types.RANGE; else -> null }
             "List", "MutableList" -> when (name) { "size" -> Types.INT; "indices" -> Types.RANGE; else -> null }
@@ -1869,11 +1947,14 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 recordRef(expr, member)
                 return symbolType(member, Variable(expr.name, expr.pos))
             }
+            if (sym is JavaClassSym) return javaStaticField(sym.c, expr)
         }
         val o = receiverType(checkExpr(expr.obj), expr.name, expr.safe, expr.pos) ?: return ErrorType
+        recordJavaField(expr, o, expr.name)
         val result = property(o, expr.name, expr.pos) ?: run {
             val isMethod = methods.containsKey(expr.name) || (expr.name == "copy" && isData(o)) ||
-                (o is SimpleType && findMethod(o, expr.name) != null) || extensionSigs(expr.name).isNotEmpty()
+                (o is SimpleType && findMethod(o, expr.name) != null) || extensionSigs(expr.name).isNotEmpty() ||
+                (o is SimpleType && javaMethods(o, expr.name).isNotEmpty())
             if (isMethod) {
                 error("'${expr.name}' is a method, so it needs parentheses: .${expr.name}()", expr.pos)
             } else {
@@ -1956,6 +2037,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         val callee = call.callee
         // geometry.distance(a, b): a function from a module
         if (callee is Get && callee.obj is Variable) {
+            (scope.lookup(callee.obj.name) as? JavaClassSym)?.let { return javaStaticCall(it.c, callee, call) }
             val moduleSym = scope.lookup(callee.obj.name) as? ModuleSym
             if (moduleSym != null) {
                 val member = moduleSym.scope.symbols[callee.name] ?: run {
@@ -2050,6 +2132,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                     return ErrorType
                 }
                 is VarSym -> return null // a variable holding a function: handled by the caller
+                is JavaClassSym -> return javaConstructorCall(sym.c, call)
             }
     }
 
@@ -2083,9 +2166,14 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
 
         val classMethod = (o as? SimpleType)?.let { findMethod(it, callee.name) }
+        val javaMethods = if (classMethod == null && o is SimpleType) javaMethods(o, callee.name) else emptyList()
         val result = if (classMethod != null) {
             methodTargets[call] = classMethod.first
             callSig(methodSig(classMethod.first, classMethod.second), null, call)
+        } else if (javaMethods.isNotEmpty()) {
+            val receiver = o as SimpleType
+            javaCall(javaMethods, { e -> varsFor(receiver, e.declaringClass) }, call, JavaCallKind.INSTANCE,
+                "${show(receiver)}.${callee.name}", javaMethods.first().declaringClass)
         } else if (callee.name == "copy" && isData(o)) {
             val n = norm(o) as SimpleType
             val info = scope.lookupType(n.name) as DataInfo
@@ -2113,6 +2201,16 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             error(if (info == null) "'super' can only be used inside a class" else "${info.name} has no superclass", callee.obj.pos)
             checkArgsLoosely(call)
             return ErrorType
+        }
+        if (JavaInterop.isJava(superclass)) {
+            val ms = javaMethods(superclass, callee.name).filter { !java.lang.reflect.Modifier.isAbstract(it.modifiers) }
+            if (ms.isEmpty()) {
+                error("${show(superclass)} has no method '${callee.name}' with a body", callee.pos)
+                checkArgsLoosely(call)
+                return ErrorType
+            }
+            return javaCall(ms, { e -> varsFor(superclass, e.declaringClass) }, call, JavaCallKind.SUPER,
+                "super.${callee.name}", loader.java.find(superclass.name)!!)
         }
         val m = findMethod(superclass, callee.name) ?: run {
             error("${superclass.name} has no method '${callee.name}'", callee.pos)
@@ -2273,7 +2371,19 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         for ((i, arg) in ordered) {
             val param = sig.params[i]
             val expected = substitute(param.type, map)
+            // A lambda or function where Java wants an interface like Runnable or Comparator<T>
+            val sam = samFor(expected)
+            if (sam != null && arg is Lambda) {
+                val t = checkExpr(arg, sam.second)
+                if (u.assignable(t, sam.second)) samConversions[arg] = sam.first
+                else error("Argument '${param.name}' of '${sig.name}' must be a ${show(sam.second)} (a ${show(expected)}), but got ${showValue(t)}", arg.pos)
+                continue
+            }
             val t = checkExpr(arg, expected)
+            if (sam != null && norm(t) is FnType && u.assignable(t, sam.second)) {
+                samConversions[arg] = sam.first
+                continue
+            }
             if (!u.assignable(t, expected)) {
                 val message = when (sig.kind) {
                     SigKind.CONSTRUCTOR -> "Field '${param.name}' of '${sig.name}' must be ${show(expected)}, but got ${showValue(t)}"
@@ -2311,6 +2421,401 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         is FnType -> n.params.any { mentions(it, name) } || mentions(n.ret, name)
         is NullableType -> mentions(n.inner, name)
         else -> false
+    }
+
+    // ---- Java ------------------------------------------------------------------
+
+    /** `import java.util.UUID` or `import java.util.{UUID, Random}`. Returns false if no such Java class exists. */
+    private fun importJava(stmt: ImportStmt): Boolean {
+        val names = stmt.names
+        val wanted = if (names == null) listOf(stmt.path.joinToString(".") to stmt.pos)
+            else names.map { (n, pos) -> (stmt.path + n).joinToString(".") to pos }
+        val found = wanted.map { (full, pos) -> Triple(full, pos, loader.java.find(full)) }
+        if (found.all { it.third == null }) return false
+        for ((full, pos, c) in found) {
+            if (c == null) {
+                error("There's no Java class '$full' (or file ${full.replace('.', '/')}.zyn)", pos)
+                continue
+            }
+            usesJava = true
+            val name = full.substringAfterLast('.')
+            if (scope.types.containsKey(name)) error("The type '$name' is already defined", pos) else scope.types[name] = c
+            defineSymbol(scope, name, JavaClassSym(c), pos)
+        }
+        return true
+    }
+
+    /** A Java class used as a type: ArrayList<String>, UUID */
+    private fun javaTypeNamed(c: Class<*>, args: List<Type>, ref: NamedType): Type {
+        val base = JavaInterop.classType(c)
+        val n = c.typeParameters.size
+        if (args.isNotEmpty() && args.size != n) {
+            error("'${ref.name}' takes $n type argument${if (n == 1) "" else "s"}, but got ${args.size}", ref.pos)
+            return ErrorType
+        }
+        if (base is SimpleType && base.name == c.name) return SimpleType(c.name, args.ifEmpty { List(n) { Types.ANY } })
+        // A class Zyn has its own type for, like java.util.List → MutableList
+        if (base is SimpleType && args.isNotEmpty() && base.args.size == args.size) return SimpleType(base.name, args)
+        return base
+    }
+
+    /** Java types Zyn's own types fit into (String is a CharSequence, a List is a Collection, ...). */
+    private fun builtinJavaSupers(t: SimpleType): List<SimpleType> = when (t.name) {
+        "String" -> listOf(SimpleType("java.lang.CharSequence"), SimpleType("java.lang.Comparable", listOf(Types.STRING)))
+        "Int", "Float" -> listOf(SimpleType("java.lang.Number"), SimpleType("java.lang.Comparable", listOf(t)))
+        "List", "MutableList" -> listOf(SimpleType("java.util.Collection", t.args), SimpleType("java.lang.Iterable", t.args))
+        else -> emptyList()
+    }
+
+    /** The Java types a type is (itself, or the Java classes and interfaces a Zyn class extends). */
+    private fun javaSupers(t: SimpleType): List<SimpleType> {
+        if (JavaInterop.isJava(t)) return listOf(t)
+        if (classInfoOf(t) == null) return emptyList()
+        return supertypesOf(t).flatMap { javaSupers(it) }.distinctBy { it.name }
+    }
+
+    /** [t] as its supertype [target] (ArrayList<String> as a List<String>), to know the type arguments. */
+    private fun asSuper(t: SimpleType, target: Class<*>): SimpleType? {
+        if (t.name == target.name) return t
+        val seen = mutableSetOf<String>()
+        var frontier = listOf(t)
+        while (frontier.isNotEmpty()) {
+            frontier.firstOrNull { it.name == target.name }?.let { return it }
+            frontier = frontier.filter { seen.add(it.name) }.flatMap { supertypesOf(it) }
+        }
+        return null
+    }
+
+    private fun varsFor(receiver: SimpleType, declaring: Class<*>): Map<String, Type> =
+        asSuper(receiver, declaring)?.let { JavaInterop.classVars(declaring, it) } ?: emptyMap()
+
+    private fun javaMethods(t: SimpleType, name: String): List<java.lang.reflect.Method> {
+        for (js in javaSupers(t)) {
+            val c = loader.java.find(js.name) ?: continue
+            val ms = JavaInterop.methods(c, name, static = false)
+            if (ms.isNotEmpty()) return ms
+        }
+        return emptyList()
+    }
+
+    private fun javaFieldOf(t: SimpleType, name: String): java.lang.reflect.Field? {
+        for (js in javaSupers(t)) {
+            val c = loader.java.find(js.name) ?: continue
+            JavaInterop.field(c, name, static = false)?.let { return it }
+        }
+        return null
+    }
+
+    private fun javaFieldType(t: SimpleType, name: String): Type? {
+        val f = javaFieldOf(t, name) ?: return null
+        val type = JavaInterop.type(f.genericType, varsFor(t, f.declaringClass))
+        return if (JavaInterop.nullableField(f)) nullable(type) else type
+    }
+
+    /** Remembers that [node] reads a Java field (not a Zyn property). */
+    private fun recordJavaField(node: Any, objType: Type, name: String) {
+        val t = norm(objType) as? SimpleType ?: return
+        if (classInfoOf(t) != null && findProperty(t, name) != null) return
+        javaFieldOf(t, name)?.let { javaFields[node] = it; usesJava = true }
+    }
+
+    /** UUID.randomUUID() */
+    private fun javaStaticCall(c: Class<*>, callee: Get, call: Call): Type {
+        val ms = JavaInterop.methods(c, callee.name, static = true)
+        if (ms.isEmpty()) {
+            val statics = c.methods.filter { java.lang.reflect.Modifier.isStatic(it.modifiers) }.map { it.name }
+            error("${JavaInterop.shortName(c.name)} has no static method '${callee.name}'${didYouMean(callee.name, statics)}", callee.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        return javaCall(ms, { emptyMap() }, call, JavaCallKind.STATIC, "${JavaInterop.shortName(c.name)}.${callee.name}", c)
+    }
+
+    /** Integer.MAX_VALUE, EventPriority.HIGH */
+    private fun javaStaticField(c: Class<*>, expr: Get): Type {
+        val f = JavaInterop.field(c, expr.name, static = true)
+        if (f == null) {
+            if (JavaInterop.methods(c, expr.name, static = true).isNotEmpty()) {
+                error("'${expr.name}' is a method, so it needs parentheses: .${expr.name}()", expr.pos)
+            } else {
+                val statics = c.fields.filter { java.lang.reflect.Modifier.isStatic(it.modifiers) }.map { it.name }
+                error("${JavaInterop.shortName(c.name)} has no static field '${expr.name}'${didYouMean(expr.name, statics)}", expr.pos)
+            }
+            return ErrorType
+        }
+        usesJava = true
+        javaFields[expr] = f
+        val type = JavaInterop.type(f.genericType, emptyMap())
+        return if (JavaInterop.nullableField(f)) nullable(type) else type
+    }
+
+    /** Random(42), ArrayList<String>() */
+    private fun javaConstructorCall(c: Class<*>, call: Call): Type {
+        val name = JavaInterop.shortName(c.name)
+        if (c.isInterface || java.lang.reflect.Modifier.isAbstract(c.modifiers)) {
+            error("'$name' is ${if (c.isInterface) "an interface" else "abstract"} in Java, so it can't be created directly", call.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        val ctors = JavaInterop.constructors(c, forSubclass = false)
+        if (ctors.isEmpty()) {
+            error("'$name' has no public constructor", call.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        return javaCall(ctors, { emptyMap() }, call, JavaCallKind.CONSTRUCTOR, name, c)
+    }
+
+    /** A Zyn Sig for a Java method or constructor, so calls are checked like Zyn calls. */
+    private fun javaSig(e: java.lang.reflect.Executable, vars: Map<String, Type>, name: String): Sig {
+        val classVars = if (e is java.lang.reflect.Constructor<*>) e.declaringClass.typeParameters.map { it.name } else emptyList()
+        val ownVars = e.typeParameters.map { it.name }
+        val typeParams = (classVars + ownVars).distinct().map { TypeParam(it, null, Pos(0, 0)) }
+        val all = vars + (classVars + ownVars).associateWith { ParamType(it) }
+        val params = (0 until e.parameterCount).map { i ->
+            val vararg = e.isVarArgs && i == e.parameterCount - 1
+            SigParam(e.parameters[i].name, JavaInterop.paramType(e, i, all, vararg), false, vararg)
+        }
+        val ret = when (e) {
+            is java.lang.reflect.Method -> JavaInterop.type(e.genericReturnType, all).let { if (JavaInterop.nullableResult(e)) nullable(it) else it }
+            else -> {
+                val c = e.declaringClass
+                val base = JavaInterop.classType(c)
+                if (base is SimpleType && base.name == c.name) SimpleType(c.name, classVars.map { ParamType(it) }) else base
+            }
+        }
+        return Sig(name, typeParams, null, params, ret, if (e is java.lang.reflect.Method) SigKind.FUNCTION else SigKind.CONSTRUCTOR)
+    }
+
+    /** The type of an expression, without reporting errors or keeping inferences (to rank overloads). */
+    private fun quietType(e: Expr): Type? {
+        val saved = errors
+        errors = mutableListOf()
+        val m = u.mark()
+        val t = try { checkExpr(e) } catch (ex: ZynError) { null }
+        errors = saved
+        u.undo(m)
+        return t
+    }
+
+    /** Picks the Java overload that fits the arguments best (println(long) over println(int) for an Int), and checks the call. */
+    private fun javaCall(
+        candidates: List<java.lang.reflect.Executable>,
+        varsOf: (java.lang.reflect.Executable) -> Map<String, Type>,
+        call: Call,
+        kind: JavaCallKind,
+        what: String,
+        owner: Class<*>,
+    ): Type {
+        usesJava = true
+        if (call.named.isNotEmpty()) {
+            error("Java's $what has no parameter names: pass the arguments in order", call.named.first().second.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        val n = call.args.size
+        val fitting = candidates.filter { e -> if (e.isVarArgs) n >= e.parameterCount - 1 else n == e.parameterCount }
+        if (fitting.isEmpty()) {
+            val counts = candidates.map { it.parameterCount }.distinct().sorted().joinToString(" or ")
+            error("$what takes $counts argument${if (counts == "1") "" else "s"}, but got $n", call.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        val argTypes = call.args.map { if (it is Lambda) null else quietType(it) }
+        fun cost(e: java.lang.reflect.Executable): Int = e.parameterTypes.withIndex().sumOf { (i, pc) ->
+            if (e.isVarArgs && i == e.parameterCount - 1) 3 else JavaInterop.cost(pc, argTypes.getOrNull(i), loader.java)
+        } + if (e.isVarArgs) 20 else 0
+        val ranked = fitting.sortedBy(::cost)
+        fun run(e: java.lang.reflect.Executable): Type {
+            call.args.forEach { samConversions.remove(it) }
+            val t = callSig(javaSig(e, varsOf(e), what), null, call)
+            javaCalls[call] = JavaCall(e, kind, owner)
+            return t
+        }
+        if (ranked.size == 1) return run(ranked[0])
+        for (e in ranked) {
+            var result: Type = ErrorType
+            if (attempt { result = run(e) }) return result
+        }
+        return run(ranked[0]) // none fits: report the closest one's errors
+    }
+
+    /** For a Java interface with one abstract method (Runnable, Comparator<T>, ...): the interface and the function type it stands for. */
+    private fun samFor(expected: Type): Pair<Class<*>, FnType>? {
+        val t = nonNull(expected) as? SimpleType ?: return null
+        if (!JavaInterop.isJava(t)) return null
+        val c = loader.java.find(t.name) ?: return null
+        val m = JavaInterop.samMethod(c) ?: return null
+        val vars = varsFor(t, m.declaringClass)
+        return c to FnType(m.genericParameterTypes.map { JavaInterop.type(it, vars) }, JavaInterop.type(m.genericReturnType, vars))
+    }
+
+    /** `class MyPlugin : JavaPlugin()` or `class Handler : Listener` */
+    private fun javaSuper(info: ClassInfo, t: SimpleType, ref: SuperRef) {
+        val c = loader.java.find(t.name) ?: return
+        usesJava = true
+        when {
+            c.isInterface -> {
+                if (ref.args != null) error("'${show(t)}' is an interface, so it has no constructor. Remove the ( )", ref.pos)
+                info.interfaces += t
+            }
+            info.decl.isInterface -> error("An interface can only extend other interfaces", ref.pos)
+            ref.args == null -> error("Call the superclass's constructor: ${show(t)}(...)", ref.pos)
+            info.superclass != null -> error("A class can only extend one class", ref.pos)
+            java.lang.reflect.Modifier.isFinal(c.modifiers) -> error("'${show(t)}' is final in Java, so it can't be extended", ref.pos)
+            else -> info.superclass = t
+        }
+    }
+
+    private fun javaSuperConstructor(info: ClassInfo, superclass: SimpleType, ref: SuperRef) {
+        val c = loader.java.find(superclass.name) ?: return
+        val ctors = JavaInterop.constructors(c, forSubclass = true)
+        if (ctors.isEmpty()) {
+            error("'${show(superclass)}' has no constructor a subclass can call", ref.pos)
+            return
+        }
+        val call = Call(Variable(show(superclass), ref.pos), ref.args!!, ref.pos, ref.named)
+        javaCall(ctors, { varsFor(superclass, it.declaringClass) }, call, JavaCallKind.SUPER, show(superclass), c)
+        javaCalls[call]?.let { javaSuperCtors[info] = it }
+    }
+
+    /** The Java methods [m] could override: same name and number of parameters, in the Java classes and interfaces above. */
+    private fun javaOverridable(info: ClassInfo, name: String, arity: Int): List<Pair<java.lang.reflect.Method, SimpleType>> {
+        val result = mutableListOf<Pair<java.lang.reflect.Method, SimpleType>>()
+        for (js in javaSupers(info.type())) {
+            val c = loader.java.find(js.name) ?: continue
+            for (jm in JavaInterop.methods(c, name, static = false)) {
+                if (jm.parameterCount == arity && !java.lang.reflect.Modifier.isFinal(jm.modifiers)) result += jm to js
+            }
+        }
+        return result
+    }
+
+    /** Checks a method that overrides a Java method. Returns false if it overrides nothing in Java. */
+    private fun javaOverride(info: ClassInfo, m: MethodInfo): Boolean {
+        val candidates = javaOverridable(info, m.decl.name, m.decl.params.size)
+        if (candidates.isEmpty()) return false
+        val mine = sigOf(m.sym)
+        val match = candidates.firstOrNull { (jm, js) ->
+            val vars = varsFor(info.type(), jm.declaringClass).ifEmpty { varsFor(js, jm.declaringClass) }
+            jm.genericParameterTypes.withIndex().all { (i, pt) -> u.same(nonNull(mine.params[i].type), nonNull(JavaInterop.type(pt, vars))) }
+        }
+        if (match == null) {
+            val (jm, _) = candidates.first()
+            val shown = jm.genericParameterTypes.joinToString(", ", "(", ")") { show(JavaInterop.type(it, emptyMap())) }
+            error("'${m.decl.name}' must take the same parameters as in ${JavaInterop.shortName(jm.declaringClass.name)}: $shown", m.decl.pos)
+            return true
+        }
+        usesJava = true
+        javaOverrides[m] = match.first
+        if (!m.decl.isOverride) error("'${m.decl.name}' is already in ${JavaInterop.shortName(match.first.declaringClass.name)}. Mark it 'override' to replace it", m.decl.pos)
+        val javaRet = JavaInterop.type(match.first.genericReturnType, varsFor(info.type(), match.first.declaringClass))
+        if (!u.assignable(mine.ret, javaRet)) {
+            error("'${m.decl.name}' must return ${show(javaRet)}, like in ${JavaInterop.shortName(match.first.declaringClass.name)}", m.decl.pos)
+        }
+        return true
+    }
+
+    /** A class must implement the abstract methods of the Java classes and interfaces it extends. */
+    private fun checkJavaAbstract(info: ClassInfo) {
+        val supers = javaSupers(info.type()).mapNotNull { loader.java.find(it.name) }
+        if (supers.isEmpty()) return
+        val implemented = info.methods.values.mapNotNull { javaOverrides[it] }.map { it.name to it.parameterTypes.toList() }.toMutableSet()
+        // ...and what the Java superclass already implements
+        val javaSuperclass = supers.firstOrNull { !it.isInterface }
+        javaSuperclass?.methods?.filter { !java.lang.reflect.Modifier.isAbstract(it.modifiers) }?.forEach { implemented += it.name to it.parameterTypes.toList() }
+        for (c in supers) {
+            for (jm in c.methods) {
+                if (!java.lang.reflect.Modifier.isAbstract(jm.modifiers) || jm.isSynthetic) continue
+                if ((jm.name to jm.parameterTypes.toList()) in implemented) continue
+                if (Any::class.java.methods.any { it.name == jm.name && it.parameterTypes.contentEquals(jm.parameterTypes) }) continue
+                val params = jm.genericParameterTypes.joinToString(", ") { show(JavaInterop.type(it, emptyMap())) }
+                error("${info.name} must implement '${jm.name}($params)' from ${JavaInterop.shortName(jm.declaringClass.name)}", info.decl.pos)
+                implemented += jm.name to jm.parameterTypes.toList()
+            }
+        }
+    }
+
+    // ---- Annotations ----
+
+    private fun checkAnnotations(decl: Any, annotations: List<Annotation>, target: java.lang.annotation.ElementType) {
+        if (annotations.isEmpty()) return
+        val resolved = mutableListOf<ResolvedAnnotation>()
+        for (a in annotations) {
+            val c = (scope.lookup(a.name) as? JavaClassSym)?.c ?: loader.java.find(a.name)
+            if (c == null) {
+                error("Unknown annotation '@${a.name}'. Import its Java class, like: import org.example.${a.name}", a.pos)
+                continue
+            }
+            usesJava = true
+            if (!c.isAnnotation) {
+                error("'${a.name}' isn't an annotation", a.pos)
+                continue
+            }
+            val allowed = c.getAnnotation(java.lang.annotation.Target::class.java)?.value
+            if (allowed != null && target !in allowed) {
+                val where = mapOf(java.lang.annotation.ElementType.TYPE to "classes", java.lang.annotation.ElementType.METHOD to "methods and functions",
+                    java.lang.annotation.ElementType.FIELD to "properties")
+                error("@${a.name} can't be used on ${where[target]}", a.pos)
+                continue
+            }
+            val values = mutableListOf<Pair<String, Any>>()
+            for ((name, expr) in a.args) {
+                val element = c.declaredMethods.firstOrNull { it.name == name } ?: run {
+                    error("@${a.name} has no element '$name'${didYouMean(name, c.declaredMethods.map { it.name })}", expr.pos)
+                    null
+                } ?: continue
+                annotationValue(expr, element.returnType)?.let { values += name to it }
+            }
+            for (element in c.declaredMethods) {
+                if (element.defaultValue == null && a.args.none { it.first == element.name }) {
+                    error("@${a.name} needs a value for '${element.name}'", a.pos)
+                }
+            }
+            resolved += ResolvedAnnotation(c, values, null)
+        }
+        annotationsOf[decl] = resolved
+    }
+
+    /** A constant for an annotation element of Java type [type]: a literal, an enum constant, or a list of them for arrays. */
+    private fun annotationValue(e: Expr, type: Class<*>): Any? {
+        fun fail(): Any? {
+            error("An annotation value must be a constant (a number, string, true/false, or a Java enum constant)", e.pos)
+            return null
+        }
+        if (type.isArray) {
+            val items = if (e is ListLit) e.items else listOf(e)
+            return items.map { annotationValue(it, type.componentType) ?: return null }
+        }
+        val negative = e is Unary && e.op.type == MINUS
+        val lit = if (negative) (e as Unary).operand else e
+        return when {
+            type == String::class.java -> if (e is StringLit) e.value else fail()
+            type == Boolean::class.javaPrimitiveType -> if (e is BoolLit) e.value else fail()
+            type == Char::class.javaPrimitiveType -> if (e is CharLit) e.value else fail()
+            type == Long::class.javaPrimitiveType || type == Int::class.javaPrimitiveType ||
+                type == Short::class.javaPrimitiveType || type == Byte::class.javaPrimitiveType ->
+                if (lit is IntLit) (if (negative) -lit.value else lit.value) else fail()
+            type == Double::class.javaPrimitiveType || type == Float::class.javaPrimitiveType -> when (lit) {
+                is FloatLit -> if (negative) -lit.value else lit.value
+                is IntLit -> (if (negative) -lit.value else lit.value).toDouble()
+                else -> fail()
+            }
+            type.isEnum -> {
+                val name = when {
+                    e is Get && e.obj is Variable && ((scope.lookup(e.obj.name) as? JavaClassSym)?.c == type) -> e.name
+                    else -> return fail()
+                }
+                if (type.enumConstants.none { (it as Enum<*>).name == name }) {
+                    error("${JavaInterop.shortName(type.name)} has no constant '$name'", e.pos)
+                    null
+                } else JavaEnumConstant(type, name)
+            }
+            else -> {
+                error("Annotation values of type ${type.simpleName} aren't supported yet", e.pos)
+                null
+            }
+        }
     }
 
     // ---- Lambdas -------------------------------------------------------------
@@ -2477,6 +2982,9 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     /** The class's version of method [name]: its own, or inherited (for super calls and dispatch). */
     fun findMethodInfo(t: SimpleType, name: String): MethodInfo? = findMethod(t, name)?.first
+
+    /** A Java class by its full name, from the program's classpath. */
+    fun javaClass(name: String): Class<*>? = loader.java.find(name)
 
     /** The signature of a method, with its declaring class's type parameters as they are. */
     fun methodSigOf(m: MethodInfo): Sig = sigOf(m.sym)

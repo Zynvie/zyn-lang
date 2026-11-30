@@ -51,6 +51,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
     // ---- Statements ------------------------------------------------------
 
     private fun statement(): Stmt = when {
+        check(AT) -> annotated { statement() }
         match(LET) -> letStatement(mutable = false)
         match(VAR) -> letStatement(mutable = true)
         match(FN) -> function()
@@ -75,6 +76,38 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         check(LBRACE) && !startsLambdaWithParams() ->
             throw syntaxError("A block can't stand on its own. Use it with if, while or for", peek().pos)
         else -> expressionOrAssignment()
+    }
+
+    /** Annotations, then the declaration they belong to: `@EventHandler fn onJoin(...)` */
+    private fun annotated(declaration: () -> Stmt): Stmt {
+        val annotations = mutableListOf<Annotation>()
+        while (check(AT)) {
+            val at = advance()
+            val name = StringBuilder(consume(IDENTIFIER, "Expected an annotation name after '@'").text)
+            while (match(DOT)) name.append('.').append(consume(IDENTIFIER, "Expected a name after '.'").text)
+            val args = mutableListOf<Pair<String, Expr>>()
+            if (match(LPAREN)) {
+                skipNewlines()
+                while (!check(RPAREN)) {
+                    val named = check(IDENTIFIER) && tokens[current + 1].type == EQ
+                    val argName = if (named) advance().text.also { advance() } else "value"
+                    skipNewlines()
+                    args += argName to expression()
+                    skipNewlines()
+                    if (!match(COMMA)) break
+                    skipNewlines()
+                }
+                consume(RPAREN, "Expected ')' after the annotation's values")
+            }
+            annotations += Annotation(name.toString(), args, at.pos)
+            skipNewlines()
+        }
+        return when (val decl = declaration()) {
+            is FnDecl -> decl.copy(annotations = annotations)
+            is ClassDecl -> decl.copy(annotations = annotations)
+            is LetStmt -> decl.copy(annotations = annotations)
+            else -> throw syntaxError("Annotations can only go before fn, class, interface, let or var", annotations.first().pos)
+        }
     }
 
     private fun letStatement(mutable: Boolean): Stmt {
@@ -290,6 +323,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
     }
 
     private fun classMember(isInterface: Boolean): Stmt {
+        if (check(AT)) return annotated { classMember(isInterface) }
         val token = peek()
         val isOpen = match(OPEN)
         val isOverride = !isOpen && match(OVERRIDE)

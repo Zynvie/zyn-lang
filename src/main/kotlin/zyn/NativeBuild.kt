@@ -75,6 +75,10 @@ fun compileToC(source: String, file: String, loader: ModuleLoader = ModuleLoader
     val errors = checker.check(program, prelude)
     if (errors.isNotEmpty()) return null to CompileResult(null, errors, checker.warnings)
     checkCompilable(checker)
+    if (checker.usesJava) {
+        val pos = program.filterIsInstance<ImportStmt>().firstOrNull()?.pos
+        throw ZynError("Compile error", "Native programs can't use Java classes: build this one for the JVM (zyn build without --native)", pos)
+    }
     val c = NativeCompiler(checker, file).compile(programFiles(checker, program, prelude, file), testMode)
     return c to CompileResult(null, emptyList(), checker.warnings)
 }

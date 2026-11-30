@@ -246,6 +246,91 @@ public final class Zyn {
         throw new ZynException("Cannot loop over a " + typeName(value));
     }
 
+    // ---- Java interop ----------------------------------------------------------
+
+    /** Zyn's 64-bit Int, passed where Java wants an int. */
+    public static int javaInt(long n) {
+        if (n < Integer.MIN_VALUE || n > Integer.MAX_VALUE) throw new ZynException(n + " is too big for a Java int");
+        return (int) n;
+    }
+
+    public static short javaShort(long n) {
+        if (n < Short.MIN_VALUE || n > Short.MAX_VALUE) throw new ZynException(n + " is too big for a Java short");
+        return (short) n;
+    }
+
+    public static byte javaByte(long n) {
+        if (n < Byte.MIN_VALUE || n > Byte.MAX_VALUE) throw new ZynException(n + " is too big for a Java byte");
+        return (byte) n;
+    }
+
+    /** A value from Java, as Zyn sees it: Integer → Long, Float → Double, arrays → lists. */
+    public static Object fromJava(Object value) {
+        if (value instanceof Integer || value instanceof Short || value instanceof Byte) return ((Number) value).longValue();
+        if (value instanceof Float f) return f.doubleValue();
+        if (value != null && value.getClass().isArray()) {
+            int n = java.lang.reflect.Array.getLength(value);
+            java.util.ArrayList<Object> list = new java.util.ArrayList<>(n);
+            for (int i = 0; i < n; i++) list.add(fromJava(java.lang.reflect.Array.get(value, i)));
+            return list;
+        }
+        return value;
+    }
+
+    /** A Zyn value, as Java wants it for [type]: Long → Integer for an Integer, a list → an array, ... */
+    public static Object toJava(Object value, Class<?> type) {
+        if (value == null) return null;
+        if (type == int.class || type == Integer.class) return javaInt(((Number) value).longValue());
+        if (type == long.class || type == Long.class) return ((Number) value).longValue();
+        if (type == short.class || type == Short.class) return javaShort(((Number) value).longValue());
+        if (type == byte.class || type == Byte.class) return javaByte(((Number) value).longValue());
+        if (type == double.class || type == Double.class) return ((Number) value).doubleValue();
+        if (type == float.class || type == Float.class) return ((Number) value).floatValue();
+        if (type.isArray() && value instanceof java.util.List<?> list) {
+            Class<?> component = type.getComponentType();
+            Object array = java.lang.reflect.Array.newInstance(component, list.size());
+            for (int i = 0; i < list.size(); i++) java.lang.reflect.Array.set(array, i, toJava(list.get(i), component));
+            return array;
+        }
+        return value;
+    }
+
+    /** Java results aren't null unless Java says so (@Nullable): checked as they arrive. */
+    public static Object notNull(Object value, String what) {
+        if (value == null) throw new ZynException(what + " returned null. If it can, use it where null is allowed, like: let x: Thing? = ...");
+        return value;
+    }
+
+    /**
+     * A Zyn function where Java wants an interface with one method, like Runnable or Comparator:
+     * an object of that interface whose method calls the function.
+     */
+    public static Object sam(Class<?> iface, Fn fn) {
+        return java.lang.reflect.Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface}, (proxy, method, args) -> {
+            if (method.getDeclaringClass() == Object.class) {
+                switch (method.getName()) {
+                    case "equals": return proxy == args[0];
+                    case "hashCode": return System.identityHashCode(proxy);
+                    default: return fn.toString();
+                }
+            }
+            if (method.isDefault()) return java.lang.reflect.InvocationHandler.invokeDefault(proxy, method, args);
+            Object[] in = args == null ? new Object[0] : args;
+            for (int i = 0; i < in.length; i++) in[i] = fromJava(in[i]);
+            Object result = switch (in.length) {
+                case 0 -> fn.call0();
+                case 1 -> fn.call1(in[0]);
+                case 2 -> fn.call2(in[0], in[1]);
+                case 3 -> fn.call3(in[0], in[1], in[2]);
+                default -> fn.callN(in);
+            };
+            Class<?> ret = method.getReturnType();
+            if (ret == void.class) return null;
+            if (ret == boolean.class || ret == char.class) return result;
+            return toJava(result, ret);
+        });
+    }
+
     // ---- Starting a program --------------------------------------------------
 
     /**

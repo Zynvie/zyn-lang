@@ -54,6 +54,7 @@ class Lexer(
             '}' -> { brackets.removeLastOrNull(); add(RBRACE) }
             ',' -> add(COMMA)
             ':' -> add(COLON)
+            '@' -> add(AT)
             '.' -> when {
                 match(".<") -> add(DOT_DOT_LT)
                 match(".") -> add(DOT_DOT)

@@ -147,7 +147,14 @@ data class LetStmt(
     val type: TypeRef?,
     val value: Expr,
     override val pos: Pos,
+    val annotations: List<Annotation> = emptyList(),
 ) : Stmt
+
+/**
+ * `@EventHandler` or `@Deprecated(since = "2")` before a declaration: a Java annotation, kept in the
+ * compiled class files. [args] are (element name, value); a single value without a name is `value`.
+ */
+data class Annotation(val name: String, val args: List<Pair<String, Expr>>, val pos: Pos)
 
 /** `x = ...`, `items[0] += ...`, `dog.energy -= 1` and so on. [target] is a Variable, Index or Get. */
 data class AssignStmt(val target: Expr, val op: Token, val value: Expr, override val pos: Pos) : Stmt
@@ -178,6 +185,7 @@ data class FnDecl(
     val isOpen: Boolean = false,
     val isOverride: Boolean = false,
     val isAbstract: Boolean = false, // an interface method without a body
+    val annotations: List<Annotation> = emptyList(),
 ) : Stmt
 
 data class ReturnStmt(val value: Expr?, override val pos: Pos) : Stmt
@@ -214,6 +222,7 @@ data class ClassDecl(
     val isOpen: Boolean,
     val isInterface: Boolean,
     override val pos: Pos,
+    val annotations: List<Annotation> = emptyList(),
 ) : Stmt
 
 /** A constructor parameter. With `let`/`var` it's also a property. */
