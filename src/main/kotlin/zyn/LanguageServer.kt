@@ -1263,6 +1263,7 @@ class LanguageServer(
 
         if (wanted("quickfix")) {
             for (d in context["diagnostics"] as? List<Map<String, Any?>> ?: emptyList()) {
+                actions += fixes(uri, text, a, d)
                 val (name, receiver) = unknownName(d["message"] as? String ?: continue) ?: continue
                 val choices = if (receiver != null) {
                     // A missing extension function: the files that declare one for this type
@@ -1290,6 +1291,122 @@ class LanguageServer(
             ImportEditor.organize(text)?.let { actions += action("Organize imports", "source.organizeImports", uri, listOf(it)) }
         }
         return actions
+    }
+
+    /** Quick fixes for one diagnostic (other than imports). */
+    @Suppress("UNCHECKED_CAST")
+    private fun fixes(uri: String, text: String, a: Analysis, d: Map<String, Any?>): List<Map<String, Any?>> {
+        val message = d["message"] as? String ?: return emptyList()
+        val (line0, col0) = (d["range"] as Map<String, Any?>)["start"].let { s -> s as Map<String, Any?>; (s["line"] as Number).toInt() to (s["character"] as Number).toInt() }
+        val lines = text.lines()
+        val line = lines.getOrNull(line0) ?: return emptyList()
+        val out = mutableListOf<Map<String, Any?>>()
+        fun fix(title: String, vararg edits: TextChange, preferred: Boolean = true) { out += action(title, "quickfix", uri, edits.toList(), d, preferred) }
+        val c = a.checker
+        fun <V> at(map: Map<Pos, V>?): V? = map?.entries?.firstOrNull { (p, _) -> p.line == line0 + 1 && p.col == col0 + 1 && (p.file.isEmpty() || p.file == a.file) }?.value
+
+        // "Unknown variable 'cout'. Did you mean 'count'?"
+        Regex("""Did you mean '([A-Za-z_][A-Za-z0-9_]*)'\?""").find(message)?.let { m ->
+            val word = Regex("""[A-Za-z_][A-Za-z0-9_]*""").find(line, col0)?.takeIf { it.range.first == col0 } ?: return@let
+            fix("Change to '${m.groupValues[1]}'", TextChange(line0, col0, line0, col0 + word.value.length, m.groupValues[1]))
+        }
+        // "'x' never changes, so it can be 'let' instead of 'var'"
+        if ("can be 'let' instead of 'var'" in message && line.startsWith("var", col0)) {
+            fix("Change 'var' to 'let'", TextChange(line0, col0, line0, col0 + 3, "let"))
+        }
+        // Unused names
+        Regex("""^(?:The loop variable )?'([A-Za-z_][A-Za-z0-9_]*)' is never used""").find(message)?.let { m ->
+            val name = m.groupValues[1]
+            val at = Regex("""(?<![A-Za-z0-9_])${Regex.escape(name)}(?![A-Za-z0-9_])""").find(line, col0) ?: return@let
+            if ("Name it _" in message || "Use _ in the pattern" in message) {
+                fix("Replace '$name' with _", TextChange(line0, at.range.first, line0, at.range.last + 1, "_"))
+            } else {
+                fix("Rename to '_$name' (unused on purpose)", TextChange(line0, at.range.first, line0, at.range.first, "_"))
+            }
+        }
+        // "'speak' is already in Animal. Mark it 'override' to replace it"
+        if ("Mark it 'override'" in message) {
+            val open = Regex("""\bopen\s+fn\b""").find(line, col0)
+            if (open != null && open.range.first == col0) fix("Add 'override'", TextChange(line0, col0, line0, col0 + 4, "override"))
+            else Regex("""\bfn\b""").find(line, col0)?.let { fix("Add 'override'", TextChange(line0, it.range.first, line0, it.range.first, "override ")) }
+        }
+        // "Cannot use '.length' on a String?, which might be null. Use '?.length' ..."
+        if ("which might be null. Use '?." in message) {
+            var i = col0 - 1
+            while (i >= 0 && line[i].isWhitespace()) i--
+            if (i >= 0 && line[i] == '.' && (i == 0 || line[i - 1] != '?')) fix("Use '?.'", TextChange(line0, i, line0, i + 1, "?."))
+        }
+        // "'match' doesn't cover every case. Missing: ..."
+        if (message.contains("'match' doesn't cover every case") && c != null) {
+            val cases = at(c.missingCases)
+            val close = a.tokens?.let { closingBrace(it, line0 + 1, col0 + 1) }
+            if (cases != null && close != null) {
+                val (cl, cc) = close
+                val closeLine = lines[cl - 1]
+                val branches = cases.map { "$it -> panic(\"Not written yet\")" }
+                val edit = if (closeLine.take(cc - 1).isBlank()) {
+                    // The } on its own line: a line for each branch, indented like the others
+                    val firstArm = lines.drop(line0 + 1).firstOrNull { it.isNotBlank() }
+                    val indent = firstArm?.takeWhile { it == ' ' || it == '\t' }?.takeIf { cl - 1 > line0 } ?: (closeLine.takeWhile { it == ' ' || it == '\t' } + "    ")
+                    TextChange(cl - 1, 0, cl - 1, 0, branches.joinToString("") { "$indent$it\n" })
+                } else {
+                    // A match on one line
+                    val before = closeLine.take(cc - 1).trimEnd()
+                    TextChange(cl - 1, before.length, cl - 1, cc - 1, ", " + branches.joinToString(", ") + " ")
+                }
+                fix("Add the missing branches (${cases.joinToString(", ") { it.substringBefore('(') }})", edit)
+            }
+        }
+        // "Mute must implement 'speak' from Speaker"
+        if (" must implement '" in message && c != null) {
+            val stubs = at(c.missingMembers)
+            val tokens = a.tokens
+            if (stubs != null && tokens != null) {
+                val indent = line.takeWhile { it == ' ' || it == '\t' }
+                val body = bodyBrace(tokens, line0 + 1, col0 + 1)
+                val edit = if (body == null) {
+                    // No body yet: add one
+                    val end = lines[line0].length
+                    TextChange(line0, end, line0, end, " {\n" + stubs.joinToString("\n") { "$indent    $it" } + "\n$indent}")
+                } else {
+                    val (cl, cc) = body
+                    val closeLine = lines[cl - 1]
+                    if (closeLine.take(cc - 1).isBlank()) TextChange(cl - 1, 0, cl - 1, 0, stubs.joinToString("") { "$indent    $it\n" })
+                    else TextChange(cl - 1, cc - 1, cl - 1, cc - 1, "\n" + stubs.joinToString("") { "$indent    $it\n" } + indent)
+                }
+                fix("Implement the missing members (${stubs.size})", edit)
+            }
+        }
+        return out
+    }
+
+    /** The `}` that closes the first `{` at or after (line, col): its line and column (from 1). */
+    private fun closingBrace(tokens: List<Token>, line: Int, col: Int): Pair<Int, Int>? {
+        val start = tokens.indexOfFirst { it.type == TokenType.LBRACE && (it.pos.line > line || (it.pos.line == line && it.pos.col >= col)) }
+        if (start < 0) return null
+        var depth = 0
+        for (t in tokens.drop(start)) {
+            if (t.type == TokenType.LBRACE) depth++
+            if (t.type == TokenType.RBRACE && --depth == 0) return t.pos.line to t.pos.col
+        }
+        return null
+    }
+
+    /** The `}` that closes the body of the class declared at (line, col), or null if it has no body. */
+    private fun bodyBrace(tokens: List<Token>, line: Int, col: Int): Pair<Int, Int>? {
+        val from = tokens.indexOfFirst { it.pos.line > line || (it.pos.line == line && it.pos.col >= col) }
+        if (from < 0) return null
+        var parens = 0
+        for (t in tokens.drop(from)) {
+            when (t.type) {
+                TokenType.LPAREN -> parens++
+                TokenType.RPAREN -> parens--
+                TokenType.NEWLINE, TokenType.EOF -> if (parens == 0) return null
+                TokenType.LBRACE -> if (parens == 0) return closingBrace(tokens, t.pos.line, t.pos.col)
+                else -> {}
+            }
+        }
+        return null
     }
 
     /** A change replacing all of [old] with [new]. */
