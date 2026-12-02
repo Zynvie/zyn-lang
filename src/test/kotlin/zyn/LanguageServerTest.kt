@@ -677,6 +677,35 @@ class LanguageServerTest {
     }
 
     @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `inlay hints`() {
+        open("""
+            fn greet(who: String, times: Int): String = who.repeat(times)
+            let names = ["Ada", "Grace"].map { n -> greet(n, 2) }
+            let count = 3
+            let user = greet("Ada", 1)
+            for i, name in names {
+                println(name)
+            }
+        """)
+        fun hints() = (request("textDocument/inlayHint", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>)
+            .map { h -> val p = h["position"] as Map<String, Any?>; "${p["line"]}:${p["character"]} ${h["label"]}" }
+        assertEquals(
+            listOf(
+                "1:9 : List<String>",      // names: inferred
+                "1:36 : String",           // the lambda's n
+                "1:49 times:",             // greet(n, 2): the literal 2
+                "3:8 : String",            // user (count = 3 is obvious)
+                "3:17 who:", "3:24 times:",
+                "4:5 : Int", "4:11 : String",  // the loop's i and name
+            ),
+            hints(),
+        )
+        notify("workspace/didChangeConfiguration", mapOf("settings" to mapOf("zyn" to mapOf("inlayHints" to mapOf("types" to false)))))
+        assertEquals(listOf("1:49 times:", "3:17 who:", "3:24 times:"), hints())
+    }
+
+    @Test
     fun `an outline of the file`() {
         open(program)
         val symbols = (request("textDocument/documentSymbol", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>)
