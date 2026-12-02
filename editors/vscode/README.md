@@ -13,8 +13,10 @@ Support for [Zyn](../../README.md) (`.zyn` files):
   *Zyn: Run file* and *Zyn: Run the file's tests*: they run `zyn run` and `zyn test --only "..."` in a terminal
 - **Format Document** in `zyn fmt`'s style; add `"[zyn]": { "editor.formatOnSave": true }` to your settings to
   format on every save
-- Settings: `zyn.path` (the zyn command), `zyn.classpath` (jars for Java classes, outside projects) and
-  `zyn.inlayHints` (`types`, `parameterNames`)
+- **"N references"** above functions, methods and types; click it to see them
+- Settings: `zyn.path` (the zyn command), `zyn.classpath` (jars for Java classes, outside projects),
+  `zyn.inlayHints` (`types`, `parameterNames`), `zyn.referencesLens` (on unless turned off) and
+  `zyn.organizeImportsOnSave` (off unless turned on)
 - comment toggling, bracket matching, auto-closing quotes and indentation
 
 ## Installing
