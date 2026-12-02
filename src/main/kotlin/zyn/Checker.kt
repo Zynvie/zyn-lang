@@ -187,14 +187,24 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     /** The type of each fn, lambda and constructor parameter. */
     val paramTypes = java.util.IdentityHashMap<Param, Type>()
 
+    /** Where each enum variant is declared. */
+    private val variantDecls = java.util.IdentityHashMap<VariantInfo, Pos>()
+
+    /** Where a data type, enum or class is declared. */
+    private fun typeDeclPos(info: Any?): Pos? = when (info) {
+        is ClassInfo -> info.decl.pos
+        null -> null
+        else -> declInfos.entries.firstOrNull { it.value === info }?.key?.pos
+    }
+
     /** Where a symbol is declared, if it's in Zyn code. */
     private fun declPos(sym: Sym?): Pos? = when (sym) {
         is VarSym -> generateSequence(sym) { it.origin }.last().pos
         is FnSym -> sym.decl.pos
-        is ConstructorSym -> sym.klass?.decl?.pos ?: (sym.data ?: sym.variant?.enum)?.let { info -> declInfos.entries.firstOrNull { it.value === info }?.key?.pos }
+        is ConstructorSym -> sym.klass?.decl?.pos ?: sym.variant?.let { variantDecls[it] } ?: typeDeclPos(sym.data)
         is InterfaceSym -> sym.info.decl.pos
-        is EnumTypeSym -> declInfos.entries.firstOrNull { it.value === sym.info }?.key?.pos
-        is UnitVariantSym -> declInfos.entries.firstOrNull { it.value === sym.variant.enum }?.key?.pos
+        is EnumTypeSym -> typeDeclPos(sym.info)
+        is UnitVariantSym -> variantDecls[sym.variant]
         is ExtensionSym -> sym.functions.singleOrNull()?.decl?.pos
         else -> null
     }
@@ -203,6 +213,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private fun memberPos(t: Type, name: String): Pos? {
         val n = norm(nonNull(t)) as? SimpleType ?: return null
         findMethod(n, name)?.let { return it.first.decl.pos }
+        // A data type's field
+        (scope.lookupType(n.name) ?: allTypes[n.name])?.takeIf { it is DataInfo }?.let { info ->
+            (declInfos.entries.firstOrNull { it.value === info }?.key as? DataDecl)?.fields?.firstOrNull { it.name == name }?.let { return it.pos }
+        }
         var info = classInfoOf(n)
         while (info != null) {
             info.decl.params.firstOrNull { it.property && it.param.name == name }?.let { return it.param.pos }
@@ -516,7 +530,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 if (args.isNotEmpty()) error("The type parameter '$name' doesn't take type arguments", ref.pos)
                 ParamType(name)
             }
-            else -> when (val info = scope.lookupType(name)) {
+            else -> when (val info = scope.lookupType(name).also { info -> typeDeclPos(info)?.let { definitions[ref] = it } }) {
                 is DataInfo -> if (info.typeParams.isEmpty()) noArgs(name, args, ref) else
                     expectArgs(info.typeParams.size, "$name<${info.typeParams.joinToString(", ") { "Int" }}>")
                 is EnumInfo -> if (info.typeParams.isEmpty()) noArgs(name, args, ref) else
@@ -834,7 +848,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private fun defineEnum(decl: EnumDecl, info: EnumInfo) {
         val outer = scope
         withTypeParams(info.typeParams) {
-            info.variants = decl.variants.map { VariantInfo(info, it.name, it.fields?.let(::fieldsOf)) }
+            info.variants = decl.variants.map { v -> VariantInfo(info, v.name, v.fields?.let(::fieldsOf)).also { variantDecls[it] = v.pos } }
             defineSymbol(outer, decl.name, EnumTypeSym(info), decl.pos)
             for ((v, vDecl) in info.variants.zip(decl.variants)) {
                 val sym = variantSym(v, vDecl.fields ?: emptyList(), decl)
@@ -2056,6 +2070,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             val sym = scope.lookup(expr.obj.name)
             if (sym is EnumTypeSym) {
                 sym.info.variants.firstOrNull { it.name == expr.name && it.fields == null }?.let { variantRefs[expr] = it }
+                sym.info.variants.firstOrNull { it.name == expr.name }?.let { v -> variantDecls[v]?.let { definitions[expr] = it } }
+                typeDeclPos(sym.info)?.let { definitions[expr.obj] = it }
                 return enumMember(sym.info, expr.name, expr.pos)
             }
             if (sym is ModuleSym) {
@@ -3198,10 +3214,12 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                     is AmbiguousSym -> ambiguous(sym, p.pos)
                     is UnitVariantSym -> {
                         patternTargets[p] = sym.variant
+                        declPos(sym)?.let { definitions[p] = it }
                         checkVariantSubject(sym.variant.enum.name, p.name, subject, p.pos)
                     }
                     is ConstructorSym -> {
                         (sym.data ?: sym.variant)?.let { patternTargets[p] = it }
+                        declPos(sym)?.let { definitions[p] = it }
                         if (sym.klass != null) {
                             error("Classes can't be used as patterns. Use 'is': match { x is ${p.name} -> ... }", p.pos)
                             return
@@ -3270,11 +3288,13 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             is AmbiguousSym -> ambiguous(target, p.pos)
             is UnitVariantSym -> {
                 patternTargets[p] = target.variant
+                variantDecls[target.variant]?.let { definitions[p] = it }
                 if (!p.args.isNullOrEmpty()) error("'$shown' has no fields to match", p.pos)
                 checkVariantSubject(target.variant.enum.name, shown, subject, p.pos)
             }
             is ConstructorSym -> {
                 (target.data ?: target.variant)?.let { patternTargets[p] = it }
+                declPos(target)?.let { definitions[p] = it }
                 if (target.klass != null) {
                     error("Classes can't be used as patterns. Use 'is': match { x is $shown -> ... }", p.pos)
                     return

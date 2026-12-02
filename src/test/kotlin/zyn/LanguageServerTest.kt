@@ -226,6 +226,64 @@ class LanguageServerTest {
         assertOffers(complete("import java.lang.StringBuilder\nlet s = StringBuilder().append(\"a\").|"), "append", "length", "reverse")
     }
 
+    /** "line:col" (from 0) of each place in [result] (locations or highlights). */
+    @Suppress("UNCHECKED_CAST")
+    private fun places(result: Any?): List<String> = (result as List<Map<String, Any?>>).map { r ->
+        val range = (r["range"] ?: (r["location"] as Map<String, Any?>)["range"]) as Map<String, Any?>
+        val (l, c) = startOf(range)
+        val file = (r["uri"] as String?)?.substringAfterLast('/')?.let { "$it:" } ?: ""
+        "$file$l:$c"
+    }
+
+    @Test
+    fun `highlighting a name's other uses`() {
+        open("""
+            enum Shape {
+                Circle(r: Float)
+                Square
+            }
+            fn area(s: Shape, scale: Float): Float {
+                let k = 2.0
+                for i, x in [1, 2] {
+                    println(i + x)
+                }
+                return match s {
+                    Circle(r) -> r * k * scale
+                    Square -> k
+                }
+            }
+            println(area(Square, 1.0) + area(Circle(1.0), 2.0))
+        """)
+        fun hl(line: Int, col: Int) = places(request("textDocument/documentHighlight", at(line, col)))
+        assertEquals(listOf("5:8", "10:25", "11:18"), hl(5, 8))            // let k
+        assertEquals(listOf("4:18", "10:29"), hl(10, 33))                  // the parameter scale
+        assertEquals(listOf("6:8", "7:16"), hl(6, 8))                      // loop variable i, not x
+        assertEquals(listOf("6:11", "7:20"), hl(7, 20))                    // x
+        assertEquals(listOf("4:3", "14:8", "14:28"), hl(14, 30))          // the function area
+        assertEquals(listOf("1:4", "10:8", "14:33"), hl(1, 4))             // the enum case Circle
+        assertEquals(listOf("2:4", "11:8", "14:13"), hl(11, 9))            // Square, in a pattern
+        assertEquals(listOf("0:5", "4:11"), hl(0, 6))                      // the enum type, in a parameter's type
+        assertEquals(listOf("10:15", "10:21"), hl(10, 15))                 // a pattern's variable
+    }
+
+    @Test
+    fun `finding references across a project`() {
+        File(dir, "build.zyn").writeText("project {\n    main = \"main.zyn\"\n}\n")
+        File(dir, "lib").mkdirs()
+        File(dir, "lib/shapes.zyn").writeText("data Point(x: Float, y: Float)\n\nfn area(w: Float, h: Float): Float = w * h\n")
+        // Not open, and not imported by main.zyn: found because it's in the project
+        File(dir, "other.zyn").writeText("import lib.shapes.{area, Point}\nfn twice(p: Point): Float = area(p.x, p.y) * 2.0\n")
+        open("import lib.shapes.{Point, area}\nlet p = Point(1.0, 2.0)\nprintln(area(p.x, 3.0))\n")
+        assertEquals(emptyList(), diagnostics())
+        fun refs(line: Int, col: Int) = places(request("textDocument/references", at(line, col) + ("context" to mapOf("includeDeclaration" to true))))
+        // area: declared in shapes.zyn, imported and called in main.zyn and other.zyn
+        assertEquals(listOf("shapes.zyn:2:3", "main.zyn:0:26", "main.zyn:2:8", "other.zyn:0:19", "other.zyn:1:28"), refs(2, 9))
+        // Point, also where it's a parameter's type
+        assertEquals(listOf("shapes.zyn:0:5", "main.zyn:0:19", "main.zyn:1:8", "other.zyn:0:25", "other.zyn:1:12"), refs(1, 9))
+        // the data field x
+        assertEquals(listOf("shapes.zyn:0:11", "main.zyn:2:15", "other.zyn:1:35"), refs(2, 15))
+    }
+
     @Test
     fun `an outline of the file`() {
         open(program)
