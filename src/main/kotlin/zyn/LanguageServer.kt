@@ -167,13 +167,34 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
     private var classpath: List<File> = emptyList()
     private var root: File? = null
     private var shutdownRequested = false
+    /** Projects (folders with a build.zyn) of open files, with their libraries. */
+    private val projects = mutableMapOf<File, ProjectState>()
+    /** Handling messages and finishing a dependency download in the background take turns. */
+    private val lock = Any()
+    private val background = mutableListOf<Thread>()
+
+    /**
+     * A project as saved on disk: its build file, or the error in it, and its libraries. Maven libraries come
+     * from zyn.lock right away; if they need resolving (or downloading), that happens in the background.
+     */
+    private class ProjectState(val dir: File, val project: Project?, val error: ZynError?, var classpath: List<File>, var dependencyError: ZynError? = null)
+
+    /** Waits for dependency downloads to finish (for tests). */
+    fun awaitBackground() {
+        while (true) {
+            val t = synchronized(lock) { background.firstOrNull { it.isAlive } } ?: return
+            t.join()
+        }
+    }
 
     /** Set when the editor sends exit: 0 after a shutdown request, 1 otherwise. */
     var exitCode: Int? = null
         private set
 
+    fun handle(message: Map<String, Any?>) = synchronized(lock) { handleMessage(message) }
+
     @Suppress("UNCHECKED_CAST")
-    fun handle(message: Map<String, Any?>) {
+    private fun handleMessage(message: Map<String, Any?>) {
         val method = message["method"] as? String ?: return // a response to something we sent
         val id = message["id"]
         val params = message["params"] as? Map<String, Any?> ?: emptyMap()
@@ -204,6 +225,15 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
                     analyzeAll()
                     return
                 }
+                "textDocument/didSave" -> {
+                    // A saved build.zyn: read the project (and its dependencies) again
+                    val file = fileOf((params["textDocument"] as Map<String, Any?>)["uri"] as String)
+                    if (file?.name == Project.BUILD_FILE) {
+                        projects.remove(file.absoluteFile.normalize().parentFile)
+                        analyzeAll()
+                    }
+                    return
+                }
                 "workspace/didChangeConfiguration" -> {
                     ((params["settings"] as? Map<String, Any?>)?.get("zyn") as? Map<String, Any?>)?.let(::configure)
                     analyzeAll()
@@ -230,7 +260,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
         (params["initializationOptions"] as? Map<String, Any?>)?.let(::configure)
         return mapOf(
             "capabilities" to mapOf(
-                "textDocumentSync" to mapOf("openClose" to true, "change" to 1),
+                "textDocumentSync" to mapOf("openClose" to true, "change" to 1, "save" to true),
                 "hoverProvider" to true,
                 "definitionProvider" to true,
                 "completionProvider" to mapOf("triggerCharacters" to listOf(".")),
@@ -267,11 +297,70 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
         }
     }
 
+    /** The project [file] is in, read from disk once (and again after build.zyn is saved). */
+    private fun projectOf(file: File?): ProjectState? {
+        val dir = file?.let { Project.findDir(it) } ?: return null
+        projects[dir]?.let { return it }
+        val project = try {
+            Project.load(dir)
+        } catch (e: ZynError) {
+            return ProjectState(dir, null, e, emptyList()).also { projects[dir] = it }
+        }
+        val state = ProjectState(dir, project, null, emptyList())
+        projects[dir] = state
+        try {
+            // Quick when zyn.lock is up to date and its jars are downloaded: nothing is resolved
+            state.classpath = Dependencies.classpaths(project, offline = true).test
+        } catch (e: ZynError) {
+            // Resolve and download in the background, then check the open files again
+            val t = Thread({
+                val result = try {
+                    Dependencies.classpaths(project).test to null
+                } catch (e: ZynError) {
+                    emptyList<File>() to e
+                } catch (e: Exception) {
+                    emptyList<File>() to ZynError("Dependency error", "Couldn't get the dependencies: $e", null)
+                }
+                synchronized(lock) {
+                    if (projects[dir] === state) {
+                        state.classpath = result.first
+                        state.dependencyError = result.second
+                        analyzeAll()
+                    }
+                }
+            }, "zyn-lsp-dependencies")
+            t.isDaemon = true
+            background += t
+            t.start()
+        }
+        return state
+    }
+
+    /** build.zyn: checked by reading it as a build file (it isn't a program). */
+    private fun analyzeBuildFile(uri: String, text: String, path: File): Analysis {
+        val diagnostics = mutableListOf<ZynError>()
+        var tokens: List<Token>? = null
+        try {
+            tokens = Lexer(text, file = Project.BUILD_FILE).tokenize()
+            Project.read(path.absoluteFile.parentFile, text)
+            // Problems with the dependencies, as of the last save
+            val state = projectOf(path)
+            if (state != null && path.isFile && path.readText(Charsets.UTF_8) == text) {
+                state.dependencyError?.let { diagnostics += it }
+            }
+        } catch (e: ZynError) {
+            diagnostics += e
+        }
+        return Analysis(uri, text, Project.BUILD_FILE, path.parentFile, tokens, null, null, diagnostics)
+    }
+
     private fun analyze(uri: String): Analysis {
         val text = docs.getValue(uri)
         val path = fileOf(uri)
+        if (path?.name == Project.BUILD_FILE) return analyzeBuildFile(uri, text, path)
         val file = path?.name ?: "untitled.zyn"
-        val baseDir = path?.parentFile
+        val state = projectOf(path)
+        val baseDir = state?.project?.importRoot(path!!) ?: path?.parentFile
         // Open documents count, not what's saved on disk
         val virtual = mutableMapOf<String, String>()
         if (baseDir != null) {
@@ -282,7 +371,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
                 if (!rel.startsWith("..")) virtual[rel] = t
             }
         }
-        val loader = ModuleLoader(baseDir, virtual, classpath)
+        val loader = ModuleLoader(baseDir, virtual, (classpath + state?.classpath.orEmpty()).distinct())
         val diagnostics = mutableListOf<ZynError>()
         var tokens: List<Token>? = null
         var program: List<Stmt>? = null
@@ -495,6 +584,18 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
         val items = LinkedHashMap<String, Map<String, Any?>>()
         fun item(label: String, kind: Int, detail: String? = null) {
             if (label.isNotEmpty() && !label.startsWith("$")) items.putIfAbsent(label, mapOf("label" to label, "kind" to kind, "detail" to detail))
+        }
+        if (fileOf(uri)?.name == Project.BUILD_FILE) {
+            // In build.zyn: what the block the cursor is in can have
+            val opened = text.lines().take(pos.line - 1).plus(before).joinToString("\n")
+            val block = Regex("""(project|repositories|dependencies)\s*\{[^}]*$""").find(opened)?.groupValues?.get(1)
+            when (block) {
+                "project" -> BuildFileReader.PROJECT_PROPERTIES.forEach { item(it, 10) }
+                "repositories" -> BuildFileReader.REPOSITORY_FUNCTIONS.forEach { item(it, 3) }
+                "dependencies" -> { DependencyKind.entries.forEach { item(it.word, 3, it.description) }; item("files", 3, "local jars or folders") }
+                else -> { BuildFileReader.BLOCKS.forEach { item(it, 14) }; item("let", 14) }
+            }
+            return items.values.toList()
         }
 
         // After `name.`: the members of name's type

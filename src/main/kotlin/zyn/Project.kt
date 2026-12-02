@@ -103,7 +103,7 @@ data class Coordinates(val group: String, val artifact: String, val version: Str
 val MAVEN_CENTRAL = Repository("mavenCentral", "https://repo1.maven.org/maven2/")
 
 /** Reads a build.zyn, like a tiny interpreter that only knows the build file's blocks. */
-private class BuildFileReader(val dir: File, val text: String) {
+internal class BuildFileReader(val dir: File, val text: String) {
     private val file = Project.BUILD_FILE
     private val values = mutableMapOf<String, Any>()
     private val properties = mutableMapOf<String, Pair<Any, Pos>>()
