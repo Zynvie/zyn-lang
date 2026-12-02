@@ -18,7 +18,7 @@ import java.io.OutputStream
 fun runLanguageServer(input: InputStream, output: OutputStream): Int {
     val out = BufferedOutputStream(output)
     val lock = Any()
-    val server = LanguageServer { message ->
+    val server = LanguageServer(checkInBackground = true) { message ->
         val bytes = Json.write(message).toByteArray(Charsets.UTF_8)
         synchronized(lock) {
             out.write("Content-Length: ${bytes.size}\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -173,7 +173,17 @@ internal class SourceIndex(program: List<Stmt>) {
 /** Put at the cursor for completion: an identifier no one writes, so the node under the cursor can be found. */
 private const val COMPLETION_MARKER = "zynCompletionMarker"
 
-class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
+/**
+ * The server. With [checkInBackground] (as `zyn lsp` runs it), edits only mark documents as changed: a background
+ * thread checks them once typing pauses for [debounceMillis], the edited file first, then the open files that import
+ * it, and drops work that newer edits made stale. Requests check their own document right away if it changed, so
+ * answers are never stale. Without it (tests), every edit is checked before handle() returns.
+ */
+class LanguageServer(
+    private val checkInBackground: Boolean = false,
+    private val debounceMillis: Long = 150,
+    private val send: (Map<String, Any?>) -> Unit,
+) {
     private val docs = LinkedHashMap<String, String>()
     private val analyses = mutableMapOf<String, Analysis>()
     private val lastGood = mutableMapOf<String, Analysis>()
@@ -183,9 +193,27 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
     private var shutdownRequested = false
     /** Projects (folders with a build.zyn) of open files, with their libraries. */
     private val projects = mutableMapOf<File, ProjectState>()
-    /** Handling messages and finishing a dependency download in the background take turns. */
-    private val lock = Any()
+    /** Handling messages, background checks and finishing a dependency download take turns. */
+    private val lock = java.lang.Object()
     private val background = mutableListOf<Thread>()
+
+    /** Documents to check again. Insertion order: the edited one first. */
+    private val dirty = LinkedHashSet<String>()
+    /** Goes up with every edit, so a background check can tell its work went stale. */
+    private var version = 0L
+    private var worker: Thread? = null
+    private var checking = false
+    @Volatile private var stopped = false
+    /** How many times each document was checked (for tests). */
+    internal val checkCounts = mutableMapOf<String, Int>()
+
+    /** Waits until every change has been checked (for tests, with background checks). */
+    fun awaitIdle() {
+        while (true) {
+            synchronized(lock) { if (dirty.isEmpty() && !checking) return }
+            Thread.sleep(5)
+        }
+    }
 
     /**
      * A project as saved on disk: its build file, or the error in it, and its libraries. Maven libraries come
@@ -216,27 +244,35 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
             val result: Any? = when (method) {
                 "initialize" -> initialize(params)
                 "shutdown" -> { shutdownRequested = true; null }
-                "exit" -> { exitCode = if (shutdownRequested) 0 else 1; return }
+                "exit" -> {
+                    exitCode = if (shutdownRequested) 0 else 1
+                    stopped = true
+                    lock.notifyAll()
+                    return
+                }
                 "textDocument/didOpen" -> {
                     val doc = params["textDocument"] as Map<String, Any?>
                     docs[doc["uri"] as String] = doc["text"] as String
-                    analyzeAll()
+                    changed(listOf(doc["uri"] as String))
                     return
                 }
                 "textDocument/didChange" -> {
                     val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
                     val changes = params["contentChanges"] as List<Map<String, Any?>>
                     changes.lastOrNull()?.get("text")?.let { docs[uri] = it as String }
-                    analyzeAll()
+                    changed(listOf(uri))
                     return
                 }
                 "textDocument/didClose" -> {
                     val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+                    // The files importing it now see what's saved on disk
+                    val importers = importersOf(listOf(uri))
                     docs.remove(uri)
                     analyses.remove(uri)
                     lastGood.remove(uri)
+                    dirty.remove(uri)
                     for (u in published.remove(uri) ?: emptySet()) publish(u, emptyList())
-                    analyzeAll()
+                    changed(importers.filter { it != uri })
                     return
                 }
                 "textDocument/didSave" -> {
@@ -244,13 +280,13 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
                     val file = fileOf((params["textDocument"] as Map<String, Any?>)["uri"] as String)
                     if (file?.name == Project.BUILD_FILE) {
                         projects.remove(file.absoluteFile.normalize().parentFile)
-                        analyzeAll()
+                        changed(docs.keys.toList())
                     }
                     return
                 }
                 "workspace/didChangeConfiguration" -> {
                     ((params["settings"] as? Map<String, Any?>)?.get("zyn") as? Map<String, Any?>)?.let(::configure)
-                    analyzeAll()
+                    changed(docs.keys.toList())
                     return
                 }
                 "textDocument/hover" -> hover(params)
@@ -305,15 +341,95 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
 
     private fun uriOf(f: File): String = f.toPath().toAbsolutePath().normalize().toUri().toString()
 
-    /** Checks every open document (an edit in one file can fix or break the files importing it). */
-    private fun analyzeAll() {
+    /**
+     * [uris] changed: check them again, and the open documents that import them (an edit in one file can fix or
+     * break the files importing it), now or in the background.
+     */
+    private fun changed(uris: List<String>) {
         projectIndexes.clear()
-        for (uri in docs.keys.toList()) {
-            val a = analyze(uri)
-            analyses[uri] = a
-            if (a.checker != null && a.program != null) lastGood[uri] = a
-            publishFor(a)
+        version++
+        dirty += uris.filter { it in docs } + importersOf(uris).filter { it in docs }
+        if (!checkInBackground) {
+            while (dirty.isNotEmpty()) {
+                val u = dirty.first()
+                dirty.remove(u)
+                store(analyze(u))
+            }
+            return
         }
+        if (worker == null) {
+            worker = Thread({ checkLoop() }, "zyn-lsp-checks").also { it.isDaemon = true; it.start() }
+        }
+        lock.notifyAll()
+    }
+
+    /** The open documents whose last check read any of [uris] as an imported file. */
+    private fun importersOf(uris: List<String>): List<String> {
+        val files = uris.mapNotNull { fileOf(it)?.absoluteFile?.normalize() }
+        return analyses.values.filter { a ->
+            val base = a.baseDir?.absoluteFile?.normalize() ?: return@filter false
+            val imported = a.loader?.loaded?.keys.orEmpty()
+            files.any { f -> f.relativeToOrNull(base)?.invariantSeparatorsPath?.let { it in imported } == true }
+        }.map { it.uri }.filter { it !in uris }
+    }
+
+    /** Keeps a check's result and publishes its diagnostics. */
+    private fun store(a: Analysis) {
+        analyses[a.uri] = a
+        if (a.checker != null && a.program != null) lastGood[a.uri] = a
+        checkCounts[a.uri] = (checkCounts[a.uri] ?: 0) + 1
+        publishFor(a)
+    }
+
+    /** The background checks: wait for changes, let typing pause, check, and start over when a newer edit comes. */
+    private fun checkLoop() {
+        while (true) {
+            val todo: List<String>
+            val startVersion: Long
+            val snapshot: Map<String, String>
+            synchronized(lock) {
+                while (dirty.isEmpty() && !stopped) lock.wait()
+                // Wait until no edit has come for a while
+                var seen = version
+                while (!stopped) {
+                    lock.wait(debounceMillis)
+                    if (version == seen) break
+                    seen = version
+                }
+                if (stopped) return
+                todo = dirty.toList()
+                dirty.clear()
+                startVersion = version
+                snapshot = LinkedHashMap(docs)
+                checking = true
+            }
+            try {
+                for ((i, u) in todo.withIndex()) {
+                    val text = snapshot[u] ?: continue
+                    // The slow part, while editors' requests are answered
+                    val a = analyzeText(u, text, snapshot)
+                    val stale = synchronized(lock) {
+                        if (docs[u] == text) store(a)
+                        if (version != startVersion) {
+                            // Newer edits: what's left is checked with them
+                            dirty += todo.drop(i + 1).filter { it in docs }
+                            true
+                        } else false
+                    }
+                    if (stale) break
+                }
+            } finally {
+                synchronized(lock) { checking = false }
+            }
+        }
+    }
+
+    /** The check of [uri] as it is now in the editor: the last one if it's up to date, or a new one. */
+    private fun current(uri: String): Analysis? {
+        val text = docs[uri] ?: return analyses[uri]
+        analyses[uri]?.let { if (it.text == text) return it }
+        dirty.remove(uri)
+        return analyze(uri).also(::store)
     }
 
     /** The project [file] is in, read from disk once (and again after build.zyn is saved). */
@@ -344,7 +460,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
                     if (projects[dir] === state) {
                         state.classpath = result.first
                         state.dependencyError = result.second
-                        analyzeAll()
+                        changed(docs.keys.toList())
                     }
                 }
             }, "zyn-lsp-dependencies")
@@ -375,17 +491,20 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
 
     private fun analyze(uri: String): Analysis = analyzeText(uri, docs.getValue(uri))
 
-    /** Checks [text] as the document [uri] (which may differ from what's open: completion adds a marker). */
-    private fun analyzeText(uri: String, text: String): Analysis {
+    /**
+     * Checks [text] as the document [uri] (which may differ from what's open: completion adds a marker), with
+     * [openDocs] as the open documents (a copy, when checking in the background).
+     */
+    private fun analyzeText(uri: String, text: String, openDocs: Map<String, String> = docs): Analysis {
         val path = fileOf(uri)
-        if (path?.name == Project.BUILD_FILE) return analyzeBuildFile(uri, text, path)
+        if (path?.name == Project.BUILD_FILE) return synchronized(lock) { analyzeBuildFile(uri, text, path) }
         val file = path?.name ?: "untitled.zyn"
-        val state = projectOf(path)
+        val state = synchronized(lock) { projectOf(path) }
         val baseDir = state?.project?.importRoot(path!!) ?: path?.parentFile
         // Open documents count, not what's saved on disk
         val virtual = mutableMapOf<String, String>()
         if (baseDir != null) {
-            for ((u, t) in docs) {
+            for ((u, t) in openDocs) {
                 if (u == uri) continue
                 val f = fileOf(u) ?: continue
                 val rel = f.relativeToOrNull(baseDir)?.invariantSeparatorsPath ?: continue
@@ -577,7 +696,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
 
     private fun hover(params: Map<String, Any?>): Any? {
         val (uri, pos) = where(params)
-        val a = analyses[uri]?.takeIf { it.checker != null } ?: return null
+        val a = current(uri)?.takeIf { it.checker != null } ?: return null
         val node = nodeAt(a, pos) ?: return null
         val text = hoverText(a, node) ?: return null
         return mapOf("contents" to mapOf("kind" to "markdown", "value" to "```zyn\n$text\n```"))
@@ -585,7 +704,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
 
     private fun definition(params: Map<String, Any?>): Any? {
         val (uri, pos) = where(params)
-        val a = analyses[uri]?.takeIf { it.checker != null } ?: return null
+        val a = current(uri)?.takeIf { it.checker != null } ?: return null
         val node = nodeAt(a, pos) ?: return null
         val target = a.checker!!.definitions[node] ?: return null
         val targetUri = when {
@@ -613,7 +732,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
         projectIndexes[key]?.let { return it }
         val index = SymbolIndex()
         val open = docs.keys.filter { u -> fileOf(u)?.let { Project.findDir(it) } == key && fileOf(u)?.name != Project.BUILD_FILE }
-        for (u in open) analyses[u]?.let { index.addAll(it.index) }
+        for (u in open) current(u)?.let { index.addAll(it.index) }
         if (project != null) {
             for (f in project.sourceFiles()) {
                 val u = uriOf(f)
@@ -627,7 +746,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
 
     /** The declaration of the name at the cursor. */
     private fun symbolAt(uri: String, pos: Pos): SymbolKey? {
-        val a = analyses[uri] ?: return null
+        val a = current(uri) ?: return null
         return a.index.keyAt(uri, pos.line, pos.col)
     }
 
@@ -640,7 +759,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
     private fun highlights(params: Map<String, Any?>): Any? {
         val (uri, pos) = where(params)
         val key = symbolAt(uri, pos) ?: return null
-        return analyses[uri]!!.index.of(key).filter { it.uri == uri }.sortedWith(compareBy({ it.line }, { it.col })).map { o ->
+        return current(uri)!!.index.of(key).filter { it.uri == uri }.sortedWith(compareBy({ it.line }, { it.col })).map { o ->
             mapOf("range" to location(o)["range"], "kind" to if (o.isDeclaration) 3 else 2)
         }
     }
@@ -758,7 +877,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
 
     private fun symbols(params: Map<String, Any?>): Any {
         val (uri, _) = where(params + ("position" to mapOf("line" to 0, "character" to 0)))
-        val a = analyses[uri]?.takeIf { it.program != null } ?: lastGood[uri] ?: return emptyList<Any>()
+        val a = current(uri)?.takeIf { it.program != null } ?: lastGood[uri] ?: return emptyList<Any>()
         val result = mutableListOf<Map<String, Any?>>()
         fun symbol(name: String, kind: Int, pos: Pos, container: String? = null) {
             val line = pos.line - 1
