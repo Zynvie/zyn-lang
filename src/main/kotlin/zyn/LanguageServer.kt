@@ -221,13 +221,23 @@ class LanguageServer(
     private var worker: Thread? = null
     private var checking = false
     @Volatile private var stopped = false
+    /** Projects (null: files outside projects) whose index the code lenses wait for, built in the background. */
+    private val indexWanted = LinkedHashMap<File?, Project?>()
+    /** The editor can be asked to request code lenses again (once the index they wait for is built). */
+    private var codeLensRefresh = false
+    private var nextRequestId = 1
+    /** The last "N references" titles of each document's declarations, shown while the counts are worked out again. */
+    private val lensTitles = mutableMapOf<String, Map<String, String>>()
+    /** How many times the background built a project's index (for tests). */
+    internal var indexBuilds = 0
+
     /** How many times each document was checked (for tests). */
     internal val checkCounts = mutableMapOf<String, Int>()
 
     /** Waits until every change has been checked (for tests, with background checks). */
     fun awaitIdle() {
         while (true) {
-            synchronized(lock) { if (dirty.isEmpty() && !checking) return }
+            synchronized(lock) { if (dirty.isEmpty() && indexWanted.isEmpty() && !checking) return }
             Thread.sleep(5)
         }
     }
@@ -285,6 +295,7 @@ class LanguageServer(
                     // The files importing it now see what's saved on disk
                     val importers = importersOf(listOf(uri))
                     docs.remove(uri)
+                    lensTitles.remove(uri)
                     analyses.remove(uri)
                     lastGood.remove(uri)
                     dirty.remove(uri)
@@ -318,6 +329,9 @@ class LanguageServer(
                 "textDocument/codeLens" -> codeLenses(params)
                 "textDocument/semanticTokens/full" -> semanticTokens(params)
                 "textDocument/foldingRange" -> foldingRanges(params)
+                "textDocument/willSaveWaitUntil" -> willSave(params)
+                // A code lens clicked in an editor that sends its command here (IntelliJ): nothing to do
+                "workspace/executeCommand" -> null
                 "textDocument/formatting" -> formatting(params)
                 "textDocument/selectionRange" -> selectionRanges(params)
                 "workspace/symbol" -> workspaceSymbols(params)
@@ -347,9 +361,11 @@ class LanguageServer(
         (params["rootUri"] as? String)?.let { root = fileOf(it) }
         (params["initializationOptions"] as? Map<String, Any?>)?.let(::configure)
         runCommands = (params["initializationOptions"] as? Map<String, Any?>)?.get("runCommands") == true
+        codeLensRefresh = ((params["capabilities"] as? Map<String, Any?>)?.get("workspace") as? Map<String, Any?>)
+            ?.let { it["codeLens"] as? Map<String, Any?> }?.get("refreshSupport") == true
         return mapOf(
             "capabilities" to mapOf(
-                "textDocumentSync" to mapOf("openClose" to true, "change" to 1, "save" to true),
+                "textDocumentSync" to mapOf("openClose" to true, "change" to 1, "save" to true, "willSaveWaitUntil" to true),
                 "hoverProvider" to true,
                 "definitionProvider" to true,
                 "completionProvider" to mapOf("triggerCharacters" to listOf(".")),
@@ -384,16 +400,25 @@ class LanguageServer(
      */
     private var runCommands = false
 
+    /** Organize imports when a file is saved (off unless the editor's settings turn it on). */
+    private var organizeImportsOnSave = false
+
+    /** "N references" above declarations. */
+    private var referencesLens = true
+
     /** Inlay hints shown: inferred types, and parameter names at calls. */
     private var typeHints = true
     private var parameterHints = true
 
     /**
      * Settings: "classpath" (jars for Java classes, like zyn's --classpath, relative to the workspace), and
-     * "inlayHints": { "types": true, "parameterNames": true }.
+     * "inlayHints": { "types": true, "parameterNames": true }, "organizeImportsOnSave" (false unless set) and
+     * "referencesLens" (true unless set).
      */
     @Suppress("UNCHECKED_CAST")
     private fun configure(settings: Map<String, Any?>) {
+        (settings["organizeImportsOnSave"] as? Boolean)?.let { organizeImportsOnSave = it }
+        (settings["referencesLens"] as? Boolean)?.let { referencesLens = it }
         (settings["inlayHints"] as? Map<String, Any?>)?.let { h ->
             (h["types"] as? Boolean)?.let { typeHints = it }
             (h["parameterNames"] as? Boolean)?.let { parameterHints = it }
@@ -460,7 +485,7 @@ class LanguageServer(
             val startVersion: Long
             val snapshot: Map<String, String>
             synchronized(lock) {
-                while (dirty.isEmpty() && !stopped) lock.wait()
+                while (dirty.isEmpty() && indexWanted.isEmpty() && !stopped) lock.wait()
                 // Wait until no edit has come for a while
                 var seen = version
                 while (!stopped) {
@@ -490,8 +515,37 @@ class LanguageServer(
                     }
                     if (stale) break
                 }
+                buildWantedIndexes(startVersion, snapshot)
             } finally {
                 synchronized(lock) { checking = false }
+            }
+        }
+    }
+
+    /**
+     * The project indexes the code lenses wait for, built from [snapshot] (the documents at [startVersion]) while
+     * editors' requests are answered. Kept if no edit came meanwhile; then the editor is asked for new lenses.
+     */
+    private fun buildWantedIndexes(startVersion: Long, snapshot: Map<String, String>) {
+        val (wanted, open) = synchronized(lock) {
+            if (version != startVersion || dirty.isNotEmpty()) return
+            LinkedHashMap(indexWanted) to analyses.toMap()
+        }
+        for ((key, project) in wanted) {
+            val built = try {
+                buildProjectIndex(key, project, snapshot) { u, text -> open[u]?.takeIf { it.text == text } ?: analyzeText(u, text, snapshot) }
+            } catch (e: Exception) {
+                // A file that can't be read, say: no counts, rather than the background checks stopping
+                synchronized(lock) { indexWanted.remove(key) }
+                continue
+            }
+            synchronized(lock) {
+                if (version != startVersion) return
+                projectIndexes[key] = built.first
+                projectPrograms[key] = built.second
+                indexWanted.remove(key)
+                indexBuilds++
+                if (codeLensRefresh) send(mapOf("jsonrpc" to "2.0", "id" to "zyn-${nextRequestId++}", "method" to "workspace/codeLens/refresh", "params" to null))
             }
         }
     }
@@ -1168,14 +1222,26 @@ class LanguageServer(
         }
     }
 
-    // ---- Code lenses: Run, Run test ----
+    // ---- Organize imports on save ----
+
+    /** The edits made just before a file is saved: organizing its imports, if that's turned on. */
+    @Suppress("UNCHECKED_CAST")
+    private fun willSave(params: Map<String, Any?>): Any {
+        if (!organizeImportsOnSave) return emptyList<Any>()
+        val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+        if (fileOf(uri)?.name == Project.BUILD_FILE) return emptyList<Any>()
+        val text = docs[uri] ?: return emptyList<Any>()
+        return listOfNotNull(ImportEditor.organize(text)?.let(::textEdit))
+    }
+
+    // ---- Code lenses: Run, Run test, N references ----
 
     @Suppress("UNCHECKED_CAST")
     private fun codeLenses(params: Map<String, Any?>): Any {
-        if (!runCommands) return emptyList<Any>()
         val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
         if (fileOf(uri)?.name == Project.BUILD_FILE) return emptyList<Any>()
-        val program = current(uri)?.program ?: return emptyList<Any>()
+        val a = current(uri) ?: return emptyList<Any>()
+        val program = a.program ?: return emptyList<Any>()
         val lenses = mutableListOf<Map<String, Any?>>()
         fun lens(line: Int, title: String, command: String, vararg args: Any) {
             lenses += mapOf(
@@ -1183,6 +1249,8 @@ class LanguageServer(
                 "command" to mapOf("title" to title, "command" to command, "arguments" to args.toList()),
             )
         }
+        if (referencesLens) referenceLenses(uri, a, ::lens)
+        if (!runCommands) return lenses
         val main = program.firstOrNull { it is FnDecl && it.name == "main" && it.receiver == null }
         val script = program.firstOrNull { it !is FnDecl && it !is LetStmt && it !is DataDecl && it !is EnumDecl && it !is ClassDecl && it !is ImportStmt && it !is TestDecl }
         // A program: above main, or above the first line of a script's code
@@ -1191,6 +1259,46 @@ class LanguageServer(
         if (tests.size > 1) lens(tests.first().pos.line, "▶ Run all tests", "zyn.runTests", uri)
         for (t in tests) lens(t.pos.line, "▶ Run test", "zyn.runTest", uri, t.name)
         return lenses
+    }
+
+    /** Declarations that get an "N references" lens: functions, methods and types (not main, variables or fields). */
+    private val lensKinds = setOf("function", "method", "class", "interface", "struct", "enum")
+
+    /**
+     * "N references" above the file's functions, methods and types, counting uses in the whole project. Clicking
+     * runs zyn.showReferences (uri, line, character), which the VS Code extension turns into its references view.
+     */
+    private fun referenceLenses(uri: String, a: Analysis, lens: (Int, String, String, Array<out Any>) -> Unit) {
+        val declarations = a.index.kinds.filter { (k, kind) -> k.uri == uri && kind.type in lensKinds && k.name != "main" }.keys
+            .sortedWith(compareBy({ it.line }, { it.col }))
+        if (declarations.isEmpty()) return
+        // Counting needs the whole project checked. With background checks, that's done there (the editor is asked
+        // for new lenses when it's ready), and meanwhile the last counts are shown, so the lenses don't jump.
+        val project = if (!checkInBackground || projectIndexReady(uri)) projectIndex(uri) else {
+            val p = projectOf(fileOf(uri))?.project
+            indexWanted[p?.dir] = p
+            if (worker == null) worker = Thread({ checkLoop() }, "zyn-lsp-checks").also { it.isDaemon = true; it.start() }
+            lock.notifyAll()
+            null
+        }
+        val old = lensTitles[uri].orEmpty()
+        val titles = LinkedHashMap<String, String>()
+        val seen = HashMap<String, Int>()
+        for (k in declarations) {
+            val declaration = a.index.of(k).firstOrNull { it.isDeclaration && it.uri == uri } ?: continue
+            // Which declaration this is, the same after edits move it: its name, and the how-manyth of that name
+            val id = k.name + "#" + seen.merge(k.name, 1, Int::plus)
+            val title = if (project != null) {
+                when (val uses = project.of(k).count { !it.isDeclaration }) {
+                    0 -> "no references"
+                    1 -> "1 reference"
+                    else -> "$uses references"
+                }
+            } else old[id] ?: "references"
+            titles[id] = title
+            lens(declaration.line, title, "zyn.showReferences", arrayOf<Any>(uri, declaration.line - 1, declaration.col - 1))
+        }
+        lensTitles[uri] = titles
     }
 
     // ---- Inlay hints ----
@@ -1359,22 +1467,35 @@ class LanguageServer(
         val project = projectOf(fileOf(uri))?.project
         val key = project?.dir
         projectIndexes[key]?.let { return it }
+        val (index, programs) = buildProjectIndex(key, project, docs) { u, _ -> current(u) }
+        projectIndexes[key] = index
+        projectPrograms[key] = programs
+        indexWanted.remove(key)
+        return index
+    }
+
+    /** True if the index of [uri]'s project is up to date (so asking for it is quick). */
+    private fun projectIndexReady(uri: String): Boolean = projectOf(fileOf(uri))?.project?.dir.let { it in projectIndexes }
+
+    /**
+     * Checks every file of a project ([key] is its folder; null for files outside projects: just the open ones)
+     * and merges their indexes. [texts] are the open documents, checked with [analysisOf]; the other files as saved.
+     */
+    private fun buildProjectIndex(key: File?, project: Project?, texts: Map<String, String>, analysisOf: (String, String) -> Analysis?): Pair<SymbolIndex, Map<String, List<Stmt>>> {
         val index = SymbolIndex()
         val programs = LinkedHashMap<String, List<Stmt>>()
-        val open = docs.keys.filter { u -> fileOf(u)?.let { Project.findDir(it) } == key && fileOf(u)?.name != Project.BUILD_FILE }
-        for (u in open) current(u)?.let { index.addAll(it.index); programs[u] = it.program.orEmpty() }
+        val open = texts.keys.filter { u -> fileOf(u)?.let { Project.findDir(it) } == key && fileOf(u)?.name != Project.BUILD_FILE }
+        for (u in open) analysisOf(u, texts.getValue(u))?.let { index.addAll(it.index); programs[u] = it.program.orEmpty() }
         if (project != null) {
             for (f in project.sourceFiles()) {
                 val u = uriOf(f)
-                if (u in docs) continue
-                val a = analyzeText(u, f.readText(Charsets.UTF_8))
+                if (u in texts) continue
+                val a = analyzeText(u, f.readText(Charsets.UTF_8), texts)
                 index.addAll(a.index)
                 programs[u] = a.program.orEmpty()
             }
         }
-        projectIndexes[key] = index
-        projectPrograms[key] = programs
-        return index
+        return index to programs
     }
 
     /** The declaration of the name at the cursor. */

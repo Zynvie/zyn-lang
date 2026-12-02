@@ -834,17 +834,110 @@ class LanguageServerTest {
             val c = l["command"] as Map<String, Any?>
             "${startOf(l["range"]).first} ${c["title"]} ${c["command"]} ${(c["arguments"] as List<*>).drop(1)}"
         }
-        // An editor that hasn't said it can run them gets none (IntelliJ runs them its own way)
+        // An editor that hasn't said it can run them gets none (IntelliJ runs them its own way), only "N references"
         open(source)
-        assertEquals(emptyList(), lenses())
+        assertEquals(listOf("0 3 references zyn.showReferences [0, 3]"), lenses())
         request("initialize", mapOf("initializationOptions" to mapOf("runCommands" to true)))
         assertEquals(
-            listOf("2 ▶ Run zyn.run []", "6 ▶ Run all tests zyn.runTests []", "6 ▶ Run test zyn.runTest [adds]", "10 ▶ Run test zyn.runTest [zero]"),
+            listOf("0 3 references zyn.showReferences [0, 3]", "2 ▶ Run zyn.run []", "6 ▶ Run all tests zyn.runTests []", "6 ▶ Run test zyn.runTest [adds]", "10 ▶ Run test zyn.runTest [zero]"),
             lenses(),
         )
         // A script: Run above its first line of code
         change("let x = 1\nprintln(x)\n")
         assertEquals(listOf("0 ▶ Run zyn.run []"), lenses())
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `N references above declarations, counting the whole project`() {
+        File(dir, "build.zyn").writeText("project {\n    main = \"main.zyn\"\n}\n")
+        File(dir, "tools.zyn").writeText("import main.{Shape}\n\nfn helper(x: Int): Int = x * 2\n\nfn twice(s: Shape): Int = helper(helper(1))\n")
+        open("""
+            interface Shape {
+                fn area(): Int
+            }
+            data Point(x: Int, y: Int)
+            enum Color { Red, Green }
+            class Square(side: Int) : Shape {
+                override fn area(): Int = side * side
+                fn unused() {}
+            }
+            fn main() {
+                let p = Point(1, 2)
+                println(Square(p.x).area())
+            }
+        """)
+        fun lenses() = (request("textDocument/codeLens", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>).map { l ->
+            "${startOf(l["range"]).first} ${(l["command"] as Map<String, Any?>)["title"]}"
+        }
+        // Shape: Square's `: Shape`, and tools.zyn's import and parameter type. Not main, variables or fields.
+        assertEquals(
+            listOf("0 3 references", "1 no references", "3 1 reference", "4 no references", "5 1 reference", "6 1 reference", "7 no references"),
+            lenses(),
+        )
+        // The arguments: where the declaration's name is, for the editor's references view
+        val shape = (request("textDocument/codeLens", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>).first()
+        assertEquals(listOf(mainUri, 0, 10), (shape["command"] as Map<String, Any?>)["arguments"])
+        // Turned off in the settings
+        notify("workspace/didChangeConfiguration", mapOf("settings" to mapOf("zyn" to mapOf("referencesLens" to false))))
+        assertEquals(emptyList(), lenses())
+        // Clicked in an editor that sends the command to the server: nothing happens
+        assertEquals(null, request("workspace/executeCommand", mapOf("command" to "zyn.showReferences", "arguments" to listOf(mainUri, 0, 10))))
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `reference counts are worked out in the background, keeping the last ones meanwhile`() {
+        File(dir, "build.zyn").writeText("project {\n    main = \"main.zyn\"\n}\n")
+        File(dir, "tools.zyn").writeText("import main.{helper}\n\nfn twice(): Int = helper(helper(1))\n")
+        val sentBg = java.util.Collections.synchronizedList(mutableListOf<Map<String, Any?>>())
+        val bg = LanguageServer(checkInBackground = true, debounceMillis = 10) { sentBg += it }
+        var id = 1
+        fun lenses(): List<String> {
+            val n = id++
+            bg.handle(mapOf("jsonrpc" to "2.0", "id" to n, "method" to "textDocument/codeLens", "params" to mapOf("textDocument" to mapOf("uri" to mainUri))))
+            val result = synchronized(sentBg) { sentBg.last { it["id"] == n } }["result"] as List<Map<String, Any?>>
+            return result.map { "${startOf(it["range"]).first} ${(it["command"] as Map<String, Any?>)["title"]}" }
+        }
+        fun refreshes() = synchronized(sentBg) { sentBg.count { it["method"] == "workspace/codeLens/refresh" } }
+        bg.handle(mapOf("jsonrpc" to "2.0", "id" to 0, "method" to "initialize", "params" to mapOf(
+            "rootUri" to dir.toPath().toUri().toString(),
+            "capabilities" to mapOf("workspace" to mapOf("codeLens" to mapOf("refreshSupport" to true))))))
+        bg.handle(mapOf("jsonrpc" to "2.0", "method" to "textDocument/didOpen", "params" to mapOf(
+            "textDocument" to mapOf("uri" to mainUri, "languageId" to "zyn", "version" to 1, "text" to "fn helper(x: Int): Int = x\nprintln(helper(2))\n"))))
+        // No counts yet: they come from the background, which then asks the editor for new lenses
+        assertEquals(listOf("0 references"), lenses())
+        bg.awaitIdle()
+        assertEquals(1, refreshes())
+        assertEquals(listOf("0 4 references"), lenses()) // main.zyn's call, and tools.zyn's import and two calls
+        // An edit: right away the last count (on the declaration's new line), then the new one
+        bg.handle(mapOf("jsonrpc" to "2.0", "method" to "textDocument/didChange", "params" to mapOf(
+            "textDocument" to mapOf("uri" to mainUri, "version" to 2),
+            "contentChanges" to listOf(mapOf("text" to "// helpers\nfn helper(x: Int): Int = x\nprintln(helper(2))\nprintln(helper(3))\n")))))
+        assertEquals(listOf("1 4 references"), lenses())
+        bg.awaitIdle()
+        assertEquals(2, refreshes())
+        assertEquals(listOf("1 5 references"), lenses())
+        bg.handle(mapOf("jsonrpc" to "2.0", "method" to "exit"))
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `organize imports on save, when it's turned on`() {
+        val source = "import java.util.UUID\nimport java.util.Random\nimport java.io.File\n\nprintln(UUID.randomUUID())\nprintln(Random().nextInt(3))\n"
+        fun willSave() = request("textDocument/willSaveWaitUntil", mapOf("textDocument" to mapOf("uri" to mainUri), "reason" to 1)) as List<Map<String, Any?>>
+        open(source)
+        assertEquals(emptyList(), willSave()) // off unless turned on
+        notify("workspace/didChangeConfiguration", mapOf("settings" to mapOf("zyn" to mapOf("organizeImportsOnSave" to true))))
+        assertEquals(
+            "import java.util.{Random, UUID}\n\nprintln(UUID.randomUUID())\nprintln(Random().nextInt(3))\n",
+            withEdits(source, willSave()),
+        )
+        change("import java.util.UUID\n\nprintln(UUID.randomUUID())\n")
+        assertEquals(emptyList(), willSave()) // already organized
+        notify("workspace/didChangeConfiguration", mapOf("settings" to mapOf("zyn" to mapOf("organizeImportsOnSave" to false))))
+        change(source)
+        assertEquals(emptyList(), willSave())
     }
 
     @Test

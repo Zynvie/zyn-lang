@@ -31,7 +31,8 @@ IntelliJ uses the language server through its own LSP support, which grows with 
 errors, completion (with auto-imports), quick documentation, go to declaration and type declaration, find usages,
 quick fixes, folding, inlay hints, semantic highlighting and Reformat Code. 2026.3 also uses rename, signature help (parameter info),
 go to implementation, the structure view, call hierarchy, highlighting of a name's uses, expand selection and
-"Go to Symbol". Running programs and tests is the plugin's own: ▶ next to `fn main` and each `test`, and Run on a
+"Go to Symbol", and shows the "N references" counts (clicking them doesn't open anything yet). In 2026.3, *Settings →
+Tools → Actions on Save → Optimize imports* organizes imports on save. Running programs and tests is the plugin's own: ▶ next to `fn main` and each `test`, and Run on a
 `.zyn` file's context menu.
 
 ## Other editors
@@ -52,6 +53,8 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Auto-import | Completion offers names you haven't imported yet: Java classes (from the JDK and your libraries, the common packages first), and functions, types and values of your project's other files, including extension functions after a value of their type. Picking one adds the `import`, into an existing `import x.{...}` line where it fits |
 | Quick fixes | On an unknown name: "Import `UUID` from java.util" (each possible import, when there are several). "Change to `count`" where Zyn suggests a name. `var` that never changes → `let`. An unused name → `_name`, or `_` for loop and pattern variables. A missing `override` → added. `.` on a nullable value → `?.`. A `match` missing cases → the missing branches. A class missing an interface's (or a Java class's) methods → their declarations, to fill in |
 | Source actions | "Import all missing names" (those with one possible import) and "Organize imports" (remove unused, sort, put a package's classes on one line) |
+| Organize imports on save | Off unless you turn it on: the `organizeImportsOnSave` setting (`zyn.organizeImportsOnSave` in VS Code). Note that it also removes an import you've added but not used yet. Adding an import never needs it: completion and quick fixes already put the new import in order, on its package's line if there is one |
+| References | "3 references" above functions, methods and types, counting uses in the whole project (an `import` of the name counts too); click it to see them. The counts are worked out in the background, so typing isn't slowed down: after an edit, the last counts stay until the new ones are ready. Setting `referencesLens` turns them off |
 | Find references | Every use of a name in the whole project, including files that aren't open |
 | Highlight | The other uses of the name under the cursor, in the same file |
 | Document symbols | An outline of the file's functions, types and members |
