@@ -580,6 +580,102 @@ class LanguageServerTest {
         assertEquals(listOf("main.zyn:4:16", "main.zyn:7:16"), places(request("textDocument/implementation", at(1, 8))).sorted())
     }
 
+    /** Opens [text], applies the quick fix whose title starts with [title], and returns the new text. */
+    @Suppress("UNCHECKED_CAST")
+    private fun quickFix(text: String, title: String): String {
+        val source = text.trimIndent()
+        open(source)
+        val actions = request("textDocument/codeAction", mapOf(
+            "textDocument" to mapOf("uri" to mainUri),
+            "range" to mapOf("start" to mapOf("line" to 0, "character" to 0), "end" to mapOf("line" to 0, "character" to 0)),
+            "context" to mapOf("diagnostics" to diagnostics(), "only" to listOf("quickfix")),
+        )) as List<Map<String, Any?>>
+        val action = actions.firstOrNull { (it["title"] as String).startsWith(title) }
+            ?: error("No fix '$title' among ${actions.map { it["title"] }} for ${diagnostics().map { it["message"] }}")
+        val edits = ((action["edit"] as Map<String, Any?>)["changes"] as Map<String, Any?>)[mainUri] as List<Map<String, Any?>>
+        return withEdits(source, edits)
+    }
+
+    /** True if [text] has no errors or warnings. */
+    private fun clean(text: String): Boolean {
+        change(text)
+        return diagnostics().isEmpty()
+    }
+
+    @Test
+    fun `quick fixes`() {
+        assertEquals("let count = 3\nprintln(count)", quickFix("let count = 3\nprintln(cuont)", "Change to 'count'"))
+        assertEquals("let s = \"x\"\nprintln(s.length)", quickFix("let s = \"x\"\nprintln(s.lenght)", "Change to 'length'"))
+        assertEquals("fn f() {\n    let x = 1\n    println(x)\n}\nf()", quickFix("fn f() {\n    var x = 1\n    println(x)\n}\nf()", "Change 'var' to 'let'"))
+        assertEquals("fn f() {\n    let _x = 1\n}\nf()", quickFix("fn f() {\n    let x = 1\n}\nf()", "Rename to '_x'"))
+        assertEquals("for _ in 0..2 {\n    println(1)\n}", quickFix("for i in 0..2 {\n    println(1)\n}", "Replace 'i' with _"))
+        assertEquals(
+            "fn f(s: String?): Int? = s?.length",
+            quickFix("fn f(s: String?): Int? = s.length", "Use '?.'"),
+        )
+        val withOverride = quickFix("""
+            open class Animal {
+                open fn speak(): String = "..."
+            }
+            class Dog : Animal() {
+                fn speak(): String = "woof"
+            }
+        """, "Add 'override'")
+        assertContains(withOverride, "    override fn speak(): String = \"woof\"")
+        assertTrue(clean(withOverride))
+    }
+
+    @Test
+    fun `adding a match's missing branches`() {
+        val fixed = quickFix("""
+            enum Shape {
+                Circle(radius: Float)
+                Rect(w: Float, h: Float)
+                Empty
+            }
+            fn area(s: Shape): Float = match s {
+                Circle(r) -> r * r
+            }
+        """, "Add the missing branches (Rect, Empty)")
+        assertEquals("""
+            enum Shape {
+                Circle(radius: Float)
+                Rect(w: Float, h: Float)
+                Empty
+            }
+            fn area(s: Shape): Float = match s {
+                Circle(r) -> r * r
+                Rect -> panic("Not written yet")
+                Empty -> panic("Not written yet")
+            }
+        """.trimIndent(), fixed)
+        assertTrue(clean(fixed))
+        // On one line, and for a nullable Bool
+        assertEquals(
+            "fn f(b: Bool?): Int = match b { true -> 1, null -> panic(\"Not written yet\"), false -> panic(\"Not written yet\") }",
+            quickFix("fn f(b: Bool?): Int = match b { true -> 1 }", "Add the missing branches"),
+        )
+    }
+
+    @Test
+    fun `implementing an interface's methods`() {
+        val fixed = quickFix("""
+            interface Shape {
+                fn area(): Float
+                fn name(prefix: String): String
+            }
+            class Square(let side: Float) : Shape {
+                fn twice(): Float = side * 2.0
+            }
+        """, "Implement the missing members (2)")
+        assertContains(fixed, "    fn twice(): Float = side * 2.0\n    override fn area(): Float = panic(\"Not written yet\")\n    override fn name(prefix: String): String = panic(\"Not written yet\")\n}")
+        assertTrue(clean(fixed))
+        // A class without a body gets one; Java interfaces too
+        val runnable = quickFix("import java.lang.Runnable\nclass Job : Runnable", "Implement the missing members (1)")
+        assertEquals("import java.lang.Runnable\nclass Job : Runnable {\n    override fn run(): Unit = panic(\"Not written yet\")\n}", runnable)
+        assertTrue(clean(runnable))
+    }
+
     @Test
     fun `an outline of the file`() {
         open(program)

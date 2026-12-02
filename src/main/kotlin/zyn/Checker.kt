@@ -238,6 +238,11 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
      * `this`, whose members are visible too).
      */
     var probe: ((String) -> Boolean)? = null
+
+    /** For editors' quick fixes: a match's missing cases as patterns ("Circle", "null"), by the match's position. */
+    val missingCases = HashMap<Pos, List<String>>()
+    /** For editors' quick fixes: the methods a class must still implement, as declarations, by the class's position. */
+    val missingMembers = HashMap<Pos, MutableList<String>>()
     var probedScope: Map<String, Sym>? = null
     var probedThis: Type? = null
 
@@ -1674,6 +1679,11 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             val impl = findMethod(self, m.decl.name)
             if (impl == null || impl.first.decl.isAbstract) {
                 error("${info.name} must implement '${m.decl.name}' from ${m.owner.name}", info.decl.pos)
+                val sig = sigOf(m.sym)
+                val map = required.second
+                val params = sig.params.joinToString(", ") { "${it.name}: ${show(substitute(it.type, map))}" }
+                missingMembers.getOrPut(info.decl.pos) { mutableListOf() } +=
+                    "override fn ${m.decl.name}($params): ${show(substitute(sig.ret, map))} = panic(\"Not written yet\")"
             }
         }
     }
@@ -2951,6 +2961,11 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 if (Any::class.java.methods.any { it.name == jm.name && it.parameterTypes.contentEquals(jm.parameterTypes) }) continue
                 val params = jm.genericParameterTypes.joinToString(", ") { show(JavaInterop.type(it, emptyMap())) }
                 error("${info.name} must implement '${jm.name}($params)' from ${JavaInterop.shortName(jm.declaringClass.name)}", info.decl.pos)
+                val named = jm.parameters.mapIndexed { i, p ->
+                    "${if (p.isNamePresent) p.name else "p${i + 1}"}: ${show(JavaInterop.type(jm.genericParameterTypes[i], emptyMap()))}"
+                }.joinToString(", ")
+                missingMembers.getOrPut(info.decl.pos) { mutableListOf() } +=
+                    "override fn ${jm.name}($named): ${show(JavaInterop.type(jm.genericReturnType, emptyMap()))} = panic(\"Not written yet\")"
                 implemented += jm.name to jm.parameterTypes.toList()
             }
         }
@@ -3143,7 +3158,12 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             if (!coverage.catchAll) error("A 'match' without a subject needs a '_ ->' branch for when nothing else is true", expr.pos)
         } else {
             val missing = coverage.missing(subject, this)
-            if (missing != null) error(missing, expr.pos)
+            if (missing != null) {
+                error(missing, expr.pos)
+                // For the editor's "add the missing branches": each case as a pattern (a variant's name alone
+                // matches all of its values, and leaves no unused names behind)
+                Regex("""Missing: (.*?)\. Add""").find(missing)?.groupValues?.get(1)?.split(", ")?.let { missingCases[expr.pos] = it }
+            }
         }
 
         if (armTypes.all { norm(it) == Types.NOTHING }) return Types.NOTHING
