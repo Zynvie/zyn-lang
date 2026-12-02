@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "dev.zyn"
-version = "0.1.0"
+version = "0.2.0"
 
 // Java 21 bytecode (what IntelliJ 2025.2 runs on), built by whichever JDK you have: 21 or newer
 java {

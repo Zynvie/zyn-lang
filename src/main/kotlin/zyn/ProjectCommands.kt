@@ -14,12 +14,12 @@ class CliExit(val code: Int) : Exception()
  */
 class Workspace(val project: Project?, val classpaths: Classpaths?) {
     /** The module loader for running, testing or building [file], with [extra] jars from --classpath. */
-    fun loader(file: File, extra: List<File>, test: Boolean = false): ModuleLoader {
+    fun loader(file: File, extra: List<File>, test: Boolean = false, onlyTest: String? = null): ModuleLoader {
         val root = project?.importRoot(file) ?: file.absoluteFile.parentFile
         val cp = classpaths
         val compile = extra + (if (test) cp?.test else cp?.compile).orEmpty()
         val runtime = extra + (if (test) cp?.test else cp?.runtime).orEmpty()
-        return ModuleLoader(root, classpath = compile.distinct(), runtimeClasspath = runtime.distinct(), jvmPackage = project?.jvmPackage ?: "")
+        return ModuleLoader(root, classpath = compile.distinct(), runtimeClasspath = runtime.distinct(), jvmPackage = project?.jvmPackage ?: "", onlyTest = onlyTest)
     }
 
     /** How to show [file] in messages: relative to the current folder, if it's inside it, or in full. */
@@ -126,11 +126,16 @@ fun initProject(args: List<String>): Int {
 fun testProject(
     ws: Workspace,
     extra: List<File>,
+    onlyTest: String? = null,
     run: (file: File, source: String, loader: ModuleLoader, output: (String) -> Unit) -> Int,
 ): Int {
     val project = ws.project!!
-    val files = project.sourceFiles().filter { hasTests(it.readText(Charsets.UTF_8)) }
+    val files = project.sourceFiles().filter { hasTests(it.readText(Charsets.UTF_8), onlyTest) }
     if (files.isEmpty()) {
+        if (onlyTest != null) {
+            System.err.println("Error: no test named \"$onlyTest\" in ${ws.display(project.sourceDir)}")
+            return 1
+        }
         println("No tests in ${ws.display(project.sourceDir)}. Add some with: test \"name\" { ... }")
         return 0
     }
@@ -161,16 +166,16 @@ fun testProject(
             }
             System.out.flush()
         }
-        val code = run(file, file.readText(Charsets.UTF_8), ws.loader(file, extra, test = true), output)
+        val code = run(file, file.readText(Charsets.UTF_8), ws.loader(file, extra, test = true, onlyTest = onlyTest), output)
         if (code != 0 && code != 1) worst = maxOf(worst, code)
     }
     println("\n$passed passed, $failed failed" + if (files.size > 1) " (in ${files.size} files)" else "")
     return if (worst != 0) worst else if (failed > 0) 1 else 0
 }
 
-/** True if [source] has a test block (or can't be parsed: then running it shows the error). */
-private fun hasTests(source: String): Boolean = try {
-    Parser(Lexer(source).tokenize()).parseProgram().any { it is TestDecl }
+/** True if [source] has a test block, named [name] if given (or can't be parsed: then running it shows the error). */
+private fun hasTests(source: String, name: String? = null): Boolean = try {
+    Parser(Lexer(source).tokenize()).parseProgram().any { it is TestDecl && (name == null || it.name == name) }
 } catch (e: ZynError) {
     true
 }

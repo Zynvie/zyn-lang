@@ -798,6 +798,27 @@ class LanguageServerTest {
     }
 
     @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `Run and Run test code lenses, for editors that can run them`() {
+        val source = "fn add(a: Int, b: Int): Int = a + b\n\nfn main() {\n    println(add(1, 2))\n}\n\ntest \"adds\" {\n    assertEq(add(1, 2), 3)\n}\n\ntest \"zero\" {\n    assertEq(add(0, 0), 0)\n}\n"
+        fun lenses() = (request("textDocument/codeLens", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>).map { l ->
+            val c = l["command"] as Map<String, Any?>
+            "${startOf(l["range"]).first} ${c["title"]} ${c["command"]} ${(c["arguments"] as List<*>).drop(1)}"
+        }
+        // An editor that hasn't said it can run them gets none (IntelliJ runs them its own way)
+        open(source)
+        assertEquals(emptyList(), lenses())
+        request("initialize", mapOf("initializationOptions" to mapOf("runCommands" to true)))
+        assertEquals(
+            listOf("2 ▶ Run zyn.run []", "6 ▶ Run all tests zyn.runTests []", "6 ▶ Run test zyn.runTest [adds]", "10 ▶ Run test zyn.runTest [zero]"),
+            lenses(),
+        )
+        // A script: Run above its first line of code
+        change("let x = 1\nprintln(x)\n")
+        assertEquals(listOf("0 ▶ Run zyn.run []"), lenses())
+    }
+
+    @Test
     fun `an outline of the file`() {
         open(program)
         val symbols = (request("textDocument/documentSymbol", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>)

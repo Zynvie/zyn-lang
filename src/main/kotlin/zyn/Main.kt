@@ -32,7 +32,7 @@ object Zyn {
         val thread = Thread(null, {
             val sources = { mapOf(file to source) + loader.sources }
             exitCode = try {
-                val program = Parser(Lexer(source, file = file).tokenize()).parseProgram()
+                val program = Parser(Lexer(source, file = file).tokenize()).parseProgram().onlyTest(loader.onlyTest)
                 val prelude = preludeProgram()
                 val checker = Checker(loader)
                 val typeErrors = checker.check(program, prelude)
@@ -108,6 +108,7 @@ Usage:
   zyn run <file.zyn> [args...]   Run a Zyn program; what comes after the file goes to the program
   zyn <file.zyn> [args...]       Same as 'zyn run'
   zyn test <file.zyn>    Run the program's test blocks
+      --only "name"          (test) Run only the test with this name
   zyn init [name]        Make a project: a build.zyn (with its dependencies) and src/main.zyn
   In a project (a folder with a build.zyn, or below one), leave out the file:
       zyn run [args...]      Run the project's main file
@@ -276,12 +277,17 @@ private fun runFile(args: List<String>, mode: Mode): Int {
     var classpath = emptyList<File>()
     var programArgs = emptyList<String>()
     var offline = false
+    var onlyTest: String? = null
     var i = 0
     while (i < args.size) {
         val a = args[i]
         when {
             a == "--jvm" || a == "--native" -> backend = a.removePrefix("--")
             a == "--offline" -> offline = true
+            a == "--only" -> {
+                if (mode != Mode.TEST) return usageError("--only is for zyn test: zyn test --only \"test name\" app.zyn")
+                onlyTest = args.getOrNull(++i) ?: return usageError("--only needs a test's name")
+            }
             a == "--classpath" || a == "-cp" -> classpath = parseClasspath(args.getOrNull(++i) ?: return usageError("$a needs jars or folders")) ?: return 66
             a == "--" -> {
                 // zyn run -- --verbose: in a project, arguments for the program that look like options
@@ -311,7 +317,7 @@ private fun runFile(args: List<String>, mode: Mode): Int {
     }
     if (path == null && mode == Mode.TEST) {
         if (programArgs.isNotEmpty()) return usageError("zyn test takes no arguments for the program")
-        return testProject(ws, classpath) { file, source, loader, output ->
+        return testProject(ws, classpath, onlyTest) { file, source, loader, output ->
             runOne(file, source, loader, backend, mode, programArgs, output)
         }
     }
@@ -320,8 +326,17 @@ private fun runFile(args: List<String>, mode: Mode): Int {
         System.err.println("Error: file not found: ${ws.display(file)}" + if (path == null) " (the project's main, set in build.zyn)" else "")
         return 66
     }
-    val loader = ws.loader(file, classpath, test = mode == Mode.TEST)
+    val loader = ws.loader(file, classpath, test = mode == Mode.TEST, onlyTest = onlyTest)
     val source = file.readText(Charsets.UTF_8)
+    if (onlyTest != null) {
+        // A test that isn't there: say so (the file is checked as usual otherwise)
+        val names = try { Parser(Lexer(source, file = file.name).tokenize()).parseProgram().filterIsInstance<TestDecl>().map { it.name } } catch (e: ZynError) { null }
+        if (names != null && onlyTest !in names) {
+            System.err.println("Error: ${ws.display(file)} has no test named \"$onlyTest\"" +
+                if (names.isEmpty()) "" else ". Its tests: " + names.joinToString { "\"$it\"" })
+            return 1
+        }
+    }
     return runOne(file, source, loader, backend, mode, programArgs) { print(it); System.out.flush() }
 }
 
