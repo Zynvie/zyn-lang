@@ -31,11 +31,15 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 
 | Feature | What you get |
 |---|---|
-| Diagnostics | Errors and warnings while typing, also from files the open one imports |
+| Diagnostics | Errors and warnings while typing, also from files the open one imports. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked |
 | Hover | Types of variables and expressions, signatures of functions |
 | Go to definition | Also into other files |
-| Completion | Members after `.`, and names in scope |
+| Completion | Members after any expression (`users.first().`, `it.` in a lambda, `"text".`), with types and signatures; enum variants, a module's declarations and Java's static members after their name; Java getters as properties (`year` for `getYear()`); names in scope |
+| Find references | Every use of a name in the whole project, including files that aren't open |
+| Highlight | The other uses of the name under the cursor, in the same file |
 | Document symbols | An outline of the file's functions, types and members |
+
+Checking happens in the background once you pause typing, and only for the files an edit affects (the edited one, and the open files that import it), so typing stays smooth in big projects.
 
 ## Projects
 

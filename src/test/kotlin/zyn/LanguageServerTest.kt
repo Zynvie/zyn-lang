@@ -285,6 +285,68 @@ class LanguageServerTest {
     }
 
     @Test
+    fun `typing is checked once it pauses, in the background`() {
+        val sentBg = java.util.Collections.synchronizedList(mutableListOf<Map<String, Any?>>())
+        val bg = LanguageServer(checkInBackground = true, debounceMillis = 100) { sentBg += it }
+        bg.handle(mapOf("jsonrpc" to "2.0", "id" to 1, "method" to "initialize", "params" to emptyMap<String, Any?>()))
+        bg.handle(mapOf("jsonrpc" to "2.0", "method" to "textDocument/didOpen", "params" to mapOf(
+            "textDocument" to mapOf("uri" to mainUri, "languageId" to "zyn", "version" to 1, "text" to "let a = 1"))))
+        // Twenty quick edits, as when typing: the last one ends with a mistake
+        for (i in 1..20) {
+            bg.handle(mapOf("jsonrpc" to "2.0", "method" to "textDocument/didChange", "params" to mapOf(
+                "textDocument" to mapOf("uri" to mainUri, "version" to i + 1),
+                "contentChanges" to listOf(mapOf("text" to "let a = 1\nprintln(a + b$i)")))))
+        }
+        bg.awaitIdle()
+        assertTrue(bg.checkCounts.getValue(mainUri) <= 3, "Checked ${bg.checkCounts[mainUri]} times")
+        val last = synchronized(sentBg) { sentBg.last { it["method"] == "textDocument/publishDiagnostics" } }
+        assertContains(Json.write(last), "Unknown variable 'b20'")
+    }
+
+    @Test
+    fun `requests see the latest text, even before the background check`() {
+        val sentBg = java.util.Collections.synchronizedList(mutableListOf<Map<String, Any?>>())
+        // A long pause before checking: the hover must check the file itself
+        val bg = LanguageServer(checkInBackground = true, debounceMillis = 60_000) { sentBg += it }
+        bg.handle(mapOf("jsonrpc" to "2.0", "id" to 1, "method" to "initialize", "params" to emptyMap<String, Any?>()))
+        bg.handle(mapOf("jsonrpc" to "2.0", "method" to "textDocument/didOpen", "params" to mapOf(
+            "textDocument" to mapOf("uri" to mainUri, "languageId" to "zyn", "version" to 1, "text" to "let a = 1"))))
+        bg.handle(mapOf("jsonrpc" to "2.0", "method" to "textDocument/didChange", "params" to mapOf(
+            "textDocument" to mapOf("uri" to mainUri, "version" to 2), "contentChanges" to listOf(mapOf("text" to "let a = \"now a string\"")))))
+        bg.handle(mapOf("jsonrpc" to "2.0", "id" to 2, "method" to "textDocument/hover", "params" to at(0, 4)))
+        val hover = synchronized(sentBg) { sentBg.last { it["id"] == 2 } }
+        assertContains(Json.write(hover), "let a: String")
+        bg.handle(mapOf("jsonrpc" to "2.0", "method" to "exit"))
+    }
+
+    @Test
+    fun `only the files an edit affects are checked again`() {
+        File(dir, "helper.zyn").writeText("fn twice(x: Int): Int = x * 2\n")
+        val helperUri = File(dir, "helper.zyn").toPath().toUri().toString()
+        val otherUri = File(dir, "other.zyn").toPath().toUri().toString()
+        open("import helper\nprintln(helper.twice(2))")
+        notify("textDocument/didOpen", mapOf("textDocument" to mapOf("uri" to otherUri, "languageId" to "zyn", "version" to 1, "text" to "println(1)")))
+        notify("textDocument/didOpen", mapOf("textDocument" to mapOf("uri" to helperUri, "languageId" to "zyn", "version" to 1, "text" to File(dir, "helper.zyn").readText())))
+        val before = server.checkCounts.toMap()
+        // Editing the helper checks it and main.zyn (which imports it), not other.zyn
+        change("fn twice(x: Int): Int = x * 3\n", helperUri)
+        assertEquals(before.getValue(helperUri) + 1, server.checkCounts[helperUri])
+        assertEquals(before.getValue(mainUri) + 1, server.checkCounts[mainUri])
+        assertEquals(before[otherUri], server.checkCounts[otherUri])
+    }
+
+    @Test
+    fun `a big file stays quick`() {
+        val big = (1..1500).joinToString("\n") { "fn f$it(x: Int): Int = x + $it" } + "\nlet total = f1(1) + f1500(2)\nprintln(total.)"
+        val start = System.nanoTime()
+        open(big)
+        val labels = (request("textDocument/completion", at(1501, 14)) as List<Map<String, Any?>>).map { it["label"] }
+        val ms = (System.nanoTime() - start) / 1_000_000
+        assertTrue("toString" in labels || "toFloat" in labels, labels.toString())
+        assertTrue(ms < 5000, "Took $ms ms")
+    }
+
+    @Test
     fun `an outline of the file`() {
         open(program)
         val symbols = (request("textDocument/documentSymbol", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>)
@@ -301,6 +363,8 @@ class LanguageServerTest {
         val input = ByteArrayInputStream(
             frame("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""") +
                 frame("""{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/x.zyn","languageId":"zyn","version":1,"text":"println(nope)"}}}""") +
+                // Checking happens in the background once typing pauses; a request checks its document right away
+                frame("""{"jsonrpc":"2.0","id":3,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///tmp/x.zyn"}}}""") +
                 frame("""{"jsonrpc":"2.0","id":2,"method":"shutdown"}""") +
                 frame("""{"jsonrpc":"2.0","method":"exit"}"""),
         )
