@@ -28,11 +28,34 @@ fun compileSource(source: String, file: String, loader: ModuleLoader = ModuleLoa
 
     // The prelude, the imported files (in the order they first run), then the program: one class each
     val files = programFiles(checker, program, prelude, file)
-    val jvm = JvmProgram(checker)
+    val jvm = JvmProgram(checker, loader.jvmPackage)
     for (f in files) jvm.classes[f.key] = jvm.classFor(f.key, file)
+    checkClassNames(files, jvm)
     val compilers = files.map { f -> Compiler(checker, f.name, f.key, jvm).also { it.declare(f.statements) } }
     val classes = compilers.flatMap { it.compile().entries }.associate { it.key to it.value }
     return CompileResult(CompiledProgram(classes, jvm.classes.getValue("")), emptyList(), checker.warnings)
+}
+
+/**
+ * Classes are JVM classes with their own names, in their file's package, so a class can't be named like a
+ * file's class (app.zyn is the class AppZyn), or like another class of the same folder.
+ */
+private fun checkClassNames(files: List<ProgramFile>, jvm: JvmProgram) {
+    val taken = mutableMapOf<String, String>()
+    fun claim(name: String, what: String, pos: Pos?) {
+        taken[name]?.let { other ->
+            throw ZynError("Compile error", "$what and $other would both be the JVM class '${name.replace('/', '.')}'. Rename one of them", pos)
+        }
+        taken[name] = what
+    }
+    for (f in files) {
+        val fileClass = jvm.classes.getValue(f.key)
+        claim(fileClass, "the file ${f.name}", null)
+        val pkg = fileClass.substringBeforeLast('/', "")
+        for (c in f.statements.filterIsInstance<ClassDecl>()) {
+            claim(if (pkg.isEmpty()) c.name else "$pkg/${c.name}", "${if (c.isInterface) "interface" else "class"} ${c.name}", c.pos)
+        }
+    }
 }
 
 /** One file of a program, for the compilers. [key] is "" for the main file, PRELUDE_FILE, or the module's file. */

@@ -54,7 +54,8 @@ Knowing this helps when Java code uses Zyn classes, as a plugin's server does.
 | A file `app.zyn` | A class `AppZyn`; `utils/text.zyn` becomes `utils.TextZyn` |
 | Top-level functions | Static methods of the file's class |
 | Top-level `let` and `var` | Static fields, set up the first time the file is used |
-| `class Dog` in `app.zyn` | A nested class `AppZyn$Dog`, with public fields; Java sees it as `Dog` |
+| `class Dog` in `app.zyn` | A class `Dog`, with public fields; in `utils/text.zyn` it's `utils.Dog` |
+| A [project](projects.md#class-names-on-the-jvm)'s classes | All of the above in the package `zynproject.<project>`: `zynproject.hello_zyn.utils.Dog` |
 | `Int`, `Float`, `Bool`, `Char` | `long`, `double`, `boolean`, `char` |
 | `String` | `java.lang.String` |
 | `List`, `Map` | `java.util.List`, `java.util.Map` |

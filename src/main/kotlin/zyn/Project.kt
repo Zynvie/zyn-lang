@@ -26,7 +26,15 @@ class Project(
     val main: String,
     val repositories: List<Repository>,
     val dependencies: List<Dependency>,
+    /** The start of the JVM package: "zynproject" unless build.zyn sets `group`, like "dev.emir". */
+    val group: String = DEFAULT_GROUP,
 ) {
+    /**
+     * The JVM package of the project's classes (in JVM form, with slashes): the group, then the name.
+     * hello-zyn → zynproject/hello_zyn; a class Dog in src/pets/dogs.zyn is then zynproject.hello_zyn.pets.Dog.
+     */
+    val jvmPackage: String get() = group.replace('.', '/') + "/" + packageSegment(name)
+
     val buildFile get() = File(dir, BUILD_FILE)
     val mainFile get() = File(dir, main)
     /** Where imports start: the folder of the main file (`src`), so `import util.text` is src/util/text.zyn. */
@@ -49,6 +57,15 @@ class Project(
     companion object {
         const val BUILD_FILE = "build.zyn"
         const val LOCK_FILE = "zyn.lock"
+        /** Not "zyn", so projects' classes can never mix with Zyn's own (zyn.runtime). */
+        const val DEFAULT_GROUP = "zynproject"
+
+        /** A project name as a package name: hello-zyn → hello_zyn, 2d-game → _2d_game. */
+        fun packageSegment(name: String): String {
+            var s = name.lowercase().replace(Regex("[^a-z0-9_]"), "_")
+            if (s.isEmpty() || s[0].isDigit()) s = "_$s"
+            return if (s in JAVA_KEYWORDS) s + "_" else s
+        }
 
         /** The project [start] (a file or folder) is in: the nearest folder at or above it with a build.zyn. */
         fun findDir(start: File): File? {
@@ -131,12 +148,16 @@ internal class BuildFileReader(val dir: File, val text: String) {
                 else -> fail("build.zyn can only have 'let's and the blocks ${BLOCKS.joinToString { "'$it'" }}", stmt.pos)
             }
         }
-        val name = property("name") ?: dir.absoluteFile.normalize().name
+        val name = property("name") ?: dir.absoluteFile.normalize().name.replace(Regex("[^A-Za-z0-9_.\\-]"), "-").ifEmpty { "app" }
         if (!Regex("""[A-Za-z0-9_.\-]+""").matches(name)) fail("A project name can only have letters, digits, '_', '-' and '.'", properties["name"]!!.second)
         val main = property("main") ?: "src/main.zyn"
         if (!main.endsWith(".zyn")) fail("main must be a .zyn file, like \"src/main.zyn\"", properties["main"]!!.second)
+        val group = property("group") ?: Project.DEFAULT_GROUP
+        if (!group.split('.').all { Regex("[A-Za-z_][A-Za-z0-9_]*").matches(it) && it !in JAVA_KEYWORDS }) {
+            fail("group is the start of a Java package name: words of letters, digits and '_', separated by dots, like \"dev.emir\"", properties["group"]!!.second)
+        }
         val repos = (if (defaultRepositories) listOf(MAVEN_CENTRAL) else emptyList()) + repositories
-        return Project(dir, name, property("version") ?: "0.1.0", main, repos.distinctBy { it.url }, dependencies)
+        return Project(dir, name, property("version") ?: "0.1.0", main, repos.distinctBy { it.url }, dependencies, group)
     }
 
     /** ". Did you mean 'name'?", or else ". The properties are name, version, main" */
@@ -237,7 +258,16 @@ internal class BuildFileReader(val dir: File, val text: String) {
 
     companion object {
         val BLOCKS = listOf("project", "repositories", "dependencies")
-        val PROJECT_PROPERTIES = listOf("name", "version", "main")
+        val PROJECT_PROPERTIES = listOf("name", "version", "main", "group")
         val REPOSITORY_FUNCTIONS = listOf("mavenCentral", "mavenLocal", "maven")
     }
 }
+
+/** Words Java doesn't allow as parts of a package name. */
+val JAVA_KEYWORDS = setOf(
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "default",
+    "do", "double", "else", "enum", "extends", "final", "finally", "float", "for", "goto", "if", "implements", "import",
+    "instanceof", "int", "interface", "long", "native", "new", "package", "private", "protected", "public", "return",
+    "short", "static", "strictfp", "super", "switch", "synchronized", "this", "throw", "throws", "transient", "try",
+    "void", "volatile", "while", "true", "false", "null", "_",
+)

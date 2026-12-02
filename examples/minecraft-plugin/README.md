@@ -20,8 +20,9 @@ server provides it. `zyn.lock` pins the exact versions, including the exact buil
 so the plugin builds the same everywhere; `zyn deps --update` moves to the newest.
 
 `resources/plugin.yml` goes into the jar, because a project's `resources` folder always does. It tells
-Paper which class to start: Zyn names classes after their file, so `HelloPlugin` in `src/hello.zyn` is
-`HelloZyn$HelloPlugin`.
+Paper which class to start. A project's classes are in the package `zynproject.<project name>` (with `-`
+turned into `_`), so `class HelloPlugin` in the project `hello-zyn` is `zynproject.hello_zyn.HelloPlugin`.
+`group = "dev.you"` in `project { }` would make it `dev.you.hello_zyn.HelloPlugin`.
 
 Editors with Zyn's language server (VS Code, IntelliJ) know Paper's classes too, so completion and
 errors work for `org.bukkit...` as you type.

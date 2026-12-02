@@ -179,6 +179,6 @@ class JoinListener : Listener {
 
 ## Java using Zyn classes
 
-A Zyn class in `app.zyn` is the nested class `AppZyn$JoinListener` on the JVM, and Java sees its simple name. Java can make objects of it directly, before the Zyn program's `main` runs: the file's top-level values are set up the first time any of its classes is used.
+A Zyn class is a JVM class with its own name. In a [project](projects.md#class-names-on-the-jvm), it's in the project's package: `class JoinListener` in the project `hello-zyn` is `zynproject.hello_zyn.JoinListener`, and that's the name to give tools that load classes by name, like a plugin's `plugin.yml`. Java can make objects of it directly, before the Zyn program's `main` runs: the file's top-level values are set up the first time any of its classes is used.
 
 The repository has a complete example: a Minecraft (Paper) plugin written in Zyn, in `examples/minecraft-plugin`. It's a [project](projects.md#an-example-a-server-plugin) that compiles against Paper's API, with its `plugin.yml` in a [resources folder](jvm.md#resources).

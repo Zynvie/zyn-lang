@@ -377,6 +377,34 @@ class ProjectTest {
     }
 
     @Test
+    fun `a project's classes are in its package`() {
+        val dir = project("""
+            project {
+                name = "hello-zyn"
+            }
+        """, """
+            import pets.dogs.{Dog}
+            class Plugin
+            println(Dog("Rex").name)
+        """)
+        File(dir, "src/pets/dogs.zyn").also { it.parentFile.mkdirs() }.writeText("class Dog(let name: String)\n")
+        val (code, _, err) = cli(dir, "build")
+        assertEquals(0, code, err)
+        JarFile(File(dir, "build/hello-zyn-0.1.0.jar")).use { j ->
+            val names = j.entries().toList().map { it.name }
+            for (c in listOf("Plugin", "MainZyn", "ZynPrelude", "pets/Dog", "pets/DogsZyn")) {
+                assertTrue("zynproject/hello_zyn/$c.class" in names, "$c: $names")
+            }
+            assertEquals("zynproject.hello_zyn.MainZyn", j.manifest.mainAttributes.getValue("Main-Class"))
+        }
+        // group replaces "zynproject"; names that aren't Java names are made into ones
+        assertEquals("dev/emir/hello_zyn", Project.read(dir, "project {\n    name = \"hello-zyn\"\n    group = \"dev.emir\"\n}").jvmPackage)
+        assertEquals("zynproject/_2d_game", Project.read(dir, "project {\n    name = \"2D-Game\"\n}").jvmPackage)
+        assertEquals("zynproject/class_", Project.read(dir, "project {\n    name = \"class\"\n}").jvmPackage)
+        assertContains(assertFailsWith<ZynError> { Project.read(dir, "project {\n    group = \"dev.my-name\"\n}") }.message, "Java package")
+    }
+
+    @Test
     fun `local jars with files`() {
         greetingLibrary()
         val lib = File(repo, "org/demo/greet/1.0/greet-1.0.jar")
