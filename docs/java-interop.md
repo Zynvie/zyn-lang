@@ -34,7 +34,15 @@ Programs that use Java need the JVM: `zyn run` compiles them first, by itself. T
 
 ## Libraries
 
-`--classpath` adds jars, or folders of classes, for `run`, `test` and `build`:
+The easy way to use a library is a [project](projects.md): name it in `build.zyn`, and Zyn downloads it (and what it needs) from Maven Central or any Maven repository, and puts it in your jar:
+
+```zyn build
+dependencies {
+    implementation("com.google.code.gson:gson:2.11.0")
+}
+```
+
+For a single file, `--classpath` adds jars, or folders of classes, for `run`, `test` and `build`:
 
 ```bash
 zyn run --classpath libs/gson.jar app.zyn
@@ -42,7 +50,7 @@ zyn build --classpath "libs/*" app.zyn      # every jar in libs
 zyn build --classpath "server/libraries/**" plugin.zyn   # also in subfolders
 ```
 
-Separate entries with `:` (`;` on Windows). The libraries aren't copied into the jar.
+Separate entries with `:` (`;` on Windows). Libraries given with `--classpath` aren't copied into the jar.
 
 ## Types
 
@@ -173,4 +181,4 @@ class JoinListener : Listener {
 
 A Zyn class in `app.zyn` is the nested class `AppZyn$JoinListener` on the JVM, and Java sees its simple name. Java can make objects of it directly, before the Zyn program's `main` runs: the file's top-level values are set up the first time any of its classes is used.
 
-The repository has a complete example: a Minecraft (Paper) plugin written in Zyn, in `examples/minecraft-plugin`, with its `plugin.yml` in a [resources folder](jvm.md#resources).
+The repository has a complete example: a Minecraft (Paper) plugin written in Zyn, in `examples/minecraft-plugin`. It's a [project](projects.md#an-example-a-server-plugin) that compiles against Paper's API, with its `plugin.yml` in a [resources folder](jvm.md#resources).

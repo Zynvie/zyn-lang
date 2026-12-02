@@ -196,7 +196,8 @@ class Markdown(
         }
         val lang = block.language.ifEmpty { "text" }
         val sb = StringBuilder("<div class=\"example\">")
-        if (block.file != null) sb.append("<div class=\"file-name\">").append(escape(block.file)).append("</div>")
+        val fileName = block.file ?: if (block.mode.startsWith("build")) "build.zyn" else null
+        if (fileName != null) sb.append("<div class=\"file-name\">").append(escape(fileName)).append("</div>")
         sb.append("<div class=\"code\"><button class=\"copy\" type=\"button\" aria-label=\"Copy code\">Copy</button><pre><code class=\"lang-$lang\">")
             .append(Highlight.code(lang, block.code)).append("</code></pre></div>")
         text.append(block.code).append('\n')
@@ -207,14 +208,14 @@ class Markdown(
                 else -> null
             }
             val shown = when (block.mode) {
-                "error" -> outcome.output + outcome.errors
+                "error", "build-error" -> outcome.output + outcome.errors
                 "warning" -> outcome.errors + "\n" + outcome.output
                 else -> outcome.output
             }.trimEnd()
             if (shown.isNotEmpty() || command != null) {
-                val kind = if (block.mode == "error") "error" else "output"
+                val kind = if (block.mode == "error" || block.mode == "build-error") "error" else "output"
                 val label = when (block.mode) {
-                    "error" -> "Error"
+                    "error", "build-error" -> "Error"
                     "warning" -> "Warning and output"
                     else -> "Output"
                 }
