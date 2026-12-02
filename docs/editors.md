@@ -34,7 +34,9 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Diagnostics | Errors and warnings while typing, also from files the open one imports. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked |
 | Hover | Types of variables and expressions, signatures of functions |
 | Go to definition | Also into other files |
-| Completion | Members after any expression (`users.first().`, `it.` in a lambda, `"text".`), with types and signatures; enum variants, a module's declarations and Java's static members after their name; Java getters as properties (`year` for `getYear()`); names in scope |
+| Completion | Members after any expression (`users.first().`, `it.` in a lambda, `"text".`), with types and signatures; enum variants, a module's declarations and Java's static members after their name; Java getters as properties (`year` for `getYear()`); the names visible at the cursor (not other functions' locals) |
+| Auto-import | Completion offers names you haven't imported yet: Java classes (from the JDK and your libraries, the common packages first), and functions, types and values of your project's other files, including extension functions after a value of their type. Picking one adds the `import`, into an existing `import x.{...}` line where it fits |
+| Quick fixes | On an unknown name: "Import `UUID` from java.util" (each possible import, when there are several). "Import all missing names" and "Organize imports" (remove unused, sort, put a package's classes on one line) are source actions |
 | Find references | Every use of a name in the whole project, including files that aren't open |
 | Highlight | The other uses of the name under the cursor, in the same file |
 | Document symbols | An outline of the file's functions, types and members |

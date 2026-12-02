@@ -232,6 +232,18 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     /** The type of property [name] of [t], or null if it isn't a property. */
     fun propertyOf(t: Type, name: String): Type? = quietProperty(t, name)
 
+    /**
+     * For completion: when a variable whose name [probe] accepts is checked (the marker at the cursor), what's
+     * visible there is kept in [probedScope] (name → symbol, the nearest first) and [probedThis] (the type of
+     * `this`, whose members are visible too).
+     */
+    var probe: ((String) -> Boolean)? = null
+    var probedScope: Map<String, Sym>? = null
+    var probedThis: Type? = null
+
+    /** The names [builtins] defines (println, List, ...), which auto-import must never hide. */
+    fun builtinNames(): Set<String> = builtins.symbols.keys + builtinTypes + genericBuiltins.keys
+
     /** The built-in functions called without a receiver (println, sqrt, listOf, ...), for completion. */
     fun builtinFunctions(): List<Sig> = builtins.symbols.values.filterIsInstance<BuiltinSym>().flatMap { it.sigs }.filter { it.receiver == null }
 
@@ -1659,6 +1671,17 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     private fun variableType(expr: Variable): Type {
         // The parser's stand-in for a missing expression (in editors): already reported as a syntax error
         if (expr.name.isEmpty()) return ErrorType
+        if (probe?.invoke(expr.name) == true) {
+            val visible = LinkedHashMap<String, Sym>()
+            var s: Scope? = scope
+            while (s != null) {
+                for ((n, sym) in s.symbols) visible.putIfAbsent(n, sym)
+                if (probedThis == null) s.thisType?.let { probedThis = it }
+                s = s.parent
+            }
+            probedScope = visible
+            return ErrorType
+        }
         val resolved = resolve(expr.name)
         if (resolved is MemberRef) {
             implicitThis[expr] = resolved.thisType

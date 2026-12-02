@@ -295,6 +295,7 @@ class LanguageServer(
                 "textDocument/documentSymbol" -> symbols(params)
                 "textDocument/documentHighlight" -> highlights(params)
                 "textDocument/references" -> references(params)
+                "textDocument/codeAction" -> codeActions(params)
                 else -> {
                     if (id != null) send(mapOf("jsonrpc" to "2.0", "id" to id, "error" to mapOf("code" to -32601, "message" to "Unknown method $method")))
                     return
@@ -319,6 +320,7 @@ class LanguageServer(
                 "documentSymbolProvider" to true,
                 "documentHighlightProvider" to true,
                 "referencesProvider" to true,
+                "codeActionProvider" to mapOf("codeActionKinds" to listOf("quickfix", "source.organizeImports", "source.addMissingImports")),
             ),
             "serverInfo" to mapOf("name" to "zyn", "version" to ZYN_VERSION),
         )
@@ -495,7 +497,7 @@ class LanguageServer(
      * Checks [text] as the document [uri] (which may differ from what's open: completion adds a marker), with
      * [openDocs] as the open documents (a copy, when checking in the background).
      */
-    private fun analyzeText(uri: String, text: String, openDocs: Map<String, String> = docs): Analysis {
+    private fun analyzeText(uri: String, text: String, openDocs: Map<String, String> = docs, probe: ((String) -> Boolean)? = null): Analysis {
         val path = fileOf(uri)
         if (path?.name == Project.BUILD_FILE) return synchronized(lock) { analyzeBuildFile(uri, text, path) }
         val file = path?.name ?: "untitled.zyn"
@@ -525,6 +527,7 @@ class LanguageServer(
                 program = parser.parseProgram()
                 diagnostics += lexer.errors + parser.errors
                 val c = Checker(loader)
+                c.probe = probe
                 diagnostics += c.check(program!!, preludeProgram())
                 diagnostics += c.warnings
                 diagnostics += loader.syntaxErrors
@@ -808,14 +811,21 @@ class LanguageServer(
         val marked = lines.mapIndexed { i, l ->
             if (i != pos.line - 1) l else l.take((pos.col - 1).coerceIn(0, l.length)) + COMPLETION_MARKER + l.drop((pos.col - 1).coerceIn(0, l.length))
         }.joinToString("\n")
-        val m = analyzeText(uri, marked)
+        val m = analyzeText(uri, marked, probe = { COMPLETION_MARKER in it })
         val c = m.checker
         val target = m.all.firstOrNull { (it is Get && COMPLETION_MARKER in it.name) || (it is Variable && COMPLETION_MARKER in it.name) }
+        val typed = when (target) {
+            is Get -> target.name.substringBefore(COMPLETION_MARKER)
+            is Variable -> target.name.substringBefore(COMPLETION_MARKER)
+            else -> ""
+        }
+        val importable by lazy { importables(uri, m) }
 
         // After `value.`: the members of value's type; after `Color.`, `geometry.` or `Math.`: its static members
         if (target is Get && c != null) {
             val obj = target.obj
-            val members = c.exprTypes[obj]?.let { c.memberDetails(it) }
+            val type = c.exprTypes[obj]
+            val members = type?.let { c.memberDetails(it) }
                 ?: (obj as? Variable)?.let { c.staticMembers(it.name) }
                 ?: emptyList()
             for (mem in members) {
@@ -826,35 +836,208 @@ class LanguageServer(
                     else -> item(mem.name, 2)
                 }
             }
-            return items.values.sortedBy { it["label"] as String }
+            // Extension functions of other files, for this type: offered with their import, as in Kotlin
+            val typeName = (type?.let { norm(nonNull(it)) } as? SimpleType)?.name
+            if (typeName != null) {
+                for (d in importable) {
+                    if (d.kind != ImportableDecl.Kind.EXTENSION || d.receiver != typeName || d.name in items) continue
+                    importItem(items, d.name, 2, d.module, ImportEditor.add(text, d.module, d.name, java = false), "0")
+                }
+            }
+            return items.values.sortedBy { it["sortText"] as String? ?: it["label"] as String }
         }
         // `name.` on a line the marker didn't make sense of: nothing, rather than every name in the file
         if (Regex("""\.\s*[A-Za-z_0-9]*$""").containsMatchIn(before)) return emptyList<Any>()
 
-        val a = m.takeIf { it.checker != null } ?: lastGood[uri]
         for (k in keywords) item(k, 14)
-        if (a != null) {
-            for (node in a.all) {
-                when (node) {
-                    is LetStmt -> item(node.name, 6, a.checker?.letTypes?.get(node)?.let(::show))
-                    is FnDecl -> if (node.receiver == null) item(node.name, 3, a.checker?.fnSigs?.get(node)?.let { signature(node.name, it) })
-                    is Param -> item(node.name, 6, a.checker?.paramTypes?.get(node)?.let(::show))
-                    is ClassDecl -> item(node.name, if (node.isInterface) 8 else 7)
-                    is DataDecl -> item(node.name, 22)
-                    is EnumDecl -> item(node.name, 13)
-                    is EnumVariantDecl -> item(node.name, 20)
-                    is NamePattern -> if (!node.name[0].isUpperCase()) item(node.name, 6)
-                    is ForStmt -> node.names.forEach { item(it, 6) }
+        val visible = c?.probedScope
+        if (c != null && visible != null) {
+            // What's visible at the cursor: locals, parameters, this file's and imported declarations, built-ins
+            for ((name, sym) in visible) {
+                when (sym) {
+                    is VarSym -> item(name, if (name[0].isUpperCase()) 21 else 6, show(sym.type))
+                    is FnSym -> item(name, 3, c.fnSigs[sym.decl]?.let { signature(name, it) })
+                    is BuiltinSym -> item(name, 3, sym.sigs.firstOrNull()?.let { signature(name, it) + overloads(sym.sigs.size) })
+                    is ConstructorSym -> item(name, if (sym.klass != null) 7 else if (sym.variant != null) 20 else 22, signature(name, sym.sig, constructor = true))
+                    is InterfaceSym -> item(name, 8)
+                    is EnumTypeSym -> item(name, 13)
+                    is UnitVariantSym -> item(name, 20, sym.variant.enum.name)
+                    is ModuleSym -> item(name, 9, "module")
+                    is JavaClassSym -> item(name, 7, sym.c.name)
                     else -> {}
                 }
             }
-            for (s in a.program.orEmpty()) if (s is ImportStmt) (s.names?.map { it.first } ?: listOf(s.path.last())).forEach { item(it, 9) }
+            // Members of `this`, inside a class
+            c.probedThis?.let { t -> for (mem in c.memberDetails(t)) item(mem.name, if (mem.isProperty) 10 else 2, mem.type?.let(::show)) }
+        } else {
+            // The marker wasn't checked (unusual code around it): the names this file declares
+            val a = m.takeIf { it.checker != null } ?: lastGood[uri]
+            for (node in a?.all.orEmpty()) {
+                when (node) {
+                    is LetStmt -> item(node.name, 6)
+                    is FnDecl -> if (node.receiver == null) item(node.name, 3)
+                    is ClassDecl -> item(node.name, if (node.isInterface) 8 else 7)
+                    is DataDecl -> item(node.name, 22)
+                    is EnumDecl -> item(node.name, 13)
+                    else -> {}
+                }
+            }
         }
-        a?.checker?.builtinFunctions()?.forEach { sig -> item(sig.name, 3, signature(sig.name, sig)) }
-        for ((name, _) in STDLIB_CONSTANTS) item(name, 21)
-        item("println", 3)
-        item("print", 3)
-        return items.values.toList()
+
+        // Auto-import: names declared by other files of the project, and Java classes, with the import they need
+        val builtins = c?.builtinNames().orEmpty()
+        val taken = items.keys + builtins
+        for (d in importable) {
+            if (d.kind == ImportableDecl.Kind.EXTENSION || d.name in taken) continue
+            if (typed.isNotEmpty() && !d.name.startsWith(typed, ignoreCase = true)) continue
+            val kind = when (d.kind) {
+                ImportableDecl.Kind.FUNCTION -> 3
+                ImportableDecl.Kind.VALUE -> 6
+                ImportableDecl.Kind.CLASS -> 7
+                ImportableDecl.Kind.INTERFACE -> 8
+                ImportableDecl.Kind.DATA -> 22
+                ImportableDecl.Kind.ENUM -> 13
+                else -> 20
+            }
+            importItem(items, d.name, kind, d.module, ImportEditor.add(text, d.module, d.importName, java = false), "1")
+        }
+        var incomplete = false
+        if (typed.isNotEmpty()) {
+            val classpath = m.loader?.classpath.orEmpty()
+            val candidates = JavaClassIndex.startingWith(typed, classpath)
+                .filter { it.substringAfterLast('.') !in taken }
+                .sortedWith(compareBy({ JavaClassIndex.rank(it) }, { it.substringAfterLast('.').length }, { it }))
+            incomplete = candidates.size > 60
+            for (fqn in candidates.take(60)) {
+                // Only public classes (the index has every class file)
+                if (m.loader?.java?.find(fqn) == null) continue
+                val simple = fqn.substringAfterLast('.')
+                val pkg = fqn.substringBeforeLast('.')
+                importItem(items, simple, 7, pkg, ImportEditor.add(text, pkg, simple, java = true), "2" + JavaClassIndex.rank(fqn), key = fqn)
+            }
+        }
+        return mapOf("isIncomplete" to incomplete, "items" to items.values.toList())
+    }
+
+    // ---- Imports: quick fixes and source actions ----
+
+    /** A name that could be imported: from a Zyn module, or a Java class. */
+    private class ImportChoice(val name: String, val from: String, val java: Boolean) {
+        val title get() = "Import '$name' from $from"
+    }
+
+    /** Where [name] could be imported from, best first: the project's files, then public Java classes by rank. */
+    private fun importChoices(name: String, uri: String, a: Analysis): List<ImportChoice> {
+        if (a.checker?.builtinNames()?.contains(name) == true) return emptyList()
+        val zyn = importables(uri, a).filter { it.name == name && it.kind != ImportableDecl.Kind.EXTENSION }
+            .map { ImportChoice(it.importName, it.module, java = false) }
+        val java = JavaClassIndex.named(name, a.loader?.classpath.orEmpty())
+            .sortedWith(compareBy({ JavaClassIndex.rank(it) }, { it }))
+            .filter { a.loader?.java?.find(it) != null }
+            .map { ImportChoice(name, it.substringBeforeLast('.'), java = true) }
+        return (zyn + java).distinctBy { it.from + "." + it.name }
+    }
+
+    /** The name an "unknown name" diagnostic is about, and whether it's a missing extension function on a type. */
+    private fun unknownName(message: String): Pair<String, String?>? {
+        Regex("""Unknown (?:variable|function|type) '([A-Za-z_][A-Za-z0-9_]*)'""").find(message)?.let { return it.groupValues[1] to null }
+        Regex("""^(?:Type error: )?([A-Za-z_][A-Za-z0-9_]*)(?:<.*>)?\?? has no member '([A-Za-z_][A-Za-z0-9_]*)'""").find(message)?.let {
+            return it.groupValues[2] to it.groupValues[1]
+        }
+        return null
+    }
+
+    private fun action(title: String, kind: String, uri: String, edits: List<TextChange>, diagnostic: Any? = null, preferred: Boolean = false) = mapOf(
+        "title" to title,
+        "kind" to kind,
+        "diagnostics" to listOfNotNull(diagnostic),
+        "isPreferred" to preferred,
+        "edit" to mapOf("changes" to mapOf(uri to edits.map(::textEdit))),
+    )
+
+    @Suppress("UNCHECKED_CAST")
+    private fun codeActions(params: Map<String, Any?>): Any {
+        val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+        val text = docs[uri] ?: return emptyList<Any>()
+        val a = current(uri) ?: return emptyList<Any>()
+        val context = params["context"] as? Map<String, Any?> ?: emptyMap()
+        val only = (context["only"] as? List<String>)
+        fun wanted(kind: String) = only == null || only.any { kind == it || kind.startsWith("$it.") }
+        val actions = mutableListOf<Map<String, Any?>>()
+
+        if (wanted("quickfix")) {
+            for (d in context["diagnostics"] as? List<Map<String, Any?>> ?: emptyList()) {
+                val (name, receiver) = unknownName(d["message"] as? String ?: continue) ?: continue
+                val choices = if (receiver != null) {
+                    // A missing extension function: the files that declare one for this type
+                    importables(uri, a).filter { it.kind == ImportableDecl.Kind.EXTENSION && it.name == name && it.receiver == receiver }
+                        .map { ImportChoice(it.name, it.module, java = false) }
+                } else importChoices(name, uri, a)
+                for ((i, ch) in choices.take(10).withIndex()) {
+                    actions += action(ch.title, "quickfix", uri, listOf(ImportEditor.add(text, ch.from, ch.name, ch.java)), d, preferred = i == 0 && choices.size == 1)
+                }
+            }
+        }
+        if (wanted("source.addMissingImports")) {
+            // Every unknown name with exactly one place to import it from
+            var newText = text
+            val names = a.diagnostics.mapNotNull { unknownName(it.message)?.takeIf { (_, r) -> r == null }?.first }.distinct()
+            var count = 0
+            for (n in names) {
+                val ch = importChoices(n, uri, a).singleOrNull() ?: continue
+                newText = applyChange(newText, ImportEditor.add(newText, ch.from, ch.name, ch.java))
+                count++
+            }
+            if (count > 0) actions += action("Import all missing names ($count)", "source.addMissingImports", uri, listOf(wholeText(text, newText)))
+        }
+        if (wanted("source.organizeImports")) {
+            ImportEditor.organize(text)?.let { actions += action("Organize imports", "source.organizeImports", uri, listOf(it)) }
+        }
+        return actions
+    }
+
+    /** A change replacing all of [old] with [new]. */
+    private fun wholeText(old: String, new: String): TextChange {
+        val lines = old.lines()
+        return TextChange(0, 0, lines.size - 1, lines.last().length, new)
+    }
+
+    /** A completion item that also adds an import: shown with where it comes from. */
+    private fun importItem(items: MutableMap<String, Map<String, Any?>>, name: String, kind: Int, from: String, change: TextChange, rank: String, key: String = "$from.$name") {
+        items.putIfAbsent(key, mapOf(
+            "label" to name,
+            "kind" to kind,
+            "detail" to "import from $from",
+            "labelDetails" to mapOf("description" to from),
+            "sortText" to "~$rank$name",
+            "filterText" to name,
+            "additionalTextEdits" to listOf(textEdit(change)),
+        ))
+    }
+
+    private fun textEdit(c: TextChange) = mapOf("range" to range(c.startLine, c.startCol, c.endLine, c.endCol), "newText" to c.newText)
+
+    /**
+     * What other Zyn files offer for import into [uri]: the declarations of a project's files (as open in the
+     * editor), or outside projects, of the .zyn files next to it.
+     */
+    private fun importables(uri: String, a: Analysis): List<ImportableDecl> {
+        val root = a.baseDir?.absoluteFile?.normalize() ?: return emptyList()
+        val self = fileOf(uri)?.absoluteFile?.normalize()
+        val project = synchronized(lock) { projectOf(self) }?.project
+        val files = project?.sourceFiles() ?: root.walkTopDown().maxDepth(3).filter { it.isFile && it.name.endsWith(".zyn") && it.name != Project.BUILD_FILE }.take(300).toList()
+        val out = mutableListOf<ImportableDecl>()
+        for (f in files) {
+            val abs = f.absoluteFile.normalize()
+            if (abs == self) continue
+            val rel = abs.relativeToOrNull(root)?.invariantSeparatorsPath ?: continue
+            if (rel.startsWith("..")) continue
+            val module = rel.removeSuffix(".zyn").replace('/', '.')
+            if (!module.split('.').all { it.isNotEmpty() && (it[0].isLetter() || it[0] == '_') && it.all { ch -> ch.isLetterOrDigit() || ch == '_' } }) continue
+            val text = docs[uriOf(abs)] ?: try { abs.readText(Charsets.UTF_8) } catch (e: Exception) { continue }
+            out += ZynDeclarations.of(module, text)
+        }
+        return out
     }
 
     private fun overloads(n: Int) = if (n > 1) "  (+${n - 1} overload${if (n > 2) "s" else ""})" else ""
@@ -911,4 +1094,14 @@ class LanguageServer(
         }
         return result
     }
+}
+
+/** [text] with [change] made. */
+fun applyChange(text: String, change: TextChange): String {
+    val lines = text.lines()
+    fun offset(line: Int, col: Int): Int {
+        if (line >= lines.size) return text.length
+        return lines.take(line).sumOf { it.length + 1 } + col.coerceAtMost(lines[line].length)
+    }
+    return text.substring(0, offset(change.startLine, change.startCol)) + change.newText + text.substring(offset(change.endLine, change.endCol))
 }

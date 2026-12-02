@@ -50,6 +50,10 @@ class LanguageServerTest {
         return ((result["contents"] as Map<String, Any?>)["value"] as String).removePrefix("```zyn\n").removeSuffix("\n```")
     }
 
+    /** Completion items, from a plain list or a CompletionList. */
+    private fun items(result: Any?): List<Map<String, Any?>> =
+        (if (result is Map<*, *>) result["items"] else result) as List<Map<String, Any?>>
+
     private fun startOf(range: Any?): Pair<Int, Int> {
         val start = (range as Map<String, Any?>)["start"] as Map<String, Any?>
         return (start["line"] as Number).toInt() to (start["character"] as Number).toInt()
@@ -168,16 +172,16 @@ class LanguageServerTest {
     fun `completion of members and names`() {
         open(program)
         change(program.trimIndent() + "\nada.")
-        val members = (request("textDocument/completion", at(13, 4)) as List<Map<String, Any?>>).map { it["label"] }
+        val members = items(request("textDocument/completion", at(13, 4))).map { it["label"] }
         assertTrue("name" in members && "age" in members && "copy" in members, members.toString())
 
         change(program.trimIndent() + "\nlet s = \"hi\"\nprintln(s)")
         change(program.trimIndent() + "\nlet s = \"hi\"\ns.")
-        val stringMembers = (request("textDocument/completion", at(14, 2)) as List<Map<String, Any?>>).map { it["label"] }
+        val stringMembers = items(request("textDocument/completion", at(14, 2))).map { it["label"] }
         assertTrue("length" in stringMembers && "uppercase" in stringMembers, stringMembers.toString())
 
         change(program.trimIndent() + "\ngr")
-        val names = (request("textDocument/completion", at(13, 2)) as List<Map<String, Any?>>).map { it["label"] }
+        val names = items(request("textDocument/completion", at(13, 2))).map { it["label"] }
         assertTrue(listOf("greet", "ada", "Counter", "User", "match", "println", "sqrt").all { it in names }, names.toString())
     }
 
@@ -188,7 +192,7 @@ class LanguageServerTest {
         val line = lines.indexOfFirst { '|' in it }
         val col = lines[line].indexOf('|')
         open(lines.joinToString("\n").replace("|", ""))
-        return (request("textDocument/completion", at(line, col)) as List<Map<String, Any?>>).map { it["label"] as String }
+        return items(request("textDocument/completion", at(line, col))).map { it["label"] as String }
     }
 
     private fun assertOffers(labels: List<String>, vararg expected: String) =
@@ -340,10 +344,95 @@ class LanguageServerTest {
         val big = (1..1500).joinToString("\n") { "fn f$it(x: Int): Int = x + $it" } + "\nlet total = f1(1) + f1500(2)\nprintln(total.)"
         val start = System.nanoTime()
         open(big)
-        val labels = (request("textDocument/completion", at(1501, 14)) as List<Map<String, Any?>>).map { it["label"] }
+        val labels = items(request("textDocument/completion", at(1501, 14))).map { it["label"] }
         val ms = (System.nanoTime() - start) / 1_000_000
         assertTrue("toString" in labels || "toFloat" in labels, labels.toString())
         assertTrue(ms < 5000, "Took $ms ms")
+    }
+
+    /** The completion item labelled [label] whose detail mentions [from], at the `|` in [text]. */
+    private fun completionItem(text: String, label: String, from: String? = null): Map<String, Any?>? {
+        val lines = text.trimIndent().lines()
+        val line = lines.indexOfFirst { '|' in it }
+        val col = lines[line].indexOf('|')
+        open(lines.joinToString("\n").replace("|", ""))
+        return items(request("textDocument/completion", at(line, col)))
+            .firstOrNull { it["label"] == label && (from == null || (it["detail"] as String?)?.contains(from) == true) }
+    }
+
+    /** The document's text after an item's import edits. */
+    @Suppress("UNCHECKED_CAST")
+    private fun withEdits(text: String, edits: List<Map<String, Any?>>): String =
+        edits.reversed().fold(text) { t, e ->
+            val r = e["range"] as Map<String, Any?>
+            val (sl, sc) = startOf(r)
+            val end = r["end"] as Map<String, Any?>
+            applyChange(t, TextChange(sl, sc, (end["line"] as Number).toInt(), (end["character"] as Number).toInt(), e["newText"] as String))
+        }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `completion imports Java classes and other files' names`() {
+        File(dir, "util").mkdirs()
+        File(dir, "util/text.zyn").writeText("fn shout(s: String): String = s.uppercase()\nfn String.whisper(): String = lowercase()\ndata Size(w: Int)\n")
+        // A Java class: offered with its package, and picking it adds the import
+        val uuid = completionItem("println(UU|)", "UUID", "java.util")!!
+        assertEquals("import java.util.UUID\n\nprintln(UU)", withEdits("println(UU)", uuid["additionalTextEdits"] as List<Map<String, Any?>>))
+        // A function of another file
+        val shout = completionItem("let x = sho|", "shout", "util.text")!!
+        assertEquals("import util.text.{shout}\n\nlet x = sho", withEdits("let x = sho", shout["additionalTextEdits"] as List<Map<String, Any?>>))
+        // An extension function, after a value of its type, as in Kotlin
+        val whisper = completionItem("let x = \"A\".|", "whisper")!!
+        assertEquals("import util.text.{whisper}\n\nlet x = \"A\".", withEdits("let x = \"A\".", whisper["additionalTextEdits"] as List<Map<String, Any?>>))
+        // Already imported: offered as it is, without an import
+        val imported = completionItem("import util.text.{shout}\nlet x = sho|", "shout")!!
+        assertEquals(null, imported["additionalTextEdits"])
+        // Zyn's own List is never hidden by java.util.List
+        assertEquals(null, completionItem("let x: Li|", "List", "java.util"))
+    }
+
+    @Test
+    fun `completion knows what's in scope at the cursor`() {
+        val labels = complete("""
+            fn one(alpha: Int) {
+                let inside = 1
+            }
+            fn two(second: Int) {
+                let mine = 2
+                |
+            }
+        """)
+        assertOffers(labels, "second", "mine", "one", "two", "println")
+        assertTrue("alpha" !in labels && "inside" !in labels, labels.toString())
+        assertOffers(complete("class Box(let size: Int) {\n    fn grow(by: Int): Int = |\n}"), "size", "grow", "by")
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `quick fixes import unknown names`() {
+        File(dir, "util").mkdirs()
+        File(dir, "util/text.zyn").writeText("fn shout(s: String): String = s.uppercase()\nfn String.whisper(): String = lowercase()\n")
+        val source = "println(UUID.randomUUID())\nprintln(shout(\"a\"))\nprintln(\"B\".whisper())"
+        open(source)
+        val problems = diagnostics()
+        fun actions(only: List<String>? = null) = request("textDocument/codeAction", mapOf(
+            "textDocument" to mapOf("uri" to mainUri),
+            "range" to mapOf("start" to mapOf("line" to 0, "character" to 0), "end" to mapOf("line" to 0, "character" to 0)),
+            "context" to mapOf("diagnostics" to problems) + (if (only != null) mapOf("only" to only) else emptyMap()),
+        )) as List<Map<String, Any?>>
+        fun editsOf(action: Map<String, Any?>) = ((action["edit"] as Map<String, Any?>)["changes"] as Map<String, Any?>)[mainUri] as List<Map<String, Any?>>
+        val titles = actions().map { it["title"] }
+        assertTrue("Import 'UUID' from java.util" in titles, titles.toString())
+        assertTrue("Import 'shout' from util.text" in titles, titles.toString())
+        assertTrue("Import 'whisper' from util.text" in titles, titles.toString())
+        // Import all missing names at once (the extension function needs its own fix)
+        val all = actions(listOf("source.addMissingImports")).single()
+        val fixed = withEdits(source, editsOf(all))
+        assertEquals("import java.util.UUID\nimport util.text.{shout}\n\n$source", fixed)
+        // Organize imports
+        change("import java.util.{UUID, Random}\nimport java.io.File\n\nprintln(UUID.randomUUID())")
+        val organize = actions(listOf("source.organizeImports")).single()
+        assertEquals("import java.util.UUID\n\nprintln(UUID.randomUUID())", withEdits("import java.util.{UUID, Random}\nimport java.io.File\n\nprintln(UUID.randomUUID())", editsOf(organize)))
     }
 
     @Test
