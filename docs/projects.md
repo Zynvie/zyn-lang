@@ -101,6 +101,8 @@ dependencies {
 }
 ```
 
+A version ending in `+` means the newest version that starts with what comes before it, as in Gradle: `"io.papermc.paper:paper-api:26.3.build.+"` finds the newest `26.3.build.…` version in the repositories, and a lone `+` means the newest of all. The version found is kept in [zyn.lock](#zyn-lock), so it only moves on with `zyn deps --update`. Maven's version ranges work too: `"[2.0,3.0)"`.
+
 Each kind of dependency is used in different places:
 
 | Kind | Compiled against | Used by `zyn run` | Used by `zyn test` | Inside the jar |

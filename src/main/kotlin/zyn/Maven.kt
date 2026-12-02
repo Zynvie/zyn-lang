@@ -79,7 +79,11 @@ object Maven {
         open(project, offline, update, log).use { s ->
             val collect = CollectRequest()
             collect.repositories = s.repositories
-            collect.dependencies = roots.map { MavenDependency(DefaultArtifact(artifactId(it.coordinates!!)), scopeOf(it.kind)) }
+            collect.dependencies = roots.map { d ->
+                val c = d.coordinates!!
+                val exact = if (c.version.endsWith("+")) c.copy(version = newestMatching(s, d, offline)) else c
+                MavenDependency(DefaultArtifact(artifactId(exact)), scopeOf(d.kind))
+            }
             val result = try {
                 s.system.resolveDependencies(s.session, DependencyRequest(collect, null))
             } catch (e: org.eclipse.aether.RepositoryException) {
@@ -97,6 +101,34 @@ object Maven {
             }
             return Resolution(artifacts, result.root)
         }
+    }
+
+    /**
+     * A Gradle-style version: "26.3.build.+" is the newest version starting with "26.3.build.", and "+" the newest
+     * of all (Paper's docs, for example, write versions like this). Maven has no such versions, so the
+     * repositories' version lists are read, and the newest match (by Maven's ordering) is used. zyn.lock then
+     * keeps it until `zyn deps --update`.
+     */
+    private fun newestMatching(s: Session, d: Dependency, offline: Boolean): String {
+        val c = d.coordinates!!
+        val prefix = c.version.removeSuffix("+")
+        val request = org.eclipse.aether.resolution.VersionRangeRequest(
+            DefaultArtifact("${c.group}:${c.artifact}:[0,)"), s.repositories, null,
+        )
+        val versions = try {
+            s.system.resolveVersionRange(s.session, request).versions.map { it.toString() }
+        } catch (e: org.eclipse.aether.RepositoryException) {
+            throw ZynError("Dependency error", explain(e, offline), d.pos)
+        }
+        return versions.lastOrNull { it.startsWith(prefix) && !it.endsWith("-SNAPSHOT") }
+            ?: versions.lastOrNull { it.startsWith(prefix) }
+            ?: throw ZynError(
+                "Dependency error",
+                if (versions.isEmpty()) "Couldn't find any version of ${c.group}:${c.artifact} in ${s.repositories.joinToString { it.url }}. " +
+                    "Check the name, and that build.zyn lists the repository that has it."
+                else "No version of ${c.group}:${c.artifact} starts with '$prefix'. The newest are: ${versions.takeLast(5).reversed().joinToString()}",
+                d.pos,
+            )
     }
 
     /** Downloads locked artifacts that aren't in the local repository (on a new computer, say). */
