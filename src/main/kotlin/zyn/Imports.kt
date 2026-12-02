@@ -74,6 +74,10 @@ object JavaClassIndex {
     fun named(name: String, classpath: List<File>): List<String> =
         (jdk[name].orEmpty() + classpath.flatMap { of(it)[name].orEmpty() }).distinct()
 
+    /** Every class's full name, from the JDK and [classpath]. */
+    fun all(classpath: List<File>): Sequence<String> =
+        (listOf(jdk) + classpath.map { of(it) }).asSequence().flatMap { m -> m.values.asSequence().flatten() }
+
     /** Classes whose simple name starts with [prefix] (ignoring case), from the JDK and [classpath]. */
     fun startingWith(prefix: String, classpath: List<File>): List<String> {
         val p = prefix.lowercase()

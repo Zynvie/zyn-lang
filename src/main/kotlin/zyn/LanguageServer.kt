@@ -170,6 +170,16 @@ internal class SourceIndex(program: List<Stmt>) {
     }
 }
 
+/** Keyword completions that insert a whole construct: description and snippet ($1 is where the cursor goes). */
+private val SNIPPETS = mapOf(
+    "fn" to ("fn name(...) { }" to "fn \${1:name}(\$2) {\n    \$0\n}"),
+    "class" to ("class Name(...) { }" to "class \${1:Name}(\$2) {\n    \$0\n}"),
+    "test" to ("test \"...\" { }" to "test \"\${1:name}\" {\n    \$0\n}"),
+    "for" to ("for item in items { }" to "for \${1:item} in \${2:items} {\n    \$0\n}"),
+    "if" to ("if condition { }" to "if \${1:condition} {\n    \$0\n}"),
+    "while" to ("while condition { }" to "while \${1:condition} {\n    \$0\n}"),
+)
+
 /** Put at the cursor for completion: an identifier no one writes, so the node under the cursor can be found. */
 private const val COMPLETION_MARKER = "zynCompletionMarker"
 
@@ -805,6 +815,11 @@ class LanguageServer(
             return items.values.toList()
         }
 
+        // After `import`: modules and folders, Java packages and classes; inside { }, what the module offers
+        Regex("""^\s*import\s+([A-Za-z0-9_.]*)(\.\{[^}]*)?$""").find(before)?.let { im ->
+            return importCompletion(uri, im.groupValues[1], im.groupValues[2].isNotEmpty())
+        }
+
         // Check the file with a marker name at the cursor, like IntelliJ does: `user.na|` becomes `user.na<marker>`,
         // which parses as a member access whose object the checker gives a type
         val lines = text.lines()
@@ -836,6 +851,8 @@ class LanguageServer(
                     else -> item(mem.name, 2)
                 }
             }
+            // `shape.match`: a match on the value with a branch for every case, as Kotlin's postfix templates
+            if (type != null) postfixMatch(c, type, obj, text, pos)?.let { items["match"] = it }
             // Extension functions of other files, for this type: offered with their import, as in Kotlin
             val typeName = (type?.let { norm(nonNull(it)) } as? SimpleType)?.name
             if (typeName != null) {
@@ -849,7 +866,28 @@ class LanguageServer(
         // `name.` on a line the marker didn't make sense of: nothing, rather than every name in the file
         if (Regex("""\.\s*[A-Za-z_0-9]*$""").containsMatchIn(before)) return emptyList<Any>()
 
-        for (k in keywords) item(k, 14)
+        // Inside a call's parentheses: its parameters' names, for named arguments
+        if (c != null && target is Variable) {
+            val call = m.callees.values.firstOrNull { call -> call.args.any { it === target } }
+            if (call != null) {
+                val sig = c.callSigs[call] ?: calleeSig(c, call.callee)
+                for (p in sig?.params.orEmpty()) {
+                    if (call.named.any { it.first == p.name } || p.vararg) continue
+                    items.putIfAbsent("${p.name} =", mapOf(
+                        "label" to "${p.name} =", "kind" to 5, "detail" to show(p.type),
+                        "insertText" to "${p.name} = ", "filterText" to p.name, "sortText" to "!${p.name}",
+                    ))
+                }
+            }
+        }
+        val indent = lineText.takeWhile { it == ' ' || it == '\t' }
+        for (k in keywords) {
+            val snippet = SNIPPETS[k]
+            if (snippet == null) item(k, 14) else items.putIfAbsent(k, mapOf(
+                "label" to k, "kind" to 15, "detail" to snippet.first,
+                "insertText" to snippet.second.replace("\n", "\n$indent"), "insertTextFormat" to 2,
+            ))
+        }
         val visible = c?.probedScope
         if (c != null && visible != null) {
             // What's visible at the cursor: locals, parameters, this file's and imported declarations, built-ins
@@ -1038,6 +1076,84 @@ class LanguageServer(
             out += ZynDeclarations.of(module, text)
         }
         return out
+    }
+
+    /** The signature of what [callee] names, when the call's own wasn't worked out (it has an unfinished argument). */
+    private fun calleeSig(c: Checker, callee: Expr): Sig? = when (callee) {
+        is Variable -> when (val sym = c.probedScope?.get(callee.name)) {
+            is FnSym -> c.fnSigs[sym.decl]
+            is ConstructorSym -> sym.sig
+            is BuiltinSym -> sym.sigs.firstOrNull()
+            else -> null
+        }
+        is Get -> c.exprTypes[callee.obj]?.let { t -> c.memberDetails(t).firstOrNull { it.name == callee.name }?.sigs?.firstOrNull() }
+        else -> null
+    }
+
+    /** Where an expression starts: its leftmost part (`a` in `a.b(c).d`). */
+    private fun startOf(e: Expr): Pos = when (e) {
+        is Get -> startOf(e.obj)
+        is Call -> startOf(e.callee)
+        is Index -> startOf(e.obj)
+        is Binary -> startOf(e.left)
+        else -> e.pos
+    }
+
+    /**
+     * `value.match`: replaced with `match value {` and a branch for each case of value's type: an enum's variants
+     * (with their fields), true and false, null and the rest for a nullable value. Null for other types.
+     */
+    private fun postfixMatch(c: Checker, type: Type, obj: Expr, text: String, cursor: Pos): Map<String, Any?>? {
+        val start = startOf(obj)
+        if (start.line != cursor.line) return null
+        val lines = text.lines()
+        val line = lines[cursor.line - 1]
+        val subject = line.substring((start.col - 1).coerceIn(0, line.length), (cursor.col - 1).coerceIn(0, line.length)).replace(Regex("""\s*\??\.\s*[A-Za-z0-9_]*$"""), "")
+        val nullable = type is NullableType
+        val cases = c.matchCases(nonNull(type)) ?: if (nullable) listOf("_") else return null
+        val indent = line.takeWhile { it == ' ' || it == '\t' }
+        var tab = 1
+        val branches = (if (nullable) listOf("null") else emptyList()) + cases
+        val body = branches.joinToString("\n") { "$indent    $it -> \${${tab++}}" }
+        // From the start of the value to the cursor (the `.` and what's typed after it go too)
+        val wordEnd = line.drop(cursor.col - 1).takeWhile { it.isLetterOrDigit() || it == '_' }.length
+        return mapOf(
+            "label" to "match", "kind" to 15, "detail" to "match $subject { ${branches.joinToString(", ") { it.substringBefore('(') }} }",
+            "insertTextFormat" to 2, "filterText" to "match", "sortText" to "!match",
+            "textEdit" to mapOf(
+                "range" to range(start.line - 1, start.col - 1, cursor.line - 1, cursor.col - 1 + wordEnd),
+                "newText" to "match $subject {\n$body\n$indent}",
+            ),
+        )
+    }
+
+    /** `import java.ut|` or `import util.|`: what can come next; inside `{ }`, what the module or package offers. */
+    private fun importCompletion(uri: String, path: String, inBraces: Boolean): Any {
+        val a = analyses[uri] ?: current(uri) ?: return emptyList<Any>()
+        val items = LinkedHashMap<String, Map<String, Any?>>()
+        fun add(label: String, kind: Int, detail: String) { items.putIfAbsent(label, mapOf("label" to label, "kind" to kind, "detail" to detail)) }
+        val zyn = importables(uri, a)
+        val javaNames = JavaClassIndex.all(a.loader?.classpath.orEmpty())
+        if (inBraces) {
+            // import util.text.{|}: the module's declarations; import java.util.{|}: the package's classes
+            zyn.filter { it.module == path && it.kind != ImportableDecl.Kind.VARIANT && it.kind != ImportableDecl.Kind.EXTENSION }.forEach { add(it.name, 3, it.module) }
+            javaNames.filter { it.substringBeforeLast('.') == path }.forEach { add(it.substringAfterLast('.'), 7, path) }
+            return items.values.toList()
+        }
+        val parent = path.substringBeforeLast('.', "")
+        val prefix = if (parent.isEmpty()) "" else "$parent."
+        for (d in zyn) {
+            if (!d.module.startsWith(prefix) && prefix.isNotEmpty()) continue
+            val next = d.module.removePrefix(prefix).substringBefore('.')
+            add(next, if (d.module == prefix + next) 17 else 19, if (d.module == prefix + next) "module" else "folder")
+        }
+        for (name in javaNames) {
+            if (prefix.isNotEmpty() && !name.startsWith(prefix)) continue
+            val rest = name.removePrefix(prefix)
+            val next = rest.substringBefore('.')
+            if ('.' in rest) add(next, 19, "package") else add(next, 7, name)
+        }
+        return items.values.toList()
     }
 
     private fun overloads(n: Int) = if (n > 1) "  (+${n - 1} overload${if (n > 2) "s" else ""})" else ""
