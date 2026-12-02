@@ -315,6 +315,7 @@ class LanguageServer(
                 "textDocument/codeAction" -> codeActions(params)
                 "textDocument/signatureHelp" -> signatureHelp(params)
                 "textDocument/inlayHint" -> inlayHints(params)
+                "textDocument/codeLens" -> codeLenses(params)
                 "textDocument/semanticTokens/full" -> semanticTokens(params)
                 "textDocument/foldingRange" -> foldingRanges(params)
                 "textDocument/selectionRange" -> selectionRanges(params)
@@ -344,6 +345,7 @@ class LanguageServer(
     private fun initialize(params: Map<String, Any?>): Any {
         (params["rootUri"] as? String)?.let { root = fileOf(it) }
         (params["initializationOptions"] as? Map<String, Any?>)?.let(::configure)
+        runCommands = (params["initializationOptions"] as? Map<String, Any?>)?.get("runCommands") == true
         return mapOf(
             "capabilities" to mapOf(
                 "textDocumentSync" to mapOf("openClose" to true, "change" to 1, "save" to true),
@@ -354,6 +356,7 @@ class LanguageServer(
                 "documentHighlightProvider" to true,
                 "referencesProvider" to true,
                 "inlayHintProvider" to true,
+                "codeLensProvider" to mapOf("resolveProvider" to false),
                 "semanticTokensProvider" to mapOf(
                     "legend" to mapOf("tokenTypes" to TOKEN_TYPES, "tokenModifiers" to TOKEN_MODIFIERS),
                     "full" to true,
@@ -371,6 +374,13 @@ class LanguageServer(
             "serverInfo" to mapOf("name" to "zyn", "version" to ZYN_VERSION),
         )
     }
+
+    /**
+     * The editor can run programs and tests (the VS Code extension's zyn.run, zyn.runTest and zyn.runTests
+     * commands): then "Run" and "Run test" code lenses are offered. Editors that would send the commands back to
+     * the server don't say so, and get none.
+     */
+    private var runCommands = false
 
     /** Inlay hints shown: inferred types, and parameter names at calls. */
     private var typeHints = true
@@ -1123,6 +1133,31 @@ class LanguageServer(
             val k = decl?.let { SymbolKey(it.uri, it.line, it.col, it.name) } ?: target
             mapOf("to" to callItem(k, if (index.kinds[target]?.type == "method") 6 else 12), "fromRanges" to ranges)
         }
+    }
+
+    // ---- Code lenses: Run, Run test ----
+
+    @Suppress("UNCHECKED_CAST")
+    private fun codeLenses(params: Map<String, Any?>): Any {
+        if (!runCommands) return emptyList<Any>()
+        val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+        if (fileOf(uri)?.name == Project.BUILD_FILE) return emptyList<Any>()
+        val program = current(uri)?.program ?: return emptyList<Any>()
+        val lenses = mutableListOf<Map<String, Any?>>()
+        fun lens(line: Int, title: String, command: String, vararg args: Any) {
+            lenses += mapOf(
+                "range" to range(line - 1, 0, line - 1, 0),
+                "command" to mapOf("title" to title, "command" to command, "arguments" to args.toList()),
+            )
+        }
+        val main = program.firstOrNull { it is FnDecl && it.name == "main" && it.receiver == null }
+        val script = program.firstOrNull { it !is FnDecl && it !is LetStmt && it !is DataDecl && it !is EnumDecl && it !is ClassDecl && it !is ImportStmt && it !is TestDecl }
+        // A program: above main, or above the first line of a script's code
+        (main ?: script?.let { program.firstOrNull { it !is ImportStmt } })?.let { lens(it.pos.line, "▶ Run", "zyn.run", uri) }
+        val tests = program.filterIsInstance<TestDecl>()
+        if (tests.size > 1) lens(tests.first().pos.line, "▶ Run all tests", "zyn.runTests", uri)
+        for (t in tests) lens(t.pos.line, "▶ Run test", "zyn.runTest", uri, t.name)
+        return lenses
     }
 
     // ---- Inlay hints ----

@@ -19,7 +19,7 @@ class CompiledProgram(val classes: Map<String, ByteArray>, val mainClass: String
 class CompileResult(val program: CompiledProgram?, val typeErrors: List<ZynError>, val warnings: List<ZynError>)
 
 fun compileSource(source: String, file: String, loader: ModuleLoader = ModuleLoader(null)): CompileResult {
-    val program = Parser(Lexer(source, file = file).tokenize()).parseProgram()
+    val program = Parser(Lexer(source, file = file).tokenize()).parseProgram().onlyTest(loader.onlyTest)
     val prelude = preludeProgram()
     val checker = Checker(loader)
     val errors = checker.check(program, prelude)

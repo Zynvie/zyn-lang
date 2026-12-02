@@ -32,6 +32,7 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | Option | For | What it does |
 |---|---|---|
 | `--jvm` | `run`, `test` | Compile to JVM bytecode and run that, instead of interpreting |
+| `--only "name"` | `test` | Run only the test with this name (in a project without a file: wherever it is) |
 | `--native` | `run`, `test`, `build` | Compile to a native executable (Zig is downloaded if needed, see [Native programs](native.md)) |
 | `--classpath <jars>` | `run`, `test`, `build` | Java libraries to use, separated by `:` (`;` on Windows). `libs/*` means every jar in `libs`, `libs/**` also those in its subfolders |
 | `-o <file>` | `build` | Where to write the jar or executable (by default next to the `.zyn` file) |

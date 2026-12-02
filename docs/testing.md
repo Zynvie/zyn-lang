@@ -23,7 +23,13 @@ Run them with `zyn test`:
 zyn test math.zyn
 ```
 
-`zyn run` skips test blocks, so tests can sit right next to the code they test.
+`zyn run` skips test blocks, so tests can sit right next to the code they test. To run just one, name it:
+
+```bash
+zyn test --only "adding" math.zyn
+```
+
+Editors run them from the code too: "▶ Run test" above each test in VS Code, ▶ in the gutter in IntelliJ.
 
 ## Assertions
 

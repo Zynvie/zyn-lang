@@ -5,8 +5,14 @@ Support for [Zyn](../../README.md) (`.zyn` files):
 - **Syntax highlighting**: keywords, strings with `{interpolation}`, escapes, nested comments, numbers,
   annotations, types, function names, and operators like `|>`, `??` and `?.`
 - **The Zyn language server** (`zyn lsp`): errors and warnings as you type (also from imported files),
-  types and signatures on hover, go to definition, completion (with members after `.`, Java ones too),
-  and an outline of the file
+  completion with auto-imports, hover with docs, signature help, go to definition, type definition and
+  implementations, find references, rename, quick fixes (imports, missing `match` branches, missing methods,
+  ...), inlay hints, semantic highlighting, call hierarchy, folding, and an outline of the file.
+  The [docs' editor page](../../docs/editors.md) lists everything.
+- **Run and Run test** above `fn main` (or a script's first line) and each `test` block, and the commands
+  *Zyn: Run file* and *Zyn: Run the file's tests*: they run `zyn run` and `zyn test --only "..."` in a terminal
+- Settings: `zyn.path` (the zyn command), `zyn.classpath` (jars for Java classes, outside projects) and
+  `zyn.inlayHints` (`types`, `parameterNames`)
 - comment toggling, bracket matching, auto-closing quotes and indentation
 
 ## Installing
@@ -20,10 +26,10 @@ cd editors/vscode && npm install
 ```
 
 ```bash
-cp -r editors/vscode ~/.vscode/extensions/zyn-language-0.2.0
+cp -r editors/vscode ~/.vscode/extensions/zyn-language-0.3.0
 ```
 
-(on Windows: `%USERPROFILE%\.vscode\extensions\zyn-language-0.2.0`). Restart VS Code.
+(on Windows: `%USERPROFILE%\.vscode\extensions\zyn-language-0.3.0`). Restart VS Code.
 
 If `zyn` isn't on your PATH, set **Zyn: Path** (`zyn.path`) in the settings to it, for example
 `/path/to/zyn-lang/build/install/zyn/bin/zyn`. Programs that import Java classes from jars need

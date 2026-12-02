@@ -48,6 +48,8 @@ class ModuleLoader(
     val jvmPackage: String = "",
     /** Read imported files with the tolerant parser (for editors): their syntax errors go to [syntaxErrors]. */
     val tolerant: Boolean = false,
+    /** `zyn test --only "name"`: the program's other tests are left out. */
+    val onlyTest: String? = null,
 ) {
     /** Syntax errors in imported files, when [tolerant]. */
     val syntaxErrors = mutableListOf<ZynError>()
@@ -94,3 +96,6 @@ class ModuleLoader(
         return Module(path.joinToString("."), file, program).also { cache[file] = it }
     }
 }
+
+/** The program without its tests other than [name] (all of it when [name] is null). */
+fun List<Stmt>.onlyTest(name: String?): List<Stmt> = if (name == null) this else filter { it !is TestDecl || it.name == name }

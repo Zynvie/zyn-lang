@@ -83,7 +83,7 @@ object NativeBuild {
 
 /** Compiles a program (and the files it imports) to C. With [testMode], the executable runs the tests. */
 fun compileToC(source: String, file: String, loader: ModuleLoader = ModuleLoader(null), testMode: Boolean = false): Pair<String?, CompileResult> {
-    val program = Parser(Lexer(source, file = file).tokenize()).parseProgram()
+    val program = Parser(Lexer(source, file = file).tokenize()).parseProgram().onlyTest(loader.onlyTest)
     val prelude = preludeProgram()
     val checker = Checker(loader)
     val errors = checker.check(program, prelude)
