@@ -38,6 +38,9 @@ class JavaClasses(classpath: List<File>) {
     val loader: ClassLoader = URLClassLoader(classpath.map { it.toURI().toURL() }.toTypedArray(), ClassLoader.getPlatformClassLoader())
     private val cache = mutableMapOf<String, Class<*>?>()
 
+    /** Classes that exist but were compiled for a newer Java than the one running Zyn: name → that Java's version. */
+    val tooNew = mutableMapOf<String, Int>()
+
     /** The public class with this full name ("java.util.Map.Entry" finds the nested class too), or null. */
     fun find(name: String): Class<*>? = cache.getOrPut(name) {
         val parts = name.split('.')
@@ -47,6 +50,10 @@ class JavaClasses(classpath: List<File>) {
             val c = try {
                 Class.forName(binary, false, loader)
             } catch (e: ClassNotFoundException) {
+                null
+            } catch (e: UnsupportedClassVersionError) {
+                // "... class file version 69.0 ..." → Java 25
+                Regex("""class file version (\d+)""").find(e.message ?: "")?.groupValues?.get(1)?.toIntOrNull()?.let { tooNew[name] = it - 44 }
                 null
             } catch (e: LinkageError) {
                 null

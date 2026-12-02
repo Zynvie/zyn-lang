@@ -52,6 +52,8 @@ zyn build --classpath "server/libraries/**" plugin.zyn   # also in subfolders
 
 Separate entries with `:` (`;` on Windows). Libraries given with `--classpath` aren't copied into the jar.
 
+Zyn reads a library's classes with the Java it runs on, so a library made for a newer Java needs Zyn to run on that Java too: Paper 26's API, for example, needs Java 25. Zyn says so when it happens; point `JAVA_HOME` (or your `PATH`) at the newer Java. The programs Zyn compiles still target Java 17.
+
 ## Types
 
 | Java | Zyn |

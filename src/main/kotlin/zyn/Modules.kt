@@ -51,7 +51,16 @@ class ModuleLoader(
     private val cache = mutableMapOf<String, Module>()
 
     /** Java classes, for `import java.util.UUID` when there's no java/util/UUID.zyn. */
-    val java by lazy { JavaClasses(classpath) }
+    private val javaClasses = lazy { JavaClasses(classpath) }
+    val java by javaClasses
+
+    /** If [name] is a Java class too new for the Java running Zyn, says so (instead of "can't find"). */
+    private fun tooNewMessage(name: String): String? {
+        if (!javaClasses.isInitialized()) return null
+        val needed = java.tooNew[name] ?: return null
+        return "The Java class $name needs Java $needed, but Zyn is running on Java ${Runtime.version().feature()}. " +
+            "Run Zyn with Java $needed or newer (set JAVA_HOME to it), or use a version of the library made for an older Java"
+    }
 
     /** True if `import` of [path] finds a .zyn file. */
     fun exists(path: List<String>): Boolean {
@@ -64,7 +73,7 @@ class ModuleLoader(
         cache[file]?.let { return it }
         val source = virtualFiles[file]
             ?: baseDir?.resolve(file)?.takeIf { it.isFile }?.readText(Charsets.UTF_8)
-            ?: throw ZynError("Import error", "Can't find the module '${path.joinToString(".")}'. Looked for $file", pos)
+            ?: throw ZynError("Import error", tooNewMessage(path.joinToString(".")) ?: "Can't find the module '${path.joinToString(".")}'. Looked for $file", pos)
         sources[file] = source
         val program = Parser(Lexer(source, file = file).tokenize()).parseProgram()
         return Module(path.joinToString("."), file, program).also { cache[file] = it }

@@ -73,6 +73,12 @@ class ProjectTest {
                 }
             }
         }
+        // The artifact's version list, which version ranges and "1.+" read
+        val versions = dir.parentFile.listFiles()!!.filter { it.isDirectory }.map { it.name }
+        File(dir.parentFile, "maven-metadata.xml").writeText(
+            "<metadata><groupId>$g</groupId><artifactId>$a</artifactId><versioning><versions>" +
+                versions.joinToString("") { "<version>$it</version>" } + "</versions></versioning></metadata>",
+        )
     }
 
     /** A Java class compiled into class files: name → bytes. */
@@ -278,6 +284,49 @@ class ProjectTest {
         publish("org.demo:b:1.0", files = mapOf("extra.txt" to "changed".toByteArray()))
         val e = assertFailsWith<ZynError> { Dependencies.classpaths(Project.load(dir)) }
         assertContains(e.message, "SHA-256 differs")
+    }
+
+    @Test
+    fun `Gradle-style + versions pick the newest match, and are locked`() {
+        for (v in listOf("1.9", "1.10", "1.10.build.2-stable", "2.0", "26.3.build.99-stable", "26.3.build.273-stable", "26.3-pre-2.build.0-alpha")) publish("org.demo:v:$v")
+        fun runtimeOf(version: String): List<String> {
+            val dir = project("""
+                repositories {
+                    maven("$repoUrl")
+                }
+                dependencies {
+                    implementation("org.demo:v:$version")
+                }
+            """, name = "plus-${version.replace('+', 'P')}")
+            return markers(Dependencies.classpaths(Project.load(dir)).runtime)
+        }
+        assertEquals(listOf("v 26.3.build.273 stable"), runtimeOf("26.3.build.+"))
+        assertEquals(listOf("v 1.10.build.2 stable"), runtimeOf("1.+"))
+        assertEquals(listOf("v 2.0"), runtimeOf("2.+"))
+        val e = assertFailsWith<ZynError> { runtimeOf("3.+") }
+        assertContains(e.message, "No version of org.demo:v starts with '3.'")
+
+        // The version found is locked: a newer one appearing changes nothing until zyn deps --update
+        val dir = File(tmp, "plus-26.3.build.P")
+        publish("org.demo:v:26.3.build.300-stable")
+        assertEquals(listOf("v 26.3.build.273 stable"), markers(Dependencies.classpaths(Project.load(dir)).runtime))
+        assertEquals(listOf("v 26.3.build.300 stable"), markers(Dependencies.classpaths(Project.load(dir), update = true).runtime))
+    }
+
+    @Test
+    fun `a library made for a newer Java says so`() {
+        // A class file marked as made for the Java after the one running this test
+        val newer = Runtime.version().feature() + 1
+        val classes = javaClass("demo.future.Thing", "package demo.future;\npublic class Thing {}\n")
+            .mapValues { (_, bytes) -> bytes.copyOf().also { it[6] = 0; it[7] = (newer + 44).toByte() } }
+        val dir = project("dependencies {\n    implementation(files(\"libs/future.jar\"))\n}", "import demo.future.Thing\nprintln(Thing())")
+        File(dir, "libs").mkdirs()
+        JarOutputStream(File(dir, "libs/future.jar").outputStream()).use { jar ->
+            for ((path, bytes) in classes) { jar.putNextEntry(JarEntry(path)); jar.write(bytes); jar.closeEntry() }
+        }
+        val (code, _, err) = cli(dir, "run")
+        assertEquals(65, code)
+        assertContains(err, "The Java class demo.future.Thing needs Java $newer, but Zyn is running on Java ${newer - 1}")
     }
 
     @Test
