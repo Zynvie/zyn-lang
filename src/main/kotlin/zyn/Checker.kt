@@ -1150,6 +1150,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 stmt.names.map { ErrorType }
             }
         }
+        forTypes[stmt] = types
         val loopScope = Scope(scope)
         stmt.names.zip(types).forEach { (n, type) ->
             loopScope.symbols[n] = VarSym(type, mutable = false, declaredType = false, warnAs = UnusedKind.LOOP, name = n, pos = stmt.pos)
@@ -1274,6 +1275,9 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     /** The type of the value each pattern is matched against. */
     val patternTypes = java.util.IdentityHashMap<Pattern, Type>()
+
+    /** The types of each for loop's variables (for editors' inlay hints). */
+    val forTypes = java.util.IdentityHashMap<ForStmt, List<Type>>()
 
     /** What a pattern or `is` names: a VariantInfo, DataInfo, or (for `is`) a Type. Constants (PI) map to their Type. */
     val patternTargets = java.util.IdentityHashMap<Any, Any>()

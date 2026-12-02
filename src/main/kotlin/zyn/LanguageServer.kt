@@ -307,6 +307,7 @@ class LanguageServer(
                 "textDocument/references" -> references(params)
                 "textDocument/codeAction" -> codeActions(params)
                 "textDocument/signatureHelp" -> signatureHelp(params)
+                "textDocument/inlayHint" -> inlayHints(params)
                 "textDocument/prepareRename" -> prepareRename(params)
                 "textDocument/rename" -> rename(params)
                 "textDocument/typeDefinition" -> typeDefinition(params)
@@ -338,6 +339,7 @@ class LanguageServer(
                 "documentSymbolProvider" to true,
                 "documentHighlightProvider" to true,
                 "referencesProvider" to true,
+                "inlayHintProvider" to true,
                 "renameProvider" to mapOf("prepareProvider" to true),
                 "typeDefinitionProvider" to true,
                 "implementationProvider" to true,
@@ -348,8 +350,20 @@ class LanguageServer(
         )
     }
 
-    /** Settings: "classpath" (jars for Java classes, like zyn's --classpath, relative to the workspace). */
+    /** Inlay hints shown: inferred types, and parameter names at calls. */
+    private var typeHints = true
+    private var parameterHints = true
+
+    /**
+     * Settings: "classpath" (jars for Java classes, like zyn's --classpath, relative to the workspace), and
+     * "inlayHints": { "types": true, "parameterNames": true }.
+     */
+    @Suppress("UNCHECKED_CAST")
     private fun configure(settings: Map<String, Any?>) {
+        (settings["inlayHints"] as? Map<String, Any?>)?.let { h ->
+            (h["types"] as? Boolean)?.let { typeHints = it }
+            (h["parameterNames"] as? Boolean)?.let { parameterHints = it }
+        }
         val cp = settings["classpath"] as? String ?: return
         classpath = expandClasspath(cp, root).first
     }
@@ -781,6 +795,80 @@ class LanguageServer(
 
     /** Markdown links to docs pages, as their text (the pages aren't there in an editor). */
     private fun plainLinks(text: String) = text.replace(Regex("""\[([^\]]+)]\([^)]+\)"""), "$1")
+
+    // ---- Inlay hints ----
+
+    /**
+     * Hints between the code: `: Type` after names whose type is inferred (let and var without a type, lambda
+     * parameters, loop variables), unless the value makes it obvious; and `name:` before literal arguments.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun inlayHints(params: Map<String, Any?>): Any {
+        val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+        val a = current(uri)?.takeIf { it.checker != null } ?: return emptyList<Any>()
+        val c = a.checker!!
+        val r = params["range"] as? Map<String, Any?>
+        val firstLine = ((r?.get("start") as? Map<String, Any?>)?.get("line") as? Number)?.toInt()?.plus(1) ?: 1
+        val lastLine = ((r?.get("end") as? Map<String, Any?>)?.get("line") as? Number)?.toInt()?.plus(1) ?: Int.MAX_VALUE
+        val tokens = a.tokens.orEmpty()
+        val hints = mutableListOf<Map<String, Any?>>()
+        fun hint(line: Int, col: Int, label: String, kind: Int) {
+            if (line !in firstLine..lastLine) return
+            hints += mapOf(
+                "position" to mapOf("line" to line - 1, "character" to col - 1),
+                "label" to label, "kind" to kind,
+                "paddingLeft" to false, "paddingRight" to (kind == 2),
+            )
+        }
+        /** Right after [name], written at or after [from]. */
+        fun after(from: Pos, name: String) = tokens.firstOrNull {
+            it.type == TokenType.IDENTIFIER && it.text == name && (it.pos.line > from.line || (it.pos.line == from.line && it.pos.col >= from.col))
+        }?.let { it.pos.line to it.pos.col + name.length }
+        fun obvious(value: Expr, type: Type): Boolean = when (value) {
+            is IntLit, is FloatLit, is StringLit, is StringTemplate, is BoolLit, is CharLit -> true
+            // User("Ada", 3): a constructor call says what it makes
+            is Call -> ((value.callee as? Variable)?.name ?: (value.callee as? Get)?.name)?.let { n ->
+                n.firstOrNull()?.isUpperCase() == true && show(type).startsWith(n)
+            } == true
+            else -> false
+        }
+        for (node in a.all) {
+            when {
+                typeHints && node is LetStmt && node.type == null -> {
+                    val t = c.letTypes[node] ?: continue
+                    if (t is ErrorType || obvious(node.value, t)) continue
+                    after(node.pos, node.name)?.let { (l, col) -> hint(l, col, ": ${show(t)}", 1) }
+                }
+                typeHints && node is ForStmt -> {
+                    val types = c.forTypes[node] ?: continue
+                    node.names.zip(types).forEach { (n, t) -> if (n != "_" && t !is ErrorType) after(node.pos, n)?.let { (l, col) -> hint(l, col, ": ${show(t)}", 1) } }
+                }
+                typeHints && node is Param && node.type == null -> {
+                    // A lambda's parameter (fn parameters always have their types written)
+                    val t = c.paramTypes[node] ?: continue
+                    if (t !is ErrorType) hint(node.pos.line, node.pos.col + node.name.length, ": ${show(t)}", 1)
+                }
+            }
+        }
+        if (parameterHints) {
+            for (call in a.callees.values) {
+                if (c.javaCalls.containsKey(call)) continue // Java's parameter names aren't known
+                val sig = c.callSigs[call] ?: continue
+                if (sig.params.size < 2) continue // one argument: its meaning is clear
+                for ((i, arg) in call.args.withIndex()) {
+                    val p = sig.params.getOrNull(i) ?: break
+                    if (p.vararg) break
+                    val literal = arg is IntLit || arg is FloatLit || arg is StringLit || arg is BoolLit || arg is CharLit || arg is NullLit ||
+                        (arg is Unary && arg.operand is IntLit)
+                    if (!literal) continue
+                    val start = startOf(arg)
+                    hint(start.line, start.col, "${p.name}:", 2)
+                }
+            }
+        }
+        @Suppress("UNCHECKED_CAST")
+        return hints.sortedWith(compareBy({ (it["position"] as Map<String, Int>)["line"] }, { (it["position"] as Map<String, Int>)["character"] }))
+    }
 
     // ---- Signature help ----
 
