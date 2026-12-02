@@ -180,6 +180,13 @@ private val SNIPPETS = mapOf(
     "while" to ("while condition { }" to "while \${1:condition} {\n    \$0\n}"),
 )
 
+/** Semantic token types and modifiers the server uses (LSP's standard names, so themes color them). */
+private val TOKEN_TYPES = listOf(
+    "namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property",
+    "enumMember", "function", "method",
+)
+private val TOKEN_MODIFIERS = listOf("declaration", "readonly", "defaultLibrary")
+
 /** Put at the cursor for completion: an identifier no one writes, so the node under the cursor can be found. */
 private const val COMPLETION_MARKER = "zynCompletionMarker"
 
@@ -308,6 +315,13 @@ class LanguageServer(
                 "textDocument/codeAction" -> codeActions(params)
                 "textDocument/signatureHelp" -> signatureHelp(params)
                 "textDocument/inlayHint" -> inlayHints(params)
+                "textDocument/semanticTokens/full" -> semanticTokens(params)
+                "textDocument/foldingRange" -> foldingRanges(params)
+                "textDocument/selectionRange" -> selectionRanges(params)
+                "workspace/symbol" -> workspaceSymbols(params)
+                "textDocument/prepareCallHierarchy" -> prepareCallHierarchy(params)
+                "callHierarchy/incomingCalls" -> incomingCalls(params)
+                "callHierarchy/outgoingCalls" -> outgoingCalls(params)
                 "textDocument/prepareRename" -> prepareRename(params)
                 "textDocument/rename" -> rename(params)
                 "textDocument/typeDefinition" -> typeDefinition(params)
@@ -340,6 +354,14 @@ class LanguageServer(
                 "documentHighlightProvider" to true,
                 "referencesProvider" to true,
                 "inlayHintProvider" to true,
+                "semanticTokensProvider" to mapOf(
+                    "legend" to mapOf("tokenTypes" to TOKEN_TYPES, "tokenModifiers" to TOKEN_MODIFIERS),
+                    "full" to true,
+                ),
+                "foldingRangeProvider" to true,
+                "selectionRangeProvider" to true,
+                "workspaceSymbolProvider" to true,
+                "callHierarchyProvider" to true,
                 "renameProvider" to mapOf("prepareProvider" to true),
                 "typeDefinitionProvider" to true,
                 "implementationProvider" to true,
@@ -795,6 +817,313 @@ class LanguageServer(
 
     /** Markdown links to docs pages, as their text (the pages aren't there in an editor). */
     private fun plainLinks(text: String) = text.replace(Regex("""\[([^\]]+)]\([^)]+\)"""), "$1")
+
+    // ---- Semantic highlighting ----
+
+    /**
+     * Every name in the file, classified by the type checker: what it is (function, parameter, class, enum
+     * case, ...), whether it's being declared, whether it can't change, and whether it's built in.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun semanticTokens(params: Map<String, Any?>): Any {
+        val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+        val a = current(uri)?.takeIf { it.checker != null } ?: return mapOf("data" to emptyList<Int>())
+        val c = a.checker!!
+        // (line, col) → (length, type, modifiers); the first classification of a place wins
+        val tokens = java.util.TreeMap<Pair<Int, Int>, Triple<Int, String, Set<String>>>(compareBy<Pair<Int, Int>>({ it.first }, { it.second }))
+        fun put(line: Int, col: Int, length: Int, type: String, mods: Set<String> = emptySet()) {
+            if (length > 0) tokens.putIfAbsent(line to col, Triple(length, type, mods))
+        }
+        // Names of Zyn declarations: from the index, with what they are
+        for ((key, occurrences) in a.index.occurrences) {
+            val kind = a.index.kinds[key] ?: continue
+            for (o in occurrences) {
+                if (o.uri != uri) continue
+                val mods = buildSet {
+                    if (o.isDeclaration) add("declaration")
+                    if (kind.readonly) add("readonly")
+                }
+                put(o.line, o.col, o.name.length, kind.type, mods)
+            }
+        }
+        // Built-ins, Java, modules: from the checker's view of each name
+        val builtins = c.builtinNames()
+        // import geometry: a module (import java.util.UUID is a class)
+        val modules = a.program.orEmpty().filterIsInstance<ImportStmt>().filter { it.names == null && it.path.last()[0].isLowerCase() }.map { it.path.last() }.toSet()
+        for (node in a.all) {
+            when (node) {
+                is Variable -> {
+                    if (node.pos.file.isNotEmpty() && node.pos.file != a.file) continue
+                    val isCall = a.callees.containsKey(node)
+                    when {
+                        node.name in modules -> put(node.pos.line, node.pos.col, node.name.length, "namespace")
+                        node.name == "it" -> put(node.pos.line, node.pos.col, 2, "parameter", setOf("readonly"))
+                        node.name in builtins -> put(node.pos.line, node.pos.col, node.name.length,
+                            if (isCall && !node.name[0].isUpperCase()) "function" else if (node.name[0].isUpperCase()) "class" else "variable", setOf("defaultLibrary"))
+                        node.name.firstOrNull()?.isUpperCase() == true -> put(node.pos.line, node.pos.col, node.name.length, "class")
+                    }
+                }
+                is Get -> {
+                    if (node.name.isEmpty()) continue
+                    val isCall = a.callees.containsKey(node)
+                    val java = (isCall && c.javaCalls[a.callees[node]] != null) || c.javaGetters.containsKey(node) || c.javaFields.containsKey(node)
+                    val mods = if (java) emptySet() else setOf("defaultLibrary")
+                    when {
+                        isCall -> put(node.pos.line, node.pos.col, node.name.length, "method", mods)
+                        node.name[0].isUpperCase() && !java -> put(node.pos.line, node.pos.col, node.name.length, "enumMember", setOf("readonly"))
+                        else -> put(node.pos.line, node.pos.col, node.name.length, "property", mods)
+                    }
+                }
+                else -> {}
+            }
+        }
+        // Type names written in code, and type parameters
+        val typeParams = HashSet<String>()
+        for (node in a.all) {
+            when (node) {
+                is FnDecl -> node.typeParams.forEach { typeParams += it.name }
+                is ClassDecl -> node.typeParams.forEach { typeParams += it.name }
+                is DataDecl -> node.typeParams.forEach { typeParams += it.name }
+                is EnumDecl -> node.typeParams.forEach { typeParams += it.name }
+                else -> {}
+            }
+        }
+        for (t in a.tokens.orEmpty()) {
+            if (t.type != TokenType.IDENTIFIER || t.text.firstOrNull()?.isUpperCase() != true) continue
+            when {
+                t.text in typeParams -> put(t.pos.line, t.pos.col, t.text.length, "typeParameter")
+                t.text in builtins -> put(t.pos.line, t.pos.col, t.text.length, "type", setOf("defaultLibrary"))
+                else -> put(t.pos.line, t.pos.col, t.text.length, "class")
+            }
+        }
+        // LSP's encoding: five numbers per token, each position relative to the one before
+        val data = ArrayList<Int>()
+        var prevLine = 0
+        var prevCol = 0
+        for ((pos, info) in tokens) {
+            val line = pos.first - 1
+            val col = pos.second - 1
+            data += line - prevLine
+            data += if (line == prevLine) col - prevCol else col
+            data += info.first
+            data += TOKEN_TYPES.indexOf(info.second).coerceAtLeast(0)
+            data += info.third.sumOf { 1 shl TOKEN_MODIFIERS.indexOf(it) }
+            prevLine = line
+            prevCol = col
+        }
+        return mapOf("data" to data)
+    }
+
+    // ---- Folding and selection ----
+
+    /** Blocks over several lines, runs of comment lines, and the imports. */
+    @Suppress("UNCHECKED_CAST")
+    private fun foldingRanges(params: Map<String, Any?>): Any {
+        val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+        val text = docs[uri] ?: return emptyList<Any>()
+        val a = current(uri)
+        val ranges = mutableListOf<Map<String, Any?>>()
+        fun fold(start: Int, end: Int, kind: String? = null) {
+            if (end > start) ranges += mapOf("startLine" to start, "endLine" to end) + (kind?.let { mapOf("kind" to it) } ?: emptyMap())
+        }
+        // { } ( ) [ ] spanning lines: fold up to the line before the closing one
+        val open = ArrayDeque<Token>()
+        for (t in a?.tokens.orEmpty()) {
+            when (t.type) {
+                TokenType.LBRACE, TokenType.LPAREN, TokenType.LBRACKET -> open.addLast(t)
+                TokenType.RBRACE, TokenType.RPAREN, TokenType.RBRACKET -> open.removeLastOrNull()?.let { o -> fold(o.pos.line - 1, t.pos.line - 2) }
+                else -> {}
+            }
+        }
+        // Comments: runs of // lines, and /* */ over several lines
+        val lines = text.lines()
+        var i = 0
+        while (i < lines.size) {
+            val t = lines[i].trim()
+            if (t.startsWith("//")) {
+                var j = i
+                while (j + 1 < lines.size && lines[j + 1].trim().startsWith("//")) j++
+                fold(i, j, "comment")
+                i = j + 1
+                continue
+            }
+            if (t.startsWith("/*")) {
+                var j = i
+                while (j < lines.size && "*/" !in lines[j]) j++
+                fold(i, minOf(j, lines.size - 1), "comment")
+                i = j + 1
+                continue
+            }
+            i++
+        }
+        val imports = a?.program.orEmpty().filterIsInstance<ImportStmt>()
+        if (imports.size > 1) fold(imports.first().pos.line - 1, imports.last().pos.line - 1, "imports")
+        return ranges.distinctBy { it["startLine"] to it["endLine"] }
+    }
+
+    /**
+     * Expand selection: from the word at each position outwards, through the brackets around it (their
+     * contents, then with the brackets), the line, and the whole file.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun selectionRanges(params: Map<String, Any?>): Any {
+        val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+        val text = docs[uri] ?: return emptyList<Any>()
+        val lines = text.lines()
+        val tokens = current(uri)?.tokens.orEmpty()
+        // Bracket pairs, as (start line, start col, end line, end col) from 0, end not included
+        val pairs = mutableListOf<IntArray>()
+        val open = ArrayDeque<Token>()
+        for (t in tokens) {
+            when (t.type) {
+                TokenType.LBRACE, TokenType.LPAREN, TokenType.LBRACKET -> open.addLast(t)
+                TokenType.RBRACE, TokenType.RPAREN, TokenType.RBRACKET -> open.removeLastOrNull()?.let { o ->
+                    pairs += intArrayOf(o.pos.line - 1, o.pos.col, t.pos.line - 1, t.pos.col - 1)        // inside
+                    pairs += intArrayOf(o.pos.line - 1, o.pos.col - 1, t.pos.line - 1, t.pos.col)        // with the brackets
+                }
+                else -> {}
+            }
+        }
+        fun before(l1: Int, c1: Int, l2: Int, c2: Int) = l1 < l2 || (l1 == l2 && c1 <= c2)
+        fun contains(outer: IntArray, inner: IntArray) = before(outer[0], outer[1], inner[0], inner[1]) && before(inner[2], inner[3], outer[2], outer[3])
+        val positions = params["positions"] as? List<Map<String, Any?>> ?: emptyList()
+        return positions.map { p ->
+            val line = (p["line"] as Number).toInt()
+            val col = (p["character"] as Number).toInt()
+            val lineText = lines.getOrNull(line) ?: ""
+            val candidates = mutableListOf<IntArray>()
+            Regex("""[A-Za-z_][A-Za-z0-9_]*""").findAll(lineText).firstOrNull { col in it.range.first..it.range.last + 1 }?.let {
+                candidates += intArrayOf(line, it.range.first, line, it.range.last + 1)
+            }
+            val indent = lineText.length - lineText.trimStart().length
+            candidates += intArrayOf(line, indent, line, lineText.trimEnd().length)
+            candidates += pairs.filter { contains(it, intArrayOf(line, col, line, col)) }
+            candidates += intArrayOf(0, 0, lines.size - 1, lines.last().length)
+            // Nested: each range holds the one before it
+            val chain = mutableListOf<IntArray>()
+            for (r in candidates.sortedWith(compareBy({ (it[2] - it[0]) * 100_000 + (it[3] - it[1]) }))) {
+                if (chain.isEmpty() || (contains(r, chain.last()) && !r.contentEquals(chain.last()))) chain += r
+            }
+            var result: Map<String, Any?>? = null
+            for (r in chain.reversed()) result = mapOf("range" to range(r[0], r[1], r[2], r[3])) + (result?.let { mapOf("parent" to it) } ?: emptyMap())
+            result
+        }
+    }
+
+    // ---- Project symbols ----
+
+    /** The project's declarations whose name matches [query] (its letters in order, ignoring case). */
+    private fun workspaceSymbols(params: Map<String, Any?>): Any {
+        val query = (params["query"] as? String).orEmpty().lowercase()
+        fun matches(name: String): Boolean {
+            var i = 0
+            for (ch in name.lowercase()) if (i < query.length && ch == query[i]) i++
+            return i == query.length
+        }
+        val uris = (docs.keys.toList() + projects.values.mapNotNull { it.project }.flatMap { p -> p.sourceFiles().map(::uriOf) }).distinct()
+        val out = mutableListOf<Map<String, Any?>>()
+        for (u in uris) {
+            if (fileOf(u)?.name == Project.BUILD_FILE) continue
+            val program = (if (u in docs) current(u)?.program else fileOf(u)?.takeIf { it.isFile }?.let { analyzeText(u, it.readText(Charsets.UTF_8)).program }) ?: continue
+            out += programSymbols(u, program).filter { matches(it["name"] as String) }
+        }
+        return out.sortedBy { (it["name"] as String).length }.take(200)
+    }
+
+    // ---- Call hierarchy ----
+
+    /** A function or method, for the call hierarchy: [key] is its declaration. */
+    private fun callItem(key: SymbolKey, kind: Int, name: String = key.name): Map<String, Any?> {
+        val r = range(key.line - 1, key.col - 1, key.line - 1, key.col - 1 + name.length)
+        return mapOf(
+            "name" to name, "kind" to kind, "uri" to key.uri, "range" to r, "selectionRange" to r,
+            "data" to mapOf("uri" to key.uri, "line" to key.line, "col" to key.col, "name" to key.name),
+        )
+    }
+
+    /** The function at the cursor, as the starting point of a call hierarchy. */
+    private fun prepareCallHierarchy(params: Map<String, Any?>): Any? {
+        val (uri, pos) = where(params)
+        val key = symbolAt(uri, pos) ?: return null
+        val kind = projectIndex(uri).kinds[key] ?: current(uri)?.index?.kinds?.get(key) ?: return null
+        if (kind.type != "function" && kind.type != "method") return null
+        return listOf(callItem(key, if (kind.type == "method") 6 else 12))
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun keyOf(item: Map<String, Any?>): SymbolKey {
+        val d = item["data"] as Map<String, Any?>
+        return SymbolKey(d["uri"] as String, (d["line"] as Number).toInt(), (d["col"] as Number).toInt(), d["name"] as String)
+    }
+
+    /** Where the functions of a file start and end (lines and columns from 1), innermost last. */
+    private class FnSpan(val decl: FnDecl, val start: Pos, val endLine: Int, val endCol: Int)
+
+    private fun fnSpans(program: List<Stmt>, text: String): List<FnSpan> {
+        val tokens = Lexer(text, tolerant = true).tokenize()
+        val fns = SourceIndex(program).all.filterIsInstance<FnDecl>()
+        val lines = text.lines()
+        return fns.map { f ->
+            // A block body ends at its }; an expression body at the end of its line
+            val end = if (!f.expressionBody) bodyBrace(tokens, f.pos.line, f.pos.col) else null
+            FnSpan(f, f.pos, end?.first ?: f.pos.line, end?.second ?: (lines.getOrNull(f.pos.line - 1)?.length ?: 0) + 1)
+        }
+    }
+
+    /** The places that call the function, grouped by the function they're in. */
+    @Suppress("UNCHECKED_CAST")
+    private fun incomingCalls(params: Map<String, Any?>): Any {
+        val key = keyOf(params["item"] as Map<String, Any?>)
+        val index = projectIndex(key.uri)
+        val programs = projectPrograms[projectOf(fileOf(key.uri))?.project?.dir].orEmpty()
+        // Uses, not counting import lines (import tools.{helper} doesn't call it)
+        val uses = index.of(key).filter { o ->
+            !o.isDeclaration && (docs[o.uri] ?: fileOf(o.uri)?.takeIf { it.isFile }?.readText()).orEmpty().lines().getOrNull(o.line - 1)?.trimStart()?.startsWith("import ") != true
+        }
+        val result = mutableListOf<Map<String, Any?>>()
+        for ((u, list) in uses.groupBy { it.uri }) {
+            val program = programs[u] ?: current(u)?.program ?: continue
+            val text = docs[u] ?: fileOf(u)?.takeIf { it.isFile }?.readText() ?: continue
+            val spans = fnSpans(program, text)
+            for ((span, calls) in list.groupBy { o ->
+                spans.filter { s -> (o.line > s.start.line || (o.line == s.start.line && o.col >= s.start.col)) && (o.line < s.endLine || (o.line == s.endLine && o.col <= s.endCol)) }
+                    .maxByOrNull { it.start.line * 10_000 + it.start.col }
+            }) {
+                val from = if (span != null) {
+                    val nameAt = text.lines()[span.start.line - 1].indexOf(span.decl.name, span.start.col - 1).let { if (it < 0) span.start.col - 1 else it }
+                    callItem(SymbolKey(u, span.start.line, nameAt + 1, span.decl.name), 12)
+                } else {
+                    // Code at the top level of a file
+                    callItem(SymbolKey(u, 1, 1, u.substringAfterLast('/')), 1)
+                }
+                result += mapOf("from" to from, "fromRanges" to calls.map { location(it)["range"] })
+            }
+        }
+        return result
+    }
+
+    /** The functions this one calls, with where. */
+    @Suppress("UNCHECKED_CAST")
+    private fun outgoingCalls(params: Map<String, Any?>): Any {
+        val key = keyOf(params["item"] as Map<String, Any?>)
+        val a = current(key.uri) ?: (fileOf(key.uri)?.takeIf { it.isFile }?.let { analyzeText(key.uri, it.readText()) }) ?: return emptyList<Any>()
+        val span = fnSpans(a.program.orEmpty(), a.text).firstOrNull { it.decl.name == key.name && it.start.line == key.line } ?: return emptyList<Any>()
+        val index = projectIndex(key.uri)
+        val calls = SourceIndex(listOf(span.decl)).callees.keys.filter { it is Variable || it is Get }
+        val byTarget = LinkedHashMap<SymbolKey, MutableList<Map<String, Any?>>>()
+        for (callee in calls) {
+            val target = a.index.keyAt(key.uri, callee.pos.line, callee.pos.col) ?: continue
+            val kind = index.kinds[target] ?: a.index.kinds[target] ?: continue
+            if (kind.type != "function" && kind.type != "method") continue
+            val name = (callee as? Variable)?.name ?: (callee as Get).name
+            byTarget.getOrPut(target) { mutableListOf() } += range(callee.pos.line - 1, callee.pos.col - 1, callee.pos.line - 1, callee.pos.col - 1 + name.length)
+        }
+        return byTarget.map { (target, ranges) ->
+            val decl = (index.of(target) + a.index.of(target)).firstOrNull { it.isDeclaration }
+            val k = decl?.let { SymbolKey(it.uri, it.line, it.col, it.name) } ?: target
+            mapOf("to" to callItem(k, if (index.kinds[target]?.type == "method") 6 else 12), "fromRanges" to ranges)
+        }
+    }
 
     // ---- Inlay hints ----
 
@@ -1640,6 +1969,11 @@ class LanguageServer(
     private fun symbols(params: Map<String, Any?>): Any {
         val (uri, _) = where(params + ("position" to mapOf("line" to 0, "character" to 0)))
         val a = current(uri)?.takeIf { it.program != null } ?: lastGood[uri] ?: return emptyList<Any>()
+        return programSymbols(uri, a.program.orEmpty())
+    }
+
+    /** A file's declarations, as LSP SymbolInformation: top-level ones, and the members of its types. */
+    private fun programSymbols(uri: String, program: List<Stmt>): List<Map<String, Any?>> {
         val result = mutableListOf<Map<String, Any?>>()
         fun symbol(name: String, kind: Int, pos: Pos, container: String? = null) {
             val line = pos.line - 1
@@ -1647,7 +1981,7 @@ class LanguageServer(
             result += mapOf("name" to name, "kind" to kind, "containerName" to container,
                 "location" to mapOf("uri" to uri, "range" to range(line, col, line, col + name.length)))
         }
-        for (s in a.program.orEmpty()) {
+        for (s in program) {
             when (s) {
                 is FnDecl -> symbol(s.name, 12, s.pos)
                 is LetStmt -> symbol(s.name, if (s.mutable) 13 else 14, s.pos)

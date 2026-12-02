@@ -706,6 +706,98 @@ class LanguageServerTest {
     }
 
     @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `semantic highlighting`() {
+        val text = """
+            import java.util.UUID
+            enum Color { Red, Green }
+            data Point(x: Float, y: Float)
+            class Box<T>(let item: T) {
+                var count = 0
+                fn bump() { count += 1 }
+            }
+            fn describe(p: Point, c: Color): String {
+                let id = UUID.randomUUID()
+                return "{p.x} {c} {id}"
+            }
+            println(describe(Point(1.0, 2.0), Red).length)
+        """.trimIndent()
+        open(text)
+        val result = request("textDocument/semanticTokens/full", mapOf("textDocument" to mapOf("uri" to mainUri))) as Map<String, Any?>
+        val data = (result["data"] as List<Number>).map { it.toInt() }
+        val types = listOf("namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property", "enumMember", "function", "method")
+        val mods = listOf("declaration", "readonly", "defaultLibrary")
+        val lines = text.lines()
+        var line = 0
+        var col = 0
+        val decoded = data.chunked(5).map { (dl, dc, len, type, m) ->
+            if (dl > 0) { line += dl; col = dc } else col += dc
+            val name = lines[line].substring(col, col + len)
+            val ms = mods.filterIndexed { i, _ -> m and (1 shl i) != 0 }
+            "$line:$name ${types[type]}" + if (ms.isEmpty()) "" else " " + ms.joinToString(",")
+        }
+        fun has(vararg expected: String) = expected.forEach { assertTrue(it in decoded, "No '$it' in $decoded") }
+        has("1:Color enum declaration", "1:Red enumMember declaration,readonly", "2:Point struct declaration", "2:x property declaration,readonly")
+        has("3:Box class declaration", "3:T typeParameter", "3:item property declaration,readonly", "4:count property declaration")
+        has("5:bump method declaration", "5:count property")
+        has("7:describe function declaration", "7:p parameter declaration,readonly", "7:Point struct", "7:Color enum", "7:String type defaultLibrary")
+        has("8:id variable declaration,readonly", "8:UUID class", "8:randomUUID method")
+        has("9:p parameter readonly", "9:x property readonly", "9:id variable readonly")       // inside a string's { }
+        has("11:println function defaultLibrary", "11:describe function", "11:Red enumMember readonly", "11:length property defaultLibrary")
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `folding and expanding the selection`() {
+        open("""
+            import java.util.UUID
+            import java.util.Random
+            // One comment
+            // over two lines
+            fn f(
+                a: Int,
+            ): Int {
+                if a > 0 {
+                    return listOf(a, 2).sum()
+                }
+                return 0
+            }
+        """)
+        val folds = (request("textDocument/foldingRange", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>)
+            .map { "${it["startLine"]}-${it["endLine"]}" + (it["kind"]?.let { k -> " $k" } ?: "") }
+        assertEquals(setOf("4-5", "6-10", "7-8", "2-3 comment", "0-1 imports"), folds.toSet())
+        // From `a` in listOf(a, 2): the word, the arguments, with the parentheses, the line, the if's block, ...
+        val sel = (request("textDocument/selectionRange", mapOf("textDocument" to mapOf("uri" to mainUri),
+            "positions" to listOf(mapOf("line" to 8, "character" to 22)))) as List<Map<String, Any?>>).single()
+        val chain = generateSequence(sel) { it["parent"] as Map<String, Any?>? }.map { r ->
+            val range = r["range"] as Map<String, Any?>
+            val (sl, sc) = startOf(range)
+            val end = range["end"] as Map<String, Any?>
+            "$sl:$sc-${end["line"]}:${end["character"]}"
+        }.toList()
+        assertEquals(listOf("8:22-8:23", "8:22-8:26", "8:21-8:27", "8:8-8:33", "7:14-9:4", "7:13-9:5", "6:8-11:0", "6:7-11:1", "0:0-11:1"), chain)
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `symbols across the project, and the call hierarchy`() {
+        File(dir, "build.zyn").writeText("project {\n    main = \"main.zyn\"\n}\n")
+        File(dir, "tools.zyn").writeText("fn helper(x: Int): Int = x * 2\n\nfn useTwice(): Int = helper(helper(1))\n")
+        open("import tools.{helper}\n\nfn start(): Int {\n    return helper(3)\n}\nprintln(helper(4) + start())\n")
+        val found = (request("workspace/symbol", mapOf("query" to "hlpr")) as List<Map<String, Any?>>).map { it["name"] }
+        assertEquals(listOf("helper"), found)
+        val item = (request("textDocument/prepareCallHierarchy", at(3, 12)) as List<Map<String, Any?>>).single()
+        assertEquals("helper", item["name"])
+        val incoming = (request("callHierarchy/incomingCalls", mapOf("item" to item)) as List<Map<String, Any?>>)
+            .map { "${(it["from"] as Map<String, Any?>)["name"]} x${(it["fromRanges"] as List<*>).size}" }.sorted()
+        assertEquals(listOf("main.zyn x1", "start x1", "useTwice x2"), incoming)
+        val start = (request("textDocument/prepareCallHierarchy", at(2, 4)) as List<Map<String, Any?>>).single()
+        val outgoing = (request("callHierarchy/outgoingCalls", mapOf("item" to start)) as List<Map<String, Any?>>)
+            .map { (it["to"] as Map<String, Any?>)["name"] }
+        assertEquals(listOf("helper"), outgoing)
+    }
+
+    @Test
     fun `an outline of the file`() {
         open(program)
         val symbols = (request("textDocument/documentSymbol", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>)

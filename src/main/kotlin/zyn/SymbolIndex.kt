@@ -16,8 +16,12 @@ data class Occurrence(val uri: String, val line: Int, val col: Int, val name: St
     fun contains(uri: String, line: Int, col: Int) = this.uri == uri && this.line == line && col >= this.col && col <= this.col + name.length
 }
 
+/** What a declaration is, for highlighting and symbol lists: an LSP semantic token type, and whether it can't change. */
+data class SymbolKind(val type: String, val readonly: Boolean = false)
+
 class SymbolIndex {
     val occurrences = LinkedHashMap<SymbolKey, LinkedHashSet<Occurrence>>()
+    val kinds = HashMap<SymbolKey, SymbolKind>()
 
     fun add(key: SymbolKey, occurrence: Occurrence) {
         occurrences.getOrPut(key) { LinkedHashSet() } += occurrence
@@ -25,6 +29,7 @@ class SymbolIndex {
 
     fun addAll(other: SymbolIndex) {
         for ((k, list) in other.occurrences) list.forEach { add(k, it) }
+        kinds.putAll(other.kinds)
     }
 
     /** The declaration of the name at this place (line and column from 1), if the index knows it. */
@@ -68,6 +73,30 @@ class SymbolIndex {
 
             // Declarations: in this file and in the files it imports
             fun declarations(stmts: List<Stmt>, file: String) {
+                // Members of classes are methods and properties; data fields are properties
+                val methods = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+                val properties = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+                for (st in stmts) {
+                    when (st) {
+                        is ClassDecl -> {
+                            st.members.forEach { m -> if (m is FnDecl) methods += m; if (m is LetStmt) properties += m }
+                            st.params.forEach { if (it.property) properties += it.param }
+                        }
+                        is DataDecl -> properties.addAll(st.fields)
+                        else -> {}
+                    }
+                }
+                fun kindOf(node: Any): SymbolKind? = when (node) {
+                    is FnDecl -> SymbolKind(if (node in methods) "method" else "function")
+                    is LetStmt -> SymbolKind(if (node in properties) "property" else "variable", readonly = !node.mutable)
+                    is Param -> if (node in properties) SymbolKind("property", readonly = true) else SymbolKind("parameter", readonly = true)
+                    is ClassDecl -> SymbolKind(if (node.isInterface) "interface" else "class")
+                    is DataDecl -> SymbolKind("struct")
+                    is EnumDecl -> SymbolKind("enum")
+                    is EnumVariantDecl -> SymbolKind("enumMember", readonly = true)
+                    is ForStmt, is NamePattern -> SymbolKind("variable", readonly = true)
+                    else -> null
+                }
                 for (node in SourceIndex(stmts).all) {
                     val found: List<Pair<Pos, String>> = when (node) {
                         is FnDecl -> listOf(node.pos to node.name)
@@ -86,6 +115,7 @@ class SymbolIndex {
                         val k = key(p, name) ?: continue
                         val at = nameAt(p, name) ?: continue
                         index.add(k, Occurrence(k.uri, at.line, at.col, name, isDeclaration = true))
+                        kindOf(node)?.let { index.kinds[k] = it }
                     }
                 }
             }
