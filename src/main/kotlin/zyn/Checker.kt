@@ -294,6 +294,17 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     }
 
     /**
+     * The patterns a `match` on a [t] needs, one per case: an enum's variants (with their fields named, like
+     * `Circle(radius)`), or true and false. Null for types whose values can't all be listed.
+     */
+    fun matchCases(t: Type): List<String>? {
+        val n = norm(t) as? SimpleType ?: return null
+        if (n.name == "Bool") return listOf("true", "false")
+        val info = (scope.lookupType(n.name) ?: allTypes[n.name]) as? EnumInfo ?: return null
+        return info.variants.map { v -> if (v.fields == null) v.name else "${v.name}(${v.fields.joinToString(", ") { it.first }})" }
+    }
+
+    /**
      * What can follow `Name.` when Name is an enum (its variants), a module (its declarations) or a Java class
      * (its static members). Null when [name] is none of these.
      */

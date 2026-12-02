@@ -436,6 +436,51 @@ class LanguageServerTest {
     }
 
     @Test
+    fun `completion of named arguments`() {
+        val user = "data User(name: String, age: Int)\n"
+        assertOffers(complete(user + "let u = User(|)"), "name =", "age =")
+        val rest = complete(user + "let u = User(name = \"Ada\", |)")
+        assertTrue("age =" in rest && "name =" !in rest, rest.toString())
+        assertOffers(complete(user + "let u = User(\"Ada\", 3)\nlet v = u.copy(|)"), "name =", "age =")
+        assertOffers(complete("fn greet(who: String, loud: Bool = false) = who\ngreet(\"x\", |)"), "loud =")
+    }
+
+    @Test
+    fun `completion after import`() {
+        File(dir, "util").mkdirs()
+        File(dir, "util/text.zyn").writeText("fn shout(s: String): String = s\ndata Size(w: Int)\n")
+        assertOffers(complete("import java.ut|"), "util")
+        assertOffers(complete("import java.util.UU|"), "UUID", "Random", "function")
+        assertOffers(complete("import ut|"), "util", "java")
+        assertOffers(complete("import util.|"), "text")
+        assertOffers(complete("import util.text.{|}"), "shout", "Size")
+        assertOffers(complete("import java.util.{Ra|}"), "Random", "UUID")
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `snippets, and match with every case`() {
+        val fn = completionItem("f|", "fn")!!
+        assertEquals(2, fn["insertTextFormat"])
+        assertEquals("fn \${1:name}(\$2) {\n    \$0\n}", fn["insertText"])
+        val match = completionItem("""
+            enum Shape {
+                Circle(radius: Float)
+                Empty
+            }
+            fn f(s: Shape) {
+                s.ma|
+            }
+        """, "match")!!
+        val edit = match["textEdit"] as Map<String, Any?>
+        assertEquals("match s {\n        Circle(radius) -> \${1}\n        Empty -> \${2}\n    }", edit["newText"])
+        assertEquals(5 to 4, startOf(edit["range"]))
+        // Nullable values get a null branch; Bool gets true and false
+        val n = completionItem("fn f(b: Bool?) {\n    b.|\n}", "match")!!
+        assertEquals("match b {\n        null -> \${1}\n        true -> \${2}\n        false -> \${3}\n    }", (n["textEdit"] as Map<String, Any?>)["newText"])
+    }
+
+    @Test
     fun `an outline of the file`() {
         open(program)
         val symbols = (request("textDocument/documentSymbol", mapOf("textDocument" to mapOf("uri" to mainUri))) as List<Map<String, Any?>>)
