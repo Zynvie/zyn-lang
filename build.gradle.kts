@@ -15,6 +15,10 @@ repositories {
 dependencies {
     // Writes JVM bytecode for the compiler
     implementation("org.ow2.asm:asm:9.11.1")
+    // Resolves projects' Maven dependencies (build.zyn), the way Maven itself does
+    implementation("org.apache.maven.resolver:maven-resolver-supplier-mvn3:2.0.25")
+    // The resolver logs through SLF4J: this keeps it quiet
+    implementation("org.slf4j:slf4j-nop:2.0.17")
     testImplementation(kotlin("test"))
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }

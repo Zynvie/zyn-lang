@@ -42,6 +42,8 @@ class ModuleLoader(
     private val virtualFiles: Map<String, String> = emptyMap(),
     /** Jars and folders with Java classes that programs can import (the JDK's classes always can be). */
     val classpath: List<File> = emptyList(),
+    /** The classes a program runs with, when it's run in this JVM. A project's compileOnly libraries aren't in it. */
+    val runtimeClasspath: List<File> = classpath,
 ) {
     val sources = mutableMapOf<String, String>()
     private val cache = mutableMapOf<String, Module>()
