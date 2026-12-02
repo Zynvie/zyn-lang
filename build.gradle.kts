@@ -49,3 +49,28 @@ tasks.test {
     // (with a plain "C" locale it turns them into '?', as any Java program would)
     environment("LC_ALL", "C.UTF-8")
 }
+
+// The documentation site (docs/ → build/docs). Its generator is in src/docs: it runs every example in the
+// docs with Zyn while building, so `./gradlew docs` fails if an example is wrong or a link is broken.
+val docsSourceSet = sourceSets.create("docs") {
+    compileClasspath += sourceSets.main.get().output + configurations.runtimeClasspath.get()
+    runtimeClasspath += output + compileClasspath
+}
+
+sourceSets.test {
+    compileClasspath += docsSourceSet.output
+    runtimeClasspath += docsSourceSet.output
+}
+
+tasks.register<JavaExec>("docs") {
+    group = "documentation"
+    description = "Builds the documentation site into build/docs, running every example in it."
+    classpath = docsSourceSet.runtimeClasspath
+    mainClass.set("zyndocs.SiteKt")
+    val out = layout.buildDirectory.dir("docs")
+    args(file("docs").path, out.get().asFile.path)
+    inputs.dir("docs")
+    outputs.dir(out)
+    maxHeapSize = "1g"
+    environment("LC_ALL", "C.UTF-8")
+}
