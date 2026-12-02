@@ -455,4 +455,97 @@ class ProjectTest {
             out,
         )
     }
+
+    // ---- The language server ------------------------------------------------------------------
+
+    @Suppress("UNCHECKED_CAST")
+    private class Editor(root: File) {
+        val sent = mutableListOf<Map<String, Any?>>()
+        val server = LanguageServer { synchronized(sent) { sent += it } }
+        private var id = 1
+
+        init {
+            request("initialize", mapOf("rootUri" to root.toURI().toString()))
+        }
+
+        fun uri(f: File) = f.toPath().toAbsolutePath().normalize().toUri().toString()
+
+        fun request(method: String, params: Map<String, Any?>): Any? {
+            val n = id++
+            server.handle(mapOf("jsonrpc" to "2.0", "id" to n, "method" to method, "params" to params))
+            return synchronized(sent) { sent.last { it["id"] == n } }["result"]
+        }
+
+        fun notify(method: String, params: Map<String, Any?>) = server.handle(mapOf("jsonrpc" to "2.0", "method" to method, "params" to params))
+
+        fun open(f: File, text: String = f.readText()) =
+            notify("textDocument/didOpen", mapOf("textDocument" to mapOf("uri" to uri(f), "languageId" to "zyn", "version" to 1, "text" to text)))
+
+        fun change(f: File, text: String) =
+            notify("textDocument/didChange", mapOf("textDocument" to mapOf("uri" to uri(f), "version" to 2), "contentChanges" to listOf(mapOf("text" to text))))
+
+        fun save(f: File) = notify("textDocument/didSave", mapOf("textDocument" to mapOf("uri" to uri(f))))
+
+        /** The messages of the latest diagnostics for [f]. */
+        fun problems(f: File): List<String> = synchronized(sent) {
+            val params = sent.last { it["method"] == "textDocument/publishDiagnostics" && (it["params"] as Map<String, Any?>)["uri"] == uri(f) }["params"] as Map<String, Any?>
+            (params["diagnostics"] as List<Map<String, Any?>>).map { it["message"] as String }
+        }
+
+        fun completion(f: File, line: Int, character: Int): List<String> =
+            (request("textDocument/completion", mapOf("textDocument" to mapOf("uri" to uri(f)), "position" to mapOf("line" to line, "character" to character))) as List<Map<String, Any?>>)
+                .map { it["label"] as String }
+    }
+
+    @Test
+    fun `the language server uses the project's libraries`() {
+        greetingLibrary()
+        val dir = project("""
+            repositories {
+                maven("$repoUrl")
+            }
+            dependencies {
+                implementation("org.demo:greet:1.0")
+            }
+        """, """
+            import demo.lib.Greeting
+            import util.names.{everyone}
+            println(Greeting.hello(everyone()))
+        """)
+        File(dir, "src/util/names.zyn").also { it.parentFile.mkdirs() }.writeText("fn everyone(): String = \"all\"\n")
+        val main = File(dir, "src/main.zyn")
+        val editor = Editor(dir)
+        editor.open(main)
+        // The library is resolved in the background; then the file is checked again
+        editor.server.awaitBackground()
+        assertEquals(emptyList(), editor.problems(main))
+        editor.change(main, "import demo.lib.Greeting\nprintln(Greeting.helo(\"x\"))")
+        assertContains(editor.problems(main).single(), "Greeting has no static method 'helo'")
+    }
+
+    @Test
+    fun `build zyn in the editor`() {
+        val dir = project("project {\n    name = \"x\"\n}\n", "println(1)")
+        val build = File(dir, "build.zyn")
+        val editor = Editor(dir)
+        editor.open(build)
+        assertEquals(emptyList(), editor.problems(build))
+        editor.change(build, "project {\n    nmae = \"x\"\n}\n")
+        assertEquals(listOf("Build file error: Unknown project property 'nmae'. Did you mean 'name'?"), editor.problems(build))
+        // Completion knows what each block can have
+        editor.change(build, "project {\n    \n}\ndependencies {\n    \n}\n")
+        assertTrue("version" in editor.completion(build, 1, 4))
+        assertTrue("compileOnly" in editor.completion(build, 4, 4))
+        assertTrue("repositories" in editor.completion(build, 6, 0))
+
+        // Saving a build.zyn with a dependency that can't be found shows the problem there
+        val main = File(dir, "src/main.zyn")
+        editor.open(main)
+        val broken = "repositories {\n    maven(\"$repoUrl\")\n}\ndependencies {\n    implementation(\"org.demo:nope:1.0\")\n}\n"
+        build.writeText(broken)
+        editor.change(build, broken)
+        editor.save(build)
+        editor.server.awaitBackground()
+        assertContains(editor.problems(build).single(), "org.demo:nope")
+    }
 }
