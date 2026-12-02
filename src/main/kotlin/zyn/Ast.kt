@@ -52,6 +52,8 @@ data class Call(
     override val pos: Pos,
     val named: List<Pair<String, Expr>> = emptyList(),
     val typeArgs: List<TypeRef> = emptyList(), // mutableListOf<String>()
+    /** Where each named argument's name is written (for editors: rename and find references). */
+    val namedPos: List<Pos> = emptyList(),
 ) : Expr
 
 /** `value is String` or `result is Err`. A qualified variant is written with a dot in [target]'s name. */

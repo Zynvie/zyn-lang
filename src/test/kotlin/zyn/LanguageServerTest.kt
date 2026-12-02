@@ -480,6 +480,106 @@ class LanguageServerTest {
         assertEquals("match b {\n        null -> \${1}\n        true -> \${2}\n        false -> \${3}\n    }", (n["textEdit"] as Map<String, Any?>)["newText"])
     }
 
+    @Suppress("UNCHECKED_CAST")
+    private fun hoverFull(line: Int, character: Int): String? {
+        val result = request("textDocument/hover", at(line, character)) as Map<String, Any?>? ?: return null
+        return (result["contents"] as Map<String, Any?>)["value"] as String
+    }
+
+    @Test
+    fun `hover shows documentation`() {
+        open("""
+            // Says hello.
+            // Loudly, if asked.
+            fn greet(who: String): String = "Hi {who}"
+
+            let text = greet("Ada").uppercase()
+            println(text.length)
+            println("42".toInt().getOrElse(0))
+        """)
+        assertContains(hoverFull(4, 12)!!, "Says hello.\nLoudly, if asked.")                // a call of a commented fn
+        assertContains(hoverFull(2, 4)!!, "Says hello.")                                     // its declaration
+        assertContains(hoverFull(4, 27)!!, "The string in capital letters.")                 // a built-in method
+        assertContains(hoverFull(5, 14)!!, "How many characters the string has.")             // a built-in property
+        assertContains(hoverFull(6, 23)!!, "The value of an `Ok`, or `default` for an `Err`.") // the prelude's Result
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `signature help while typing a call`() {
+        fun help(text: String): Map<String, Any?>? {
+            val lines = text.trimIndent().lines()
+            val line = lines.indexOfFirst { '|' in it }
+            val col = lines[line].indexOf('|')
+            open(lines.joinToString("\n").replace("|", ""))
+            return request("textDocument/signatureHelp", at(line, col)) as Map<String, Any?>?
+        }
+        val fn = "fn greet(who: String, loud: Bool = false): String = who\n"
+        val h = help(fn + "greet(\"a\", |)")!!
+        val sig = (h["signatures"] as List<Map<String, Any?>>).single()
+        assertEquals("fn greet(who: String, loud: Bool): String", sig["label"])
+        assertEquals(1, h["activeParameter"])
+        assertEquals(listOf(22, 32), ((sig["parameters"] as List<Map<String, Any?>>)[1])["label"])
+        // A named argument: the parameter it names
+        assertEquals(1, help(fn + "greet(loud = |")!!["activeParameter"])
+        // Inside an inner call: the inner one
+        val inner = help(fn + "greet(greet(|), true)")!!
+        assertEquals(0, inner["activeParameter"])
+        // A constructor, and the built-in println with its overloads
+        assertEquals("User(name: String, age: Int)", ((help("data User(name: String, age: Int)\nlet u = User(\"a\", |")!!["signatures"] as List<Map<String, Any?>>)[0])["label"])
+        assertEquals(2, (help("println(|)")!!["signatures"] as List<*>).size)
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `renaming across a project`() {
+        File(dir, "build.zyn").writeText("project {\n    main = \"main.zyn\"\n}\n")
+        File(dir, "lib").mkdirs()
+        File(dir, "lib/people.zyn").writeText("data Person(name: String, age: Int)\n\nfn older(p: Person): Person = p.copy(age = p.age + 1)\n")
+        open("import lib.people.{Person, older}\nlet p = Person(name = \"Ada\", age = 36)\nprintln(older(p).age)\n")
+        fun rename(line: Int, col: Int, to: String): Map<String, List<String>> {
+            val edit = request("textDocument/rename", at(line, col) + ("newName" to to)) as Map<String, Any?>
+            return (edit["changes"] as Map<String, List<Map<String, Any?>>>).entries.associate { (u, edits) ->
+                u.substringAfterLast('/') to edits.map { e -> startOf(e["range"]).let { (l, c) -> "$l:$c" } }.sorted()
+            }
+        }
+        // The data field age: its declaration, p.age, copy(age = ...), Person(age = ...), older(p).age
+        assertEquals(mapOf("people.zyn" to listOf("0:26", "2:37", "2:45"), "main.zyn" to listOf("1:29", "2:17")), rename(2, 18, "years"))
+        // A function: declared in one file, imported and called in another
+        assertEquals(mapOf("people.zyn" to listOf("2:3"), "main.zyn" to listOf("0:27", "2:8")), rename(2, 9, "aged"))
+        // Not allowed: keywords, non-names, built-ins, and a name the file already declares
+        fun failure(line: Int, col: Int, to: String): String {
+            val id = 999
+            server.handle(mapOf("jsonrpc" to "2.0", "id" to id, "method" to "textDocument/rename", "params" to at(line, col) + ("newName" to to)))
+            return ((sent.last { it["id"] == id }["error"] as Map<String, Any?>)["message"] as String)
+        }
+        assertContains(failure(1, 5, "fn"), "keyword")
+        assertContains(failure(1, 5, "2x"), "isn't a name")
+        assertContains(failure(2, 1, "say"), "nothing to rename")
+        change("import lib.people.{Person, older}\nlet p = Person(name = \"Ada\", age = 36)\nlet q = 1\nprintln(older(p).age)\n")
+        assertContains(failure(2, 4, "p"), "already declares 'p'")
+    }
+
+    @Test
+    fun `go to type definition and implementations`() {
+        open("""
+            interface Shape {
+                fn area(): Float
+            }
+            open class Rect(let w: Float) : Shape {
+                override fn area(): Float = w * w
+            }
+            class Square(w: Float) : Rect(w) {
+                override fn area(): Float = w * w * 1.0
+            }
+            let s = Square(2.0)
+            println(s.area())
+        """)
+        assertEquals(listOf("main.zyn:6:6"), places(listOf(request("textDocument/typeDefinition", at(9, 4)))))
+        assertEquals(listOf("main.zyn:3:11", "main.zyn:6:6"), places(request("textDocument/implementation", at(0, 11))).sorted())
+        assertEquals(listOf("main.zyn:4:16", "main.zyn:7:16"), places(request("textDocument/implementation", at(1, 8))).sorted())
+    }
+
     @Test
     fun `an outline of the file`() {
         open(program)

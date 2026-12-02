@@ -293,6 +293,12 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
     }
 
+    /** Where the type of a value of type [t] is declared (for "go to type definition"), if it's a Zyn type. */
+    fun typeDeclaration(t: Type): Pos? {
+        val n = norm(nonNull(t)) as? SimpleType ?: return null
+        return typeDeclPos(scope.lookupType(n.name) ?: allTypes[n.name])
+    }
+
     /**
      * The patterns a `match` on a [t] needs, one per case: an enum's variants (with their fields named, like
      * `Circle(radius)`), or true and false. Null for types whose values can't all be listed.
