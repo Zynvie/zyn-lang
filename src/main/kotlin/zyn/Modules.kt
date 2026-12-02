@@ -55,6 +55,9 @@ class ModuleLoader(
     val sources = mutableMapOf<String, String>()
     private val cache = mutableMapOf<String, Module>()
 
+    /** The files imported so far, by file name ("util/text.zyn"). */
+    val loaded: Map<String, Module> get() = cache
+
     /** Java classes, for `import java.util.UUID` when there's no java/util/UUID.zyn. */
     private val javaClasses = lazy { JavaClasses(classpath) }
     val java by javaClasses

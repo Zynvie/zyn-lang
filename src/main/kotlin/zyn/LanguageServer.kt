@@ -67,7 +67,18 @@ private class Analysis(
     val program: List<Stmt>?,
     val checker: Checker?,
     val diagnostics: List<ZynError>,
+    val loader: ModuleLoader? = null,
 ) {
+    /** Which declaration each name refers to, in this file and the files it imports. */
+    val index: SymbolIndex by lazy {
+        val c = checker ?: return@lazy SymbolIndex()
+        SymbolIndex.build(
+            program.orEmpty(), c, file, uri, baseDir,
+            mapOf(file to text) + loader?.sources.orEmpty(),
+            loader?.loaded.orEmpty().mapValues { it.value.program },
+        )
+    }
+
     /** Declarations and names in the program, found by position (line:col). */
     val nodes: Map<String, List<Any>> by lazy { program?.let { SourceIndex(it).byPos } ?: emptyMap() }
     val callees: Map<Expr, Call> by lazy { program?.let { SourceIndex(it).callees } ?: emptyMap() }
@@ -246,6 +257,8 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
                 "textDocument/definition" -> definition(params)
                 "textDocument/completion" -> completion(params)
                 "textDocument/documentSymbol" -> symbols(params)
+                "textDocument/documentHighlight" -> highlights(params)
+                "textDocument/references" -> references(params)
                 else -> {
                     if (id != null) send(mapOf("jsonrpc" to "2.0", "id" to id, "error" to mapOf("code" to -32601, "message" to "Unknown method $method")))
                     return
@@ -268,6 +281,8 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
                 "definitionProvider" to true,
                 "completionProvider" to mapOf("triggerCharacters" to listOf(".")),
                 "documentSymbolProvider" to true,
+                "documentHighlightProvider" to true,
+                "referencesProvider" to true,
             ),
             "serverInfo" to mapOf("name" to "zyn", "version" to ZYN_VERSION),
         )
@@ -292,6 +307,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
 
     /** Checks every open document (an edit in one file can fix or break the files importing it). */
     private fun analyzeAll() {
+        projectIndexes.clear()
         for (uri in docs.keys.toList()) {
             val a = analyze(uri)
             analyses[uri] = a
@@ -404,7 +420,7 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
         }, "zyn-lsp-check", 1L shl 28)
         thread.start()
         thread.join()
-        return Analysis(uri, text, file, baseDir, tokens, program, checker, diagnostics.distinctBy { Triple(it.pos, it.message, it.kind) })
+        return Analysis(uri, text, file, baseDir, tokens, program, checker, diagnostics.distinctBy { Triple(it.pos, it.message, it.kind) }, loader)
     }
 
     private fun publishFor(a: Analysis) {
@@ -581,6 +597,64 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
         val line = target.line - 1
         val col = target.col - 1
         return mapOf("uri" to targetUri, "range" to range(line, col, line, col))
+    }
+
+    // ---- The symbol index ----
+
+    /**
+     * The index of a whole project: every source file is checked (open documents as they are in the editor), and
+     * their indexes merged. Kept until a document changes or is saved. Files outside projects: just the open ones.
+     */
+    private var projectIndexes = mutableMapOf<File?, SymbolIndex>()
+
+    private fun projectIndex(uri: String): SymbolIndex {
+        val project = projectOf(fileOf(uri))?.project
+        val key = project?.dir
+        projectIndexes[key]?.let { return it }
+        val index = SymbolIndex()
+        val open = docs.keys.filter { u -> fileOf(u)?.let { Project.findDir(it) } == key && fileOf(u)?.name != Project.BUILD_FILE }
+        for (u in open) analyses[u]?.let { index.addAll(it.index) }
+        if (project != null) {
+            for (f in project.sourceFiles()) {
+                val u = uriOf(f)
+                if (u in docs) continue
+                index.addAll(analyzeText(u, f.readText(Charsets.UTF_8)).index)
+            }
+        }
+        projectIndexes[key] = index
+        return index
+    }
+
+    /** The declaration of the name at the cursor. */
+    private fun symbolAt(uri: String, pos: Pos): SymbolKey? {
+        val a = analyses[uri] ?: return null
+        return a.index.keyAt(uri, pos.line, pos.col)
+    }
+
+    private fun location(o: Occurrence) = mapOf(
+        "uri" to o.uri,
+        "range" to range(o.line - 1, o.col - 1, o.line - 1, o.col - 1 + o.name.length),
+    )
+
+    /** The other places in this file where the name at the cursor is written. */
+    private fun highlights(params: Map<String, Any?>): Any? {
+        val (uri, pos) = where(params)
+        val key = symbolAt(uri, pos) ?: return null
+        return analyses[uri]!!.index.of(key).filter { it.uri == uri }.sortedWith(compareBy({ it.line }, { it.col })).map { o ->
+            mapOf("range" to location(o)["range"], "kind" to if (o.isDeclaration) 3 else 2)
+        }
+    }
+
+    /** Everywhere in the project the name at the cursor is written. */
+    @Suppress("UNCHECKED_CAST")
+    private fun references(params: Map<String, Any?>): Any? {
+        val (uri, pos) = where(params)
+        val key = symbolAt(uri, pos) ?: return emptyList<Any>()
+        val withDeclaration = (params["context"] as? Map<String, Any?>)?.get("includeDeclaration") != false
+        return projectIndex(uri).of(key)
+            .filter { withDeclaration || !it.isDeclaration }
+            .sortedWith(compareBy({ it.uri }, { it.line }, { it.col }))
+            .map(::location)
     }
 
     private val keywords = KEYWORDS.keys.toList() + listOf("init")
