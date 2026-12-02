@@ -75,7 +75,7 @@ private class Analysis(
 }
 
 /** Walks a program and remembers every name-bearing node by its position. */
-private class SourceIndex(program: List<Stmt>) {
+internal class SourceIndex(program: List<Stmt>) {
     val byPos = mutableMapOf<String, MutableList<Any>>()
     val callees = java.util.IdentityHashMap<Expr, Call>()
     val all = mutableListOf<Any>()
@@ -371,18 +371,23 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
                 if (!rel.startsWith("..")) virtual[rel] = t
             }
         }
-        val loader = ModuleLoader(baseDir, virtual, (classpath + state?.classpath.orEmpty()).distinct())
+        val loader = ModuleLoader(baseDir, virtual, (classpath + state?.classpath.orEmpty()).distinct(), tolerant = true)
         val diagnostics = mutableListOf<ZynError>()
         var tokens: List<Token>? = null
         var program: List<Stmt>? = null
         var checker: Checker? = null
         val thread = Thread(null, {
             try {
-                tokens = Lexer(text, file = file).tokenize()
-                program = Parser(tokens!!).parseProgram()
+                // Tolerant: code being typed is usually unfinished, and the rest of the file should still work
+                val lexer = Lexer(text, file = file, tolerant = true)
+                tokens = lexer.tokenize()
+                val parser = Parser(tokens!!, tolerant = true)
+                program = parser.parseProgram()
+                diagnostics += lexer.errors + parser.errors
                 val c = Checker(loader)
                 diagnostics += c.check(program!!, preludeProgram())
                 diagnostics += c.warnings
+                diagnostics += loader.syntaxErrors
                 checker = c
             } catch (e: ZynError) {
                 diagnostics += e

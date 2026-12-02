@@ -46,7 +46,12 @@ class ModuleLoader(
     val runtimeClasspath: List<File> = classpath,
     /** The JVM package of a project's classes, like "zynproject/hello_zyn"; "" (no package) for a single file. */
     val jvmPackage: String = "",
+    /** Read imported files with the tolerant parser (for editors): their syntax errors go to [syntaxErrors]. */
+    val tolerant: Boolean = false,
 ) {
+    /** Syntax errors in imported files, when [tolerant]. */
+    val syntaxErrors = mutableListOf<ZynError>()
+
     val sources = mutableMapOf<String, String>()
     private val cache = mutableMapOf<String, Module>()
 
@@ -75,7 +80,14 @@ class ModuleLoader(
             ?: baseDir?.resolve(file)?.takeIf { it.isFile }?.readText(Charsets.UTF_8)
             ?: throw ZynError("Import error", tooNewMessage(path.joinToString(".")) ?: "Can't find the module '${path.joinToString(".")}'. Looked for $file", pos)
         sources[file] = source
-        val program = Parser(Lexer(source, file = file).tokenize()).parseProgram()
+        val program = if (!tolerant) {
+            Parser(Lexer(source, file = file).tokenize()).parseProgram()
+        } else {
+            // In editors: what parses is used, and the syntax errors are kept for the file's own diagnostics
+            val lexer = Lexer(source, file = file, tolerant = true)
+            val parser = Parser(lexer.tokenize(), tolerant = true)
+            parser.parseProgram().also { syntaxErrors += lexer.errors + parser.errors }
+        }
         return Module(path.joinToString("."), file, program).also { cache[file] = it }
     }
 }

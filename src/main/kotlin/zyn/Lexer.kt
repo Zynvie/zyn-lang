@@ -16,7 +16,15 @@ class Lexer(
     firstLine: Int = 1,
     firstCol: Int = 1, // lets string interpolations report positions in the enclosing file
     private val file: String = "",
+    /**
+     * Keep going after errors (for editors): each error is added to [errors], the bad part is skipped (an
+     * unfinished string or character still becomes a token), and the rest of the file is still read.
+     */
+    private val tolerant: Boolean = false,
 ) {
+    /** The errors found, when [tolerant]. */
+    val errors = mutableListOf<ZynError>()
+
     private fun at(line: Int, col: Int) = Pos(line, col, file)
 
     private val tokens = mutableListOf<Token>()
@@ -27,12 +35,36 @@ class Lexer(
     private var startPos = at(1, 1)
     /** Open brackets. Newlines are ignored when the innermost one is ( or [. */
     private val brackets = ArrayDeque<Char>()
+    /** The indentation of the line each open bracket is on. */
+    private val bracketIndents = ArrayDeque<Int>()
+
+    private fun open(bracket: Char) {
+        brackets.addLast(bracket)
+        var i = maxOf(lineStart, 0)
+        while (i < source.length && (source[i] == ' ' || source[i] == '\t')) i++
+        bracketIndents.addLast(i - maxOf(lineStart, 0))
+    }
 
     fun tokenize(): List<Token> {
         while (!atEnd()) {
             start = current
             startPos = at(line, current - lineStart + 1)
-            scanToken()
+            if (!tolerant) {
+                scanToken()
+                continue
+            }
+            try {
+                scanToken()
+            } catch (e: ZynError) {
+                errors += e
+                // A bad character is just skipped. An unfinished string or character skips the rest of the
+                // line, and still counts as one, so the code around it keeps its shape.
+                val quote = source[start]
+                if (quote == '"' || quote == '\'') {
+                    while (!atEnd() && peek() != '\n') advance()
+                    add(if (quote == '"') STRING else CHAR, if (quote == '"') emptyList<StringPart>() else ' ')
+                }
+            }
         }
         startPos = at(line, current - lineStart + 1)
         if (tokens.isNotEmpty() && tokens.last().type != NEWLINE) {
@@ -46,12 +78,12 @@ class Lexer(
         when (val c = advance()) {
             ' ', '\t', '\r' -> {}
             '\n' -> newline()
-            '(' -> { brackets.addLast('('); add(LPAREN) }
-            ')' -> { brackets.removeLastOrNull(); add(RPAREN) }
-            '[' -> { brackets.addLast('['); add(LBRACKET) }
-            ']' -> { brackets.removeLastOrNull(); add(RBRACKET) }
-            '{' -> { brackets.addLast('{'); add(LBRACE) }
-            '}' -> { brackets.removeLastOrNull(); add(RBRACE) }
+            '(' -> { open('('); add(LPAREN) }
+            ')' -> { close('('); add(RPAREN) }
+            '[' -> { open('['); add(LBRACKET) }
+            ']' -> { close('['); add(RBRACKET) }
+            '{' -> { open('{'); add(LBRACE) }
+            '}' -> { close('{'); add(RBRACE) }
             ',' -> add(COMMA)
             ':' -> add(COLON)
             '@' -> add(AT)
@@ -95,6 +127,18 @@ class Lexer(
         }
     }
 
+    /**
+     * Closes the innermost [open] bracket, and any unclosed ones inside it: in `foo(a, }` the `}` also ends
+     * the `(`, so an unfinished call doesn't swallow the line breaks of the rest of the file.
+     */
+    private fun close(open: Char) {
+        if (open !in brackets) return
+        while (brackets.isNotEmpty()) {
+            bracketIndents.removeLastOrNull()
+            if (brackets.removeLast() == open) break
+        }
+    }
+
     // ---- Newlines --------------------------------------------------------
 
     private val continuesOnNextLine = setOf(
@@ -107,13 +151,63 @@ class Lexer(
 
     private fun newline() {
         val pos = startPos
+        val endedLineIndent = indentAt(maxOf(lineStart, 0))
         line++
         lineStart = current
-        if (brackets.lastOrNull() == '(' || brackets.lastOrNull() == '[') return
+        if (brackets.lastOrNull() == '(' || brackets.lastOrNull() == '[') {
+            if (!tolerant || !abandonedBracket()) return
+            // Unfinished code like `foo(a,` followed by the next statement: the ( ends at the line break
+            while (brackets.lastOrNull() == '(' || brackets.lastOrNull() == '[') {
+                brackets.removeLast()
+                bracketIndents.removeLastOrNull()
+            }
+        }
         val last = tokens.lastOrNull() ?: return
-        if (last.type == NEWLINE || last.type in continuesOnNextLine) return
+        if (last.type == NEWLINE) return
+        if (last.type in continuesOnNextLine) {
+            // In tolerant mode, `let a = user.` followed by the next statement is unfinished code, not one
+            // expression over two lines: a line only continues on a next line that's indented deeper.
+            if (!tolerant || indentAt(nextLineStart()) > endedLineIndent) return
+        }
         if (nextLineContinues()) return
         tokens += Token(NEWLINE, "\n", null, pos)
+    }
+
+    /** How far the line starting at [from] is indented. */
+    private fun indentAt(from: Int): Int {
+        var i = from
+        while (i < source.length && (source[i] == ' ' || source[i] == '\t')) i++
+        return i - from
+    }
+
+    /** Where the next non-blank line starts (the end of the source if there's none). */
+    private fun nextLineStart(): Int {
+        var lineBegin = current
+        var i = current
+        while (i < source.length) {
+            when (source[i]) {
+                ' ', '\t', '\r' -> i++
+                '\n' -> { i++; lineBegin = i }
+                else -> return lineBegin
+            }
+        }
+        return source.length
+    }
+
+    /**
+     * In tolerant mode: true if the innermost ( or [ looks unfinished, because the next line isn't indented deeper
+     * than the line it opened on (arguments over several lines are indented), and doesn't close it.
+     */
+    private fun abandonedBracket(): Boolean {
+        var i = current
+        while (true) {
+            var indent = 0
+            while (i < source.length && (source[i] == ' ' || source[i] == '\t')) { i++; indent++ }
+            if (i >= source.length) return true
+            if (source[i] == '\n' || source[i] == '\r') { i++; continue }
+            if (source[i] in ")]}.,|?&") return false
+            return indent <= (bracketIndents.lastOrNull() ?: 0)
+        }
     }
 
     /** True if the next non-blank line starts with an operator that continues the previous line. */
