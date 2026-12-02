@@ -67,24 +67,83 @@ fun checkCompilable(checker: Checker) {
 }
 
 object JarBuilder {
-    /** Writes a runnable jar. With [includeRuntime], the Zyn runtime goes inside, so `java -jar` works on its own. */
-    fun write(out: File, program: CompiledProgram, includeRuntime: Boolean, resources: File? = null) {
+    /**
+     * Writes a runnable jar. With [includeRuntime], the Zyn runtime goes inside, so `java -jar` works on its own.
+     * The files of [resources] go in as they are, and so do the classes and files of [libraries] (a "fat jar"):
+     * their service files (META-INF/services) are merged, and their signatures and module-info dropped, since
+     * those only fit the original jar. Where two give the same file, the first wins: the program, its resources,
+     * then the libraries in order. Returns the classes that were given more than once.
+     */
+    fun write(out: File, program: CompiledProgram, includeRuntime: Boolean, resources: File? = null, libraries: List<File> = emptyList()): List<String> {
+        val entries = LinkedHashMap<String, ByteArray>()
+        val services = LinkedHashMap<String, LinkedHashSet<String>>()
+        val duplicates = mutableListOf<String>()
+        var multiRelease = false
+        fun add(path: String, bytes: ByteArray) {
+            if (path.startsWith("META-INF/services/") && !path.endsWith("/")) {
+                bytes.toString(Charsets.UTF_8).lines().map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
+                    .forEach { services.getOrPut(path) { LinkedHashSet() } += it }
+                return
+            }
+            if (path in entries) {
+                if (path.endsWith(".class")) duplicates += path
+                return
+            }
+            entries[path] = bytes
+        }
+        if (includeRuntime) runtimeClasses().forEach { (path, bytes) -> add(path, bytes) }
+        program.classes.forEach { (name, bytes) -> add("$name.class", bytes) }
+        // Files in resources/ (config files, plugin.yml, images, ...) go into the jar as they are
+        resources?.takeIf { it.isDirectory }?.walkTopDown()?.filter { it.isFile }?.sortedBy { it.path }
+            ?.forEach { add(it.relativeTo(resources).invariantSeparatorsPath, it.readBytes()) }
+        for (lib in libraries) {
+            if (lib.isDirectory) {
+                lib.walkTopDown().filter { it.isFile }.sortedBy { it.path }.forEach {
+                    val path = it.relativeTo(lib).invariantSeparatorsPath
+                    if (!isLibraryOnly(path)) add(path, it.readBytes())
+                }
+                continue
+            }
+            JarFile(lib).use { jar ->
+                if (jar.manifest?.mainAttributes?.getValue("Multi-Release").equals("true", ignoreCase = true)) multiRelease = true
+                for (e in jar.entries()) {
+                    if (e.isDirectory || isLibraryOnly(e.name)) continue
+                    add(e.name, jar.getInputStream(e).readBytes())
+                }
+            }
+        }
+        for ((path, lines) in services) entries[path] = (lines.joinToString("\n") + "\n").toByteArray()
+
         val manifest = Manifest()
         manifest.mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
         manifest.mainAttributes[Attributes.Name.MAIN_CLASS] = program.mainClass.replace('/', '.')
         manifest.mainAttributes[Attributes.Name("Created-By")] = "Zyn $ZYN_VERSION"
+        if (multiRelease) manifest.mainAttributes[Attributes.Name.MULTI_RELEASE] = "true"
+        out.absoluteFile.parentFile.mkdirs()
         JarOutputStream(out.outputStream(), manifest).use { jar ->
-            val classes = if (includeRuntime) runtimeClasses() + program.classes.mapKeys { "${it.key}.class" }
-                else program.classes.mapKeys { "${it.key}.class" }
-            // Files in resources/ (config files, plugin.yml, images, ...) go into the jar as they are
-            val extra = resources?.takeIf { it.isDirectory }?.walkTopDown()?.filter { it.isFile }
-                ?.associate { it.relativeTo(resources).invariantSeparatorsPath to it.readBytes() } ?: emptyMap()
-            for ((path, bytes) in (extra + classes).toSortedMap()) {
+            val written = mutableSetOf<String>()
+            for ((path, bytes) in entries.toSortedMap()) {
+                // Folders first, as jar tools expect
+                val parts = path.split('/')
+                for (n in 1 until parts.size) {
+                    val dir = parts.take(n).joinToString("/") + "/"
+                    if (written.add(dir)) { jar.putNextEntry(JarEntry(dir)); jar.closeEntry() }
+                }
                 jar.putNextEntry(JarEntry(path))
                 jar.write(bytes)
                 jar.closeEntry()
             }
         }
+        return duplicates
+    }
+
+    /** Files of a library jar that only make sense in that jar. */
+    private fun isLibraryOnly(path: String): Boolean {
+        val upper = path.uppercase()
+        return upper == "META-INF/MANIFEST.MF" || upper == "META-INF/INDEX.LIST" ||
+            (upper.startsWith("META-INF/") && upper.count { it == '/' } == 1 &&
+                (upper.endsWith(".SF") || upper.endsWith(".RSA") || upper.endsWith(".DSA") || upper.endsWith(".EC"))) ||
+            path == "module-info.class" || (path.startsWith("META-INF/versions/") && path.endsWith("/module-info.class"))
     }
 
     /** The compiled runtime classes (zyn/runtime/...), read from wherever Zyn itself was loaded from. */
@@ -141,8 +200,8 @@ fun runCompiled(
         return 65
     }
     // The program's classes, over the classpath's Java classes, over Zyn's runtime
-    val parent = if (loader.classpath.isEmpty()) Zyn::class.java.classLoader
-        else java.net.URLClassLoader(loader.classpath.map { it.toURI().toURL() }.toTypedArray(), Zyn::class.java.classLoader)
+    val parent = if (loader.runtimeClasspath.isEmpty()) Zyn::class.java.classLoader
+        else java.net.URLClassLoader(loader.runtimeClasspath.map { it.toURI().toURL() }.toTypedArray(), Zyn::class.java.classLoader)
     val classLoader = BytesClassLoader(result.program.classes, parent)
     val main = classLoader.loadClass(result.program.mainClass.replace('/', '.'))
     val previous = zyn.runtime.Zyn.output

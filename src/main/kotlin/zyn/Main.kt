@@ -108,6 +108,13 @@ Usage:
   zyn run <file.zyn> [args...]   Run a Zyn program; what comes after the file goes to the program
   zyn <file.zyn> [args...]       Same as 'zyn run'
   zyn test <file.zyn>    Run the program's test blocks
+  zyn init [name]        Make a project: a build.zyn (with its dependencies) and src/main.zyn
+  In a project (a folder with a build.zyn, or below one), leave out the file:
+      zyn run [args...]      Run the project's main file
+      zyn test               Run the tests of every file in the project
+      zyn build              Build the project's jar into build/
+      zyn deps               Show the project's dependencies (--update: resolve them again)
+      --offline              (run, test, build, deps) Don't download anything
       --jvm                  (run and test) Compile to JVM bytecode first, instead of interpreting
       --native               (run and test) Compile to a native executable first (needs Zig)
   zyn repl               Type Zyn code and see results right away
@@ -120,7 +127,7 @@ Usage:
       --target <system>      With --native: build for linux, windows, macos, linux-arm or macos-arm
   zyn --version          Show the version
 
-Imports are looked up next to the file you run: 'import utils.text' loads utils/text.zyn, and
+Outside a project, imports are looked up next to the file you run: 'import utils.text' loads utils/text.zyn, and
 'import java.util.UUID' (when there's no such file) imports a Java class. A resources/ folder next to
 the program goes into the jar as it is."""
 
@@ -128,19 +135,26 @@ fun main(args: Array<String>) {
     // Always print UTF-8, whatever the system's default encoding is
     System.setOut(PrintStream(FileOutputStream(FileDescriptor.out), true, Charsets.UTF_8))
     System.setErr(PrintStream(FileOutputStream(FileDescriptor.err), true, Charsets.UTF_8))
-    val code = when {
-        args.isEmpty() || args[0] in setOf("-h", "--help", "help") -> { println(USAGE); 0 }
-        args[0] in setOf("-v", "--version") -> { println("zyn $ZYN_VERSION"); 0 }
-        args[0] == "run" && args.size >= 2 -> runFile(args.drop(1), Mode.RUN)
-        args[0] == "test" && args.size >= 2 -> runFile(args.drop(1), Mode.TEST)
-        args[0] == "repl" && args.size == 1 -> runRepl()
-        args[0] == "lsp" && args.size == 1 -> runLsp()
-        args[0] == "build" && args.size >= 2 -> build(args.drop(1))
-        args[0].endsWith(".zyn") -> runFile(args.toList(), Mode.RUN)
-        else -> { System.err.println(USAGE); 64 }
-    }
+    val code = runCli(args.toList())
     System.out.flush()
     exitProcess(code)
+}
+
+/** Runs a zyn command and returns its exit code. */
+fun runCli(args: List<String>): Int {
+    return when {
+        args.isEmpty() || args[0] in setOf("-h", "--help", "help") -> { println(USAGE); 0 }
+        args[0] in setOf("-v", "--version") -> { println("zyn $ZYN_VERSION"); 0 }
+        args[0] == "run" -> runFile(args.drop(1), Mode.RUN)
+        args[0] == "test" -> runFile(args.drop(1), Mode.TEST)
+        args[0] == "init" -> initProject(args.drop(1))
+        args[0] == "deps" -> showDependencies(args.drop(1))
+        args[0] == "repl" && args.size == 1 -> runRepl()
+        args[0] == "lsp" && args.size == 1 -> runLsp()
+        args[0] == "build" -> build(args.drop(1))
+        args[0].endsWith(".zyn") -> runFile(args, Mode.RUN)
+        else -> { System.err.println(USAGE); 64 }
+    }
 }
 
 private fun build(args: List<String>): Int {
@@ -150,28 +164,37 @@ private fun build(args: List<String>): Int {
     var native = false
     var target: String? = null
     var classpath = emptyList<File>()
+    var offline = false
     var i = 0
     while (i < args.size) {
         when (val a = args[i]) {
             "-o" -> output = args.getOrNull(++i) ?: return usageError("-o needs a file name")
             "--classpath", "-cp" -> classpath = parseClasspath(args.getOrNull(++i) ?: return usageError("$a needs jars or folders")) ?: return 66
             "--no-runtime" -> includeRuntime = false
+            "--offline" -> offline = true
             "--native" -> native = true
             "--target" -> target = args.getOrNull(++i) ?: return usageError("--target needs a system, like windows")
             else -> if (input == null && a.endsWith(".zyn")) input = a else return usageError("Unexpected '$a'")
         }
         i++
     }
-    val path = input ?: return usageError("Name the .zyn file to build")
-    val file = File(path)
+    if (target != null && !native) return usageError("--target only works with --native")
+    val ws = try { Workspace.at(input?.let { File(it) } ?: currentDir, offline) } catch (e: CliExit) { return e.code }
+    val project = ws.project
+    val file = if (input != null) File(input) else project?.mainFile ?: return noProject("build")
     if (!file.isFile) {
-        System.err.println("Error: file not found: $path")
+        System.err.println("Error: file not found: ${ws.display(file)}")
         return 66
     }
-    if (target != null && !native) return usageError("--target only works with --native")
     val source = file.readText(Charsets.UTF_8)
-    val loader = ModuleLoader(file.absoluteFile.parentFile, classpath = classpath)
-    if (native) return buildNative(file, source, loader, output, target)
+    val loader = ws.loader(file, classpath)
+    // A project's main builds to build/<name>-<version>.jar; another file of a project to build/<file>.jar
+    val outputBase = when {
+        project == null -> File(file.absoluteFile.parentFile, file.nameWithoutExtension).path
+        input == null -> File(project.outputDir, if (native) project.name else "${project.name}-${project.version}").path
+        else -> File(project.outputDir, file.nameWithoutExtension).path
+    }
+    if (native) return buildNative(file, source, loader, output, target, outputBase)
     val result = try {
         compileSource(source, file.name, loader)
     } catch (e: ZynError) {
@@ -184,19 +207,27 @@ private fun build(args: List<String>): Int {
         System.err.println(result.typeErrors.take(10).joinToString("\n\n") { formatError(it, sources, file.name) })
         return 65
     }
-    val jar = File(output ?: File(file.absoluteFile.parentFile, file.nameWithoutExtension + ".jar").path)
-    JarBuilder.write(jar, program, includeRuntime, File(file.absoluteFile.parentFile, "resources"))
-    println("Built ${jar.path}")
-    if (classpath.isEmpty()) {
-        println("Run it with: java -jar ${jar.path}")
-    } else {
-        // The libraries aren't copied into the jar (a plugin's server provides them, for example)
-        println("The Java libraries it uses aren't inside it. Run it with: java -cp ${jar.path}${File.pathSeparator}<the same classpath> ${program.mainClass.replace('/', '.')}")
+    val jar = File(output ?: "$outputBase.jar")
+    // A project's implementation libraries go inside the jar; --classpath and compileOnly ones don't
+    val bundled = ws.classpaths?.bundle.orEmpty()
+    val duplicates = JarBuilder.write(jar, program, includeRuntime, project?.resourcesDir ?: File(file.absoluteFile.parentFile, "resources"), bundled)
+    if (duplicates.isNotEmpty()) {
+        System.err.println("Warning: ${duplicates.size} classes are in more than one library; the jar has the first library's: " +
+            duplicates.take(3).joinToString { it.removeSuffix(".class").replace('/', '.') } + if (duplicates.size > 3) ", ..." else "")
+    }
+    println("Built ${ws.display(jar)}" + if (bundled.isNotEmpty()) " (with ${bundled.size} ${if (bundled.size == 1) "library" else "libraries"} inside)" else "")
+    val outside = loader.classpath.filter { it !in bundled }
+    when {
+        outside.isEmpty() -> println("Run it with: java -jar ${ws.display(jar)}")
+        project != null && classpath.isEmpty() ->
+            // compileOnly libraries: whatever runs the jar provides them (a plugin's server, for example)
+            println("Its compileOnly libraries aren't inside it: whatever runs it must provide them.")
+        else -> println("The --classpath libraries aren't inside it. Run it with: java -cp ${ws.display(jar)}${File.pathSeparator}<the same classpath> ${program.mainClass.replace('/', '.')}")
     }
     return 0
 }
 
-private fun buildNative(file: File, source: String, loader: ModuleLoader, output: String?, target: String?): Int {
+private fun buildNative(file: File, source: String, loader: ModuleLoader, output: String?, target: String?, outputBase: String): Int {
     val sources = { mapOf(file.name to source) + loader.sources }
     val (c, result) = try {
         compileToC(source, file.name, loader)
@@ -209,8 +240,8 @@ private fun buildNative(file: File, source: String, loader: ModuleLoader, output
         System.err.println(result.typeErrors.take(10).joinToString("\n\n") { formatError(it, sources(), file.name) })
         return 65
     }
-    val defaultName = file.nameWithoutExtension + if (NativeBuild.isWindows(target)) ".exe" else ""
-    val exe = File(output ?: File(file.absoluteFile.parentFile, defaultName).path).absoluteFile
+    val exe = File(output ?: (outputBase + if (NativeBuild.isWindows(target)) ".exe" else "")).absoluteFile
+    exe.parentFile.mkdirs()
     val buildDir = File(System.getProperty("java.io.tmpdir"), "zyn-build-${file.nameWithoutExtension}-${ProcessHandle.current().pid()}")
     try {
         NativeBuild.compile(c, buildDir, exe, target)?.let { problem ->
@@ -244,37 +275,73 @@ private fun runFile(args: List<String>, mode: Mode): Int {
     var backend = "interpreter"
     var classpath = emptyList<File>()
     var programArgs = emptyList<String>()
+    var offline = false
     var i = 0
     while (i < args.size) {
         val a = args[i]
         when {
             a == "--jvm" || a == "--native" -> backend = a.removePrefix("--")
+            a == "--offline" -> offline = true
             a == "--classpath" || a == "-cp" -> classpath = parseClasspath(args.getOrNull(++i) ?: return usageError("$a needs jars or folders")) ?: return 66
+            a == "--" -> {
+                // zyn run -- --verbose: in a project, arguments for the program that look like options
+                programArgs = args.drop(i + 1)
+                break
+            }
             a.endsWith(".zyn") -> {
                 // Everything after the file is the program's: zyn run app.zyn --verbose input.txt
                 path = a
                 programArgs = args.drop(i + 1)
                 break
             }
-            else -> return usageError("Unexpected '$a' (options for zyn go before the .zyn file; what comes after it goes to the program)")
+            a.startsWith("-") -> return usageError("Unknown option '$a' (options for zyn go before the .zyn file; what comes after it goes to the program)")
+            else -> {
+                // In a project: zyn run input.txt passes input.txt to the project's main
+                programArgs = args.drop(i)
+                break
+            }
         }
         i++
     }
-    val file = File(path ?: return usageError("Name the .zyn file to ${if (mode == Mode.TEST) "test" else "run"}"))
+    val ws = try { Workspace.at(path?.let { File(it) } ?: currentDir, offline) } catch (e: CliExit) { return e.code }
+    val project = ws.project
+    if (path == null && project == null) {
+        if (programArgs.isNotEmpty()) return usageError("Unexpected '${programArgs.first()}': name the .zyn file to ${if (mode == Mode.TEST) "test" else "run"}")
+        return noProject(if (mode == Mode.TEST) "test" else "run")
+    }
+    if (path == null && mode == Mode.TEST) {
+        if (programArgs.isNotEmpty()) return usageError("zyn test takes no arguments for the program")
+        return testProject(ws, classpath) { file, source, loader, output ->
+            runOne(file, source, loader, backend, mode, programArgs, output)
+        }
+    }
+    val file = if (path != null) File(path) else project!!.mainFile
     if (!file.isFile) {
-        System.err.println("Error: file not found: $path")
+        System.err.println("Error: file not found: ${ws.display(file)}" + if (path == null) " (the project's main, set in build.zyn)" else "")
         return 66
     }
-    val loader = ModuleLoader(file.absoluteFile.parentFile, classpath = classpath)
+    val loader = ws.loader(file, classpath, test = mode == Mode.TEST)
     val source = file.readText(Charsets.UTF_8)
+    return runOne(file, source, loader, backend, mode, programArgs) { print(it); System.out.flush() }
+}
+
+/** "zyn build" outside a project, without a file. */
+private fun noProject(command: String): Int {
+    System.err.println("Error: there's no build.zyn here or in the folders above, so there's no project to $command.\n" +
+        "Name a file (zyn $command app.zyn), or make a project with: zyn init")
+    return 64
+}
+
+/** Runs or tests one file with [backend] (interpreter, jvm or native). */
+private fun runOne(file: File, source: String, loader: ModuleLoader, backend: String, mode: Mode, programArgs: List<String>, print: (String) -> Unit): Int {
     // Compiled programs know only the line of an error: show that line of code, like the interpreter does
     val sources = { mapOf(file.name to source) + loader.sources }
-    val out: (String) -> Unit = { print(withCodeLines(it, sources())); System.out.flush() }
+    val out: (String) -> Unit = { print(withCodeLines(it, sources())) }
     val err: (String) -> Unit = { System.err.println(withCodeLines(it, sources()).trimEnd('\n')) }
     return when (backend) {
         "jvm" -> runCompiled(source, file.name, out, err, loader, mode, programArgs)
         "native" -> runNative(source, file.name, out, err, loader, mode, programArgs = programArgs)
-        else -> Zyn.run(source, file.name, mode = mode, loader = loader, args = programArgs)
+        else -> Zyn.run(source, file.name, output = print, mode = mode, loader = loader, args = programArgs)
     }
 }
 

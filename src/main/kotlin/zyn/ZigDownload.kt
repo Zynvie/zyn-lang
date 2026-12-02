@@ -50,7 +50,7 @@ object ZigDownload {
     }
 
     /** Where Zyn keeps its own Zig. */
-    fun home(): File = File(System.getenv("ZYN_HOME")?.takeIf { it.isNotBlank() } ?: File(System.getProperty("user.home"), ".zyn").path, "zig/$VERSION")
+    fun home(): File = File(zynHome(), "zig/$VERSION")
 
     /** The Zig executable in [dir], if it's been downloaded there. */
     fun installed(dir: File = home()): File? = File(dir, "ziglang/" + if (isWindows) "zig.exe" else "zig").takeIf { it.isFile }
@@ -113,3 +113,10 @@ object ZigDownload {
         return installed(dir)!!
     }
 }
+
+/** Where Zyn keeps what it downloads: ~/.zyn, or $ZYN_HOME (or the zyn.home system property, for tests). */
+fun zynHome(): File = File(
+    System.getProperty("zyn.home")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("ZYN_HOME")?.takeIf { it.isNotBlank() }
+        ?: File(System.getProperty("user.home"), ".zyn").path,
+)
