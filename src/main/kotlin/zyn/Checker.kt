@@ -221,6 +221,79 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     /** The built-in functions called without a receiver (println, sqrt, listOf, ...), for completion. */
     fun builtinFunctions(): List<Sig> = builtins.symbols.values.filterIsInstance<BuiltinSym>().flatMap { it.sigs }.filter { it.receiver == null }
 
+    /**
+     * A member offered by completion: a property with its [type], or a method with its signatures ([sigs] for
+     * Zyn and built-in ones, [java] for Java's).
+     */
+    class MemberInfo(val name: String, val type: Type?, val sigs: List<Sig> = emptyList(), val java: List<java.lang.reflect.Method> = emptyList()) {
+        val isProperty get() = type != null
+    }
+
+    /** Everything that can follow `value.` for a value of type [t]: properties (Java getters as well) and methods. */
+    fun memberDetails(t: Type): List<MemberInfo> {
+        val n = norm(nonNull(t)) as? SimpleType ?: return emptyList()
+        val names = LinkedHashSet(memberNames(n))
+        // Java getters read like properties: getServer() is also `server`, isOp() is `isOp`
+        if (JavaInterop.isJava(n) || javaSupers(n).isNotEmpty()) {
+            for (js in javaSupers(n)) {
+                val c = loader.java.find(js.name) ?: continue
+                for (m in JavaInterop.reflect(c) { c.methods.toList() }) {
+                    if (m.parameterCount != 0 || java.lang.reflect.Modifier.isStatic(m.modifiers) || m.returnType == Void.TYPE) continue
+                    val prop = when {
+                        m.name.length > 3 && m.name.startsWith("get") && m.name[3].isUpperCase() -> m.name.substring(3).replaceFirstChar { it.lowercaseChar() }
+                        m.name.length > 2 && m.name.startsWith("is") && m.name[2].isUpperCase() && m.returnType == Boolean::class.javaPrimitiveType -> m.name
+                        else -> null
+                    }
+                    if (prop != null && prop != "class") names += prop
+                }
+            }
+        }
+        val noise = setOf("wait", "notify", "notifyAll", "getClass")
+        return names.filter { it !in noise && !it.contains('$') }.map { name ->
+            val property = quietProperty(n, name)
+            if (property != null) return@map MemberInfo(name, property)
+            val sigs = mutableListOf<Sig>()
+            findMethod(n, name)?.first?.let { sigs += sigOf(it.sym) }
+            methods[name]?.filter { receiverFits(n, it.receiver!!, it) }?.let { sigs += it }
+            var s: Scope? = scope
+            while (s != null) {
+                (s.symbols[name] as? ExtensionSym)?.functions?.map { sigOf(it) }?.filter { sig -> sig.receiver?.let { receiverFits(n, it, sig) } == true }?.let { sigs += it }
+                s = s.parent
+            }
+            (scope.lookupType(n.name) as? DataInfo)?.let { d ->
+                if (name == "copy") sigs += Sig("copy", emptyList(), null, d.fields.map { SigParam(it.first, it.second, true) }, n, SigKind.METHOD)
+            }
+            MemberInfo(name, null, sigs, javaMethods(n, name))
+        }
+    }
+
+    /**
+     * What can follow `Name.` when Name is an enum (its variants), a module (its declarations) or a Java class
+     * (its static members). Null when [name] is none of these.
+     */
+    fun staticMembers(name: String): List<MemberInfo>? = when (val sym = scope.lookup(name)) {
+        is EnumTypeSym -> sym.info.variants.map { v ->
+            if (v.fields == null) MemberInfo(v.name, v.enum.type()) else MemberInfo(v.name, null, listOf(variantSig(v)))
+        } + MemberInfo("entries", Types.list(sym.info.type()))
+        is ModuleSym -> sym.scope.symbols.mapNotNull { (n, s) ->
+            when (s) {
+                is VarSym -> MemberInfo(n, s.type)
+                is FnSym -> MemberInfo(n, null, listOf(sigOf(s)))
+                is ConstructorSym -> MemberInfo(n, null, listOf(s.sig))
+                is ExtensionSym, is BuiltinSym -> null
+                else -> null
+            }
+        }
+        is JavaClassSym -> {
+            val c = sym.c
+            val fields = JavaInterop.reflect(c) { c.fields.filter { java.lang.reflect.Modifier.isStatic(it.modifiers) } }
+                .map { MemberInfo(it.name, JavaInterop.type(it.genericType, emptyMap())) }
+            val ms = JavaInterop.reflect(c) { c.methods.filter { java.lang.reflect.Modifier.isStatic(it.modifiers) } }
+            fields + ms.groupBy { it.name }.map { (n, list) -> MemberInfo(n, null, java = list) }
+        }
+        else -> null
+    }
+
     // ---- For the compilers: Java ----
 
     /** True if the program uses Java classes (then it needs the JVM). */

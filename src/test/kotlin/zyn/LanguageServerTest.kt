@@ -181,6 +181,51 @@ class LanguageServerTest {
         assertTrue(listOf("greet", "ada", "Counter", "User", "match", "println", "sqrt").all { it in names }, names.toString())
     }
 
+    /** Completion labels at the `|` in [text] (which is opened without the `|`). */
+    @Suppress("UNCHECKED_CAST")
+    private fun complete(text: String): List<String> {
+        val lines = text.trimIndent().lines()
+        val line = lines.indexOfFirst { '|' in it }
+        val col = lines[line].indexOf('|')
+        open(lines.joinToString("\n").replace("|", ""))
+        return (request("textDocument/completion", at(line, col)) as List<Map<String, Any?>>).map { it["label"] as String }
+    }
+
+    private fun assertOffers(labels: List<String>, vararg expected: String) =
+        assertTrue(expected.all { it in labels }, "Expected ${expected.toList()} in $labels")
+
+    @Test
+    fun `completion after any expression`() {
+        val user = "data User(name: String, age: Int)\n"
+        // A chain of calls
+        assertOffers(complete(user + "fn f(users: List<User>) {\n    users.first().|\n}"), "name", "age", "copy")
+        // it, in a lambda
+        assertOffers(complete(user + "let names = [User(\"a\", 1)].map { it.| }"), "name", "age")
+        // a literal, and what's typed so far doesn't matter (the editor filters)
+        assertOffers(complete("let n = \"text\".up|"), "uppercase", "length", "split")
+        // while the rest of the file has errors
+        assertOffers(complete(user + "let u = User(\"a\", 1)\nlet x = u.|\nlet broken = (\nfn g( {"), "name", "age")
+        // inside a string's {interpolation}
+        assertOffers(complete(user + "let u = User(\"a\", 1)\nprintln(\"Hi {u.|}\")"), "name")
+        // this, in a class
+        assertOffers(complete("class Counter(var count: Int) {\n    fn bump() {\n        this.|\n    }\n}"), "count", "bump")
+        // an expression in parentheses, and a nullable one with ?.
+        assertOffers(complete("fn f(s: String?) {\n    println(s?.|)\n}"), "length", "uppercase")
+    }
+
+    @Test
+    fun `completion of enums, modules and Java`() {
+        assertOffers(complete("enum Color { Red, Green }\nlet c = Color.|"), "Red", "Green", "entries")
+        File(dir, "geometry.zyn").writeText("fn distance(a: Int, b: Int): Int = b - a\nlet origin = 0\n")
+        assertOffers(complete("import geometry\nprintln(geometry.|)"), "distance", "origin")
+        assertOffers(complete("import java.lang.Math\nprintln(Math.|)"), "max", "abs", "PI")
+        // Java objects: methods, and getters as properties (getYear() is year)
+        val date = complete("import java.time.LocalDate\nlet d = LocalDate.of(2026, 1, 1).|")
+        assertOffers(date, "plusDays", "year", "dayOfWeek", "isLeapYear", "getYear")
+        assertTrue("wait" !in date && "notify" !in date)
+        assertOffers(complete("import java.lang.StringBuilder\nlet s = StringBuilder().append(\"a\").|"), "append", "length", "reverse")
+    }
+
     @Test
     fun `an outline of the file`() {
         open(program)
