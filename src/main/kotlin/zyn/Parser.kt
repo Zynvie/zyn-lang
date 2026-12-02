@@ -8,9 +8,70 @@ import zyn.TokenType.*
  * Operator precedence, lowest to highest:
  *   |>   ||   &&   == !=   < <= > >=   ??   .. ..<   + -   * / %   unary - !   calls, .member, [index]
  */
-/** [signatures] = true parses the built-in function signatures (receivers, vararg, no bodies). */
-class Parser(private val tokens: List<Token>, private val signatures: Boolean = false) {
+/**
+ * [signatures] = true parses the built-in function signatures (receivers, vararg, no bodies).
+ *
+ * [tolerant] = true is for editors, where code is usually unfinished: syntax errors are collected in [errors]
+ * instead of stopping the parse. A statement with an error is skipped (up to the next line or the end of its
+ * block), and small gaps are filled so the code around the cursor still has a tree: a missing name after `.`
+ * becomes `x.` with an empty name, a missing expression an empty Variable, a missing `)`, `]` or `{ }` is
+ * taken as there. Empty names never mean anything, so the checker doesn't report them again.
+ */
+class Parser(private val tokens: List<Token>, private val signatures: Boolean = false, private val tolerant: Boolean = false) {
     private var current = 0
+
+    /** Syntax errors found, when [tolerant]. */
+    val errors = mutableListOf<ZynError>()
+
+    /** A mistake: stops the parse, or with [tolerant] is noted and the parse goes on. */
+    private fun problem(message: String, pos: Pos) {
+        val e = syntaxError(message, pos)
+        if (!tolerant) throw e
+        if (errors.none { it.pos == e.pos }) errors += e
+    }
+
+    /**
+     * Parses something that may fail. With [tolerant], a syntax error is noted, the parser's state is put back,
+     * the rest of the statement is skipped, and null is returned.
+     */
+    private fun <T : Any> recovering(parse: () -> T): T? {
+        if (!tolerant) return parse()
+        val start = current
+        val saved = listOf(loopDepth, blockDepth)
+        val savedFlags = listOf(inFunction, inLambda, allowTrailingLambda)
+        return try {
+            parse()
+        } catch (e: ZynError) {
+            if (errors.none { it.pos == e.pos }) errors += e
+            loopDepth = saved[0]; blockDepth = saved[1]
+            inFunction = savedFlags[0]; inLambda = savedFlags[1]; allowTrailingLambda = savedFlags[2]
+            if (current == start) advance()
+            synchronize()
+            null
+        }
+    }
+
+    /** Skips to the start of the next statement: past the next line break, or up to the `}` of this block. */
+    private fun synchronize() {
+        var depth = 0
+        while (!check(EOF)) {
+            when (peek().type) {
+                NEWLINE -> if (depth == 0) { advance(); return }
+                LBRACE, LPAREN, LBRACKET -> depth++
+                RBRACE -> { if (depth == 0) return; depth-- }
+                RPAREN, RBRACKET -> if (depth > 0) depth--
+                else -> {}
+            }
+            advance()
+        }
+    }
+
+    /** A closing `)` or `]`: with [tolerant], a missing one is noted and taken as there. */
+    private fun close(type: TokenType, message: String) {
+        if (match(type)) return
+        if (!tolerant) throw syntaxError("$message, but found ${peek().describe()}", peek().pos)
+        problem(message, previous().let { Pos(it.pos.line, it.pos.col + maxOf(it.text.length, 1), it.pos.file) })
+    }
 
     /** What kind of code we're inside, so `break` and `return` can be checked. */
     private var loopDepth = 0
@@ -29,10 +90,13 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         skipNewlines()
         while (!check(EOF)) {
             if (check(IMPORT) && statements.any { it !is ImportStmt }) {
-                throw syntaxError("Imports must come at the top of the file", peek().pos)
+                problem("Imports must come at the top of the file", peek().pos)
             }
-            statements += statement()
-            endOfStatement()
+            val stmt = recovering { statement() }
+            if (stmt != null) {
+                statements += stmt
+                recovering { endOfStatement() }
+            }
             skipNewlines()
         }
         return statements
@@ -59,7 +123,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         check(TEST) -> testDeclaration()
         check(DATA) || check(ENUM) || check(CLASS) || check(INTERFACE) || (check(OPEN) && tokens[current + 1].type == CLASS) -> {
             val keyword = advance()
-            if (blockDepth > 0) throw syntaxError("'${keyword.text}' types must be declared at the top level of a file", keyword.pos)
+            if (blockDepth > 0) problem("'${keyword.text}' types must be declared at the top level of a file", keyword.pos)
             when (keyword.type) {
                 DATA -> dataDeclaration()
                 ENUM -> enumDeclaration()
@@ -350,7 +414,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
 
     private fun importStatement(): Stmt {
         val keyword = advance()
-        if (blockDepth > 0) throw syntaxError("Imports must be at the top level of a file", keyword.pos)
+        if (blockDepth > 0) problem("Imports must be at the top level of a file", keyword.pos)
         val path = mutableListOf(consume(IDENTIFIER, "Expected a module name after 'import'").text)
         var names: MutableList<Pair<String, Pos>>? = null
         while (match(DOT)) {
@@ -372,7 +436,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
 
     private fun testDeclaration(): Stmt {
         val keyword = advance()
-        if (blockDepth > 0) throw syntaxError("Tests must be at the top level of a file", keyword.pos)
+        if (blockDepth > 0) problem("Tests must be at the top level of a file", keyword.pos)
         val nameToken = consume(STRING, "Expected the test's name as a string, like: test \"adds numbers\" { ... }")
         val name = (stringLiteral(nameToken) as? StringLit)?.value
             ?: throw syntaxError("A test's name can't contain {interpolation}", nameToken.pos)
@@ -383,9 +447,8 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
     private fun returnStatement(): Stmt {
         val keyword = previous()
         if (inLambda) {
-            throw syntaxError("'return' can't be used in a lambda. The last expression is the lambda's value", keyword.pos)
-        }
-        if (!inFunction) throw syntaxError("'return' can only be used inside a function", keyword.pos)
+            problem("'return' can't be used in a lambda. The last expression is the lambda's value", keyword.pos)
+        } else if (!inFunction) problem("'return' can only be used inside a function", keyword.pos)
         val value = if (check(NEWLINE) || check(RBRACE) || check(EOF)) null else expression()
         return ReturnStmt(value, keyword.pos)
     }
@@ -412,7 +475,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
 
     private fun breakOrContinue(): Stmt {
         val keyword = advance()
-        if (loopDepth == 0) throw syntaxError("'${keyword.text}' can only be used inside a loop", keyword.pos)
+        if (loopDepth == 0) problem("'${keyword.text}' can only be used inside a loop", keyword.pos)
         return if (keyword.type == BREAK) BreakStmt(keyword.pos) else ContinueStmt(keyword.pos)
     }
 
@@ -449,6 +512,11 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
     // ---- Blocks ----------------------------------------------------------
 
     private fun block(): Block {
+        if (tolerant && !check(LBRACE)) {
+            // `if x` with no body yet: an empty one
+            problem("Expected '{'", peek().pos)
+            return Block(emptyList(), peek().pos)
+        }
         val open = consume(LBRACE, "Expected '{'")
         return Block(statementsUntilBrace(open), open.pos)
     }
@@ -461,9 +529,15 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         blockDepth++
         skipNewlines()
         while (!check(RBRACE)) {
-            if (check(EOF)) throw syntaxError("This '{' is never closed", open.pos)
-            statements += statement()
-            if (!check(RBRACE)) endOfStatement()
+            if (check(EOF)) {
+                problem("This '{' is never closed", open.pos)
+                break
+            }
+            val stmt = recovering { statement() }
+            if (stmt != null) {
+                statements += stmt
+                if (!check(RBRACE)) recovering { endOfStatement() }
+            }
             skipNewlines()
         }
         advance()
@@ -601,14 +675,21 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
                     finishCall(expr, typeArgs)
                 }
                 check(DOT) || check(QUESTION_DOT) -> {
-                    val safe = advance().type == QUESTION_DOT
+                    val dot = advance()
+                    val safe = dot.type == QUESTION_DOT
+                    if (tolerant && !check(IDENTIFIER)) {
+                        // `user.` with nothing after it yet: a member with an empty name, right after the dot
+                        val at = Pos(dot.pos.line, dot.pos.col + dot.text.length, dot.pos.file)
+                        problem("Expected a name after '${dot.text}'", at)
+                        return Get(expr, "", at, safe)
+                    }
                     val name = consume(IDENTIFIER, "Expected a name after '${if (safe) "?." else "."}'")
                     Get(expr, name.text, name.pos, safe)
                 }
                 check(LBRACKET) -> {
                     val open = advance()
                     val index = inBrackets { expression() }
-                    consume(RBRACKET, "Expected ']' after the index")
+                    close(RBRACKET, "Expected ']' after the index")
                     Index(expr, index, open.pos)
                 }
                 // `f { ... }` calls f with a lambda
@@ -655,21 +736,22 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         if (!check(RPAREN)) {
             do {
                 if (check(RPAREN)) break // trailing comma
+                if (tolerant && (check(NEWLINE) || check(EOF) || check(RBRACE))) break // `foo(a,` unfinished: the ) is reported
                 if (check(IDENTIFIER) && tokens[current + 1].type == EQ) {
                     // A named argument: copy(age = 37)
                     val name = advance()
                     advance()
-                    if (named.any { it.first == name.text }) throw syntaxError("'${name.text}' is given twice", name.pos)
+                    if (named.any { it.first == name.text }) problem("'${name.text}' is given twice", name.pos)
                     named += name.text to expression()
                 } else {
                     if (named.isNotEmpty()) {
-                        throw syntaxError("Unnamed arguments must come before named ones", peek().pos)
+                        problem("Unnamed arguments must come before named ones", peek().pos)
                     }
                     args += expression()
                 }
             } while (match(COMMA))
         }
-        consume(RPAREN, "Expected ')' after the arguments")
+        close(RPAREN, "Expected ')' after the arguments")
         allowTrailingLambda = outerTrailing
 
         // `f(x) { ... }` passes the lambda as the last argument
@@ -754,7 +836,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
                 skipNewlines()
                 val expr = expression()
                 skipNewlines()
-                consume(RPAREN, "Expected ')'")
+                close(RPAREN, "Expected ')'")
                 allowTrailingLambda = outerTrailing
                 expr
             }
@@ -762,6 +844,11 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
                 val upcoming = notSupportedYet[token.type] ?: keywordMilestones[token.type]
                 if (upcoming != null) {
                     throw syntaxError("${token.describe()} is not supported yet (coming in $upcoming)", token.pos)
+                }
+                if (tolerant && token.type in setOf(NEWLINE, RPAREN, RBRACKET, RBRACE, COMMA, EOF)) {
+                    // `let x = ` with nothing after it yet: an empty name stands for the missing expression
+                    problem("Expected an expression, but found ${token.describe()}", token.pos)
+                    return Variable("", token.pos)
                 }
                 throw syntaxError("Expected an expression, but found ${token.describe()}", token.pos)
             }
@@ -785,7 +872,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
                 consume(COLON, "Expected ':' between the key and value, like: [\"a\": 1]")
                 entries += key to expression()
             }
-            consume(RBRACKET, "Expected ']' to close the map")
+            close(RBRACKET, "Expected ']' to close the map")
             MapLit(entries, open.pos)
         } else {
             val items = mutableListOf(first)
@@ -793,7 +880,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
                 if (check(RBRACKET)) break // trailing comma
                 items += expression()
             }
-            consume(RBRACKET, "Expected ']' to close the list")
+            close(RBRACKET, "Expected ']' to close the list")
             ListLit(items, open.pos)
         }
     }
@@ -929,7 +1016,15 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         val exprParts = parts.map { part ->
             when (part) {
                 is TextPart -> part.text
-                is CodePart -> Parser(Lexer(part.source, part.pos.line, part.pos.col, part.pos.file).tokenize()).parseInterpolation()
+                is CodePart -> if (!tolerant) {
+                    Parser(Lexer(part.source, part.pos.line, part.pos.col, part.pos.file).tokenize()).parseInterpolation()
+                } else {
+                    val lexer = Lexer(part.source, part.pos.line, part.pos.col, part.pos.file, tolerant = true)
+                    val inner = Parser(lexer.tokenize(), tolerant = true)
+                    val e = try { inner.parseInterpolation() } catch (e: ZynError) { inner.errors += e; Variable("", part.pos) }
+                    errors += lexer.errors + inner.errors
+                    e
+                }
             }
         }
         return StringTemplate(exprParts, token.pos)

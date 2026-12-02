@@ -1570,6 +1570,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     }
 
     private fun variableType(expr: Variable): Type {
+        // The parser's stand-in for a missing expression (in editors): already reported as a syntax error
+        if (expr.name.isEmpty()) return ErrorType
         val resolved = resolve(expr.name)
         if (resolved is MemberRef) {
             implicitThis[expr] = resolved.thisType
@@ -1969,6 +1971,13 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     }
 
     private fun getType(expr: Get): Type {
+        if (expr.name.isEmpty()) {
+            // `x.` with no name yet (the parser's stand-in, in editors): only the type of x matters, for completion
+            val o = expr.obj
+            val static = o is Variable && scope.lookup(o.name).let { it is EnumTypeSym || it is ModuleSym || it is JavaClassSym }
+            if (!static) checkExpr(o)
+            return ErrorType
+        }
         // Shape.Circle, Color.entries, geometry.origin
         if (expr.obj is Variable) {
             val sym = scope.lookup(expr.obj.name)
