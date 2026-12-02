@@ -159,6 +159,9 @@ internal class SourceIndex(program: List<Stmt>) {
     }
 }
 
+/** Put at the cursor for completion: an identifier no one writes, so the node under the cursor can be found. */
+private const val COMPLETION_MARKER = "zynCompletionMarker"
+
 class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
     private val docs = LinkedHashMap<String, String>()
     private val analyses = mutableMapOf<String, Analysis>()
@@ -354,8 +357,10 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
         return Analysis(uri, text, Project.BUILD_FILE, path.parentFile, tokens, null, null, diagnostics)
     }
 
-    private fun analyze(uri: String): Analysis {
-        val text = docs.getValue(uri)
+    private fun analyze(uri: String): Analysis = analyzeText(uri, docs.getValue(uri))
+
+    /** Checks [text] as the document [uri] (which may differ from what's open: completion adds a marker). */
+    private fun analyzeText(uri: String, text: String): Analysis {
         val path = fileOf(uri)
         if (path?.name == Project.BUILD_FILE) return analyzeBuildFile(uri, text, path)
         val file = path?.name ?: "untitled.zyn"
@@ -585,10 +590,11 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
         val text = docs[uri] ?: return emptyList<Any>()
         val lineText = text.lines().getOrNull(pos.line - 1) ?: ""
         val before = lineText.take((pos.col - 1).coerceIn(0, lineText.length))
-        val a = lastGood[uri]
         val items = LinkedHashMap<String, Map<String, Any?>>()
         fun item(label: String, kind: Int, detail: String? = null) {
-            if (label.isNotEmpty() && !label.startsWith("$")) items.putIfAbsent(label, mapOf("label" to label, "kind" to kind, "detail" to detail))
+            if (label.isNotEmpty() && !label.startsWith("$") && COMPLETION_MARKER !in label) {
+                items.putIfAbsent(label, mapOf("label" to label, "kind" to kind, "detail" to detail))
+            }
         }
         if (fileOf(uri)?.name == Project.BUILD_FILE) {
             // In build.zyn: what the block the cursor is in can have
@@ -603,15 +609,36 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
             return items.values.toList()
         }
 
-        // After `name.`: the members of name's type
-        val member = Regex("""([A-Za-z_][A-Za-z0-9_]*)\??\.([A-Za-z_][A-Za-z0-9_]*)?$""").find(before)
-        if (member != null) {
-            val c = a?.checker ?: return emptyList<Any>()
-            val type = typeOfName(a, member.groupValues[1], pos.line) ?: return emptyList<Any>()
-            for (name in c.membersOf(type).sorted()) item(name, if (c.propertyOf(type, name) != null) 10 else 2)
-            return items.values.toList()
-        }
+        // Check the file with a marker name at the cursor, like IntelliJ does: `user.na|` becomes `user.na<marker>`,
+        // which parses as a member access whose object the checker gives a type
+        val lines = text.lines()
+        val marked = lines.mapIndexed { i, l ->
+            if (i != pos.line - 1) l else l.take((pos.col - 1).coerceIn(0, l.length)) + COMPLETION_MARKER + l.drop((pos.col - 1).coerceIn(0, l.length))
+        }.joinToString("\n")
+        val m = analyzeText(uri, marked)
+        val c = m.checker
+        val target = m.all.firstOrNull { (it is Get && COMPLETION_MARKER in it.name) || (it is Variable && COMPLETION_MARKER in it.name) }
 
+        // After `value.`: the members of value's type; after `Color.`, `geometry.` or `Math.`: its static members
+        if (target is Get && c != null) {
+            val obj = target.obj
+            val members = c.exprTypes[obj]?.let { c.memberDetails(it) }
+                ?: (obj as? Variable)?.let { c.staticMembers(it.name) }
+                ?: emptyList()
+            for (mem in members) {
+                when {
+                    mem.isProperty -> item(mem.name, if (mem.name[0].isUpperCase()) 20 else 10, show(mem.type!!))
+                    mem.sigs.isNotEmpty() -> item(mem.name, 2, signature(mem.name, mem.sigs.first()) + overloads(mem.sigs.size + mem.java.size))
+                    mem.java.isNotEmpty() -> item(mem.name, 2, javaSignature(mem.java.first()) + overloads(mem.java.size))
+                    else -> item(mem.name, 2)
+                }
+            }
+            return items.values.sortedBy { it["label"] as String }
+        }
+        // `name.` on a line the marker didn't make sense of: nothing, rather than every name in the file
+        if (Regex("""\.\s*[A-Za-z_0-9]*$""").containsMatchIn(before)) return emptyList<Any>()
+
+        val a = m.takeIf { it.checker != null } ?: lastGood[uri]
         for (k in keywords) item(k, 14)
         if (a != null) {
             for (node in a.all) {
@@ -636,6 +663,8 @@ class LanguageServer(private val send: (Map<String, Any?>) -> Unit) {
         item("print", 3)
         return items.values.toList()
     }
+
+    private fun overloads(n: Int) = if (n > 1) "  (+${n - 1} overload${if (n > 2) "s" else ""})" else ""
 
     /** The type of a variable called [name] near [line], from the last time the file checked without errors. */
     private fun typeOfName(a: Analysis, name: String, line: Int): Type? {
