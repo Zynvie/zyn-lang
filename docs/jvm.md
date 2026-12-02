@@ -1,0 +1,63 @@
+# The JVM
+
+`zyn build` compiles a program to JVM bytecode, in a jar that runs anywhere Java 17 or newer does. Compiled programs are much faster than interpreted ones, about as fast as the same program in Java or Kotlin, and they can use any [Java library](java-interop.md).
+
+## Building a jar
+
+```bash
+zyn build app.zyn
+java -jar app.jar
+```
+
+The jar has Zyn's small runtime inside (plain Java, no Kotlin), so it needs nothing else. Arguments work as usual: `java -jar app.jar one two`.
+
+| Option | What it does |
+|---|---|
+| `-o out/tool.jar` | Where to write the jar |
+| `--no-runtime` | Leave the runtime out (when something else puts it on the classpath) |
+| `--classpath libs/*` | Compile against Java libraries. They aren't copied into the jar |
+
+To compile and run in one step, without keeping a jar: `zyn run --jvm app.zyn`. `zyn test --jvm app.zyn` runs the tests compiled.
+
+## Resources
+
+Files in a `resources/` folder next to the program are copied into the jar as they are, keeping their folders: configuration files, templates, images, or a plugin's `plugin.yml`.
+
+```text
+app.zyn
+resources/
+├── config.yml        → config.yml in the jar
+└── images/logo.png   → images/logo.png in the jar
+```
+
+## How fast
+
+Running `fib(27)` and a 3-million-step loop:
+
+| Way of running | Time |
+|---|---|
+| `zyn run` (interpreter) | 1.37 s |
+| `zyn build`, then `java -jar` | 0.08 s |
+| The same program in Java | 0.06 s |
+| `zyn build --native` | 0.01 s |
+
+The interpreter starts at once and is best for trying things; compile anything that does real work.
+
+## How Zyn maps to the JVM
+
+Knowing this helps when Java code uses Zyn classes, as a plugin's server does.
+
+| Zyn | JVM |
+|---|---|
+| A file `app.zyn` | A class `AppZyn`; `utils/text.zyn` becomes `utils.TextZyn` |
+| Top-level functions | Static methods of the file's class |
+| Top-level `let` and `var` | Static fields, set up the first time the file is used |
+| `class Dog` in `app.zyn` | A nested class `AppZyn$Dog`, with public fields; Java sees it as `Dog` |
+| `Int`, `Float`, `Bool`, `Char` | `long`, `double`, `boolean`, `char` |
+| `String` | `java.lang.String` |
+| `List`, `Map` | `java.util.List`, `java.util.Map` |
+| Lambdas | Objects of a small class; they also become Java interfaces like `Runnable` where those are expected |
+| `data` types and enum cases | Objects of `zyn.runtime.Record` |
+| Generics | Erased to `Object`, as in Java |
+
+The bytecode targets Java 17.

@@ -1,0 +1,131 @@
+# Null safety
+
+`null` means "no value". In Zyn, a variable can only be `null` if its type says so, with a `?` at the end. The type checker makes sure such values are checked before they're used, so a program can't crash because something was unexpectedly `null`.
+
+## Nullable types
+
+`String` is always a string. `String?` is a string or `null`:
+
+```zyn
+var name: String? = "Ada"
+println(name)
+name = null
+println(name)
+```
+
+A `null` where the type doesn't allow it is an error, found before the program runs:
+
+```zyn error
+var name: String = "Ada"
+name = null
+```
+
+So is using a nullable value as if it were there:
+
+```zyn error
+fn nickname(name: String): String? = if name == "Robert" { "Bob" } else { null }
+
+let nick = nickname("Ada")
+println(nick.length)
+```
+
+## Checking for null
+
+After a check for `null`, Zyn knows the value is there, and the variable has the non-null type: this is called a *smart cast*.
+
+```zyn
+fn describe(nick: String?): String {
+    if nick != null {
+        return "{nick} has {nick.length} letters"   // nick is a String here
+    }
+    return "no nickname"
+}
+
+println(describe("Bob"))
+println(describe(null))
+```
+
+An early `return` works too, and so does `&&`:
+
+```zyn
+fn shout(text: String?): String {
+    if text == null { return "(silence)" }
+    return text.uppercase()      // text is a String from here on
+}
+
+fn isLong(text: String?): Bool = text != null && text.length > 5
+
+println(shout("hi"))
+println(shout(null))
+println(isLong("wonderful"))
+```
+
+> [!NOTE]
+> Smart casts work for `let` variables and parameters. A `var` could have changed since the check, so copy it into a `let` first.
+
+## Safe calls: `?.`
+
+`a?.b` gives `a.b` if `a` isn't `null`, and `null` if it is. Safe calls can be chained:
+
+```zyn
+data User(name: String, email: String?)
+
+let users = ["ada": User("Ada", "ada@example.com"), "bob": User("Bob", null)]
+
+println(users["ada"]?.email?.length)
+println(users["bob"]?.email?.length)
+println(users["eve"]?.name)
+```
+
+## Default values: `??`
+
+`a ?? b` gives `a` if it isn't `null`, and otherwise `b`. Together with `?.` it covers most cases:
+
+```zyn
+let ages = ["Ada": 36]
+println(ages["Ada"] ?? 0)
+println(ages["Bob"] ?? 0)
+
+let input: String? = null
+let size = input?.length ?? 0
+println(size)
+```
+
+The right side of `??` can also be a `panic`, for when there's no sensible default (`panic` has the type `Nothing`, which fits anywhere):
+
+```zyn
+fn initial(name: String?): Char {
+    let n = name ?? panic("a name is needed")
+    return n[0]
+}
+println(initial("Zyn"))
+```
+
+## Where nulls come from
+
+- **Map lookups**: `map[key]` is `null` when the key isn't there, so its type is `V?`.
+- **Functions that might not find something**: `find`, `firstOrNull`, `toIntOrNull`, `maxOrNull`, ...
+- **Your own functions**, when their return type ends in `?`.
+- **Java methods**: see [Java interop](java-interop.md#nullability).
+
+```zyn
+let numbers = [4, 8, 15]
+let big = numbers.find { it > 10 }
+let huge = numbers.find { it > 100 }
+println("{big} {huge}")
+println("12".toIntOrNull() ?? -1)
+```
+
+## Matching on null
+
+A `match` on a nullable value can have a `null` branch, and must cover it:
+
+```zyn
+fn describe(n: Int?): String = match n {
+    null -> "nothing"
+    0 -> "zero"
+    _ -> "the number {n}"
+}
+println(describe(null))
+println(describe(7))
+```

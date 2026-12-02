@@ -1,0 +1,156 @@
+# Data types and enums
+
+`data` types hold a few values together; enums are a value that is one of a fixed set of cases, which can each carry their own data. Together they describe most of a program's information.
+
+## Data types
+
+A `data` type is declared with its fields, and gets equality, printing and copying for free:
+
+```zyn
+data User(name: String, age: Int)
+
+let ada = User("Ada", 36)
+println(ada)
+println(ada.name)
+println(ada == User("Ada", 36))
+```
+
+Data values never change. `copy` makes a new one with some fields changed, by name:
+
+```zyn
+data User(name: String, age: Int)
+
+let ada = User("Ada", 36)
+let older = ada.copy(age = 37)
+println(older)
+println(ada)
+```
+
+### Named arguments and defaults
+
+Fields can have default values, and values can be given by name:
+
+```zyn
+data Config(host: String = "localhost", port: Int = 8080, debug: Bool = false)
+
+println(Config())
+println(Config(port = 3000))
+println(Config("example.com", debug = true))
+```
+
+### Methods for data types
+
+Data types have no body. Functions for them are [extension functions](functions.md#extension-functions):
+
+```zyn
+data Point(x: Float, y: Float)
+
+fn Point.distanceTo(other: Point): Float = sqrt(pow(x - other.x, 2) + pow(y - other.y, 2))
+fn Point.plus(other: Point): Point = Point(x + other.x, y + other.y)
+
+let a = Point(0.0, 0.0)
+let b = Point(3.0, 4.0)
+println(a.distanceTo(b))
+println(a.plus(b).plus(b))
+```
+
+### Generic data types
+
+```zyn
+data Pair<A, B>(first: A, second: B)
+
+let p = Pair("answer", 42)
+println(p.second + 1)
+```
+
+## Enums
+
+A simple enum lists its cases. Each case is used by its name:
+
+```zyn
+enum Color { Red, Green, Blue }
+
+let favorite = Green
+println(favorite)
+println(favorite == Color.Green)
+println(Color.entries)
+```
+
+`Color.Green` and `Green` are the same; the long form is needed only when two enums have a case with the same name.
+
+### Enums with data
+
+Each case of an enum can carry its own fields. A value of the enum is exactly one of the cases:
+
+```zyn
+enum Shape {
+    Circle(radius: Float)
+    Rect(width: Float, height: Float)
+    Empty
+}
+
+let shapes = [Circle(1.5), Rect(2.0, 3.0), Empty]
+println(shapes)
+```
+
+The fields are read with [`match`](pattern-matching.md), which makes you handle every case:
+
+```zyn
+enum Shape {
+    Circle(radius: Float)
+    Rect(width: Float, height: Float)
+    Empty
+}
+
+fn area(shape: Shape): Float = match shape {
+    Circle(r) -> PI * r * r
+    Rect(w, h) -> w * h
+    Empty -> 0.0
+}
+
+println(area(Rect(2.0, 3.0)))
+println(area(Empty))
+```
+
+This is how Zyn describes things that can be one of several kinds: messages, commands, the nodes of a syntax tree, the states of a game. Add a case, and the type checker shows every `match` that must handle it.
+
+### Generic enums
+
+Enums can have type parameters. A case that doesn't use one fits any of them:
+
+```zyn
+enum Tree<T> {
+    Leaf(value: T)
+    Node(left: Tree<T>, right: Tree<T>)
+}
+
+fn sum(tree: Tree<Int>): Int = match tree {
+    Leaf(v) -> v
+    Node(l, r) -> sum(l) + sum(r)
+}
+
+println(sum(Node(Leaf(1), Node(Leaf(2), Leaf(3)))))
+```
+
+The built-in [`Result`](errors.md) is an enum like this, written in Zyn: `enum Result<T, E> { Ok(value: T), Err(error: E) }`.
+
+### Methods for enums
+
+Like data types, enums get functions through extension functions:
+
+```zyn
+enum Direction { North, East, South, West }
+
+fn Direction.opposite(): Direction = match this {
+    North -> South
+    East -> West
+    South -> North
+    West -> East
+}
+
+println(North.opposite())
+```
+
+## Where they go
+
+`data` and `enum` types are declared at the top level of a file, and can be used before the line that declares them. They can be [imported](modules.md) from other files by name.

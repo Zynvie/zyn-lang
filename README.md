@@ -35,6 +35,19 @@ interfaces and extension functions, errors as values with `Result` and `try`, mo
 existed, now runs (with three small changes made along the way, noted in DESIGN.md).
 The interpreter is written in Kotlin.
 
+## Documentation
+
+The documentation site, in the style of the Kotlin docs, is built from the Markdown pages in [docs/](docs):
+
+```bash
+./gradlew docs          # → build/docs/index.html
+```
+
+Every example in the docs is run by Zyn while the site is built, and the output shown under it is what it
+printed; a broken example or link fails the build (and `./gradlew test`). The standard library reference is
+generated from the type checker's list of built-ins. The [Docs workflow](.github/workflows/docs.yml) publishes
+the site on GitHub Pages on every push to `main`.
+
 ## Build and run
 
 You need Java 17 or newer.
@@ -124,6 +137,8 @@ Run Zyn's own tests with `./gradlew test`. They run every test program on all th
 | `src/main/kotlin/zyn/LanguageServer.kt` | `zyn lsp`, the language server for editors |
 | `editors/vscode/` | The VS Code extension: highlighting, and the language server (see its README to install it) |
 | `editors/intellij/` | The IntelliJ plugin (highlighting, and the language server through IntelliJ's LSP support), and an LSP4IJ setup for other editions |
+| `docs/` | The documentation site's pages (Markdown), its table of contents and assets |
+| `src/docs/kotlin/zyndocs/` | The docs generator: Markdown to HTML, running the examples, highlighting, search |
 
 - [DESIGN.md](DESIGN.md): the language design and roadmap
 - [examples/tour.zyn](examples/tour.zyn): a tour of every planned feature
