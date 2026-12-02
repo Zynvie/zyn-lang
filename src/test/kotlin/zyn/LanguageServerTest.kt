@@ -748,6 +748,35 @@ class LanguageServerTest {
 
     @Test
     @Suppress("UNCHECKED_CAST")
+    fun `format document`() {
+        fun edits(text: String): List<Map<String, Any?>> {
+            open("")
+            // The text as it is (change() would trim it)
+            notify("textDocument/didChange", mapOf("textDocument" to mapOf("uri" to mainUri, "version" to 2), "contentChanges" to listOf(mapOf("text" to text))))
+            return request("textDocument/formatting", mapOf("textDocument" to mapOf("uri" to mainUri),
+                "options" to mapOf("tabSize" to 4, "insertSpaces" to true))) as List<Map<String, Any?>>
+        }
+        fun format(text: String): String {
+            val edits = edits(text)
+            assertTrue(edits.size <= 1)
+            if ("\r\n" !in text) return withEdits(text, edits)
+            // Windows line breaks are kept (positions are lines and columns, so the edits fit the text without \r too)
+            assertTrue(edits.all { Regex("(?<!\r)\n").find(it["newText"] as String) == null })
+            val lf = edits.map { it + ("newText" to (it["newText"] as String).replace("\r\n", "\n")) }
+            return withEdits(text.replace("\r\n", "\n"), lf).replace("\n", "\r\n")
+        }
+        val messy = "let keep = 1\n\nfn f(a:Int):Int{\n  return a*2\n\n\n\n}\nlet same = 2\nlet  last=3"
+        assertEquals(Formatter.format(messy), format(messy))
+        assertEquals("let a = 1\nlet b = 2\n", format("let a = 1\nlet b  = 2\n"))
+        assertEquals("let a = 1\n", format("let a = 1"))
+        assertEquals("let x = 1\r\nfn g() {\r\n    println(x)\r\n}\r\n", format("let x = 1\r\nfn g() {\r\nprintln( x )\r\n}\r\n"))
+        // Already formatted, or not formattable (a syntax error): no edits
+        assertEquals(emptyList(), edits("let a = 1\n"))
+        assertEquals(emptyList(), edits("let a = (1 +\n"))
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
     fun `folding and expanding the selection`() {
         open("""
             import java.util.UUID

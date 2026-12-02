@@ -29,7 +29,7 @@ Then *Settings → Plugins → ⚙ → Install Plugin from Disk…* and pick the
 
 IntelliJ uses the language server through its own LSP support, which grows with each version. IntelliJ 2025.2 uses
 errors, completion (with auto-imports), quick documentation, go to declaration and type declaration, find usages,
-quick fixes, folding, inlay hints and semantic highlighting. 2026.3 also uses rename, signature help (parameter info),
+quick fixes, folding, inlay hints, semantic highlighting and Reformat Code. 2026.3 also uses rename, signature help (parameter info),
 go to implementation, the structure view, call hierarchy, highlighting of a name's uses, expand selection and
 "Go to Symbol". Running programs and tests is the plugin's own: ▶ next to `fn main` and each `test`, and Run on a
 `.zyn` file's context menu.
@@ -60,6 +60,7 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Inlay hints | Inferred types after `let x`, lambda parameters and loop variables (not where the value makes them obvious), and parameter names before literal arguments: `greet("Ada", times: 3)`. Settings `inlayHints.types` and `inlayHints.parameterNames` turn them off |
 | Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, and `let` values as read-only |
 | Run and Run test | In VS Code, "▶ Run" above `fn main` (or a script's first line) and "▶ Run test" above each `test` block, run in a terminal; in IntelliJ, ▶ in the gutter next to them, with a Zyn run configuration |
+| Formatting | "Format document" in `zyn fmt`'s style (see [Formatting](command-line.md#formatting)). In VS Code, `"editor.formatOnSave": true` formats on every save. A file with a syntax error is left as it is |
 | Folding, expand selection | Fold blocks, multi-line argument lists, comment runs and imports; expand the selection from a word through the brackets around it, its line and its blocks |
 
 Checking happens in the background once you pause typing, and only for the files an edit affects (the edited one, and the open files that import it), so typing stays smooth in big projects.

@@ -13,6 +13,7 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 | `zyn build --native app.zyn` | Compiles the program to an executable that needs no Java |
 | `zyn init [name]` | Makes a [project](projects.md): a `build.zyn` and `src/main.zyn` |
 | `zyn deps` | In a project: resolves its dependencies and shows them as a tree |
+| `zyn fmt [files...]` | Formats `.zyn` files in Zyn's style (see [Formatting](#formatting)) |
 | `zyn repl` | Type Zyn and see results at once |
 | `zyn lsp` | Runs the language server, for editors (over stdin and stdout) |
 | `zyn --version` | Shows Zyn's version |
@@ -94,6 +95,57 @@ zyn build --native --target windows app.zyn
 ```
 
 A `resources/` folder next to the program is copied into the jar as it is (configuration files, images, a plugin's `plugin.yml`). See [The JVM](jvm.md) and [Native programs](native.md).
+
+## Formatting
+
+`zyn fmt` rewrites `.zyn` files in Zyn's one style, like `gofmt` for Go: there's nothing to configure. It changes
+only spaces, indentation and blank lines, never the code itself, its line breaks, its comments or what's inside
+strings.
+
+| Command | What it formats |
+|---|---|
+| `zyn fmt` | In a project: its source files and `build.zyn`. Elsewhere: the `.zyn` files in this folder and below |
+| `zyn fmt app.zyn src/` | The files named, and the `.zyn` files in the folders named |
+| `zyn fmt --check` | Nothing: lists the files that aren't formatted, with exit code 1 if there are any (for CI) |
+
+The style:
+
+- 4 spaces of indentation per level. Lines inside brackets are one level deeper than the line that opened them, and
+  a line that continues the one before (after an operator, or starting with `.`, `?.`, `|>`, `??`, `&&` or `||`)
+  one more.
+- One space around operators, after commas and colons, inside `{ }` on one line, and between words. No space in
+  `0..10`, `List<Int>`, `foo(x)`, `list[0]`, `a.b`, `-x`, `!x` or `import a.{B, C}`.
+- At most two blank lines in a row, none right after `{` or before `}`, and a line break at the end of the file.
+- Comments at the end of a line keep their distance from the code, so comments lined up stay lined up; so do the
+  `->` of a `match`'s branches.
+
+```zyn ignore
+// before
+fn sign(n:Int):String{
+  if n>0 {return "positive"}
+      return match n{
+    0->"zero"
+    _ ->"negative" }
+}
+for i in -1 ..1{println( sign(i) )}
+```
+
+```zyn
+// after zyn fmt
+fn sign(n: Int): String {
+    if n > 0 { return "positive" }
+    return match n {
+        0 -> "zero"
+        _ -> "negative" }
+}
+for i in -1..1 { println(sign(i)) }
+```
+
+Line breaks stay where they are: `zyn fmt` never joins or splits lines, so `"negative" }` keeps its `}`.
+
+A file with a syntax error isn't formatted: `zyn fmt` names it and leaves it as it is (exit code 65).
+
+Editors format with the same rules through the language server: see [Editors](editors.md).
 
 ## Environment variables
 

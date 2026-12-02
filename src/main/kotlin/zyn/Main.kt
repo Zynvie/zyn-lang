@@ -118,6 +118,8 @@ Usage:
       --offline              (run, test, build, deps) Don't download anything
       --jvm                  (run and test) Compile to JVM bytecode first, instead of interpreting
       --native               (run and test) Compile to a native executable first (needs Zig)
+  zyn fmt [files...]     Format .zyn files in Zyn's style (in a project without files: all of it)
+      --check                Only list the files that aren't formatted (exit code 1 if there are any)
   zyn repl               Type Zyn code and see results right away
   zyn lsp                Run the language server, for editors (it talks over stdin/stdout)
   zyn build <file.zyn>   Compile to a jar that 'java -jar' runs
@@ -150,6 +152,7 @@ fun runCli(args: List<String>): Int {
         args[0] == "test" -> runFile(args.drop(1), Mode.TEST)
         args[0] == "init" -> initProject(args.drop(1))
         args[0] == "deps" -> showDependencies(args.drop(1))
+        args[0] == "fmt" -> formatFiles(args.drop(1))
         args[0] == "repl" && args.size == 1 -> runRepl()
         args[0] == "lsp" && args.size == 1 -> runLsp()
         args[0] == "build" -> build(args.drop(1))

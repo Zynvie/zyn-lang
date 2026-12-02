@@ -219,3 +219,59 @@ fun showDependencies(args: List<String>): Int {
         return if (e.kind == "Dependency error") 69 else 65
     }
 }
+
+/**
+ * `zyn fmt [--check] [files or folders...]`: formats .zyn files in place. Without files: the project's sources (and
+ * build.zyn), or outside a project the .zyn files in this folder and below. Files with a syntax error are skipped
+ * (and named). With --check nothing is written: the files that would change are listed, and the exit code is 1.
+ */
+fun formatFiles(args: List<String>): Int {
+    val check = "--check" in args
+    val targets = args.filter { it != "--check" }
+    args.firstOrNull { it.startsWith("-") && it != "--check" }?.let {
+        System.err.println("Usage: zyn fmt [--check] [files or folders...]")
+        return 64
+    }
+    val files = if (targets.isNotEmpty()) {
+        targets.flatMap { t ->
+            val f = File(t).let { if (it.isAbsolute) it else File(currentDir, t) }
+            when {
+                f.isDirectory -> zynFilesIn(f)
+                f.isFile -> listOf(f)
+                else -> {
+                    System.err.println("Error: not found: $t")
+                    return 66
+                }
+            }
+        }
+    } else {
+        val project = Project.findDir(currentDir)?.let { dir -> try { Project.load(dir) } catch (e: ZynError) { null } }
+        project?.let { it.sourceFiles() + listOf(it.buildFile).filter { f -> f.isFile } } ?: zynFilesIn(currentDir)
+    }
+    var changed = 0
+    var broken = 0
+    for (f in files.distinct()) {
+        val text = f.readText(Charsets.UTF_8)
+        val formatted = try {
+            Formatter.format(text, f.name)
+        } catch (e: ZynError) {
+            System.err.println("${shortPath(f)}: not formatted, it has a syntax error (line ${e.pos?.line ?: "?"}): ${e.message}")
+            broken++
+            continue
+        }
+        if (formatted == text) continue
+        changed++
+        if (check) println(shortPath(f)) else {
+            f.writeText(formatted, Charsets.UTF_8)
+            println("Formatted ${shortPath(f)}")
+        }
+    }
+    if (check && changed > 0) System.err.println("$changed file${if (changed == 1) "" else "s"} not formatted. Run: zyn fmt")
+    return if (check && changed > 0) 1 else if (broken > 0) 65 else 0
+}
+
+/** The .zyn files in [dir] and below, leaving out build output and hidden folders. */
+private fun zynFilesIn(dir: File): List<File> = dir.walkTopDown()
+    .onEnter { it == dir || (!it.name.startsWith(".") && it.name != "build" && it.name != "node_modules") }
+    .filter { it.isFile && it.name.endsWith(".zyn") }
+    .sortedBy { it.path }.toList()

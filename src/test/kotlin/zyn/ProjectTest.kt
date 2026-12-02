@@ -625,4 +625,35 @@ class ProjectTest {
         editor.server.awaitBackground()
         assertContains(editor.problems(build).single(), "org.demo:nope")
     }
+
+    // ---- zyn fmt ----------------------------------------------------------------------------
+
+    @Test
+    fun `zyn fmt formats a project's files, or the files it's given`() {
+        val dir = project("project {\n  name=\"app\"\n}", "fn main() {\nprintln(1+2)\n}")
+        File(dir, "src/util.zyn").writeText("fn twice(x:Int):Int = x*2\n")
+        File(dir, "src/broken.zyn").writeText("let x = (1 +\n")
+        File(dir, "notes.zyn").writeText("let  outside = 1\n") // not in src/: not part of the project
+
+        // --check lists the files that would change, and changes nothing
+        val (checkCode, checkOut, checkErr) = cli(dir, "fmt", "--check")
+        assertEquals(1, checkCode)
+        assertEquals(setOf("build.zyn", "src/main.zyn", "src/util.zyn"), checkOut.lines().filter { it.isNotBlank() }.map { it.replace('\\', '/') }.toSet())
+        assertContains(checkErr, "src/broken.zyn: not formatted, it has a syntax error (line 2)".replace('/', File.separatorChar))
+        assertEquals("fn twice(x:Int):Int = x*2\n", File(dir, "src/util.zyn").readText())
+
+        // Without --check it formats them (and still skips the broken one, which makes the exit code 65)
+        assertEquals(65, cli(dir, "fmt").first)
+        assertEquals("project {\n    name = \"app\"\n}\n", File(dir, "build.zyn").readText())
+        assertEquals("fn main() {\n    println(1 + 2)\n}\n", File(dir, "src/main.zyn").readText())
+        assertEquals("fn twice(x: Int): Int = x * 2\n", File(dir, "src/util.zyn").readText())
+        assertEquals("let  outside = 1\n", File(dir, "notes.zyn").readText())
+        File(dir, "src/broken.zyn").delete()
+        assertEquals(0, cli(dir, "fmt", "--check").first)
+
+        // Files (or folders) named on the command line
+        assertEquals(0, cli(dir, "fmt", "notes.zyn").first)
+        assertEquals("let outside = 1\n", File(dir, "notes.zyn").readText())
+        assertEquals(66, cli(dir, "fmt", "missing.zyn").first)
+    }
 }
