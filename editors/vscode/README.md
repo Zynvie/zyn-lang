@@ -11,6 +11,8 @@ Support for [Zyn](../../README.md) (`.zyn` files):
   The [docs' editor page](../../docs/editors.md) lists everything.
 - **Run and Run test** above `fn main` (or a script's first line) and each `test` block, and the commands
   *Zyn: Run file* and *Zyn: Run the file's tests*: they run `zyn run` and `zyn test --only "..."` in a terminal
+- **Format Document** in `zyn fmt`'s style; add `"[zyn]": { "editor.formatOnSave": true }` to your settings to
+  format on every save
 - Settings: `zyn.path` (the zyn command), `zyn.classpath` (jars for Java classes, outside projects) and
   `zyn.inlayHints` (`types`, `parameterNames`)
 - comment toggling, bracket matching, auto-closing quotes and indentation

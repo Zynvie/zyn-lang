@@ -318,6 +318,7 @@ class LanguageServer(
                 "textDocument/codeLens" -> codeLenses(params)
                 "textDocument/semanticTokens/full" -> semanticTokens(params)
                 "textDocument/foldingRange" -> foldingRanges(params)
+                "textDocument/formatting" -> formatting(params)
                 "textDocument/selectionRange" -> selectionRanges(params)
                 "workspace/symbol" -> workspaceSymbols(params)
                 "textDocument/prepareCallHierarchy" -> prepareCallHierarchy(params)
@@ -362,6 +363,7 @@ class LanguageServer(
                     "full" to true,
                 ),
                 "foldingRangeProvider" to true,
+                "documentFormattingProvider" to true,
                 "selectionRangeProvider" to true,
                 "workspaceSymbolProvider" to true,
                 "callHierarchyProvider" to true,
@@ -928,6 +930,37 @@ class LanguageServer(
 
     /** Blocks over several lines, runs of comment lines, and the imports. */
     @Suppress("UNCHECKED_CAST")
+    /**
+     * Format document (zyn fmt's style): one edit replacing only the lines that change, so the editor keeps the
+     * cursor and the undo step small. Nothing for code with a syntax error, which isn't formatted.
+     */
+    private fun formatting(params: Map<String, Any?>): Any {
+        val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
+        val text = docs[uri] ?: return emptyList<Any>()
+        val crlf = "\r\n" in text
+        val formatted = try {
+            Formatter.format(if (crlf) text.replace("\r\n", "\n") else text, uri.substringAfterLast('/'))
+        } catch (e: ZynError) {
+            return emptyList<Any>()
+        }.let { if (crlf) it.replace("\n", "\r\n") else it }
+        if (formatted == text) return emptyList<Any>()
+        val eol = if (crlf) "\r\n" else "\n"
+        val old = text.split(eol)
+        val new = formatted.split(eol)
+        var start = 0
+        while (start < old.size - 1 && start < new.size - 1 && old[start] == new[start]) start++
+        var end = 0 // lines kept at the end
+        while (end < old.size - start - 1 && end < new.size - start - 1 && old[old.size - 1 - end] == new[new.size - 1 - end]) end++
+        val lines = new.subList(start, new.size - end)
+        // Whole lines: from the start of line [start] to the start of the first line kept at the end (or the end)
+        val edit = if (end > 0) {
+            mapOf("range" to range(start, 0, old.size - end, 0), "newText" to lines.joinToString("") { it + eol })
+        } else {
+            mapOf("range" to range(start, 0, old.size - 1, old.last().length), "newText" to lines.joinToString(eol))
+        }
+        return listOf(edit)
+    }
+
     private fun foldingRanges(params: Map<String, Any?>): Any {
         val uri = (params["textDocument"] as Map<String, Any?>)["uri"] as String
         val text = docs[uri] ?: return emptyList<Any>()
