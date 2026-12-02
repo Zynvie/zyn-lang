@@ -37,6 +37,10 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Completion | Members after `.`, and names in scope |
 | Document symbols | An outline of the file's functions, types and members |
 
+## Projects
+
+In a [project](projects.md), the language server uses the project's libraries, so classes from Maven dependencies type-check and complete as you type. It checks `build.zyn` too, with completion for what each block can have. When `build.zyn` is saved, the project is read again; new libraries download in the background, and then open files are checked again.
+
 ## Warnings
 
 Besides errors, the checker warns about things that are probably mistakes. Warnings don't stop a program:

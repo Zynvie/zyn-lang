@@ -1,33 +1,34 @@
 # A Minecraft plugin in Zyn
 
-`hello.zyn` is a plugin for [Paper](https://papermc.io) servers (Minecraft 1.21.11). It greets players
+`src/hello.zyn` is a plugin for [Paper](https://papermc.io) servers (Minecraft 1.21.11). It greets players
 when they join, counts their visits, and adds a `/hello` command. Nothing in Zyn is specific to Minecraft:
 the plugin uses Zyn's general Java interop (Java classes, extending them, annotations, lambdas as Java
 interfaces).
 
 ## Building it
 
-The plugin is compiled against the Paper API. The easiest place to get it is a Paper server: after it has
-started once, its `libraries` and `versions` folders hold the API and everything it needs.
+The folder is a Zyn project: `build.zyn` says the plugin compiles against Paper's API, from PaperMC's
+Maven repository. In this folder:
 
 ```bash
-zyn build --classpath "path/to/server/libraries/**:path/to/server/versions/**" hello.zyn -o HelloZyn.jar
+zyn build
 ```
 
-`**` means every jar in the folder and its subfolders (on Windows, separate the two with `;`). If a jar is
-missing, Zyn says which class it couldn't find.
+The first build downloads `paper-api` and what it needs (into `~/.zyn/maven`, once). The result is
+`build/hello-zyn-1.0.0.jar`. Paper's API isn't inside it, since it's a `compileOnly` dependency: the
+server provides it. `zyn.lock` pins the exact versions, including the exact build of the API snapshot,
+so the plugin builds the same everywhere; `zyn deps --update` moves to the newest.
 
-Without a server, download `paper-api` and its dependencies from PaperMC's repository
-(`https://repo.papermc.io/repository/maven-public/`, for example with Gradle or Maven), put them in a
-`libs` folder, and use `--classpath "libs/*"`.
+`resources/plugin.yml` goes into the jar, because a project's `resources` folder always does. It tells
+Paper which class to start: Zyn names classes after their file, so `HelloPlugin` in `src/hello.zyn` is
+`HelloZyn$HelloPlugin`.
 
-`resources/plugin.yml` goes into the jar, because files in a `resources` folder next to the program
-always do. It tells Paper which class to start: Zyn names classes after their file, so `HelloPlugin` in
-`hello.zyn` is `HelloZyn$HelloPlugin`.
+Editors with Zyn's language server (VS Code, IntelliJ) know Paper's classes too, so completion and
+errors work for `org.bukkit...` as you type.
 
 ## Running it
 
-Put `HelloZyn.jar` in the server's `plugins` folder and start the server. Then:
+Put `build/hello-zyn-1.0.0.jar` in the server's `plugins` folder and start the server. Then:
 
 - the console shows `Hello from Zyn! Running on ...` and, once the world is loaded, `The server is ready (STARTUP)`
 - players who join get a golden welcome message

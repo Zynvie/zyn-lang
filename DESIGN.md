@@ -292,6 +292,33 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 - `--classpath lib1.jar:lib2.jar` compiles against Java libraries (they aren't copied into the jar).
 - Files in a `resources/` folder next to the program are copied into the jar (config files, images, ...).
 
+### Projects and dependencies
+
+- A folder with a `build.zyn` is a project *(decided)*. The build file is Zyn code, like Gradle's Kotlin build
+  files, read with Zyn's parser but **declarative**: `project { name, version, main }`,
+  `repositories { mavenCentral(), mavenLocal(), maven(url) }`, `dependencies { implementation(...),
+  compileOnly(...), testImplementation(...) }` with `"group:artifact:version"` or `files(...)`, and `let`s of
+  plain values. It can't run code. Mistakes are errors with positions and suggestions, like in programs.
+- Commands find the project from the current folder up. In a project, `zyn run`, `zyn test` (every source file's
+  tests) and `zyn build` (`build/<name>-<version>.jar`) take no file; a file given inside a project uses its
+  libraries (`zyn build src/tool.zyn` → `build/tool.jar`). Outside projects, single files work as before.
+  Imports start from the main file's folder (`src/`). `zyn init` makes a project, `zyn deps` shows the tree.
+- Maven dependencies are resolved with **Apache Maven Resolver** (what Maven uses): transitive dependencies,
+  parent POMs, managed versions, BOMs, nearest-wins conflicts, scopes and snapshots work as in Maven. Kinds map to
+  Maven scopes: implementation → compile, compileOnly → provided, testImplementation → test. Compiling uses
+  compile + provided, running compile + runtime, tests everything; the jar bundles what running uses.
+- Only build.zyn's repositories are used: repositories declared in POMs (and Central from Maven's super POM) are
+  ignored, like Gradle. A missing POM is an error, not "no dependencies". Downloads go to `~/.zyn/maven`.
+- `zyn.lock` lists every artifact with its scope, size, SHA-256 and path. While its key (a hash of build.zyn's
+  repositories and dependencies) matches, nothing is resolved: runs start at once and work offline; missing jars
+  are fetched by exact version (snapshots included) and checked against their SHA-256.
+- `zyn build` makes a fat jar: program, runtime, resources, then the libraries' contents. Service files are
+  merged, signatures and module-info dropped, the first copy of a duplicate wins (with a warning for classes).
+  No relocation (shading) yet.
+- The language server finds each file's project and uses its libraries; build.zyn is checked as a build file,
+  with completion per block. Dependencies resolve in the background when zyn.lock isn't up to date, and again
+  when build.zyn is saved.
+
 ## The native compiler
 
 ```

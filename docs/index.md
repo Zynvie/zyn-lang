@@ -26,6 +26,7 @@ Every example in these docs is run by Zyn when the site is built, and the output
 <a class="card" href="basic-syntax.html"><b>Basic syntax</b><span>The whole language on one page, for a quick look.</span></a>
 <a class="card" href="null-safety.html"><b>Null safety</b><span>How Zyn keeps null out of places it shouldn't be.</span></a>
 <a class="card" href="java-interop.html"><b>Java interop</b><span>Use any Java library, extend Java classes, write plugins.</span></a>
+<a class="card" href="projects.html"><b>Projects</b><span>build.zyn, Maven dependencies and runnable jars.</span></a>
 <a class="card" href="native.html"><b>Native programs</b><span>Executables for Linux, macOS and Windows, without Java.</span></a>
 <a class="card" href="stdlib.html"><b>Standard library</b><span>Every built-in function, with its type.</span></a>
 </div>

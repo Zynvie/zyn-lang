@@ -59,14 +59,18 @@ Two files can't import each other in a circle: Zyn reports it as an error. Move 
 
 ## A typical layout
 
+A [project](projects.md) keeps its code in `src/`, where imports start:
+
 ```text
 my-app/
-├── main.zyn              ← zyn run main.zyn
-├── model/
-│   ├── user.zyn          ← import model.user.{User}
-│   └── order.zyn         ← import model.order
-├── util/
-│   └── text.zyn          ← import util.text
+├── build.zyn             ← the project and its libraries
+├── src/
+│   ├── main.zyn          ← zyn run
+│   ├── model/
+│   │   ├── user.zyn      ← import model.user.{User}
+│   │   └── order.zyn     ← import model.order
+│   └── util/
+│       └── text.zyn      ← import util.text
 └── resources/            ← copied into the jar by zyn build
 ```
 

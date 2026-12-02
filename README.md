@@ -89,6 +89,32 @@ Both compilers handle the whole language: every program in Zyn's test suite prin
 interpreter, the JVM compiler and the native compiler (the tests check this). Native programs free memory
 with their own garbage collector. All the milestones in Part 2 of [DESIGN.md](DESIGN.md) are done.
 
+### Projects and dependencies
+
+A folder with a `build.zyn` is a project. `zyn init my-app` makes one; inside it, `zyn run`, `zyn test` and
+`zyn build` need no file name. The build file is Zyn code, in the style of Gradle's Kotlin build files:
+
+```zyn
+project {
+    name = "my-app"
+    version = "1.0.0"
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation("com.google.code.gson:gson:2.11.0")    // bundled in the jar
+    compileOnly("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")   // not bundled: the host has it
+}
+```
+
+Dependencies are resolved like Maven does (with Apache Maven Resolver) and downloaded into `~/.zyn/maven`.
+`zyn.lock` pins the exact versions with their checksums; `zyn deps` shows the tree. `zyn build` makes
+`build/my-app-1.0.0.jar` with the `implementation` libraries inside, so `java -jar` runs it as it is. The
+language server uses the project's libraries too. See the docs' "Projects and dependencies" page.
+
 ### Java libraries
 
 Programs can use Java classes with the same `import` as Zyn files:
@@ -103,7 +129,7 @@ println("{UUID.randomUUID()} {names.size()}")
 Thread { println("hello from a thread") }.start()
 ```
 
-`--classpath` adds jars (`zyn run --classpath lib.jar app.zyn`, same for `test` and `build`). Zyn classes can extend
+In a project, libraries come from `build.zyn`; for a single file, `--classpath` adds jars (`zyn run --classpath lib.jar app.zyn`, same for `test` and `build`). Zyn classes can extend
 Java classes and implement Java interfaces, and declarations can have Java annotations (`@EventHandler`).
 Programs that use Java need the JVM: `zyn run` compiles them first, and native builds aren't possible.
 Files in a `resources/` folder next to the program go into the jar.
@@ -134,6 +160,9 @@ Run Zyn's own tests with `./gradlew test`. They run every test program on all th
 | `src/main/kotlin/zyn/NativeBuild.kt` | Runs Zig to turn the C code into an executable |
 | `src/main/resources/native/` | The runtime native programs use (C) |
 | `src/main/kotlin/zyn/Main.kt` | The `zyn` command-line tool, and the test runner |
+| `src/main/kotlin/zyn/Project.kt` | Projects: reading `build.zyn` |
+| `src/main/kotlin/zyn/Dependencies.kt`, `Maven.kt` | A project's libraries: Maven resolution, `zyn.lock` |
+| `src/main/kotlin/zyn/ProjectCommands.kt` | `zyn init`, `zyn deps`, and `run`/`test`/`build` in projects |
 | `src/main/kotlin/zyn/LanguageServer.kt` | `zyn lsp`, the language server for editors |
 | `editors/vscode/` | The VS Code extension: highlighting, and the language server (see its README to install it) |
 | `editors/intellij/` | The IntelliJ plugin (highlighting, and the language server through IntelliJ's LSP support), and an LSP4IJ setup for other editions |

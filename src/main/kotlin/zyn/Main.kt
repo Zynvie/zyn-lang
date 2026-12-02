@@ -251,7 +251,7 @@ private fun buildNative(file: File, source: String, loader: ModuleLoader, output
     } finally {
         buildDir.deleteRecursively()
     }
-    println("Built ${exe.path}" + (target?.let { " for $it" } ?: ""))
+    println("Built ${shortPath(exe)}" + (target?.let { " for $it" } ?: ""))
     return 0
 }
 

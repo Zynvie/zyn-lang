@@ -17,6 +17,8 @@ The jar has Zyn's small runtime inside (plain Java, no Kotlin), so it needs noth
 | `--no-runtime` | Leave the runtime out (when something else puts it on the classpath) |
 | `--classpath libs/*` | Compile against Java libraries. They aren't copied into the jar |
 
+In a [project](projects.md), `zyn build` needs no file and builds `build/<name>-<version>.jar`, with the project's `implementation` libraries inside, so `java -jar` runs it with nothing else.
+
 To compile and run in one step, without keeping a jar: `zyn run --jvm app.zyn`. `zyn test --jvm app.zyn` runs the tests compiled.
 
 ## Resources

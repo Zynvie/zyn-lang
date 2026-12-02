@@ -74,6 +74,18 @@ let count = 3
 println(cuont)
 ```
 
+## Projects
+
+When a program grows into several files or needs libraries, make it a project:
+
+```bash
+zyn init my-app
+cd my-app
+zyn run
+```
+
+A project has a `build.zyn` listing its libraries, which Zyn downloads from Maven repositories. See [Projects and dependencies](projects.md).
+
 ## Command-line arguments
 
 What comes after the file goes to the program. `main` can take the arguments as a `List<String>`:
@@ -120,5 +132,6 @@ Zyn has a language server, so editors show errors as you type, types on hover, g
 ## Next steps
 
 - [Basic syntax](basic-syntax.md): the whole language on one page.
+- [Projects and dependencies](projects.md): programs with several files and Java libraries.
 - [Functions](functions.md), [Collections](collections.md) and [Null safety](null-safety.md) for the everyday parts.
 - `examples/tour.zyn` in the repository uses every feature in one program.

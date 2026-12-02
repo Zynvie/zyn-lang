@@ -11,6 +11,8 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 | `zyn test app.zyn` | Runs the program's `test` blocks |
 | `zyn build app.zyn` | Compiles the program to `app.jar` |
 | `zyn build --native app.zyn` | Compiles the program to an executable that needs no Java |
+| `zyn init [name]` | Makes a [project](projects.md): a `build.zyn` and `src/main.zyn` |
+| `zyn deps` | In a project: resolves its dependencies and shows them as a tree |
 | `zyn repl` | Type Zyn and see results at once |
 | `zyn lsp` | Runs the language server, for editors (over stdin and stdout) |
 | `zyn --version` | Shows Zyn's version |
@@ -25,6 +27,8 @@ zyn run --native app.zyn    # compile to a native executable first, then run
 
 Options go before the file: everything after the file is the program's.
 
+In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn build` work on the project, from any folder inside it, with its dependencies. There, `zyn run a b` passes `a b` to the program, and `zyn run -- --verbose` passes arguments that look like options.
+
 | Option | For | What it does |
 |---|---|---|
 | `--jvm` | `run`, `test` | Compile to JVM bytecode and run that, instead of interpreting |
@@ -33,6 +37,8 @@ Options go before the file: everything after the file is the program's.
 | `-o <file>` | `build` | Where to write the jar or executable (by default next to the `.zyn` file) |
 | `--no-runtime` | `build` | Leave Zyn's runtime out of the jar (for when something else provides it) |
 | `--target <system>` | `build --native` | Build for another system: `linux`, `windows`, `macos`, `linux-arm` or `macos-arm` |
+| `--offline` | `run`, `test`, `build`, `deps` | In a project: don't download anything, use what's already there |
+| `--update` | `deps` | Check the repositories for newer snapshots |
 
 Programs that use [Java classes](java-interop.md) always run through the JVM compiler, also with a plain `zyn run`.
 
@@ -66,7 +72,8 @@ Built programs get theirs the usual way: `java -jar app.jar a b` and `./app a b`
 | 0 | Everything went well |
 | 1 | `zyn test`: some tests failed |
 | 64 | The command was used wrongly |
-| 65 | The program has errors, found before it ran (syntax or types) |
+| 65 | The program (or `build.zyn`) has errors, found before it ran |
+| 69 | A project's dependencies couldn't be downloaded |
 | 70 | The program stopped with an error while running (`panic`, a failed `assert`, an index out of bounds, ...) |
 | 71 | A bug in Zyn itself |
 
@@ -74,7 +81,7 @@ Programs see these too: a program that panics ends with 70, whether interpreted,
 
 ## Where imports are found
 
-`import utils.text` loads `utils/text.zyn` from the folder of the file you run (the *project folder*), from whichever file the import is in. `import java.util.UUID`, when there is no `java/util/UUID.zyn`, imports a Java class. See [Modules](modules.md).
+`import utils.text` loads `utils/text.zyn` from the folder of the file you run, from whichever file the import is in. In a [project](projects.md), imports start from the folder of its main file (`src/`). `import java.util.UUID`, when there is no `java/util/UUID.zyn`, imports a Java class. See [Modules](modules.md).
 
 ## Building
 
@@ -92,7 +99,7 @@ A `resources/` folder next to the program is copied into the jar as it is (confi
 | Variable | What it does |
 |---|---|
 | `ZYN_ZIG` | The `zig` program to use for native builds |
-| `ZYN_HOME` | Where Zyn keeps its downloaded copy of Zig (by default `~/.zyn`) |
+| `ZYN_HOME` | Where Zyn keeps what it downloads: Zig, and projects' Maven libraries (by default `~/.zyn`) |
 | `ZYN_NO_ZIG_DOWNLOAD=1` | Never download Zig; native builds need one installed |
 | `ZYN_GC_STATS=1` | Native programs print what their garbage collector did |
 | `ZYN_GC_THRESHOLD=<bytes>` | Native programs collect garbage after this many bytes (for testing) |

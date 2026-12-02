@@ -20,6 +20,8 @@ import zyn.preludeProgram
  *   ```zyn check           only type-check it (for programs that wait for input, or never end)
  *   ```zyn ignore          not run at all (for pieces of programs)
  *   ```zyn file=lib/x.zyn  a file the later examples of the page can import; shown with its name
+ *   ```zyn build           a build.zyn: it must be a correct build file (its dependencies aren't fetched)
+ *   ```zyn build-error     a build.zyn with a mistake: the error is shown
  *   args="Ada 36"          command-line arguments for the program
  *   no-output              run it, but don't show the output
  */
@@ -35,7 +37,7 @@ class CodeBlock(val info: String, val code: String) {
     val showOutput = "no-output" !in flags
 
     init {
-        val unknown = flags - setOf("error", "warning", "test", "check", "ignore", "no-output") + (options.keys - setOf("file", "args"))
+        val unknown = flags - setOf("error", "warning", "test", "check", "ignore", "no-output", "build", "build-error") + (options.keys - setOf("file", "args"))
         require(language != "zyn" || unknown.isEmpty()) { "Unknown code block option: ${unknown.joinToString()}" }
         require(mode != "file" || file != null)
     }
@@ -58,6 +60,19 @@ class ExampleRunner(private val page: String) {
             "file" -> {
                 files[block.file!!] = code
                 null
+            }
+            "build", "build-error" -> {
+                val error = try {
+                    zyn.Project.read(java.io.File("my-app"), code)
+                    null
+                } catch (e: ZynError) {
+                    formatError(e, mapOf(zyn.Project.BUILD_FILE to code), zyn.Project.BUILD_FILE)
+                }
+                when {
+                    block.mode == "build" && error != null -> throw DocsProblem("$where: this build file has a mistake:\n$error")
+                    block.mode == "build-error" && error == null -> throw DocsProblem("$where: this build file should have a mistake, but it's fine")
+                }
+                error?.let { Outcome(65, "", it + "\n") }
             }
             "check" -> {
                 val errors = check(code)
