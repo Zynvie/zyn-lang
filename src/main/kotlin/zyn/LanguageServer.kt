@@ -306,12 +306,20 @@ class LanguageServer(
                 "textDocument/documentHighlight" -> highlights(params)
                 "textDocument/references" -> references(params)
                 "textDocument/codeAction" -> codeActions(params)
+                "textDocument/signatureHelp" -> signatureHelp(params)
+                "textDocument/prepareRename" -> prepareRename(params)
+                "textDocument/rename" -> rename(params)
+                "textDocument/typeDefinition" -> typeDefinition(params)
+                "textDocument/implementation" -> implementations(params)
                 else -> {
                     if (id != null) send(mapOf("jsonrpc" to "2.0", "id" to id, "error" to mapOf("code" to -32601, "message" to "Unknown method $method")))
                     return
                 }
             }
             if (id != null) send(mapOf("jsonrpc" to "2.0", "id" to id, "result" to result))
+        } catch (e: RequestFailed) {
+            // A request that can't be done, with a reason the editor shows (like "Can't rename a built-in")
+            if (id != null) send(mapOf("jsonrpc" to "2.0", "id" to id, "error" to mapOf("code" to -32803, "message" to e.message)))
         } catch (e: Exception) {
             if (id != null) send(mapOf("jsonrpc" to "2.0", "id" to id, "error" to mapOf("code" to -32603, "message" to "Zyn: $e")))
         }
@@ -330,6 +338,10 @@ class LanguageServer(
                 "documentSymbolProvider" to true,
                 "documentHighlightProvider" to true,
                 "referencesProvider" to true,
+                "renameProvider" to mapOf("prepareProvider" to true),
+                "typeDefinitionProvider" to true,
+                "implementationProvider" to true,
+                "signatureHelpProvider" to mapOf("triggerCharacters" to listOf("(", ","), "retriggerCharacters" to listOf(",")),
                 "codeActionProvider" to mapOf("codeActionKinds" to listOf("quickfix", "source.organizeImports", "source.addMissingImports")),
             ),
             "serverInfo" to mapOf("name" to "zyn", "version" to ZYN_VERSION),
@@ -712,7 +724,124 @@ class LanguageServer(
         val a = current(uri)?.takeIf { it.checker != null } ?: return null
         val node = nodeAt(a, pos) ?: return null
         val text = hoverText(a, node) ?: return null
-        return mapOf("contents" to mapOf("kind" to "markdown", "value" to "```zyn\n$text\n```"))
+        val docs = hoverDocs(a, node)
+        return mapOf("contents" to mapOf("kind" to "markdown", "value" to "```zyn\n$text\n```" + (docs?.let { "\n\n$it" } ?: "")))
+    }
+
+    /**
+     * What a name is for: the `//` comment lines right above its declaration (in Zyn files and the prelude), a
+     * built-in's description, or for Java, whether the result may be null.
+     */
+    private fun hoverDocs(a: Analysis, node: Any): String? {
+        val c = a.checker ?: return null
+        val call = if (node is Expr) a.callees[node] else null
+        // Declared in Zyn code: its comment
+        val decl: Pos? = when (node) {
+            is FnDecl, is LetStmt, is ClassDecl, is DataDecl, is EnumDecl, is EnumVariantDecl -> (node as? Stmt)?.pos ?: (node as? EnumVariantDecl)?.pos
+            else -> c.definitions[node]
+        }
+        if (decl != null) {
+            val source = when (decl.file) {
+                "", a.file -> a.text
+                PRELUDE_FILE -> PRELUDE
+                else -> a.loader?.sources?.get(decl.file)
+            }
+            commentAbove(source, decl.line)?.let { return it }
+        }
+        if (call != null) {
+            c.javaCalls[call]?.let { jc ->
+                val m = jc.target as? java.lang.reflect.Method ?: return null
+                return if (JavaInterop.nullableResult(m)) "Its result may be null (it's marked @Nullable)." else null
+            }
+            val sig = c.callSigs[call] ?: return null
+            val receiver = (sig.receiver?.let { norm(it) } as? SimpleType)?.name
+            return STDLIB_DOCS[if (receiver != null) "$receiver.${sig.name}" else sig.name]?.let(::plainLinks)
+        }
+        // A built-in property: text.length
+        if (node is Get) {
+            val owner = (c.exprTypes[node.obj]?.let { norm(nonNull(it)) } as? SimpleType)?.name ?: return null
+            val key = when (owner) { "MutableList" -> "List"; "MutableMap" -> "Map"; else -> owner } + "." + node.name
+            return STDLIB_PROPERTY_DOCS.firstOrNull { it.second == key }?.third?.second?.let(::plainLinks)
+        }
+        return null
+    }
+
+    /** The `//` comment lines right above [line] (from 1) of [source], without the slashes; annotations are skipped. */
+    private fun commentAbove(source: String?, line: Int): String? {
+        val lines = source?.lines() ?: return null
+        var i = line - 2
+        while (i >= 0 && lines[i].trim().startsWith("@")) i--
+        val comment = mutableListOf<String>()
+        while (i >= 0 && lines[i].trim().startsWith("//")) {
+            comment.add(0, lines[i].trim().removePrefix("//").removePrefix(" "))
+            i--
+        }
+        return comment.joinToString("\n").trim().ifEmpty { null }
+    }
+
+    /** Markdown links to docs pages, as their text (the pages aren't there in an editor). */
+    private fun plainLinks(text: String) = text.replace(Regex("""\[([^\]]+)]\([^)]+\)"""), "$1")
+
+    // ---- Signature help ----
+
+    /** The parameters of the call the cursor is in, with the one being typed marked. */
+    private fun signatureHelp(params: Map<String, Any?>): Any? {
+        val (uri, pos) = where(params)
+        val text = docs[uri] ?: return null
+        val lines = text.lines()
+        val line = lines.getOrNull(pos.line - 1) ?: return null
+        val col = (pos.col - 1).coerceIn(0, line.length)
+        val marked = lines.mapIndexed { i, l -> if (i == pos.line - 1) l.take(col) + COMPLETION_MARKER + l.drop(col) else l }.joinToString("\n")
+        val m = analyzeText(uri, marked, probe = { COMPLETION_MARKER in it })
+        val c = m.checker ?: return null
+        val marker = m.all.firstOrNull { (it is Variable && COMPLETION_MARKER in it.name) || (it is Get && COMPLETION_MARKER in it.name) } as? Expr ?: return null
+        fun holds(e: Expr) = SourceIndex(listOf(ExprStmt(e, e.pos))).all.any { it === marker }
+        // The innermost call with the cursor in one of its arguments
+        data class Found(val call: Call, val index: Int, val named: String?)
+        val found = m.callees.values.mapNotNull { call ->
+            if (call.pos.line > pos.line || (call.pos.line == pos.line && call.pos.col > pos.col)) return@mapNotNull null
+            call.args.indexOfFirst { holds(it) }.takeIf { it >= 0 }?.let { return@mapNotNull Found(call, it, null) }
+            call.named.firstOrNull { holds(it.second) }?.let { Found(call, -1, it.first) }
+        }.maxWithOrNull(compareBy({ it.call.pos.line }, { it.call.pos.col })) ?: return null
+        val call = found.call
+        val sigs = mutableListOf<Pair<String, List<String>>>() // label, parameter texts
+        val chosen = c.callSigs[call]
+        val candidates: List<Sig> = when (val callee = call.callee) {
+            is Variable -> when (val sym = c.probedScope?.get(callee.name)) {
+                is FnSym -> listOfNotNull(c.fnSigs[sym.decl])
+                is ConstructorSym -> listOf(sym.sig)
+                is BuiltinSym -> sym.sigs
+                else -> listOfNotNull(chosen)
+            }
+            is Get -> c.exprTypes[callee.obj]?.let { t -> c.memberDetails(t).firstOrNull { it.name == callee.name } }?.let { mem ->
+                mem.java.forEach { jm -> sigs += javaSignature(jm) to jm.genericParameterTypes.map { show(JavaInterop.type(it, emptyMap())) } }
+                mem.sigs
+            } ?: listOfNotNull(chosen)
+            else -> listOfNotNull(chosen)
+        }
+        val name = (call.callee as? Variable)?.name ?: (call.callee as? Get)?.name ?: ""
+        val zynSigs = candidates.map { sig ->
+            signature(name, sig, constructor = sig.kind == SigKind.CONSTRUCTOR) to sig.params.map { (if (it.vararg) "vararg " else "") + "${it.name}: ${show(it.type)}" }
+        }
+        val all = zynSigs + sigs
+        if (all.isEmpty()) return null
+        val active = (chosen?.let { ch -> candidates.indexOf(ch) }?.takeIf { it >= 0 }
+            ?: all.indexOfFirst { it.second.size > found.index }.takeIf { it >= 0 } ?: 0)
+        val activeParam = if (found.named != null) {
+            candidates.getOrNull(active)?.params?.indexOfFirst { it.name == found.named } ?: 0
+        } else found.index
+        return mapOf(
+            "signatures" to all.map { (label, ps) ->
+                var from = label.indexOf('(') + 1
+                mapOf("label" to label, "parameters" to ps.map { p ->
+                    val start = label.indexOf(p, from).takeIf { it >= 0 } ?: from
+                    from = start + p.length
+                    mapOf("label" to listOf(start, start + p.length))
+                })
+            },
+            "activeSignature" to active,
+            "activeParameter" to activeParam,
+        )
     }
 
     private fun definition(params: Map<String, Any?>): Any? {
@@ -738,22 +867,28 @@ class LanguageServer(
      * their indexes merged. Kept until a document changes or is saved. Files outside projects: just the open ones.
      */
     private var projectIndexes = mutableMapOf<File?, SymbolIndex>()
+    /** The programs of a project's files (by URI), from the same checks as its index. */
+    private var projectPrograms = mutableMapOf<File?, Map<String, List<Stmt>>>()
 
     private fun projectIndex(uri: String): SymbolIndex {
         val project = projectOf(fileOf(uri))?.project
         val key = project?.dir
         projectIndexes[key]?.let { return it }
         val index = SymbolIndex()
+        val programs = LinkedHashMap<String, List<Stmt>>()
         val open = docs.keys.filter { u -> fileOf(u)?.let { Project.findDir(it) } == key && fileOf(u)?.name != Project.BUILD_FILE }
-        for (u in open) current(u)?.let { index.addAll(it.index) }
+        for (u in open) current(u)?.let { index.addAll(it.index); programs[u] = it.program.orEmpty() }
         if (project != null) {
             for (f in project.sourceFiles()) {
                 val u = uriOf(f)
                 if (u in docs) continue
-                index.addAll(analyzeText(u, f.readText(Charsets.UTF_8)).index)
+                val a = analyzeText(u, f.readText(Charsets.UTF_8))
+                index.addAll(a.index)
+                programs[u] = a.program.orEmpty()
             }
         }
         projectIndexes[key] = index
+        projectPrograms[key] = programs
         return index
     }
 
@@ -776,6 +911,129 @@ class LanguageServer(
             mapOf("range" to location(o)["range"], "kind" to if (o.isDeclaration) 3 else 2)
         }
     }
+
+    // ---- Rename ----
+
+    private fun checkRenamable(uri: String, pos: Pos): Pair<SymbolKey, Occurrence> {
+        val key = symbolAt(uri, pos) ?: throw RequestFailed("There's nothing to rename here: only names declared in Zyn code can be renamed")
+        val here = current(uri)!!.index.of(key).first { it.contains(uri, pos.line, pos.col) }
+        return key to here
+    }
+
+    private fun prepareRename(params: Map<String, Any?>): Any? {
+        val (uri, pos) = where(params)
+        val (_, here) = checkRenamable(uri, pos)
+        return mapOf("range" to location(here)["range"], "placeholder" to here.name)
+    }
+
+    /** Renames the declaration of the name at the cursor, and every use of it in the project. */
+    private fun rename(params: Map<String, Any?>): Any {
+        val (uri, pos) = where(params)
+        val newName = params["newName"] as? String ?: throw RequestFailed("No new name")
+        val (key, _) = checkRenamable(uri, pos)
+        if (!Regex("[A-Za-z_][A-Za-z0-9_]*").matches(newName)) throw RequestFailed("'$newName' isn't a name: use letters, digits and _, not starting with a digit")
+        if (newName in KEYWORDS || newName == "init") throw RequestFailed("'$newName' is a keyword")
+        val occurrences = projectIndex(uri).of(key)
+        // A top-level declaration can't take the name of another one in the same file
+        val programs = projectPrograms[projectOf(fileOf(uri))?.project?.dir].orEmpty()
+        val declaringProgram = programs[key.uri] ?: current(key.uri)?.program
+        val topLevel = declaringProgram.orEmpty()
+        val isTop = topLevel.any { it.pos.line == key.line && it.pos.col == key.col }
+        if (isTop) {
+            val clash = topLevel.firstOrNull { s ->
+                when (s) {
+                    is FnDecl -> s.name == newName && s.receiver == null
+                    is LetStmt -> s.name == newName
+                    is ClassDecl -> s.name == newName
+                    is DataDecl -> s.name == newName
+                    is EnumDecl -> s.name == newName
+                    else -> false
+                }
+            }
+            if (clash != null) throw RequestFailed("This file already declares '$newName' (line ${clash.pos.line})")
+        }
+        val changes = occurrences.groupBy { it.uri }.mapValues { (_, list) ->
+            list.distinctBy { it.line to it.col }.map { o -> mapOf("range" to location(o)["range"], "newText" to newName) }
+        }
+        return mapOf("changes" to changes)
+    }
+
+    // ---- Type definitions and implementations ----
+
+    /** Where the type of the value at the cursor is declared. */
+    private fun typeDefinition(params: Map<String, Any?>): Any? {
+        val (uri, pos) = where(params)
+        val a = current(uri)?.takeIf { it.checker != null } ?: return null
+        val c = a.checker!!
+        val node = nodeAt(a, pos) ?: return null
+        val type = when (node) {
+            is Expr -> c.exprTypes[node]
+            is Param -> c.paramTypes[node]
+            is LetStmt -> c.letTypes[node]
+            is NamePattern -> c.patternTypes[node]
+            else -> null
+        } ?: return null
+        val decl = c.typeDeclaration(type) ?: return null
+        return locationOf(a, decl, (norm(nonNull(type)) as? SimpleType)?.name)
+    }
+
+    /** A location for [target] (a declaration's position); with [name], at the name rather than the keyword. */
+    private fun locationOf(a: Analysis, target: Pos, name: String? = null): Map<String, Any?>? {
+        val targetUri = when {
+            target.file == a.file || target.file.isEmpty() -> a.uri
+            target.file == PRELUDE_FILE -> return null
+            a.baseDir != null -> uriOf(File(a.baseDir, target.file))
+            else -> return null
+        }
+        var col = target.col - 1
+        if (name != null) {
+            val text = docs[targetUri] ?: fileOf(targetUri)?.takeIf { it.isFile }?.readText() ?: ""
+            val line = text.lines().getOrNull(target.line - 1) ?: ""
+            Regex("""\b${Regex.escape(name)}\b""").find(line, col.coerceIn(0, line.length))?.let { col = it.range.first }
+        }
+        return mapOf("uri" to targetUri, "range" to range(target.line - 1, col, target.line - 1, col))
+    }
+
+    /**
+     * For a class or interface: the classes that extend or implement it (also through others). For a method: the
+     * methods that override it in those classes.
+     */
+    private fun implementations(params: Map<String, Any?>): Any? {
+        val (uri, pos) = where(params)
+        val key = symbolAt(uri, pos) ?: return emptyList<Any>()
+        projectIndex(uri)
+        val programs = projectPrograms[projectOf(fileOf(uri))?.project?.dir].orEmpty() + mapOfNotNull(uri to current(uri)?.program)
+        class Found(val uri: String, val decl: ClassDecl)
+        val classes = programs.flatMap { (u, prog) -> prog.filterIsInstance<ClassDecl>().map { Found(u, it) } }
+        fun subclassesOf(name: String): List<Found> {
+            val direct = classes.filter { f -> f.decl.supers.any { it.type.name == name } }
+            return direct + direct.flatMap { subclassesOf(it.decl.name) }
+        }
+        val declUri = key.uri
+        val target = classes.firstOrNull { it.uri == declUri && it.decl.pos.line == key.line && it.decl.pos.col == key.col }
+        val places = mutableListOf<Pair<String, Pos>>()
+        if (target != null) {
+            subclassesOf(target.decl.name).distinctBy { it.uri to it.decl.pos }.forEach { places += it.uri to it.decl.pos }
+        } else {
+            // A method: find its class, then the overrides in the subclasses
+            val owner = classes.firstOrNull { f -> f.uri == declUri && f.decl.members.any { it is FnDecl && it.pos.line == key.line && it.pos.col == key.col } }
+                ?: return emptyList<Any>()
+            for (sub in subclassesOf(owner.decl.name)) {
+                sub.decl.members.filterIsInstance<FnDecl>().filter { it.name == key.name && it.isOverride }.forEach { places += sub.uri to it.pos }
+            }
+        }
+        return places.map { (u, p) ->
+            // Point at the name, not the keyword
+            val lines = (docs[u] ?: fileOf(u)?.takeIf { it.isFile }?.readText() ?: "").lines()
+            val line = lines.getOrNull(p.line - 1) ?: ""
+            val col = Regex("""\b${Regex.escape(if (target != null) "" else key.name)}""").takeIf { target == null }?.find(line, (p.col - 1).coerceAtLeast(0))?.range?.first
+                ?: Regex("""(class|interface)\s+([A-Za-z_][A-Za-z0-9_]*)""").find(line, (p.col - 1).coerceAtLeast(0))?.groups?.get(2)?.range?.first
+                ?: (p.col - 1)
+            mapOf("uri" to u, "range" to range(p.line - 1, col, p.line - 1, col))
+        }
+    }
+
+    private fun <K, V> mapOfNotNull(pair: Pair<K, V?>): Map<K, V> = if (pair.second == null) emptyMap() else mapOf(pair.first to pair.second!!)
 
     /** Everywhere in the project the name at the cursor is written. */
     @Suppress("UNCHECKED_CAST")
@@ -1221,3 +1479,6 @@ fun applyChange(text: String, change: TextChange): String {
     }
     return text.substring(0, offset(change.startLine, change.startCol)) + change.newText + text.substring(offset(change.endLine, change.endCol))
 }
+
+/** A request that can't be done; the message tells the user why. */
+class RequestFailed(message: String) : Exception(message)

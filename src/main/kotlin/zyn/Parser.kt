@@ -731,6 +731,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         val paren = advance()
         val args = mutableListOf<Expr>()
         val named = mutableListOf<Pair<String, Expr>>()
+        val namedPos = mutableListOf<Pos>()
         val outerTrailing = allowTrailingLambda
         allowTrailingLambda = true
         if (!check(RPAREN)) {
@@ -742,6 +743,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
                     val name = advance()
                     advance()
                     if (named.any { it.first == name.text }) problem("'${name.text}' is given twice", name.pos)
+                    namedPos += name.pos
                     named += name.text to expression()
                 } else {
                     if (named.isNotEmpty()) {
@@ -756,7 +758,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
 
         // `f(x) { ... }` passes the lambda as the last argument
         if (check(LBRACE) && allowTrailingLambda) args += lambda()
-        return Call(callee, args, paren.pos, named, typeArgs)
+        return Call(callee, args, paren.pos, named, typeArgs, namedPos)
     }
 
     private fun lambda(): Expr {

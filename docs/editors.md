@@ -32,8 +32,12 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Feature | What you get |
 |---|---|
 | Diagnostics | Errors and warnings while typing, also from files the open one imports. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked |
-| Hover | Types of variables and expressions, signatures of functions |
+| Hover | Types of variables and expressions, signatures of functions, and what they're for: the `//` comment above a declaration, a built-in's description, and whether a Java method may return null |
+| Signature help | While typing a call: its parameters, the one you're on highlighted (also for named arguments), and the overloads |
 | Go to definition | Also into other files |
+| Go to type definition | From a value to the declaration of its type |
+| Go to implementations | From an interface or open class to the classes that implement or extend it; from a method to its overrides |
+| Rename | A name and every use of it in the project: other files, imports, named arguments (`User(age = 3)`, `copy(age = 4)`). It refuses keywords, built-ins and Java names, and a name the file already declares |
 | Completion | Members after any expression (`users.first().`, `it.` in a lambda, `"text".`), with types and signatures; enum variants, a module's declarations and Java's static members after their name; Java getters as properties (`year` for `getYear()`); the names visible at the cursor (not other functions' locals) |
 | Smarter completion | Named arguments inside a call (`User(name = …)`, `copy(age = …)`); after `import`, modules, folders, Java packages and classes, and inside `{ }` what a module or package offers; snippets for `fn`, `class`, `test`, `for`, `if` and `while`; and `value.match`, which writes a `match` on the value with a branch for each case (an enum's variants with their fields, `true`/`false`, `null`) |
 | Auto-import | Completion offers names you haven't imported yet: Java classes (from the JDK and your libraries, the common packages first), and functions, types and values of your project's other files, including extension functions after a value of their type. Picking one adds the `import`, into an existing `import x.{...}` line where it fits |

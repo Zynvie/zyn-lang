@@ -108,6 +108,48 @@ class SymbolIndex {
                 index.add(k, Occurrence(uri, pos.line, pos.col, name, isDeclaration = false))
             }
 
+            // Named arguments name a parameter of what's called: User(age = 3), greet(loud = true), u.copy(age = 4)
+            val declsAt = HashMap<Triple<String, Int, Int>, Any>()
+            val dataByName = HashMap<String, DataDecl>()
+            val calls = mutableListOf<Call>()
+            for ((file, stmts) in modules.toList() + (mainFile to program)) {
+                val idx = SourceIndex(stmts)
+                for (node in idx.all) {
+                    val pos = when (node) {
+                        is FnDecl -> node.pos
+                        is DataDecl -> node.pos.also { dataByName[node.name] = node }
+                        is ClassDecl -> node.pos
+                        is EnumVariantDecl -> node.pos
+                        else -> continue
+                    }
+                    declsAt[Triple(pos.file.ifEmpty { file }, pos.line, pos.col)] = node
+                }
+                calls += idx.callees.values
+            }
+            for (call in calls) {
+                if (call.namedPos.isEmpty()) continue
+                val callee = call.callee
+                val def = checker.definitions[callee]
+                val target = def?.let { declsAt[Triple(it.file.ifEmpty { mainFile }, it.line, it.col)] }
+                    ?: if (callee is Get && callee.name == "copy") {
+                        (checker.exprTypes[callee.obj]?.let { norm(nonNull(it)) } as? SimpleType)?.let { dataByName[it.name] }
+                    } else null
+                val params: List<Param> = when (target) {
+                    is FnDecl -> target.params
+                    is DataDecl -> target.fields
+                    is ClassDecl -> target.params.map { it.param }
+                    is EnumVariantDecl -> target.fields.orEmpty()
+                    else -> continue
+                }
+                for ((i, arg) in call.named.withIndex()) {
+                    val p = params.firstOrNull { it.name == arg.first } ?: continue
+                    val use = call.namedPos.getOrNull(i) ?: continue
+                    val k = key(p.pos, p.name) ?: continue
+                    val uri = uriOf(use.file) ?: continue
+                    index.add(k, Occurrence(uri, use.line, use.col, p.name, isDeclaration = false))
+                }
+            }
+
             // `import geometry.{Point, distance}` names declarations of the imported file
             for (stmt in program + modules.values.flatten()) {
                 if (stmt !is ImportStmt || stmt.names == null) continue
