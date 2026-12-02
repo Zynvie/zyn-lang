@@ -46,6 +46,11 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Find references | Every use of a name in the whole project, including files that aren't open |
 | Highlight | The other uses of the name under the cursor, in the same file |
 | Document symbols | An outline of the file's functions, types and members |
+| Project symbols | "Go to symbol in workspace": every declaration of the project, by name (letters in order: `hlpr` finds `helper`) |
+| Call hierarchy | Who calls a function (grouped by the function they're in), and what it calls |
+| Inlay hints | Inferred types after `let x`, lambda parameters and loop variables (not where the value makes them obvious), and parameter names before literal arguments: `greet("Ada", times: 3)`. Settings `inlayHints.types` and `inlayHints.parameterNames` turn them off |
+| Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, and `let` values as read-only |
+| Folding, expand selection | Fold blocks, multi-line argument lists, comment runs and imports; expand the selection from a word through the brackets around it, its line and its blocks |
 
 Checking happens in the background once you pause typing, and only for the files an edit affects (the edited one, and the open files that import it), so typing stays smooth in big projects.
 
