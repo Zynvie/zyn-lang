@@ -44,6 +44,8 @@ class ModuleLoader(
     val classpath: List<File> = emptyList(),
     /** The classes a program runs with, when it's run in this JVM. A project's compileOnly libraries aren't in it. */
     val runtimeClasspath: List<File> = classpath,
+    /** The JVM package of a project's classes, like "zynproject/hello_zyn"; "" (no package) for a single file. */
+    val jvmPackage: String = "",
 ) {
     val sources = mutableMapOf<String, String>()
     private val cache = mutableMapOf<String, Module>()

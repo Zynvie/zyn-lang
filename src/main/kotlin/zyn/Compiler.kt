@@ -10,7 +10,9 @@ import zyn.TokenType.*
 /*
  * The compiler: turns each type-checked Zyn file of a program into a JVM class.
  *
- *   geometry.zyn → class GeometryZyn (utils/text.zyn → utils/TextZyn, the prelude → ZynPrelude)
+ *   geometry.zyn → class GeometryZyn (utils/text.zyn → utils/TextZyn, the prelude → ZynPrelude),
+ *   in a project's package (zynproject.<project>, or <group>.<project>): zynproject/hello_zyn/utils/TextZyn
+ *   Classes and interfaces are JVM classes of their own, in the file's package: zynproject/hello_zyn/utils/Dog
  *     - each top-level fn      → a static method
  *     - each top-level let/var → a static field
  *     - the top-level code     → zyn$run() for the main file; zyn$init() for an imported file, which runs
@@ -68,7 +70,10 @@ private fun notYet(what: String, milestone: String, pos: Pos): Nothing =
  * What the compilers of a program's files share: where each declaration lives on the JVM.
  * Every file is declared (registered here) before any is compiled, so files can use each other.
  */
-class JvmProgram(val checker: Checker) {
+class JvmProgram(val checker: Checker, basePackage: String = "") {
+    /** A project's package ("zynproject/hello_zyn/"), before every class of the program; "" for a single file. */
+    private val prefix = if (basePackage.isEmpty()) "" else "$basePackage/"
+
     /** File key ("" for the main file, PRELUDE_FILE, or a module's file) → its JVM class. */
     val classes = mutableMapOf<String, String>()
 
@@ -82,8 +87,11 @@ class JvmProgram(val checker: Checker) {
     val shapeFields = java.util.IdentityHashMap<Any, String>()
     val recordParams = java.util.IdentityHashMap<Any, List<Param>>()
 
-    /** The JVM class for a file: the main file by its name, modules in packages by their folders. */
-    fun classFor(fileKey: String, mainFile: String): String = when (fileKey) {
+    /**
+     * The JVM class for a file: the main file by its name, modules in packages by their folders, all in the
+     * project's package: src/pets/dogs.zyn of the project hello-zyn → zynproject/hello_zyn/pets/DogsZyn.
+     */
+    fun classFor(fileKey: String, mainFile: String): String = prefix + when (fileKey) {
         "" -> classNameFor(mainFile)
         PRELUDE_FILE -> "ZynPrelude"
         else -> fileKey.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" } + classNameFor(fileKey)
@@ -120,8 +128,15 @@ class Compiler(private val checker: Checker, private val file: String, private v
     private val extensionNames = java.util.IdentityHashMap<FnDecl, String>()
     private val sigToDecl by lazy { java.util.IdentityHashMap<Sig, FnDecl>().also { m -> checker.fnSigs.forEach { (d, sig) -> m[sig] = d } } }
 
-    /** The JVM name of a Zyn class: Animal in app.zyn → AppZyn$Animal. */
-    private fun jvmName(info: ClassInfo) = "${program.owners[info] ?: className}\$${info.name}"
+    /**
+     * The JVM name of a Zyn class: its own name, in its file's package (the file's folder), like Kotlin.
+     * Animal in app.zyn → Animal; in pets/dogs.zyn → pets.Animal. Java, and tools that load classes by
+     * name (plugin.yml, frameworks), use these names.
+     */
+    private fun jvmName(info: ClassInfo): String {
+        val pkg = (program.owners[info] ?: className).substringBeforeLast('/', "")
+        return if (pkg.isEmpty()) info.name else "$pkg/${info.name}"
+    }
     private var lambdaCount = 0
     private val fnRefClasses = java.util.IdentityHashMap<FnDecl, String>()
     private lateinit var statements: List<Stmt>
@@ -399,10 +414,6 @@ class Compiler(private val checker: Checker, private val file: String, private v
         w.visit(V17, access, name, null, if (decl.isInterface) "java/lang/Object" else superName,
             info.interfaces.map { superJvmName(it) }.toTypedArray())
         w.visitSource(file, null)
-        // A nested class of the file's class, so Java sees its simple name (Square, not AppZyn$Square)
-        val nestedAccess = ACC_PUBLIC or ACC_STATIC or (if (decl.isInterface) ACC_INTERFACE or ACC_ABSTRACT else 0)
-        w.visitInnerClass(name, className, info.name, nestedAccess)
-        cw.visitInnerClass(name, className, info.name, nestedAccess)
         writeAnnotations(decl, w::visitAnnotation)
 
         if (!decl.isInterface) {

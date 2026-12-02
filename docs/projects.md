@@ -75,6 +75,7 @@ dependencies {
 | `name` | The folder's name | The project's name, used for the jar's name |
 | `version` | `"0.1.0"` | Its version, also in the jar's name |
 | `main` | `"src/main.zyn"` | The program's entry point. Imports start from its folder: `import util.text` is `src/util/text.zyn` |
+| `group` | `"zynproject"` | The start of the [package](#class-names-on-the-jvm) of the project's classes, like `"dev.emir"` |
 
 ### repositories
 
@@ -124,6 +125,29 @@ implementation: compiled against, used when running, and bundled in the jar
 ```
 
 Libraries are downloaded once, into `~/.zyn/maven` (or `$ZYN_HOME/maven`), and shared by all projects.
+
+## Class names on the JVM
+
+A project's classes are in a package of their own, `zynproject.<project name>`, followed by the folders under `src/`. A class keeps its name:
+
+| Code in the project `hello-zyn` | JVM class |
+|---|---|
+| `class HelloPlugin` in `src/hello.zyn` | `zynproject.hello_zyn.HelloPlugin` |
+| `class Dog` in `src/pets/dogs.zyn` | `zynproject.hello_zyn.pets.Dog` |
+| The functions and `let`s of `src/pets/dogs.zyn` | `zynproject.hello_zyn.pets.DogsZyn` |
+
+These are the names to use wherever something outside Zyn loads a class by name, like a plugin's `plugin.yml` or a framework's configuration. A project name that isn't a valid Java name is made into one: `-` becomes `_`, so `hello-zyn` is `hello_zyn`.
+
+To use your own package instead of `zynproject`, set `group`, as in Maven and Gradle:
+
+```zyn build
+project {
+    name = "hello-zyn"
+    group = "dev.emir"
+}
+```
+
+Then `HelloPlugin` is `dev.emir.hello_zyn.HelloPlugin`. Single files outside a project have no package: `class Dog` in `app.zyn` is just `Dog`.
 
 ## Using a library
 
@@ -185,4 +209,4 @@ dependencies {
 }
 ```
 
-`zyn build` makes `build/hello-zyn-1.0.0.jar`, with the plugin, Zyn's runtime and `plugin.yml`, but not Paper's API, which the server provides.
+`zyn build` makes `build/hello-zyn-1.0.0.jar`, with the plugin, Zyn's runtime and `plugin.yml`, but not Paper's API, which the server provides. Its `plugin.yml` names the plugin's class as `main: zynproject.hello_zyn.HelloPlugin`.

@@ -238,7 +238,7 @@ Speed (`fib(27)` plus a 3-million-step loop): interpreter 1.37 s, JVM 0.08 s, na
 | `Int`, `Float`, `Bool`, `Char` | `long`, `double`, `boolean`, `char` (boxed when generic or nullable) |
 | `String` | `java.lang.String` |
 | `List`, `Map` | `java.util.List`, `java.util.Map`, so they work with Java code directly *(decided)* |
-| `class`, `interface` | JVM classes and interfaces (`AppZyn$Dog`), with public fields. Classes without their own `toString()` get one printing `Dog(name=Rex, legs=4)`, like the interpreter |
+| `class`, `interface` | JVM classes and interfaces with their own names (`Dog`, or `utils.Dog` in `utils/text.zyn`), with public fields. Classes without their own `toString()` get one printing `Dog(name=Rex, legs=4)`, like the interpreter |
 | Overriding | Overrides use the JVM signature of the topmost declaration, so a generic interface method (`fn get(): T`) and its `Int` override dispatch correctly |
 | Extension functions | Static methods taking the receiver first |
 | `data`, enum variants | A `zyn.runtime.Record`: a shape (type name, variant name, field names) and the values. Like the interpreter, so printing, `==` and `copy` behave the same |
@@ -278,7 +278,11 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   `@EventHandler fn onJoin(event: PlayerJoinEvent)`, `@Deprecated(since = "2")`. Values are constants: numbers,
   strings, booleans, Java enum constants and lists of them. An annotated method with Java-typed parameters gets a
   twin with the real parameter classes in its signature (Java tools look for those), which carries the annotations.
-- Zyn classes are nested classes of the file's class (`AppZyn$Square`), so Java sees their simple names.
+- Zyn classes are JVM classes with their own names, in their file's package (like Kotlin), not nested in the file's
+  class: tools that load classes by name (`plugin.yml`, frameworks) can be given a plain name *(decided)*. A project's
+  classes are all in the package `zynproject.<project>` (`-` → `_`), or `<group>.<project>` when build.zyn sets a
+  group, so projects never mix with each other or with Zyn's own `zyn.runtime`. Single files have no package.
+  A class can't be named like a file's class (`AppZyn`) or another class of its folder; the compiler says so.
 - A file's top-level code runs once, in `zyn$init()`: when the program starts, when it's imported, or when Java
   first uses one of its classes (a server creating a plugin's class), so top-level values are always set up.
 - A missing class on the classpath is an error that names the class, not a crash.

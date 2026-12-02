@@ -181,10 +181,21 @@ class JavaTest {
         thread.contextClassLoader = loader
         try {
             val greeter = loader.loadClass("demo.Greeter")
-            assertEquals("set up by the file", greeter.getMethod("callFromJava", String::class.java, String::class.java).invoke(null, "AppZyn\$Thing", "hello"))
+            assertEquals("set up by the file", greeter.getMethod("callFromJava", String::class.java, String::class.java).invoke(null, "Thing", "hello"))
         } finally {
             thread.contextClassLoader = saved
         }
+    }
+
+    @Test
+    fun `Zyn classes have their own names on the JVM`() {
+        // Like Kotlin: a class is named as declared, in its file's folder as package; the file's class holds its functions
+        val loader = ModuleLoader(null, virtualFiles = mapOf("pets/dogs.zyn" to "class Dog(let name: String)\n"))
+        val program = compileSource("import pets.dogs.{Dog}\nclass Cat\nprintln(Dog(\"Rex\").name)", "app.zyn", loader).program!!
+        val names = program.classes.keys
+        assertTrue("Cat" in names && "pets/Dog" in names && "AppZyn" in names && "pets/DogsZyn" in names, names.toString())
+        val clash = kotlin.test.assertFailsWith<ZynError> { compileSource("class AppZyn", "app.zyn") }
+        assertContains(clash.message, "'AppZyn'")
     }
 
     @Test
@@ -193,7 +204,7 @@ class JavaTest {
         val loader = BytesClassLoader(program.classes, java.net.URLClassLoader(arrayOf(library.toURI().toURL()), Zyn::class.java.classLoader))
         @Suppress("UNCHECKED_CAST")
         val listen = loader.loadClass("demo.Listen") as Class<out kotlin.Annotation>
-        val listener = loader.loadClass("AppZyn\$Listener")
+        val listener = loader.loadClass("Listener")
         assertEquals("Listener", listener.simpleName)
         val onClass = listener.getAnnotation(listen)!!
         assertEquals("main", listen.getMethod("value").invoke(onClass))

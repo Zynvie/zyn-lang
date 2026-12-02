@@ -19,7 +19,7 @@ class Workspace(val project: Project?, val classpaths: Classpaths?) {
         val cp = classpaths
         val compile = extra + (if (test) cp?.test else cp?.compile).orEmpty()
         val runtime = extra + (if (test) cp?.test else cp?.runtime).orEmpty()
-        return ModuleLoader(root, classpath = compile.distinct(), runtimeClasspath = runtime.distinct())
+        return ModuleLoader(root, classpath = compile.distinct(), runtimeClasspath = runtime.distinct(), jvmPackage = project?.jvmPackage ?: "")
     }
 
     /** How to show [file] in messages: relative to the current folder, if it's inside it, or in full. */
