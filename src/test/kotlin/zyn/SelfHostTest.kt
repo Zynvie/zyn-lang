@@ -312,6 +312,53 @@ class SelfHostTest {
         compare("check", testPrograms, ::expectedCheck)
     }
 
+    // ---- The C generator ----
+
+    /** Programs this compiler made C for, and programs it crashed on (nothing to compare with). */
+    private var compiledToC = 0
+    private val crashes = mutableListOf<String>()
+
+    /**
+     * The C this compiler makes for a file, or the error it stops with: (exit code, C, error output). Null if the
+     * file has type errors (the checker tests compare those), uses Java, or this compiler crashes on it.
+     */
+    private fun expectedC(source: String, path: String, testMode: Boolean): Triple<Int, String, String>? {
+        val loader = ModuleLoader(File(path).parentFile)
+        val sources = { mapOf(path to source) + loader.sources }
+        return try {
+            val (c, _) = compileToC(source, path, loader, testMode)
+            if (c == null) null else Triple(0, c, "").also { compiledToC++ }
+        } catch (e: ZynError) {
+            if (e.message.startsWith("Native programs can't use Java")) null
+            else Triple(65, "", formatError(e, sources(), path) + "\n")
+        } catch (e: RuntimeException) {
+            crashes += "$path: $e"
+            null
+        }
+    }
+
+    private fun compareC(command: String, cases: List<Pair<String, String>>, testMode: Boolean) {
+        compare(command, cases) { source, path -> expectedC(source, path, testMode) }
+        println("$command: compared the C for $compiledToC of ${cases.size} files; this compiler crashed on ${crashes.size}")
+        crashes.forEach { println("  $it") }
+    }
+
+    @Test
+    fun `the same C for every Zyn file`() {
+        compareC("c", corpus, false)
+    }
+
+    @Test
+    fun `the same C for the programs in the tests`() {
+        compareC("c", testPrograms, false)
+    }
+
+    @Test
+    fun `the same C for running tests`() {
+        val withTests = (corpus + testPrograms).filter { "test \"" in it.second }
+        compareC("c-test", withTests, true)
+    }
+
     @Test
     fun `the built-in signatures and prelude in the Zyn-written compiler are up to date`() {
         val file = File(root, "compiler/src/check/builtins.zyn")
@@ -323,7 +370,7 @@ class SelfHostTest {
     }
 }
 
-/** compiler/src/check/builtins.zyn: the built-in signatures (StdlibTypes.kt) and the prelude (Prelude.kt) as Zyn strings. */
+/** compiler/src/check/builtins.zyn: the built-in signatures (StdlibTypes.kt), the prelude (Prelude.kt) and Zyn's version as Zyn strings. */
 fun builtinSources(): String {
     fun escape(line: String) = line.replace("\\", "\\\\").replace("\"", "\\\"").replace("{", "\\{").replace("}", "\\}")
         .replace("\t", "\\t").replace("\r", "\\r")
@@ -331,5 +378,5 @@ fun builtinSources(): String {
         "let $name = [\n" + text.split("\n").joinToString(",\n") { "    \"" + escape(it) + "\"" } + "\n].joinToString(\"\\n\")\n"
     return "// The built-in signatures and the prelude, from the Kotlin compiler's StdlibTypes.kt and Prelude.kt.\n" +
         "// SelfHostTest writes this file: don't change it by hand.\n\n" +
-        "let PRELUDE_FILE = \"$PRELUDE_FILE\"\n\n" + lines("STDLIB_SIGNATURES", STDLIB_SIGNATURES) + "\n" + lines("PRELUDE", PRELUDE)
+        "let PRELUDE_FILE = \"$PRELUDE_FILE\"\n\nlet ZYN_VERSION = \"$ZYN_VERSION\"\n\n" + lines("STDLIB_SIGNATURES", STDLIB_SIGNATURES) + "\n" + lines("PRELUDE", PRELUDE)
 }

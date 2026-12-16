@@ -169,6 +169,34 @@ class Checker(let loader: ModuleLoader) {
 
     fn isTopLevel(): Bool = scope.fileLevel || scope == preludeScope
 
+    // ---- For the code generator, once the program is checked ----
+
+    fn enumInfo(name: String): EnumInfo? = enumOf(zynType(name))
+    fn dataInfo(name: String): DataInfo? = dataOf(zynType(name))
+    fn classInfo(name: String): ClassInfo? = classOf(zynType(name))
+
+    // The class that declares property [name] of class type [t] (which may inherit it)
+    fn propertyOwner(t: Type, name: String): ClassInfo? {
+        let info = classInfoOf(t)
+        if info == null {
+            return null
+        }
+        if info.properties.containsKey(name) {
+            return info
+        }
+        let superclass = info.superclass
+        if superclass == null {
+            return null
+        }
+        return propertyOwner(superclass, name)
+    }
+
+    // The class's version of method [name]: its own, or inherited (for super calls and dispatch)
+    fn findMethodInfo(t: Type, name: String): MethodInfo? = findMethod(t, name)?.method
+
+    // The signature of a method, with its declaring class's type parameters as they are
+    fn methodSigOf(m: MethodInfo): Sig = sigOf(m.sym)
+
     fn recordRef(node: Int, sym: Sym?) {
         match sym {
             VarSym(v) -> {
@@ -1139,6 +1167,7 @@ class Checker(let loader: ModuleLoader) {
         }
         let sig = Sig(decl.name, decl.typeParams, receiver, params, ret, kind)
         sym.sig = sig
+        sig.decl = decl
         fnSigs[decl.id] = sig
         scope = saved
         return sig

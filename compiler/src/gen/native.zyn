@@ -1,0 +1,2510 @@
+// The C generator, a port of the Kotlin compiler's NativeCompiler.kt: turns a type-checked program into the text of
+// one C file, which Zig's C compiler builds together with the runtime (src/main/resources/native).
+//
+//   top-level fn      -> a C function (plus a small wrapper that counts nested calls)
+//   top-level let/var -> a global variable
+//   top-level code    -> zyn_run(), started by main() through the runtime
+//
+// Expressions that need statements inside them use GNU statement expressions: ({ ...; value; }).
+//
+// It must give exactly the same C text as the Kotlin one (SelfHostTest compares them), so it makes its names in the
+// same order: each fresh() call happens at the same point as there.
+
+import syntax.token.{Pos, Token, TokenType}
+import syntax.ast.{TypeRef, Param, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, NamedArg, pos, id}
+import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
+import check.symbols.{Sig, SigParam, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
+import check.checker.{Checker}
+import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
+import gen.freevars.{usedNames, usedNamesIn, capturedInside}
+import report.{formatError}
+
+// Where `continue` and `break` jump to in a loop
+data Loop(continueLabel: String, breakLabel: String)
+
+// A variable in the generated C: [c] reads or writes it, [storage] is the C type it's kept as (ZynVal for cells),
+// [cell] is its ZynVal* for a `var` that lambdas share, and [nested] is set for a fn declared inside another
+data NVar(c: String, type: Type, storage: String, cell: String? = null, nested: FnNode? = null)
+
+// C code and its C type
+data Code(text: String, ctype: String)
+
+// One file of the program: [key] is "" for the main file, PRELUDE_FILE, or a module's file
+data ProgramFile(key: String, name: String, statements: List<Stmt>)
+
+// fn main() with code beside it, or with too many parameters: compiled programs stop with this when they start
+data MainProblem(message: String, pos: Pos)
+
+fn compileError(message: String, at: Pos): Nothing {
+    eprintln(formatError("Compile error", message, at))
+    exit(65)
+}
+
+// Something the type checker allows but the native compiler can't handle: a gap in Zyn
+fn nativeNotYet(what: String, at: Pos): Nothing =
+    compileError("The native compiler can't handle {what} yet. 'zyn run' can run it (please report this as a bug)", at)
+
+// The program's files: the prelude, the imported files in the order they first run, then the main file
+fn programFiles(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, file: String): List<ProgramFile> {
+    let files = mutableListOf(ProgramFile(PRELUDE_FILE, PRELUDE_FILE, prelude))
+    for m in checker.moduleOrder {
+        files.add(ProgramFile(m.file, m.file, m.program))
+    }
+    files.add(ProgramFile("", file, program))
+    return files
+}
+
+// A file with fn main() may only declare things at the top level, and main() takes no parameters (or the arguments)
+fn mainProblem(stmts: List<Stmt>): MainProblem? {
+    var found: FnNode? = null
+    for s in stmts {
+        match s {
+            FnDecl(f) -> {
+                if found == null && f.name == "main" && f.receiver == null {
+                    found = f
+                }
+            }
+            _ -> {}
+        }
+    }
+    let main = found
+    if main == null {
+        return null
+    }
+    for s in stmts {
+        let declares = match s {
+            FnDecl(_) -> true
+            LetStmt(_) -> true
+            DataDecl(_) -> true
+            EnumDecl(_) -> true
+            ClassDecl(_) -> true
+            ImportStmt(_, _, _, _) -> true
+            TestDecl(_, _, _, _) -> true
+            _ -> false
+        }
+        if !declares {
+            return MainProblem("This file has fn main(), so the top level can only declare things (fn, let, var, data, enum, class, interface). Move this code into main()", s.pos())
+        }
+    }
+    if main.params.size > 1 {
+        return MainProblem("main() takes no parameters, or one: fn main(args: List<String>)", main.pos)
+    }
+    return null
+}
+
+// ---- C text helpers ----
+
+let octalDigits = "01234567".toList()
+let hexChars = "0123456789abcdef".toList()
+
+// A C string literal for [s], as UTF-8, with everything unusual escaped
+fn cString(s: String): String {
+    let sb = StringBuilder()
+    sb.append("\"")
+    for c in s {
+        let code = c.code
+        if code < 128 {
+            addByte(sb, code)
+        } else {
+            for b in utf8Bytes(code) {
+                addByte(sb, b)
+            }
+        }
+    }
+    sb.append("\"")
+    return sb.toString()
+}
+
+fn addByte(sb: StringBuilder, b: Int) {
+    if b == 34 {
+        sb.append("\\\"")
+    } else if b == 92 {
+        sb.append("\\\\")
+    } else if b == 63 {
+        sb.append("\\?") // avoids C trigraphs
+    } else if b >= 32 && b <= 126 {
+        sb.append(b.toChar())
+    } else {
+        sb.append("\\{octalDigits[b / 64]}{octalDigits[b / 8 % 8]}{octalDigits[b % 8]}")
+    }
+}
+
+fn utf8Bytes(code: Int): List<Int> {
+    if code < 128 {
+        return [code]
+    }
+    if code < 2048 {
+        return [192 + code / 64, 128 + code % 64]
+    }
+    if code < 65536 {
+        return [224 + code / 4096, 128 + code / 64 % 64, 128 + code % 64]
+    }
+    return [240 + code / 262144, 128 + code / 4096 % 64, 128 + code / 64 % 64, 128 + code % 64]
+}
+
+// The number of bytes [s] takes as UTF-8
+fn utf8Length(s: String): Int {
+    var n = 0
+    for c in s {
+        let code = c.code
+        n += if code < 128 { 1 } else if code < 2048 { 2 } else if code < 65536 { 3 } else { 4 }
+    }
+    return n
+}
+
+let minInt = -9223372036854775807 - 1
+
+fn intLiteral(v: Int): String = if v == minInt { "INT64_MIN" } else { "INT64_C({v})" }
+
+fn floatLiteral(d: Float): String {
+    if d != d {
+        return "NAN"
+    }
+    if d - d != 0.0 {
+        return if d > 0.0 { "INFINITY" } else { "(-INFINITY)" }
+    }
+    // Hex floats are exact, so the number is the same bit for bit
+    let text = hexFloat(d)
+    return if text.startsWith("-") { "({text})" } else { text }
+}
+
+// The smallest normal float, 2^-1022
+let minNormal = halved(1.0, 1022)
+
+fn halved(x: Float, times: Int): Float {
+    var v = x
+    var n = 0
+    while n < times {
+        v = v / 2.0
+        n += 1
+    }
+    return v
+}
+
+// A float written like Java's Double.toHexString writes it: 0x1.8p1 for 3.0
+fn hexFloat(d: Float): String {
+    var x = d
+    var sign = ""
+    if x < 0.0 {
+        sign = "-"
+        x = -x
+    }
+    if x == 0.0 {
+        return "{sign}0x0.0p0"
+    }
+    if x < minNormal {
+        // Subnormal: x is a multiple of 2^-1074
+        var n = 0
+        while n < 1074 {
+            x = x * 2.0
+            n += 1
+        }
+        return "{sign}0x0.{hexDigits(x.toInt())}p-1022"
+    }
+    var exponent = 0
+    while x >= 2.0 {
+        x = x / 2.0
+        exponent += 1
+    }
+    while x < 1.0 {
+        x = x * 2.0
+        exponent -= 1
+    }
+    var fraction = x - 1.0
+    var n = 0
+    while n < 52 {
+        fraction = fraction * 2.0
+        n += 1
+    }
+    return "{sign}0x1.{hexDigits(fraction.toInt())}p{exponent}"
+}
+
+// 52 bits as hex digits, without zeros at the end (but at least one digit)
+fn hexDigits(bits: Int): String {
+    let digits = mutableListOf<Char>()
+    var v = bits
+    var n = 0
+    while n < 13 {
+        digits.insert(0, hexChars[v % 16])
+        v = v / 16
+        n += 1
+    }
+    var end = 13
+    while end > 1 && digits[end - 1] == '0' {
+        end -= 1
+    }
+    return digits.take(end).joinToString("")
+}
+
+// Converts [code] of C type [from] to the C type [to], boxing into or unboxing out of ZynVal
+fn adapt(code: String, from: String, to: String): String {
+    if from == to {
+        return code
+    }
+    if to == "void" {
+        return "(void)({code})"
+    }
+    if to == "ZynVal" {
+        return match from {
+            "int64_t" -> "zyn_v_int({code})"
+            "double" -> "zyn_v_float({code})"
+            "bool" -> "zyn_v_bool({code})"
+            "uint32_t" -> "zyn_v_char({code})"
+            "ZynString*" -> "zyn_v_str({code})"
+            _ -> "(\{ (void)({code}); zyn_v_unit(); \})" // ZynUnit or void: a Unit value
+        }
+    }
+    if from == "ZynVal" {
+        return match to {
+            "int64_t" -> "zyn_as_int({code})"
+            "double" -> "zyn_as_float({code})"
+            "bool" -> "zyn_as_bool({code})"
+            "uint32_t" -> "zyn_as_char({code})"
+            "ZynString*" -> "zyn_as_str({code})"
+            _ -> "((ZynUnit)0)"
+        }
+    }
+    if from == "int64_t" && to == "double" {
+        return "((double)({code}))"
+    }
+    if from == "void" && to == "ZynUnit" {
+        return "(\{ (void)({code}); (ZynUnit)0; \})"
+    }
+    return code
+}
+
+fn isUnitType(t: Type): Bool = norm(t) == tUnit || norm(t) == tNothing
+
+// How built-in functions are named in the runtime: fn_listOf, seq_take, list_add, string_uppercase, ... (StdNames.kt)
+fn stdPrefix(receiver: Type?): String {
+    if receiver == null {
+        return "fn"
+    }
+    return match simpleName(receiver) ?? "" {
+        "Iterable" -> "seq"
+        "List" -> "list"
+        "MutableList" -> "list"
+        "Map" -> "map"
+        "MutableMap" -> "map"
+        "Range" -> "range"
+        "String" -> "string"
+        "Char" -> "char"
+        "Int" -> "int"
+        "Float" -> "float"
+        "Bool" -> "bool"
+        _ -> panic("Unexpected built-in receiver {show(receiver)}")
+    }
+}
+
+fn stdName(sig: Sig): String = stdPrefix(sig.receiver) + "_" + sig.name
+
+// The element types of something a `for` loop can go through, by number of loop variables
+fn loopTypes(iterable: Type, names: Int): List<Type> {
+    let args = match norm(iterable) {
+        SimpleType(_, a) -> a
+        _ -> []
+    }
+    return match simpleName(iterable) ?? "" {
+        "Map" -> args
+        "MutableMap" -> args
+        "List" -> if names == 2 { [tInt, args[0]] } else { [args[0]] }
+        "MutableList" -> if names == 2 { [tInt, args[0]] } else { [args[0]] }
+        "String" -> if names == 2 { [tInt, tChar] } else { [tChar] }
+        _ -> if names == 2 { [tInt, tInt] } else { [tInt] } // Range
+    }
+}
+
+// The element type that `x[i]` gives, and that `x[i] = ...` stores
+fn elementType(collection: Type): Type {
+    let args = match norm(collection) {
+        SimpleType(_, a) -> a
+        _ -> []
+    }
+    return match simpleName(collection) ?? "" {
+        "List" -> args[0]
+        "MutableList" -> args[0]
+        "Map" -> args[1]
+        "MutableMap" -> args[1]
+        _ -> tChar // String
+    }
+}
+
+fn isMapName(name: String): Bool = name == "Map" || name == "MutableMap"
+
+// What a shape is for: a data type or a variant. The infos are classes, so keys compare by identity (two files may
+// declare types of the same name, like the prelude's Result and a program's own)
+enum ShapeKey {
+    DataKey(info: DataInfo)
+    VariantKey(variant: VariantInfo)
+}
+
+fn dataKey(info: DataInfo): ShapeKey = DataKey(info)
+
+fn variantKey(v: VariantInfo): ShapeKey = VariantKey(v)
+
+// The key of a data type's or variant's shape
+fn targetKey(t: Target?): ShapeKey? = match t {
+    DataTarget(info) -> dataKey(info)
+    VariantTarget(v) -> variantKey(v)
+    _ -> null
+}
+
+fn isUpperName(name: String): Bool {
+    let c = name.toList()[0]
+    return c.uppercase() == c && c.lowercase() != c
+}
+
+fn opOf(op: TokenType): TokenType = match op {
+    PLUS_EQ -> PLUS
+    MINUS_EQ -> MINUS
+    STAR_EQ -> STAR
+    SLASH_EQ -> SLASH
+    _ -> PERCENT
+}
+
+fn indexOfName(names: List<String>, name: String): Int = names.indexOf(name)
+
+// ---- The compiler ----
+
+class NativeCompiler(let checker: Checker, let file: String) {
+    let out = StringBuilder()
+    // C names of cached string literals
+    let literals = mutableListOf<String>()
+
+    // Top-level let/vars of every file (by the LetDecl's id) -> their C global, and each file's by name
+    let globals = mutableMapOf<Int, NVar>()
+    let fileGlobals = mutableMapOf<String, MutableMap<String, Int>>()
+
+    // The program's files: an error's line number says which one (see ZYN_FILE_LINES in zyn.h)
+    let fileNumbers = mutableMapOf<String, Int>()
+    let fileNames = mutableListOf<String>()
+
+    // The file being compiled ("" for the main file, PRELUDE_FILE, or a module's file)
+    var currentFile = ""
+
+    // C functions made for lambdas, nested fns and fns used as values
+    let lambdaPrototypes = StringBuilder()
+    let lambdaBodies = StringBuilder()
+    let fnRefs = mutableMapOf<String, String>()
+
+    // Data types and variants -> the C name of their shape, and their declared fields
+    let shapes = mutableMapOf<ShapeKey, String>()
+    let recordParams = mutableMapOf<ShapeKey, List<Param>>()
+    let shapeText = StringBuilder()
+
+    // The main file's fns by name (for main()), and every top-level fn's C name (by the FnNode's id)
+    let functions = mutableMapOf<String, FnNode>()
+    let fnNames = mutableMapOf<Int, String>()
+    var counter = 0
+
+    // Classes and interfaces, and the C text made for them
+    let classDecls = mutableListOf<ClassNode>()
+    let classPrototypes = StringBuilder()
+    let classTables = StringBuilder()
+    let classBodies = StringBuilder()
+
+    // Each method name in the program gets a vtable slot
+    let slots = mutableMapOf<String, Int>()
+
+    // Extension functions: their C names (overloads for different receivers get different names)
+    let extensionNames = mutableMapOf<Int, String>()
+
+    // A line number for the C code: lines of imported files carry the file's number
+    fn ln(at: Pos): Int = (fileNumbers[at.file] ?? 0) * 1000000 + at.line
+
+    fn fresh(prefix: String): String {
+        let name = "{prefix}_{counter}"
+        counter += 1
+        return name
+    }
+
+    fn addShape(cName: String, key: ShapeKey, typeName: String, name: String, params: List<Param>, isVariant: Bool) {
+        shapes[key] = cName
+        recordParams[key] = params
+        var fields = "NULL"
+        if params.isNotEmpty() {
+            shapeText.appendLine("static const char* const {cName}_fields[] = \{{params.joinToString(", ", { p -> cString(p.name) })}\};")
+            fields = "{cName}_fields"
+        }
+        shapeText.appendLine("static const ZynShape {cName} = \{{cString(typeName)}, {cString(name)}, {params.size}, {fields}, {isVariant}\};")
+    }
+
+    fn shape(key: ShapeKey?, at: Pos): String {
+        if key == null {
+            compileError("This type was never declared", at)
+        }
+        return shapes[key] ?? compileError("This type was never declared", at)
+    }
+
+    // The C name of a top-level fn or extension function
+    fn cName(f: FnNode): String = fnNames[f.id] ?? extensionNames[f.id] ?? compileError("'{f.name}' was never declared", f.pos)
+
+    // The prefix for a file's C names: none for the main file, m1_, m2_, ... for the others
+    fn prefix(fileKey: String): String = if fileKey == "" { "" } else { "m{fileNumbers[fileKey] ?? 0}_" }
+
+    fn fnSig(f: FnNode): Sig = checker.fnSigs[f.id] ?? compileError("'{f.name}' was never type-checked", f.pos)
+
+    fn newGen(name: String, topLevel: Bool = false, returnCType: String = "void", cellNames: Map<String, Bool> = mutableMapOf<String, Bool>(), boxedReturn: Bool = false, unitReturn: Bool = false): FnGen =
+        FnGen(this, name, topLevel, returnCType, cellNames, boxedReturn, unitReturn, currentFile)
+
+    // Compiles a program's files (the prelude, the imported files in the order they first run, then the main file) to
+    // the text of one C file. With [testMode], main() runs the main file's tests instead
+    fn compile(files: List<ProgramFile>, testMode: Bool): String {
+        var main = files[0]
+        for f in files {
+            if f.key == "" {
+                main = f
+            }
+        }
+        checkCompilable()
+        fileNumbers[file] = 0
+        fileNames.add(file)
+        for f in files {
+            if f.key != "" {
+                fileNumbers[f.name] = fileNames.size
+                fileNames.add(f.name)
+            }
+        }
+        for f in files {
+            declare(f)
+        }
+
+        for c in classDecls {
+            let info = classOfDecl(c)
+            for name, _ in info.methods {
+                if !slots.containsKey(name) {
+                    slots[name] = slots.size
+                }
+            }
+        }
+        let body = StringBuilder()
+        for f in files {
+            currentFile = f.key
+            for s in f.statements {
+                match s {
+                    FnDecl(fnNode) -> body.append(function(fnNode))
+                    _ -> {}
+                }
+            }
+        }
+        currentFile = ""
+        compileClasses()
+        for f in files {
+            currentFile = f.key
+            body.append(runFunction(f))
+        }
+        currentFile = ""
+        if testMode {
+            body.append(testFunctions(main))
+        }
+
+        out.appendLine("// Generated by Zyn {ZYN_VERSION} from {file}. Don't edit; change the .zyn file instead.")
+        out.appendLine("#include \"zyn.h\"")
+        out.appendLine("")
+        for lit in literals {
+            out.appendLine("static ZynString* {lit};")
+        }
+        out.append(shapeText.toString())
+        for _, v in globals {
+            out.appendLine("static {v.storage} {v.c};")
+        }
+        for f in files {
+            for s in f.statements {
+                match s {
+                    FnDecl(fnNode) -> out.appendLine(prototype(fnNode, "") + ";")
+                    _ -> {}
+                }
+            }
+        }
+        for f in files {
+            if f.key != "" {
+                out.appendLine("static void zyn_init_{fileNumbers[f.name] ?? 0}(void);")
+            }
+        }
+        out.append(classPrototypes.toString())
+        out.append(classTables.toString())
+        out.append(lambdaPrototypes.toString())
+        out.appendLine("")
+        out.append(lambdaBodies.toString())
+        out.append(classBodies.toString())
+        out.append(body.toString())
+        out.appendLine("static const char* const zyn_file_names[] = \{{fileNames.joinToString(", ", { n -> cString(n) })}\};")
+        out.appendLine("")
+        out.appendLine("int main(int argc, char** argv) \{")
+        out.appendLine("    zyn_set_args(argc, argv);")
+        out.appendLine("    zyn_file = {cString(file)};")
+        out.appendLine("    zyn_files = zyn_file_names;")
+        out.appendLine("    zyn_nfiles = {fileNames.size};")
+        // Globals that may point into the heap, for the garbage collector
+        for lit in literals {
+            out.appendLine("    zyn_gc_root(&{lit}, sizeof {lit});")
+        }
+        for _, v in globals {
+            if v.storage == "ZynVal" || v.storage == "ZynString*" {
+                out.appendLine("    zyn_gc_root(&{v.c}, sizeof {v.c});")
+            }
+        }
+        if testMode {
+            let n = main.statements.count({ s -> s is TestDecl })
+            let names = if n == 0 { "NULL" } else { "zyn_test_names" }
+            let tests = if n == 0 { "NULL" } else { "zyn_tests" }
+            out.appendLine("    return zyn_start_tests(zyn_test_init, {n}, {names}, {tests}, {cString(file)});")
+        } else {
+            out.appendLine("    return zyn_start(zyn_run);")
+        }
+        out.appendLine("\}")
+        return out.toString()
+    }
+
+    // Things the type checker allows that the compilers can't handle yet
+    fn checkCompilable() {
+        if checker.duplicateTypes.isNotEmpty() {
+            eprintln("Compile error: Two files declare a type named '{checker.duplicateTypes[0]}'. The compilers can't tell them apart yet; rename one of them. 'zyn run' can run it")
+            exit(65)
+        }
+    }
+
+    fn classOfDecl(c: ClassNode): ClassInfo = match checker.declInfos[c.id] {
+        IsClass(info) -> info
+        _ -> compileError("This type was never declared", c.pos)
+    }
+
+    // Registers a file's declarations: C names for its fns and globals, shapes for its types
+    fn declare(f: ProgramFile) {
+        currentFile = f.key
+        let pre = prefix(f.key)
+        if !fileGlobals.containsKey(f.key) {
+            fileGlobals[f.key] = mutableMapOf<String, Int>()
+        }
+        let fileLets = fileGlobals[f.key] ?? mutableMapOf<String, Int>()
+        for stmt in f.statements {
+            match stmt {
+                FnDecl(fnNode) -> {
+                    if fnNode.receiver != null {
+                        extensionNames[fnNode.id] = "zx_{fnNode.name}_{extensionNames.size}"
+                    } else {
+                        fnNames[fnNode.id] = "zf_{pre}{fnNode.name}"
+                    }
+                    if fnNode.receiver == null && f.key == "" {
+                        functions[fnNode.name] = fnNode
+                    }
+                }
+                LetStmt(d) -> {
+                    let type = checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos)
+                    globals[d.id] = NVar("zg_{pre}{d.name}", type, cType(type, d.pos))
+                    fileLets[d.name] = d.id
+                }
+                DataDecl(d) -> {
+                    match checker.declInfos[d.id] {
+                        IsData(info) -> addShape("zshape_{pre}{d.name}", dataKey(info), d.name, d.name, d.fields, false)
+                        _ -> {}
+                    }
+                }
+                EnumDecl(d) -> {
+                    match checker.declInfos[d.id] {
+                        IsEnum(info) -> {
+                            for i in 0..<minOf(info.variants.size, d.variants.size) {
+                                let v = info.variants[i]
+                                addShape("zshape_{pre}{d.name}_{v.name}", variantKey(v), d.name, v.name, d.variants[i].fields ?? [], true)
+                            }
+                        }
+                        _ -> {}
+                    }
+                }
+                ClassDecl(c) -> classDecls.add(c)
+                _ -> {}
+            }
+        }
+        currentFile = ""
+    }
+
+    // ---- Types ----
+
+    // The C type for storing a value of type [t]
+    fn cType(t: Type, at: Pos): String {
+        let n = norm(t)
+        if n == tInt {
+            return "int64_t"
+        }
+        if n == tFloat {
+            return "double"
+        }
+        if n == tBool {
+            return "bool"
+        }
+        if n == tChar {
+            return "uint32_t"
+        }
+        if n == tString {
+            return "ZynString*"
+        }
+        if n == tUnit {
+            return "ZynUnit"
+        }
+        // Collections, ranges, nullable values and generic values are ZynVals
+        match n {
+            NullableType(_) -> return "ZynVal"
+            VarType(_) -> return "ZynVal"
+            ParamType(_) -> return "ZynVal"
+            FnType(_, _) -> return "ZynVal"
+            SimpleType(name, _) -> {
+                if name == "Any" || name == "List" || name == "MutableList" || name == "Map" || name == "MutableMap" || name == "Range" || name == "Iterable" {
+                    return "ZynVal"
+                }
+                if checker.dataInfo(name) != null || checker.enumInfo(name) != null || checker.classInfo(name) != null {
+                    return "ZynVal"
+                }
+            }
+            _ -> {}
+        }
+        nativeNotYet("values of type {show(n)}", at)
+    }
+
+    // The C type for a function's result: Unit and Nothing return nothing
+    fn cReturn(t: Type, at: Pos): String {
+        let n = norm(t)
+        if n == tUnit || n == tNothing {
+            return "void"
+        }
+        return cType(t, at)
+    }
+
+    fn functionTypeOf(f: FnNode): Type {
+        let sig = fnSig(f)
+        return FnType(sig.params.map({ p -> p.type }), sig.ret)
+    }
+
+    // ---- Functions ----
+
+    fn prototype(f: FnNode, suffix: String): String {
+        let sig = fnSig(f)
+        let params = mutableListOf<String>()
+        let receiver = sig.receiver
+        if receiver != null {
+            params.add("{cType(receiver, f.pos)} {if suffix.isEmpty() { "pr" } else { "zl_this" }}")
+        }
+        for i in 0..<sig.params.size {
+            let p = sig.params[i]
+            params.add("{cType(p.type, f.pos)} {if suffix.isEmpty() { "p{i}" } else { "zl_{p.name}_{i}" }}")
+        }
+        let list = if params.isEmpty() { "void" } else { params.joinToString(", ") }
+        return "static {cReturn(sig.ret, f.pos)} {cName(f)}{suffix}({list})"
+    }
+
+    // Each fn becomes a body function and a wrapper that counts how deep calls go
+    fn function(f: FnNode): String {
+        let sig = fnSig(f)
+        let ret = cReturn(sig.ret, f.pos)
+        let gen = newGen(f.name, returnCType = ret, cellNames = capturedInside(f.body.statements))
+        let receiver = sig.receiver
+        if receiver != null {
+            // In an extension function, `this` is the receiver
+            gen.thisVar = NVar("zl_this", receiver, cType(receiver, f.pos))
+        }
+        for i in 0..<f.params.size {
+            gen.declareNamed(f.params[i].name, "zl_{f.params[i].name}_{i}", sig.params[i].type)
+        }
+
+        let sb = StringBuilder()
+        sb.appendLine(prototype(f, "_body") + " \{")
+        if f.expressionBody {
+            let e = singleExpr(f.body)
+            let value = gen.expr(e)
+            if ret == "void" {
+                sb.appendLine("    {value};")
+            } else {
+                sb.appendLine("    return {adapt(value, gen.wanted(e), ret)};")
+            }
+        } else {
+            gen.statements(f.body.statements, sb, "    ")
+            if ret != "void" {
+                sb.appendLine("    zyn_error(\"Runtime error\", \"'{f.name}' reached its end without returning a value\", {ln(f.pos)});")
+            }
+        }
+        sb.appendLine("\}")
+
+        let argList = mutableListOf<String>()
+        if sig.receiver != null {
+            argList.add("pr")
+        }
+        for i in 0..<sig.params.size {
+            argList.add("p{i}")
+        }
+        let args = argList.joinToString(", ")
+        sb.appendLine(prototype(f, "") + " \{")
+        sb.appendLine("    zyn_enter({ln(f.pos)});")
+        if ret == "void" {
+            sb.appendLine("    {cName(f)}_body({args});")
+            sb.appendLine("    zyn_depth--;")
+        } else {
+            sb.appendLine("    {ret} result = {cName(f)}_body({args});")
+            sb.appendLine("    zyn_depth--;")
+            sb.appendLine("    return result;")
+        }
+        sb.appendLine("\}")
+        sb.appendLine("")
+        return sb.toString()
+    }
+
+    fn singleExpr(b: Block): Expr = match b.statements[0] {
+        ExprStmt(e, _, _) -> e
+        _ -> compileError("An expression body must be one expression", b.pos)
+    }
+
+    // Calls the init function of each file [fileKey] imports, in order (each runs once)
+    fn initImports(fileKey: String, sb: StringBuilder) {
+        for f in checker.importsOf[fileKey] ?? [] {
+            sb.appendLine("    zyn_init_{fileNumbers[f] ?? 0}();")
+        }
+    }
+
+    // The main file's zyn_run(): its imports, its top-level code, then main() if there is one. An imported file's
+    // zyn_init_N() runs its imports and its top-level code the first time it's called
+    fn runFunction(f: ProgramFile): String {
+        let sb = StringBuilder()
+        let isMain = f.key == ""
+        if isMain {
+            sb.appendLine("static void zyn_run(void) \{")
+        } else {
+            sb.appendLine("static void zyn_init_{fileNumbers[f.name] ?? 0}(void) \{")
+            sb.appendLine("    static bool started = false;")
+            sb.appendLine("    if (started) return;")
+            sb.appendLine("    started = true;")
+        }
+        if isMain {
+            let problem = mainProblem(f.statements)
+            if problem != null {
+                sb.appendLine("    zyn_error(\"Runtime error\", {cString(problem.message)}, {ln(problem.pos)});")
+            }
+        }
+        initImports(f.key, sb)
+        let code = f.statements.filter({ s -> !(s is FnDecl) && !(s is TestDecl) && !(s is ClassDecl) && !(s is ImportStmt) })
+        let gen = newGen("zyn_run", topLevel = true, cellNames = capturedInside(code))
+        gen.statements(code, sb, "    ")
+        if isMain {
+            let main = functions["main"]
+            if main != null {
+                // fn main() or fn main(args: List<String>)
+                sb.appendLine(if main.params.size == 1 { "    (void)zf_main(zs_fn_args__(0));" } else { "    (void)zf_main();" })
+            }
+        }
+        sb.appendLine("\}")
+        sb.appendLine("")
+        return sb.toString()
+    }
+
+    // For `zyn test`: zyn_test_init() runs the imports and the top-level let/vars, then each test is a function
+    fn testFunctions(main: ProgramFile): String {
+        let sb = StringBuilder()
+        sb.appendLine("static void zyn_test_init(void) \{")
+        initImports("", sb)
+        let lets = main.statements.filter({ s -> s is LetStmt })
+        newGen("zyn_test_init", topLevel = true, cellNames = capturedInside(lets)).statements(lets, sb, "    ")
+        sb.appendLine("\}")
+        sb.appendLine("")
+        let names = mutableListOf<String>()
+        var i = 0
+        for s in main.statements {
+            match s {
+                TestDecl(name, body, _, _) -> {
+                    sb.appendLine("static void zyn_test_{i}(void) \{")
+                    newGen("test", cellNames = capturedInside(body.statements)).statements(body.statements, sb, "    ")
+                    sb.appendLine("\}")
+                    sb.appendLine("")
+                    names.add(name)
+                    i += 1
+                }
+                _ -> {}
+            }
+        }
+        if names.isNotEmpty() {
+            sb.appendLine("static const char* const zyn_test_names[] = \{{names.joinToString(", ", { n -> cString(n) })}\};")
+            let fns = mutableListOf<String>()
+            for k in 0..<names.size {
+                fns.add("zyn_test_{k}")
+            }
+            sb.appendLine("static void (*const zyn_tests[])(void) = \{{fns.joinToString(", ")}\};")
+        }
+        return sb.toString()
+    }
+
+    // ---- Classes ----
+
+    fn superInfo(info: ClassInfo): ClassInfo? {
+        let s = info.superclass
+        if s == null {
+            return null
+        }
+        return checker.classInfo(simpleName(s) ?? "")
+    }
+
+    // The names of all fields in the order they're set up, the superclass's first: the layout of an object
+    fn allFields(info: ClassInfo): List<String> {
+        let result = mutableListOf<String>()
+        let sup = superInfo(info)
+        if sup != null {
+            result.addAll(allFields(sup))
+        }
+        for _, p in info.properties {
+            result.add(p.name)
+        }
+        return result
+    }
+
+    fn fieldIndex(owner: ClassInfo, name: String): Int = allFields(owner).indexOf(name)
+
+    // Every class and interface [info] extends, directly or not
+    fn ancestors(info: ClassInfo): List<String> {
+        let result = mutableListOf<String>()
+        let direct = mutableListOf<Type>()
+        let s = info.superclass
+        if s != null {
+            direct.add(s)
+        }
+        direct.addAll(info.interfaces)
+        for t in direct {
+            let si = checker.classInfo(simpleName(t) ?? "")
+            if si != null {
+                if !result.contains(si.name) {
+                    result.add(si.name)
+                }
+                for a in ancestors(si) {
+                    if !result.contains(a) {
+                        result.add(a)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    fn methodFn(m: MethodInfo): String = "zm_{m.owner.name}_{m.decl().name}"
+
+    // A class's toString() (not an interface's), if it or a superclass has one
+    fn toStringOf(info: ClassInfo): MethodInfo? {
+        let m = info.methods["toString"]
+        if m != null && m.decl().params.isEmpty() && !m.decl().isAbstract {
+            return m
+        }
+        let sup = superInfo(info)
+        if sup == null {
+            return null
+        }
+        return toStringOf(sup)
+    }
+
+    fn compileClasses() {
+        let infos = classDecls.map({ c -> checker.classInfo(c.name) ?? compileError("This type was never declared", c.pos) })
+        for info in infos {
+            if !info.isInterface() {
+                classPrototypes.appendLine("static const ZynClass zclass_{info.name};")
+                classPrototypes.appendLine("static ZynVal zc_{info.name}(ZynVal* args);")
+                classPrototypes.appendLine("static void zi_{info.name}(ZynVal self, ZynVal* args);")
+            }
+            for _, m in info.methods {
+                if !m.decl().isAbstract {
+                    classPrototypes.appendLine("static ZynVal {methodFn(m)}(ZynVal self, ZynVal* args);")
+                }
+            }
+        }
+        for info in infos {
+            for _, m in info.methods {
+                if !m.decl().isAbstract {
+                    method(info, m)
+                }
+            }
+            if !info.isInterface() {
+                constructor(info)
+                classTable(info)
+            }
+        }
+    }
+
+    fn classTable(info: ClassInfo) {
+        let n = info.name
+        let type = info.type()
+        let vtable = mutableListOf<String>()
+        for name, _ in slots {
+            let m = checker.findMethodInfo(type, name)
+            vtable.add(if m != null && !m.decl().isAbstract { methodFn(m) } else { "NULL" })
+        }
+        if vtable.isEmpty() {
+            vtable.add("NULL")
+        }
+        let supers = ancestors(info)
+        let fields = allFields(info)
+        let t = classTables
+        if supers.isNotEmpty() {
+            t.appendLine("static const char* const zclass_{n}_supers[] = \{{supers.joinToString(", ", { s -> cString(s) })}\};")
+        }
+        if fields.isNotEmpty() {
+            t.appendLine("static const char* const zclass_{n}_fields[] = \{{fields.joinToString(", ", { s -> cString(s) })}\};")
+        }
+        t.appendLine("static const ZynMethod zclass_{n}_vtable[] = \{{vtable.joinToString(", ")}\};")
+        let supersName = if supers.isEmpty() { "NULL" } else { "zclass_{n}_supers" }
+        let fieldsName = if fields.isEmpty() { "NULL" } else { "zclass_{n}_fields" }
+        let ts = toStringOf(info)
+        let toString = if ts != null { methodFn(ts) } else { "NULL" }
+        t.appendLine("static const ZynClass zclass_{n} = \{{cString(n)}, {supers.size}, {supersName}, {fields.size}, {fieldsName}, zclass_{n}_vtable, {toString}\};")
+    }
+
+    // A method: `this` and boxed arguments in, a boxed result out
+    fn method(info: ClassInfo, m: MethodInfo) {
+        let decl = m.decl()
+        let sig = checker.methodSigOf(m)
+        let unit = isUnitType(sig.ret)
+        let gen = newGen(decl.name, returnCType = "ZynVal", cellNames = capturedInside(decl.body.statements), boxedReturn = true, unitReturn = unit)
+        gen.thisVar = NVar("self", info.type(), "ZynVal")
+        let sb = classBodies
+        sb.appendLine("static ZynVal {methodFn(m)}(ZynVal self, ZynVal* args) \{")
+        sb.appendLine("    (void)self; (void)args;")
+        for i in 0..<decl.params.size {
+            let p = decl.params[i]
+            let pc = cType(sig.params[i].type, decl.pos)
+            sb.appendLine("    {pc} zl_{p.name}_{i} = {adapt("args[{i}]", "ZynVal", pc)};")
+            gen.declareNamed(p.name, "zl_{p.name}_{i}", sig.params[i].type)
+        }
+        if decl.expressionBody {
+            let e = singleExpr(decl.body)
+            if unit {
+                sb.appendLine("    (void)({gen.expr(e)});")
+                sb.appendLine("    return zyn_v_unit();")
+            } else {
+                sb.appendLine("    return {gen.boxed(e)};")
+            }
+        } else {
+            gen.statements(decl.body.statements, sb, "    ")
+            if unit {
+                sb.appendLine("    return zyn_v_unit();")
+            } else {
+                sb.appendLine("    zyn_error(\"Runtime error\", \"'{decl.name}' reached its end without returning a value\", {ln(decl.pos)});")
+            }
+        }
+        sb.appendLine("\}")
+        sb.appendLine("")
+    }
+
+    // zc_Name makes the object and runs zi_Name: the superclass's zi first, then the properties and init blocks in order
+    fn constructor(info: ClassInfo) {
+        let decl = info.decl
+        let n = info.name
+        let sig = info.ctorSig ?? compileError("This class was never type-checked", decl.pos)
+        let code = mutableListOf<Stmt>()
+        for member in decl.members {
+            match member {
+                LetStmt(d) -> code.add(ExprStmt(d.value, d.pos, 0))
+                InitBlock(body, _, _) -> code.addAll(body.statements)
+                _ -> {}
+            }
+        }
+        let gen = newGen(n, cellNames = capturedInside(code))
+        gen.thisVar = NVar("self", info.type(), "ZynVal")
+        let sb = classBodies
+        sb.appendLine("static void zi_{n}(ZynVal self, ZynVal* args) \{")
+        sb.appendLine("    (void)args;")
+        for i in 0..<decl.params.size {
+            let name = decl.params[i].param.name
+            let pc = cType(sig.params[i].type, decl.pos)
+            sb.appendLine("    {pc} zl_{name}_{i} = {adapt("args[{i}]", "ZynVal", pc)};")
+            gen.declareNamed(name, "zl_{name}_{i}", sig.params[i].type)
+        }
+        var superRef: SuperRef? = null
+        for s in decl.supers {
+            if superRef == null && s.args != null {
+                superRef = s
+            }
+        }
+        let ref = superRef
+        let sup = superInfo(info)
+        if ref != null && sup != null {
+            let supSig = sup.ctorSig ?? compileError("This class was never type-checked", sup.decl.pos)
+            let superArgs = gen.orderedArgs(supSig.params.map({ p -> p.name }), ref.args ?? [], ref.named, sup.decl.params.map({ cp -> cp.param.default }), ref.pos)
+            sb.appendLine("    {superArgs.text}zi_{sup.name}(self, {superArgs.ctype});")
+        }
+        for i in 0..<decl.params.size {
+            let cp = decl.params[i]
+            if cp.property {
+                sb.appendLine("    zyn_oset(self, {fieldIndex(info, cp.param.name)}, {adapt("zl_{cp.param.name}_{i}", cType(sig.params[i].type, decl.pos), "ZynVal")});")
+            }
+        }
+        for member in decl.members {
+            match member {
+                LetStmt(d) -> sb.appendLine("    zyn_oset(self, {fieldIndex(info, d.name)}, {gen.boxed(d.value)});")
+                InitBlock(body, _, _) -> gen.block(body, sb, "    ")
+                _ -> {}
+            }
+        }
+        sb.appendLine("\}")
+        sb.appendLine("")
+        sb.appendLine("static ZynVal zc_{n}(ZynVal* args) \{")
+        sb.appendLine("    ZynVal self = zyn_object(&zclass_{n});")
+        sb.appendLine("    zi_{n}(self, args);")
+        sb.appendLine("    return self;")
+        sb.appendLine("\}")
+        sb.appendLine("")
+    }
+
+    fn literal(s: String): String {
+        let name = "zs_{literals.size}"
+        literals.add(name)
+        return "zyn_lit(&{name}, {cString(s)}, {utf8Length(s)})"
+    }
+
+    // A fn used as a value: a small C function that unboxes the arguments and calls it
+    fn fnRef(f: FnNode): String {
+        let c = cName(f)
+        let existing = fnRefs[c]
+        if existing != null {
+            return existing
+        }
+        let sig = fnSig(f)
+        let name = "zfref_{c}"
+        let argList = mutableListOf<String>()
+        for i in 0..<sig.params.size {
+            argList.add(adapt("args[{i}]", "ZynVal", cType(sig.params[i].type, f.pos)))
+        }
+        let args = argList.joinToString(", ")
+        let ret = cReturn(sig.ret, f.pos)
+        lambdaPrototypes.appendLine("static ZynVal {name}(ZynFn* self, ZynVal* args);")
+        lambdaBodies.appendLine("static ZynVal {name}(ZynFn* self, ZynVal* args) \{")
+        lambdaBodies.appendLine("    (void)self; (void)args;")
+        if ret == "void" {
+            lambdaBodies.appendLine("    {c}({args});")
+            lambdaBodies.appendLine("    return zyn_v_unit();")
+        } else {
+            lambdaBodies.appendLine("    return {adapt("{c}({args})", ret, "ZynVal")};")
+        }
+        lambdaBodies.appendLine("\}")
+        lambdaBodies.appendLine("")
+        fnRefs[c] = name
+        return name
+    }
+}
+
+// Writes the C code of one function body: a fn, the top-level code, a method or a lambda.
+// [cellNames] are names inner lambdas use: `var`s with these names live in cells.
+// [boxedReturn]: a lambda's result is returned as a ZynVal ([unitReturn]: it's Unit)
+class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let returnCType: String, let cellNames: Map<String, Bool>, let boxedReturn: Bool, let unitReturn: Bool, let fileKey: String) {
+    let scopes = mutableListOf<MutableMap<String, NVar>>()
+    let loops = mutableListOf<Loop>()
+
+    // `this`: the object in a method or constructor, the receiver in an extension function
+    var thisVar: NVar? = null
+
+    init {
+        scopes.add(mutableMapOf<String, NVar>())
+    }
+
+    fn checker(): Checker = nc.checker
+
+    fn fresh(prefix: String): String = nc.fresh(prefix)
+
+    fn ln(at: Pos): Int = nc.ln(at)
+
+    fn cType(t: Type, at: Pos): String = nc.cType(t, at)
+
+    fn typeOf(e: Expr): Type = nc.checker.exprTypes[e.id()] ?? compileError("This expression was never type-checked", e.pos())
+
+    fn isNothing(e: Expr): Bool = norm(typeOf(e)) == tNothing
+
+    fn thisCode(at: Pos): Code {
+        let v = thisVar ?? compileError("'this' isn't available here", at)
+        return Code(v.c, v.storage)
+    }
+
+    fn thisBoxed(at: Pos): String {
+        let t = thisCode(at)
+        return adapt(t.text, t.ctype, "ZynVal")
+    }
+
+    // `this` with the C type of its Zyn type
+    fn thisValue(at: Pos): String {
+        let code = thisCode(at)
+        let v = thisVar ?? compileError("'this' isn't available here", at)
+        return adapt(code.text, code.ctype, cType(v.type, at))
+    }
+
+    // Arguments for parameters [names]: they run in the order written, into temporaries, then go in parameter order
+    // as ZynVals, with [defaults] for missing ones. Returns the setup code and the C array
+    fn orderedArgs(names: List<String>, positional: List<Expr>, named: List<NamedArg>, defaults: List<Expr?>, at: Pos): Code {
+        let setup = StringBuilder()
+        let temps = mutableMapOf<Int, String>()
+        for i in 0..<positional.size {
+            let t = fresh("a")
+            temps[i] = t
+            setup.append("ZynVal {t} = {boxed(positional[i])}; ")
+        }
+        for a in named {
+            let t = fresh("a")
+            temps[names.indexOf(a.name)] = t
+            setup.append("ZynVal {t} = {boxed(a.value)}; ")
+        }
+        let values = mutableListOf<String>()
+        for i in 0..<names.size {
+            let t = temps[i]
+            if t != null {
+                values.add(t)
+            } else {
+                let d = defaults[i] ?? compileError("Missing argument '{names[i]}'", at)
+                values.add(boxed(d))
+            }
+        }
+        let array = if values.isEmpty() { "NULL" } else { "(ZynVal[])\{{values.joinToString(", ")}\}" }
+        return Code(setup.toString(), array)
+    }
+
+    fn declareNamed(name: String, cName: String, type: Type) {
+        scopes[scopes.size - 1][name] = NVar(cName, type, cType(type, Pos(0, 0, nc.file)))
+    }
+
+    fn bind(name: String, v: NVar) {
+        scopes[scopes.size - 1][name] = v
+    }
+
+    // Every Zyn variable gets a unique C name, so `let x = x + 1` in a nested block works
+    fn declare(name: String, type: Type): String {
+        let c = fresh("zl_{name}")
+        scopes[scopes.size - 1][name] = NVar(c, type, cType(type, Pos(0, 0, nc.file)))
+        return c
+    }
+
+    fn lookupTyped(name: String): NVar? {
+        let local = lookupLocal(name)
+        if local != null {
+            return local
+        }
+        let id = (nc.fileGlobals[fileKey] ?? mutableMapOf<String, Int>())[name]
+        if id != null {
+            return nc.globals[id]
+        }
+        return null
+    }
+
+    // Local variables (not globals) that a lambda may capture
+    fn lookupLocal(name: String): NVar? {
+        var i = scopes.size - 1
+        while i >= 0 {
+            let v = scopes[i][name]
+            if v != null {
+                return v
+            }
+            i -= 1
+        }
+        return null
+    }
+
+    fn pushScope() {
+        scopes.add(mutableMapOf<String, NVar>())
+    }
+
+    fn popScope() {
+        scopes.removeAt(scopes.size - 1)
+    }
+
+    fn global(d: LetDecl): NVar = nc.globals[d.id] ?? compileError("'{d.name}' was never declared", d.pos)
+
+    // ---- Statements ----
+
+    fn statements(list: List<Stmt>, sb: StringBuilder, indent: String) {
+        // Nested fns can be called before their line, and can call each other: make all their cells first
+        let nested = mutableListOf<FnNode>()
+        for s in list {
+            match s {
+                FnDecl(f) -> nested.add(f)
+                _ -> {}
+            }
+        }
+        for f in nested {
+            let cell = fresh("zl_{f.name}")
+            sb.appendLine("{indent}ZynVal* {cell} = zyn_cell(ZYN_NULLV);")
+            bind(f.name, NVar("(*{cell})", nc.functionTypeOf(f), "ZynVal", cell, f))
+        }
+        for f in nested {
+            let v = lookupTyped(f.name) ?? compileError("'{f.name}' was never declared", f.pos)
+            sb.appendLine("{indent}{v.c} = {closure(f.name, f.params.map({ p -> p.name }), nc.functionTypeOf(f), f.body, f)};")
+        }
+        for s in list {
+            if !(s is FnDecl) {
+                statement(s, sb, indent)
+            }
+        }
+    }
+
+    fn block(b: Block, sb: StringBuilder, indent: String) {
+        sb.appendLine("{indent}\{")
+        pushScope()
+        statements(b.statements, sb, "{indent}    ")
+        popScope()
+        sb.appendLine("{indent}\}")
+    }
+
+    fn statement(s: Stmt, sb: StringBuilder, indent: String) {
+        match s {
+            ExprStmt(e, _, _) -> sb.appendLine("{indent}(void)({expr(e)});")
+            LetStmt(d) -> letStatement(d, sb, indent)
+            AssignStmt(target, op, value, at, id) -> assign(target, op, value, at, id, sb, indent)
+            ReturnStmt(value, _, _) -> returnStatement(value, sb, indent)
+            WhileStmt(condition, body, _, _) -> {
+                let loop = Loop(fresh("cont"), fresh("brk"))
+                sb.appendLine("{indent}while (1) \{")
+                sb.appendLine("{indent}    if (!({expr(condition)})) break;")
+                loops.add(loop)
+                block(body, sb, "{indent}    ")
+                loops.removeAt(loops.size - 1)
+                sb.appendLine("{indent}    {loop.continueLabel}: ;")
+                sb.appendLine("{indent}\}")
+                sb.appendLine("{indent}{loop.breakLabel}: ;")
+            }
+            ForStmt(names, iterable, body, at, _) -> forLoop(names, iterable, body, at, sb, indent)
+            BreakStmt(_, _) -> sb.appendLine("{indent}goto {loops[loops.size - 1].breakLabel};")
+            ContinueStmt(_, _) -> sb.appendLine("{indent}goto {loops[loops.size - 1].continueLabel};")
+            FnDecl(_) -> {} // handled by statements()
+            TestDecl(_, _, _, _) -> {}
+            DataDecl(_) -> {} // types are set up as C shapes and classes
+            EnumDecl(_) -> {}
+            ClassDecl(_) -> {}
+            _ -> nativeNotYet("this statement", s.pos())
+        }
+    }
+
+    fn letStatement(d: LetDecl, sb: StringBuilder, indent: String) {
+        let letType = nc.checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos)
+        let type = cType(letType, d.pos)
+        let value = adapt(valueOf(d.value), valueCType(d.value), type)
+        if topLevel && scopes.size == 1 {
+            sb.appendLine("{indent}{global(d).c} = {value};")
+        } else if d.mutable && cellNames.containsKey(d.name) {
+            // A var that a lambda captures lives in a cell, shared with the lambda
+            let cell = fresh("zl_{d.name}")
+            sb.appendLine("{indent}ZynVal* {cell} = zyn_cell({adapt(value, type, "ZynVal")});")
+            bind(d.name, NVar("(*{cell})", letType, "ZynVal", cell))
+        } else {
+            // The value is computed before the name exists, so `let x = x + 1` uses the outer x
+            sb.appendLine("{indent}{type} {declare(d.name, letType)} = {value};")
+        }
+    }
+
+    fn returnStatement(value: Expr?, sb: StringBuilder, indent: String) {
+        if boxedReturn {
+            if value != null && !unitReturn {
+                sb.appendLine("{indent}return {adapt(expr(value), wanted(value), "ZynVal")};")
+            } else {
+                if value != null {
+                    sb.appendLine("{indent}(void)({expr(value)});")
+                }
+                sb.appendLine("{indent}return zyn_v_unit();")
+            }
+        } else if value == null {
+            sb.appendLine("{indent}return;")
+        } else if isUnitType(typeOf(value)) {
+            sb.appendLine("{indent}(void)({expr(value)});")
+            sb.appendLine("{indent}return;")
+        } else {
+            sb.appendLine("{indent}return {adapt(expr(value), wanted(value), returnCType)};")
+        }
+    }
+
+    fn valueCType(e: Expr): String = if norm(typeOf(e)) == tUnit { "ZynUnit" } else { cType(typeOf(e), e.pos()) }
+
+    // An expression whose value is stored: Unit values become (ZynUnit)0
+    fn valueOf(e: Expr): String = if norm(typeOf(e)) == tUnit { "(\{ (void)({expr(e)}); (ZynUnit)0; \})" } else { expr(e) }
+
+    fn assignIndex(op: Token, value: Expr, at: Pos, obj: Expr, index: Expr, sb: StringBuilder, indent: String) {
+        let objType = norm(typeOf(obj))
+        let isMap = isMapName(simpleName(objType) ?? "")
+        let elemType = elementType(objType)
+        let o = fresh("c")
+        let key = fresh("k")
+        sb.appendLine("{indent}\{")
+        sb.appendLine("{indent}    ZynVal {o} = {expr(obj)};")
+        sb.appendLine("{indent}    {if isMap { "ZynVal {key} = {boxed(index)}" } else { "int64_t {key} = {expr(index)}" }};")
+        var v = ""
+        if op.type == EQ {
+            v = boxed(value)
+        } else {
+            let current = if isMap { "zyn_map_get_existing({o}, {key}, {ln(at)})" } else { "zyn_list_get({o}, {key}, {ln(at)})" }
+            let elemC = cType(elemType, at)
+            v = adapt(arithmetic(opOf(op.type), adapt(current, "ZynVal", elemC), elemType, expr(value), typeOf(value), elemType, at), elemC, "ZynVal")
+        }
+        sb.appendLine(if isMap { "{indent}    zyn_map_put({o}, {key}, {v});" } else { "{indent}    zyn_list_set({o}, {key}, {v}, {ln(at)});" })
+        sb.appendLine("{indent}\}")
+    }
+
+    // obj.prop = value, obj.prop += value, or a bare prop inside a method
+    fn assignProperty(op: Token, value: Expr, at: Pos, objType: Type, name: String, obj: String, sb: StringBuilder, indent: String) {
+        let t = norm(nonNull(objType))
+        let owner = nc.checker.propertyOwner(t, name) ?? compileError("No property '{name}'", at)
+        let index = nc.fieldIndex(owner, name)
+        let prop = owner.properties[name] ?? compileError("No property '{name}'", at)
+        let propType = prop.type ?? compileError("No property '{name}'", at)
+        let o = fresh("o")
+        sb.appendLine("{indent}\{")
+        sb.appendLine("{indent}    ZynVal {o} = {obj};")
+        var v = ""
+        if op.type == EQ {
+            v = boxed(value)
+        } else {
+            let pc = cType(propType, at)
+            v = adapt(arithmetic(opOf(op.type), adapt("zyn_oget({o}, {index})", "ZynVal", pc), propType, expr(value), typeOf(value), propType, at), pc, "ZynVal")
+        }
+        sb.appendLine("{indent}    zyn_oset({o}, {index}, {v});")
+        sb.appendLine("{indent}\}")
+    }
+
+    fn assign(target: Expr, op: Token, value: Expr, at: Pos, assignId: Int, sb: StringBuilder, indent: String) {
+        match target {
+            Index(obj, index, _, _) -> return assignIndex(op, value, at, obj, index, sb, indent)
+            _ -> {}
+        }
+        let implicit = nc.checker.implicitThis[assignId]
+        if implicit != null {
+            let name = match target {
+                Variable(n, _, _) -> n
+                _ -> ""
+            }
+            return assignProperty(op, value, at, implicit, name, thisBoxed(at), sb, indent)
+        }
+        match target {
+            Get(obj, name, _, _, _) -> return assignProperty(op, value, at, typeOf(obj), name, boxed(obj), sb, indent)
+            _ -> {}
+        }
+        let targetName = match target {
+            Variable(n, _, _) -> n
+            _ -> nativeNotYet("this assignment", at)
+        }
+        var found: NVar? = null
+        match nc.checker.topRefs[assignId] {
+            TopLet(d) -> found = global(d)
+            _ -> found = lookupTyped(targetName)
+        }
+        let v = found ?? compileError("Unknown variable '{targetName}'", target.pos())
+        if op.type == EQ {
+            sb.appendLine("{indent}{v.c} = {adapt(valueOf(value), valueCType(value), v.storage)};")
+            return
+        }
+        let leftType = norm(v.type)
+        let current = adapt(v.c, v.storage, cType(v.type, at))
+        let result = arithmetic(opOf(op.type), current, leftType, expr(value), norm(typeOf(value)), leftType, at)
+        sb.appendLine("{indent}{v.c} = {adapt(result, cType(v.type, at), v.storage)};")
+    }
+
+    // for x in list / string / range, for i, x in list, for key, value in map
+    fn iteratorLoop(names: List<String>, iterable: Expr, body: Block, at: Pos, sb: StringBuilder, indent: String) {
+        let iterType = norm(typeOf(iterable))
+        let iterName = simpleName(iterType) ?? ""
+        let isMap = isMapName(iterName)
+        let types = loopTypes(iterType, names.size)
+        let it = fresh("it")
+        let k = fresh("key")
+        let v = fresh("val")
+        let index = fresh("n")
+        let loop = Loop(fresh("cont"), fresh("brk"))
+        let withIndex = names.size == 2 && !isMap
+        sb.appendLine("{indent}\{")
+        sb.appendLine("{indent}    ZynIter {it};")
+        if iterName == "String" {
+            sb.appendLine("{indent}    zyn_iter_init_str(&{it}, {expr(iterable)});")
+        } else {
+            sb.appendLine("{indent}    zyn_iter_init(&{it}, {expr(iterable)}, {ln(at)});")
+        }
+        sb.appendLine("{indent}    ZynVal {k}, {v};")
+        sb.appendLine("{indent}    int64_t {index} = -1;")
+        sb.appendLine("{indent}    while (zyn_iter_next(&{it}, &{k}, &{v})) \{")
+        sb.appendLine("{indent}        {index}++;")
+        pushScope()
+        if isMap {
+            let c0 = cType(types[0], at)
+            let n0 = declare(names[0], types[0])
+            sb.appendLine("{indent}        {c0} {n0} = {adapt(k, "ZynVal", cType(types[0], at))};")
+            let c1 = cType(types[1], at)
+            let n1 = declare(names[1], types[1])
+            sb.appendLine("{indent}        {c1} {n1} = {adapt(v, "ZynVal", cType(types[1], at))};")
+        } else {
+            if withIndex {
+                sb.appendLine("{indent}        int64_t {declare(names[0], tInt)} = {index};")
+            }
+            let itemType = types[types.size - 1]
+            let c = cType(itemType, at)
+            let n = declare(names[names.size - 1], itemType)
+            sb.appendLine("{indent}        {c} {n} = {adapt(v, "ZynVal", cType(itemType, at))};")
+        }
+        loops.add(loop)
+        block(body, sb, "{indent}        ")
+        loops.removeAt(loops.size - 1)
+        popScope()
+        sb.appendLine("{indent}        {loop.continueLabel}: ;")
+        sb.appendLine("{indent}    \}")
+        sb.appendLine("{indent}    {loop.breakLabel}: ;")
+        sb.appendLine("{indent}\}")
+    }
+
+    // for i in a..b / a..<b is a plain counting loop; anything else goes through ZynIter
+    fn forLoop(names: List<String>, iterable: Expr, body: Block, at: Pos, sb: StringBuilder, indent: String) {
+        match iterable {
+            RangeExpr(start, end, inclusive, rangePos, _) -> {
+                if names.size == 1 {
+                    let counter = fresh("i")
+                    let endName = fresh("end")
+                    let loop = Loop(fresh("cont"), fresh("brk"))
+                    let endValue = if inclusive { expr(end) } else { "zyn_sub({expr(end)}, 1, {ln(rangePos)})" }
+                    sb.appendLine("{indent}\{")
+                    sb.appendLine("{indent}    int64_t {counter} = {expr(start)};")
+                    sb.appendLine("{indent}    int64_t {endName} = {endValue};")
+                    sb.appendLine("{indent}    if ({counter} <= {endName}) while (1) \{")
+                    pushScope()
+                    sb.appendLine("{indent}        int64_t {declare(names[0], tInt)} = {counter};")
+                    loops.add(loop)
+                    block(body, sb, "{indent}        ")
+                    loops.removeAt(loops.size - 1)
+                    popScope()
+                    // Stop at the end without adding 1, so a range ending at the largest Int doesn't overflow
+                    sb.appendLine("{indent}        {loop.continueLabel}:")
+                    sb.appendLine("{indent}        if ({counter} >= {endName}) break;")
+                    sb.appendLine("{indent}        {counter}++;")
+                    sb.appendLine("{indent}    \}")
+                    sb.appendLine("{indent}    {loop.breakLabel}: ;")
+                    sb.appendLine("{indent}\}")
+                    return
+                }
+            }
+            _ -> {}
+        }
+        iteratorLoop(names, iterable, body, at, sb, indent)
+    }
+
+    // ---- Expressions: each becomes a C expression ----
+
+    // The C type an expression's value should have (void for Unit and Nothing)
+    fn wanted(e: Expr): String = nc.cReturn(typeOf(e), e.pos())
+
+    // C code for [e], with the C type of its Zyn type (unboxing after smart casts, for example)
+    fn expr(e: Expr): String {
+        let code = raw(e)
+        return adapt(code.text, code.ctype, wanted(e))
+    }
+
+    // The value of [e] as a ZynVal
+    fn boxed(e: Expr): String = adapt(expr(e), wanted(e), "ZynVal")
+
+    // C code for [e] and the C type it really has. Most expressions already have the wanted type
+    fn raw(e: Expr): Code {
+        let v = nc.checker.variantRefs[e.id()]
+        if v != null {
+            return Code("zyn_record(&{nc.shape(variantKey(v), e.pos())}, NULL)", "ZynVal")
+        }
+        match e {
+            Variable(name, at, varId) -> {
+                let t = nc.checker.implicitThis[varId]
+                if t != null {
+                    return property(thisValue(at), t, name, at)
+                }
+            }
+            ThisExpr(at, _) -> return thisCode(at)
+            _ -> {}
+        }
+        return raw2(e)
+    }
+
+    // A top-level let/var or fn, from this file or another
+    fn top(decl: TopDecl, name: String): Code = match decl {
+        TopLet(d) -> {
+            let g = global(d)
+            Code(g.c, g.storage)
+        }
+        TopFn(f) -> Code("zyn_closure({nc.fnRef(f)}, {cString(name)}, 0, NULL)", "ZynVal")
+    }
+
+    fn raw2(e: Expr): Code {
+        match e {
+            Variable(name, at, varId) -> {
+                let v = lookupTyped(name)
+                let topDecl = nc.checker.topRefs[varId]
+                if topDecl != null {
+                    return top(topDecl, name)
+                }
+                if v != null {
+                    return Code(v.c, v.storage)
+                }
+                if name == "PI" {
+                    return Code(floatLiteral(3.141592653589793), "double")
+                }
+                compileError("Unknown variable '{name}'", at)
+            }
+            NullLit(_, _) -> return Code("ZYN_NULLV", "ZynVal")
+            TryExpr(value, at, _) -> return tryValue(value, at)
+            Index(obj, index, at, _) -> return indexValue(obj, index, at)
+            Get(obj, name, at, safe, getId) -> return get(obj, name, at, safe, getId)
+            Call(c) -> return call(c)
+            Binary(left, op, right, _, _) -> {
+                if op.type == QUESTION_QUESTION {
+                    return elvis(left, right)
+                }
+            }
+            _ -> {}
+        }
+        return plain(e)
+    }
+
+    fn plain(e: Expr): Code {
+        let text = exprPlain(e)
+        return Code(text, wanted(e))
+    }
+
+    fn exprPlain(e: Expr): String {
+        match e {
+            IntLit(value, _, _) -> return intLiteral(value)
+            FloatLit(value, _, _) -> return floatLiteral(value)
+            BoolLit(value, _, _) -> return if value { "true" } else { "false" }
+            CharLit(value, _, _) -> return "((uint32_t){value.code})"
+            StringLit(value, _, _) -> return nc.literal(value)
+            StringTemplate(parts, _, _) -> {
+                let sb = fresh("sb")
+                let pieces = mutableListOf<String>()
+                for part in parts {
+                    match part {
+                        ExprChunk(x) -> pieces.add("zyn_sb_add(&{sb}, {toStr(x)});")
+                        TextChunk(text) -> pieces.add("zyn_sb_add_bytes(&{sb}, {cString(text)}, {utf8Length(text)});")
+                    }
+                }
+                return "(\{ ZynBuilder {sb}; zyn_sb_init(&{sb}); {pieces.joinToString(" ")} zyn_sb_done(&{sb}); \})"
+            }
+            Unary(op, operand, at, _) -> {
+                if op.type == MINUS {
+                    if norm(typeOf(operand)) == tInt {
+                        return "zyn_neg({expr(operand)}, {ln(at)})"
+                    }
+                    return "(-({expr(operand)}))"
+                }
+                return "(!({expr(operand)}))"
+            }
+            Binary(left, op, right, at, _) -> return binary(e, left, op.type, right, at)
+            IfExpr(condition, thenBlock, elseBlock, at, _) -> return ifExpr(e, condition, thenBlock, elseBlock, at)
+            ListLit(items, _, _) -> {
+                if items.isEmpty() {
+                    return "zyn_list_lit(0, NULL)"
+                }
+                return "zyn_list_lit({items.size}, (ZynVal[])\{{items.joinToString(", ", { item -> boxed(item) })}\})"
+            }
+            MapLit(entries, _, _) -> {
+                if entries.isEmpty() {
+                    return "zyn_map_lit(0, NULL)"
+                }
+                return "zyn_map_lit({entries.size}, (ZynVal[])\{{entries.joinToString(", ", { entry -> "{boxed(entry.key)}, {boxed(entry.value)}" })}\})"
+            }
+            RangeExpr(start, end, inclusive, at, _) -> return ordered(start, end, { a, b -> "zyn_range({a}, {b}, {inclusive}, {ln(at)})" })
+            Lambda(params, body, _, _) -> {
+                let type = norm(typeOf(e))
+                let paramTypes = match type {
+                    FnType(ps, _) -> ps
+                    _ -> []
+                }
+                var names: List<String> = []
+                if params != null {
+                    names = params.map({ p -> p.name })
+                } else if paramTypes.size == 1 {
+                    names = ["it"]
+                }
+                return closure("<lambda>", names, type, body, null)
+            }
+            MatchExpr(subject, arms, at, _) -> return matchExpr(e, subject, arms, at)
+            IsExpr(value, _, at, isId) -> {
+                match nc.checker.patternTargets[isId] {
+                    VariantTarget(v) -> return "zyn_has_shape({boxed(value)}, &{nc.shape(variantKey(v), at)})"
+                    TypeTarget(t) -> return "zyn_is_type({boxed(value)}, {cString(simpleName(nonNull(t)) ?? "")}, {isNullable(t)})"
+                    _ -> compileError("This type was never declared", at)
+                }
+            }
+            _ -> {}
+        }
+        nativeNotYet("this expression", e.pos())
+    }
+
+    // left ?? right
+    fn elvis(left: Expr, right: Expr): Code {
+        let t = fresh("v")
+        return Code("(\{ ZynVal {t} = {boxed(left)}; zyn_is_null({t}) ? {boxed(right)} : {t}; \})", "ZynVal")
+    }
+
+    fn indexValue(obj: Expr, index: Expr, at: Pos): Code {
+        let name = simpleName(typeOf(obj)) ?? ""
+        if name == "String" {
+            return Code(ordered(obj, index, { s, i -> "zyn_char_at({s}, {i}, {ln(at)})" }), "uint32_t")
+        }
+        if isMapName(name) {
+            let m = fresh("m")
+            return Code("(\{ ZynVal {m} = {expr(obj)}; zyn_map_get({m}, {boxed(index)}); \})", "ZynVal")
+        }
+        return Code(ordered(obj, index, { l, i -> "zyn_list_get({l}, {i}, {ln(at)})" }), "ZynVal")
+    }
+
+    // try value: an Err is returned from the fn right away; an Ok gives its value
+    fn tryValue(value: Expr, at: Pos): Code {
+        let info = nc.checker.enumInfo(simpleName(typeOf(value)) ?? "") ?? compileError("This type was never declared", at)
+        var err: VariantInfo? = null
+        for v in info.variants {
+            if err == null && v.name == "Err" {
+                err = v
+            }
+        }
+        let errVariant = err ?? compileError("This type was never declared", at)
+        let r = fresh("res")
+        let ret = if boxedReturn { r } else { adapt(r, "ZynVal", returnCType) }
+        return Code("(\{ ZynVal {r} = {boxed(value)}; if (zyn_has_shape({r}, &{nc.shape(variantKey(errVariant), at)})) return {ret}; zyn_field({r}, 0); \})", "ZynVal")
+    }
+
+    // obj.name, or obj?.name: null when obj is null
+    fn get(obj: Expr, name: String, at: Pos, safe: Bool, getId: Int): Code {
+        let topDecl = nc.checker.topRefs[getId]
+        if topDecl != null {
+            return top(topDecl, name) // geometry.origin
+        }
+        if name == "entries" {
+            match obj {
+                Variable(enumName, _, _) -> {
+                    let info = nc.checker.enumInfo(enumName)
+                    if info != null {
+                        let units = mutableListOf<String>()
+                        for v in info.variants {
+                            if v.fields == null {
+                                units.add("zyn_record(&{nc.shape(variantKey(v), at)}, NULL)")
+                            }
+                        }
+                        if units.isEmpty() {
+                            return Code("zyn_list_lit(0, NULL)", "ZynVal")
+                        }
+                        return Code("zyn_list_lit({units.size}, (ZynVal[])\{{units.joinToString(", ")}\})", "ZynVal")
+                    }
+                }
+                _ -> {}
+            }
+        }
+        let objType = nonNull(typeOf(obj))
+        if !safe {
+            return property(expr(obj), objType, name, at)
+        }
+        let o = fresh("o")
+        let value = property(adapt(o, "ZynVal", cType(objType, at)), objType, name, at)
+        return Code("(\{ ZynVal {o} = {boxed(obj)}; zyn_is_null({o}) ? ZYN_NULLV : {adapt(value.text, value.ctype, "ZynVal")}; \})", "ZynVal")
+    }
+
+    fn property(obj: String, objType: Type, name: String, at: Pos): Code {
+        let t = norm(objType)
+        let typeName = match t {
+            SimpleType(n, _) -> n
+            _ -> nativeNotYet("this member", at)
+        }
+        let info = nc.checker.dataInfo(typeName)
+        if info != null {
+            return Code("zyn_field({obj}, {info.fields.map({ f -> f.name }).indexOf(name)})", "ZynVal")
+        }
+        let owner = nc.checker.propertyOwner(t, name)
+        if owner != null {
+            return Code("zyn_oget({obj}, {nc.fieldIndex(owner, name)})", "ZynVal")
+        }
+        return match "{typeName}.{name}" {
+            "String.length" -> Code("zyn_str_length({obj})", "int64_t")
+            "String.indices" -> Code("zyn_string_indices({obj})", "ZynVal")
+            "Char.code" -> Code("((int64_t)({obj}))", "int64_t")
+            "List.indices" -> Code("zyn_indices({obj})", "ZynVal")
+            "MutableList.indices" -> Code("zyn_indices({obj})", "ZynVal")
+            "List.size" -> Code("zyn_size({obj})", "int64_t")
+            "MutableList.size" -> Code("zyn_size({obj})", "int64_t")
+            "Map.size" -> Code("zyn_size({obj})", "int64_t")
+            "MutableMap.size" -> Code("zyn_size({obj})", "int64_t")
+            "Map.keys" -> Code("zyn_keys({obj})", "ZynVal")
+            "MutableMap.keys" -> Code("zyn_keys({obj})", "ZynVal")
+            "Map.values" -> Code("zyn_values({obj})", "ZynVal")
+            "MutableMap.values" -> Code("zyn_values({obj})", "ZynVal")
+            _ -> nativeNotYet("the member '{name}' of {show(t)}", at)
+        }
+    }
+
+    // Converts a value to a ZynString, the way Zyn prints it
+    fn toStr(e: Expr): String {
+        let v = expr(e)
+        let t = norm(typeOf(e))
+        if t == tString {
+            return v
+        }
+        if t == tInt {
+            return "zyn_str_int({v})"
+        }
+        if t == tFloat {
+            return "zyn_str_float({v})"
+        }
+        if t == tBool {
+            return "zyn_str_bool({v})"
+        }
+        if t == tChar {
+            return "zyn_str_char({v})"
+        }
+        if t == tUnit || t == tNothing {
+            return "(\{ (void)({v}); zyn_str_unit(); \})"
+        }
+        return "zyn_to_str({v})"
+    }
+
+    fn strOf(value: String, type: Type): String {
+        let t = norm(type)
+        if t == tString {
+            return value
+        }
+        if t == tInt {
+            return "zyn_str_int({value})"
+        }
+        if t == tFloat {
+            return "zyn_str_float({value})"
+        }
+        if t == tBool {
+            return "zyn_str_bool({value})"
+        }
+        if t == tChar {
+            return "zyn_str_char({value})"
+        }
+        if t == tUnit || t == tNothing {
+            return "zyn_str_unit()"
+        }
+        return "zyn_to_str({value})"
+    }
+
+    // True if evaluating it has no effects, so it can go anywhere in C's (unordered) argument lists
+    fn simple(e: Expr): Bool = e is IntLit || e is FloatLit || e is BoolLit || e is CharLit || e is StringLit || e is Variable
+
+    // C doesn't say in which order a function's arguments run, but Zyn runs left to right. So unless both sides are
+    // simple, the left side goes into a temporary first
+    fn ordered(left: Expr, right: Expr, combine: (String, String) -> String): String {
+        if simple(left) || simple(right) {
+            let l = expr(left)
+            let r = expr(right)
+            return combine(l, r)
+        }
+        let l = fresh("l")
+        let lt = cType(typeOf(left), left.pos())
+        let leftCode = expr(left)
+        let rightCode = expr(right)
+        return "(\{ {lt} {l} = {leftCode}; {combine(l, rightCode)}; \})"
+    }
+
+    fn arithmetic(op: TokenType, l: String, lt0: Type, r: String, rt: Type, result: Type, at: Pos): String {
+        let lt = norm(lt0)
+        if lt == tString && op == PLUS {
+            return "zyn_concat({l}, {strOf(r, rt)})"
+        }
+        let ltName = simpleName(lt) ?? ""
+        if (lt is SimpleType) && (ltName == "List" || ltName == "MutableList") {
+            return "zyn_concat_lists({l}, {r})"
+        }
+        if norm(result) == tInt {
+            let f = match op {
+                PLUS -> "zyn_add"
+                MINUS -> "zyn_sub"
+                STAR -> "zyn_mul"
+                SLASH -> "zyn_div"
+                _ -> "zyn_rem"
+            }
+            return "{f}({l}, {r}, {ln(at)})"
+        }
+        let a = "((double)({l}))"
+        let b = "((double)({r}))"
+        return match op {
+            PLUS -> "({a} + {b})"
+            MINUS -> "({a} - {b})"
+            STAR -> "({a} * {b})"
+            SLASH -> "({a} / {b})"
+            _ -> "fmod({a}, {b})"
+        }
+    }
+
+    fn binary(e: Expr, left: Expr, op: TokenType, right: Expr, at: Pos): String {
+        let lt = norm(typeOf(left))
+        let rt = norm(typeOf(right))
+        if op == AND_AND {
+            let l = expr(left)
+            return "({l} && {expr(right)})"
+        }
+        if op == OR_OR {
+            let l = expr(left)
+            return "({l} || {expr(right)})"
+        }
+        if op == PLUS || op == MINUS || op == STAR || op == SLASH || op == PERCENT {
+            return ordered(left, right, { l, r -> arithmetic(op, l, lt, r, rt, typeOf(e), at) })
+        }
+        return ordered(left, right, { l, r -> comparison(op, l, lt, r, rt, at) })
+    }
+
+    fn comparison(op: TokenType, l: String, lt: Type, r: String, rt: Type, at: Pos): String {
+        let c = match op {
+            EQ_EQ -> "=="
+            BANG_EQ -> "!="
+            LT -> "<"
+            LT_EQ -> "<="
+            GT -> ">"
+            _ -> ">="
+        }
+        let numeric = (lt == tInt || lt == tFloat) && (rt == tInt || rt == tFloat)
+        let boxedCompare = cType(lt, at) == "ZynVal" || cType(rt, at) == "ZynVal"
+        let not = if op == BANG_EQ { "!" } else { "" }
+        if boxedCompare {
+            return "({not}zyn_eq({adapt(l, cType(lt, at), "ZynVal")}, {adapt(r, cType(rt, at), "ZynVal")}))"
+        }
+        if numeric && (lt == tFloat || rt == tFloat) {
+            return "(((double)({l})) {c} ((double)({r})))"
+        }
+        if lt == tString && (op == EQ_EQ || op == BANG_EQ) {
+            return "({not}zyn_str_eq({l}, {r}))"
+        }
+        if lt == tString {
+            return "(zyn_str_cmp({l}, {r}) {c} 0)"
+        }
+        return "(({l}) {c} ({r}))"
+    }
+
+    fn ifExpr(e: Expr, condition: Expr, thenBlock: Block, elseBlock: Block?, at: Pos): String {
+        let type = typeOf(e)
+        let sb = StringBuilder()
+        if isUnitType(type) {
+            sb.append("(\{ if ({expr(condition)}) ")
+            sb.append(blockText(thenBlock, null, ""))
+            if elseBlock != null {
+                sb.append(" else ")
+                sb.append(blockText(elseBlock, null, ""))
+            }
+            sb.append(" \})")
+            return sb.toString()
+        }
+        let result = fresh("t")
+        let resultC = cType(type, at)
+        sb.append("(\{ {resultC} {result}; if ({expr(condition)}) ")
+        sb.append(blockText(thenBlock, result, resultC))
+        sb.append(" else ")
+        sb.append(blockText(elseBlock ?? compileError("An if used as a value needs an else", at), result, resultC))
+        sb.append(" {result}; \})")
+        return sb.toString()
+    }
+
+    // A block as C text. With [resultVar], its last expression is stored there
+    fn blockText(b: Block, resultVar: String?, resultC: String): String {
+        let sb = StringBuilder()
+        sb.append("\{\n")
+        pushScope()
+        let count = b.statements.size
+        let last = if count > 0 { b.statements[count - 1] } else { null }
+        var lastExpr: Expr? = null
+        match last {
+            ExprStmt(x, _, _) -> lastExpr = x
+            _ -> {}
+        }
+        let le = lastExpr
+        if resultVar == null || le == null {
+            statements(b.statements, sb, "    ")
+        } else {
+            statements(b.statements.take(count - 1), sb, "    ")
+            if isNothing(le) {
+                sb.appendLine("    (void)({expr(le)});")
+            } else {
+                sb.appendLine("    {resultVar} = {adapt(expr(le), wanted(le), resultC)};")
+            }
+        }
+        popScope()
+        sb.append("\}")
+        return sb.toString()
+    }
+
+    fn call(c: CallNode): Code {
+        let target = nc.checker.constructorTargets[c.id]
+        if target != null {
+            match target {
+                ClassTarget(info) -> {
+                    let ctor = info.ctorSig ?? compileError("This class was never type-checked", c.pos)
+                    let args = orderedArgs(ctor.params.map({ p -> p.name }), c.args, c.named, info.decl.params.map({ cp -> cp.param.default }), c.pos)
+                    return Code("(\{ {args.text}zc_{info.name}({args.ctype}); \})", "ZynVal")
+                }
+                _ -> return Code(constructorCall(c, targetKey(target)), "ZynVal")
+            }
+        }
+        let m = nc.checker.methodTargets[c.id]
+        if m != null {
+            return methodCall(c, m)
+        }
+        let sig = nc.checker.callSigs[c.id]
+        if sig != null {
+            let decl = sig.decl
+            if decl != null && decl.receiver != null {
+                return extensionCall(c, decl)
+            }
+            // A top-level fn, maybe from another file: distance(a, b), geometry.distance(a, b)
+            if decl != null && nc.checker.topFile.containsKey(decl.id) {
+                return topCall(c, decl)
+            }
+        }
+        match c.callee {
+            Get(obj, name, _, _, _) -> {
+                if name == "copy" {
+                    let t = norm(nonNull(typeOf(obj)))
+                    match t {
+                        SimpleType(typeName, _) -> {
+                            let info = nc.checker.dataInfo(typeName)
+                            if info != null {
+                                return Code(copyCall(c, obj, info), "ZynVal")
+                            }
+                        }
+                        _ -> {}
+                    }
+                }
+            }
+            _ -> {}
+        }
+        var isPrint = false
+        match c.callee {
+            Variable(name, _, calleeId) -> isPrint = (name == "print" || name == "println") && lookupTyped(name) == null && nc.checker.topRefs[calleeId] == null
+            _ -> {}
+        }
+        if sig != null && sig.isBuiltin && !isPrint {
+            return builtinCall(c, sig)
+        }
+        match c.callee {
+            Variable(name, _, calleeId) -> {
+                let v = lookupTyped(name)
+                if v != null && v.nested != null {
+                    return nestedCall(c, v)
+                }
+                if v != null {
+                    return callValue(adapt(v.c, v.storage, "ZynVal"), c.args, c.pos)
+                }
+                match nc.checker.topRefs[calleeId] {
+                    TopLet(_) -> return callValue(boxed(c.callee), c.args, c.pos)
+                    _ -> {}
+                }
+                return userCall(c, name)
+            }
+            Get(_, _, _, _, _) -> nativeNotYet("calling methods", c.pos)
+            _ -> {}
+        }
+        // Calling any expression that gives a function: makeAdder(1)(2), { it * 2 }(5)
+        return callValue(boxed(c.callee), c.args, c.pos)
+    }
+
+    // obj.method(...), method(...) on this, or super.method(...)
+    fn methodCall(c: CallNode, m: MethodInfo): Code {
+        let names = nc.checker.methodSigOf(m).params.map({ p -> p.name })
+        let defaults = m.decl().params.map({ p -> p.default })
+        let r = fresh("recv")
+        var safe = false
+        var receiver = ""
+        match c.callee {
+            Get(obj, _, _, isSafe, _) -> {
+                safe = isSafe
+                if obj is SuperExpr {
+                    let args = orderedArgs(names, c.args, c.named, defaults, c.pos)
+                    return Code("(\{ {args.text}zyn_invoke({nc.methodFn(m)}, {thisBoxed(c.pos)}, {args.ctype}, {ln(c.pos)}); \})", "ZynVal")
+                }
+                receiver = boxed(obj)
+            }
+            _ -> receiver = thisBoxed(c.pos)
+        }
+        let args = orderedArgs(names, c.args, c.named, defaults, c.pos)
+        let callText = "zyn_method({r}, {nc.slots[m.decl().name] ?? 0}, {args.ctype}, {ln(c.pos)})"
+        if !safe {
+            return Code("(\{ ZynVal {r} = {receiver}; {args.text}{callText}; \})", "ZynVal")
+        }
+        return Code("(\{ ZynVal {r} = {receiver}; zyn_is_null({r}) ? ZYN_NULLV : (\{ {args.text}{callText}; \}); \})", "ZynVal")
+    }
+
+    // "hey".shout(), shout("hey"), "hey" |> shout, or shout() on this: a C function with the receiver first
+    fn extensionCall(c: CallNode, decl: FnNode): Code {
+        let sig = nc.fnSig(decl) // the declared types: generic ones are ZynVals
+        let recvType = sig.receiver ?? compileError("'{decl.name}' has no receiver", c.pos)
+        let recvC = cType(recvType, c.pos)
+        let ret = nc.cReturn(sig.ret, c.pos)
+        let f = nc.extensionNames[decl.id] ?? compileError("'{decl.name}' was never declared", c.pos)
+        var safe = false
+        match c.callee {
+            Get(_, _, _, isSafe, _) -> safe = isSafe
+            _ -> {}
+        }
+        let r = fresh("recv")
+        var args = c.args
+        var receiver = ""
+        if nc.checker.implicitThis[c.id] != null {
+            let t = thisCode(c.pos)
+            receiver = adapt(t.text, t.ctype, if safe { "ZynVal" } else { recvC })
+        } else {
+            match c.callee {
+                Get(obj, _, _, _, _) -> receiver = if safe { boxed(obj) } else { adapt(expr(obj), wanted(obj), recvC) }
+                _ -> {
+                    receiver = adapt(expr(c.args[0]), wanted(c.args[0]), recvC)
+                    args = c.args.drop(1)
+                }
+            }
+        }
+        let setup = StringBuilder()
+        let temps = mutableMapOf<Int, String>()
+        for i in 0..<args.size {
+            bindTyped(sig, i, args[i], temps, setup)
+        }
+        for a in c.named {
+            bindTyped(sig, sig.params.map({ p -> p.name }).indexOf(a.name), a.value, temps, setup)
+        }
+        let values = mutableListOf<String>()
+        for i in 0..<sig.params.size {
+            values.add(temps[i] ?? defaultValue(decl, sig, i, c.pos))
+        }
+        if !safe {
+            let callText = "{f}({([r] + values).joinToString(", ")})"
+            return Code("(\{ {recvC} {r} = {receiver}; {setup.toString()}{callText}; \})", ret)
+        }
+        let callText = "{f}({([adapt(r, "ZynVal", recvC)] + values).joinToString(", ")})"
+        let result = if ret == "void" { "(\{ {callText}; ZYN_NULLV; \})" } else { adapt(callText, ret, "ZynVal") }
+        return Code("(\{ ZynVal {r} = {receiver}; zyn_is_null({r}) ? ZYN_NULLV : (\{ {setup.toString()}{result}; \}); \})", "ZynVal")
+    }
+
+    // An argument for parameter [i] of a fn with C-typed parameters, into a temporary
+    fn bindTyped(sig: Sig, i: Int, a: Expr, temps: MutableMap<Int, String>, setup: StringBuilder) {
+        let pc = cType(sig.params[i].type, a.pos())
+        let t = fresh("a")
+        temps[i] = t
+        setup.append("{pc} {t} = {adapt(valueOf(a), valueCType(a), pc)}; ")
+    }
+
+    // The default value of parameter [i] of a fn, with its C type
+    fn defaultValue(decl: FnNode, sig: Sig, i: Int, at: Pos): String {
+        let d = decl.params[i].default ?? compileError("Missing argument '{decl.params[i].name}'", at)
+        return adapt(valueOf(d), valueCType(d), cType(sig.params[i].type, d.pos()))
+    }
+
+    // Calls a function value with [args], which run in order. The result is a ZynVal
+    fn callValue(f: String, args: List<Expr>, at: Pos): Code {
+        let fv = fresh("f")
+        let setup = StringBuilder()
+        setup.append("ZynVal {fv} = {f}; ")
+        let temps = mutableListOf<String>()
+        for a in args {
+            let t = fresh("a")
+            temps.add(t)
+            setup.append("ZynVal {t} = {boxed(a)}; ")
+        }
+        let argArray = if temps.isEmpty() { "NULL" } else { "(ZynVal[])\{{temps.joinToString(", ")}\}" }
+        return Code("(\{ {setup.toString()}zyn_call({fv}, {argArray}, {ln(at)}); \})", "ZynVal")
+    }
+
+    // Arguments in the order written, into ZynVal temporaries, by parameter index
+    fn bindBoxed(i: Int, a: Expr, temps: MutableMap<Int, String>, setup: StringBuilder) {
+        let t = fresh("a")
+        temps[i] = t
+        setup.append("ZynVal {t} = {boxed(a)}; ")
+    }
+
+    // A call to a fn declared inside another: named and default arguments are sorted out here
+    fn nestedCall(c: CallNode, v: NVar): Code {
+        let f = v.nested ?? compileError("Not a nested fn", c.pos)
+        let sig = nc.fnSig(f)
+        let setup = StringBuilder()
+        let temps = mutableMapOf<Int, String>()
+        for i in 0..<c.args.size {
+            bindBoxed(i, c.args[i], temps, setup)
+        }
+        for a in c.named {
+            bindBoxed(sig.params.map({ p -> p.name }).indexOf(a.name), a.value, temps, setup)
+        }
+        let args = mutableListOf<String>()
+        for i in 0..<sig.params.size {
+            let t = temps[i]
+            if t != null {
+                args.add(t)
+            } else {
+                args.add(boxed(f.params[i].default ?? compileError("Missing argument '{f.params[i].name}'", c.pos)))
+            }
+        }
+        let argArray = if args.isEmpty() { "NULL" } else { "(ZynVal[])\{{args.joinToString(", ")}\}" }
+        return Code("(\{ {setup.toString()}zyn_call({v.c}, {argArray}, {ln(c.pos)}); \})", "ZynVal")
+    }
+
+    // Makes a function value: a new C function for [body], plus the outer variables it uses (their values, or their
+    // cells for shared `var`s), kept in the function value
+    fn closure(name: String, paramNames: List<String>, type: Type, body: Block, decl: FnNode?): String {
+        let used = usedNames(body.statements)
+        if decl != null {
+            for p in decl.params {
+                let d = p.default
+                if d != null {
+                    for n, _ in usedNamesIn(d) {
+                        used[n] = true
+                    }
+                }
+            }
+        }
+        for p in paramNames {
+            used.remove(p)
+        }
+        // `this` is captured too when there is one, as "this" (not a Zyn name, so it can't clash)
+        let captureNames = mutableListOf<String>()
+        let captureVars = mutableMapOf<String, NVar>()
+        for n, _ in used {
+            let v = lookupLocal(n)
+            if v != null {
+                captureNames.add(n)
+                captureVars[n] = v
+            }
+        }
+        let tv = thisVar
+        if tv != null {
+            captureNames.add("this")
+            captureVars["this"] = tv
+        }
+        let sortedNames = captureNames.sorted()
+        let cName = fresh("zlam")
+        let paramTypes = match type {
+            FnType(ps, _) -> ps
+            _ -> []
+        }
+        let retType = match type {
+            FnType(_, r) -> r
+            _ -> tUnit
+        }
+        let unit = norm(retType) == tUnit || norm(retType) == tNothing
+
+        let gen = nc.newGen(name, returnCType = "ZynVal", cellNames = capturedInside(body.statements), boxedReturn = true, unitReturn = unit)
+        for i in 0..<sortedNames.size {
+            let n = sortedNames[i]
+            let v = captureVars[n] ?? compileError("Unknown variable '{n}'", body.pos)
+            if n == "this" {
+                gen.thisVar = NVar("self->caps[{i}]", v.type, "ZynVal")
+            } else if v.cell != null {
+                gen.bind(n, NVar("(*(ZynVal*)self->caps[{i}].p)", v.type, "ZynVal", "((ZynVal*)self->caps[{i}].p)", v.nested))
+            } else {
+                gen.bind(n, NVar("self->caps[{i}]", v.type, "ZynVal"))
+            }
+        }
+        let sb = StringBuilder()
+        sb.appendLine("static ZynVal {cName}(ZynFn* self, ZynVal* args) \{")
+        sb.appendLine("    (void)self; (void)args;")
+        for i in 0..<paramNames.size {
+            let p = paramNames[i]
+            let pc = cType(paramTypes[i], body.pos)
+            let local = fresh("zl_{p}")
+            sb.appendLine("    {pc} {local} = {adapt("args[{i}]", "ZynVal", pc)};")
+            gen.bind(p, NVar(local, paramTypes[i], pc))
+        }
+        if decl != null && !decl.expressionBody {
+            gen.statements(body.statements, sb, "    ")
+            if unit {
+                sb.appendLine("    return zyn_v_unit();")
+            } else {
+                sb.appendLine("    zyn_error(\"Runtime error\", \"'{decl.name}' reached its end without returning a value\", {ln(decl.pos)});")
+            }
+        } else if unit {
+            gen.statements(body.statements, sb, "    ")
+            sb.appendLine("    return zyn_v_unit();")
+        } else {
+            let count = body.statements.size
+            var lastExpr: Expr? = null
+            if count > 0 {
+                match body.statements[count - 1] {
+                    ExprStmt(x, _, _) -> lastExpr = x
+                    _ -> {}
+                }
+            }
+            let le = lastExpr
+            if le != null {
+                gen.statements(body.statements.take(count - 1), sb, "    ")
+                sb.appendLine("    return {gen.boxed(le)};")
+            } else {
+                gen.statements(body.statements, sb, "    ")
+                sb.appendLine("    return zyn_v_unit();")
+            }
+        }
+        sb.appendLine("\}")
+        sb.appendLine("")
+        nc.lambdaPrototypes.appendLine("static ZynVal {cName}(ZynFn* self, ZynVal* args);")
+        nc.lambdaBodies.append(sb.toString())
+
+        let caps = mutableListOf<String>()
+        for n in sortedNames {
+            let v = captureVars[n] ?? compileError("Unknown variable '{n}'", body.pos)
+            let cell = v.cell
+            caps.add(if cell != null { "zyn_v_cell({cell})" } else { adapt(v.c, v.storage, "ZynVal") })
+        }
+        let capArray = if caps.isEmpty() { "NULL" } else { "(ZynVal[])\{{caps.joinToString(", ")}\}" }
+        return "zyn_closure({cName}, {cString(name)}, {caps.size}, {capArray})"
+    }
+
+    // User("Ada", age = 36), Circle(2.0): arguments run in order, then go into the record in field order
+    fn constructorCall(c: CallNode, key: ShapeKey?): String {
+        let sig = nc.checker.callSigs[c.id] ?? compileError("This call was never type-checked", c.pos)
+        let params = (if key != null { nc.recordParams[key] } else { null }) ?? compileError("This type was never declared", c.pos)
+        let setup = StringBuilder()
+        let temps = mutableMapOf<Int, String>()
+        for i in 0..<c.args.size {
+            bindBoxed(i, c.args[i], temps, setup)
+        }
+        for a in c.named {
+            bindBoxed(sig.params.map({ p -> p.name }).indexOf(a.name), a.value, temps, setup)
+        }
+        let values = mutableListOf<String>()
+        for i in 0..<sig.params.size {
+            let t = temps[i]
+            if t != null {
+                values.add(t)
+            } else {
+                values.add(boxed(params[i].default ?? compileError("Missing argument '{params[i].name}'", c.pos)))
+            }
+        }
+        let array = if values.isEmpty() { "NULL" } else { "(ZynVal[])\{{values.joinToString(", ")}\}" }
+        return "(\{ {setup.toString()}zyn_record(&{nc.shape(key, c.pos)}, {array}); \})"
+    }
+
+    // user.copy(age = 37): values not given are taken from the original
+    fn copyCall(c: CallNode, receiver: Expr, info: DataInfo): String {
+        let names = info.fields.map({ f -> f.name })
+        let original = fresh("orig")
+        let setup = StringBuilder()
+        setup.append("ZynVal {original} = {expr(receiver)}; ")
+        let temps = mutableMapOf<Int, String>()
+        for i in 0..<c.args.size {
+            bindBoxed(i, c.args[i], temps, setup)
+        }
+        for a in c.named {
+            bindBoxed(names.indexOf(a.name), a.value, temps, setup)
+        }
+        let values = mutableListOf<String>()
+        for i in 0..<names.size {
+            values.add(temps[i] ?? "zyn_field({original}, {i})")
+        }
+        return "(\{ {setup.toString()}zyn_record(&{nc.shape(dataKey(info), c.pos)}, (ZynVal[])\{{values.joinToString(", ")}\}); \})"
+    }
+
+    // ---- match ----
+
+    fn matchExpr(e: Expr, subject: Expr?, arms: List<MatchArm>, at: Pos): String {
+        let type = typeOf(e)
+        let resultC = nc.cReturn(type, at) // void when used as a statement
+        let result = fresh("m")
+        let done = fresh("done")
+        let sb = StringBuilder()
+        sb.append("(\{ ")
+        if resultC != "void" {
+            sb.append("{resultC} {result}; ")
+        }
+        let subj = fresh("subj")
+        var subjC = "ZynVal"
+        if subject != null {
+            subjC = cType(typeOf(subject), subject.pos())
+            sb.append("{subjC} {subj} = {expr(subject)}; ")
+        }
+        for arm in arms {
+            let next = fresh("next")
+            pushScope()
+            sb.append("\{ ")
+            let p = arm.pattern
+            let condition = arm.condition
+            if subject != null && p != null {
+                pattern(p, subj, subjC, next, sb)
+            } else if condition != null {
+                sb.append("if (!({expr(condition)})) goto {next}; ")
+            }
+            let guard = arm.guard
+            if guard != null {
+                sb.append("if (!({expr(guard)})) goto {next}; ")
+            }
+            sb.append(blockText(arm.body, if resultC == "void" { null } else { result }, resultC))
+            sb.append(" goto {done}; \} {next}: ; ")
+            popScope()
+        }
+        sb.append("zyn_error(\"Runtime error\", \"No branch of 'match' matched\", {ln(at)}); {done}: ; ")
+        if resultC != "void" {
+            sb.append("{result}; ")
+        }
+        sb.append("\})")
+        return sb.toString()
+    }
+
+    fn constant(v: LitValue): String = match v {
+        IntVal(n) -> "zyn_v_int({intLiteral(n)})"
+        FloatVal(d) -> "zyn_v_float({floatLiteral(d)})"
+        BoolVal(b) -> "zyn_v_bool({b})"
+        CharVal(ch) -> "zyn_v_char({ch.code})"
+        StringVal(s) -> "zyn_v_str({nc.literal(s)})"
+        NullVal -> "ZYN_NULLV"
+    }
+
+    // C code testing [subj] (of C type [subjC]) against [p]: binds names, and jumps to [fail] when it doesn't match
+    fn pattern(p: Pattern, subj: String, subjC: String, fail: String, sb: StringBuilder) {
+        let boxedSubj = adapt(subj, subjC, "ZynVal")
+        match p {
+            WildcardPattern(_) -> {}
+            LiteralPattern(value, _) -> {
+                if value == NullVal {
+                    sb.append("if (!zyn_is_null({boxedSubj})) goto {fail}; ")
+                } else {
+                    sb.append("if (!zyn_eq({boxedSubj}, {constant(value)})) goto {fail}; ")
+                }
+            }
+            RangePattern(start, end, inclusive, at) -> {
+                let a = constant(start)
+                let b = constant(end)
+                sb.append("if (!zyn_in_range({boxedSubj}, {a}, {b}, {inclusive}, {ln(at)})) goto {fail}; ")
+            }
+            NamePattern(name, at, patternId) -> {
+                if !isUpperName(name) {
+                    let t = nc.checker.patternTypes[patternId] ?? compileError("This pattern was never type-checked", at)
+                    let c = cType(t, at)
+                    let n = declare(name, t)
+                    sb.append("{c} {n} = {adapt(subj, subjC, c)}; ")
+                } else {
+                    let target = nc.checker.patternTargets[patternId]
+                    let key = targetKey(target)
+                    if key != null {
+                        sb.append("if (!zyn_has_shape({boxedSubj}, &{nc.shape(key, at)})) goto {fail}; ")
+                    } else {
+                        // A constant like PI
+                        let v = lookupTyped(name) ?? compileError("Unknown variable '{name}'", at)
+                        sb.append("if (!zyn_eq({boxedSubj}, {adapt(v.c, v.storage, "ZynVal")})) goto {fail}; ")
+                    }
+                }
+            }
+            ConstructorPattern(_, args, at, patternId) -> {
+                let key = targetKey(nc.checker.patternTargets[patternId])
+                sb.append("if (!zyn_has_shape({boxedSubj}, &{nc.shape(key, at)})) goto {fail}; ")
+                if args != null {
+                    for i in 0..<args.size {
+                        let sub = args[i]
+                        if !(sub is WildcardPattern) {
+                            let field = fresh("fld")
+                            sb.append("ZynVal {field} = zyn_field({boxedSubj}, {i}); ")
+                            pattern(sub, field, "ZynVal", fail, sb)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The C name of a built-in, like zs_seq_take__i (see zyn_std.h)
+    fn builtinName(sig: Sig): String {
+        let kinds = StringBuilder()
+        for p in sig.params {
+            let t = norm(p.type)
+            kinds.append(if p.vararg { "V" } else if t == tInt { "i" } else if t == tFloat { "f" } else if t == tBool { "b" } else if t == tChar { "c" } else if t == tString { "s" } else { "v" })
+        }
+        return "zs_{stdName(sig)}__{kinds.toString()}"
+    }
+
+    // A call to a built-in: list.take(2), take(list, 2), sqrt(x), xs?.size() ...
+    fn builtinCall(c: CallNode, sig: Sig): Code {
+        let implicit = nc.checker.implicitThis[c.id] != null
+        var receiverExpr: Expr? = null
+        var calleeIsGet = false
+        var safe = false
+        match c.callee {
+            Get(_, _, _, isSafe, _) -> {
+                calleeIsGet = true
+                safe = isSafe
+            }
+            _ -> {}
+        }
+        if sig.receiver != null && !implicit {
+            match c.callee {
+                Get(obj, _, _, _, _) -> receiverExpr = obj
+                _ -> receiverExpr = c.args[0]
+            }
+        }
+        let receiverIsThis = sig.receiver != null && (implicit || receiverExpr is ThisExpr)
+        let args = if sig.receiver != null && !calleeIsGet && !implicit { c.args.drop(1) } else { c.args }
+        let ret = nc.cReturn(sig.ret, c.pos)
+
+        // Everything runs in the order it's written, into temporaries; then the call
+        let setup = StringBuilder()
+        let values = mutableListOf<String>()
+        let r = fresh("r")
+        let receiverType = sig.receiver
+        var receiverC = ""
+        if receiverType != null {
+            receiverC = cType(receiverType, c.pos)
+        }
+        let re = receiverExpr
+        if receiverIsThis {
+            let t = thisCode(c.pos)
+            setup.append("{receiverC} {r} = {adapt(t.text, t.ctype, receiverC)}; ")
+        } else if re != null {
+            if safe {
+                setup.append("ZynVal {r} = {boxed(re)}; ")
+            } else {
+                setup.append("{receiverC} {r} = {adapt(expr(re), wanted(re), receiverC)}; ")
+            }
+        }
+        var varargIndex = -1
+        for i in 0..<sig.params.size {
+            if varargIndex < 0 && sig.params[i].vararg {
+                varargIndex = i
+            }
+        }
+        if varargIndex >= 0 {
+            let items = args.drop(varargIndex)
+            values.add("{items.size}")
+            values.add(if items.isEmpty() { "NULL" } else { "(ZynVal[])\{{items.joinToString(", ", { item -> boxed(item) })}\}" })
+        } else {
+            let slotTemps = mutableMapOf<Int, String>()
+            for i in 0..<args.size {
+                builtinArg(sig, i, args[i], slotTemps, setup)
+            }
+            for a in c.named {
+                builtinArg(sig, sig.params.map({ p -> p.name }).indexOf(a.name), a.value, slotTemps, setup)
+            }
+            for i in 0..<sig.params.size {
+                values.add(slotTemps[i] ?? compileError("Missing argument '{sig.params[i].name}'", c.pos))
+            }
+        }
+        let all = mutableListOf<String>()
+        if receiverIsThis || re != null {
+            all.add(if safe { adapt(r, "ZynVal", receiverC) } else { r })
+        }
+        all.addAll(values)
+        all.add("{ln(c.pos)}")
+        let callText = "{builtinName(sig)}({all.joinToString(", ")})"
+        if !safe {
+            return Code("(\{ {setup.toString()}{callText}; \})", ret)
+        }
+        let result = if ret == "void" { "(\{ {callText}; ZYN_NULLV; \})" } else { adapt(callText, ret, "ZynVal") }
+        return Code("(\{ {setup.toString()} zyn_is_null({r}) ? ZYN_NULLV : {result}; \})", "ZynVal")
+    }
+
+    fn builtinArg(sig: Sig, i: Int, arg: Expr, temps: MutableMap<Int, String>, setup: StringBuilder) {
+        let t = fresh("a")
+        let pc = cType(sig.params[i].type, arg.pos())
+        setup.append("{pc} {t} = {adapt(expr(arg), wanted(arg), pc)}; ")
+        temps[i] = t
+    }
+
+    fn userCall(c: CallNode, name: String): Code {
+        if lookupTyped(name) != null {
+            nativeNotYet("calling function values", c.pos)
+        }
+        if name == "println" || name == "print" {
+            if c.args.isEmpty() {
+                return Code("zyn_println_empty()", "void")
+            }
+            return Code("zyn_{name}({toStr(c.args[0])})", "void")
+        }
+        nativeNotYet("the built-in function '{name}'", c.pos)
+    }
+
+    // A call to a top-level fn: arguments run in the order written, then go to their parameters
+    fn topCall(c: CallNode, f: FnNode): Code {
+        let sig = nc.fnSig(f)
+        let temps = mutableMapOf<Int, String>()
+        let setup = StringBuilder()
+        for i in 0..<c.args.size {
+            bindTyped(sig, i, c.args[i], temps, setup)
+        }
+        for a in c.named {
+            bindTyped(sig, sig.params.map({ p -> p.name }).indexOf(a.name), a.value, temps, setup)
+        }
+        let argList = mutableListOf<String>()
+        for i in 0..<sig.params.size {
+            argList.add(temps[i] ?? defaultValue(f, sig, i, c.pos))
+        }
+        let callText = "{nc.cName(f)}({argList.joinToString(", ")})"
+        let ret = nc.cReturn(sig.ret, c.pos)
+        return Code(if setup.isEmpty() { callText } else { "(\{ {setup.toString()}{callText}; \})" }, ret)
+    }
+}
