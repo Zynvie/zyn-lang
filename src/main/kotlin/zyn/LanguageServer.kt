@@ -855,7 +855,7 @@ class LanguageServer(
         if (call != null) {
             c.javaCalls[call]?.let { jc ->
                 val m = jc.target as? java.lang.reflect.Method ?: return null
-                return if (JavaInterop.nullableResult(m)) "Its result may be null (it's marked @Nullable)." else null
+                return if (JavaInterop.nullableResult(m)) "Its result may be null." else null
             }
             val sig = c.callSigs[call] ?: return null
             val receiver = (sig.receiver?.let { norm(it) } as? SimpleType)?.name

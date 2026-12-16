@@ -356,6 +356,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     val javaFields = java.util.IdentityHashMap<Any, java.lang.reflect.Field>()
     /** Java getters read like properties: event.player → getPlayer(), player.isOp → isOp(). Get or Variable → the getter. */
     val javaGetters = java.util.IdentityHashMap<Any, java.lang.reflect.Method>()
+    /** Java setters set like properties: date.time = 0 → setTime(0). AssignStmt → the setter, and for `+=` the getter. */
+    val javaSetters = java.util.IdentityHashMap<AssignStmt, Pair<java.lang.reflect.Method, java.lang.reflect.Method?>>()
     /** Lambdas and function values passed where Java wants an interface like Runnable → that interface. */
     val samConversions = java.util.IdentityHashMap<Expr, Class<*>>()
     /** Zyn classes extending Java classes → the superclass constructor they call. */
@@ -1098,6 +1100,22 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 val type = javaFieldType(o, name)!!
                 val newType = assignedType(stmt, type)
                 if (!u.assignable(newType, type)) error("'$name' has type ${show(type)}, so it can't hold ${showValue(newType)}", stmt.value.pos)
+                return
+            }
+        }
+        if (found == null && o is SimpleType) {
+            javaSetterOf(o, name)?.let { m ->
+                val getter = javaGetterOf(o, name)
+                if (stmt.op.type != EQ && getter == null) {
+                    error("'$name' can be set (with ${m.name}), but not read, so '${stmt.op.text}' can't be used on it", pos)
+                    checkExpr(stmt.value)
+                    return
+                }
+                javaSetters[stmt] = m to getter
+                usesJava = true
+                val type = JavaInterop.paramType(m, 0, varsFor(o, m.declaringClass), vararg = false)
+                val newType = assignedType(stmt, if (getter != null) javaFieldType(o, name) ?: type else type)
+                if (!u.assignable(newType, type)) error("'$name' takes ${show(type)}, so it can't be set to ${showValue(newType)}", stmt.value.pos)
                 return
             }
         }
@@ -2367,7 +2385,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         // A field that holds a function: config.handler(x). An enum's fields can't be read like that, so on an enum
         // `shape.area()` calls the extension function even if some variant has a field named `area`.
         val enumWithExtension = (norm(o) as? SimpleType)?.let { zynType(it.name) is EnumInfo } == true && extensionSigs(callee.name).isNotEmpty()
-        if (!enumWithExtension) property(o, callee.name, callee.pos)?.let { p ->
+        // ex.shutdown() on a Java object with isShutdown() too: the call means the method, not the getter's value
+        val javaMethodToo = (norm(o) as? SimpleType)?.let { t -> javaMethods(t, callee.name).isNotEmpty() } == true
+        val methodNotProperty = javaMethodToo && quietProperty(o, callee.name)?.let { norm(it) !is FnType } == true
+        if (!enumWithExtension && !methodNotProperty) property(o, callee.name, callee.pos)?.let { p ->
             val fn = norm(p)
             if (fn is FnType) functionProperties[call] = fn
             val result = if (fn is FnType) callFunctionValue(fn, call, callee.name) else {
@@ -2760,6 +2781,20 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 val c = loader.java.find(js.name) ?: continue
                 JavaInterop.methods(c, name, static = false).firstOrNull { it.parameterCount == 0 && it.returnType == Boolean::class.javaPrimitiveType }?.let { return it }
             }
+        }
+        return null
+    }
+
+    /** For `x.name = v`: Java's setName(v), when there's no field called name. With a getter, the setter that takes its type. */
+    private fun javaSetterOf(t: SimpleType, name: String): java.lang.reflect.Method? {
+        if (name.isEmpty()) return null
+        val setter = "set" + name.replaceFirstChar { it.uppercaseChar() }
+        val getter = javaGetterOf(t, name)
+        for (js in javaSupers(t)) {
+            val c = loader.java.find(js.name) ?: continue
+            val ms = JavaInterop.methods(c, setter, static = false).filter { it.parameterCount == 1 }
+            if (ms.isEmpty()) continue
+            return ms.firstOrNull { getter != null && it.parameterTypes[0] == getter.returnType } ?: ms.first()
         }
         return null
     }
@@ -3241,6 +3276,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 s == Types.BOOL -> listOf(true, false).filter { it !in bools }.forEach { missing += it.toString() }
                 s is SimpleType && checker.enumInfo(s.name) != null ->
                     checker.enumInfo(s.name)!!.variants.filter { it.name !in variants }.forEach { missing += it.name }
+                s is SimpleType && checker.javaClass(s.name)?.isEnum == true -> {
+                    val c = checker.javaClass(s.name)!!
+                    checker.javaEnumConstants(c).filter { it !in variants }.forEach { missing += JavaInterop.shortName(c.name) + "." + it }
+                }
                 s is SimpleType && checker.isDataName(s.name) -> if (s.name !in variants) missing += s.name
                 else -> return "'match' doesn't cover every ${show(s)}${if (missing.isEmpty()) "" else " or null"}. Add a '_ ->' branch"
             }
@@ -3367,11 +3406,33 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
     }
 
+    /** `DayOfWeek.MONDAY`: a constant of a Java enum. */
+    private fun checkJavaEnumPattern(p: ConstructorPattern, c: Class<*>, subject: Type) {
+        val shown = p.path.joinToString(".")
+        val constants = javaEnumConstants(c)
+        if (p.path[1] !in constants) {
+            error("${JavaInterop.shortName(c.name)} has no constant '${p.path[1]}'${didYouMean(p.path[1], constants)}", p.pos)
+            return
+        }
+        if (p.args != null) error("'$shown' has no fields to match", p.pos)
+        usesJava = true
+        patternTargets[p] = c.getField(p.path[1])
+        val s = nonNull(subject)
+        if (s !is ErrorType && s !is VarType && !(s is SimpleType && s.name == c.name)) {
+            error("'$shown' is a ${JavaInterop.shortName(c.name)}, but the value being matched is a ${show(subject)}", p.pos)
+        }
+    }
+
+    /** The names of a Java enum's constants, in order. */
+    fun javaEnumConstants(c: Class<*>): List<String> = c.enumConstants.orEmpty().map { (it as Enum<*>).name }
+
     private fun checkConstructorPattern(p: ConstructorPattern, subject: Type) {
         val shown = p.path.joinToString(".")
         val target: Sym? = when (p.path.size) {
             1 -> scope.lookup(p.path[0])
             2 -> {
+                val javaEnum = (scope.lookup(p.path[0]) as? JavaClassSym)?.c?.takeIf { it.isEnum }
+                if (javaEnum != null) return checkJavaEnumPattern(p, javaEnum, subject)
                 val enumSym = scope.lookup(p.path[0]) as? EnumTypeSym
                 if (enumSym == null) {
                     error("'${p.path[0]}' is not an enum", p.pos)
