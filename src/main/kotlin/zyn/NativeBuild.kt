@@ -75,7 +75,7 @@ object NativeBuild {
     }
 
     /** The C runtime, in src/main/resources/native. */
-    val RUNTIME_FILES = listOf("zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c", "zyn_gc.c")
+    val RUNTIME_FILES = listOf("zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c", "zyn_gc.c", "zyn_system.c")
 
     /** True if [target] builds Windows programs, which need the .exe ending. */
     fun isWindows(target: String?) = target != null && (target == "windows" || "windows" in target)

@@ -7,12 +7,14 @@
 
 /* ---- UTF-8 helpers: Zyn indexes strings by character, not by byte ---- */
 
-/** The number of characters (code points) in a string. */
+/** The number of characters (code points) in a string, counted once. */
 int64_t zyn_str_length(ZynString* s) {
+    if (s->chars >= 0) return s->chars;
     int64_t n = 0;
     for (int64_t i = 0; i < s->len; i++) {
         if (((unsigned char)s->data[i] & 0xC0) != 0x80) n++;
     }
+    s->chars = n;
     return n;
 }
 
@@ -33,10 +35,17 @@ uint32_t zyn_utf8_next(ZynString* s, int64_t* pos) {
     return cp;
 }
 
-/** The byte offset of character number [index]. */
+/**
+ * The byte offset of character number [index]. Quick for ASCII strings (character = byte), and when going
+ * forward from the last lookup: it starts from there.
+ */
 int64_t zyn_utf8_offset(ZynString* s, int64_t index) {
-    int64_t pos = 0;
-    for (int64_t i = 0; i < index && pos < s->len; i++) zyn_utf8_next(s, &pos);
+    if (zyn_str_length(s) == s->len) return index < s->len ? index : s->len;
+    int64_t i = 0, pos = 0;
+    if (s->seen_index <= index) { i = s->seen_index; pos = s->seen_offset; }
+    for (; i < index && pos < s->len; i++) zyn_utf8_next(s, &pos);
+    s->seen_index = i;
+    s->seen_offset = pos;
     return pos;
 }
 

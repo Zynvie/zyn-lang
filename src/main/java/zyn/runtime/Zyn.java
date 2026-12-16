@@ -371,6 +371,7 @@ public final class Zyn {
             return 0;
         } catch (InvocationTargetException wrapped) {
             Throwable e = wrapped.getCause();
+            if (e instanceof ZynExit exit) return exit.code;
             errors.println(describe(e));
             return 70;
         } catch (ReflectiveOperationException e) {
@@ -431,6 +432,7 @@ public final class Zyn {
     public static String describe(Throwable e) {
         String message;
         if (e instanceof ZynException z) message = z.kind + ": " + z.getMessage();
+        else if (e instanceof ZynExit x) message = "Runtime error: exit(" + x.code + ") was called in a test";
         else if (e instanceof StackOverflowError) message = "Runtime error: Stack overflow. Is there a recursion without an end?";
         else message = "Runtime error: " + e;
         for (StackTraceElement frame : e.getStackTrace()) {

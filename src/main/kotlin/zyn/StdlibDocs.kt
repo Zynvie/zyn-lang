@@ -35,6 +35,17 @@ val STDLIB_DOCS: Map<String, String> = mapOf(
     "minOf" to "The smaller of two values.",
     "maxOf" to "The larger of two values.",
 
+    "exit" to "Ends the program now, with an exit code: 0 means it went well, anything else that it didn't.",
+    "env" to "An environment variable's value, or `null` if it isn't set.",
+    "fileExists" to "True if there's a file or folder at `path`.",
+    "isDirectory" to "True if `path` is a folder.",
+    "readFile" to "A file's text.",
+    "writeFile" to "Writes `text` to a file, replacing what it had. The folder it's in must exist: see `makeDirectory`.",
+    "listFiles" to "The names of the files and folders in a folder (not their paths), sorted.",
+    "makeDirectory" to "Makes a folder, and the folders it's in if they're missing. Fine if it's already there.",
+    "deleteFile" to "Deletes a file, or a folder that's empty.",
+    "runCommand" to "Runs a program and waits for it to end: the first item is the program (found on the `PATH`, or a path), the rest its arguments. No shell is involved, so arguments need no quoting. Gives its exit code and what it printed, as a `CommandResult`; an `Err` only if it couldn't be started at all. `runCommand([\"git\", \"status\"])`",
+
     "Iterable.map" to "A list of `transform`'s result for each item.",
     "Iterable.mapIndexed" to "Like `map`, but `transform` also gets each item's index.",
     "Iterable.flatMap" to "Calls `transform` for each item and joins the lists it returns into one.",
@@ -136,6 +147,7 @@ val STDLIB_DOCS: Map<String, String> = mapOf(
     "Char.lowercase" to "The character as a small letter.",
 
     "Int.repeat" to "Calls `action` this many times, with 0, 1, 2, ...",
+    "Int.toChar" to "The character with this Unicode number: `65.toChar()` is `'A'`.",
     "Int.toFloat" to "The number as a `Float`.",
     "Float.toInt" to "The number as an `Int`, without its fraction (rounds toward zero).",
     "Int.toString" to "The number as text.",
@@ -153,3 +165,9 @@ val STDLIB_DOCS: Map<String, String> = mapOf(
     "Result.andThen" to "Runs the next step (which can fail too) if this is an `Ok`.",
     "Result.unwrap" to "The value of an `Ok`. For an `Err`, it stops the program.",
 )
+
+/** The prelude's StringBuilder class, on the docs' standard library page. */
+const val STRING_BUILDER_DOC = "Builds a long string from pieces, quickly: adding strings together in a loop copies the whole string each time, while `append` only keeps the piece, and `toString()` joins them once. `append` takes any value and adds its text as `\"{value}\"` shows it, and returns the builder, so calls can be chained: `sb.append(\"x = \").append(x)`."
+
+/** The prelude's CommandResult, on the docs' standard library page. */
+const val COMMAND_RESULT_DOC = "How a program run by `runCommand` ended: its exit code (0 usually means it went well) and what it printed to its output and its error output."

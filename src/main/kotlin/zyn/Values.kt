@@ -125,3 +125,6 @@ fun stringify(value: Any): String = when (value) {
     is Unit -> "Unit"
     else -> value.toString()
 }
+
+/** exit(code) in an interpreted program: unwinds to where it was started, which then ends with [code]. */
+class ProgramExit(val code: Int, val pos: Pos) : RuntimeException(null, null, false, false)

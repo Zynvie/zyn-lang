@@ -136,6 +136,7 @@ class Stdlib(private val interp: Interpreter) {
         strings()
         numbers()
         globals()
+        system()
     }
 
     // ---- Lists and ranges ------------------------------------------------
@@ -380,6 +381,7 @@ class Stdlib(private val interp: Interpreter) {
             for (i in 0 until r as Long) call(action, p, i)
         }
         method("toFloat", "Int") { r, _, _ -> (r as Long).toDouble() }
+        method("toChar", "Int") { r, _, p -> javaCall(p) { zyn.runtime.Std.int_toChar(r as Long) } }
         method("toInt", "Float") { r, _, _ -> (r as Double).toLong() }
         method("toString", "Int", "Float", "Bool", "Char") { r, _, _ -> stringify(r) }
 
@@ -400,6 +402,39 @@ class Stdlib(private val interp: Interpreter) {
         function("minOf", 2..2) { a, p -> if (compare(a[1], a[0], p) < 0) a[1] else a[0] }
         function("maxOf", 2..2) { a, p -> if (compare(a[1], a[0], p) > 0) a[1] else a[0] }
         constants["PI"] = Math.PI
+    }
+
+    // ---- The system: files, other programs, the environment, exit ----------
+    // The JVM runtime's versions (Std.java), so both give the same results and messages.
+
+    /** A value from the JVM runtime as the interpreter's: lists, and null. */
+    private fun fromJava(v: Any?): Any = when (v) {
+        null -> ZynNull
+        is List<*> -> readOnlyList(v.map { fromJava(it) })
+        else -> v
+    }
+
+    /** Runs a JVM runtime function, turning its errors into Zyn runtime errors at [pos]. */
+    private fun javaCall(pos: Pos, f: () -> Any?): Any = try {
+        fromJava(f())
+    } catch (e: zyn.runtime.ZynException) {
+        throw ZynError(e.kind, e.message ?: "", pos)
+    }
+
+    private fun system() {
+        function("exit", 1..1) { a, p -> throw ProgramExit(int(a[0], "exit", p).toInt(), p) }
+        function("env", 1..1) { a, p -> fromJava(System.getenv(str(a[0], "env", p))) }
+        function("fileExists", 1..1) { a, p -> zyn.runtime.Std.fn_fileExists(str(a[0], "fileExists", p)) }
+        function("isDirectory", 1..1) { a, p -> zyn.runtime.Std.fn_isDirectory(str(a[0], "isDirectory", p)) }
+        function("__readFile", 1..1) { a, p -> javaCall(p) { zyn.runtime.Std.fn___readFile(str(a[0], "readFile", p)) } }
+        function("__writeFile", 2..2) { a, p -> javaCall(p) { zyn.runtime.Std.fn___writeFile(str(a[0], "writeFile", p), str(a[1], "writeFile", p)) } }
+        function("__listFiles", 1..1) { a, p -> javaCall(p) { zyn.runtime.Std.fn___listFiles(str(a[0], "listFiles", p)) } }
+        function("__makeDirectory", 1..1) { a, p -> javaCall(p) { zyn.runtime.Std.fn___makeDirectory(str(a[0], "makeDirectory", p)) } }
+        function("__deleteFile", 1..1) { a, p -> javaCall(p) { zyn.runtime.Std.fn___deleteFile(str(a[0], "deleteFile", p)) } }
+        function("__runCommand", 1..1) { a, p ->
+            val command = (a[0] as ZynList).items.map { str(it, "runCommand", p) }
+            javaCall(p) { zyn.runtime.Std.fn___runCommand(command) }
+        }
     }
 
     // ---- Creating collections --------------------------------------------

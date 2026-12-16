@@ -109,7 +109,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         }
         for (f in files) declare(f)
 
-        for (c in classDecls) for (name in checker.classInfo(c.name)!!.methods.keys) slots.getOrPut(name) { slots.size }
+        for (c in classDecls) for (name in (checker.declInfos.getValue(c) as ClassInfo).methods.keys) slots.getOrPut(name) { slots.size }
         val body = StringBuilder()
         for (f in files) {
             currentFile = f.key

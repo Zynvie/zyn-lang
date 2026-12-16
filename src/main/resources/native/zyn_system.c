@@ -1,0 +1,539 @@
+/*
+ * The system for native programs: files and folders, running other programs, the environment, exit.
+ * Mirrors the "system" part of Std.java: same results, same messages. POSIX and Windows.
+ */
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#include "zyn.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
+
+bool zyn_testing(void);
+
+/* ---- Helpers ---- */
+
+static ZynString* str(const char* text) { return zyn_string(text, (int64_t)strlen(text)); }
+
+/** A message made of pieces, like "'" + path + "' doesn't exist". The pieces end with NULL. */
+static ZynString* message(const char* first, ...) {
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    va_list ap;
+    va_start(ap, first);
+    for (const char* p = first; p != NULL; p = va_arg(ap, const char*)) zyn_sb_add_bytes(&sb, p, (int64_t)strlen(p));
+    va_end(ap);
+    return zyn_sb_done(&sb);
+}
+
+/** ["err", message] */
+static ZynVal err_list(ZynString* m) {
+    ZynList* l = zyn_list_new(2);
+    zyn_list_push(l, zyn_v_str(str("err")));
+    zyn_list_push(l, zyn_v_str(m));
+    return zyn_v_list(l);
+}
+
+static int compare_names(const void* a, const void* b) {
+    ZynString* x = zyn_as_str(*(const ZynVal*)a);
+    ZynString* y = zyn_as_str(*(const ZynVal*)b);
+    int64_t n = x->len < y->len ? x->len : y->len;
+    int c = memcmp(x->data, y->data, (size_t)n);
+    return c != 0 ? c : (x->len < y->len ? -1 : x->len > y->len ? 1 : 0);
+}
+
+/** errno as a reason, like Java's: "permission denied", ... */
+static const char* reason(int e) {
+    if (e == EACCES || e == EPERM) return "permission denied";
+    return strerror(e);
+}
+
+/* ---- Exit and the environment ---- */
+
+_Noreturn void zs_fn_exit__i(int64_t code, int line) {
+    if (zyn_testing()) {
+        char m[80];
+        snprintf(m, sizeof m, "exit(%lld) was called in a test", (long long)code);
+        zyn_error("Runtime error", m, line);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    exit((int)code);
+}
+
+uint32_t zs_int_toChar__(int64_t n, int line) {
+    if (n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) {
+        char m[80];
+        snprintf(m, sizeof m, "%lld isn't a character code", (long long)n);
+        zyn_error("Runtime error", m, line);
+    }
+    return (uint32_t)n;
+}
+
+#ifdef _WIN32
+
+/* ---- Windows: paths are UTF-8 in Zyn, UTF-16 for Windows ---- */
+
+static wchar_t* wide(const char* s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    wchar_t* w = zyn_alloc_atomic(sizeof(wchar_t) * (size_t)(n > 0 ? n : 1));
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n); else w[0] = 0;
+    return w;
+}
+
+static ZynString* narrow(const wchar_t* w, int len) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, len, NULL, 0, NULL, NULL);
+    char* buf = zyn_alloc_atomic((size_t)n + 1);
+    WideCharToMultiByte(CP_UTF8, 0, w, len, buf, n, NULL, NULL);
+    return zyn_string(buf, n);
+}
+
+static const char* win_reason(DWORD e) {
+    if (e == ERROR_ACCESS_DENIED) return "permission denied";
+    static char buf[256];
+    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, buf, sizeof buf, NULL);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == '.')) buf[--n] = 0;
+    if (n == 0) snprintf(buf, sizeof buf, "error %lu", (unsigned long)e);
+    return buf;
+}
+
+static DWORD attributes(ZynString* path) { return GetFileAttributesW(wide(path->data)); }
+
+ZynVal zs_fn_env__s(ZynString* name, int line) {
+    (void)line;
+    wchar_t* w = wide(name->data);
+    DWORD n = GetEnvironmentVariableW(w, NULL, 0);
+    if (n == 0) return ZYN_NULLV;
+    wchar_t* value = zyn_alloc_atomic(sizeof(wchar_t) * n);
+    DWORD len = GetEnvironmentVariableW(w, value, n);
+    return zyn_v_str(narrow(value, (int)len));
+}
+
+bool zs_fn_fileExists__s(ZynString* path, int line) { (void)line; return attributes(path) != INVALID_FILE_ATTRIBUTES; }
+
+bool zs_fn_isDirectory__s(ZynString* path, int line) {
+    (void)line;
+    DWORD a = attributes(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static bool parent_missing(ZynString* path) {
+    int64_t cut = -1;
+    for (int64_t i = 0; i < path->len; i++) if (path->data[i] == '/' || path->data[i] == '\\') cut = i;
+    if (cut <= 0 || (cut == 2 && path->data[1] == ':')) return false;
+    ZynString* parent = zyn_string(path->data, cut);
+    DWORD a = attributes(parent);
+    return a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static FILE* open_file(ZynString* path, const wchar_t* mode) { return _wfopen(wide(path->data), mode); }
+
+ZynVal zs_fn___listFiles__s(ZynString* path, int line) {
+    (void)line;
+    DWORD a = attributes(path);
+    if (a == INVALID_FILE_ATTRIBUTES) return err_list(message("'", path->data, "' doesn't exist", NULL));
+    if (!(a & FILE_ATTRIBUTE_DIRECTORY)) return err_list(message("'", path->data, "' isn't a folder", NULL));
+    ZynString* pattern = message(path->data, "\\*", NULL);
+    WIN32_FIND_DATAW found;
+    HANDLE h = FindFirstFileW(wide(pattern->data), &found);
+    ZynList* names = zyn_list_new(16);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(found.cFileName, L".") == 0 || wcscmp(found.cFileName, L"..") == 0) continue;
+            zyn_list_push(names, zyn_v_str(narrow(found.cFileName, -1)));
+            /* narrow() with -1 counts the closing 0: drop it */
+            ZynString* last = zyn_as_str(names->items[names->len - 1]);
+            if (last->len > 0 && last->data[last->len - 1] == 0) names->items[names->len - 1] = zyn_v_str(zyn_string(last->data, last->len - 1));
+        } while (FindNextFileW(h, &found));
+        FindClose(h);
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+        return err_list(message("Can't list '", path->data, "': ", win_reason(GetLastError()), NULL));
+    }
+    qsort(names->items, (size_t)names->len, sizeof(ZynVal), compare_names);
+    ZynList* l = zyn_list_new(names->len + 1);
+    zyn_list_push(l, zyn_v_str(str("ok")));
+    for (int64_t i = 0; i < names->len; i++) zyn_list_push(l, names->items[i]);
+    return zyn_v_list(l);
+}
+
+static bool make_one(const char* dir) {
+    if (CreateDirectoryW(wide(dir), NULL)) return true;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+static int64_t is_separator(char c) { return c == '/' || c == '\\'; }
+
+ZynVal zs_fn___makeDirectory__s(ZynString* path, int line) {
+    (void)line;
+    DWORD a = attributes(path);
+    if (a != INVALID_FILE_ATTRIBUTES) {
+        if (a & FILE_ATTRIBUTE_DIRECTORY) return ZYN_NULLV;
+        return zyn_v_str(message("'", path->data, "' is a file, not a folder", NULL));
+    }
+    for (int64_t i = 1; i <= path->len; i++) {
+        if (i < path->len && !is_separator(path->data[i])) continue;
+        if (i == 2 && path->data[1] == ':') continue; /* C: */
+        ZynString* part = zyn_string(path->data, i);
+        if (!make_one(part->data)) return zyn_v_str(message("Can't make the folder '", path->data, "': ", win_reason(GetLastError()), NULL));
+    }
+    return ZYN_NULLV;
+}
+
+ZynVal zs_fn___deleteFile__s(ZynString* path, int line) {
+    (void)line;
+    DWORD a = attributes(path);
+    if (a == INVALID_FILE_ATTRIBUTES) return zyn_v_str(message("'", path->data, "' doesn't exist", NULL));
+    if (a & FILE_ATTRIBUTE_DIRECTORY) {
+        if (RemoveDirectoryW(wide(path->data))) return ZYN_NULLV;
+        if (GetLastError() == ERROR_DIR_NOT_EMPTY) return zyn_v_str(message("'", path->data, "' is a folder that isn't empty", NULL));
+    } else if (DeleteFileW(wide(path->data))) {
+        return ZYN_NULLV;
+    }
+    return zyn_v_str(message("Can't delete '", path->data, "': ", win_reason(GetLastError()), NULL));
+}
+
+/* ---- Windows: running programs ---- */
+
+/** Adds [arg] to a command line, quoted the way programs' CommandLineToArgvW reads it back. */
+static void add_argument(ZynBuilder* sb, ZynString* arg) {
+    bool plain = arg->len > 0;
+    for (int64_t i = 0; i < arg->len; i++) {
+        char c = arg->data[i];
+        if (c == ' ' || c == '\t' || c == '"' || c == '\n' || c == '\v') plain = false;
+    }
+    if (plain) { zyn_sb_add_bytes(sb, arg->data, arg->len); return; }
+    zyn_sb_add_bytes(sb, "\"", 1);
+    for (int64_t i = 0; i < arg->len; i++) {
+        int64_t backslashes = 0;
+        while (i < arg->len && arg->data[i] == '\\') { backslashes++; i++; }
+        if (i == arg->len) {
+            for (int64_t k = 0; k < backslashes * 2; k++) zyn_sb_add_bytes(sb, "\\", 1);
+            break;
+        }
+        if (arg->data[i] == '"') {
+            for (int64_t k = 0; k < backslashes * 2 + 1; k++) zyn_sb_add_bytes(sb, "\\", 1);
+        } else {
+            for (int64_t k = 0; k < backslashes; k++) zyn_sb_add_bytes(sb, "\\", 1);
+        }
+        zyn_sb_add_bytes(sb, &arg->data[i], 1);
+    }
+    zyn_sb_add_bytes(sb, "\"", 1);
+}
+
+typedef struct { HANDLE pipe; char* data; size_t len; size_t cap; } Reader;
+
+static DWORD WINAPI read_all(LPVOID p) {
+    Reader* r = p;
+    for (;;) {
+        if (r->len + 4096 > r->cap) {
+            r->cap = r->cap * 2 + 8192;
+            r->data = realloc(r->data, r->cap);
+        }
+        DWORD n = 0;
+        if (!ReadFile(r->pipe, r->data + r->len, 4096, &n, NULL) || n == 0) break;
+        r->len += n;
+    }
+    return 0;
+}
+
+ZynVal zs_fn___runCommand__v(ZynVal command, int line) {
+    (void)line;
+    ZynList* items = command.p;
+    if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
+    ZynString* name = zyn_as_str(items->items[0]);
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    for (int64_t i = 0; i < items->len; i++) {
+        if (i > 0) zyn_sb_add_bytes(&sb, " ", 1);
+        add_argument(&sb, zyn_as_str(items->items[i]));
+    }
+    ZynString* commandLine = zyn_sb_done(&sb);
+
+    SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
+    HANDLE outRead, outWrite, errRead, errWrite;
+    CreatePipe(&outRead, &outWrite, &inherit, 0);
+    CreatePipe(&errRead, &errWrite, &inherit, 0);
+    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, NULL);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = outWrite;
+    si.hStdError = errWrite;
+    PROCESS_INFORMATION pi;
+    fflush(stdout);
+    BOOL started = CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    DWORD startError = GetLastError();
+    CloseHandle(outWrite);
+    CloseHandle(errWrite);
+    CloseHandle(nul);
+    if (!started) {
+        CloseHandle(outRead);
+        CloseHandle(errRead);
+        if (startError == ERROR_FILE_NOT_FOUND || startError == ERROR_PATH_NOT_FOUND) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
+        return err_list(message("Can't run '", name->data, "': ", win_reason(startError), NULL));
+    }
+    Reader out = {outRead, NULL, 0, 0}, err = {errRead, NULL, 0, 0};
+    HANDLE errThread = CreateThread(NULL, 0, read_all, &err, 0, NULL);
+    read_all(&out);
+    WaitForSingleObject(errThread, INFINITE);
+    CloseHandle(errThread);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(outRead);
+    CloseHandle(errRead);
+
+    char number[24];
+    snprintf(number, sizeof number, "%lu", (unsigned long)code);
+    ZynList* l = zyn_list_new(4);
+    zyn_list_push(l, zyn_v_str(str("ok")));
+    zyn_list_push(l, zyn_v_str(str(number)));
+    zyn_list_push(l, zyn_v_str(zyn_string(out.data ? out.data : "", (int64_t)out.len)));
+    zyn_list_push(l, zyn_v_str(zyn_string(err.data ? err.data : "", (int64_t)err.len)));
+    free(out.data);
+    free(err.data);
+    return zyn_v_list(l);
+}
+
+#else
+
+/* ---- POSIX ---- */
+
+ZynVal zs_fn_env__s(ZynString* name, int line) {
+    (void)line;
+    const char* value = getenv(name->data);
+    return value == NULL ? ZYN_NULLV : zyn_v_str(str(value));
+}
+
+bool zs_fn_fileExists__s(ZynString* path, int line) {
+    (void)line;
+    struct stat st;
+    return stat(path->data, &st) == 0;
+}
+
+bool zs_fn_isDirectory__s(ZynString* path, int line) {
+    (void)line;
+    struct stat st;
+    return stat(path->data, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool parent_missing(ZynString* path) {
+    int64_t cut = -1;
+    for (int64_t i = 0; i < path->len; i++) if (path->data[i] == '/') cut = i;
+    if (cut <= 0) return false;
+    ZynString* parent = zyn_string(path->data, cut);
+    struct stat st;
+    return stat(parent->data, &st) != 0 || !S_ISDIR(st.st_mode);
+}
+
+static FILE* open_file(ZynString* path, const char* mode) { return fopen(path->data, mode); }
+
+ZynVal zs_fn___listFiles__s(ZynString* path, int line) {
+    (void)line;
+    struct stat st;
+    if (stat(path->data, &st) != 0) return err_list(message("'", path->data, "' doesn't exist", NULL));
+    if (!S_ISDIR(st.st_mode)) return err_list(message("'", path->data, "' isn't a folder", NULL));
+    DIR* d = opendir(path->data);
+    if (d == NULL) return err_list(message("Can't list '", path->data, "': ", reason(errno), NULL));
+    ZynList* names = zyn_list_new(16);
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        zyn_list_push(names, zyn_v_str(str(e->d_name)));
+    }
+    closedir(d);
+    qsort(names->items, (size_t)names->len, sizeof(ZynVal), compare_names);
+    ZynList* l = zyn_list_new(names->len + 1);
+    zyn_list_push(l, zyn_v_str(str("ok")));
+    for (int64_t i = 0; i < names->len; i++) zyn_list_push(l, names->items[i]);
+    return zyn_v_list(l);
+}
+
+ZynVal zs_fn___makeDirectory__s(ZynString* path, int line) {
+    (void)line;
+    struct stat st;
+    if (stat(path->data, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) return ZYN_NULLV;
+        return zyn_v_str(message("'", path->data, "' is a file, not a folder", NULL));
+    }
+    for (int64_t i = 1; i <= path->len; i++) {
+        if (i < path->len && path->data[i] != '/') continue;
+        ZynString* part = zyn_string(path->data, i);
+        if (mkdir(part->data, 0777) != 0 && errno != EEXIST) {
+            return zyn_v_str(message("Can't make the folder '", path->data, "': ", reason(errno), NULL));
+        }
+    }
+    return ZYN_NULLV;
+}
+
+ZynVal zs_fn___deleteFile__s(ZynString* path, int line) {
+    (void)line;
+    struct stat st;
+    if (lstat(path->data, &st) != 0) return zyn_v_str(message("'", path->data, "' doesn't exist", NULL));
+    if (S_ISDIR(st.st_mode)) {
+        if (rmdir(path->data) == 0) return ZYN_NULLV;
+        if (errno == ENOTEMPTY || errno == EEXIST) return zyn_v_str(message("'", path->data, "' is a folder that isn't empty", NULL));
+    } else if (unlink(path->data) == 0) {
+        return ZYN_NULLV;
+    }
+    return zyn_v_str(message("Can't delete '", path->data, "': ", reason(errno), NULL));
+}
+
+/* ---- POSIX: running programs ---- */
+
+typedef struct { char* data; size_t len; size_t cap; } Buffer;
+
+static void buffer_add(Buffer* b, const char* data, size_t n) {
+    if (b->len + n > b->cap) {
+        b->cap = (b->len + n) * 2 + 4096;
+        b->data = realloc(b->data, b->cap);
+    }
+    memcpy(b->data + b->len, data, n);
+    b->len += n;
+}
+
+ZynVal zs_fn___runCommand__v(ZynVal command, int line) {
+    (void)line;
+    ZynList* items = command.p;
+    if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
+    ZynString* name = zyn_as_str(items->items[0]);
+    char** argv = malloc(sizeof(char*) * (size_t)(items->len + 1));
+    for (int64_t i = 0; i < items->len; i++) argv[i] = zyn_as_str(items->items[i])->data;
+    argv[items->len] = NULL;
+
+    int out[2], err[2];
+    if (pipe(out) != 0 || pipe(err) != 0) {
+        free(argv);
+        return err_list(message("Can't run '", name->data, "': ", reason(errno), NULL));
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    posix_spawn_file_actions_adddup2(&actions, err[1], 2);
+    posix_spawn_file_actions_addclose(&actions, out[0]);
+    posix_spawn_file_actions_addclose(&actions, err[0]);
+    posix_spawn_file_actions_addclose(&actions, out[1]);
+    posix_spawn_file_actions_addclose(&actions, err[1]);
+    fflush(stdout);
+    pid_t pid;
+    int started = posix_spawnp(&pid, name->data, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    free(argv);
+    close(out[1]);
+    close(err[1]);
+    if (started != 0) {
+        close(out[0]);
+        close(err[0]);
+        if (started == ENOENT) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
+        return err_list(message("Can't run '", name->data, "': ", reason(started), NULL));
+    }
+
+    /* Read both outputs as they come, so a program that fills one of them doesn't wait forever */
+    Buffer bufs[2] = {{NULL, 0, 0}, {NULL, 0, 0}};
+    struct pollfd fds[2] = {{out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
+    int open_count = 2;
+    char chunk[8192];
+    while (open_count > 0) {
+        if (poll(fds, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (fds[i].fd < 0 || fds[i].revents == 0) continue;
+            ssize_t n = read(fds[i].fd, chunk, sizeof chunk);
+            if (n > 0) {
+                buffer_add(&bufs[i], chunk, (size_t)n);
+            } else if (n == 0 || errno != EINTR) {
+                close(fds[i].fd);
+                fds[i].fd = -1;
+                open_count--;
+            }
+        }
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+
+    char number[24];
+    snprintf(number, sizeof number, "%d", code);
+    ZynList* l = zyn_list_new(4);
+    zyn_list_push(l, zyn_v_str(str("ok")));
+    zyn_list_push(l, zyn_v_str(str(number)));
+    zyn_list_push(l, zyn_v_str(zyn_string(bufs[0].data ? bufs[0].data : "", (int64_t)bufs[0].len)));
+    zyn_list_push(l, zyn_v_str(zyn_string(bufs[1].data ? bufs[1].data : "", (int64_t)bufs[1].len)));
+    free(bufs[0].data);
+    free(bufs[1].data);
+    return zyn_v_list(l);
+}
+
+#endif
+
+/* ---- Reading and writing files (both systems) ---- */
+
+#ifdef _WIN32
+#define READ_MODE L"rb"
+#define WRITE_MODE L"wb"
+#define IS_DIR(p) zs_fn_isDirectory__s((p), 0)
+#else
+#define READ_MODE "rb"
+#define WRITE_MODE "wb"
+#define IS_DIR(p) zs_fn_isDirectory__s((p), 0)
+#endif
+
+ZynVal zs_fn___readFile__s(ZynString* path, int line) {
+    (void)line;
+    if (!zs_fn_fileExists__s(path, 0)) return err_list(message("'", path->data, "' doesn't exist", NULL));
+    if (IS_DIR(path)) return err_list(message("'", path->data, "' is a folder, not a file", NULL));
+    FILE* f = open_file(path, READ_MODE);
+    if (f == NULL) return err_list(message("Can't read '", path->data, "': ", reason(errno), NULL));
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    char chunk[65536];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) zyn_sb_add_bytes(&sb, chunk, (int64_t)n);
+    bool failed = ferror(f);
+    int e = errno;
+    fclose(f);
+    if (failed) return err_list(message("Can't read '", path->data, "': ", reason(e), NULL));
+    ZynList* l = zyn_list_new(2);
+    zyn_list_push(l, zyn_v_str(str("ok")));
+    zyn_list_push(l, zyn_v_str(zyn_sb_done(&sb)));
+    return zyn_v_list(l);
+}
+
+ZynVal zs_fn___writeFile__ss(ZynString* path, ZynString* text, int line) {
+    (void)line;
+    if (IS_DIR(path)) return zyn_v_str(message("'", path->data, "' is a folder, not a file", NULL));
+    if (parent_missing(path)) return zyn_v_str(message("Can't write '", path->data, "': the folder it's in doesn't exist", NULL));
+    FILE* f = open_file(path, WRITE_MODE);
+    if (f == NULL) return zyn_v_str(message("Can't write '", path->data, "': ", reason(errno), NULL));
+    bool ok = fwrite(text->data, 1, (size_t)text->len, f) == (size_t)text->len;
+    int e = errno;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) return zyn_v_str(message("Can't write '", path->data, "': ", reason(e), NULL));
+    return ZYN_NULLV;
+}

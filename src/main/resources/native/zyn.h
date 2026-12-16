@@ -16,7 +16,10 @@ typedef uint8_t ZynUnit;
 
 /** An immutable UTF-8 string. */
 typedef struct ZynString {
-    int64_t len;
+    int64_t len;          /* bytes (UTF-8), not counting the closing 0 */
+    int64_t chars;        /* characters, or -1 until counted */
+    int64_t seen_index;   /* the last character looked up by index, and its byte offset: walking a string */
+    int64_t seen_offset;  /* with s[i], s[i + 1], ... is then quick even when it isn't all ASCII */
     char data[];
 } ZynString;
 

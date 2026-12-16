@@ -19,6 +19,9 @@ static int exit_code = 0;
 
 /* While a test runs: where an error jumps back to, and the error's text */
 static jmp_buf* test_jump = NULL;
+
+/** True while tests run (exit() is then an error in the test). */
+bool zyn_testing(void) { return test_jump != NULL; }
 static char test_error[4096];
 
 /* ---- Errors ---- */
@@ -51,6 +54,9 @@ _Noreturn void zyn_stack_overflow(int line) {
 ZynString* zyn_string(const char* bytes, int64_t len) {
     ZynString* s = zyn_alloc_atomic(sizeof(ZynString) + (size_t)len + 1);
     s->len = len;
+    s->chars = -1;
+    s->seen_index = 0;
+    s->seen_offset = 0;
     memcpy(s->data, bytes, (size_t)len);
     s->data[len] = '\0';
     return s;
@@ -64,6 +70,9 @@ ZynString* zyn_lit(ZynString** cache, const char* bytes, int64_t len) {
 ZynString* zyn_concat(ZynString* a, ZynString* b) {
     ZynString* s = zyn_alloc_atomic(sizeof(ZynString) + (size_t)(a->len + b->len) + 1);
     s->len = a->len + b->len;
+    s->chars = a->chars >= 0 && b->chars >= 0 ? a->chars + b->chars : -1;
+    s->seen_index = 0;
+    s->seen_offset = 0;
     memcpy(s->data, a->data, (size_t)a->len);
     memcpy(s->data + a->len, b->data, (size_t)b->len);
     s->data[s->len] = '\0';
