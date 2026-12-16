@@ -15,6 +15,7 @@ Kotlin compiler's tests (many of them with mistakes on purpose) and a set of tri
 | Type checker | done | `zyn-compiler check FILE` |
 | C generation | done | `zyn-compiler c FILE`, or `c-test FILE` for a program that runs its tests |
 | Compiling itself | done | stage 2 and stage 3 give the same C |
+| Building and running | done | `zyn-compiler build FILE [-o OUT] [--target SYSTEM]`, `run FILE [ARGS...]`, `test FILE` |
 
 Build and try it:
 
@@ -32,6 +33,24 @@ The C it prints is built with the runtime in `src/main/resources/native`, as `zy
 ```bash
 zig cc -O2 -std=gnu11 -w -o program main.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c -lm
 ```
+
+## Building and running programs
+
+With Zig, it also does what `zyn build --native`, `zyn run --native` and `zyn test --native` do, without Java:
+
+```bash
+build/zyn-compiler build app.zyn                    # builds the executable app
+build/zyn-compiler build app.zyn --target windows   # app.exe, for Windows (also linux, macos, linux-arm, macos-arm)
+build/zyn-compiler run app.zyn some arguments       # builds it (unless it hasn't changed) and runs it
+build/zyn-compiler test app.zyn                     # runs the file's tests
+```
+
+The C runtime comes inside it (`src/gen/runtime.zyn`, which `SelfHostTest` writes from
+`src/main/resources/native`). Zig is found as `$ZYN_ZIG`, `zig` on the `PATH`, the one Zyn downloaded into
+`~/.zyn/zig`, or `python3 -m ziglang`; unlike `zyn`, it doesn't download Zig itself. `run` keeps each program's
+build in `~/.zyn/run`, so running a program that hasn't changed starts it at once. The program is attached to the
+terminal, so it can read what's typed; on the other hand a runtime error shows where it happened, but not the line of
+code as `zyn run` does. Projects (`build.zyn`) aren't supported yet: name the file.
 
 ## Compiling itself
 

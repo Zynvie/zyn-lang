@@ -432,14 +432,104 @@ class SelfHostTest {
         assertTrue("Native programs can't use Java classes" in java.third, java.third)
     }
 
+    /** Runs the Zyn-written compiler in [dir], with its own ZYN_HOME: (exit code, stdout, stderr). */
+    private fun runCompilerIn(dir: File, vararg args: String): Triple<Int, String, String> {
+        val builder = ProcessBuilder(compiler.path, *args).directory(dir)
+        builder.environment()["ZYN_HOME"] = File(work, "home").path
+        builder.environment()["PWD"] = dir.path
+        val process = builder.start()
+        process.outputStream.close()
+        val errText = StringBuilder()
+        val errThread = Thread { errText.append(process.errorStream.bufferedReader(Charsets.UTF_8).readText()) }.also { it.start() }
+        val outText = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        errThread.join()
+        if (!process.waitFor(300, TimeUnit.SECONDS)) fail("The compiler didn't finish: ${args.toList()}")
+        return Triple(process.exitValue(), outText, errText.toString())
+    }
+
     @Test
-    fun `the built-in signatures and prelude in the Zyn-written compiler are up to date`() {
-        val file = File(root, "compiler/src/check/builtins.zyn")
-        val expected = builtinSources()
+    fun `zyn-compiler runs, tests and builds programs as zyn does`() {
+        assumeTrue(hasZig(), "Zig is not installed")
+        val dir = File(work, "cli").also { it.mkdirs() }
+        File(dir, "shapes.zyn").writeText("data Point(x: Int, y: Int)\nfn Point.sum(): Int = x + y\n")
+        File(dir, "main.zyn").writeText(
+            """
+            import shapes.{Point, sum}
+
+            fn main(args: List<String>) {
+                println("sum: {Point(2, 3).sum()}, args: {args}")
+                eprintln("to stderr")
+                if args.contains("crash") {
+                    println([1][5])
+                }
+                exit(args.size)
+            }
+
+            test "adds" {
+                assertEq(Point(1, 1).sum(), 2)
+            }
+
+            test "doesn't" {
+                assertEq(Point(1, 1).sum(), 3)
+            }
+            """.trimIndent() + "\n"
+        )
+        val main = File(dir, "main.zyn")
+        fun zyn(vararg args: String) = captureCli { runCli(args.toList()) }
+
+        // run: the same output and exit code as the interpreter; a second run doesn't build again
+        for (args in listOf(listOf<String>(), listOf("a", "b c", "ü"))) {
+            // (The interpreter's eprintln goes straight to the real stderr, which captureCli doesn't capture)
+            val expected = zyn("run", main.path, *args.toTypedArray())
+            val actual = runCompilerIn(dir, "run", "main.zyn", *args.toTypedArray())
+            assertEquals(expected.first to expected.second, actual.first to actual.second)
+            assertEquals("to stderr\n", actual.third)
+        }
+        val crash = runCompilerIn(dir, "run", "main.zyn", "crash")
+        assertEquals(zyn("run", main.path, "crash").first, crash.first)
+        assertTrue("Runtime error: Index 5 is out of bounds" in crash.third && "--> main.zyn:7" in crash.third, crash.third)
+
+        // test: the same report as zyn test --native (compiled programs know the line of a failure, not the column)
+        val tests = runCompilerIn(dir, "test", "main.zyn")
+        val expectedTests = zyn("test", "--native", main.path)
+        assertEquals(expectedTests.first, tests.first)
+        assertEquals(expectedTests.second, tests.second)
+
+        // build: an executable next to the file, or where -o says (making the folder)
+        assertEquals(Triple(0, "Built main\n", ""), runCompilerIn(dir, "build", "main.zyn"))
+        assertEquals(Triple(0, "Built out/app\n", ""), runCompilerIn(dir, "build", "-o", "out/app", "main.zyn"))
+        for (exe in listOf(File(dir, "main"), File(dir, "out/app"))) {
+            val process = ProcessBuilder(exe.path, "x").start()
+            assertEquals("sum: 5, args: [x]\n", process.inputStream.bufferedReader().readText())
+            assertEquals(1, process.waitFor())
+        }
+
+        // Mistakes: type errors as zyn shows them, files that aren't there, wrong commands
+        File(dir, "bad.zyn").writeText("let x: Int = \"no\"\n")
+        val bad = runCompilerIn(dir, "run", "bad.zyn")
+        assertEquals(65, bad.first)
+        assertTrue("Type error" in bad.third && "--> bad.zyn:1:" in bad.third, bad.third)
+        assertEquals(66, runCompilerIn(dir, "run", "nope.zyn").first)
+        assertEquals(64, runCompilerIn(dir, "build").first)
+        assertEquals(64, runCompilerIn(dir, "frobnicate", "main.zyn").first)
+    }
+
+    /** Writes [file] again if it doesn't hold [expected], and fails so that the new one gets committed. */
+    private fun upToDate(file: File, expected: String) {
         if (!file.isFile || file.readText() != expected) {
             file.writeText(expected)
             fail("${file.path} was out of date, and has been written again. Commit it")
         }
+    }
+
+    @Test
+    fun `the built-in signatures and prelude in the Zyn-written compiler are up to date`() {
+        upToDate(File(root, "compiler/src/check/builtins.zyn"), builtinSources())
+    }
+
+    @Test
+    fun `the C runtime in the Zyn-written compiler is up to date`() {
+        upToDate(File(root, "compiler/src/gen/runtime.zyn"), runtimeSources())
     }
 
     /** compiler/bootstrap/zyn-compiler.c lets the compiler be built with Zig alone, so it must match the source. */
@@ -448,21 +538,33 @@ class SelfHostTest {
         val src = File(root, "compiler/src")
         val (expected, result) = compileToC(File(src, "main.zyn").readText(), "main.zyn", ModuleLoader(src))
         assertTrue(expected != null, "The compiler's source has errors: ${result.typeErrors}")
-        val file = File(root, "compiler/bootstrap/zyn-compiler.c")
-        if (!file.isFile || file.readText() != expected) {
-            file.writeText(expected)
-            fail("${file.path} was out of date, and has been written again. Commit it")
-        }
+        upToDate(File(root, "compiler/bootstrap/zyn-compiler.c"), expected)
     }
 }
 
 /** compiler/src/check/builtins.zyn: the built-in signatures (StdlibTypes.kt), the prelude (Prelude.kt) and Zyn's version as Zyn strings. */
 fun builtinSources(): String {
-    fun escape(line: String) = line.replace("\\", "\\\\").replace("\"", "\\\"").replace("{", "\\{").replace("}", "\\}")
-        .replace("\t", "\\t").replace("\r", "\\r")
-    fun lines(name: String, text: String) =
-        "let $name = [\n" + text.split("\n").joinToString(",\n") { "    \"" + escape(it) + "\"" } + "\n].joinToString(\"\\n\")\n"
     return "// The built-in signatures and the prelude, from the Kotlin compiler's StdlibTypes.kt and Prelude.kt.\n" +
         "// SelfHostTest writes this file: don't change it by hand.\n\n" +
         "let PRELUDE_FILE = \"$PRELUDE_FILE\"\n\nlet ZYN_VERSION = \"$ZYN_VERSION\"\n\n" + lines("STDLIB_SIGNATURES", STDLIB_SIGNATURES) + "\n" + lines("PRELUDE", PRELUDE)
 }
+
+/** A line of text as the inside of a Zyn string literal. */
+private fun zynEscape(line: String) = line.replace("\\", "\\\\").replace("\"", "\\\"").replace("{", "\\{").replace("}", "\\}")
+    .replace("\t", "\\t").replace("\r", "\\r")
+
+/** [text] as a Zyn expression: a list of its lines, joined. */
+private fun zynText(text: String, indent: String = "") =
+    "[\n" + text.split("\n").joinToString(",\n") { "$indent    \"" + zynEscape(it) + "\"" } + "\n$indent].joinToString(\"\\n\")"
+
+private fun lines(name: String, text: String) = "let $name = " + zynText(text) + "\n"
+
+/** compiler/src/gen/runtime.zyn: the C runtime (src/main/resources/native), which native builds compile with the program. */
+fun runtimeSources(): String =
+    "// Zyn's C runtime, from src/main/resources/native: native builds compile it with the program's C.\n" +
+        "// SelfHostTest writes this file: don't change it by hand.\n\n" +
+        "data RuntimeFile(name: String, text: String)\n\n" +
+        "let RUNTIME_FILES = [\n" + NativeBuild.RUNTIME_FILES.joinToString(",\n") { name ->
+            val text = NativeBuild::class.java.getResource("/native/$name")!!.readText()
+            "    RuntimeFile(\"$name\", " + zynText(text, "    ") + ")"
+        } + "\n]\n"

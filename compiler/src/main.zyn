@@ -1,10 +1,14 @@
-// The Zyn compiler, written in Zyn: turns a Zyn program into C, like `zyn build --native` does.
+// The Zyn compiler, written in Zyn: turns a Zyn program into C, and builds that into an executable with Zig, like
+// `zyn build --native` does.
 //
-//     zyn-compiler tokens FILE    prints the file's tokens
-//     zyn-compiler ast FILE       prints the file's syntax tree
-//     zyn-compiler check FILE     prints the program's type errors and warnings
-//     zyn-compiler c FILE         prints the program as C (to build with the runtime, like `zyn build --native`)
-//     zyn-compiler c-test FILE    the same, for a program that runs the file's tests
+//     zyn-compiler build FILE [-o OUT] [--target SYSTEM]   builds an executable (SYSTEM: linux, windows, macos, ...)
+//     zyn-compiler run FILE [ARGS...]    builds the program (if it changed since the last run) and runs it
+//     zyn-compiler test FILE             builds and runs the file's tests
+//     zyn-compiler check FILE            prints the program's type errors and warnings
+//     zyn-compiler c FILE                prints the program as C (to build with the runtime, like `zyn build --native`)
+//     zyn-compiler c-test FILE           the same, for a program that runs the file's tests
+//     zyn-compiler tokens FILE           prints the file's tokens
+//     zyn-compiler ast FILE              prints the file's syntax tree
 //
 // (tokens, ast and check are for comparing with the Kotlin compiler.)
 
@@ -14,31 +18,195 @@ import report.{sources, formatError}
 import debug.{dumpTokens, dumpTree}
 import check.checker.{Checker}
 import check.modules.{ModuleLoader}
-import check.builtins.{PRELUDE, PRELUDE_FILE}
+import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION}
 import check.symbols.{Problem}
 import syntax.ast.{Stmt}
 import gen.native.{NativeCompiler, programFiles}
+import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
 
 fn main(args: List<String>) {
-    if args.size != 2 {
+    if args.isEmpty() {
         usage()
     }
-    let file = args[1]
     match args[0] {
-        "tokens" -> print(dumpTokens(read(file), file))
-        "ast" -> print(dumpTree(Parser(Lexer(read(file), file).tokenize()).parseProgram()))
-        "check" -> {
-            check(file, true)
+        "build" -> build(args.drop(1))
+        "run" -> {
+            if args.size < 2 {
+                usage()
+            }
+            run(args[1], args.drop(2), false)
         }
-        "c" -> print(compileToC(file, false))
-        "c-test" -> print(compileToC(file, true))
-        _ -> usage()
+        "test" -> {
+            if args.size != 2 {
+                usage()
+            }
+            run(args[1], [], true)
+        }
+        "--version" -> println("zyn-compiler {ZYN_VERSION}")
+        _ -> {
+            if args.size != 2 {
+                usage()
+            }
+            let file = args[1]
+            match args[0] {
+                "tokens" -> print(dumpTokens(read(file), file))
+                "ast" -> print(dumpTree(Parser(Lexer(read(file), file).tokenize()).parseProgram()))
+                "check" -> {
+                    check(file, true)
+                }
+                "c" -> print(compileToC(file, false))
+                "c-test" -> print(compileToC(file, true))
+                _ -> usage()
+            }
+        }
     }
 }
 
 fn usage(): Nothing {
-    eprintln("Usage: zyn-compiler tokens|ast|check|c|c-test FILE")
+    eprintln("Usage: zyn-compiler build FILE [-o OUT] [--target SYSTEM]")
+    eprintln("       zyn-compiler run FILE [ARGS...]")
+    eprintln("       zyn-compiler test FILE")
+    eprintln("       zyn-compiler check|c|c-test|tokens|ast FILE")
     exit(64)
+}
+
+fn usageError(message: String): Nothing {
+    eprintln("Error: {message}")
+    usage()
+}
+
+// zyn-compiler build: the executable goes next to the file (or to -o), named like it without .zyn
+fn build(args: List<String>) {
+    var file: String? = null
+    var output: String? = null
+    var target: String? = null
+    var i = 0
+    while i < args.size {
+        let a = args[i]
+        if a == "-o" || a == "--target" {
+            if i + 1 >= args.size {
+                usageError(if a == "-o" { "-o needs a file name" } else { "--target needs a system, like windows" })
+            }
+            if a == "-o" {
+                output = args[i + 1]
+            } else {
+                target = args[i + 1]
+            }
+            i += 2
+        } else if file == null && a.endsWith(".zyn") {
+            file = a
+            i += 1
+        } else {
+            usageError("Unexpected '{a}'")
+        }
+    }
+    let path = file ?? usageError("Name the .zyn file to build")
+    let c = compileToC(path, false)
+    let exe = output ?? path.substring(0, path.length - 4) + if buildsForWindows(target) { ".exe" } else { "" }
+    let folder = lastSlash(exe)
+    if folder > 0 {
+        match makeDirectory(exe.substring(0, folder)) {
+            Err(message) -> {
+                eprintln("Error: {message}")
+                exit(73)
+            }
+            Ok(_) -> {}
+        }
+    }
+    let problem = buildExecutable(c, "{zynHome()}/build/{hashName(absolute(path))}", exe, target)
+    if problem != null {
+        eprintln(problem.message)
+        exit(problem.exitCode)
+    }
+    println("Built {exe}" + if target != null { " for {target}" } else { "" })
+}
+
+// zyn-compiler run and test: builds the program into a folder of its own in ~/.zyn/run, unless it's the same as the
+// last time, and runs it, attached to the terminal. Ends with the program's exit code.
+fn run(file: String, args: List<String>, testMode: Bool) {
+    let c = compileToC(file, testMode)
+    let dir = "{zynHome()}/run/{hashName(absolute(file))}" + if testMode { "-test" } else { "" }
+    let exe = "{dir}/program" + if onWindows() { ".exe" } else { "" }
+    if !fileExists(exe) || readFile("{dir}/program.c") != Ok(c) {
+        // Without the old executable, a failed build can't leave it next to the new C
+        if fileExists(exe) {
+            deleteFile(exe)
+        }
+        let problem = buildExecutable(c, dir, exe, null)
+        if problem != null {
+            eprintln(problem.message)
+            exit(problem.exitCode)
+        }
+    }
+    if testMode {
+        // Captured, to show the line of code after each failure's location, as zyn test does
+        match runCommand([exe]) {
+            Ok(r) -> {
+                print(withCodeLines(r.output))
+                if r.errorOutput.isNotEmpty() {
+                    var errors = withCodeLines(r.errorOutput)
+                    while errors.endsWith("\n") {
+                        errors = errors.substring(0, errors.length - 1)
+                    }
+                    eprintln(errors)
+                }
+                exit(r.exitCode)
+            }
+            Err(message) -> {
+                eprintln("Error: {message}")
+                exit(70)
+            }
+        }
+    }
+    match runAttached([exe] + args) {
+        Ok(code) -> exit(code)
+        Err(message) -> {
+            eprintln("Error: {message}")
+            exit(70)
+        }
+    }
+}
+
+// After each "  --> file.zyn:12" line in [text] (where a compiled program says something went wrong), adds that line
+// of code, as zyn does
+fn withCodeLines(text: String): String {
+    let lines = mutableListOf<String>()
+    for line in text.split("\n") {
+        lines.add(line)
+        let code = codeLine(line)
+        if code != null {
+            lines.add(code)
+        }
+    }
+    return lines.joinToString("\n")
+}
+
+fn codeLine(location: String): String? {
+    let arrow = location.indexOf("--> ")
+    if arrow < 0 || location.substring(0, arrow).trim() != "" {
+        return null
+    }
+    let place = location.substring(arrow + 4)
+    let colon = lastIndexOf(place, ':')
+    let number = place.substring(colon + 1)
+    if colon < 0 || number.isEmpty() || !number.toList().all({ c -> c.isDigit() }) || !place.substring(0, colon).endsWith(".zyn") {
+        return null
+    }
+    let source = sources[place.substring(0, colon)]
+    let n = number.toIntOrNull() ?? 0
+    if source == null || n < 1 || n > source.lines().size {
+        return null
+    }
+    let indent = location.substring(0, arrow)
+    return "{indent}{" ".repeat(number.length)} |\n{indent}{n} | {source.lines()[n - 1]}"
+}
+
+// The path of [file] from the root, as far as it can tell (it uses $PWD)
+fn absolute(file: String): String {
+    if file.startsWith("/") || file.startsWith("\\") || (file.length > 1 && file.substring(1, 2) == ":") {
+        return file
+    }
+    return "{env("PWD") ?? ""}/{file}"
 }
 
 // A file's text, which is also kept for error messages
@@ -92,11 +260,13 @@ fn compileToC(file: String, testMode: Bool): String {
 
 fn show(problem: Problem): String = formatError(problem.kind, problem.message, problem.pos)
 
-fn lastSlash(text: String): Int {
+fn lastSlash(text: String): Int = lastIndexOf(text, '/')
+
+fn lastIndexOf(text: String, char: Char): Int {
     var at = -1
     let chars = text.toList()
     for i in 0..<chars.size {
-        if chars[i] == '/' {
+        if chars[i] == char {
             at = i
         }
     }

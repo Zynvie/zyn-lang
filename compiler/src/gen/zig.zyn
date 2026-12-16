@@ -1,0 +1,117 @@
+// Turns the C the compiler makes into an executable, as `zyn build --native` does: Zig's C compiler builds it with
+// Zyn's C runtime (gen/runtime.zyn).
+
+import gen.runtime.{RUNTIME_FILES, RuntimeFile}
+
+// The Zig that Zyn downloads, and that the tests use
+let ZIG_VERSION = "0.13.0"
+
+let NO_ZIG = "Native builds need Zig, which compiles the generated C code. Install it with:\n" +
+    "    pip install ziglang\n" +
+    "or download it from https://ziglang.org/download and put it on your PATH (or set ZYN_ZIG to it)."
+
+// Why a build failed, and the exit code it ends with
+data BuildProblem(message: String, exitCode: Int)
+
+// Zig's name for a target: the short names that Zyn knows, or the name as it is
+fn zigTarget(name: String): String = match name {
+    "linux" -> "x86_64-linux-gnu"
+    "linux-arm" -> "aarch64-linux-gnu"
+    "windows" -> "x86_64-windows-gnu"
+    "macos" -> "x86_64-macos"
+    "macos-arm" -> "aarch64-macos"
+    _ -> name
+}
+
+// True if this program runs on Windows
+fn onWindows(): Bool = env("OS") == "Windows_NT"
+
+// True if programs built for [target] (this system when it's null) are Windows programs
+fn buildsForWindows(target: String?): Bool = if target == null { onWindows() } else { target.contains("windows") }
+
+// Zyn's own folder: $ZYN_HOME, or .zyn in the home folder
+fn zynHome(): String {
+    let home = env("ZYN_HOME")
+    if home != null && !home.isBlank() {
+        return home
+    }
+    let user = env("HOME") ?? env("USERPROFILE") ?? "."
+    return "{user}/.zyn"
+}
+
+fn works(command: List<String>): Bool = match runCommand(command) {
+    Ok(r) -> r.exitCode == 0
+    Err(_) -> false
+}
+
+// The command that runs Zig: $ZYN_ZIG, `zig` on the PATH, the one Zyn downloaded, or `python3 -m ziglang`
+// (from `pip install ziglang`). Null if there's none.
+fn findZig(): List<String>? {
+    let given = env("ZYN_ZIG")
+    if given != null && !given.isBlank() {
+        return [given]
+    }
+    if works(["zig", "version"]) {
+        return ["zig"]
+    }
+    let downloaded = "{zynHome()}/zig/{ZIG_VERSION}/ziglang/" + if onWindows() { "zig.exe" } else { "zig" }
+    if fileExists(downloaded) {
+        return [downloaded]
+    }
+    for python in ["python3", "python"] {
+        if works([python, "-m", "ziglang", "version"]) {
+            return [python, "-m", "ziglang"]
+        }
+    }
+    return null
+}
+
+// Builds [c] with the runtime into the executable [output]. The C files go in [dir] (made if it isn't there), which
+// is kept: Zig remembers what it compiled there, so building the same program again is quick. Null if it worked.
+fn buildExecutable(c: String, dir: String, output: String, target: String?): BuildProblem? {
+    let zig = findZig()
+    if zig == null {
+        return BuildProblem(NO_ZIG, 69)
+    }
+    match makeDirectory(dir) {
+        Err(message) -> return BuildProblem(message, 73)
+        Ok(_) -> {}
+    }
+    let command = mutableListOf<String>()
+    command.addAll(zig)
+    command.addAll(["cc", "-O2", "-std=gnu11", "-w"])
+    if target != null {
+        command.addAll(["-target", zigTarget(target)])
+    }
+    command.addAll(["-o", output])
+    for file in [RuntimeFile("program.c", c)] + RUNTIME_FILES {
+        match writeFile("{dir}/{file.name}", file.text) {
+            Err(message) -> return BuildProblem(message, 73)
+            Ok(_) -> {}
+        }
+        if file.name.endsWith(".c") {
+            command.add("{dir}/{file.name}")
+        }
+    }
+    command.add("-lm")
+    match runCommand(command) {
+        Ok(r) -> {
+            if r.exitCode != 0 {
+                return BuildProblem("The C compiler failed (this is a bug in Zyn):\n{r.output}{r.errorOutput}", 71)
+            }
+            return null
+        }
+        Err(message) -> return BuildProblem(message, 71)
+    }
+}
+
+// A short name made from [text], the same every time: for folders that belong to one program
+fn hashName(text: String): String {
+    var a = 0
+    var b = 0
+    for ch in text {
+        a = (a * 31 + ch.code) % 2147483647
+        b = (b * 131 + ch.code) % 2147483629
+    }
+    return "{a}-{b}"
+}
