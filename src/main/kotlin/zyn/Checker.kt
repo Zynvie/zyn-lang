@@ -1292,6 +1292,8 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
      * The value is the type of `this`.
      */
     val implicitThis = java.util.IdentityHashMap<Any, Type>()
+    /** Calls of a function that a property holds (config.handler(x), or handler(x) in a method): its type. */
+    val functionProperties = java.util.IdentityHashMap<Call, FnType>()
 
     /** Class method calls: the method found (the compiler dispatches on it). */
     val methodTargets = java.util.IdentityHashMap<Call, MethodInfo>()
@@ -2359,6 +2361,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         val enumWithExtension = (norm(o) as? SimpleType)?.let { zynType(it.name) is EnumInfo } == true && extensionSigs(callee.name).isNotEmpty()
         if (!enumWithExtension) property(o, callee.name, callee.pos)?.let { p ->
             val fn = norm(p)
+            if (fn is FnType) functionProperties[call] = fn
             val result = if (fn is FnType) callFunctionValue(fn, call, callee.name) else {
                 if (fn !is ErrorType) error("'${callee.name}' is a ${show(fn)}, not a function", call.pos)
                 ErrorType

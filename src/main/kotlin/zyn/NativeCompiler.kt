@@ -1163,9 +1163,19 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 if (v?.nested != null) return nestedCall(e, v)
                 if (v != null) return callValue(adapt(v.c, v.storage, "ZynVal"), e.args, e.pos)
                 if (checker.topRefs[callee] is LetStmt) return callValue(boxed(callee), e.args, e.pos)
+                // A property of this that holds a function: handler(x) in a method
+                checker.implicitThis[e]?.let { t ->
+                    val (text, ctype) = property(thisValue(e.pos), t, callee.name, e.pos)
+                    return callValue(adapt(text, ctype, "ZynVal"), e.args, e.pos)
+                }
                 return userCall(e)
             }
-            if (callee is Get) nativeNotYet("calling methods", "N5", e.pos)
+            // A property that holds a function: config.handler(x)
+            if (callee is Get) {
+                if (callee.safe) nativeNotYet("calling a function in a property with ?.", "N5", e.pos)
+                val (text, ctype) = property(boxed(callee.obj), typeOf(callee.obj), callee.name, e.pos)
+                return callValue(adapt(text, ctype, "ZynVal"), e.args, e.pos)
+            }
             // Calling any expression that gives a function: makeAdder(1)(2), { it * 2 }(5)
             return callValue(boxed(callee), e.args, e.pos)
         }
