@@ -1,0 +1,371 @@
+// Which declaration each name in the code refers to, for editors: find references, highlighting, rename. As the
+// Kotlin compiler's SymbolIndex.kt.
+//
+// A declaration is identified by where the type checker says it is (its file, line and column) and its name
+// (two loop variables of one `for` share a position). Files are named by URI, so the indexes of several files'
+// checks can be merged into one for a whole project.
+
+import syntax.token.{Pos, Token, TokenType}
+import syntax.lexer.{Lexer}
+import syntax.ast.{Stmt, Param, Expr, Pattern, CallNode, DataNode, pos, id}
+import check.checker.{Checker}
+import check.builtins.{PRELUDE_FILE}
+import check.types.{simpleName, nonNull}
+import lsp.nodes.{Node, SourceIndex}
+import lsp.uris.{uriOf}
+
+data SymbolKey(uri: String, line: Int, col: Int, name: String)
+
+// A place a name is written: the declaration itself, or a use of it. Lines and columns start at 1
+data Occurrence(uri: String, line: Int, col: Int, name: String, isDeclaration: Bool)
+
+fn Occurrence.contains(uri: String, line: Int, col: Int): Bool =
+    this.uri == uri && this.line == line && col >= this.col && col <= this.col + name.length
+
+// What a declaration is, for highlighting and symbol lists: an LSP semantic token type, and whether it can't change
+data SymbolKind(type: String, readonly: Bool)
+
+class SymbolIndex {
+    let occurrences = mutableMapOf<SymbolKey, MutableList<Occurrence>>()
+    let kinds = mutableMapOf<SymbolKey, SymbolKind>()
+
+    fn add(key: SymbolKey, occurrence: Occurrence) {
+        let list = occurrences[key] ?? mutableListOf<Occurrence>()
+        if !list.contains(occurrence) {
+            list.add(occurrence)
+        }
+        occurrences[key] = list
+    }
+
+    fn addAll(other: SymbolIndex) {
+        for k, list in other.occurrences {
+            for o in list {
+                add(k, o)
+            }
+        }
+        for k, kind in other.kinds {
+            kinds[k] = kind
+        }
+    }
+
+    // The declaration of the name at this place (line and column from 1), if the index knows it
+    fn keyAt(uri: String, line: Int, col: Int): SymbolKey? {
+        for k, list in occurrences {
+            if list.any({ o -> o.contains(uri, line, col) }) {
+                return k
+            }
+        }
+        return null
+    }
+
+    fn of(key: SymbolKey): List<Occurrence> = occurrences[key] ?? []
+}
+
+fn withFile(p: Pos, file: String): Pos = if p.file.isEmpty() { Pos(p.line, p.col, file) } else { p }
+
+// Builds the index of one check: [program] (the file [mainFile] at [mainUri]) and the files it imports
+// ([modules], by file name), whose names are relative to [baseDir] ("" for none). [sources] has the text of each
+// file, to find where declared names are
+class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: String, let mainUri: String, let baseDir: String, let sources: Map<String, String>, let modules: Map<String, List<Stmt>>) {
+    let index = SymbolIndex()
+    let tokens = mutableMapOf<String, List<Token>>()
+
+    fn uriOfFile(file: String): String? {
+        if file.isEmpty() || file == mainFile {
+            return mainUri
+        }
+        if file == PRELUDE_FILE || baseDir.isEmpty() {
+            return null
+        }
+        return uriOf(baseDir + "/" + file)
+    }
+
+    fn tokensOf(file: String): List<Token> {
+        let cached = tokens[file]
+        if cached != null {
+            return cached
+        }
+        let text = sources[if file.isEmpty() { mainFile } else { file }]
+        let found = if text == null { [] } else { Lexer(text, file, 1, 1, true).tokenize() }
+        tokens[file] = found
+        return found
+    }
+
+    // Where [name] is written, at or after [from] (a declaration's position is its keyword's)
+    fn nameAt(from: Pos, name: String): Pos? = tokensOf(from.file).find({ t ->
+        t.type == IDENTIFIER && t.text == name && (t.pos.line > from.line || (t.pos.line == from.line && t.pos.col >= from.col))
+    })?.pos
+
+    fn key(decl: Pos, name: String): SymbolKey? {
+        let uri = uriOfFile(decl.file)
+        if uri == null {
+            return null
+        }
+        return SymbolKey(uri, decl.line, decl.col, name)
+    }
+
+    fn build(): SymbolIndex {
+        declarations(program, mainFile)
+        for file, stmts in modules {
+            declarations(stmts, file)
+        }
+        uses()
+        namedArguments()
+        imports()
+        return index
+    }
+
+    // Declarations: in this file and in the files it imports
+    fn declarations(stmts: List<Stmt>, file: String) {
+        // Members of classes are methods and properties (by their ids, and parameters by position); data fields
+        // are properties
+        let methods = mutableMapOf<Int, Bool>()
+        let properties = mutableMapOf<Int, Bool>()
+        let propertyParams = mutableMapOf<Pos, Bool>()
+        for st in stmts {
+            match st {
+                ClassDecl(d) -> {
+                    for m in d.members {
+                        match m {
+                            FnDecl(f) -> methods[f.id] = true
+                            LetStmt(l) -> properties[l.id] = true
+                            _ -> {}
+                        }
+                    }
+                    for p in d.params {
+                        if p.property {
+                            propertyParams[p.param.pos] = true
+                        }
+                    }
+                }
+                DataDecl(d) -> for f in d.fields {
+                    propertyParams[f.pos] = true
+                }
+                _ -> {}
+            }
+        }
+        for node in SourceIndex(stmts).all {
+            let found = mutableListOf<Pos>()
+            let names = mutableListOf<String>()
+            var kind: SymbolKind? = null
+            match node {
+                StmtNode(s) -> match s {
+                    FnDecl(f) -> {
+                        found.add(f.pos)
+                        names.add(f.name)
+                        kind = SymbolKind(if methods.containsKey(f.id) { "method" } else { "function" }, false)
+                    }
+                    LetStmt(l) -> {
+                        found.add(l.pos)
+                        names.add(l.name)
+                        kind = SymbolKind(if properties.containsKey(l.id) { "property" } else { "variable" }, !l.mutable)
+                    }
+                    ClassDecl(c) -> {
+                        found.add(c.pos)
+                        names.add(c.name)
+                        kind = SymbolKind(if c.isInterface { "interface" } else { "class" }, false)
+                    }
+                    DataDecl(d) -> {
+                        found.add(d.pos)
+                        names.add(d.name)
+                        kind = SymbolKind("struct", false)
+                    }
+                    EnumDecl(e) -> {
+                        found.add(e.pos)
+                        names.add(e.name)
+                        kind = SymbolKind("enum", false)
+                    }
+                    ForStmt(forNames, _, _, at, _) -> {
+                        for n in forNames {
+                            found.add(at)
+                            names.add(n)
+                        }
+                        kind = SymbolKind("variable", true)
+                    }
+                    _ -> {}
+                }
+                ParamNode(p) -> {
+                    found.add(p.pos)
+                    names.add(p.name)
+                    kind = SymbolKind(if propertyParams.containsKey(p.pos) { "property" } else { "parameter" }, true)
+                }
+                VariantNode(v) -> {
+                    found.add(v.pos)
+                    names.add(v.name)
+                    kind = SymbolKind("enumMember", true)
+                }
+                PatternNode(p) -> match p {
+                    NamePattern(name, at, _) -> {
+                        if name.isNotEmpty() && name[0].lowercase() == name[0] && name[0].uppercase() != name[0] {
+                            found.add(at)
+                            names.add(name)
+                        }
+                        kind = SymbolKind("variable", true)
+                    }
+                    _ -> {}
+                }
+                _ -> {}
+            }
+            for i in 0..<found.size {
+                let p = withFile(found[i], file)
+                let k = key(p, names[i])
+                if k != null {
+                    let at = nameAt(p, names[i])
+                    if at != null {
+                        index.add(k, Occurrence(k.uri, at.line, at.col, names[i], true))
+                        let kd = kind
+                        if kd != null {
+                            index.kinds[k] = kd
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Uses: every name the checker resolved to a declaration
+    fn uses() {
+        for at, decl in checker.definitions {
+            let name = checker.useNames[at] ?? ""
+            if name.isEmpty() {
+                continue
+            }
+            let use = if checker.qualifiedUses.containsKey(at) { nameAt(at, name) } else { at }
+            if use == null {
+                continue
+            }
+            let k = key(withFile(decl, mainFile), name)
+            let uri = uriOfFile(use.file)
+            if k != null && uri != null {
+                index.add(k, Occurrence(uri, use.line, use.col, name, false))
+            }
+        }
+    }
+
+    // Named arguments name a parameter of what's called: User(age = 3), greet(loud = true), u.copy(age = 4)
+    fn namedArguments() {
+        let declsAt = mutableMapOf<String, Node>()
+        let dataByName = mutableMapOf<String, DataNode>()
+        let calls = mutableListOf<CallNode>()
+        let files = mutableListOf<String>()
+        let programs = mutableListOf<List<Stmt>>()
+        for file, stmts in modules {
+            files.add(file)
+            programs.add(stmts)
+        }
+        files.add(mainFile)
+        programs.add(program)
+        for i in 0..<files.size {
+            let idx = SourceIndex(programs[i])
+            for node in idx.all {
+                let at = match node {
+                    StmtNode(s) -> match s {
+                        FnDecl(f) -> f.pos
+                        DataDecl(d) -> {
+                            dataByName[d.name] = d
+                            d.pos
+                        }
+                        ClassDecl(c) -> c.pos
+                        _ -> null
+                    }
+                    VariantNode(v) -> v.pos
+                    _ -> null
+                }
+                if at != null {
+                    declsAt["{if at.file.isEmpty() { files[i] } else { at.file }}:{at.line}:{at.col}"] = node
+                }
+            }
+            for _, call in idx.callees {
+                calls.add(call)
+            }
+        }
+        for call in calls {
+            if call.namedPos.isEmpty() {
+                continue
+            }
+            let callee = call.callee
+            let def = checker.definitions[callee.pos()]
+            var target: Node? = null
+            if def != null {
+                target = declsAt["{if def.file.isEmpty() { mainFile } else { def.file }}:{def.line}:{def.col}"]
+            }
+            if target == null {
+                match callee {
+                    Get(obj, calleeName, _, _, _) if calleeName == "copy" -> {
+                        let t = checker.exprTypes[obj.id()]
+                        let typeName = if t != null { simpleName(nonNull(t)) } else { null }
+                        if typeName != null {
+                            let d = dataByName[typeName]
+                            if d != null {
+                                target = StmtNode(DataDecl(d))
+                            }
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+            let params: List<Param> = match target {
+                StmtNode(s) -> match s {
+                    FnDecl(f) -> f.params
+                    DataDecl(d) -> d.fields
+                    ClassDecl(c) -> c.params.map({ p -> p.param })
+                    _ -> []
+                }
+                VariantNode(v) -> v.fields ?? []
+                _ -> []
+            }
+            for i in 0..<call.named.size {
+                let p = params.find({ p -> p.name == call.named[i].name })
+                if p == null || i >= call.namedPos.size {
+                    continue
+                }
+                let use = call.namedPos[i]
+                let k = key(p.pos, p.name)
+                let uri = uriOfFile(use.file)
+                if k != null && uri != null {
+                    index.add(k, Occurrence(uri, use.line, use.col, p.name, false))
+                }
+            }
+        }
+    }
+
+    // `import geometry.{Point, distance}` names declarations of the imported file
+    fn imports() {
+        let all = mutableListOf<Stmt>()
+        all.addAll(program)
+        for _, stmts in modules {
+            all.addAll(stmts)
+        }
+        for stmt in all {
+            match stmt {
+                ImportStmt(path, importNames, importPos, _) -> {
+                    let file = path.joinToString("/") + ".zyn"
+                    let decls = modules[file]
+                    if importNames == null || decls == null {
+                        continue
+                    }
+                    for imported in importNames {
+                        let name = imported.name
+                        let decl = decls.find({ d -> match d {
+                            FnDecl(f) -> f.name == name && f.receiver == null
+                            LetStmt(l) -> l.name == name
+                            ClassDecl(c) -> c.name == name
+                            DataDecl(dd) -> dd.name == name
+                            EnumDecl(e) -> e.name == name
+                            _ -> false
+                        } })
+                        if decl == null {
+                            continue
+                        }
+                        let k = key(withFile(decl.pos(), file), name)
+                        let uri = uriOfFile(if imported.pos.file.isEmpty() { importPos.file } else { imported.pos.file })
+                        if k != null && uri != null {
+                            index.add(k, Occurrence(uri, imported.pos.line, imported.pos.col, name, false))
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+}

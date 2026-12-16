@@ -1,0 +1,588 @@
+// What the language server works out from one file's check, as the Kotlin LanguageServer does: semantic tokens,
+// formatting, folding and selection ranges, inlay hints, and where functions start and end.
+
+import syntax.token.{Pos, Token, TokenType}
+import syntax.lexer.{Lexer}
+import syntax.ast.{Stmt, Expr, FnNode, pos}
+import check.types.{Type, show}
+import json.{Json, get, int}
+import format.{format}
+import report.{catchingErrors}
+import lsp.analysis.{Analysis}
+import lsp.nodes.{Node, SourceIndex}
+import lsp.protocol.{jstr, jint, jarray, jobj, range, utf16Length, isUpper, isLower, startsUpper}
+
+// Semantic token types and modifiers the server uses (LSP's standard names, so themes color them)
+let TOKEN_TYPES = ["namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property",
+    "enumMember", "function", "method"]
+let TOKEN_MODIFIERS = ["declaration", "readonly", "defaultLibrary"]
+
+// ---- Semantic highlighting ----
+
+data SemanticToken(line: Int, col: Int, length: Int, type: String, mods: List<String>)
+
+// Every name in the file, classified by the type checker: what it is (function, parameter, class, enum case, ...),
+// whether it's being declared, whether it can't change, and whether it's built in
+fn semanticTokensOf(a: Analysis, uri: String): Json {
+    let c = a.checker
+    if c == null {
+        return jobj(["data": jarray([])])
+    }
+    // "line:col" -> the token; the first classification of a place wins
+    let tokens = mutableMapOf<String, SemanticToken>()
+    let put = { line: Int, col: Int, length: Int, type: String, mods: List<String> ->
+        let key = "{line}:{col}"
+        if length > 0 && !tokens.containsKey(key) {
+            tokens[key] = SemanticToken(line, col, length, type, mods)
+        }
+    }
+    // Names of Zyn declarations: from the index, with what they are
+    let index = a.index()
+    for key, occurrences in index.occurrences {
+        let kind = index.kinds[key]
+        if kind == null {
+            continue
+        }
+        for o in occurrences {
+            if o.uri != uri {
+                continue
+            }
+            let mods = mutableListOf<String>()
+            if o.isDeclaration {
+                mods.add("declaration")
+            }
+            if kind.readonly {
+                mods.add("readonly")
+            }
+            put(o.line, o.col, utf16Length(o.name), kind.type, mods)
+        }
+    }
+    // Built-ins and modules: from the checker's view of each name
+    let builtins = mutableMapOf<String, Bool>()
+    for name in c.builtinNames() {
+        builtins[name] = true
+    }
+    // import geometry: a module
+    let modules = mutableMapOf<String, Bool>()
+    for s in a.program ?? [] {
+        match s {
+            ImportStmt(path, names, _, _) -> if names == null && isLower(path.last()[0]) {
+                modules[path.last()] = true
+            }
+            _ -> {}
+        }
+    }
+    let nodes = a.nodes()
+    for node in nodes.all {
+        match node {
+            ExprNode(e) -> match e {
+                Variable(name, at, varId) -> {
+                    if at.file.isNotEmpty() && at.file != a.file {
+                        continue
+                    }
+                    let isCall = nodes.callees.containsKey(varId)
+                    let length = utf16Length(name)
+                    if modules.containsKey(name) {
+                        put(at.line, at.col, length, "namespace", [])
+                    } else if name == "it" {
+                        put(at.line, at.col, 2, "parameter", ["readonly"])
+                    } else if builtins.containsKey(name) {
+                        let type = if isCall && !isUpper(name[0]) { "function" } else if isUpper(name[0]) { "class" } else { "variable" }
+                        put(at.line, at.col, length, type, ["defaultLibrary"])
+                    } else if startsUpper(name) {
+                        put(at.line, at.col, length, "class", [])
+                    }
+                }
+                Get(_, name, at, _, getId) -> {
+                    if name.isEmpty() {
+                        continue
+                    }
+                    let length = utf16Length(name)
+                    if nodes.callees.containsKey(getId) {
+                        put(at.line, at.col, length, "method", ["defaultLibrary"])
+                    } else if isUpper(name[0]) {
+                        put(at.line, at.col, length, "enumMember", ["readonly"])
+                    } else {
+                        put(at.line, at.col, length, "property", ["defaultLibrary"])
+                    }
+                }
+                _ -> {}
+            }
+            _ -> {}
+        }
+    }
+    // Type names written in code, and type parameters
+    let typeParams = mutableMapOf<String, Bool>()
+    for node in nodes.all {
+        match node {
+            StmtNode(s) -> match s {
+                FnDecl(d) -> for tp in d.typeParams {
+                    typeParams[tp.name] = true
+                }
+                ClassDecl(d) -> for tp in d.typeParams {
+                    typeParams[tp.name] = true
+                }
+                DataDecl(d) -> for tp in d.typeParams {
+                    typeParams[tp.name] = true
+                }
+                EnumDecl(d) -> for tp in d.typeParams {
+                    typeParams[tp.name] = true
+                }
+                _ -> {}
+            }
+            _ -> {}
+        }
+    }
+    for t in a.tokens ?? [] {
+        if t.type != IDENTIFIER || !startsUpper(t.text) {
+            continue
+        }
+        let length = utf16Length(t.text)
+        if typeParams.containsKey(t.text) {
+            put(t.pos.line, t.pos.col, length, "typeParameter", [])
+        } else if builtins.containsKey(t.text) {
+            put(t.pos.line, t.pos.col, length, "type", ["defaultLibrary"])
+        } else {
+            put(t.pos.line, t.pos.col, length, "class", [])
+        }
+    }
+    // LSP's encoding: five numbers per token, each position relative to the one before
+    let numbers = mutableListOf<Json>()
+    var prevLine = 0
+    var prevCol = 0
+    let sorted = tokens.map({ _, t -> t }).sortedBy({ t -> t.col }).sortedBy({ t -> t.line })
+    for t in sorted {
+        let line = t.line - 1
+        let col = t.col - 1
+        numbers.add(jint(line - prevLine))
+        numbers.add(jint(if line == prevLine { col - prevCol } else { col }))
+        numbers.add(jint(t.length))
+        numbers.add(jint(maxOf(TOKEN_TYPES.indexOf(t.type), 0)))
+        var bits = 0
+        for m in t.mods {
+            bits += bit(TOKEN_MODIFIERS.indexOf(m))
+        }
+        numbers.add(jint(bits))
+        prevLine = line
+        prevCol = col
+    }
+    return jobj(["data": jarray(numbers)])
+}
+
+// 2 to the power [n]
+fn bit(n: Int): Int {
+    var result = 1
+    for _ in 0..<n {
+        result *= 2
+    }
+    return result
+}
+
+// ---- Formatting ----
+
+// Format document (zyn fmt's style): one edit replacing only the lines that change, so the editor keeps the
+// cursor and the undo step small. Nothing for code with a syntax error, which isn't formatted
+fn formattingEdits(text: String, uri: String): Json {
+    let crlf = text.contains("\r\n")
+    let parts = uri.split("/")
+    let formatting = catchingErrors({ format(if crlf { text.replace("\r\n", "\n") } else { text }, parts.last()) })
+    var plain = ""
+    match formatting {
+        Ok(f) -> plain = f
+        Err(_) -> return jarray([])
+    }
+    let formatted = if crlf { plain.replace("\n", "\r\n") } else { plain }
+    if formatted == text {
+        return jarray([])
+    }
+    let eol = if crlf { "\r\n" } else { "\n" }
+    let old = text.split(eol)
+    let new = formatted.split(eol)
+    var start = 0
+    while start < old.size - 1 && start < new.size - 1 && old[start] == new[start] {
+        start += 1
+    }
+    // Lines kept at the end
+    var end = 0
+    while end < old.size - start - 1 && end < new.size - start - 1 && old[old.size - 1 - end] == new[new.size - 1 - end] {
+        end += 1
+    }
+    let lines = new.drop(start).take(new.size - end - start)
+    // Whole lines: from the start of line [start] to the start of the first line kept at the end (or the end)
+    let edit = if end > 0 {
+        jobj(["range": range(start, 0, old.size - end, 0), "newText": jstr(lines.map({ l -> l + eol }).joinToString(""))])
+    } else {
+        jobj(["range": range(start, 0, old.size - 1, utf16Length(old.last())), "newText": jstr(lines.joinToString(eol))])
+    }
+    return jarray([edit])
+}
+
+// ---- Folding and selection ----
+
+fn isOpening(t: Token): Bool = t.type == LBRACE || t.type == LPAREN || t.type == LBRACKET
+
+fn isClosing(t: Token): Bool = t.type == RBRACE || t.type == RPAREN || t.type == RBRACKET
+
+// Blocks over several lines, runs of comment lines, and the imports
+fn foldingRangesOf(text: String, a: Analysis?): Json {
+    let ranges = mutableListOf<Json>()
+    let seen = mutableMapOf<String, Bool>()
+    let fold = { start: Int, end: Int, kind: String? ->
+        let key = "{start}:{end}"
+        if end > start && !seen.containsKey(key) {
+            seen[key] = true
+            if kind != null {
+                ranges.add(jobj(["startLine": jint(start), "endLine": jint(end), "kind": jstr(kind ?? "")]))
+            } else {
+                ranges.add(jobj(["startLine": jint(start), "endLine": jint(end)]))
+            }
+        }
+    }
+    // { } ( ) [ ] spanning lines: fold up to the line before the closing one
+    let opened = mutableListOf<Token>()
+    for t in a?.tokens ?? [] {
+        if isOpening(t) {
+            opened.add(t)
+        } else if isClosing(t) && opened.isNotEmpty() {
+            let o = opened.removeAt(opened.size - 1)
+            fold(o.pos.line - 1, t.pos.line - 2, null)
+        }
+    }
+    // Comments: runs of // lines, and /* */ over several lines
+    let lines = text.lines()
+    var i = 0
+    while i < lines.size {
+        let t = lines[i].trim()
+        if t.startsWith("//") {
+            var j = i
+            while j + 1 < lines.size && lines[j + 1].trim().startsWith("//") {
+                j += 1
+            }
+            fold(i, j, "comment")
+            i = j + 1
+            continue
+        }
+        if t.startsWith("/*") {
+            var j = i
+            while j < lines.size && !lines[j].contains("*/") {
+                j += 1
+            }
+            fold(i, minOf(j, lines.size - 1), "comment")
+            i = j + 1
+            continue
+        }
+        i += 1
+    }
+    let imports = (a?.program ?? []).filter({ s -> s is ImportStmt })
+    if imports.size > 1 {
+        fold(imports.first().pos().line - 1, imports.last().pos().line - 1, "imports")
+    }
+    return jarray(ranges)
+}
+
+// A range in a file, lines and columns from 0, the end not included
+data Span(l1: Int, c1: Int, l2: Int, c2: Int)
+
+fn before(l1: Int, c1: Int, l2: Int, c2: Int): Bool = l1 < l2 || (l1 == l2 && c1 <= c2)
+
+fn Span.holds(inner: Span): Bool = before(l1, c1, inner.l1, inner.c1) && before(inner.l2, inner.c2, l2, c2)
+
+fn isWordStart(c: Char): Bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+
+fn isWordPart(c: Char): Bool = isWordStart(c) || (c >= '0' && c <= '9')
+
+// Expand selection: from the word at each position outwards, through the brackets around it (their contents, then
+// with the brackets), the line, and the whole file
+fn selectionRangesOf(text: String, tokens: List<Token>, positions: List<Json>): Json {
+    let lines = text.lines()
+    // Bracket pairs
+    let pairs = mutableListOf<Span>()
+    let opened = mutableListOf<Token>()
+    for t in tokens {
+        if isOpening(t) {
+            opened.add(t)
+        } else if isClosing(t) && opened.isNotEmpty() {
+            let o = opened.removeAt(opened.size - 1)
+            // Inside, then with the brackets
+            pairs.add(Span(o.pos.line - 1, o.pos.col, t.pos.line - 1, t.pos.col - 1))
+            pairs.add(Span(o.pos.line - 1, o.pos.col - 1, t.pos.line - 1, t.pos.col))
+        }
+    }
+    let whole = Span(0, 0, lines.size - 1, utf16Length(lines.last()))
+    return jarray(positions.map({ p ->
+        let line = p.get("line")?.int() ?? 0
+        let col = p.get("character")?.int() ?? 0
+        let lineText = if line >= 0 && line < lines.size { lines[line] } else { "" }
+        let chars = lineText.toList()
+        // Where each character starts, in UTF-16 units (what columns count)
+        let at = mutableListOf<Int>()
+        var offset = 0
+        for ch in chars {
+            at.add(offset)
+            offset += if ch.code >= 65536 { 2 } else { 1 }
+        }
+        at.add(offset)
+        let candidates = mutableListOf<Span>()
+        // The word at the cursor
+        var i = 0
+        var found = false
+        while i < chars.size && !found {
+            if isWordStart(chars[i]) {
+                var end = i
+                while end < chars.size && isWordPart(chars[end]) {
+                    end += 1
+                }
+                if col >= at[i] && col <= at[end] {
+                    candidates.add(Span(line, at[i], line, at[end]))
+                    found = true
+                }
+                i = end
+            } else {
+                i += 1
+            }
+        }
+        var indent = 0
+        while indent < chars.size && chars[indent].isWhitespace() {
+            indent += 1
+        }
+        var trimmedEnd = chars.size
+        while trimmedEnd > 0 && chars[trimmedEnd - 1].isWhitespace() {
+            trimmedEnd -= 1
+        }
+        candidates.add(Span(line, at[indent], line, at[trimmedEnd]))
+        let cursor = Span(line, col, line, col)
+        candidates.addAll(pairs.filter({ r -> r.holds(cursor) }))
+        candidates.add(whole)
+        // Nested: each range holds the one before it
+        let chain = mutableListOf<Span>()
+        for r in candidates.sortedBy({ r -> (r.l2 - r.l1) * 100000 + (r.c2 - r.c1) }) {
+            if chain.isEmpty() || (r.holds(chain.last()) && r != chain.last()) {
+                chain.add(r)
+            }
+        }
+        var result: Json? = null
+        for r in chain.reversed() {
+            let inner = result
+            if inner != null {
+                result = jobj(["range": range(r.l1, r.c1, r.l2, r.c2), "parent": inner])
+            } else {
+                result = jobj(["range": range(r.l1, r.c1, r.l2, r.c2)])
+            }
+        }
+        result ?? JsonNull
+    }))
+}
+
+// ---- Inlay hints ----
+
+// Where an expression starts: its leftmost part (`a` in `a.b(c).d`)
+fn startOf(e: Expr): Pos = match e {
+    Get(obj, _, _, _, _) -> startOf(obj)
+    Call(c) -> startOf(c.callee)
+    Index(obj, _, _, _) -> startOf(obj)
+    Binary(left, _, _, _, _) -> startOf(left)
+    _ -> e.pos()
+}
+
+// True if [value] makes its type [type] obvious: a literal, or a constructor call (User("Ada", 3))
+fn obvious(value: Expr, type: Type): Bool = match value {
+    IntLit(_, _, _) -> true
+    FloatLit(_, _, _) -> true
+    StringLit(_, _, _) -> true
+    StringTemplate(_, _, _) -> true
+    BoolLit(_, _, _) -> true
+    CharLit(_, _, _) -> true
+    Call(c) -> match c.callee {
+        Variable(name, _, _) -> startsUpper(name) && show(type).startsWith(name)
+        Get(_, name, _, _, _) -> startsUpper(name) && show(type).startsWith(name)
+        _ -> false
+    }
+    _ -> false
+}
+
+fn isLiteral(e: Expr): Bool = match e {
+    IntLit(_, _, _) -> true
+    FloatLit(_, _, _) -> true
+    StringLit(_, _, _) -> true
+    BoolLit(_, _, _) -> true
+    CharLit(_, _, _) -> true
+    NullLit(_, _) -> true
+    Unary(_, operand, _, _) -> operand is IntLit
+    _ -> false
+}
+
+fn isError(t: Type): Bool = t is ErrorType
+
+data Hint(line: Int, col: Int, label: String, kind: Int)
+
+// Hints between the code: `: Type` after names whose type is inferred (let and var without a type, lambda
+// parameters, loop variables), unless the value makes it obvious; and `name:` before literal arguments
+fn inlayHintsOf(a: Analysis, params: Json, typeHints: Bool, parameterHints: Bool): Json {
+    let c = a.checker
+    if c == null {
+        return jarray([])
+    }
+    let r = params.get("range")
+    let firstLine = (r?.get("start")?.get("line")?.int() ?? 0) + 1
+    let endLine = r?.get("end")?.get("line")?.int()
+    let lastLine = if endLine != null { endLine + 1 } else { 2147483647 }
+    let tokens = a.tokens ?? []
+    let hints = mutableListOf<Hint>()
+    let hint = { line: Int, col: Int, label: String, kind: Int ->
+        if line >= firstLine && line <= lastLine {
+            hints.add(Hint(line, col, label, kind))
+        }
+    }
+    // Right after [name], written at or after [from]
+    let after = { from: Pos, name: String ->
+        let t = tokens.find({ t -> t.type == IDENTIFIER && t.text == name && (t.pos.line > from.line || (t.pos.line == from.line && t.pos.col >= from.col)) })
+        if t != null { Pos(t.pos.line, t.pos.col + utf16Length(name), "") } else { null }
+    }
+    for node in a.nodes().all {
+        if !typeHints {
+            break
+        }
+        match node {
+            StmtNode(s) -> match s {
+                LetStmt(d) -> if d.type == null {
+                    let t = c.letTypes[d.id]
+                    if t != null && !isError(t) && !obvious(d.value, t) {
+                        let place = after(d.pos, d.name)
+                        if place != null {
+                            hint(place.line, place.col, ": {show(t)}", 1)
+                        }
+                    }
+                }
+                ForStmt(names, _, _, at, _) -> {
+                    let types = c.forTypes[at]
+                    if types != null {
+                        for i in 0..<minOf(names.size, types.size) {
+                            if names[i] != "_" && !isError(types[i]) {
+                                let place = after(at, names[i])
+                                if place != null {
+                                    hint(place.line, place.col, ": {show(types[i])}", 1)
+                                }
+                            }
+                        }
+                    }
+                }
+                _ -> {}
+            }
+            ParamNode(p) -> if p.type == null {
+                // A lambda's parameter (fn parameters always have their types written)
+                let t = c.paramTypes[p.pos]
+                if t != null && !isError(t) {
+                    hint(p.pos.line, p.pos.col + utf16Length(p.name), ": {show(t)}", 1)
+                }
+            }
+            _ -> {}
+        }
+    }
+    if parameterHints {
+        for _, call in a.nodes().callees {
+            let sig = c.callSigs[call.id]
+            // One argument: its meaning is clear
+            if sig == null || sig.params.size < 2 {
+                continue
+            }
+            var i = 0
+            while i < call.args.size && i < sig.params.size {
+                let p = sig.params[i]
+                if p.vararg {
+                    break
+                }
+                let arg = call.args[i]
+                if isLiteral(arg) {
+                    let start = startOf(arg)
+                    hint(start.line, start.col, "{p.name}:", 2)
+                }
+                i += 1
+            }
+        }
+    }
+    let sorted = hints.sortedBy({ h -> h.col }).sortedBy({ h -> h.line })
+    return jarray(sorted.map({ h -> jobj([
+        "position": jobj(["line": jint(h.line - 1), "character": jint(h.col - 1)]),
+        "label": jstr(h.label), "kind": jint(h.kind),
+        "paddingLeft": JsonBool(false), "paddingRight": JsonBool(h.kind == 2),
+    ]) }))
+}
+
+// ---- Where functions are ----
+
+// The `}` that closes the block starting at or after (line, col)
+fn closingBrace(tokens: List<Token>, line: Int, col: Int): Pos? {
+    var i = 0
+    while i < tokens.size && !(tokens[i].type == LBRACE && (tokens[i].pos.line > line || (tokens[i].pos.line == line && tokens[i].pos.col >= col))) {
+        i += 1
+    }
+    var depth = 0
+    while i < tokens.size {
+        let t = tokens[i]
+        if t.type == LBRACE {
+            depth += 1
+        }
+        if t.type == RBRACE {
+            depth -= 1
+            if depth == 0 {
+                return t.pos
+            }
+        }
+        i += 1
+    }
+    return null
+}
+
+// The `}` that closes the body of the declaration at (line, col), or null if it has no body
+fn bodyBrace(tokens: List<Token>, line: Int, col: Int): Pos? {
+    var i = 0
+    while i < tokens.size && !(tokens[i].pos.line > line || (tokens[i].pos.line == line && tokens[i].pos.col >= col)) {
+        i += 1
+    }
+    var parens = 0
+    while i < tokens.size {
+        let t = tokens[i]
+        if t.type == LPAREN {
+            parens += 1
+        } else if t.type == RPAREN {
+            parens -= 1
+        } else if t.type == NEWLINE || t.type == EOF {
+            if parens == 0 {
+                return null
+            }
+        } else if t.type == LBRACE {
+            if parens == 0 {
+                return closingBrace(tokens, t.pos.line, t.pos.col)
+            }
+        }
+        i += 1
+    }
+    return null
+}
+
+// Where a function of a file starts and ends (lines and columns from 1)
+class FnSpan(let decl: FnNode, let start: Pos, let endLine: Int, let endCol: Int) {
+    fn holds(line: Int, col: Int): Bool =
+        (line > start.line || (line == start.line && col >= start.col)) && (line < endLine || (line == endLine && col <= endCol))
+}
+
+fn fnSpans(program: List<Stmt>, text: String): List<FnSpan> {
+    let tokens = Lexer(text, "", 1, 1, true).tokenize()
+    let lines = text.lines()
+    let result = mutableListOf<FnSpan>()
+    for node in SourceIndex(program).all {
+        match node {
+            StmtNode(s) -> match s {
+                FnDecl(f) -> {
+                    // A block body ends at its }; an expression body at the end of its line
+                    let end = if !f.expressionBody { bodyBrace(tokens, f.pos.line, f.pos.col) } else { null }
+                    let lineLength = if f.pos.line - 1 < lines.size { utf16Length(lines[f.pos.line - 1]) } else { 0 }
+                    result.add(FnSpan(f, f.pos, end?.line ?? f.pos.line, end?.col ?? (lineLength + 1)))
+                }
+                _ -> {}
+            }
+            _ -> {}
+        }
+    }
+    return result
+}

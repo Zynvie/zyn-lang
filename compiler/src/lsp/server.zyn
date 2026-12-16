@@ -1,0 +1,1501 @@
+// The Zyn language server (`zyn-compiler lsp`), as the Kotlin compiler's LanguageServer.kt: gives editors that
+// speak the Language Server Protocol (VS Code, Neovim, IntelliJ, Helix, ...) live errors, types on hover, go to
+// definition, completion and an outline.
+//
+// It runs the real parser and type checker on every change, so editors see exactly what `zyn run` would. Messages
+// are JSON-RPC over stdin/stdout, each with a Content-Length header. Unlike the Kotlin one, it checks every change
+// right away (it has no background threads).
+
+import syntax.token.{Pos, Token, TokenType}
+import syntax.lexer.{Lexer}
+import check.modules.{ModuleLoader}
+import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, pos, id}
+import check.checker.{Checker}
+import check.symbols.{Sig, SigKind, Sym, Problem}
+import check.types.{Type, show, norm, nonNull, simpleName}
+import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
+import json.{Json, parseJson, write, get, text, int, bool, items, isNull}
+import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
+import project.{Project, BUILD_FILE, readProject, findProjectDir, importRoot, sourceFiles}
+import report.{catchingErrors, StopError}
+import lsp.analysis.{Analysis, analyzeText, problemOf}
+import lsp.nodes.{Node, SourceIndex}
+import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains}
+import lsp.uris.{fileOf, uriOf}
+import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, isUpper}
+import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans}
+
+// ---- Messages ----
+
+// Runs the server on stdin and stdout until the editor says exit. Returns the exit code
+fn runLanguageServer(): Int {
+    let server = LanguageServer({ message ->
+        let body = message.write()
+        print("Content-Length: {body.utf8Size()}\r\n\r\n{body}")
+    })
+    while true {
+        var length = -1
+        var reading = true
+        while reading {
+            let line = readLine()
+            if line == null {
+                return 1
+            }
+            let header = line ?? ""
+            if header.isEmpty() {
+                reading = false
+            } else if header.lowercase().startsWith("content-length:") {
+                length = header.substring(15).trim().toIntOrNull() ?? -1
+            }
+        }
+        if length < 0 {
+            continue
+        }
+        let body = readInput(length)
+        if body == null {
+            return 1
+        }
+        match parseJson(body ?? "") {
+            Ok(message) -> server.handle(message)
+            Err(_) -> {}
+        }
+        let code = server.exitCode
+        if code != null {
+            return code
+        }
+    }
+    return 1
+}
+
+// A request that can't be done; the message tells the user why
+var requestFailure: String? = null
+
+fn requestFailed(message: String): Nothing {
+    requestFailure = message
+    panic("Zyn request failed: {message}")
+}
+
+// The `//` comment lines right above [line] (from 1) of [source], without the slashes; annotations are skipped
+fn commentAbove(source: String?, line: Int): String? {
+    if source == null {
+        return null
+    }
+    let lines = source.lines()
+    var i = line - 2
+    while i >= 0 && i < lines.size && lines[i].trim().startsWith("@") {
+        i -= 1
+    }
+    let comment = mutableListOf<String>()
+    while i >= 0 && i < lines.size && lines[i].trim().startsWith("//") {
+        var l = lines[i].trim().substring(2)
+        if l.startsWith(" ") {
+            l = l.substring(1)
+        }
+        comment.insert(0, l)
+        i -= 1
+    }
+    let text = comment.joinToString("\n").trim()
+    return if text.isEmpty() { null } else { text }
+}
+
+// Markdown links to docs pages, as their text (the pages aren't there in an editor): [text](page.md) -> text
+fn plainLinks(text: String): String {
+    let out = StringBuilder()
+    let chars = text.toList()
+    var i = 0
+    while i < chars.size {
+        if chars[i] == '[' {
+            var close = i + 1
+            while close < chars.size && chars[close] != ']' {
+                close += 1
+            }
+            if close > i + 1 && close + 1 < chars.size && chars[close + 1] == '(' {
+                var end = close + 2
+                while end < chars.size && chars[end] != ')' {
+                    end += 1
+                }
+                if end < chars.size && end > close + 2 {
+                    for j in (i + 1)..<close {
+                        out.append(chars[j])
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        out.append(chars[i])
+        i += 1
+    }
+    return out.toString()
+}
+
+fn showRef(t: TypeRef): String = match t {
+    NamedType(name, args, isNullable, _) -> name + (if args.isEmpty() { "" } else { "<" + args.map({ a -> showRef(a) }).joinToString(", ") + ">" }) + if isNullable { "?" } else { "" }
+    FunctionType(params, returns, _) -> "(" + params.map({ p -> showRef(p) }).joinToString(", ") + ") -> " + showRef(returns)
+}
+
+fn signature(name: String, sig: Sig, constructor: Bool = false): String {
+    let params = sig.params.map({ p -> (if p.vararg { "vararg " } else { "" }) + "{p.name}: {show(p.type)}" }).joinToString(", ")
+    if constructor {
+        return "{name}({params})"
+    }
+    let receiver = sig.receiver
+    let r = if receiver != null { show(receiver) + "." } else { "" }
+    let tps = if sig.typeParams.isEmpty() { "" } else { "<" + sig.typeParams.map({ tp -> tp.name }).joinToString(", ") + ">" }
+    return "fn {r}{name}{tps}({params}): {show(sig.ret)}"
+}
+
+// A project (a folder with a build.zyn) of open files: its build file, or the error in it
+class ProjectState(let dir: String, let project: Project?, let error: StopError?)
+
+// ---- The server ----
+
+class LanguageServer(let output: (Json) -> Unit) {
+    fn send(message: Json) {
+        let out = output
+        out(message)
+    }
+
+    let docs = mutableMapOf<String, String>()
+    let analyses = mutableMapOf<String, Analysis>()
+    let lastGood = mutableMapOf<String, Analysis>()
+    let published = mutableMapOf<String, List<String>>()
+    var root: String? = null
+    var shutdownRequested = false
+    // Set when the editor sends exit: 0 after a shutdown request, 1 otherwise
+    var exitCode: Int? = null
+    let projects = mutableMapOf<String, ProjectState>()
+    // The index of each project, by its folder ("" for files outside projects), kept until a document changes
+    let projectIndexes = mutableMapOf<String, SymbolIndex>()
+    let projectPrograms = mutableMapOf<String, Map<String, List<Stmt>>>()
+
+    // Settings
+    var runCommands = false
+    var organizeImportsOnSave = false
+    var referencesLens = true
+    var typeHints = true
+    var parameterHints = true
+
+    fn respond(id: Json, result: Json) {
+        send(jobj(["jsonrpc": jstr("2.0"), "id": id, "result": result]))
+    }
+
+    fn respondError(id: Json, code: Int, message: String) {
+        send(jobj(["jsonrpc": jstr("2.0"), "id": id, "error": jobj(["code": jint(code), "message": jstr(message)])]))
+    }
+
+    fn handle(message: Json) {
+        let method = message.get("method")?.text()
+        if method == null {
+            // A response to something we sent
+            return
+        }
+        let id = message.get("id")
+        let params = message.get("params") ?? jobj(mutableMapOf<String, Json>())
+        if !KNOWN_METHODS.contains(method ?? "") {
+            if id != null {
+                respondError(id, -32601, "Unknown method {method}")
+            }
+            return
+        }
+        requestFailure = null
+        match runCatching({ dispatch(method ?? "", params) }) {
+            Ok(result) -> {
+                if id != null && result != null {
+                    respond(id, result ?? JsonNull)
+                }
+            }
+            Err(error) -> {
+                if id != null {
+                    let failure = requestFailure
+                    if failure != null {
+                        respondError(id, -32803, failure)
+                    } else {
+                        respondError(id, -32603, "Zyn: {error}")
+                    }
+                }
+            }
+        }
+    }
+
+    // The result of request [method] (JsonNull for none), or null for a notification (nothing is sent back)
+    fn dispatch(method: String, params: Json): Json? {
+        match method {
+            "initialize" -> return initialize(params)
+            "shutdown" -> {
+                shutdownRequested = true
+                return JsonNull
+            }
+            "exit" -> {
+                exitCode = if shutdownRequested { 0 } else { 1 }
+                return null
+            }
+            "textDocument/didOpen" -> {
+                let doc = params.get("textDocument")
+                let uri = doc?.get("uri")?.text() ?? ""
+                docs[uri] = doc?.get("text")?.text() ?? ""
+                changed([uri])
+                return null
+            }
+            "textDocument/didChange" -> {
+                let uri = params.get("textDocument")?.get("uri")?.text() ?? ""
+                let changes = params.get("contentChanges")?.items() ?? []
+                if changes.isNotEmpty() {
+                    let text = changes.last().get("text")?.text()
+                    if text != null {
+                        docs[uri] = text
+                    }
+                }
+                changed([uri])
+                return null
+            }
+            "textDocument/didClose" -> {
+                let uri = params.get("textDocument")?.get("uri")?.text() ?? ""
+                // The files importing it now see what's saved on disk
+                let importers = importersOf([uri])
+                docs.remove(uri)
+                analyses.remove(uri)
+                lastGood.remove(uri)
+                for u in published.remove(uri) ?? [] {
+                    publish(u, [])
+                }
+                changed(importers.filter({ u -> u != uri }))
+                return null
+            }
+            "textDocument/didSave" -> {
+                // A saved build.zyn: read the project again
+                let file = fileOf(params.get("textDocument")?.get("uri")?.text() ?? "")
+                if file != null && nameOf(file) == BUILD_FILE {
+                    projects.remove(parentOf(absolutePath(file)) ?? "/")
+                    changed(docs.keys)
+                }
+                return null
+            }
+            "workspace/didChangeConfiguration" -> {
+                let zyn = params.get("settings")?.get("zyn")
+                if zyn != null {
+                    configure(zyn)
+                }
+                changed(docs.keys)
+                return null
+            }
+            "textDocument/hover" -> return hover(params)
+            "textDocument/definition" -> return definition(params)
+            "textDocument/documentSymbol" -> return symbols(params)
+            "textDocument/documentHighlight" -> return highlights(params)
+            "textDocument/references" -> return references(params)
+            "textDocument/signatureHelp" -> return signatureHelp(params)
+            "textDocument/inlayHint" -> {
+                let a = current(uriOfParams(params))
+                if a == null || a.checker == null {
+                    return jarray([])
+                }
+                return inlayHintsOf(a, params, typeHints, parameterHints)
+            }
+            "textDocument/codeLens" -> return codeLenses(params)
+            "textDocument/semanticTokens/full" -> {
+                let uri = uriOfParams(params)
+                let a = current(uri)
+                if a == null || a.checker == null {
+                    return jobj(["data": jarray([])])
+                }
+                return semanticTokensOf(a, uri)
+            }
+            "textDocument/foldingRange" -> {
+                let uri = uriOfParams(params)
+                let text = docs[uri]
+                if text == null {
+                    return jarray([])
+                }
+                return foldingRangesOf(text, current(uri))
+            }
+            "textDocument/formatting" -> {
+                let uri = uriOfParams(params)
+                let text = docs[uri]
+                if text == null {
+                    return jarray([])
+                }
+                return formattingEdits(text, uri)
+            }
+            "textDocument/selectionRange" -> {
+                let uri = uriOfParams(params)
+                let text = docs[uri]
+                if text == null {
+                    return jarray([])
+                }
+                return selectionRangesOf(text, current(uri)?.tokens ?? [], params.get("positions")?.items() ?? [])
+            }
+            "workspace/symbol" -> return workspaceSymbols(params)
+            "textDocument/prepareCallHierarchy" -> return prepareCallHierarchy(params)
+            "callHierarchy/incomingCalls" -> return incomingCalls(params)
+            "callHierarchy/outgoingCalls" -> return outgoingCalls(params)
+            // A code lens clicked in an editor that sends its command here (IntelliJ): nothing to do
+            "workspace/executeCommand" -> return JsonNull
+            _ -> panic("Unknown method {method}")
+        }
+    }
+
+    fn initialize(params: Json): Json {
+        let rootUri = params.get("rootUri")?.text()
+        if rootUri != null {
+            root = fileOf(rootUri)
+        }
+        let options = params.get("initializationOptions")
+        if options != null {
+            configure(options)
+            runCommands = options.get("runCommands")?.bool() == true
+        }
+        let capabilities = jobj([
+            "textDocumentSync": jobj(["openClose": JsonBool(true), "change": jint(1), "save": JsonBool(true), "willSaveWaitUntil": JsonBool(true)]),
+            "hoverProvider": JsonBool(true),
+            "definitionProvider": JsonBool(true),
+            "completionProvider": jobj(["triggerCharacters": jarray([jstr(".")])]),
+            "documentSymbolProvider": JsonBool(true),
+            "documentHighlightProvider": JsonBool(true),
+            "referencesProvider": JsonBool(true),
+            "inlayHintProvider": JsonBool(true),
+            "codeLensProvider": jobj(["resolveProvider": JsonBool(false)]),
+            "semanticTokensProvider": jobj([
+                "legend": jobj(["tokenTypes": jarray(TOKEN_TYPES.map({ t -> jstr(t) })), "tokenModifiers": jarray(TOKEN_MODIFIERS.map({ t -> jstr(t) }))]),
+                "full": JsonBool(true),
+            ]),
+            "foldingRangeProvider": JsonBool(true),
+            "documentFormattingProvider": JsonBool(true),
+            "selectionRangeProvider": JsonBool(true),
+            "workspaceSymbolProvider": JsonBool(true),
+            "callHierarchyProvider": JsonBool(true),
+            "renameProvider": jobj(["prepareProvider": JsonBool(true)]),
+            "typeDefinitionProvider": JsonBool(true),
+            "implementationProvider": JsonBool(true),
+            "signatureHelpProvider": jobj(["triggerCharacters": jarray([jstr("("), jstr(",")]), "retriggerCharacters": jarray([jstr(",")])]),
+            "codeActionProvider": jobj(["codeActionKinds": jarray([jstr("quickfix"), jstr("source.organizeImports"), jstr("source.addMissingImports")])]),
+        ])
+        return jobj(["capabilities": capabilities, "serverInfo": jobj(["name": jstr("zyn"), "version": jstr(ZYN_VERSION)])])
+    }
+
+    // Settings: "inlayHints": { "types": true, "parameterNames": true }, "organizeImportsOnSave" (false unless set)
+    // and "referencesLens" (true unless set). ("classpath" is for Java classes, which this compiler doesn't have.)
+    fn configure(settings: Json) {
+        let organize = settings.get("organizeImportsOnSave")?.bool()
+        if organize != null {
+            organizeImportsOnSave = organize
+        }
+        let lens = settings.get("referencesLens")?.bool()
+        if lens != null {
+            referencesLens = lens
+        }
+        let hints = settings.get("inlayHints")
+        if hints != null {
+            let types = hints.get("types")?.bool()
+            if types != null {
+                typeHints = types
+            }
+            let names = hints.get("parameterNames")?.bool()
+            if names != null {
+                parameterHints = names
+            }
+        }
+    }
+
+    // ---- Analysis ----
+
+    // [uris] changed: check them again, and the open documents that import them (an edit in one file can fix or
+    // break the files importing it)
+    fn changed(uris: List<String>) {
+        projectIndexes.clear()
+        let dirty = mutableListOf<String>()
+        for u in uris + importersOf(uris) {
+            if docs.containsKey(u) && !dirty.contains(u) {
+                dirty.add(u)
+            }
+        }
+        for u in dirty {
+            store(analyze(u))
+        }
+    }
+
+    // The open documents whose last check read any of [uris] as an imported file
+    fn importersOf(uris: List<String>): List<String> {
+        let files = mutableListOf<String>()
+        for u in uris {
+            let f = fileOf(u)
+            if f != null {
+                files.add(absolutePath(f))
+            }
+        }
+        let result = mutableListOf<String>()
+        for _, a in analyses {
+            if a.baseDir.isEmpty() || uris.contains(a.uri) {
+                continue
+            }
+            let base = absolutePath(a.baseDir)
+            let imported = a.loader.cache
+            if files.any({ f -> imported.containsKey(relativeTo(f, base) ?? "") }) {
+                result.add(a.uri)
+            }
+        }
+        return result
+    }
+
+    // Keeps a check's result and publishes its diagnostics
+    fn store(a: Analysis) {
+        analyses[a.uri] = a
+        if a.checker != null && a.program != null {
+            lastGood[a.uri] = a
+        }
+        publishFor(a)
+    }
+
+    // The document's latest check: checked now if it changed since
+    fn current(uri: String): Analysis? {
+        let text = docs[uri]
+        if text == null {
+            return analyses[uri]
+        }
+        let known = analyses[uri]
+        if known != null && known.text == text {
+            return known
+        }
+        let a = analyze(uri)
+        store(a)
+        return a
+    }
+
+    // The project [file] is in, read from disk once (and again after build.zyn is saved)
+    fn projectOf(file: String?): ProjectState? {
+        if file == null {
+            return null
+        }
+        let dir = findProjectDir(file)
+        if dir == null {
+            return null
+        }
+        let known = projects[dir ?? ""]
+        if known != null {
+            return known
+        }
+        let d = dir ?? ""
+        let text = readFile("{d}/{BUILD_FILE}").getOrElse("")
+        let state = match catchingErrors({ readProject(d, text) }) {
+            Ok(p) -> ProjectState(d, p, null)
+            Err(e) -> ProjectState(d, null, e)
+        }
+        projects[d] = state
+        return state
+    }
+
+    fn analyze(uri: String): Analysis = analyzeDocument(uri, docs[uri] ?? "", docs, null)
+
+    // Checks [text] as the document [uri] (which may differ from what's open: completion adds a marker), with
+    // [openDocs] as the open documents
+    fn analyzeDocument(uri: String, text: String, openDocs: Map<String, String>, probe: String?): Analysis {
+        let path = fileOf(uri)
+        if path != null && nameOf(path) == BUILD_FILE {
+            return analyzeBuildFile(uri, text, path)
+        }
+        let file = if path != null { nameOf(path) } else { "untitled.zyn" }
+        let state = projectOf(path)
+        var baseDir = ""
+        if path != null {
+            let project = state?.project
+            baseDir = if project != null { project.importRoot(path) } else { parentOf(absolutePath(path)) ?? "/" }
+        }
+        // Open documents count, not what's saved on disk
+        let virtual = mutableMapOf<String, String>()
+        if baseDir.isNotEmpty() {
+            for u, t in openDocs {
+                if u == uri {
+                    continue
+                }
+                let f = fileOf(u)
+                if f == null {
+                    continue
+                }
+                let rel = relativeTo(f ?? "", baseDir)
+                if rel != null {
+                    virtual[rel ?? ""] = t
+                }
+            }
+        }
+        return analyzeText(uri, text, file, baseDir, virtual, probe)
+    }
+
+    // build.zyn: checked by reading it as a build file (it isn't a program)
+    fn analyzeBuildFile(uri: String, text: String, path: String): Analysis {
+        let diagnostics = mutableListOf<Problem>()
+        var tokens: List<Token>? = null
+        let dir = parentOf(absolutePath(path)) ?? "/"
+        let result = catchingErrors({
+            tokens = Lexer(text, BUILD_FILE).tokenize()
+            readProject(dir, text)
+        })
+        match result {
+            Err(e) -> diagnostics.add(problemOf(e))
+            Ok(_) -> {}
+        }
+        return Analysis(uri, text, BUILD_FILE, dir, tokens, null, null, diagnostics, ModuleLoader(dir))
+    }
+
+    fn publishFor(a: Analysis) {
+        let byUri = mutableMapOf<String, MutableList<Json>>()
+        for d in a.diagnostics {
+            let p = d.pos
+            var uri = ""
+            if p.file == a.file || p.file.isEmpty() {
+                uri = a.uri
+            } else if p.file == PRELUDE_FILE || a.baseDir.isEmpty() {
+                continue
+            } else {
+                uri = uriOf(a.baseDir + "/" + p.file)
+            }
+            let warning = d.kind == "Warning"
+            let list = byUri[uri] ?? mutableListOf<Json>()
+            list.add(jobj([
+                "range": rangeAt(if uri == a.uri { a } else { null }, p),
+                "severity": jint(if warning { 2 } else { 1 }),
+                "source": jstr("zyn"),
+                "message": jstr(if warning { d.message } else { "{d.kind}: {d.message}" }),
+            ]))
+            byUri[uri] = list
+        }
+        if !byUri.containsKey(a.uri) {
+            byUri[a.uri] = mutableListOf<Json>()
+        }
+        // Files that had problems before but don't now
+        for u in published[a.uri] ?? [] {
+            if !byUri.containsKey(u) && !docs.containsKey(u) {
+                publish(u, [])
+            }
+        }
+        let keys = mutableListOf<String>()
+        for u, list in byUri {
+            keys.add(u)
+            // Another open document's own check reports its problems
+            if u != a.uri && docs.containsKey(u) {
+                continue
+            }
+            publish(u, list)
+        }
+        published[a.uri] = keys
+    }
+
+    fn publish(uri: String, diagnostics: List<Json>) {
+        send(jobj(["jsonrpc": jstr("2.0"), "method": jstr("textDocument/publishDiagnostics"),
+            "params": jobj(["uri": jstr(uri), "diagnostics": jarray(diagnostics)])]))
+    }
+
+    // An LSP range for a Zyn position: the token there (or one character)
+    fn rangeAt(a: Analysis?, p: Pos): Json {
+        let line = maxOf(p.line - 1, 0)
+        let col = maxOf(p.col - 1, 0)
+        let token = a?.tokens?.find({ t -> t.pos.line == p.line && t.pos.col == p.col && t.type != NEWLINE && t.type != EOF })
+        var length = if token != null { utf16Length(token.text) } else { 1 }
+        if length <= 0 {
+            length = 1
+        }
+        return range(line, col, line, col + length)
+    }
+
+    // ---- Requests ----
+
+    fn uriOfParams(params: Json): String = params.get("textDocument")?.get("uri")?.text() ?? ""
+
+    // Where the request is about: the cursor, with lines and columns from 1
+    fn where(params: Json): Pos {
+        let p = params.get("position")
+        return Pos((p?.get("line")?.int() ?? 0) + 1, (p?.get("character")?.int() ?? 0) + 1, "")
+    }
+
+    // The identifier token under the cursor, and its index in the tokens
+    fn tokenAt(a: Analysis, p: Pos): Int? {
+        let tokens = a.tokens ?? []
+        for i in 0..<tokens.size {
+            let t = tokens[i]
+            if t.type != IDENTIFIER && t.type != THIS {
+                continue
+            }
+            if t.pos.line == p.line && p.col >= t.pos.col && p.col <= t.pos.col + utf16Length(t.text) {
+                return i
+            }
+        }
+        return null
+    }
+
+    // What's at the cursor: a name used in an expression, a parameter, a pattern, or a declaration
+    fn nodeAt(a: Analysis, p: Pos): Node? {
+        // Names in expressions, parameters and patterns (also inside "{...}" in strings, which isn't in the tokens)
+        for node in a.nodes().all {
+            let name = match node {
+                ExprNode(e) -> match e {
+                    Variable(n, _, _) -> n
+                    Get(_, n, _, _, _) -> n
+                    _ -> null
+                }
+                ParamNode(param) -> param.name
+                PatternNode(pattern) -> match pattern {
+                    NamePattern(n, _, _) -> n
+                    _ -> null
+                }
+                VariantNode(v) -> v.name
+                _ -> null
+            }
+            if name == null {
+                continue
+            }
+            let at = node.pos()
+            if at.line == p.line && p.col >= at.col && p.col <= at.col + utf16Length(name ?? "") {
+                return node
+            }
+        }
+        let i = tokenAt(a, p)
+        if i == null {
+            return null
+        }
+        let tokens = a.tokens ?? []
+        let index = i ?? 0
+        let token = tokens[index]
+        let before = if index > 0 { tokens[index - 1] } else { null }
+        // A declaration's name comes after its keyword (or after the receiver of an extension: fn String.shout)
+        var j = index - 1
+        while j >= 0 && tokens[j].pos.line == token.pos.line {
+            let t = tokens[j]
+            if [LET, VAR, FN, CLASS, INTERFACE, DATA, ENUM, FOR].contains(t.type) {
+                let found = a.nodes().byPos["{t.pos.line}:{t.pos.col}"] ?? []
+                return found.find({ n -> n is StmtNode })
+            }
+            if t.type == IDENTIFIER && before != null && j < index - 1 && before.type != DOT {
+                return null
+            }
+            j -= 1
+        }
+        return null
+    }
+
+    // The call whose callee [node] is, if it is one
+    fn callOf(a: Analysis, node: Node): CallNode? = match node {
+        ExprNode(e) -> a.nodes().callees[e.id()]
+        _ -> null
+    }
+
+    fn hoverText(a: Analysis, node: Node): String? {
+        let c = a.checker
+        if c == null {
+            return null
+        }
+        let call = callOf(a, node)
+        if call != null {
+            let sig = c.callSigs[call.id]
+            if sig == null {
+                return null
+            }
+            let name = match node {
+                ExprNode(e) -> match e {
+                    Variable(n, _, _) -> n
+                    Get(_, n, _, _, _) -> n
+                    _ -> sig.name
+                }
+                _ -> sig.name
+            }
+            return signature(name, sig, sig.kind == KindConstructor)
+        }
+        return match node {
+            ExprNode(e) -> match e {
+                Variable(n, _, varId) -> typed(n, c.exprTypes[varId])
+                Get(_, n, _, _, getId) -> typed(n, c.exprTypes[getId])
+                _ -> null
+            }
+            ParamNode(param) -> typed(param.name, c.paramTypes[param.pos])
+            PatternNode(pattern) -> match pattern {
+                NamePattern(n, _, patternId) -> typed(n, c.patternTypes[patternId])
+                _ -> null
+            }
+            StmtNode(s) -> match s {
+                LetStmt(d) -> {
+                    let t = c.letTypes[d.id]
+                    if t == null { null } else { "{if d.mutable { "var" } else { "let" }} {d.name}: {show(t)}" }
+                }
+                FnDecl(f) -> {
+                    let sig = c.fnSigs[f.id]
+                    if sig == null { null } else { signature(f.name, sig) }
+                }
+                ClassDecl(k) -> (if k.isInterface { "interface " } else { "class " }) + k.name
+                DataDecl(d) -> "data {d.name}(" + d.fields.map({ f ->
+                    let t = f.type
+                    "{f.name}: {if t != null { showRef(t) } else { "?" }}"
+                }).joinToString(", ") + ")"
+                EnumDecl(e) -> "enum {e.name} \{ {e.variants.map({ v -> v.name }).joinToString(", ")} \}"
+                _ -> null
+            }
+            VariantNode(v) -> v.name
+        }
+    }
+
+    fn typed(name: String, t: Type?): String? = if t == null { null } else { "{name}: {show(t)}" }
+
+    fn hover(params: Json): Json {
+        let a = current(uriOfParams(params))
+        if a == null || a.checker == null {
+            return JsonNull
+        }
+        let node = nodeAt(a, where(params))
+        if node == null {
+            return JsonNull
+        }
+        let text = hoverText(a, node)
+        if text == null {
+            return JsonNull
+        }
+        let docs = hoverDocs(a, node)
+        let value = "```zyn\n{text}\n```" + if docs != null { "\n\n{docs}" } else { "" }
+        return jobj(["contents": jobj(["kind": jstr("markdown"), "value": jstr(value)])])
+    }
+
+    // What a name is for: the `//` comment lines right above its declaration (in Zyn files and the prelude), or a
+    // built-in's description
+    fn hoverDocs(a: Analysis, node: Node): String? {
+        let c = a.checker
+        if c == null {
+            return null
+        }
+        let call = callOf(a, node)
+        // Declared in Zyn code: its comment
+        let decl = match node {
+            StmtNode(s) -> match s {
+                FnDecl(_) -> s.pos()
+                LetStmt(_) -> s.pos()
+                ClassDecl(_) -> s.pos()
+                DataDecl(_) -> s.pos()
+                EnumDecl(_) -> s.pos()
+                _ -> c.definitions[node.pos()]
+            }
+            VariantNode(v) -> v.pos
+            _ -> c.definitions[node.pos()]
+        }
+        if decl != null {
+            let source = if decl.file.isEmpty() || decl.file == a.file {
+                a.text
+            } else if decl.file == PRELUDE_FILE {
+                PRELUDE
+            } else {
+                a.loader.loadedSources[decl.file]
+            }
+            let comment = commentAbove(source, decl.line)
+            if comment != null {
+                return comment
+            }
+        }
+        if call != null {
+            let sig = c.callSigs[call.id]
+            if sig == null {
+                return null
+            }
+            let receiver = sig.receiver
+            let receiverName = if receiver != null { simpleName(receiver) } else { null }
+            let doc = STDLIB_DOCS[if receiverName != null { "{receiverName}.{sig.name}" } else { sig.name }]
+            return if doc != null { plainLinks(doc) } else { null }
+        }
+        // A built-in property: text.length
+        match node {
+            ExprNode(e) -> match e {
+                Get(obj, name, _, _, _) -> {
+                    let t = c.exprTypes[obj.id()]
+                    let owner = if t != null { simpleName(nonNull(t)) } else { null }
+                    if owner == null {
+                        return null
+                    }
+                    let base = match owner ?? "" {
+                        "MutableList" -> "List"
+                        "MutableMap" -> "Map"
+                        other -> other
+                    }
+                    let doc = STDLIB_PROPERTY_DOCS["{base}.{name}"]
+                    return if doc != null { plainLinks(doc) } else { null }
+                }
+                _ -> {}
+            }
+            _ -> {}
+        }
+        return null
+    }
+
+    // Where [target] is, as an LSP location (null in the prelude, which editors can't open)
+    fn targetUri(a: Analysis, target: Pos): String? {
+        if target.file == a.file || target.file.isEmpty() {
+            return a.uri
+        }
+        if target.file == PRELUDE_FILE || a.baseDir.isEmpty() {
+            return null
+        }
+        return uriOf(a.baseDir + "/" + target.file)
+    }
+
+    fn definition(params: Json): Json {
+        let a = current(uriOfParams(params))
+        if a == null || a.checker == null {
+            return JsonNull
+        }
+        let node = nodeAt(a, where(params))
+        if node == null {
+            return JsonNull
+        }
+        let c = a.checker
+        let target = if c != null { c.definitions[node.pos()] } else { null }
+        if target == null {
+            return JsonNull
+        }
+        let uri = targetUri(a, target)
+        if uri == null {
+            return JsonNull
+        }
+        let line = target.line - 1
+        let col = target.col - 1
+        return jobj(["uri": jstr(uri ?? ""), "range": range(line, col, line, col)])
+    }
+
+    // ---- The symbol index ----
+
+    // The index of a whole project: every source file is checked (open documents as they are in the editor), and
+    // their indexes merged. Kept until a document changes or is saved. Files outside projects: just the open ones
+    fn projectIndex(uri: String): SymbolIndex {
+        let project = projectOf(fileOf(uri))?.project
+        let key = project?.dir ?? ""
+        let known = projectIndexes[key]
+        if known != null {
+            return known
+        }
+        let index = SymbolIndex()
+        let programs = mutableMapOf<String, List<Stmt>>()
+        for u, _ in docs {
+            let f = fileOf(u)
+            if f == null || nameOf(f ?? "") == BUILD_FILE || (findProjectDir(f ?? "") ?? "") != key {
+                continue
+            }
+            let a = current(u)
+            if a != null {
+                index.addAll(a.index())
+                programs[u] = a.program ?? []
+            }
+        }
+        if project != null {
+            for f in project.sourceFiles() {
+                let u = uriOf(f)
+                if docs.containsKey(u) {
+                    continue
+                }
+                let a = analyzeDocument(u, readFile(f).getOrElse(""), docs, null)
+                index.addAll(a.index())
+                programs[u] = a.program ?? []
+            }
+        }
+        projectIndexes[key] = index
+        projectPrograms[key] = programs
+        return index
+    }
+
+    // The declaration of the name at the cursor
+    fn symbolAt(uri: String, p: Pos): SymbolKey? = current(uri)?.index()?.keyAt(uri, p.line, p.col)
+
+    fn location(o: Occurrence): Json = jobj([
+        "uri": jstr(o.uri),
+        "range": range(o.line - 1, o.col - 1, o.line - 1, o.col - 1 + utf16Length(o.name)),
+    ])
+
+    // The other places in this file where the name at the cursor is written
+    fn highlights(params: Json): Json {
+        let uri = uriOfParams(params)
+        let key = symbolAt(uri, where(params))
+        if key == null {
+            return JsonNull
+        }
+        let a = current(uri)
+        let found = (a?.index()?.of(key) ?? []).filter({ o -> o.uri == uri }).sortedBy({ o -> o.col }).sortedBy({ o -> o.line })
+        return jarray(found.map({ o -> jobj([
+            "range": range(o.line - 1, o.col - 1, o.line - 1, o.col - 1 + utf16Length(o.name)),
+            "kind": jint(if o.isDeclaration { 3 } else { 2 }),
+        ]) }))
+    }
+
+    fn references(params: Json): Json {
+        let uri = uriOfParams(params)
+        let key = symbolAt(uri, where(params))
+        if key == null {
+            return jarray([])
+        }
+        let withDeclaration = params.get("context")?.get("includeDeclaration")?.bool() != false
+        let found = projectIndex(uri).of(key).filter({ o -> withDeclaration || !o.isDeclaration })
+            .sortedBy({ o -> o.col }).sortedBy({ o -> o.line }).sortedBy({ o -> o.uri })
+        return jarray(found.map({ o -> location(o) }))
+    }
+
+    // ---- The outline ----
+
+    fn symbols(params: Json): Json {
+        let uri = uriOfParams(params)
+        let now = current(uri)
+        let found = if now != null && now.program != null { now } else { lastGood[uri] }
+        if found == null {
+            return jarray([])
+        }
+        return jarray(programSymbols(uri, found.program ?? []))
+    }
+
+    // A file's declarations, as LSP SymbolInformation: top-level ones, and the members of its types
+    fn programSymbols(uri: String, program: List<Stmt>): List<Json> {
+        let result = mutableListOf<Json>()
+        let symbol = { name: String, kind: Int, p: Pos, container: String? ->
+            let line = p.line - 1
+            let col = p.col - 1
+            result.add(jobj(["name": jstr(name), "kind": jint(kind), "containerName": jstrOrNull(container),
+                "location": jobj(["uri": jstr(uri), "range": range(line, col, line, col + utf16Length(name))])]))
+        }
+        for s in program {
+            match s {
+                FnDecl(f) -> symbol(f.name, 12, f.pos, null)
+                LetStmt(d) -> symbol(d.name, if d.mutable { 13 } else { 14 }, d.pos, null)
+                DataDecl(d) -> symbol(d.name, 23, d.pos, null)
+                EnumDecl(e) -> {
+                    symbol(e.name, 10, e.pos, null)
+                    for v in e.variants {
+                        symbol(v.name, 22, v.pos, e.name)
+                    }
+                }
+                ClassDecl(k) -> {
+                    symbol(k.name, if k.isInterface { 11 } else { 5 }, k.pos, null)
+                    for cp in k.params {
+                        if cp.property {
+                            symbol(cp.param.name, 7, cp.param.pos, k.name)
+                        }
+                    }
+                    for m in k.members {
+                        match m {
+                            FnDecl(f) -> symbol(f.name, 6, f.pos, k.name)
+                            LetStmt(d) -> symbol(d.name, 7, d.pos, k.name)
+                            _ -> {}
+                        }
+                    }
+                }
+                TestDecl(name, _, at, _) -> symbol("test \"{name}\"", 24, at, null)
+                _ -> {}
+            }
+        }
+        return result
+    }
+
+    // What's in [uri]: the open document, or what's saved
+    fn textOf(uri: String): String? {
+        let opened = docs[uri]
+        if opened != null {
+            return opened
+        }
+        let f = fileOf(uri)
+        if f == null || !fileExists(f ?? "") || isDirectory(f ?? "") {
+            return null
+        }
+        return readFile(f ?? "").getOrNull()
+    }
+
+    // ---- Project symbols ----
+
+    // The project's declarations whose name matches the query (its letters in order, ignoring case)
+    fn workspaceSymbols(params: Json): Json {
+        let query = (params.get("query")?.text() ?? "").lowercase().toList()
+        let matches = { name: String ->
+            var i = 0
+            for ch in name.lowercase() {
+                if i < query.size && ch == query[i] {
+                    i += 1
+                }
+            }
+            i == query.size
+        }
+        let uris = mutableListOf<String>()
+        for u, _ in docs {
+            if !uris.contains(u) {
+                uris.add(u)
+            }
+        }
+        for _, state in projects {
+            let project = state.project
+            if project != null {
+                for f in project.sourceFiles() {
+                    let u = uriOf(f)
+                    if !uris.contains(u) {
+                        uris.add(u)
+                    }
+                }
+            }
+        }
+        let out = mutableListOf<Json>()
+        for u in uris {
+            let f = fileOf(u)
+            if f != null && nameOf(f ?? "") == BUILD_FILE {
+                continue
+            }
+            var program: List<Stmt>? = null
+            if docs.containsKey(u) {
+                program = current(u)?.program
+            } else {
+                let text = textOf(u)
+                if text != null {
+                    program = analyzeDocument(u, text ?? "", docs, null).program
+                }
+            }
+            if program == null {
+                continue
+            }
+            for symbol in programSymbols(u, program ?? []) {
+                if matches(symbol.get("name")?.text() ?? "") {
+                    out.add(symbol)
+                }
+            }
+        }
+        return jarray(out.sortedBy({ symbol -> utf16Length(symbol.get("name")?.text() ?? "") }).take(200))
+    }
+
+    // ---- Call hierarchy ----
+
+    // A function or method, for the call hierarchy: [key] is its declaration
+    fn callItem(key: SymbolKey, kind: Int, name: String): Json {
+        let r = range(key.line - 1, key.col - 1, key.line - 1, key.col - 1 + utf16Length(name))
+        return jobj([
+            "name": jstr(name), "kind": jint(kind), "uri": jstr(key.uri), "range": r, "selectionRange": r,
+            "data": jobj(["uri": jstr(key.uri), "line": jint(key.line), "col": jint(key.col), "name": jstr(key.name)]),
+        ])
+    }
+
+    // The function at the cursor, as the starting point of a call hierarchy
+    fn prepareCallHierarchy(params: Json): Json {
+        let uri = uriOfParams(params)
+        let key = symbolAt(uri, where(params))
+        if key == null {
+            return JsonNull
+        }
+        let k = key ?? SymbolKey("", 0, 0, "")
+        let ownKinds = current(uri)?.index()?.kinds
+        let kind = projectIndex(uri).kinds[k] ?? (if ownKinds != null { ownKinds[k] } else { null })
+        if kind == null || (kind.type != "function" && kind.type != "method") {
+            return JsonNull
+        }
+        return jarray([callItem(k, if kind.type == "method" { 6 } else { 12 }, k.name)])
+    }
+
+    fn keyOf(item: Json?): SymbolKey {
+        let d = item?.get("data")
+        return SymbolKey(d?.get("uri")?.text() ?? "", d?.get("line")?.int() ?? 0, d?.get("col")?.int() ?? 0, d?.get("name")?.text() ?? "")
+    }
+
+    // The places that call the function, grouped by the function they're in
+    fn incomingCalls(params: Json): Json {
+        let key = keyOf(params.get("item"))
+        let index = projectIndex(key.uri)
+        let programs = projectPrograms[projectOf(fileOf(key.uri))?.project?.dir ?? ""] ?? mutableMapOf<String, List<Stmt>>()
+        // Uses, not counting import lines (import tools.{helper} doesn't call it)
+        let lineTexts = mutableMapOf<String, List<String>>()
+        let linesOf = { u: String ->
+            let known = lineTexts[u]
+            if known != null {
+                known
+            } else {
+                let lines = (textOf(u) ?? "").lines()
+                lineTexts[u] = lines
+                lines
+            }
+        }
+        let uses = index.of(key).filter({ o ->
+            let lines = linesOf(o.uri)
+            !o.isDeclaration && !(o.line - 1 >= 0 && o.line - 1 < lines.size && trimStart(lines[o.line - 1]).startsWith("import "))
+        })
+        let result = mutableListOf<Json>()
+        for u, list in uses.groupBy({ o -> o.uri }) {
+            let program = programs[u] ?? current(u)?.program
+            let text = textOf(u)
+            if program == null || text == null {
+                continue
+            }
+            let lines = (text ?? "").lines()
+            let spans = fnSpans(program ?? [], text ?? "")
+            // The innermost function holding each use (-1: the top level of the file)
+            let groups = list.groupBy({ o ->
+                var best = -1
+                for i in 0..<spans.size {
+                    let s = spans[i]
+                    if s.holds(o.line, o.col) && (best < 0 || s.start.line * 10000 + s.start.col > spans[best].start.line * 10000 + spans[best].start.col) {
+                        best = i
+                    }
+                }
+                best
+            })
+            for which, calls in groups {
+                var from = JsonNull
+                if which >= 0 {
+                    let span = spans[which]
+                    let lineText = lines[span.start.line - 1]
+                    let found = indexFrom(lineText, span.decl.name, charIndex(lineText, span.start.col - 1))
+                    let nameAt = if found < 0 { span.start.col - 1 } else { utf16Length(lineText.substring(0, found)) }
+                    from = callItem(SymbolKey(u, span.start.line, nameAt + 1, span.decl.name), 12, span.decl.name)
+                } else {
+                    // Code at the top level of a file
+                    let file = u.split("/").last()
+                    from = callItem(SymbolKey(u, 1, 1, file), 1, file)
+                }
+                result.add(jobj(["from": from, "fromRanges": jarray(calls.map({ o -> location(o).get("range") ?? JsonNull }))]))
+            }
+        }
+        return jarray(result)
+    }
+
+    // The functions this one calls, with where
+    fn outgoingCalls(params: Json): Json {
+        let key = keyOf(params.get("item"))
+        var a = current(key.uri)
+        if a == null {
+            let text = textOf(key.uri)
+            if text == null {
+                return jarray([])
+            }
+            a = analyzeDocument(key.uri, text ?? "", docs, null)
+        }
+        let analysis = a ?? panic("unreachable")
+        let span = fnSpans(analysis.program ?? [], analysis.text).find({ s -> s.decl.name == key.name && s.start.line == key.line })
+        if span == null {
+            return jarray([])
+        }
+        let index = projectIndex(key.uri)
+        let own = analysis.index()
+        let targets = mutableListOf<SymbolKey>()
+        let byTarget = mutableMapOf<SymbolKey, MutableList<Json>>()
+        let callees = SourceIndex([FnDecl(span.decl)]).all
+        let calls = SourceIndex([FnDecl(span.decl)]).callees
+        for node in callees {
+            var name = ""
+            var at = Pos(0, 0, "")
+            match node {
+                ExprNode(e) -> match e {
+                    Variable(n, p, i) -> if calls.containsKey(i) {
+                        name = n
+                        at = p
+                    }
+                    Get(_, n, p, _, i) -> if calls.containsKey(i) {
+                        name = n
+                        at = p
+                    }
+                    _ -> {}
+                }
+                _ -> {}
+            }
+            if at.line == 0 {
+                continue
+            }
+            let target = own.keyAt(key.uri, at.line, at.col)
+            if target == null {
+                continue
+            }
+            let t = target ?? key
+            let kind = index.kinds[t] ?? own.kinds[t]
+            if kind == null || (kind.type != "function" && kind.type != "method") {
+                continue
+            }
+            let ranges = byTarget[t] ?? mutableListOf<Json>()
+            if !byTarget.containsKey(t) {
+                targets.add(t)
+                byTarget[t] = ranges
+            }
+            ranges.add(range(at.line - 1, at.col - 1, at.line - 1, at.col - 1 + utf16Length(name)))
+        }
+        return jarray(targets.map({ target ->
+            let decl = (index.of(target) + own.of(target)).find({ o -> o.isDeclaration })
+            let k = if decl != null { SymbolKey(decl.uri, decl.line, decl.col, decl.name) } else { target }
+            jobj(["to": callItem(k, if index.kinds[target]?.type == "method" { 6 } else { 12 }, k.name), "fromRanges": jarray(byTarget[target] ?? [])])
+        }))
+    }
+
+    // ---- Code lenses: Run, Run test, N references ----
+
+    fn codeLenses(params: Json): Json {
+        let uri = uriOfParams(params)
+        let f = fileOf(uri)
+        if f != null && nameOf(f ?? "") == BUILD_FILE {
+            return jarray([])
+        }
+        let a = current(uri)
+        if a == null || a.program == null {
+            return jarray([])
+        }
+        let program = a.program ?? []
+        let lenses = mutableListOf<Json>()
+        let lens = { line: Int, title: String, command: String, args: List<Json> ->
+            lenses.add(jobj([
+                "range": range(line - 1, 0, line - 1, 0),
+                "command": jobj(["title": jstr(title), "command": jstr(command), "arguments": jarray(args)]),
+            ]))
+        }
+        if referencesLens {
+            // "N references" above the file's functions, methods and types, counting uses in the whole project.
+            // Clicking runs zyn.showReferences (uri, line, character), which the VS Code extension turns into its
+            // references view
+            let own = a.index()
+            let declarations = mutableListOf<SymbolKey>()
+            for k, kind in own.kinds {
+                if k.uri == uri && LENS_KINDS.contains(kind.type) && k.name != "main" {
+                    declarations.add(k)
+                }
+            }
+            if declarations.isNotEmpty() {
+                let project = projectIndex(uri)
+                for k in declarations.sortedBy({ k -> k.col }).sortedBy({ k -> k.line }) {
+                    let declaration = own.of(k).find({ o -> o.isDeclaration && o.uri == uri })
+                    if declaration == null {
+                        continue
+                    }
+                    let uses = project.of(k).count({ o -> !o.isDeclaration })
+                    let title = if uses == 0 { "no references" } else if uses == 1 { "1 reference" } else { "{uses} references" }
+                    lens(declaration.line, title, "zyn.showReferences", [jstr(uri), jint(declaration.line - 1), jint(declaration.col - 1)])
+                }
+            }
+        }
+        if !runCommands {
+            return jarray(lenses)
+        }
+        // A program: above main, or above the first line of a script's code
+        let main = program.find({ s -> match s {
+            FnDecl(d) -> d.name == "main" && d.receiver == null
+            _ -> false
+        } })
+        let script = program.find({ s -> match s {
+            FnDecl(_) -> false
+            LetStmt(_) -> false
+            DataDecl(_) -> false
+            EnumDecl(_) -> false
+            ClassDecl(_) -> false
+            ImportStmt(_, _, _, _) -> false
+            TestDecl(_, _, _, _) -> false
+            _ -> true
+        } })
+        let runAt = if main != null { main } else if script != null { program.find({ s -> !(s is ImportStmt) }) } else { null }
+        if runAt != null {
+            lens(runAt.pos().line, "▶ Run", "zyn.run", [jstr(uri)])
+        }
+        let tests = mutableListOf<Stmt>()
+        for s in program {
+            if s is TestDecl {
+                tests.add(s)
+            }
+        }
+        if tests.size > 1 {
+            lens(tests.first().pos().line, "▶ Run all tests", "zyn.runTests", [jstr(uri)])
+        }
+        for t in tests {
+            match t {
+                TestDecl(name, _, at, _) -> lens(at.line, "▶ Run test", "zyn.runTest", [jstr(uri), jstr(name)])
+                _ -> {}
+            }
+        }
+        return jarray(lenses)
+    }
+
+    // ---- Signature help ----
+
+    // The parameters of the call the cursor is in, with the one being typed marked
+    fn signatureHelp(params: Json): Json {
+        let uri = uriOfParams(params)
+        let p = where(params)
+        let text = docs[uri]
+        if text == null {
+            return JsonNull
+        }
+        let lines = (text ?? "").lines()
+        if p.line - 1 >= lines.size {
+            return JsonNull
+        }
+        let marked = lines.mapIndexed({ i, l ->
+            if i == p.line - 1 {
+                let at = charIndex(l, p.col - 1)
+                l.substring(0, at) + COMPLETION_MARKER + l.substring(at)
+            } else {
+                l
+            }
+        }).joinToString("\n")
+        let m = analyzeDocument(uri, marked, docs, COMPLETION_MARKER)
+        let c = m.checker
+        if c == null {
+            return JsonNull
+        }
+        var markerId = -1
+        for node in m.nodes().all {
+            if markerId >= 0 {
+                break
+            }
+            match node {
+                ExprNode(e) -> match e {
+                    Variable(name, _, i) -> if name.contains(COMPLETION_MARKER) {
+                        markerId = i
+                    }
+                    Get(_, name, _, _, i) -> if name.contains(COMPLETION_MARKER) {
+                        markerId = i
+                    }
+                    _ -> {}
+                }
+                _ -> {}
+            }
+        }
+        if markerId < 0 {
+            return JsonNull
+        }
+        let holds = { e: Expr -> SourceIndex([ExprStmt(e, e.pos(), 0)]).all.any({ n -> match n {
+            ExprNode(inner) -> inner.id() == markerId
+            _ -> false
+        } }) }
+        // The innermost call with the cursor in one of its arguments
+        var call: CallNode? = null
+        var argIndex = -1
+        var named: String? = null
+        for _, candidate in m.nodes().callees {
+            if candidate.pos.line > p.line || (candidate.pos.line == p.line && candidate.pos.col > p.col) {
+                continue
+            }
+            var index = -1
+            var name: String? = null
+            var i = 0
+            while index < 0 && i < candidate.args.size {
+                if holds(candidate.args[i]) {
+                    index = i
+                }
+                i += 1
+            }
+            if index < 0 {
+                let n = candidate.named.find({ a -> holds(a.value) })
+                if n == null {
+                    continue
+                }
+                name = n.name
+            }
+            let best = call
+            if best == null || candidate.pos.line > best.pos.line || (candidate.pos.line == best.pos.line && candidate.pos.col > best.pos.col) {
+                call = candidate
+                argIndex = index
+                named = name
+            }
+        }
+        let found = call
+        if found == null {
+            return JsonNull
+        }
+        let chosen = c.callSigs[found.id]
+        let fallback = if chosen != null { [chosen] } else { [] }
+        var candidates: List<Sig> = fallback
+        match found.callee {
+            Variable(name, _, _) -> {
+                let scope = c.probedScope
+                let sym = if scope != null { scope[name] } else { null }
+                if sym != null {
+                    match sym {
+                        FnSym(f) -> {
+                            let sig = c.fnSigs[f.decl.id]
+                            candidates = if sig != null { [sig] } else { [] }
+                        }
+                        ConstructorSym(sig, _, _, _) -> candidates = [sig]
+                        BuiltinSym(sigs) -> candidates = sigs
+                        _ -> {}
+                    }
+                }
+            }
+            Get(obj, name, _, _, _) -> {
+                let t = c.exprTypes[obj.id()]
+                if t != null {
+                    let member = c.memberDetails(t).find({ mem -> mem.name == name })
+                    if member != null {
+                        candidates = member.sigs
+                    }
+                }
+            }
+            _ -> {}
+        }
+        let name = match found.callee {
+            Variable(n, _, _) -> n
+            Get(_, n, _, _, _) -> n
+            _ -> ""
+        }
+        if candidates.isEmpty() {
+            return JsonNull
+        }
+        let labels = candidates.map({ sig -> signature(name, sig, sig.kind == KindConstructor) })
+        let paramTexts = candidates.map({ sig -> sig.params.map({ sp -> (if sp.vararg { "vararg " } else { "" }) + "{sp.name}: {show(sp.type)}" }) })
+        var active = if chosen != null { candidates.indexOf(chosen ?? candidates[0]) } else { -1 }
+        if active < 0 {
+            active = 0
+            var i = paramTexts.size - 1
+            while i >= 0 {
+                if paramTexts[i].size > argIndex {
+                    active = i
+                }
+                i -= 1
+            }
+        }
+        let wanted = named
+        let activeParam = if wanted != null {
+            if active < candidates.size { candidates[active].params.map({ sp -> sp.name }).indexOf(wanted ?? "") } else { 0 }
+        } else {
+            argIndex
+        }
+        let signatures = mutableListOf<Json>()
+        for i in 0..<labels.size {
+            let label = labels[i]
+            var from = label.indexOf("(") + 1
+            let ps = mutableListOf<Json>()
+            for pt in paramTexts[i] {
+                let at = indexFrom(label, pt, from)
+                let start = if at >= 0 { at } else { from }
+                from = start + pt.length
+                ps.add(jobj(["label": jarray([jint(start), jint(start + pt.length)])]))
+            }
+            signatures.add(jobj(["label": jstr(label), "parameters": jarray(ps)]))
+        }
+        return jobj(["signatures": jarray(signatures), "activeSignature": jint(active), "activeParameter": jint(activeParam)])
+    }
+}
+
+// The requests and notifications the server knows
+let KNOWN_METHODS = ["initialize", "shutdown", "exit", "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
+    "textDocument/didSave", "workspace/didChangeConfiguration", "textDocument/hover", "textDocument/definition",
+    "textDocument/documentSymbol", "textDocument/documentHighlight", "textDocument/references", "workspace/executeCommand",
+    "textDocument/signatureHelp", "textDocument/inlayHint", "textDocument/codeLens", "textDocument/semanticTokens/full",
+    "textDocument/foldingRange", "textDocument/formatting", "textDocument/selectionRange", "workspace/symbol",
+    "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls"]
+
+// What completion and signature help put at the cursor, to find what's visible there
+let COMPLETION_MARKER = "zynCompletionMarker"
+
+// Declarations that get an "N references" lens: functions, methods and types (not main, variables or fields)
+let LENS_KINDS = ["function", "method", "class", "interface", "struct", "enum"]
+
+// The index of the character at UTF-16 column [col] (from 0) of [line]
+fn charIndex(line: String, col: Int): Int {
+    var units = 0
+    var i = 0
+    for c in line {
+        if units >= col {
+            return i
+        }
+        units += if c.code >= 65536 { 2 } else { 1 }
+        i += 1
+    }
+    return i
+}
+
+// Where [text] appears in [s] at or after index [from], or -1
+fn indexFrom(s: String, text: String, from: Int): Int {
+    if from > s.length {
+        return -1
+    }
+    let i = s.substring(from).indexOf(text)
+    return if i < 0 { -1 } else { i + from }
+}
+
+fn trimStart(s: String): String {
+    let chars = s.toList()
+    var i = 0
+    while i < chars.size && chars[i].isWhitespace() {
+        i += 1
+    }
+    return s.substring(i)
+}

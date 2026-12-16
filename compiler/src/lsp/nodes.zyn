@@ -1,0 +1,215 @@
+// The name-bearing parts of a program, found by position, as the Kotlin LanguageServer's SourceIndex finds them:
+// what the language server looks at under the cursor.
+
+import syntax.token.{Pos}
+import syntax.ast.{Param, Stmt, Expr, CallNode, Pattern, EnumVariantDecl, Block, TemplatePart, pos, id}
+
+// One part of a program that has a name
+enum Node {
+    ParamNode(param: Param)
+    StmtNode(stmt: Stmt)
+    VariantNode(variant: EnumVariantDecl)
+    ExprNode(expr: Expr)
+    PatternNode(pattern: Pattern)
+}
+
+fn Node.pos(): Pos = match this {
+    ParamNode(p) -> p.pos
+    StmtNode(s) -> s.pos()
+    VariantNode(v) -> v.pos
+    ExprNode(e) -> e.pos()
+    PatternNode(p) -> p.pos()
+}
+
+// Every name-bearing node of a program: [byPos] by "line:col", [all] in the order they're written, and [callees]
+// (a call's callee, by the callee's id -> the call)
+class SourceIndex(program: List<Stmt>) {
+    let byPos = mutableMapOf<String, MutableList<Node>>()
+    let callees = mutableMapOf<Int, CallNode>()
+    let all = mutableListOf<Node>()
+
+    init {
+        for s in program {
+            stmt(s)
+        }
+    }
+
+    fn add(node: Node, at: Pos) {
+        let key = "{at.line}:{at.col}"
+        let list = byPos[key] ?? mutableListOf<Node>()
+        list.add(node)
+        byPos[key] = list
+        all.add(node)
+    }
+
+    fn block(b: Block) {
+        for s in b.statements {
+            stmt(s)
+        }
+    }
+
+    fn params(ps: List<Param>) {
+        for p in ps {
+            add(ParamNode(p), p.pos)
+            let d = p.default
+            if d != null {
+                expr(d)
+            }
+        }
+    }
+
+    fn stmt(s: Stmt) {
+        match s {
+            ExprStmt(e, _, _) -> expr(e)
+            LetStmt(d) -> {
+                add(StmtNode(s), d.pos)
+                expr(d.value)
+            }
+            AssignStmt(target, _, value, _, _) -> {
+                expr(target)
+                expr(value)
+            }
+            ReturnStmt(value, _, _) -> if value != null {
+                expr(value)
+            }
+            WhileStmt(condition, body, _, _) -> {
+                expr(condition)
+                block(body)
+            }
+            ForStmt(_, iterable, body, at, _) -> {
+                add(StmtNode(s), at)
+                expr(iterable)
+                block(body)
+            }
+            FnDecl(d) -> {
+                add(StmtNode(s), d.pos)
+                params(d.params)
+                block(d.body)
+            }
+            ClassDecl(d) -> {
+                add(StmtNode(s), d.pos)
+                params(d.params.map({ p -> p.param }))
+                for r in d.supers {
+                    for a in r.args ?? [] {
+                        expr(a)
+                    }
+                    for n in r.named {
+                        expr(n.value)
+                    }
+                }
+                for m in d.members {
+                    stmt(m)
+                }
+            }
+            DataDecl(d) -> {
+                add(StmtNode(s), d.pos)
+                params(d.fields)
+            }
+            EnumDecl(d) -> {
+                add(StmtNode(s), d.pos)
+                for v in d.variants {
+                    add(VariantNode(v), v.pos)
+                    let fields = v.fields
+                    if fields != null {
+                        params(fields)
+                    }
+                }
+            }
+            TestDecl(_, body, _, _) -> block(body)
+            InitBlock(body, _, _) -> block(body)
+            _ -> {}
+        }
+    }
+
+    fn pattern(p: Pattern) {
+        match p {
+            NamePattern(_, at, _) -> add(PatternNode(p), at)
+            ConstructorPattern(_, args, _, _) -> for a in args ?? [] {
+                pattern(a)
+            }
+            _ -> {}
+        }
+    }
+
+    fn expr(e: Expr) {
+        match e {
+            Variable(_, at, _) -> add(ExprNode(e), at)
+            Get(obj, _, at, _, _) -> {
+                add(ExprNode(e), at)
+                expr(obj)
+            }
+            Call(c) -> {
+                callees[c.callee.id()] = c
+                expr(c.callee)
+                for a in c.args {
+                    expr(a)
+                }
+                for n in c.named {
+                    expr(n.value)
+                }
+            }
+            Unary(_, operand, _, _) -> expr(operand)
+            Binary(left, _, right, _, _) -> {
+                expr(left)
+                expr(right)
+            }
+            StringTemplate(parts, _, _) -> for part in parts {
+                match part {
+                    ExprChunk(inner) -> expr(inner)
+                    _ -> {}
+                }
+            }
+            Index(obj, index, _, _) -> {
+                expr(obj)
+                expr(index)
+            }
+            RangeExpr(start, end, _, _, _) -> {
+                expr(start)
+                expr(end)
+            }
+            IfExpr(condition, thenBlock, elseBlock, _, _) -> {
+                expr(condition)
+                block(thenBlock)
+                if elseBlock != null {
+                    block(elseBlock)
+                }
+            }
+            ListLit(items, _, _) -> for item in items {
+                expr(item)
+            }
+            MapLit(entries, _, _) -> for entry in entries {
+                expr(entry.key)
+                expr(entry.value)
+            }
+            Lambda(ps, body, _, _) -> {
+                if ps != null {
+                    params(ps)
+                }
+                block(body)
+            }
+            MatchExpr(subject, arms, _, _) -> {
+                if subject != null {
+                    expr(subject)
+                }
+                for arm in arms {
+                    let p = arm.pattern
+                    if p != null {
+                        pattern(p)
+                    }
+                    let condition = arm.condition
+                    if condition != null {
+                        expr(condition)
+                    }
+                    let guard = arm.guard
+                    if guard != null {
+                        expr(guard)
+                    }
+                    block(arm.body)
+                }
+            }
+            TryExpr(value, _, _) -> expr(value)
+            IsExpr(value, _, _, _) -> expr(value)
+            _ -> {}
+        }
+    }
+}
