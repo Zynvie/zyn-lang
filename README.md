@@ -146,7 +146,9 @@ too, and `--update` writes new `.expected` files after a change on purpose):
 compiler/build/zyn-compiler run tests/run.zyn --native
 ```
 
-New tests of how programs behave go there.
+New tests of how programs behave go there. So do tests of the REPL, the formatter and the language server: a
+`.command` file gives the command to run, and for the language server a `.messages` file has what the editor
+sends. `tests/run.zyn` explains the files a case can have.
 
 ## Project layout
 
