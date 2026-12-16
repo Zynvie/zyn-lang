@@ -50,6 +50,16 @@ static ZynVal err_list(ZynString* m) {
     return zyn_v_list(l);
 }
 
+/** ["ok", exit code], from __runAttached. */
+static ZynVal exit_code_list(long code) {
+    char number[24];
+    snprintf(number, sizeof number, "%ld", code);
+    ZynList* l = zyn_list_new(2);
+    zyn_list_push(l, zyn_v_str(str("ok")));
+    zyn_list_push(l, zyn_v_str(str(number)));
+    return zyn_v_list(l);
+}
+
 static int compare_names(const void* a, const void* b) {
     ZynString* x = zyn_as_str(*(const ZynVal*)a);
     ZynString* y = zyn_as_str(*(const ZynVal*)b);
@@ -325,6 +335,38 @@ ZynVal zs_fn___runCommand__v(ZynVal command, int line) {
     return zyn_v_list(l);
 }
 
+ZynVal zs_fn___runAttached__v(ZynVal command, int line) {
+    (void)line;
+    ZynList* items = command.p;
+    if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
+    ZynString* name = zyn_as_str(items->items[0]);
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    for (int64_t i = 0; i < items->len; i++) {
+        if (i > 0) zyn_sb_add_bytes(&sb, " ", 1);
+        add_argument(&sb, zyn_as_str(items->items[i]));
+    }
+    ZynString* commandLine = zyn_sb_done(&sb);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    fflush(stdout);
+    fflush(stderr);
+    if (!CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        DWORD startError = GetLastError();
+        if (startError == ERROR_FILE_NOT_FOUND || startError == ERROR_PATH_NOT_FOUND) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
+        return err_list(message("Can't run '", name->data, "': ", win_reason(startError), NULL));
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return exit_code_list((long)code);
+}
+
 #else
 
 /* ---- POSIX ---- */
@@ -495,6 +537,26 @@ ZynVal zs_fn___runCommand__v(ZynVal command, int line) {
     free(bufs[0].data);
     free(bufs[1].data);
     return zyn_v_list(l);
+}
+
+ZynVal zs_fn___runAttached__v(ZynVal command, int line) {
+    (void)line;
+    ZynList* items = command.p;
+    if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
+    ZynString* name = zyn_as_str(items->items[0]);
+    char** argv = malloc(sizeof(char*) * (size_t)(items->len + 1));
+    for (int64_t i = 0; i < items->len; i++) argv[i] = zyn_as_str(items->items[i])->data;
+    argv[items->len] = NULL;
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid;
+    int started = posix_spawnp(&pid, name->data, NULL, NULL, argv, environ);
+    free(argv);
+    if (started == ENOENT) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
+    if (started != 0) return err_list(message("Can't run '", name->data, "': ", reason(started), NULL));
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return exit_code_list(WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
 }
 
 #endif

@@ -29,6 +29,7 @@ ZynVal zs_fn___listFiles__s(ZynString* path, int line);
 ZynVal zs_fn___makeDirectory__s(ZynString* path, int line);
 ZynVal zs_fn___deleteFile__s(ZynString* path, int line);
 ZynVal zs_fn___runCommand__v(ZynVal command, int line);
+ZynVal zs_fn___runAttached__v(ZynVal command, int line);
 
 int64_t zs_seq_count__(ZynVal seq, int line);
 bool zs_seq_any__(ZynVal seq, int line);
