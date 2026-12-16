@@ -22,7 +22,7 @@ class CasesTest {
         group.listFiles()!!.sortedBy { it.name }.mapNotNull { f ->
             when {
                 f.name.endsWith(".zyn") -> Case("${group.name}/${f.name.removeSuffix(".zyn")}", false)
-                f.isDirectory && (File("${f.path}.expected").exists() || File("${f.path}.test.expected").exists()) -> Case("${group.name}/${f.name}", true)
+                f.isDirectory && !File("${f.path}.command").exists() && (File("${f.path}.expected").exists() || File("${f.path}.test.expected").exists()) -> Case("${group.name}/${f.name}", true)
                 else -> null
             }
         }

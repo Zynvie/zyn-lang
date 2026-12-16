@@ -14,6 +14,16 @@
 //     <name>.args            the program's command-line arguments, one per line
 //     <name>.input           what the program reads (readLine, readInput)
 //
+// A case can also be a command: tests/<group>/<name>.command has zyn-compiler's arguments, one per line (like
+// `repl`, or `fmt` and a file), and it runs in a copy of the folder tests/<group>/<name>/, if there is one. Its
+// <name>.expected says what the command does, and <name>.input is what it reads.
+//
+// For the language server (the `lsp` command), <name>.messages has the messages an editor sends, one JSON per line.
+// They're sent with the protocol's Content-Length headers, and what it answers is compared one JSON per line. $DIR
+// in them stands for the folder the case runs in.
+//
+// A case with a <name>.skip file doesn't run: the file says why.
+//
 // Native executables must end with the same exit code and print the same output, but their errors aren't compared:
 // they only know an error's line, not its column. They collect garbage very often, to test the collector too.
 //
@@ -39,8 +49,13 @@ fn main(args: List<String>) {
     sh("rm -rf {quote(WORK)} && mkdir -p {quote(WORK)}")
     var runs = 0
     var failures = 0
+    var skipped = 0
     for c in cases {
-        for mode in ["run", "test"] {
+        if fileExists("tests/{c.path}.skip") {
+            skipped += 1
+            continue
+        }
+        for mode in if c.kind == COMMAND { ["run"] } else { ["run", "test"] } {
             let expectedFile = "tests/{c.path}" + if mode == "run" { ".expected" } else { ".test.expected" }
             if !fileExists(expectedFile) {
                 continue
@@ -57,7 +72,7 @@ fn main(args: List<String>) {
                 continue
             }
             var problem = compare("{c.path} ({mode})", expected, actual, true)
-            if problem == null && native && expected.exitCode != 65 {
+            if problem == null && native && expected.exitCode != 65 && c.kind != COMMAND {
                 let built = runCase(c, prepare(c), compiler, [mode, "--native"])
                 problem = compare("{c.path} ({mode} --native)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
                     Ran(built.exitCode, withoutCode(built.output, mode), ""), false)
@@ -69,15 +84,20 @@ fn main(args: List<String>) {
         }
     }
     if !update {
-        println("{runs - failures} passed, {failures} failed")
+        println("{runs - failures} passed, {failures} failed" + if skipped > 0 { ", {skipped} skipped" } else { "" })
     }
     if failures > 0 {
         exit(1)
     }
 }
 
-// A test case: its path in tests/ without the extension, like "class/extension-functions"
-data Case(path: String, isFolder: Bool)
+// A test case: its path in tests/ without the extension, like "class/extension-functions", and its kind
+data Case(path: String, kind: Int)
+
+// The kinds of cases: a .zyn file, a folder with main.zyn, a .command
+let FILE = 0
+let FOLDER = 1
+let COMMAND = 2
 
 // How a program ended
 data Ran(exitCode: Int, output: String, errorOutput: String)
@@ -93,9 +113,11 @@ fn findCases(): List<Case> {
         for name in names {
             let path = "tests/{group}/{name}"
             if name.endsWith(".zyn") {
-                cases.add(Case("{group}/{name.substring(0, name.length - 4)}", false))
-            } else if isDirectory(path) && (fileExists("{path}.expected") || fileExists("{path}.test.expected")) {
-                cases.add(Case("{group}/{name}", true))
+                cases.add(Case("{group}/{name.substring(0, name.length - 4)}", FILE))
+            } else if name.endsWith(".command") {
+                cases.add(Case("{group}/{name.substring(0, name.length - 8)}", COMMAND))
+            } else if isDirectory(path) && !fileExists("{path}.command") && (fileExists("{path}.expected") || fileExists("{path}.test.expected")) {
+                cases.add(Case("{group}/{name}", FOLDER))
             }
         }
     }
@@ -103,37 +125,69 @@ fn findCases(): List<Case> {
 }
 
 // The program's file, as the case's folder in WORK has it
-fn entryFile(c: Case): String = if c.isFolder { "main.zyn" } else { "{nameOf(c.path)}.zyn" }
+fn entryFile(c: Case): String = if c.kind == FOLDER { "main.zyn" } else { "{nameOf(c.path)}.zyn" }
 
 // A new folder in WORK with the case's files, so what a program writes doesn't stay. Gives the folder
 fn prepare(c: Case): String {
     let dir = "{WORK}/{c.path}"
     sh("rm -rf {quote(dir)} && mkdir -p {quote(dir)}")
-    if c.isFolder {
-        sh("cp -R {quote("tests/" + c.path)}/. {quote(dir)}/")
+    if c.kind != FILE {
+        if isDirectory("tests/{c.path}") {
+            sh("cp -R {quote("tests/" + c.path)}/. {quote(dir)}/")
+        }
     } else {
         writeFile("{dir}/{entryFile(c)}", readFile("tests/{c.path}.zyn").unwrap()).unwrap()
     }
     return dir
 }
 
-// Runs the case with `zyn-compiler [command...] FILE ARGS...` in [dir], with its input
+// Runs the case in [dir] with its input: `zyn-compiler [command...] FILE ARGS...`, or a command case's command
 fn runCase(c: Case, dir: String, compiler: String, command: List<String>): Ran {
-    let input = match readFile("tests/{c.path}.input") {
+    var input = match readFile("tests/{c.path}.input") {
         Ok(text) -> text
         Err(_) -> ""
     }
-    writeFile("{dir}/.stdin", input).unwrap()
+    let messages = readFile("tests/{c.path}.messages")
+    let place = absolute(dir)
+    let isLsp = messages.isOk()
+    if isLsp {
+        let framed = StringBuilder()
+        for line in messages.unwrap().lines() {
+            if line != "" {
+                let message = line.replace("$DIR", place)
+                framed.append("Content-Length: {utf8Size(message)}\r\n\r\n{message}")
+            }
+        }
+        input = framed.toString()
+    }
+    writeFile("{dir}.stdin", input).unwrap()
     let programArgs = match readFile("tests/{c.path}.args") {
         Ok(text) -> text.lines().filter({ line -> line != "" })
         Err(_) -> []
     }
-    let script = "cd \"$1\" && shift && exec env ZYN_GC_THRESHOLD=16384 \"$@\" < .stdin"
-    let full = ["sh", "-c", script, "sh", dir, compiler] + command + [entryFile(c)] + programArgs
+    let script = "cd \"$1\" && shift && exec env ZYN_GC_THRESHOLD=16384 \"$@\" < \"../$(basename \"$PWD\").stdin\""
+    let start = ["sh", "-c", script, "sh", dir, compiler]
+    let full = if c.kind == COMMAND {
+        start + readFile("tests/{c.path}.command").unwrap().lines().filter({ line -> line != "" })
+    } else {
+        start + command + [entryFile(c)] + programArgs
+    }
     return match runCommand(full) {
-        Ok(r) -> Ran(r.exitCode, r.output, r.errorOutput)
+        Ok(r) -> Ran(r.exitCode, if isLsp { unframe(r.output).replace(place, "$DIR") } else { r.output }, r.errorOutput)
         Err(message) -> Ran(-1, "", message)
     }
+}
+
+// The language server's messages, one per line, without their headers
+fn unframe(output: String): String {
+    let lines = mutableListOf<String>()
+    for part in output.split("Content-Length: ") {
+        let parts = part.split("\r\n\r\n")
+        if parts.size > 1 {
+            lines.add(parts.drop(1).joinToString("\r\n\r\n"))
+        }
+    }
+    return lines.map({ line -> line + "\n" }).joinToString("")
 }
 
 // Null if [actual] is as [expected], else what differs
