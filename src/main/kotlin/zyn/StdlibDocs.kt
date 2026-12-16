@@ -35,6 +35,8 @@ val STDLIB_DOCS: Map<String, String> = mapOf(
     "minOf" to "The smaller of two values.",
     "maxOf" to "The larger of two values.",
 
+    "eprint" to "Prints a value to the error output (stderr), without a line break.",
+    "eprintln" to "Prints a value and a line break to the error output (stderr), where messages about problems go.",
     "exit" to "Ends the program now, with an exit code: 0 means it went well, anything else that it didn't.",
     "env" to "An environment variable's value, or `null` if it isn't set.",
     "fileExists" to "True if there's a file or folder at `path`.",

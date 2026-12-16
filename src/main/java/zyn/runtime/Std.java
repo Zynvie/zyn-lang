@@ -576,6 +576,15 @@ public final class Std {
 
     public static void fn_exit(long code) { throw new ZynExit((int) code); }
 
+    private static final java.io.PrintStream STDERR = new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.err), true, java.nio.charset.StandardCharsets.UTF_8);
+
+    /** Writes to stderr, after what was printed to stdout so far. */
+    public static void fn___eprint(String text) {
+        System.out.flush();
+        STDERR.print(text);
+        STDERR.flush();
+    }
+
     public static Object fn_env(String name) { return System.getenv(name); }
 
     private static java.nio.file.Path path(String p) { return java.nio.file.Paths.get(p); }

@@ -121,6 +121,18 @@ fn deleteFile(path: String): Result<Unit, String> {
     return Ok(__done())
 }
 
+// ---- Error output ----
+
+// Prints a value to the error output (stderr), without a line break
+fn eprint(value: Any?): Unit {
+    __eprint("{value}")
+}
+
+// Prints a value and a line break to the error output (stderr), where messages about problems go
+fn eprintln(value: Any?): Unit {
+    __eprint("{value}\n")
+}
+
 // ---- Running other programs ----
 
 // How a program that runCommand ran ended: its exit code, and what it printed

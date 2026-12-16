@@ -1,0 +1,147 @@
+// The tokens the lexer makes, the same as the Kotlin compiler's (Token.kt)
+
+// A position in a source file. Lines and columns start at 1; columns count UTF-16 code units, as the
+// Kotlin compiler does, so both report the same positions
+data Pos(line: Int, col: Int, file: String)
+
+enum TokenType {
+    // Literals
+    INT
+    FLOAT
+    STRING
+    CHAR
+    IDENTIFIER
+
+    // Keywords
+    LET
+    VAR
+    FN
+    RETURN
+    IF
+    ELSE
+    WHILE
+    FOR
+    IN
+    BREAK
+    CONTINUE
+    MATCH
+    ENUM
+    DATA
+    CLASS
+    INTERFACE
+    OPEN
+    OVERRIDE
+    IMPORT
+    TEST
+    TRY
+    TRUE
+    FALSE
+    NULL
+    IS
+    THIS
+    SUPER
+
+    // Punctuation
+    LPAREN
+    RPAREN
+    LBRACE
+    RBRACE
+    LBRACKET
+    RBRACKET
+    COMMA
+    DOT
+    COLON
+    ARROW
+    AT
+
+    // Operators
+    PLUS
+    MINUS
+    STAR
+    SLASH
+    PERCENT
+    EQ
+    PLUS_EQ
+    MINUS_EQ
+    STAR_EQ
+    SLASH_EQ
+    PERCENT_EQ
+    EQ_EQ
+    BANG_EQ
+    LT
+    LT_EQ
+    GT
+    GT_EQ
+    BANG
+    AND_AND
+    OR_OR
+    DOT_DOT
+    DOT_DOT_LT
+    PIPE
+    QUESTION
+    QUESTION_DOT
+    QUESTION_QUESTION
+
+    // Structure
+    NEWLINE
+    EOF
+}
+
+// A piece of a string literal: plain text, or the source code inside `{ }`
+enum StringPart {
+    TextPart(text: String)
+    CodePart(source: String, pos: Pos)
+}
+
+// The value a literal token stands for
+enum Literal {
+    NoValue
+    IntValue(value: Int)
+    FloatValue(value: Float)
+    CharValue(value: Char)
+    StringValue(parts: List<StringPart>)
+}
+
+data Token(type: TokenType, text: String, literal: Literal, pos: Pos)
+
+// How a token is shown in error messages
+fn Token.describe(): String = match type {
+    NEWLINE -> "end of line"
+    EOF -> "end of file"
+    STRING -> "string"
+    _ -> "'{text}'"
+}
+
+let keywords = keywordMap()
+
+fn keywordMap(): Map<String, TokenType> {
+    let m = mutableMapOf<String, TokenType>()
+    m["let"] = LET
+    m["var"] = VAR
+    m["fn"] = FN
+    m["return"] = RETURN
+    m["if"] = IF
+    m["else"] = ELSE
+    m["while"] = WHILE
+    m["for"] = FOR
+    m["in"] = IN
+    m["break"] = BREAK
+    m["continue"] = CONTINUE
+    m["match"] = MATCH
+    m["enum"] = ENUM
+    m["data"] = DATA
+    m["class"] = CLASS
+    m["interface"] = INTERFACE
+    m["open"] = OPEN
+    m["override"] = OVERRIDE
+    m["import"] = IMPORT
+    m["test"] = TEST
+    m["try"] = TRY
+    m["true"] = TRUE
+    m["false"] = FALSE
+    m["null"] = NULL
+    m["is"] = IS
+    m["this"] = THIS
+    m["super"] = SUPER
+    return m
+}

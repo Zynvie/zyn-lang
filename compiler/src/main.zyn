@@ -1,0 +1,75 @@
+// The Zyn compiler, written in Zyn: turns a Zyn program into C, like `zyn build --native` does.
+//
+//     zyn-compiler tokens FILE    prints the file's tokens, to compare with the Kotlin compiler's
+
+import syntax.token.{Token, Literal, StringPart}
+import syntax.lexer.{Lexer}
+import report.{sources}
+
+fn main(args: List<String>) {
+    if args.size != 2 || args[0] != "tokens" {
+        eprintln("Usage: zyn-compiler tokens FILE")
+        exit(64)
+    }
+    print(dumpTokens(read(args[1]), args[1]))
+}
+
+// A file's text, which is also kept for error messages
+fn read(path: String): String {
+    match readFile(path) {
+        Ok(text) -> {
+            sources[path] = text
+            return text
+        }
+        Err(message) -> {
+            eprintln("Error: {message}")
+            exit(66)
+        }
+    }
+}
+
+// One line per token: position, type, text and value. Test code makes the same from the Kotlin lexer.
+fn dumpTokens(source: String, file: String): String {
+    let out = StringBuilder()
+    for t in Lexer(source, file).tokenize() {
+        out.append("{t.pos.line}:{t.pos.col} {t.type} {quote(t.text)}{literalText(t.literal)}\n")
+    }
+    return out.toString()
+}
+
+fn literalText(literal: Literal): String = match literal {
+    NoValue -> ""
+    IntValue(v) -> " {v}"
+    FloatValue(_) -> ""
+    CharValue(c) -> " {c.code}"
+    StringValue(parts) -> " " + parts.map { p -> partText(p) }.joinToString(" ")
+}
+
+fn partText(part: StringPart): String = match part {
+    TextPart(text) -> "T" + quote(text)
+    CodePart(code, pos) -> "C{pos.line}:{pos.col}" + quote(code)
+}
+
+// Text in quotes, with line breaks, quotes and other control characters escaped
+fn quote(text: String): String {
+    let sb = StringBuilder()
+    sb.append('"')
+    for c in text.toList() {
+        match c {
+            '\\' -> sb.append("\\\\")
+            '"' -> sb.append("\\\"")
+            '\n' -> sb.append("\\n")
+            '\r' -> sb.append("\\r")
+            '\t' -> sb.append("\\t")
+            _ -> {
+                if c.code < 32 {
+                    sb.append("\\x{c.code}")
+                } else {
+                    sb.append(c)
+                }
+            }
+        }
+    }
+    sb.append('"')
+    return sb.toString()
+}
