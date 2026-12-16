@@ -45,6 +45,31 @@ application {
     applicationName = "zyn"
 }
 
+// The compiler written in Zyn (compiler/src) goes inside the jar, with a list of its files: `zyn build --native`
+// builds it the first time and uses it to make C (see SelfHosted.kt)
+val selfHostList = tasks.register("selfHostList") {
+    val src = layout.projectDirectory.dir("compiler/src")
+    val out = layout.buildDirectory.dir("generated/selfhost")
+    inputs.dir(src)
+    outputs.dir(out)
+    doLast {
+        val root = src.asFile
+        val names = root.walkTopDown().filter { it.isFile && it.extension == "zyn" }
+            .map { it.relativeTo(root).invariantSeparatorsPath }.sorted().toList()
+        val list = out.get().file("selfhost/files.txt").asFile
+        list.parentFile.mkdirs()
+        list.writeText(names.joinToString("\n") + "\n")
+    }
+}
+
+tasks.processResources {
+    from("compiler/src") {
+        include("**/*.zyn")
+        into("selfhost/src")
+    }
+    from(selfHostList)
+}
+
 tasks.test {
     useJUnitPlatform()
     // Tests run programs on threads with big stacks (deep recursion); keep the heap modest beside them

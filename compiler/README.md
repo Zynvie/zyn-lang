@@ -1,7 +1,8 @@
 # The Zyn compiler, in Zyn
 
-A compiler for Zyn written in Zyn itself, for `zyn build --native`: it turns a Zyn program into C. The goal is a
-compiler that compiles itself, and then replaces the Kotlin one for native builds.
+A compiler for Zyn written in Zyn itself: it turns a Zyn program into C. It compiles itself, and `zyn build
+--native` uses it: Zyn builds it the first time it's needed (see `SelfHosted.kt` and the "Compiling itself" part of
+DESIGN.md).
 
 It's built step by step, and each step must match the Kotlin compiler exactly. `SelfHostTest` (in `src/test`)
 builds it and compares the two on every Zyn file in the repository, every example in the docs, every program in the

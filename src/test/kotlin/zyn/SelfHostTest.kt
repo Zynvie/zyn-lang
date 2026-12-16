@@ -5,6 +5,7 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.test.fail
 
 /**
@@ -26,7 +27,12 @@ class SelfHostTest {
         private val compiler: File by lazy {
             val saved = currentDir
             currentDir = File(root, "compiler")
-            val code = try { runCli(listOf("build", "--native")) } finally { currentDir = saved }
+            // Built by this compiler's code generator (stage 1), not by an earlier build of itself
+            System.setProperty("zyn.nativeCodegen", "kotlin")
+            val code = try { runCli(listOf("build", "--native")) } finally {
+                currentDir = saved
+                System.clearProperty("zyn.nativeCodegen")
+            }
             assertEquals(0, code, "The Zyn-written compiler didn't build")
             File(root, "compiler/build/" + if (File.separatorChar == '\\') "zyn-compiler.exe" else "zyn-compiler")
         }
@@ -319,18 +325,19 @@ class SelfHostTest {
     private val crashes = mutableListOf<String>()
 
     /**
-     * The C this compiler makes for a file, or the error it stops with: (exit code, C, error output). Null if the
-     * file has type errors (the checker tests compare those), uses Java, or this compiler crashes on it.
+     * What `c` should print for a file: the C this compiler makes for it, or the error it stops with, and its warnings
+     * or type errors as `check` shows them. Null if it uses Java, or this compiler crashes on it.
      */
     private fun expectedC(source: String, path: String, testMode: Boolean): Triple<Int, String, String>? {
+        val checked = expectedCheck(source, path) ?: return null
+        if (checked.first != 0) return checked
         val loader = ModuleLoader(File(path).parentFile)
         val sources = { mapOf(path to source) + loader.sources }
         return try {
             val (c, _) = compileToC(source, path, loader, testMode)
-            if (c == null) null else Triple(0, c, "").also { compiledToC++ }
+            Triple(0, c!!, checked.third).also { compiledToC++ }
         } catch (e: ZynError) {
-            if (e.message.startsWith("Native programs can't use Java")) null
-            else Triple(65, "", formatError(e, sources(), path) + "\n")
+            Triple(65, "", formatError(e, sources(), path) + "\n")
         } catch (e: RuntimeException) {
             crashes += "$path: $e"
             null
@@ -382,6 +389,47 @@ class SelfHostTest {
         val stage3 = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
         assertEquals(0, process.waitFor(), "Stage 3 failed")
         assertEquals(stage2.second, stage3, "The compiler built from stage 2 makes different C (stage 3)")
+    }
+
+    /** Runs a zyn command in this process: (exit code, stdout, stderr). */
+    private fun captureCli(run: () -> Int): Triple<Int, String, String> {
+        val out = java.io.ByteArrayOutputStream()
+        val err = java.io.ByteArrayOutputStream()
+        val (savedOut, savedErr) = System.out to System.err
+        System.setOut(java.io.PrintStream(out, true, Charsets.UTF_8))
+        System.setErr(java.io.PrintStream(err, true, Charsets.UTF_8))
+        val code = try { run() } finally {
+            System.setOut(savedOut)
+            System.setErr(savedErr)
+        }
+        return Triple(code, out.toString(Charsets.UTF_8), err.toString(Charsets.UTF_8))
+    }
+
+    @Test
+    fun `zyn build --native uses the Zyn-written compiler`() {
+        assumeTrue(hasZig(), "Zig is not installed")
+        val dir = File(work, "native-build").also { it.mkdirs() }
+        File(dir, "shapes.zyn").writeText("data Point(x: Int, y: Int)\nfn Point.sum(): Int = x + y\n")
+        val main = File(dir, "main.zyn").also {
+            it.writeText("import shapes.{Point, sum}\nfn main() {\n    let unused = 1\n    println(\"sum: {Point(2, 3).sum()}\")\n}\n")
+        }
+        val (code, _, err) = captureCli { runCli(listOf("build", main.path, "--native")) }
+        assertEquals(0, code, err)
+        assertTrue(SelfHosted.cachedExecutable(SelfHosted.sources()).canExecute(), "The Zyn-written compiler wasn't built")
+        assertTrue("'unused' is never used" in err, "Warnings should be shown:\n$err")
+        val run = ProcessBuilder(File(dir, "main").path).start()
+        assertEquals("sum: 5\n", run.inputStream.bufferedReader().readText())
+        assertEquals(0, run.waitFor())
+
+        // Type errors are shown as `zyn run` shows them; Java gets the same explanation as before
+        main.writeText("let x: Int = \"no\"\n")
+        val bad = captureCli { runCli(listOf("build", main.path, "--native")) }
+        assertEquals(65, bad.first)
+        assertTrue("Type error" in bad.third && "--> main.zyn:1:" in bad.third, bad.third)
+        main.writeText("import java.util.UUID\nprintln(UUID.randomUUID())\n")
+        val java = captureCli { runCli(listOf("build", main.path, "--native")) }
+        assertEquals(65, java.first)
+        assertTrue("Native programs can't use Java classes" in java.third, java.third)
     }
 
     @Test

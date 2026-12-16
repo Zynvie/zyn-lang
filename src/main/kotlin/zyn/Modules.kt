@@ -51,6 +51,9 @@ class ModuleLoader(
     /** `zyn test --only "name"`: the program's other tests are left out. */
     val onlyTest: String? = null,
 ) {
+    /** The folder imports are found in (null: none). */
+    val folder: File? get() = baseDir
+
     /** Syntax errors in imported files, when [tolerant]. */
     val syntaxErrors = mutableListOf<ZynError>()
 

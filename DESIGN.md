@@ -369,6 +369,19 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   (the tests run every native program this way, to check that nothing in use is ever freed).
 - Native programs can't use Java libraries.
 
+### Compiling itself
+
+`compiler/` is the same compiler written in Zyn (lexer, parser, type checker, C generator), and `zyn build
+--native` uses it (`SelfHosted.kt`). Its source is packaged in Zyn's jar; the first native build builds it with the
+Kotlin code generator and Zig into `~/.zyn/compiler/<hash of its source>/`, then runs `zyn-compiler c FILE` in the
+program's folder and gives the C to Zig. If it can't be built, or a program's imports live elsewhere than its
+folder, the Kotlin generator is used; `ZYN_NATIVE_CODEGEN=kotlin` always uses it.
+
+`SelfHostTest` builds it and requires the same tokens, syntax trees, type errors and warnings, and byte-for-byte
+the same C as the Kotlin compiler for every Zyn file in the repository, every docs example and every program in the
+tests. It also bootstraps it: the C it makes for itself (stage 2) must be what the Kotlin compiler makes, and the
+compiler built from that C must make the same C again (stage 3).
+
 ### Testing the compilers
 
 Every test that runs a program (in `src/test/kotlin`) runs it with the interpreter, the JVM compiler and
@@ -393,3 +406,4 @@ the prelude's) can't be compiled yet, since types are told apart by name. The co
 | 8 | Java interop: Java classes, annotations, `--classpath`, resources | ✅ J1 | (JVM only) |
 | 9 | Example: a Minecraft plugin in Zyn, tested on a real server | ✅ J2 (Paper 1.21.11) | (JVM only) |
 | 10 | `zyn build --native` without the user installing Zig (Zyn downloads it) | | ✅ N8 |
+| 11 | The native compiler written in Zyn compiles itself, and `zyn build --native` uses it | | ✅ N9 |

@@ -234,18 +234,11 @@ private fun build(args: List<String>): Int {
 }
 
 private fun buildNative(file: File, source: String, loader: ModuleLoader, output: String?, target: String?, outputBase: String): Int {
-    val sources = { mapOf(file.name to source) + loader.sources }
-    val (c, result) = try {
-        compileToC(source, file.name, loader)
-    } catch (e: ZynError) {
-        System.err.println(formatError(e, sources(), file.name))
-        return 65
-    }
-    if (result.warnings.isNotEmpty()) System.err.println(result.warnings.joinToString("\n\n") { formatError(it, sources(), file.name) } + "\n")
-    if (c == null) {
-        System.err.println(result.typeErrors.take(10).joinToString("\n\n") { formatError(it, sources(), file.name) })
-        return 65
-    }
+    // The Zyn-written compiler makes the C, when it can find the program's imports the way the loader does
+    val sameFolder = loader.folder?.canonicalFile == file.absoluteFile.parentFile.canonicalFile
+    val selfHosted = if (SelfHosted.enabled() && sameFolder) selfHostedC(file, source, loader) else null
+    if (selfHosted != null && selfHosted.second != 0) return selfHosted.second
+    val c = selfHosted?.first ?: (kotlinC(file, source, loader) ?: return 65)
     val exe = File(output ?: (outputBase + if (NativeBuild.isWindows(target)) ".exe" else "")).absoluteFile
     exe.parentFile.mkdirs()
     val buildDir = File(System.getProperty("java.io.tmpdir"), "zyn-build-${file.nameWithoutExtension}-${ProcessHandle.current().pid()}")
@@ -259,6 +252,56 @@ private fun buildNative(file: File, source: String, loader: ModuleLoader, output
     }
     println("Built ${shortPath(exe)}" + (target?.let { " for $it" } ?: ""))
     return 0
+}
+
+/**
+ * The C for a program from the Zyn-written compiler (see SelfHosted.kt): (C, 0), or (null, exit code) after showing
+ * why it failed, or null if that compiler can't be used, so the built-in one should be.
+ */
+private fun selfHostedC(file: File, source: String, loader: ModuleLoader): Pair<String?, Int>? {
+    val (compiler, problem) = SelfHosted.compiler { System.err.println(it) }
+    if (compiler == null) {
+        System.err.println("Note: Zyn's native compiler couldn't be built, so the built-in one is used. $problem\n")
+        return null
+    }
+    val out = SelfHosted.compileToC(compiler, file, testMode = false)
+    when (out.exitCode) {
+        0 -> {
+            System.err.print(out.errors) // warnings
+            return out.c to 0
+        }
+        65 -> {
+            // A program that uses Java classes: say so, as the built-in compiler does
+            try {
+                compileToC(source, file.name, loader)
+            } catch (e: ZynError) {
+                if (e.message.startsWith("Native programs can't use Java")) {
+                    System.err.println(formatError(e, mapOf(file.name to source) + loader.sources, file.name))
+                    return null to 65
+                }
+            }
+            System.err.print(out.errors)
+            return null to 65
+        }
+        else -> {
+            System.err.println("Note: Zyn's native compiler failed (exit code ${out.exitCode}; this is a bug in Zyn, please report it), so the built-in one is used.\n" + out.errors)
+            return null
+        }
+    }
+}
+
+/** The C for a program from the built-in compiler (NativeCompiler), or null after showing its errors. */
+private fun kotlinC(file: File, source: String, loader: ModuleLoader): String? {
+    val sources = { mapOf(file.name to source) + loader.sources }
+    val (c, result) = try {
+        compileToC(source, file.name, loader)
+    } catch (e: ZynError) {
+        System.err.println(formatError(e, sources(), file.name))
+        return null
+    }
+    if (result.warnings.isNotEmpty()) System.err.println(result.warnings.joinToString("\n\n") { formatError(it, sources(), file.name) } + "\n")
+    if (c == null) System.err.println(result.typeErrors.take(10).joinToString("\n\n") { formatError(it, sources(), file.name) })
+    return c
 }
 
 private fun usageError(message: String): Int {
