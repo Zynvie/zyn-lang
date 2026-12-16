@@ -47,12 +47,22 @@ build/zyn-compiler test app.zyn                     # runs the file's tests
 build/zyn-compiler fmt                              # formats the .zyn files here and below, like zyn fmt
 ```
 
+In a project (a folder with a `build.zyn`, here or above), the file can be left out, as with `zyn`:
+
+```bash
+zyn-compiler run some arguments    # runs the project's main (arguments that look like options go after --)
+zyn-compiler test                  # runs the tests of every source file, then shows the totals
+zyn-compiler build                 # builds build/<project name>
+zyn-compiler fmt                   # formats the project's sources and build.zyn
+```
+
 The C runtime comes inside it (`src/gen/runtime.zyn`, which `SelfHostTest` writes from
 `src/main/resources/native`). Zig is found as `$ZYN_ZIG`, `zig` on the `PATH`, the one Zyn downloaded into
 `~/.zyn/zig`, or `python3 -m ziglang`; unlike `zyn`, it doesn't download Zig itself. `run` keeps each program's
 build in `~/.zyn/run`, so running a program that hasn't changed starts it at once. The program is attached to the
 terminal, so it can read what's typed; on the other hand a runtime error shows where it happened, but not the line of
-code as `zyn run` does. Projects (`build.zyn`) aren't supported yet: name the file.
+code as `zyn run` does. `build.zyn` is read and checked as `zyn` reads it, but its libraries are for the JVM, so
+native builds don't use them.
 
 ## Compiling itself
 

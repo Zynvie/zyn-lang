@@ -384,8 +384,10 @@ compiler built from that C must make the same C again (stage 3).
 
 `compiler/bootstrap/zyn-compiler.c` is that C, committed, so the compiler can be built with only Zig
 (`compiler/bootstrap/build.sh`, which also checks stage 3); `SelfHostTest` keeps it up to date. With the C runtime
-inside it (`gen/runtime.zyn`), it also builds, runs and tests programs itself (`zyn-compiler build|run|test FILE`),
-the first part of a `zyn` that needs no Java.
+inside it (`gen/runtime.zyn`), it also builds, runs, tests and formats programs and projects itself
+(`zyn-compiler build|run|test|fmt`, reading build.zyn with `project.zyn`, a port of `Project.kt`), the first part of a
+`zyn` that needs no Java. Its errors that stop the work (syntax errors, mistakes in build.zyn) are panics that
+`report.catchingErrors` catches with `runCatching`, so a command can go on with its other files.
 
 ### Testing the compilers
 

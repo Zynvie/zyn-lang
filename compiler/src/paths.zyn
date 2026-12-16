@@ -1,0 +1,86 @@
+// Paths of files and folders, as strings with '/' between the parts
+
+// The current folder as an absolute path (from $PWD), or "." if it isn't known
+fn currentFolder(): String {
+    let pwd = env("PWD")
+    return if pwd != null && !pwd.isBlank() { normalize(pwd) } else { "." }
+}
+
+fn isAbsolute(path: String): Bool =
+    path.startsWith("/") || path.startsWith("\\") || (path.length > 1 && path.substring(1, 2) == ":")
+
+// [path] from the root, with "." and ".." parts worked out
+fn absolutePath(path: String): String = normalize(if isAbsolute(path) { path } else { "{currentFolder()}/{path}" })
+
+// [path] with '/' between its parts, without "." parts, and with "folder/.." taken out
+fn normalize(path: String): String {
+    let p = path.replace("\\", "/")
+    let absolute = p.startsWith("/")
+    let parts = mutableListOf<String>()
+    for part in p.split("/") {
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." && parts.isNotEmpty() && parts.last() != ".." {
+            parts.removeAt(parts.size - 1)
+        } else if part != ".." || !absolute {
+            parts.add(part)
+        }
+    }
+    let joined = parts.joinToString("/")
+    if absolute {
+        return "/" + joined
+    }
+    return if joined.isEmpty() { "." } else { joined }
+}
+
+// The folder [path] is in, or null for the root
+fn parentOf(path: String): String? {
+    let p = normalize(path)
+    if p == "/" {
+        return null
+    }
+    let chars = p.toList()
+    var slash = -1
+    for i in 0..<chars.size {
+        if chars[i] == '/' {
+            slash = i
+        }
+    }
+    if slash < 0 {
+        return if p == "." || p == ".." || p.startsWith("../") { normalize("{p}/..") } else { "." }
+    }
+    return if slash == 0 { "/" } else { p.substring(0, slash) }
+}
+
+// The last part of [path]: its file or folder name
+fn nameOf(path: String): String {
+    let parts = normalize(path).split("/")
+    return parts[parts.size - 1]
+}
+
+// The file name without its extension: "src/main.zyn" -> "main"
+fn baseNameOf(path: String): String {
+    let name = nameOf(path)
+    let chars = name.toList()
+    var dot = -1
+    for i in 0..<chars.size {
+        if chars[i] == '.' {
+            dot = i
+        }
+    }
+    return if dot > 0 { name.substring(0, dot) } else { name }
+}
+
+// [path] from [folder], if it's inside it, or null
+fn relativeTo(path: String, folder: String): String? {
+    let p = absolutePath(path)
+    let f = absolutePath(folder)
+    if f == "/" {
+        return if p == "/" { null } else { p.substring(1) }
+    }
+    return if p.startsWith(f + "/") { p.substring(f.length + 1) } else { null }
+}
+
+// How to show [path] in messages: from the current folder if it's inside it, or else in full
+fn shortPath(path: String): String = relativeTo(path, currentFolder()) ?? absolutePath(path)

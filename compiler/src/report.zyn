@@ -24,35 +24,39 @@ fn formatError(kind: String, message: String, pos: Pos): String {
     return "{kind}: {message}\n{gutter} --> {pos.file}:{pos.line}:{pos.col}\n{gutter} |\n{pos.line} | {lineText}\n{gutter} | {caretPad}^"
 }
 
-// A syntax error: like the Kotlin compiler, the lexer and the parser stop at the first one
-data SyntaxError(message: String, pos: Pos)
+// An error that stops the work: a syntax error (the lexer and the parser stop at the first one, like the Kotlin
+// compiler's), or a mistake in build.zyn
+data StopError(kind: String, message: String, pos: Pos)
 
-// The syntax error being reported, while syntaxError's panic goes up to catchingSyntaxErrors
-var lastSyntaxError: SyntaxError? = null
+// The error being reported, while stop's panic goes up to catchingErrors
+var lastStopError: StopError? = null
 
-// What syntaxError panics with, so catchingSyntaxErrors can tell it from other errors
-let SYNTAX_ERROR_PANIC = "(syntax error)"
+// What stop panics with, so catchingErrors can tell it from other errors
+let STOP_PANIC = "(stopped by an error)"
 
-// Reports a syntax error: it stops the lexer or parser, and catchingSyntaxErrors gives it back
-fn syntaxError(message: String, pos: Pos): Nothing {
-    lastSyntaxError = SyntaxError(message, pos)
-    panic(SYNTAX_ERROR_PANIC)
+// Reports an error that stops the work: catchingErrors gives it back
+fn stop(kind: String, message: String, pos: Pos): Nothing {
+    lastStopError = StopError(kind, message, pos)
+    panic(STOP_PANIC)
 }
 
-// Runs [work] (lexing, parsing, ...), giving the syntax error that stopped it as Err
-fn catchingSyntaxErrors<T>(work: () -> T): Result<T, SyntaxError> {
+// Reports a syntax error: it stops the lexer or parser
+fn syntaxError(message: String, pos: Pos): Nothing = stop("Syntax error", message, pos)
+
+// Runs [work] (lexing, parsing, ...), giving the error that stopped it as Err
+fn catchingErrors<T>(work: () -> T): Result<T, StopError> {
     match runCatching(work) {
         Ok(value) -> return Ok(value)
         Err(message) -> {
-            let error = lastSyntaxError
-            if message != SYNTAX_ERROR_PANIC || error == null {
+            let error = lastStopError
+            if message != STOP_PANIC || error == null {
                 panic(message)
             }
-            lastSyntaxError = null
+            lastStopError = null
             return Err(error)
         }
     }
 }
 
-// The syntax error as the Kotlin compiler shows it
-fn SyntaxError.formatted(): String = formatError("Syntax error", message, pos)
+// The error as the Kotlin compiler shows it
+fn StopError.formatted(): String = formatError(kind, message, pos)

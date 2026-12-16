@@ -1,20 +1,22 @@
 // The Zyn compiler, written in Zyn: turns a Zyn program into C, and builds that into an executable with Zig, like
-// `zyn build --native` does.
+// `zyn build --native` does. In a project (a folder with a build.zyn, here or above), the file can be left out.
 //
-//     zyn-compiler build FILE [-o OUT] [--target SYSTEM]   builds an executable (SYSTEM: linux, windows, macos, ...)
-//     zyn-compiler run FILE [ARGS...]    builds the program (if it changed since the last run) and runs it
-//     zyn-compiler test FILE             builds and runs the file's tests
+//     zyn-compiler build [FILE] [-o OUT] [--target SYSTEM]   builds an executable (SYSTEM: linux, windows, macos, ...)
+//     zyn-compiler run [FILE] [ARGS...]  builds the program (if it changed since the last run) and runs it
+//     zyn-compiler test [FILE]           builds and runs the file's tests (in a project: every source file's)
+//     zyn-compiler fmt [--check] [FILES OR FOLDERS...]   formats files, like zyn fmt
 //     zyn-compiler check FILE            prints the program's type errors and warnings
 //     zyn-compiler c FILE                prints the program as C (to build with the runtime, like `zyn build --native`)
 //     zyn-compiler c-test FILE           the same, for a program that runs the file's tests
 //     zyn-compiler tokens FILE           prints the file's tokens
 //     zyn-compiler ast FILE              prints the file's syntax tree
+//     zyn-compiler project [FOLDER]      prints the project build.zyn describes
 //
-// (tokens, ast and check are for comparing with the Kotlin compiler.)
+// (tokens, ast, check and project are for comparing with the Kotlin compiler.)
 
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import report.{sources, formatError, catchingSyntaxErrors, SyntaxError, formatted}
+import report.{sources, formatError, catchingErrors, StopError, formatted}
 import debug.{dumpTokens, dumpTree}
 import check.checker.{Checker}
 import check.modules.{ModuleLoader}
@@ -24,13 +26,15 @@ import syntax.ast.{Stmt}
 import gen.native.{NativeCompiler, programFiles}
 import format.{format}
 import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
+import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath}
+import project.{Project, BUILD_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text}
 
 fn main(args: List<String>) {
     if args.isEmpty() {
         usage()
     }
-    // A syntax error stops everything (except fmt, which goes on with the other files)
-    match catchingSyntaxErrors({ command(args) }) {
+    // A syntax error stops everything (except where a command goes on with other files)
+    match catchingErrors({ command(args) }) {
         Ok(_) -> {}
         Err(error) -> {
             eprintln(error.formatted())
@@ -42,34 +46,34 @@ fn main(args: List<String>) {
 fn command(args: List<String>) {
     match args[0] {
         "build" -> build(args.drop(1))
-        "run" -> {
-            if args.size < 2 {
-                usage()
-            }
-            run(args[1], args.drop(2), false)
-        }
-        "test" -> {
-            if args.size != 2 {
-                usage()
-            }
-            run(args[1], [], true)
-        }
+        "run" -> run(args.drop(1), false)
+        "test" -> run(args.drop(1), true)
         "fmt" -> formatFiles(args.drop(1))
         "--version" -> println("zyn-compiler {ZYN_VERSION}")
+        "project" -> {
+            if args.size > 2 {
+                usage()
+            }
+            showProject(if args.size == 2 { args[1] } else { currentFolder() })
+        }
         _ -> {
             if args.size != 2 {
                 usage()
             }
+            // As given, with imports from the file's folder
             let file = args[1]
+            let target = Program(file, file, if file.contains("/") { file.substring(0, lastSlash(file)) } else { "" })
             match args[0] {
-                "tokens" -> print(dumpTokens(read(file), file))
-                "ast" -> print(dumpTree(Parser(Lexer(read(file), file).tokenize()).parseProgram()))
+                "tokens" -> print(dumpTokens(read(file, file), file))
+                "ast" -> print(dumpTree(Parser(Lexer(read(file, file), file).tokenize()).parseProgram()))
                 "check" -> {
-                    check(file, true)
+                    if check(target, true) == null {
+                        exit(65)
+                    }
                 }
-                "c" -> print(compileToC(file, false))
-                "c-test" -> print(compileToC(file, true))
-                "format" -> print(format(read(file), file))
+                "c" -> print(compileToC(target, false) ?? exit(65))
+                "c-test" -> print(compileToC(target, true) ?? exit(65))
+                "format" -> print(format(read(file, file), file))
                 _ -> usage()
             }
         }
@@ -77,11 +81,13 @@ fn command(args: List<String>) {
 }
 
 fn usage(): Nothing {
-    eprintln("Usage: zyn-compiler build FILE [-o OUT] [--target SYSTEM]")
-    eprintln("       zyn-compiler run FILE [ARGS...]")
-    eprintln("       zyn-compiler test FILE")
+    eprintln("Usage: zyn-compiler build [FILE] [-o OUT] [--target SYSTEM]")
+    eprintln("       zyn-compiler run [FILE] [ARGS...]")
+    eprintln("       zyn-compiler test [FILE]")
     eprintln("       zyn-compiler fmt [--check] [FILES OR FOLDERS...]")
     eprintln("       zyn-compiler check|c|c-test|format|tokens|ast FILE")
+    eprintln("       zyn-compiler project [FOLDER]")
+    eprintln("(In a project, a folder with a build.zyn, FILE can be left out.)")
     exit(64)
 }
 
@@ -90,8 +96,76 @@ fn usageError(message: String): Nothing {
     usage()
 }
 
-// zyn-compiler fmt: formats files (or all the .zyn files in folders; without any, the current folder), like zyn fmt.
-// With --check, only lists the files that aren't formatted.
+// The project [start] (a file or folder) is in, or null. Mistakes in its build.zyn are shown, and end the command
+fn projectAt(start: String): Project? {
+    let dir = findProjectDir(start)
+    if dir == null {
+        return null
+    }
+    let buildFile = "{dir}/{BUILD_FILE}"
+    let text = match readFile(buildFile) {
+        Ok(t) -> t
+        Err(message) -> {
+            eprintln("Error: {message}")
+            exit(66)
+        }
+    }
+    match catchingErrors({ readProject(dir, text) }) {
+        Ok(project) -> return project
+        Err(error) -> {
+            sources[BUILD_FILE] = text
+            eprintln(error.formatted().replace("--> {BUILD_FILE}:", "--> {shortPath(buildFile)}:"))
+            exit(65)
+        }
+    }
+}
+
+// zyn-compiler run, test or build without a file, outside a project
+fn noProject(command: String): Nothing {
+    eprintln("Error: there's no build.zyn here or in the folders above, so there's no project to {command}.")
+    eprintln("Name a file (zyn {command} app.zyn), or make a project with: zyn init")
+    exit(64)
+}
+
+// zyn-compiler project: the project, as `zyn` reads it (to compare)
+fn showProject(start: String) {
+    let project = projectAt(start) ?? noProject("show")
+    println("name: {project.name}")
+    println("version: {project.version}")
+    println("main: {project.main}")
+    println("group: {project.group}")
+    for r in project.repositories {
+        println("repository: {r.name} {r.url}")
+    }
+    for d in project.dependencies {
+        let coordinates = d.coordinates
+        let files = d.files
+        if coordinates != null {
+            println("{d.kind}: {coordinates.text()}")
+        } else if files != null {
+            println("{d.kind}: files({files.joinToString(", ")})")
+        }
+    }
+}
+
+// A program to compile: the file to read, the name its errors show, and the folder its imports start from ("" for
+// the current folder)
+data Program(path: String, name: String, root: String)
+
+// The program [path], as zyn names it: by its file name, with imports from the project's sources (if it's in them)
+// or its folder
+fn programTarget(path: String, project: Project?, fromBuildFile: Bool): Program {
+    if !fileExists(path) || isDirectory(path) {
+        eprintln("Error: file not found: {shortPath(path)}" + if fromBuildFile { " (the project's main, set in build.zyn)" } else { "" })
+        exit(66)
+    }
+    let root = if project != null { project.importRoot(path) } else { parentOf(absolutePath(path)) ?? "/" }
+    return Program(path, nameOf(path), root)
+}
+
+// zyn-compiler fmt: formats files (or all the .zyn files in folders; without any, the project's sources and
+// build.zyn, or outside a project the current folder), like zyn fmt. With --check, only lists the files that
+// aren't formatted.
 fn formatFiles(args: List<String>) {
     let check = args.contains("--check")
     let targets = args.filter({ a -> a != "--check" })
@@ -101,7 +175,16 @@ fn formatFiles(args: List<String>) {
     }
     let files = mutableListOf<String>()
     if targets.isEmpty() {
-        files.addAll(zynFilesIn(".").map({ f -> f.substring(2) }))
+        let dir = findProjectDir(currentFolder())
+        let project = if dir != null { projectOrNull(dir) } else { null }
+        if project != null {
+            files.addAll(project.sourceFiles())
+            if fileExists(project.buildFile()) {
+                files.add(project.buildFile())
+            }
+        } else {
+            files.addAll(zynFilesIn("."))
+        }
     }
     for t in targets {
         if isDirectory(t) {
@@ -116,20 +199,21 @@ fn formatFiles(args: List<String>) {
     var changed = 0
     var broken = 0
     for file in files.distinct() {
-        let text = read(file)
-        match catchingSyntaxErrors({ format(text, file) }) {
+        let shown = shortPath(file)
+        let text = read(file, file)
+        match catchingErrors({ format(text, nameOf(file)) }) {
             Err(error) -> {
-                eprintln("{file}: not formatted, it has a syntax error (line {error.pos.line}): {error.message}")
+                eprintln("{shown}: not formatted, it has a syntax error (line {error.pos.line}): {error.message}")
                 broken += 1
             }
             Ok(formatted) -> {
                 if formatted != text {
                     changed += 1
                     if check {
-                        println(file)
+                        println(shown)
                     } else {
                         match writeFile(file, formatted) {
-                            Ok(_) -> println("Formatted {file}")
+                            Ok(_) -> println("Formatted {shown}")
                             Err(message) -> {
                                 eprintln("Error: {message}")
                                 exit(73)
@@ -146,6 +230,19 @@ fn formatFiles(args: List<String>) {
     }
     if broken > 0 {
         exit(65)
+    }
+}
+
+// The project in [dir], or null if its build.zyn has a mistake
+fn projectOrNull(dir: String): Project? {
+    match readFile("{dir}/{BUILD_FILE}") {
+        Ok(text) -> {
+            match catchingErrors({ readProject(dir, text) }) {
+                Ok(project) -> return project
+                Err(_) -> return null
+            }
+        }
+        Err(_) -> return null
     }
 }
 
@@ -169,7 +266,8 @@ fn addZynFiles(dir: String, out: MutableList<String>) {
     }
 }
 
-// zyn-compiler build: the executable goes next to the file (or to -o), named like it without .zyn
+// zyn-compiler build: the executable goes next to the file (or to -o), named like it without .zyn. In a project, it
+// goes to build/: the main file's is named like the project
 fn build(args: List<String>) {
     var file: String? = null
     var output: String? = null
@@ -194,9 +292,19 @@ fn build(args: List<String>) {
             usageError("Unexpected '{a}'")
         }
     }
-    let path = file ?? usageError("Name the .zyn file to build")
-    let c = compileToC(path, false)
-    let exe = output ?? path.substring(0, path.length - 4) + if buildsForWindows(target) { ".exe" } else { "" }
+    let input = file
+    let project = projectAt(input ?? currentFolder())
+    let path = input ?? (if project != null { project.mainFile() } else { noProject("build") })
+    let program = programTarget(path, project, input == null)
+    let c = compileToC(program, false) ?? exit(65)
+    let base = if project == null {
+        path.substring(0, path.length - 4)
+    } else if input == null {
+        "{project.outputDir()}/{project.name}"
+    } else {
+        "{project.outputDir()}/{baseNameOf(path)}"
+    }
+    let exe = output ?? base + if buildsForWindows(target) { ".exe" } else { "" }
     let folder = lastSlash(exe)
     if folder > 0 {
         match makeDirectory(exe.substring(0, folder)) {
@@ -207,19 +315,80 @@ fn build(args: List<String>) {
             Ok(_) -> {}
         }
     }
-    let problem = buildExecutable(c, "{zynHome()}/build/{hashName(absolute(path))}", exe, target)
+    let problem = buildExecutable(c, "{zynHome()}/build/{hashName(absolutePath(path))}", exe, target)
     if problem != null {
         eprintln(problem.message)
         exit(problem.exitCode)
     }
-    println("Built {exe}" + if target != null { " for {target}" } else { "" })
+    println("Built {shortPath(exe)}" + if target != null { " for {target}" } else { "" })
 }
 
 // zyn-compiler run and test: builds the program into a folder of its own in ~/.zyn/run, unless it's the same as the
-// last time, and runs it, attached to the terminal. Ends with the program's exit code.
-fn run(file: String, args: List<String>, testMode: Bool) {
-    let c = compileToC(file, testMode)
-    let dir = "{zynHome()}/run/{hashName(absolute(file))}" + if testMode { "-test" } else { "" }
+// last time, and runs it, attached to the terminal. Ends with the program's exit code. In a project, without a
+// file: runs its main, or tests every source file
+fn run(args: List<String>, testMode: Bool) {
+    let command = if testMode { "test" } else { "run" }
+    var path: String? = null
+    let programArgs = mutableListOf<String>()
+    var i = 0
+    while i < args.size {
+        let a = args[i]
+        if a == "--" {
+            // zyn run -- --verbose: in a project, arguments for the program that look like options
+            programArgs.addAll(args.drop(i + 1))
+            i = args.size
+        } else if a.endsWith(".zyn") {
+            // Everything after the file is the program's: zyn run app.zyn --verbose input.txt
+            path = a
+            programArgs.addAll(args.drop(i + 1))
+            i = args.size
+        } else if a.startsWith("-") {
+            usageError("Unknown option '{a}' (options for zyn go before the .zyn file; what comes after it goes to the program)")
+        } else {
+            // In a project: zyn run input.txt passes input.txt to the project's main
+            programArgs.addAll(args.drop(i))
+            i = args.size
+        }
+    }
+    let input = path
+    let project = projectAt(input ?? currentFolder())
+    if testMode && programArgs.isNotEmpty() {
+        usageError("zyn test takes no arguments for the program")
+    }
+    if project == null {
+        if input == null {
+            if programArgs.isNotEmpty() {
+                usageError("Unexpected '{programArgs[0]}': name the .zyn file to {command}")
+            }
+            noProject(command)
+        }
+    }
+    if input == null && testMode && project != null {
+        testProject(project)
+    }
+    let file = input ?? (if project != null { project.mainFile() } else { noProject(command) })
+    let program = programTarget(file, project, input == null)
+    let c = compileToC(program, testMode) ?? exit(65)
+    let exe = builtProgram(c, file, testMode)
+    if testMode {
+        // Captured, to show the line of code after each failure's location, as zyn test does
+        let r = runCaptured(exe)
+        print(withCodeLines(r.output))
+        printErrors(r.errorOutput)
+        exit(r.exitCode)
+    }
+    match runAttached([exe] + programArgs) {
+        Ok(code) -> exit(code)
+        Err(message) -> {
+            eprintln("Error: {message}")
+            exit(70)
+        }
+    }
+}
+
+// The executable for the C [c] of [file], built unless it's the same as the last time
+fn builtProgram(c: String, file: String, testMode: Bool): String {
+    let dir = "{zynHome()}/run/{hashName(absolutePath(file))}" + if testMode { "-test" } else { "" }
     let exe = "{dir}/program" + if onWindows() { ".exe" } else { "" }
     if !fileExists(exe) || readFile("{dir}/program.c") != Ok(c) {
         // Without the old executable, a failed build can't leave it next to the new C
@@ -232,32 +401,110 @@ fn run(file: String, args: List<String>, testMode: Bool) {
             exit(problem.exitCode)
         }
     }
-    if testMode {
-        // Captured, to show the line of code after each failure's location, as zyn test does
-        match runCommand([exe]) {
-            Ok(r) -> {
-                print(withCodeLines(r.output))
-                if r.errorOutput.isNotEmpty() {
-                    var errors = withCodeLines(r.errorOutput)
-                    while errors.endsWith("\n") {
-                        errors = errors.substring(0, errors.length - 1)
-                    }
-                    eprintln(errors)
-                }
-                exit(r.exitCode)
-            }
-            Err(message) -> {
-                eprintln("Error: {message}")
-                exit(70)
-            }
-        }
-    }
-    match runAttached([exe] + args) {
-        Ok(code) -> exit(code)
+    return exe
+}
+
+fn runCaptured(exe: String): CommandResult {
+    match runCommand([exe]) {
+        Ok(r) -> return r
         Err(message) -> {
             eprintln("Error: {message}")
             exit(70)
         }
+    }
+}
+
+// A program's error output, with the line of code after each location
+fn printErrors(text: String) {
+    if text.isNotEmpty() {
+        var errors = withCodeLines(text)
+        while errors.endsWith("\n") {
+            errors = errors.substring(0, errors.length - 1)
+        }
+        eprintln(errors)
+    }
+}
+
+// zyn-compiler test in a project: the tests of every source file, each as with `zyn-compiler test FILE`, then the
+// totals
+fn testProject(project: Project): Nothing {
+    let files = project.sourceFiles().filter({ f -> hasTests(f) })
+    if files.isEmpty() {
+        println("No tests in {shortPath(project.sourceDir())}. Add some with: test \"name\" \{ ... \}")
+        exit(0)
+    }
+    var passed = 0
+    var failed = 0
+    var worst = 0
+    for i in 0..<files.size {
+        let file = files[i]
+        if i > 0 {
+            println()
+        }
+        let c = compileToC(programTarget(file, project, false), true)
+        if c == null {
+            worst = maxOf(worst, 65)
+            continue
+        }
+        let r = runCaptured(builtProgram(c, file, true))
+        // Each file's totals are added up and shown once, at the end
+        let text = withCodeLines(r.output)
+        let lines = text.split("\n")
+        let count = if text.endsWith("\n") { lines.size - 1 } else { lines.size }
+        var blank = false
+        for j in 0..<count {
+            let line = lines[j]
+            let totals = summaryOf(line.trim())
+            if totals != null {
+                passed += totals[0]
+                failed += totals[1]
+                blank = false
+            } else if line.isBlank() {
+                blank = true
+            } else {
+                if blank {
+                    println()
+                }
+                blank = false
+                println(line.replace("in {nameOf(file)}", "in {shortPath(file)}"))
+            }
+        }
+        printErrors(r.errorOutput)
+        if r.exitCode != 0 && r.exitCode != 1 {
+            worst = maxOf(worst, r.exitCode)
+        }
+    }
+    println("\n{passed} passed, {failed} failed" + if files.size > 1 { " (in {files.size} files)" } else { "" })
+    exit(if worst != 0 { worst } else if failed > 0 { 1 } else { 0 })
+}
+
+// The numbers in "3 passed, 1 failed", or null for another line
+fn summaryOf(line: String): List<Int>? {
+    let parts = line.split(" ")
+    if parts.size != 4 || parts[1] != "passed," || parts[3] != "failed" {
+        return null
+    }
+    let p = digitsOf(parts[0])
+    let f = digitsOf(parts[2])
+    if p == null || f == null {
+        return null
+    }
+    return [p, f]
+}
+
+fn digitsOf(text: String): Int? {
+    if text.isEmpty() || !text.toList().all({ c -> c.isDigit() }) {
+        return null
+    }
+    return text.toIntOrNull()
+}
+
+// True if [file] has a test block (or can't be parsed: then testing it shows the error)
+fn hasTests(file: String): Bool {
+    let source = read(file, nameOf(file))
+    match catchingErrors({ Parser(Lexer(source, nameOf(file)).tokenize()).parseProgram() }) {
+        Ok(program) -> return program.any({ s -> s is TestDecl })
+        Err(_) -> return true
     }
 }
 
@@ -295,19 +542,11 @@ fn codeLine(location: String): String? {
     return "{indent}{" ".repeat(number.length)} |\n{indent}{n} | {source.lines()[n - 1]}"
 }
 
-// The path of [file] from the root, as far as it can tell (it uses $PWD)
-fn absolute(file: String): String {
-    if file.startsWith("/") || file.startsWith("\\") || (file.length > 1 && file.substring(1, 2) == ":") {
-        return file
-    }
-    return "{env("PWD") ?? ""}/{file}"
-}
-
-// A file's text, which is also kept for error messages
-fn read(path: String): String {
+// A file's text, which is also kept (as [name]) for error messages
+fn read(path: String, name: String): String {
     match readFile(path) {
         Ok(text) -> {
-            sources[path] = text
+            sources[name] = text
             return text
         }
         Err(message) -> {
@@ -323,14 +562,29 @@ let maxErrors = 10
 // A type-checked program
 data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
 
-// Type-checks a program, and shows its errors (or, if there are none and [showWarnings], its warnings) like `zyn run` does
-fn check(file: String, showWarnings: Bool): Checked {
-    let program = Parser(Lexer(read(file), file).tokenize()).parseProgram()
+// Type-checks a program, and shows its errors (or, if there are none and [showWarnings], its warnings) like `zyn run`
+// does. Null if it has errors
+fn check(target: Program, showWarnings: Bool): Checked? {
+    let parsed = catchingErrors({ Parser(Lexer(read(target.path, target.name), target.name).tokenize()).parseProgram() })
+    let program = match parsed {
+        Ok(p) -> p
+        Err(error) -> {
+            eprintln(error.formatted())
+            return null
+        }
+    }
     sources[PRELUDE_FILE] = PRELUDE
     let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
-    let folder = if file.contains("/") { file.substring(0, lastSlash(file)) } else { "" }
-    let checker = Checker(ModuleLoader(folder))
-    let errors = checker.check(program, prelude)
+    let checker = Checker(ModuleLoader(target.root))
+    let checking = catchingErrors({ checker.check(program, prelude) })
+    let errors = match checking {
+        Ok(e) -> e
+        Err(error) -> {
+            // A syntax error in an imported file
+            eprintln(error.formatted())
+            return null
+        }
+    }
     if showWarnings && errors.isEmpty() && checker.warnings.isNotEmpty() {
         let sorted = checker.warnings.distinct().sortedBy({ w -> w.pos.col }).sortedBy({ w -> w.pos.line }).sortedBy({ w -> w.pos.file })
         eprintln(sorted.joinToString("\n\n", { w -> show(w) }) + "\n")
@@ -340,16 +594,19 @@ fn check(file: String, showWarnings: Bool): Checked {
         if errors.size > maxErrors {
             eprintln("\n... and {errors.size - maxErrors} more errors")
         }
-        exit(65)
+        return null
     }
     return Checked(checker, program, prelude)
 }
 
-// A program as C. With [testMode], the program runs the main file's tests
-fn compileToC(file: String, testMode: Bool): String {
-    let checked = check(file, true)
-    let files = programFiles(checked.checker, checked.program, checked.prelude, file)
-    return NativeCompiler(checked.checker, file).compile(files, testMode)
+// A program as C, or null after showing its errors. With [testMode], the program runs the main file's tests
+fn compileToC(target: Program, testMode: Bool): String? {
+    let checked = check(target, true)
+    if checked == null {
+        return null
+    }
+    let files = programFiles(checked.checker, checked.program, checked.prelude, target.name)
+    return NativeCompiler(checked.checker, target.name).compile(files, testMode)
 }
 
 fn show(problem: Problem): String = formatError(problem.kind, problem.message, problem.pos)
