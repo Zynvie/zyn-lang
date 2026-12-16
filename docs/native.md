@@ -13,6 +13,8 @@ The executable prints exactly what `zyn run` prints for the same program. `zyn r
 
 Native builds compile Zyn to C, which [Zig](https://ziglang.org)'s C compiler turns into machine code. If you don't have Zig, Zyn downloads it the first time it's needed (about 80 MB, once, into `~/.zyn`). The download is checked against fixed SHA-256 sums, so Zyn only runs the exact files it was built with.
 
+The compiler that turns your program into C is written in Zyn itself (it's in `compiler/` in Zyn's repository). The first native build on a computer builds it, which takes about half a minute; after that, building a program takes well under a second plus Zig's time. `ZYN_NATIVE_CODEGEN=kotlin` makes Zyn use the code generator built into it instead; both make exactly the same C.
+
 Zyn uses, in this order: `$ZYN_ZIG`, a `zig` on your `PATH`, its own downloaded copy, or the `ziglang` Python package. `ZYN_NO_ZIG_DOWNLOAD=1` turns the download off.
 
 ## Other systems
