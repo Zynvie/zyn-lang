@@ -1,0 +1,119 @@
+// Compiles a program for the JVM: gen/jvm.zyn turns it into Java source, which the Java helper compiles with javac
+// against Zyn's Java runtime (gen/jvmruntime.zyn, compiled once into ~/.zyn/jvm-runtime).
+
+import gen.jvm.{JavaFile, JLine}
+import gen.jvmruntime.{JVM_RUNTIME_FILES}
+import gen.zig.{zynHome, hashName, onWindows}
+import check.java.{JavaClasses, jdkCommand, withoutJavaNotes}
+
+// The folder with Zyn's runtime classes (zyn/runtime/*.class), compiled the first time they're needed
+fn jvmRuntimeFolder(): Result<String, String> {
+    let all = JVM_RUNTIME_FILES.map({ f -> f.name + "\n" + f.text }).joinToString("\n")
+    let dir = "{zynHome()}/jvm-runtime/{hashName(all)}"
+    let classes = "{dir}/classes"
+    if fileExists("{classes}/zyn/runtime/Zyn.class") {
+        return Ok(classes)
+    }
+    let src = "{dir}/src/zyn/runtime"
+    match makeDirectory(src) {
+        Err(e) -> return Err(e)
+        Ok(_) -> {}
+    }
+    let paths = mutableListOf<String>()
+    for f in JVM_RUNTIME_FILES {
+        let path = "{src}/{f.name}"
+        match writeFile(path, f.text) {
+            Err(e) -> return Err(e)
+            Ok(_) -> {}
+        }
+        paths.add(path)
+    }
+    let command = [jdkCommand("javac"), "-nowarn", "-encoding", "UTF-8", "-d", classes] + paths
+    return match runCommand(command) {
+        Ok(r) -> if r.exitCode == 0 && fileExists("{classes}/zyn/runtime/Zyn.class") {
+            Ok(classes)
+        } else {
+            Err("javac couldn't compile Zyn's runtime:\n" + withoutJavaNotes(r.errorOutput + r.output).trim())
+        }
+        Err(_) -> Err("Running Zyn on the JVM needs a JDK, and javac wasn't found. Install one (version 21 or newer), and put it on the PATH or set JAVA_HOME")
+    }
+}
+
+// Writes [files] into [out]/src, each with the .zyn lines of its Java lines (in a .lines file next to it), and
+// compiles them into [out]/classes. Ok: the classes folder; Err: what went wrong (javac's errors)
+fn compileJava(java: JavaClasses, files: List<JavaFile>, out: String, classpath: List<String>): Result<String, String> {
+    let classes = "{out}/classes"
+    let paths = mutableListOf<String>()
+    for f in files {
+        let path = "{out}/src/{f.path}"
+        let slash = lastSlashOf(path)
+        match makeDirectory(path.substring(0, slash)) {
+            Err(e) -> return Err(e)
+            Ok(_) -> {}
+        }
+        let text = StringBuilder()
+        let lines = StringBuilder()
+        lines.append(f.zynFile)
+        for l in f.lines {
+            text.append(l.text)
+            text.append("\n")
+            lines.append("\n{l.line}")
+        }
+        lines.append("\n")
+        match writeFile(path, text.toString()) {
+            Err(e) -> return Err(e)
+            Ok(_) -> {}
+        }
+        match writeFile(path + ".lines", lines.toString()) {
+            Err(e) -> return Err(e)
+            Ok(_) -> {}
+        }
+        paths.add(path)
+    }
+    match makeDirectory(classes) {
+        Err(e) -> return Err(e)
+        Ok(_) -> {}
+    }
+    return match java.compile(classes, classpath, paths) {
+        Ok(_) -> Ok(classes)
+        Err(e) -> Err(withJavaLines(e))
+    }
+}
+
+// javac's errors ("Dog.java:12: cannot find symbol"), each with its line of Java
+fn withJavaLines(errors: String): String {
+    let result = mutableListOf<String>()
+    for line in errors.lines() {
+        result.add(line)
+        let parts = line.split(":")
+        if parts.size >= 3 && parts[0].endsWith(".java") {
+            match parts[1].toInt() {
+                Ok(n) -> match readFile(parts[0]) {
+                    Ok(text) -> {
+                        let lines = text.lines()
+                        if n >= 1 && n <= lines.size {
+                            result.add("    | " + lines[n - 1].trim())
+                        }
+                    }
+                    Err(_) -> {}
+                }
+                Err(_) -> {}
+            }
+        }
+    }
+    return result.joinToString("\n")
+}
+
+// The classpath as the java command takes it
+fn classpathText(parts: List<String>): String = parts.joinToString(if onWindows() { ";" } else { ":" })
+
+fn lastSlashOf(text: String): Int {
+    var at = -1
+    let chars = text.toList()
+    for i in 0..<chars.size {
+        if chars[i] == '/' {
+            at = i
+        }
+    }
+    return at
+}

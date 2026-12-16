@@ -32,6 +32,9 @@ import check.symbols.{Problem}
 import syntax.ast.{Stmt}
 import syntax.token.{Pos}
 import gen.native.{NativeCompiler, programFiles}
+import gen.jvm.{JvmCompiler, jvmClassName}
+import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText}
+import check.java.{jdkCommand}
 import format.{format}
 import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
 import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath}
@@ -88,6 +91,10 @@ fn command(args: List<String>) {
                 run(args, false)
                 return
             }
+            if (args[0] == "jvm" || args[0] == "jvm-test") && args.size >= 2 {
+                // For testing the JVM generator: compiles FILE to Java, and runs it (or its tests)
+                exit(runJvm(args[1], args.drop(2), args[0] == "jvm-test"))
+            }
             if args.size != 2 {
                 usage()
             }
@@ -118,6 +125,17 @@ fn command(args: List<String>) {
                 }
                 "c" -> print(compileToC(target, false) ?? exit(65))
                 "c-test" -> print(compileToC(target, true) ?? exit(65))
+                "java" -> {
+                    // The Java the JVM generator writes (to test it)
+                    let checked = check(target, true, envClasspath()) ?? exit(65)
+                    let files = programFiles(checked.checker, checked.program, checked.prelude, target.name)
+                    for f in JvmCompiler(checked.checker, target.name, "").compile(files) {
+                        println("// ---- {f.path}")
+                        for l in f.lines {
+                            println(l.text)
+                        }
+                    }
+                }
                 "format" -> print(format(read(file, file), file))
                 "tolerant" -> {
                     // As an editor parses: the tree of what could be read, then every syntax error
@@ -720,7 +738,7 @@ data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
 
 // Type-checks a program, and shows its errors (or, if there are none and [showWarnings], its warnings) like `zyn run`
 // does. Null if it has errors
-fn check(target: Program, showWarnings: Bool): Checked? {
+fn check(target: Program, showWarnings: Bool, classpath: List<String> = []): Checked? {
     let parsed = catchingErrors({ Parser(Lexer(read(target.path, target.name), target.name).tokenize()).parseProgram() })
     let program = match parsed {
         Ok(p) -> p.filter({ s -> keepTest(s, target.only) })
@@ -731,7 +749,7 @@ fn check(target: Program, showWarnings: Bool): Checked? {
     }
     sources[PRELUDE_FILE] = PRELUDE
     let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
-    let checker = Checker(ModuleLoader(target.root))
+    let checker = Checker(ModuleLoader(target.root, mutableMapOf<String, String>(), false, classpath))
     let checking = catchingErrors({ checker.check(program, prelude) })
     let errors = match checking {
         Ok(e) -> e
@@ -753,6 +771,66 @@ fn check(target: Program, showWarnings: Bool): Checked? {
         return null
     }
     return Checked(checker, program, prelude)
+}
+
+// For now, the classpath of `jvm` and `java` is $CLASSPATH
+fn envClasspath(): List<String> = env("CLASSPATH")?.split(if onWindows() { ";" } else { ":" })?.filter({ p -> p != "" }) ?? []
+
+// Compiles [file] for the JVM with gen/jvm.zyn and runs it (or, with [testMode], its tests). Gives the exit code
+fn runJvm(file: String, programArgs: List<String>, testMode: Bool): Int {
+    let target = Program(file, file, if file.contains("/") { file.substring(0, lastSlash(file)) } else { "" }, null)
+    let classpath = envClasspath()
+    let checked = check(target, true, classpath) ?? exit(65)
+    let files = programFiles(checked.checker, checked.program, checked.prelude, target.name)
+    let compiler = JvmCompiler(checked.checker, target.name, "")
+    let javaFiles = compiler.compile(files)
+    let mainClass = jvmClassName(compiler.classFor(""))
+    let runtime = match jvmRuntimeFolder() {
+        Ok(dir) -> dir
+        Err(message) -> {
+            eprintln("Error: {message}")
+            exit(70)
+        }
+    }
+    // Compiled once for each version of the Java
+    let all = StringBuilder()
+    for f in javaFiles {
+        all.append(f.path)
+        for l in f.lines {
+            all.append(l.text)
+            all.append("\n")
+        }
+    }
+    let out = "{zynHome()}/jvm-run/{hashName(all.toString())}"
+    let java = checked.checker.loader.java
+    let classes = "{out}/classes"
+    if !fileExists("{out}/done") {
+        match compileJava(java, javaFiles, out, [runtime] + classpath) {
+            Ok(_) -> writeFile("{out}/done", "").unwrap()
+            Err(message) -> {
+                eprintln("Error: javac couldn't compile the generated Java (a bug in the compiler):\n{message}")
+                exit(70)
+            }
+        }
+    }
+    java.close()
+    let cp = classpathText([runtime, classes] + classpath)
+    // Java reads the command line in the system's encoding: UTF-8 unless a locale says otherwise
+    let locale = env("LC_ALL") ?? env("LC_CTYPE") ?? env("LANG") ?? ""
+    let utf8 = onWindows() || locale.lowercase().contains("utf-8") || locale.lowercase().contains("utf8")
+    let start = (if utf8 { [] } else { ["env", "LC_ALL=C.UTF-8"] }) + [jdkCommand("java"), "-cp", cp]
+    let command = if testMode {
+        start + ["zyn.runtime.Zyn", "--test", mainClass, target.name]
+    } else {
+        start + [mainClass] + programArgs
+    }
+    return match runAttached(command) {
+        Ok(code) -> code
+        Err(message) -> {
+            eprintln("Error: {message}")
+            70
+        }
+    }
 }
 
 // A program as C, or null after showing its errors. With [testMode], the program runs the main file's tests

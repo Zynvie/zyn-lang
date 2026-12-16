@@ -42,9 +42,11 @@ data JMethod(
     nullable: Bool,
     // Its JVM descriptor, like (Ljava/lang/String;)V
     descriptor: String,
+    // It declares exceptions that Java makes callers catch (IOException, ...)
+    checked: Bool,
 )
 
-data JConstructor(isProtected: Bool, varargs: Bool, typeParams: List<String>, params: List<JParam>, descriptor: String)
+data JConstructor(isProtected: Bool, varargs: Bool, typeParams: List<String>, params: List<JParam>, descriptor: String, checked: Bool)
 
 data JField(name: String, isStatic: Bool, isFinal: Bool, isPublic: Bool, declaring: String, type: JType, raw: String, nullable: Bool)
 
@@ -343,6 +345,20 @@ class JavaClasses(let classpath: List<String>) {
         return result
     }
 
+    // Compiles Java files into the folder [out] with javac, in the helper (see ZynJava.java's compile). Err has
+    // javac's messages
+    fn compile(out: String, classpath: List<String>, files: List<String>): Result<Bool, String> {
+        let separator = if onWindows() { ";" } else { ":" }
+        let answer = ask("compile " + ([out, classpath.joinToString(separator)] + files).joinToString("\t"))
+        if answer == null {
+            return Err(problem ?? "The Java helper stopped working")
+        }
+        if answer.get("ok")?.bool() == true {
+            return Ok(true)
+        }
+        return Err(answer.get("errors")?.text() ?? answer.get("error")?.text() ?? "javac failed")
+    }
+
     // Ends the helper, if it was started
     fn close() {
         let h = helper
@@ -505,6 +521,7 @@ fn readMethod(j: Json): JMethod = JMethod(
     j.get("rawReturns")?.text() ?? "",
     flag(j, "nullable"),
     j.get("descriptor")?.text() ?? "",
+    flag(j, "checked"),
 )
 
 fn readConstructor(j: Json): JConstructor = JConstructor(
@@ -513,6 +530,7 @@ fn readConstructor(j: Json): JConstructor = JConstructor(
     strings(j.get("typeParams")),
     readParams(j.get("params")),
     j.get("descriptor")?.text() ?? "",
+    flag(j, "checked"),
 )
 
 fn readField(j: Json): JField = JField(

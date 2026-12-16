@@ -3,6 +3,7 @@
 //
 //     compiler/build/zyn-compiler run tests/run.zyn             runs each program with the interpreter
 //     compiler/build/zyn-compiler run tests/run.zyn --native    also builds each as a native executable
+//     compiler/build/zyn-compiler run tests/run.zyn --jvm       also compiles each for the JVM (with javac)
 //     compiler/build/zyn-compiler run tests/run.zyn class/      only the cases whose path has "class/" in it
 //     compiler/build/zyn-compiler run tests/run.zyn --update    writes what the interpreter does into .expected files
 //
@@ -31,8 +32,8 @@
 //
 // A case with a <name>.skip file doesn't run: the file says why.
 //
-// Native executables must end with the same exit code and print the same output, but their errors aren't compared:
-// they only know an error's line, not its column. They collect garbage very often, to test the collector too.
+// Native executables (and JVM programs) must end with the same exit code and print the same output, but their errors
+// aren't compared: they only know an error's line, not its column. They collect garbage very often, to test the collector too.
 //
 // It runs programs with `sh`, so it needs a Unix-like system.
 
@@ -45,9 +46,12 @@ fn main(args: List<String>) {
         exit(64)
     }
     let native = args.contains("--native")
+    let jvm = args.contains("--jvm")
     let update = args.contains("--update")
     let filters = args.filter({ a -> !a.startsWith("--") })
     let compiler = absolute(COMPILER)
+    // $ZYN_JVM_COMPILER: a command to use for --jvm instead (like a script running compiler/src/main.zyn from source)
+    let jvmCompiler = env("ZYN_JVM_COMPILER") ?? compiler
     let cases = findCases().filter({ c -> filters.isEmpty() || filters.any({ f -> c.path.contains(f) }) })
     let formatting = !update && (filters.isEmpty() || filters.contains("formatting"))
     if cases.isEmpty() && !formatting {
@@ -84,6 +88,11 @@ fn main(args: List<String>) {
                 let built = runCase(c, prepare(c), compiler, [mode, "--native"])
                 problem = compare("{c.path} ({mode} --native)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
                     Ran(built.exitCode, withoutCode(built.output, mode), ""), false)
+            }
+            if problem == null && jvm && expected.exitCode != 65 && c.kind != COMMAND && c.kind != SCRIPT {
+                let ran = runCase(c, prepare(c), jvmCompiler, [if mode == "run" { "jvm" } else { "jvm-test" }])
+                problem = compare("{c.path} ({mode} --jvm)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
+                    Ran(ran.exitCode, withoutCode(ran.output, mode), ""), false)
             }
             if problem != null {
                 failures += 1
