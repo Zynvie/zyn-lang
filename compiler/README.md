@@ -9,7 +9,7 @@ builds it and compares the two on every Zyn file in the repository, every exampl
 | Step | | Command |
 |---|---|---|
 | Lexer | done | `zyn-compiler tokens FILE` |
-| Parser | | |
+| Parser | done | `zyn-compiler ast FILE` |
 | Type checker | | |
 | C generation | | |
 | Compiling itself | | |
@@ -20,6 +20,7 @@ Build and try it:
 cd compiler
 zyn build --native
 build/zyn-compiler tokens src/main.zyn
+build/zyn-compiler ast src/main.zyn
 ```
 
 Known differences: `Char.isLetter()` in native programs only knows Latin, Greek and Cyrillic letters, so identifiers

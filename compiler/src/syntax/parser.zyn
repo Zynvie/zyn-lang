@@ -1,0 +1,1378 @@
+// Turns tokens into a syntax tree by recursive descent, exactly as the Kotlin compiler's Parser.kt does (without its
+// tolerant mode for editors). The first syntax error ends the compiler, as it does in the Kotlin one.
+//
+// Operator precedence, lowest to highest:
+//   |>   ||   &&   == !=   < <= > >=   ??   .. ..<   + -   * / %   unary - !   calls, .member, [index]
+
+import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
+import syntax.lexer.{Lexer}
+import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, nextId, pos}
+import report.{syntaxError}
+
+// [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
+class Parser(let tokens: List<Token>, let signatures: Bool = false) {
+    var current = 0
+
+    // What kind of code we're inside, so `break` and `return` can be checked
+    var loopDepth = 0
+    var inFunction = false
+    var inLambda = false
+    var blockDepth = 0
+
+    // False while parsing an `if`/`while`/`for` header, where `{` starts the body, not a trailing lambda.
+    // Parentheses turn it back on: `if list.any({ it > 3 }) { ... }`
+    var allowTrailingLambda = true
+
+    fn parseProgram(): List<Stmt> {
+        let statements = mutableListOf<Stmt>()
+        skipNewlines()
+        while !check(EOF) {
+            if check(IMPORT) && statements.any({ s -> !isImport(s) }) {
+                syntaxError("Imports must come at the top of the file", peek().pos)
+            }
+            statements.add(statement())
+            endOfStatement()
+            skipNewlines()
+        }
+        return statements
+    }
+
+    // Parses the code inside a string interpolation, which must be exactly one expression
+    fn parseInterpolation(): Expr {
+        skipNewlines()
+        if check(EOF) {
+            syntaxError("Empty \{\} in a string", peek().pos)
+        }
+        let expr = expression()
+        skipNewlines()
+        if !check(EOF) {
+            syntaxError("Expected '\}' to end the interpolation, but found {peek().describe()}", peek().pos)
+        }
+        return expr
+    }
+
+    // Parses the built-in signatures: one `fn` per line, without bodies
+    fn parseSignatures(): List<FnNode> {
+        let result = mutableListOf<FnNode>()
+        skipNewlines()
+        while !check(EOF) {
+            consume(FN, "Expected 'fn'")
+            result.add(function(false, false, false, false))
+            skipNewlines()
+        }
+        return result
+    }
+
+    // ---- Statements ----
+
+    fn statement(): Stmt {
+        if check(AT) {
+            return annotated(false, false)
+        }
+        if matches(LET) {
+            return letStatement(false)
+        }
+        if matches(VAR) {
+            return letStatement(true)
+        }
+        if matches(FN) {
+            return FnDecl(function(false, false, false, false))
+        }
+        if check(IMPORT) {
+            return importStatement()
+        }
+        if check(TEST) {
+            return testDeclaration()
+        }
+        if check(DATA) || check(ENUM) || check(CLASS) || check(INTERFACE) || (check(OPEN) && tokens[current + 1].type == CLASS) {
+            let keyword = advance()
+            if blockDepth > 0 {
+                syntaxError("'{keyword.text}' types must be declared at the top level of a file", keyword.pos)
+            }
+            return match keyword.type {
+                DATA -> dataDeclaration()
+                ENUM -> enumDeclaration()
+                OPEN -> {
+                    advance()
+                    classDeclaration(keyword, true, false)
+                }
+                CLASS -> classDeclaration(keyword, false, false)
+                _ -> classDeclaration(keyword, false, true)
+            }
+        }
+        if check(OPEN) || check(OVERRIDE) {
+            syntaxError("'{peek().text}' can only be used inside a class", peek().pos)
+        }
+        if matches(RETURN) {
+            return returnStatement()
+        }
+        if matches(WHILE) {
+            return whileStatement()
+        }
+        if matches(FOR) {
+            return forStatement()
+        }
+        if check(BREAK) || check(CONTINUE) {
+            return breakOrContinue()
+        }
+        if check(LBRACE) && !startsLambdaWithParams() {
+            syntaxError("A block can't stand on its own. Use it with if, while or for", peek().pos)
+        }
+        return expressionOrAssignment()
+    }
+
+    // Annotations, then the declaration they belong to: `@EventHandler fn onJoin(...)`. [inClass] parses a class
+    // member after them
+    fn annotated(inClass: Bool, isInterface: Bool): Stmt {
+        let annotations = mutableListOf<Annotation>()
+        while check(AT) {
+            let at = advance()
+            let name = StringBuilder()
+            name.append(consume(IDENTIFIER, "Expected an annotation name after '@'").text)
+            while matches(DOT) {
+                name.append('.').append(consume(IDENTIFIER, "Expected a name after '.'").text)
+            }
+            let args = mutableListOf<NamedArg>()
+            if matches(LPAREN) {
+                skipNewlines()
+                while !check(RPAREN) {
+                    let named = check(IDENTIFIER) && tokens[current + 1].type == EQ
+                    var argName = "value"
+                    if named {
+                        argName = advance().text
+                        advance()
+                    }
+                    skipNewlines()
+                    args.add(NamedArg(argName, expression()))
+                    skipNewlines()
+                    if !matches(COMMA) {
+                        break
+                    }
+                    skipNewlines()
+                }
+                consume(RPAREN, "Expected ')' after the annotation's values")
+            }
+            annotations.add(Annotation(name.toString(), args, at.pos))
+            skipNewlines()
+        }
+        let decl = if inClass { classMember(isInterface) } else { statement() }
+        return match decl {
+            FnDecl(f) -> FnDecl(f.copy(annotations = annotations))
+            ClassDecl(c) -> ClassDecl(c.copy(annotations = annotations))
+            LetStmt(l) -> LetStmt(l.copy(annotations = annotations))
+            _ -> syntaxError("Annotations can only go before fn, class, interface, let or var", annotations.first().pos)
+        }
+    }
+
+    fn letStatement(mutable: Bool): Stmt {
+        let keyword = previous()
+        let name = consume(IDENTIFIER, "Expected a variable name after '{keyword.text}'")
+        let type = if matches(COLON) { typeRef() } else { null }
+        if !check(EQ) {
+            syntaxError("Variables need a starting value, like: {keyword.text} {name.text} = ...", peek().pos)
+        }
+        advance()
+        return LetStmt(LetDecl(name.text, mutable, type, expression(), keyword.pos, listOf(), nextId()))
+    }
+
+    fn function(isOpen: Bool, isOverride: Bool, allowAbstract: Bool, inClass: Bool): FnNode {
+        let keyword = previous()
+        let receiver = receiverType()
+        if receiver != null && inClass {
+            syntaxError("Extension functions can't be declared inside a class", receiver.pos())
+        }
+        let name = consume(IDENTIFIER, "Expected a function name after 'fn'")
+        let typeParams = typeParameters()
+
+        consume(LPAREN, "Expected '(' after the function name")
+        let params = parameterList("parameter", false)
+        let returnType = if matches(COLON) { typeRef() } else { null }
+        if signatures {
+            return FnNode(name.text, params, returnType, Block(listOf(), keyword.pos), false, keyword.pos, typeParams, receiver, false, false, false, listOf(), nextId())
+        }
+        if allowAbstract && !check(EQ) && !check(LBRACE) {
+            if returnType == null {
+                syntaxError("A method without a body needs a return type, like: fn {name.text}(): Unit", peek().pos)
+            }
+            return FnNode(name.text, params, returnType, Block(listOf(), keyword.pos), false, keyword.pos, typeParams, null, true, false, true, listOf(), nextId())
+        }
+
+        let wasInFunction = inFunction
+        let wasInLambda = inLambda
+        let outerLoopDepth = loopDepth
+        inFunction = true
+        inLambda = false
+        loopDepth = 0
+        var result: FnNode? = null
+        if matches(EQ) {
+            skipNewlines()
+            let expr = expression()
+            let body = Block(listOf(ExprStmt(expr, expr.pos(), nextId())), expr.pos())
+            result = FnNode(name.text, params, returnType, body, true, keyword.pos, typeParams, receiver, isOpen, isOverride, false, listOf(), nextId())
+        } else {
+            if !check(LBRACE) {
+                syntaxError("Expected '\{' or '=' to start the function body", peek().pos)
+            }
+            result = FnNode(name.text, params, returnType, block(), false, keyword.pos, typeParams, receiver, isOpen, isOverride, false, listOf(), nextId())
+        }
+        inFunction = wasInFunction
+        inLambda = wasInLambda
+        loopDepth = outerLoopDepth
+        return result ?? syntaxError("unreachable", keyword.pos)
+    }
+
+    // In `fn String.shout()` or `fn List<T>.second<T>()`, parses the type before the dot
+    fn receiverType(): TypeRef? {
+        let start = current
+        let type = tryTypeRef()
+        if type != null && matches(DOT) {
+            return type
+        }
+        current = start
+        return null
+    }
+
+    // `<T, R>` after a name. Built-in signatures may add a bound: `<N: Number>`
+    fn typeParameters(): List<TypeParam> {
+        if !matches(LT) {
+            return listOf()
+        }
+        let params = mutableListOf<TypeParam>()
+        while true {
+            let name = consume(IDENTIFIER, "Expected a type parameter name, like T")
+            if params.any({ p -> p.name == name.text }) {
+                syntaxError("Duplicate type parameter '{name.text}'", name.pos)
+            }
+            let bound = if signatures && matches(COLON) { consume(IDENTIFIER, "Expected a bound").text } else { null }
+            params.add(TypeParam(name.text, bound, name.pos))
+            if !matches(COMMA) {
+                break
+            }
+        }
+        consume(GT, "Expected '>' after the type parameters")
+        return params
+    }
+
+    // Parses `name: Type = default, ...)` after an opening '('. Used by fn and data.
+    // With [stopAfterOne], parses a single parameter and doesn't consume the ')'
+    fn parameterList(what: String, stopAfterOne: Bool): List<Param> {
+        let params = mutableListOf<Param>()
+        if !check(RPAREN) {
+            while true {
+                if check(RPAREN) {
+                    break // trailing comma
+                }
+                let vararg = signatures && check(IDENTIFIER) && peek().text == "vararg" && tokens[current + 1].type == IDENTIFIER
+                if vararg {
+                    advance()
+                }
+                let name = consume(IDENTIFIER, "Expected a {what} name")
+                if !check(COLON) {
+                    syntaxError("The {what} '{name.text}' needs a type, like: {name.text}: Int", peek().pos)
+                }
+                advance()
+                if params.any({ p -> p.name == name.text }) {
+                    syntaxError("Duplicate {what} '{name.text}'", name.pos)
+                }
+                let type = typeRef()
+                let default = if matches(EQ) { expression() } else { null }
+                params.add(Param(name.text, type, name.pos, default, vararg))
+                if stopAfterOne {
+                    return params
+                }
+                if !matches(COMMA) {
+                    break
+                }
+            }
+        }
+        consume(RPAREN, "Expected ')' after the {what}s")
+        return params
+    }
+
+    fn dataDeclaration(): Stmt {
+        let keyword = previous()
+        if check(CLASS) {
+            syntaxError("Write 'data User(...)' in Zyn, not 'data class'", peek().pos)
+        }
+        let name = consume(IDENTIFIER, "Expected a name after 'data'")
+        let typeParams = typeParameters()
+        consume(LPAREN, "Expected '(' and the fields, like: data {name.text}(x: Int)")
+        let fields = parameterList("field", false)
+        if check(LBRACE) {
+            syntaxError("Data types can't have a body. Add methods with extension functions: fn {name.text}.describe(): String = ...", peek().pos)
+        }
+        return DataDecl(DataNode(name.text, fields, keyword.pos, typeParams, nextId()))
+    }
+
+    fn enumDeclaration(): Stmt {
+        let keyword = previous()
+        let name = consume(IDENTIFIER, "Expected a name after 'enum'")
+        let typeParams = typeParameters()
+        let openBrace = consume(LBRACE, "Expected '\{' and the variants of the enum")
+        let variants = mutableListOf<EnumVariantDecl>()
+        skipNewlines()
+        while !check(RBRACE) {
+            if check(EOF) {
+                syntaxError("This '\{' is never closed", openBrace.pos)
+            }
+            let variant = consume(IDENTIFIER, "Expected a variant name")
+            if variants.any({ v -> v.name == variant.text }) {
+                syntaxError("Duplicate variant '{variant.text}'", variant.pos)
+            }
+            let fields = if matches(LPAREN) { parameterList("field", false) } else { null }
+            variants.add(EnumVariantDecl(variant.text, fields, variant.pos))
+            if !matches(COMMA) && !check(RBRACE) && !check(NEWLINE) {
+                syntaxError("Expected ',' or a new line between variants, but found {peek().describe()}", peek().pos)
+            }
+            skipNewlines()
+        }
+        advance()
+        if variants.isEmpty() {
+            syntaxError("An enum needs at least one variant", openBrace.pos)
+        }
+        return EnumDecl(EnumNode(name.text, variants, keyword.pos, typeParams, nextId()))
+    }
+
+    // ---- Classes ----
+
+    fn classDeclaration(keyword: Token, isOpen: Bool, isInterface: Bool): Stmt {
+        let what = if isInterface { "interface" } else { "class" }
+        let name = consume(IDENTIFIER, "Expected a name after '{what}'")
+        let typeParams = typeParameters()
+
+        let params = mutableListOf<ClassParam>()
+        if check(LPAREN) {
+            if isInterface {
+                syntaxError("Interfaces don't have constructors", peek().pos)
+            }
+            advance()
+            while !check(RPAREN) {
+                let property = check(LET) || check(VAR)
+                let mutable = check(VAR)
+                if property {
+                    advance()
+                }
+                let p = parameterList("parameter", true)[0]
+                if params.any({ c -> c.param.name == p.name }) {
+                    syntaxError("Duplicate parameter '{p.name}'", p.pos)
+                }
+                params.add(ClassParam(p, property, mutable))
+                if !matches(COMMA) {
+                    break
+                }
+            }
+            consume(RPAREN, "Expected ')' after the constructor parameters")
+        }
+
+        let supers = mutableListOf<SuperRef>()
+        if matches(COLON) {
+            while true {
+                let type = typeRef()
+                match type {
+                    NamedType(typeName, _, _, typePos) -> {
+                        if check(LPAREN) {
+                            // `{` after the arguments starts the class body, not a trailing lambda
+                            let outer = allowTrailingLambda
+                            allowTrailingLambda = false
+                            let call = finishCall(Variable(typeName, typePos, nextId()), listOf())
+                            allowTrailingLambda = outer
+                            supers.add(SuperRef(type, call.args, call.named, typePos))
+                        } else {
+                            supers.add(SuperRef(type, null, listOf(), typePos))
+                        }
+                    }
+                    FunctionType(_, _, typePos) -> syntaxError("Expected a class or interface name", typePos)
+                }
+                if !matches(COMMA) {
+                    break
+                }
+            }
+        }
+
+        let members = mutableListOf<Stmt>()
+        if check(LBRACE) {
+            let openBrace = advance()
+            skipNewlines()
+            while !check(RBRACE) {
+                if check(EOF) {
+                    syntaxError("This '\{' is never closed", openBrace.pos)
+                }
+                members.add(classMember(isInterface))
+                if !check(RBRACE) {
+                    endOfStatement()
+                }
+                skipNewlines()
+            }
+            advance()
+        }
+        return ClassDecl(ClassNode(name.text, typeParams, params, supers, members, isOpen, isInterface, keyword.pos, listOf(), nextId()))
+    }
+
+    fn classMember(isInterface: Bool): Stmt {
+        if check(AT) {
+            return annotated(true, isInterface)
+        }
+        let token = peek()
+        let isOpen = matches(OPEN)
+        let isOverride = !isOpen && matches(OVERRIDE)
+        // Class members are parsed like the inside of a function (types can't be declared in a class body)
+        if matches(FN) {
+            let outerDepth = blockDepth
+            blockDepth = 1
+            let f = function(isOpen, isOverride, isInterface, true)
+            blockDepth = outerDepth
+            return FnDecl(f)
+        }
+        if isOpen || isOverride {
+            syntaxError("Expected 'fn' after '{token.text}'", peek().pos)
+        }
+        if isInterface {
+            syntaxError("Interfaces can only contain methods (fn)", token.pos)
+        }
+        if matches(LET) {
+            return letStatement(false)
+        }
+        if matches(VAR) {
+            return letStatement(true)
+        }
+        if check(IDENTIFIER) && token.text == "init" && tokens[current + 1].type == LBRACE {
+            advance()
+            let outerDepth = blockDepth
+            blockDepth = 1
+            let body = block()
+            blockDepth = outerDepth
+            return InitBlock(body, token.pos, nextId())
+        }
+        syntaxError("A class body can only contain properties (let, var), methods (fn) and init \{ \} blocks", token.pos)
+    }
+
+    fn importStatement(): Stmt {
+        let keyword = advance()
+        if blockDepth > 0 {
+            syntaxError("Imports must be at the top level of a file", keyword.pos)
+        }
+        let path = mutableListOf(consume(IDENTIFIER, "Expected a module name after 'import'").text)
+        var names: MutableList<ImportName>? = null
+        while matches(DOT) {
+            if matches(LBRACE) {
+                let list = mutableListOf<ImportName>()
+                while true {
+                    if check(RBRACE) {
+                        break
+                    }
+                    let name = consume(IDENTIFIER, "Expected a name to import")
+                    list.add(ImportName(name.text, name.pos))
+                    if !matches(COMMA) {
+                        break
+                    }
+                }
+                consume(RBRACE, "Expected '\}' after the imported names")
+                if list.isEmpty() {
+                    syntaxError("Name at least one thing to import inside \{ \}", keyword.pos)
+                }
+                names = list
+                break
+            }
+            path.add(consume(IDENTIFIER, "Expected a module name after '.'").text)
+        }
+        return ImportStmt(path, names, keyword.pos, nextId())
+    }
+
+    fn testDeclaration(): Stmt {
+        let keyword = advance()
+        if blockDepth > 0 {
+            syntaxError("Tests must be at the top level of a file", keyword.pos)
+        }
+        let nameToken = consume(STRING, "Expected the test's name as a string, like: test \"adds numbers\" \{ ... \}")
+        let name = match stringLiteral(nameToken) {
+            StringLit(value, _, _) -> value
+            _ -> syntaxError("A test's name can't contain \{interpolation\}", nameToken.pos)
+        }
+        if !check(LBRACE) {
+            syntaxError("Expected '\{' to start the test", peek().pos)
+        }
+        return TestDecl(name, block(), keyword.pos, nextId())
+    }
+
+    fn returnStatement(): Stmt {
+        let keyword = previous()
+        if inLambda {
+            syntaxError("'return' can't be used in a lambda. The last expression is the lambda's value", keyword.pos)
+        } else if !inFunction {
+            syntaxError("'return' can only be used inside a function", keyword.pos)
+        }
+        let value = if check(NEWLINE) || check(RBRACE) || check(EOF) { null } else { expression() }
+        return ReturnStmt(value, keyword.pos, nextId())
+    }
+
+    fn whileStatement(): Stmt {
+        let keyword = previous()
+        let condition = headerExpression()
+        return WhileStmt(condition, loopBody(), keyword.pos, nextId())
+    }
+
+    fn forStatement(): Stmt {
+        let keyword = previous()
+        let names = mutableListOf(consume(IDENTIFIER, "Expected a variable name after 'for'").text)
+        if matches(COMMA) {
+            names.add(consume(IDENTIFIER, "Expected a second variable name after ','").text)
+        }
+        consume(IN, "Expected 'in' after the loop variable, like: for {names[0]} in 0..10")
+        let iterable = headerExpression()
+        return ForStmt(names, iterable, loopBody(), keyword.pos, nextId())
+    }
+
+    fn loopBody(): Block {
+        loopDepth += 1
+        let body = block()
+        loopDepth -= 1
+        return body
+    }
+
+    fn breakOrContinue(): Stmt {
+        let keyword = advance()
+        if loopDepth == 0 {
+            syntaxError("'{keyword.text}' can only be used inside a loop", keyword.pos)
+        }
+        return if keyword.type == BREAK { BreakStmt(keyword.pos, nextId()) } else { ContinueStmt(keyword.pos, nextId()) }
+    }
+
+    fn expressionOrAssignment(): Stmt {
+        let expr = expression()
+        let t = peek().type
+        if t == EQ || t == PLUS_EQ || t == MINUS_EQ || t == STAR_EQ || t == SLASH_EQ || t == PERCENT_EQ {
+            let op = advance()
+            match expr {
+                Variable(_, _, _) -> {}
+                Index(_, _, _, _) -> {}
+                Get(_, _, p, safe, _) -> {
+                    if safe {
+                        syntaxError("Can't assign through '?.'", p)
+                    }
+                }
+                _ -> syntaxError("Only variables, properties and items like list[0] can be assigned to", expr.pos())
+            }
+            return AssignStmt(expr, op, expression(), expr.pos(), nextId())
+        }
+        return ExprStmt(expr, expr.pos(), nextId())
+    }
+
+    fn endOfStatement() {
+        if matches(NEWLINE) || check(EOF) {
+            return
+        }
+        let token = peek()
+        if token.type == RBRACE {
+            syntaxError("Unexpected '\}' with no matching '\{'", token.pos)
+        }
+        syntaxError("Expected a new line after this statement, but found {token.describe()}", token.pos)
+    }
+
+    // ---- Blocks ----
+
+    fn block(): Block {
+        let openBrace = consume(LBRACE, "Expected '\{'")
+        return Block(statementsUntilBrace(openBrace), openBrace.pos)
+    }
+
+    // Parses statements up to and including the `}` matching [open]
+    fn statementsUntilBrace(openBrace: Token): List<Stmt> {
+        let statements = mutableListOf<Stmt>()
+        let outerTrailing = allowTrailingLambda
+        allowTrailingLambda = true
+        blockDepth += 1
+        skipNewlines()
+        while !check(RBRACE) {
+            if check(EOF) {
+                syntaxError("This '\{' is never closed", openBrace.pos)
+            }
+            statements.add(statement())
+            if !check(RBRACE) {
+                endOfStatement()
+            }
+            skipNewlines()
+        }
+        advance()
+        blockDepth -= 1
+        allowTrailingLambda = outerTrailing
+        return statements
+    }
+
+    // Parses an if/while/for/match header, where `{` means the body starts
+    fn headerExpression(): Expr {
+        let outer = allowTrailingLambda
+        allowTrailingLambda = false
+        let expr = expression()
+        allowTrailingLambda = outer
+        return expr
+    }
+
+    // ---- Types ----
+
+    fn typeRef(): TypeRef {
+        if check(LPAREN) {
+            let openBrace = advance()
+            let params = mutableListOf<TypeRef>()
+            if !check(RPAREN) {
+                params.add(typeRef())
+                while matches(COMMA) {
+                    params.add(typeRef())
+                }
+            }
+            consume(RPAREN, "Expected ')' after the parameter types")
+            consume(ARROW, "Expected '->' and a return type, like: (Int) -> Int")
+            return FunctionType(params, typeRef(), openBrace.pos)
+        }
+        let name = consume(IDENTIFIER, "Expected a type name")
+        let args = mutableListOf<TypeRef>()
+        if matches(LT) {
+            args.add(typeRef())
+            while matches(COMMA) {
+                args.add(typeRef())
+            }
+            consume(GT, "Expected '>' to close the type arguments")
+        }
+        let nullable = matches(QUESTION)
+        return NamedType(name.text, args, nullable, name.pos)
+    }
+
+    // Like typeRef, for trying whether a type comes next: null (with [current] anywhere) where typeRef would
+    // report an error
+    fn tryTypeRef(): TypeRef? {
+        if check(LPAREN) {
+            let openBrace = advance()
+            let params = mutableListOf<TypeRef>()
+            if !check(RPAREN) {
+                if !tryTypeInto(params) {
+                    return null
+                }
+                while matches(COMMA) {
+                    if !tryTypeInto(params) {
+                        return null
+                    }
+                }
+            }
+            if !matches(RPAREN) || !matches(ARROW) {
+                return null
+            }
+            let returns = tryTypeRef()
+            if returns == null {
+                return null
+            }
+            return FunctionType(params, returns, openBrace.pos)
+        }
+        if !check(IDENTIFIER) {
+            return null
+        }
+        let name = advance()
+        let args = mutableListOf<TypeRef>()
+        if matches(LT) {
+            if !tryTypeInto(args) {
+                return null
+            }
+            while matches(COMMA) {
+                if !tryTypeInto(args) {
+                    return null
+                }
+            }
+            if !matches(GT) {
+                return null
+            }
+        }
+        let nullable = matches(QUESTION)
+        return NamedType(name.text, args, nullable, name.pos)
+    }
+
+    // Adds the type that comes next to [types], if there is one
+    fn tryTypeInto(types: MutableList<TypeRef>): Bool {
+        let t = tryTypeRef()
+        if t == null {
+            return false
+        }
+        types.add(t)
+        return true
+    }
+
+    // ---- Expressions ----
+
+    fn expression(): Expr = pipe()
+
+    // `x |> f` becomes `f(x)`, and `x |> f(a, b)` becomes `f(x, a, b)`. The right side is parsed at call level,
+    // so `x |> f { ... }` and `x |> obj.method` work
+    fn pipe(): Expr {
+        var left = or()
+        while check(PIPE) {
+            let pipe = advance()
+            skipNewlines()
+            let right = unary()
+            let firstArg = left
+            left = match right {
+                Call(c) -> Call(CallNode(c.callee, listOf(firstArg) + c.args, pipe.pos, c.named, c.typeArgs, listOf(), nextId()))
+                _ -> Call(CallNode(right, listOf(firstArg), pipe.pos, listOf(), listOf(), listOf(), nextId()))
+            }
+        }
+        return left
+    }
+
+    fn or(): Expr {
+        var left = and()
+        while check(OR_OR) {
+            let op = advance()
+            left = Binary(left, op, and(), op.pos, nextId())
+        }
+        return left
+    }
+
+    fn and(): Expr {
+        var left = equality()
+        while check(AND_AND) {
+            let op = advance()
+            left = Binary(left, op, equality(), op.pos, nextId())
+        }
+        return left
+    }
+
+    fn equality(): Expr {
+        var left = comparison()
+        while check(EQ_EQ) || check(BANG_EQ) {
+            let op = advance()
+            left = Binary(left, op, comparison(), op.pos, nextId())
+        }
+        return left
+    }
+
+    fn comparison(): Expr {
+        var left = isCheck()
+        while check(LT) || check(LT_EQ) || check(GT) || check(GT_EQ) {
+            let op = advance()
+            left = Binary(left, op, isCheck(), op.pos, nextId())
+        }
+        return left
+    }
+
+    // `value is String`, `result is Err` or `shape is Shape.Circle`
+    fn isCheck(): Expr {
+        let value = elvis()
+        if !check(IS) {
+            return value
+        }
+        let keyword = advance()
+        let name = consume(IDENTIFIER, "Expected a type or variant name after 'is'")
+        var fullName = name.text
+        while matches(DOT) {
+            fullName = fullName + "." + consume(IDENTIFIER, "Expected a name after '.'").text
+        }
+        let args = mutableListOf<TypeRef>()
+        if matches(LT) {
+            args.add(typeRef())
+            while matches(COMMA) {
+                args.add(typeRef())
+            }
+            consume(GT, "Expected '>'")
+        }
+        let nullable = matches(QUESTION)
+        return IsExpr(value, NamedType(fullName, args, nullable, name.pos), keyword.pos, nextId())
+    }
+
+    // `a ?? b`: a, or b if a is null. Groups to the right: `a ?? b ?? c`
+    fn elvis(): Expr {
+        let left = range()
+        if check(QUESTION_QUESTION) {
+            let op = advance()
+            skipNewlines()
+            return Binary(left, op, elvis(), op.pos, nextId())
+        }
+        return left
+    }
+
+    fn range(): Expr {
+        let start = additive()
+        if check(DOT_DOT) || check(DOT_DOT_LT) {
+            let op = advance()
+            let end = additive()
+            return RangeExpr(start, end, op.type == DOT_DOT, op.pos, nextId())
+        }
+        return start
+    }
+
+    fn additive(): Expr {
+        var left = multiplicative()
+        while check(PLUS) || check(MINUS) {
+            let op = advance()
+            left = Binary(left, op, multiplicative(), op.pos, nextId())
+        }
+        return left
+    }
+
+    fn multiplicative(): Expr {
+        var left = unary()
+        while check(STAR) || check(SLASH) || check(PERCENT) {
+            let op = advance()
+            left = Binary(left, op, unary(), op.pos, nextId())
+        }
+        return left
+    }
+
+    fn unary(): Expr {
+        if check(TRY) {
+            let keyword = advance()
+            return TryExpr(unary(), keyword.pos, nextId())
+        }
+        if check(MINUS) || check(BANG) {
+            let op = advance()
+            return Unary(op, unary(), op.pos, nextId())
+        }
+        return postfix()
+    }
+
+    fn postfix(): Expr {
+        var expr = primary()
+        while true {
+            if check(LPAREN) {
+                expr = Call(finishCall(expr, listOf()))
+            } else if check(LT) && isVariable(expr) {
+                let typeArgs = typeArguments()
+                if typeArgs == null {
+                    return expr
+                }
+                expr = Call(finishCall(expr, typeArgs))
+            } else if check(DOT) || check(QUESTION_DOT) {
+                let dot = advance()
+                let safe = dot.type == QUESTION_DOT
+                let name = consume(IDENTIFIER, "Expected a name after '{if safe { "?." } else { "." }}'")
+                expr = Get(expr, name.text, name.pos, safe, nextId())
+            } else if check(LBRACKET) {
+                let openBrace = advance()
+                let outer = allowTrailingLambda
+                allowTrailingLambda = true
+                let index = expression()
+                allowTrailingLambda = outer
+                close(RBRACKET, "Expected ']' after the index")
+                expr = Index(expr, index, openBrace.pos, nextId())
+            } else if check(LBRACE) && allowTrailingLambda {
+                // `f { ... }` calls f with a lambda
+                let pos = peek().pos
+                expr = Call(CallNode(expr, listOf(lambda()), pos, listOf(), listOf(), listOf(), nextId()))
+            } else {
+                return expr
+            }
+        }
+        return expr
+    }
+
+    // Type arguments in a call like `mutableListOf<String>()`. If what follows `<` isn't `Types>(`, it's a
+    // comparison like `a < b`: rewind and return null
+    fn typeArguments(): List<TypeRef>? {
+        let start = current
+        advance()
+        let args = mutableListOf<TypeRef>()
+        var ok = true
+        while true {
+            let t = tryTypeRef()
+            if t == null {
+                ok = false
+                break
+            }
+            args.add(t)
+            if !matches(COMMA) {
+                break
+            }
+        }
+        if ok && matches(GT) && check(LPAREN) {
+            return args
+        }
+        current = start
+        return null
+    }
+
+    fn finishCall(callee: Expr, typeArgs: List<TypeRef>): CallNode {
+        let paren = advance()
+        let args = mutableListOf<Expr>()
+        let named = mutableListOf<NamedArg>()
+        let namedPos = mutableListOf<Pos>()
+        let outerTrailing = allowTrailingLambda
+        allowTrailingLambda = true
+        if !check(RPAREN) {
+            while true {
+                if check(RPAREN) {
+                    break // trailing comma
+                }
+                if check(IDENTIFIER) && tokens[current + 1].type == EQ {
+                    // A named argument: copy(age = 37)
+                    let name = advance()
+                    advance()
+                    if named.any({ n -> n.name == name.text }) {
+                        syntaxError("'{name.text}' is given twice", name.pos)
+                    }
+                    namedPos.add(name.pos)
+                    named.add(NamedArg(name.text, expression()))
+                } else {
+                    if named.isNotEmpty() {
+                        syntaxError("Unnamed arguments must come before named ones", peek().pos)
+                    }
+                    args.add(expression())
+                }
+                if !matches(COMMA) {
+                    break
+                }
+            }
+        }
+        close(RPAREN, "Expected ')' after the arguments")
+        allowTrailingLambda = outerTrailing
+
+        // `f(x) { ... }` passes the lambda as the last argument
+        if check(LBRACE) && allowTrailingLambda {
+            args.add(lambda())
+        }
+        return CallNode(callee, args, paren.pos, named, typeArgs, namedPos, nextId())
+    }
+
+    fn lambda(): Expr {
+        let openBrace = consume(LBRACE, "Expected '\{'")
+        let params = lambdaParams()
+
+        let wasInLambda = inLambda
+        let outerLoopDepth = loopDepth
+        inLambda = true
+        loopDepth = 0
+        let body = Block(statementsUntilBrace(openBrace), openBrace.pos)
+        inLambda = wasInLambda
+        loopDepth = outerLoopDepth
+        return Lambda(params, body, openBrace.pos, nextId())
+    }
+
+    // True if the `{` ahead starts a lambda with parameters, like `{ x: Int -> ... }`
+    fn startsLambdaWithParams(): Bool {
+        let start = current
+        advance()
+        let params = lambdaParams()
+        current = start
+        return params != null
+    }
+
+    // Looks for `a, b: Int ->` at the start of a lambda. If it isn't there, rewinds and returns null, meaning the
+    // lambda uses `it`
+    fn lambdaParams(): List<Param>? {
+        let start = current
+        skipNewlines()
+        if matches(ARROW) {
+            return listOf()
+        }
+        let params = mutableListOf<Param>()
+        var ok = true
+        while check(IDENTIFIER) {
+            let name = advance()
+            var type: TypeRef? = null
+            if matches(COLON) {
+                type = tryTypeRef()
+                if type == null {
+                    ok = false
+                    break
+                }
+            }
+            params.add(Param(name.text, type, name.pos, null, false))
+            if !matches(COMMA) {
+                break
+            }
+        }
+        if ok && params.isNotEmpty() && matches(ARROW) {
+            return params
+        }
+        current = start
+        return null
+    }
+
+    fn primary(): Expr {
+        let token = peek()
+        return match token.type {
+            INT -> {
+                advance()
+                IntLit(intValue(token), token.pos, nextId())
+            }
+            FLOAT -> {
+                advance()
+                FloatLit(floatValue(token), token.pos, nextId())
+            }
+            STRING -> {
+                advance()
+                stringLiteral(token)
+            }
+            CHAR -> {
+                advance()
+                CharLit(charValue(token), token.pos, nextId())
+            }
+            TRUE -> {
+                advance()
+                BoolLit(true, token.pos, nextId())
+            }
+            FALSE -> {
+                advance()
+                BoolLit(false, token.pos, nextId())
+            }
+            IDENTIFIER -> {
+                advance()
+                Variable(token.text, token.pos, nextId())
+            }
+            NULL -> {
+                advance()
+                NullLit(token.pos, nextId())
+            }
+            THIS -> {
+                advance()
+                ThisExpr(token.pos, nextId())
+            }
+            SUPER -> {
+                advance()
+                if !check(DOT) {
+                    syntaxError("'super' must be followed by a method call, like super.speak()", peek().pos)
+                }
+                SuperExpr(token.pos, nextId())
+            }
+            IF -> {
+                advance()
+                ifExpression(token)
+            }
+            MATCH -> {
+                advance()
+                matchExpression(token)
+            }
+            LBRACE -> lambda()
+            LBRACKET -> {
+                advance()
+                collectionLiteral(token)
+            }
+            LPAREN -> {
+                advance()
+                let outerTrailing = allowTrailingLambda
+                allowTrailingLambda = true
+                skipNewlines()
+                let expr = expression()
+                skipNewlines()
+                close(RPAREN, "Expected ')'")
+                allowTrailingLambda = outerTrailing
+                expr
+            }
+            _ -> syntaxError("Expected an expression, but found {token.describe()}", token.pos)
+        }
+    }
+
+    // `[1, 2]` is a list, `["a": 1]` is a map, `[]` is an empty list and `[:]` an empty map
+    fn collectionLiteral(openBrace: Token): Expr {
+        let outer = allowTrailingLambda
+        allowTrailingLambda = true
+        let result = collectionContents(openBrace)
+        allowTrailingLambda = outer
+        return result
+    }
+
+    fn collectionContents(openBrace: Token): Expr {
+        if matches(COLON) {
+            consume(RBRACKET, "Expected ']' after '[:'")
+            return MapLit(listOf(), openBrace.pos, nextId())
+        }
+        if matches(RBRACKET) {
+            return ListLit(listOf(), openBrace.pos, nextId())
+        }
+        let first = expression()
+        if matches(COLON) {
+            let entries = mutableListOf(MapEntry(first, expression()))
+            while matches(COMMA) {
+                if check(RBRACKET) {
+                    break // trailing comma
+                }
+                let key = expression()
+                consume(COLON, "Expected ':' between the key and value, like: [\"a\": 1]")
+                entries.add(MapEntry(key, expression()))
+            }
+            close(RBRACKET, "Expected ']' to close the map")
+            return MapLit(entries, openBrace.pos, nextId())
+        }
+        let items = mutableListOf(first)
+        while matches(COMMA) {
+            if check(RBRACKET) {
+                break // trailing comma
+            }
+            items.add(expression())
+        }
+        close(RBRACKET, "Expected ']' to close the list")
+        return ListLit(items, openBrace.pos, nextId())
+    }
+
+    // ---- match ----
+
+    fn matchExpression(keyword: Token): Expr {
+        let subject = if check(LBRACE) { null } else { headerExpression() }
+        let openBrace = consume(LBRACE, "Expected '\{' to start the branches of 'match'")
+        let arms = mutableListOf<MatchArm>()
+        skipNewlines()
+        while !check(RBRACE) {
+            if check(EOF) {
+                syntaxError("This '\{' is never closed", openBrace.pos)
+            }
+            arms.add(matchArm(subject != null))
+            if !matches(COMMA) && !check(RBRACE) && !check(NEWLINE) {
+                syntaxError("Expected a new line after this branch, but found {peek().describe()}", peek().pos)
+            }
+            skipNewlines()
+        }
+        advance()
+        if arms.isEmpty() {
+            syntaxError("'match' needs at least one branch", openBrace.pos)
+        }
+        return MatchExpr(subject, arms, keyword.pos, nextId())
+    }
+
+    fn matchArm(withSubject: Bool): MatchArm {
+        let start = peek()
+        if check(ELSE) {
+            syntaxError("Use '_' for the branch that matches everything else", start.pos)
+        }
+
+        var pattern: Pattern? = null
+        var condition: Expr? = null
+        if withSubject {
+            pattern = parsePattern()
+        } else if check(IDENTIFIER) && peek().text == "_" {
+            advance()
+            pattern = WildcardPattern(start.pos)
+        } else {
+            condition = expression()
+        }
+
+        let guard = if matches(IF) { expression() } else { null }
+        consume(ARROW, "Expected '->' after the pattern")
+        skipNewlines()
+        var body = Block(listOf(), start.pos)
+        if check(LBRACE) {
+            body = block()
+        } else {
+            // One statement: usually an expression, but `break`, `return` and `x = 1` work too
+            if check(LET) || check(VAR) || check(FN) {
+                syntaxError("Put declarations in a \{ \} block after '->'", peek().pos)
+            }
+            let stmt = statement()
+            body = Block(listOf(stmt), stmt.pos())
+        }
+        return MatchArm(pattern, condition, guard, body, start.pos)
+    }
+
+    fn parsePattern(): Pattern {
+        let token = peek()
+        if check(IDENTIFIER) && token.text == "_" {
+            advance()
+            return WildcardPattern(token.pos)
+        }
+        if check(IDENTIFIER) {
+            let path = mutableListOf(advance().text)
+            while matches(DOT) {
+                path.add(consume(IDENTIFIER, "Expected a name after '.'").text)
+            }
+            if matches(LPAREN) {
+                let args = mutableListOf<Pattern>()
+                if !check(RPAREN) {
+                    while true {
+                        if check(RPAREN) {
+                            break
+                        }
+                        args.add(parsePattern())
+                        if !matches(COMMA) {
+                            break
+                        }
+                    }
+                }
+                consume(RPAREN, "Expected ')' to close the pattern")
+                return ConstructorPattern(path, args, token.pos, nextId())
+            }
+            return if path.size == 1 { NamePattern(path[0], token.pos, nextId()) } else { ConstructorPattern(path, null, token.pos, nextId()) }
+        }
+
+        let start = literalPattern()
+        if check(DOT_DOT) || check(DOT_DOT_LT) {
+            let op = advance()
+            let end = literalPattern()
+            return RangePattern(start, end, op.type == DOT_DOT, token.pos)
+        }
+        return LiteralPattern(start, token.pos)
+    }
+
+    fn literalPattern(): LitValue {
+        let token = peek()
+        let negative = matches(MINUS)
+        let next = peek()
+        let value = match next.type {
+            INT -> {
+                advance()
+                IntVal(intValue(next))
+            }
+            FLOAT -> {
+                advance()
+                FloatVal(floatValue(next))
+            }
+            STRING -> {
+                advance()
+                match stringLiteral(next) {
+                    StringLit(text, _, _) -> StringVal(text)
+                    _ -> syntaxError("Patterns can't contain \{interpolation\}", token.pos)
+                }
+            }
+            CHAR -> {
+                advance()
+                CharVal(charValue(next))
+            }
+            TRUE -> {
+                advance()
+                BoolVal(true)
+            }
+            FALSE -> {
+                advance()
+                BoolVal(false)
+            }
+            NULL -> {
+                advance()
+                NullVal
+            }
+            _ -> syntaxError("Expected a pattern, but found {peek().describe()}", peek().pos)
+        }
+        if negative {
+            return match value {
+                IntVal(n) -> IntVal(-n)
+                FloatVal(f) -> FloatVal(-f)
+                _ -> syntaxError("Only numbers can be negative", token.pos)
+            }
+        }
+        return value
+    }
+
+    fn ifExpression(keyword: Token): Expr {
+        let condition = headerExpression()
+        let thenBlock = block()
+        if !skipNewlinesBefore(ELSE) {
+            return IfExpr(condition, thenBlock, null, keyword.pos, nextId())
+        }
+
+        let elseKeyword = advance()
+        var elseBlock = Block(listOf(), elseKeyword.pos)
+        if check(IF) {
+            let nestedIf = advance()
+            let nested = ifExpression(nestedIf)
+            elseBlock = Block(listOf(ExprStmt(nested, nested.pos(), nextId())), elseKeyword.pos)
+        } else {
+            elseBlock = block()
+        }
+        return IfExpr(condition, thenBlock, elseBlock, keyword.pos, nextId())
+    }
+
+    fn stringLiteral(token: Token): Expr {
+        let parts = match token.literal {
+            StringValue(p) -> p
+            _ -> listOf<StringPart>()
+        }
+        if parts.all({ p -> isText(p) }) {
+            let sb = StringBuilder()
+            for p in parts {
+                match p {
+                    TextPart(text) -> sb.append(text)
+                    CodePart(_, _) -> {}
+                }
+            }
+            return StringLit(sb.toString(), token.pos, nextId())
+        }
+        let chunks = mutableListOf<TemplatePart>()
+        for p in parts {
+            match p {
+                TextPart(text) -> chunks.add(TextChunk(text))
+                CodePart(code, pos) -> {
+                    let inner = Parser(Lexer(code, pos.file, pos.line, pos.col).tokenize(), false)
+                    chunks.add(ExprChunk(inner.parseInterpolation()))
+                }
+            }
+        }
+        return StringTemplate(chunks, token.pos, nextId())
+    }
+
+    // ---- Helpers ----
+
+    fn peek(): Token = tokens[current]
+
+    fn previous(): Token = tokens[current - 1]
+
+    fn check(type: TokenType): Bool = tokens[current].type == type
+
+    fn advance(): Token {
+        let t = tokens[current]
+        if t.type != EOF {
+            current += 1
+        }
+        return t
+    }
+
+    fn matches(type: TokenType): Bool {
+        if !check(type) {
+            return false
+        }
+        advance()
+        return true
+    }
+
+    fn consume(type: TokenType, message: String): Token {
+        if check(type) {
+            return advance()
+        }
+        syntaxError("{message}, but found {peek().describe()}", peek().pos)
+    }
+
+    // A closing `)` or `]`
+    fn close(type: TokenType, message: String) {
+        if !matches(type) {
+            syntaxError("{message}, but found {peek().describe()}", peek().pos)
+        }
+    }
+
+    fn skipNewlines() {
+        while matches(NEWLINE) {
+        }
+    }
+
+    // Lets `else` start on the line after `}`. Skips newlines only if [type] comes next
+    fn skipNewlinesBefore(type: TokenType): Bool {
+        var i = current
+        while tokens[i].type == NEWLINE {
+            i += 1
+        }
+        if tokens[i].type != type {
+            return false
+        }
+        current = i
+        return true
+    }
+}
+
+fn isImport(s: Stmt): Bool = match s {
+    ImportStmt(_, _, _, _) -> true
+    _ -> false
+}
+
+fn isVariable(e: Expr): Bool = match e {
+    Variable(_, _, _) -> true
+    _ -> false
+}
+
+fn isText(p: StringPart): Bool = match p {
+    TextPart(_) -> true
+    CodePart(_, _) -> false
+}
+
+fn intValue(t: Token): Int = match t.literal {
+    IntValue(v) -> v
+    _ -> 0
+}
+
+fn floatValue(t: Token): Float = match t.literal {
+    FloatValue(v) -> v
+    _ -> 0.0
+}
+
+fn charValue(t: Token): Char = match t.literal {
+    CharValue(v) -> v
+    _ -> ' '
+}

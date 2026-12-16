@@ -1,0 +1,359 @@
+// Prints tokens and syntax trees as text, to compare with the Kotlin compiler's: SelfHostTest prints them the same
+// way from the Kotlin lexer and parser.
+
+import syntax.token.{Pos, Token, Literal, StringPart}
+import syntax.lexer.{Lexer}
+import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, Annotation, EnumVariantDecl, ClassParam, SuperRef, ImportName}
+
+// One line per token: position, type, text and value
+fn dumpTokens(source: String, file: String): String {
+    let out = StringBuilder()
+    for t in Lexer(source, file).tokenize() {
+        out.append("{t.pos.line}:{t.pos.col} {t.type} {quote(t.text)}{literalText(t.literal)}\n")
+    }
+    return out.toString()
+}
+
+fn literalText(literal: Literal): String = match literal {
+    NoValue -> ""
+    IntValue(v) -> " {v}"
+    FloatValue(_) -> ""
+    CharValue(c) -> " {c.code}"
+    StringValue(parts) -> " " + parts.map { p -> partText(p) }.joinToString(" ")
+}
+
+fn partText(part: StringPart): String = match part {
+    TextPart(text) -> "T" + quote(text)
+    CodePart(code, pos) -> "C{pos.line}:{pos.col}" + quote(code)
+}
+
+// Text in quotes, with line breaks, quotes and other control characters escaped
+fn quote(text: String): String {
+    let sb = StringBuilder()
+    sb.append('"')
+    for c in text.toList() {
+        match c {
+            '\\' -> sb.append("\\\\")
+            '"' -> sb.append("\\\"")
+            '\n' -> sb.append("\\n")
+            '\r' -> sb.append("\\r")
+            '\t' -> sb.append("\\t")
+            _ -> {
+                if c.code < 32 {
+                    sb.append("\\x{c.code}")
+                } else {
+                    sb.append(c)
+                }
+            }
+        }
+    }
+    sb.append('"')
+    return sb.toString()
+}
+
+// ---- Syntax trees ----
+
+// A tree, one node per line, indented under its parent. Each line is `label: what it is`.
+class TreePrinter {
+    let out = StringBuilder()
+    var depth = 0
+
+    fn line(label: String, text: String) {
+        out.append("  ".repeat(depth))
+        if label.isNotEmpty() {
+            out.append(label).append(": ")
+        }
+        out.append(text).append("\n")
+    }
+
+    fn statements(label: String, list: List<Stmt>) {
+        line(label, "{list.size}")
+        depth += 1
+        for s in list {
+            stmt("", s)
+        }
+        depth -= 1
+    }
+
+    fn exprs(label: String, list: List<Expr>) {
+        line(label, "{list.size}")
+        depth += 1
+        for e in list {
+            expr("", e)
+        }
+        depth -= 1
+    }
+
+    fn named(label: String, list: List<NamedArg>) {
+        line(label, "{list.size}")
+        depth += 1
+        for n in list {
+            expr(n.name, n.value)
+        }
+        depth -= 1
+    }
+
+    fn params(label: String, list: List<Param>) {
+        line(label, "{list.size}")
+        depth += 1
+        for p in list {
+            line("", "param {p.name} {optType(p.type)} {at(p.pos)} vararg={p.vararg}")
+            depth += 1
+            optExpr("default", p.default)
+            depth -= 1
+        }
+        depth -= 1
+    }
+
+    fn annotations(list: List<Annotation>) {
+        if list.isEmpty() {
+            return
+        }
+        line("annotations", "{list.size}")
+        depth += 1
+        for a in list {
+            line("", "@{a.name} {at(a.pos)}")
+            depth += 1
+            named("args", a.args)
+            depth -= 1
+        }
+        depth -= 1
+    }
+
+    fn block(label: String, b: Block) {
+        line(label, "block {at(b.pos)}")
+        depth += 1
+        statements("statements", b.statements)
+        depth -= 1
+    }
+
+    fn optExpr(label: String, e: Expr?) {
+        if e == null {
+            line(label, "none")
+        } else {
+            expr(label, e)
+        }
+    }
+
+    fn node(label: String, text: String, children: () -> Unit) {
+        line(label, text)
+        depth += 1
+        children()
+        depth -= 1
+    }
+
+    fn expr(label: String, e: Expr) {
+        match e {
+            IntLit(v, p, _) -> line(label, "Int {v} {at(p)}")
+            FloatLit(v, p, _) -> line(label, "Float {v} {at(p)}")
+            StringLit(v, p, _) -> line(label, "String {quote(v)} {at(p)}")
+            CharLit(v, p, _) -> line(label, "Char {v.code} {at(p)}")
+            BoolLit(v, p, _) -> line(label, "Bool {v} {at(p)}")
+            Variable(name, p, _) -> line(label, "Var {name} {at(p)}")
+            NullLit(p, _) -> line(label, "Null {at(p)}")
+            ThisExpr(p, _) -> line(label, "This {at(p)}")
+            SuperExpr(p, _) -> line(label, "Super {at(p)}")
+            Unary(op, operand, p, _) -> node(label, "Unary {op.type} {at(p)}") { expr("operand", operand) }
+            Binary(left, op, right, p, _) -> node(label, "Binary {op.type} {at(p)}") {
+                expr("left", left)
+                expr("right", right)
+            }
+            Call(c) -> {
+                let typeArgs = c.typeArgs.map { t -> typeText(t) }.joinToString(", ")
+                let namedPos = c.namedPos.map { p -> at(p) }.joinToString(" ")
+                node(label, "Call {at(c.pos)} typeArgs=[{typeArgs}] namedPos=[{namedPos}]") {
+                    expr("callee", c.callee)
+                    exprs("args", c.args)
+                    named("named", c.named)
+                }
+            }
+            IsExpr(value, target, p, _) -> node(label, "Is {typeText(target)} {at(p)}") { expr("value", value) }
+            StringTemplate(parts, p, _) -> node(label, "Template {at(p)}") {
+                for part in parts {
+                    match part {
+                        TextChunk(text) -> line("", "text {quote(text)}")
+                        ExprChunk(inner) -> expr("", inner)
+                    }
+                }
+            }
+            Get(obj, name, p, safe, _) -> node(label, "Get {name} safe={safe} {at(p)}") { expr("obj", obj) }
+            Index(obj, index, p, _) -> node(label, "Index {at(p)}") {
+                expr("obj", obj)
+                expr("index", index)
+            }
+            ListLit(items, p, _) -> node(label, "List {at(p)}") { exprs("items", items) }
+            MapLit(entries, p, _) -> node(label, "Map {at(p)}") {
+                for entry in entries {
+                    node("", "entry") {
+                        expr("key", entry.key)
+                        expr("value", entry.value)
+                    }
+                }
+            }
+            TryExpr(value, p, _) -> node(label, "Try {at(p)}") { expr("value", value) }
+            RangeExpr(start, end, inclusive, p, _) -> node(label, "Range inclusive={inclusive} {at(p)}") {
+                expr("start", start)
+                expr("end", end)
+            }
+            IfExpr(condition, thenBlock, elseBlock, p, _) -> node(label, "If {at(p)}") {
+                expr("condition", condition)
+                block("then", thenBlock)
+                if elseBlock == null {
+                    line("else", "none")
+                } else {
+                    block("else", elseBlock)
+                }
+            }
+            Lambda(ps, body, p, _) -> node(label, "Lambda {at(p)}") {
+                if ps == null {
+                    line("params", "none")
+                } else {
+                    params("params", ps)
+                }
+                block("body", body)
+            }
+            MatchExpr(subject, arms, p, _) -> node(label, "Match {at(p)}") {
+                optExpr("subject", subject)
+                for arm in arms {
+                    node("", "arm {at(arm.pos)}") {
+                        let armPattern = arm.pattern
+                        if armPattern == null {
+                            line("pattern", "none")
+                        } else {
+                            pattern("pattern", armPattern)
+                        }
+                        optExpr("condition", arm.condition)
+                        optExpr("guard", arm.guard)
+                        block("body", arm.body)
+                    }
+                }
+            }
+        }
+    }
+
+    fn pattern(label: String, pat: Pattern) {
+        match pat {
+            WildcardPattern(p) -> line(label, "_ {at(p)}")
+            LiteralPattern(v, p) -> line(label, "lit {litText(v)} {at(p)}")
+            RangePattern(start, end, inclusive, p) -> line(label, "range {litText(start)} {litText(end)} inclusive={inclusive} {at(p)}")
+            NamePattern(name, p, _) -> line(label, "name {name} {at(p)}")
+            ConstructorPattern(path, args, p, _) -> {
+                if args == null {
+                    line(label, "ctor {path.joinToString(".")} {at(p)} args=none")
+                } else {
+                    node(label, "ctor {path.joinToString(".")} {at(p)} args={args.size}") {
+                        for a in args {
+                            pattern("", a)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn stmt(label: String, s: Stmt) {
+        match s {
+            LetStmt(d) -> node(label, "Let {d.name} mutable={d.mutable} type={optType(d.type)} {at(d.pos)}") {
+                expr("value", d.value)
+                annotations(d.annotations)
+            }
+            AssignStmt(target, op, value, p, _) -> node(label, "Assign {op.type} {at(p)}") {
+                expr("target", target)
+                expr("value", value)
+            }
+            ExprStmt(e, p, _) -> node(label, "ExprStmt {at(p)}") { expr("expr", e) }
+            WhileStmt(condition, body, p, _) -> node(label, "While {at(p)}") {
+                expr("condition", condition)
+                block("body", body)
+            }
+            ForStmt(names, iterable, body, p, _) -> node(label, "For {names.joinToString(",")} {at(p)}") {
+                expr("iterable", iterable)
+                block("body", body)
+            }
+            BreakStmt(p, _) -> line(label, "Break {at(p)}")
+            ContinueStmt(p, _) -> line(label, "Continue {at(p)}")
+            FnDecl(f) -> {
+                let head = "Fn {f.name} {at(f.pos)} expressionBody={f.expressionBody} receiver={optType(f.receiver)} returns={optType(f.returnType)} typeParams={typeParamsText(f.typeParams)} open={f.isOpen} override={f.isOverride} abstract={f.isAbstract}"
+                node(label, head) {
+                    params("params", f.params)
+                    block("body", f.body)
+                    annotations(f.annotations)
+                }
+            }
+            ReturnStmt(value, p, _) -> node(label, "Return {at(p)}") { optExpr("value", value) }
+            DataDecl(d) -> node(label, "Data {d.name} {at(d.pos)} typeParams={typeParamsText(d.typeParams)}") { params("fields", d.fields) }
+            EnumDecl(d) -> node(label, "Enum {d.name} {at(d.pos)} typeParams={typeParamsText(d.typeParams)}") {
+                for v in d.variants {
+                    node("", "variant {v.name} {at(v.pos)}") {
+                        let fields = v.fields
+                        if fields == null {
+                            line("fields", "none")
+                        } else {
+                            params("fields", fields)
+                        }
+                    }
+                }
+            }
+            ClassDecl(c) -> node(label, "Class {c.name} {at(c.pos)} open={c.isOpen} interface={c.isInterface} typeParams={typeParamsText(c.typeParams)}") {
+                line("params", "{c.params.size}")
+                depth += 1
+                for cp in c.params {
+                    node("", "classParam property={cp.property} mutable={cp.mutable}") { params("param", listOf(cp.param)) }
+                }
+                depth -= 1
+                line("supers", "{c.supers.size}")
+                depth += 1
+                for sup in c.supers {
+                    node("", "super {typeText(sup.type)} {at(sup.pos)}") {
+                        let supArgs = sup.args
+                        if supArgs == null {
+                            line("args", "none")
+                        } else {
+                            exprs("args", supArgs)
+                        }
+                        named("named", sup.named)
+                    }
+                }
+                depth -= 1
+                statements("members", c.members)
+                annotations(c.annotations)
+            }
+            InitBlock(body, p, _) -> node(label, "Init {at(p)}") { block("body", body) }
+            ImportStmt(path, names, p, _) -> {
+                let list = if names == null { "none" } else { "[" + names.map { n -> n.name + at(n.pos) }.joinToString(", ") + "]" }
+                line(label, "Import {path.joinToString(".")} {at(p)} names={list}")
+            }
+            TestDecl(name, body, p, _) -> node(label, "Test {quote(name)} {at(p)}") { block("body", body) }
+        }
+    }
+}
+
+fn dumpTree(program: List<Stmt>): String {
+    let printer = TreePrinter()
+    printer.statements("program", program)
+    return printer.out.toString()
+}
+
+fn at(p: Pos): String = "@{p.line}:{p.col}"
+
+fn typeText(t: TypeRef): String = match t {
+    NamedType(name, args, nullable, p) -> {
+        let argText = if args.isEmpty() { "" } else { "<" + args.map { a -> typeText(a) }.joinToString(", ") + ">" }
+        name + at(p) + argText + if nullable { "?" } else { "" }
+    }
+    FunctionType(ps, returns, p) -> "(" + ps.map { a -> typeText(a) }.joinToString(", ") + ")" + at(p) + " -> " + typeText(returns)
+}
+
+fn optType(t: TypeRef?): String = if t == null { "-" } else { typeText(t) }
+
+fn typeParamsText(list: List<TypeParam>): String =
+    "[" + list.map { tp -> tp.name + (if tp.bound == null { "" } else { ":{tp.bound}" }) + at(tp.pos) }.joinToString(", ") + "]"
+
+fn litText(v: LitValue): String = match v {
+    IntVal(n) -> "int {n}"
+    FloatVal(f) -> "float {f}"
+    StringVal(s) -> "str {quote(s)}"
+    CharVal(c) -> "char {c.code}"
+    BoolVal(b) -> "bool {b}"
+    NullVal -> "null"
+}

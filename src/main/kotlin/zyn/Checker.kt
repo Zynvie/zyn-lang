@@ -2354,8 +2354,10 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             return ErrorType
         }
 
-        // A field that holds a function: config.handler(x)
-        property(o, callee.name, callee.pos)?.let { p ->
+        // A field that holds a function: config.handler(x). An enum's fields can't be read like that, so on an enum
+        // `shape.area()` calls the extension function even if some variant has a field named `area`.
+        val enumWithExtension = (norm(o) as? SimpleType)?.let { zynType(it.name) is EnumInfo } == true && extensionSigs(callee.name).isNotEmpty()
+        if (!enumWithExtension) property(o, callee.name, callee.pos)?.let { p ->
             val fn = norm(p)
             val result = if (fn is FnType) callFunctionValue(fn, call, callee.name) else {
                 if (fn !is ErrorType) error("'${callee.name}' is a ${show(fn)}, not a function", call.pos)
