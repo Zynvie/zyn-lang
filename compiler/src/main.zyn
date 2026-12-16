@@ -13,8 +13,9 @@
 //     zyn-compiler project [FOLDER]      prints the project build.zyn describes
 //     zyn-compiler json FILE             reads a JSON file and writes it again, without spaces
 //     zyn-compiler tolerant FILE         parses a file as editors do: its tree, and every syntax error
+//     zyn-compiler analyze FILE          checks a file as editors do: its problems, and what the checker found for editors
 //
-// (tokens, ast, check, project and json are for comparing with the Kotlin compiler.)
+// (tokens, ast, check, tolerant, analyze, project and json are for comparing with the Kotlin compiler.)
 
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
@@ -30,6 +31,7 @@ import format.{format}
 import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
 import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath}
 import json.{parseJson, write}
+import lsp.analysis.{analyzeText, dumpAnalysis}
 import project.{Project, BUILD_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text}
 
 fn main(args: List<String>) {
@@ -87,6 +89,7 @@ fn command(args: List<String>) {
                         println("{e.pos.line}:{e.pos.col} {e.kind}: {e.message}")
                     }
                 }
+                "analyze" -> print(dumpAnalysis(analyzeText(read(file, file), nameOf(file), parentOf(file) ?? "")))
                 "json" -> {
                     match parseJson(read(file, file)) {
                         Ok(value) -> println(value.write())
@@ -107,7 +110,7 @@ fn usage(): Nothing {
     eprintln("       zyn-compiler run [FILE] [ARGS...]")
     eprintln("       zyn-compiler test [FILE]")
     eprintln("       zyn-compiler fmt [--check] [FILES OR FOLDERS...]")
-    eprintln("       zyn-compiler check|c|c-test|format|tokens|ast|tolerant|json FILE")
+    eprintln("       zyn-compiler check|c|c-test|format|tokens|ast|tolerant|analyze|json FILE")
     eprintln("       zyn-compiler project [FOLDER]")
     eprintln("(In a project, a folder with a build.zyn, FILE can be left out.)")
     exit(64)

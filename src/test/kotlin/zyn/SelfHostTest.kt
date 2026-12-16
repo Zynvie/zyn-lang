@@ -169,8 +169,8 @@ class SelfHostTest {
         if (failures.isNotEmpty()) fail("${failures.size} of ${cases.size} files differ:\n\n" + failures.take(10).joinToString("\n\n"))
     }
 
-    @Test
-    fun `the same trees and syntax errors as editors parse, for finished and unfinished code`() {
+    /** Code as it is while being typed: every test program cut off in a few ways, and broken snippets. */
+    private val unfinished: List<Pair<String, String>> by lazy {
         // Every test program, and the same cut off in the middle: at half its lines, and partway into a line
         val cut = testPrograms.flatMap { (name, source) ->
             val lines = source.lines()
@@ -190,7 +190,63 @@ class SelfHostTest {
             "/* never closed\nlet x = 1",
             "let x = 1 & 2\nlet y = 2 | 3\nlet c = ''\nlet n = 99999999999999999999\nlet q = $\n",
         ).mapIndexed { i, s -> "broken$i.zyn" to s }
-        compare("tolerant", corpus + cut + broken, ::expectedTolerant)
+        cut + broken
+    }
+
+    @Test
+    fun `the same trees and syntax errors as editors parse, for finished and unfinished code`() {
+        compare("tolerant", corpus + unfinished, ::expectedTolerant)
+    }
+
+    /**
+     * What this compiler's language server finds in a file, as `zyn-compiler analyze` prints it: every problem, then
+     * the checker's tables for editors (outside the prelude). Null if it uses Java.
+     */
+    private fun expectedAnalysis(source: String, path: String): Triple<Int, String, String>? {
+        val file = File(path)
+        val loader = ModuleLoader(file.parentFile, tolerant = true)
+        val diagnostics = mutableListOf<ZynError>()
+        var checker: Checker? = null
+        try {
+            val lexer = Lexer(source, file = file.name, tolerant = true)
+            val parser = Parser(lexer.tokenize(), tolerant = true)
+            val program = parser.parseProgram()
+            diagnostics += lexer.errors + parser.errors
+            val c = Checker(loader)
+            diagnostics += c.check(program, preludeProgram())
+            if (c.usesJava) return null
+            diagnostics += c.warnings
+            diagnostics += loader.syntaxErrors
+            checker = c
+        } catch (e: ZynError) {
+            diagnostics += e
+        }
+        val out = StringBuilder("diagnostics:\n")
+        for (d in diagnostics.distinctBy { Triple(it.pos, it.message, it.kind) }) out.append("${place(d.pos!!)} ${d.kind}: ${d.message}\n")
+        val c = checker ?: return Triple(0, out.toString(), "")
+        fun section(name: String, lines: List<Pair<Pos, String>>) {
+            out.append("$name:\n")
+            lines.filter { it.first.file != PRELUDE_FILE }.map { "${place(it.first)} ${it.second}" }.distinct().sorted().forEach { out.append(it + "\n") }
+        }
+        fun posOf(node: Any): Pos = when (node) {
+            is Expr -> node.pos
+            is TypeRef -> node.pos
+            is Pattern -> node.pos
+            else -> error("A definition for a ${node::class.simpleName}")
+        }
+        section("definitions", c.definitions.map { (k, v) -> posOf(k) to "-> ${place(v)}" })
+        section("params", c.paramTypes.map { (k, v) -> k.pos to show(v) })
+        section("for", c.forTypes.map { (k, v) -> k.pos to v.joinToString(", ") { show(it) } })
+        section("missing cases", c.missingCases.map { (k, v) -> k to v.joinToString(", ") })
+        section("missing members", c.missingMembers.map { (k, v) -> k to v.joinToString(" | ") })
+        return Triple(0, out.toString(), "")
+    }
+
+    private fun place(p: Pos) = "${p.file}:${p.line}:${p.col}"
+
+    @Test
+    fun `the same problems and definitions as editors find, for finished and unfinished code`() {
+        compare("analyze", corpus + testPrograms + unfinished, ::expectedAnalysis)
     }
 
     @Test
