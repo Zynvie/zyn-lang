@@ -18,6 +18,10 @@
 // `repl`, or `fmt` and a file), and it runs in a copy of the folder tests/<group>/<name>/, if there is one. Its
 // <name>.expected says what the command does, and <name>.input is what it reads.
 //
+// A case can also be a shell script, tests/<group>/<name>.sh, for what takes more than one command, like making a
+// project and running it. It runs with sh in a copy of the folder tests/<group>/<name>/, if there is one, and $ZYN
+// in it is zyn-compiler. Its <name>.expected says what the script does.
+//
 // For the language server (the `lsp` command), <name>.messages has the messages an editor sends, one JSON per line.
 // They're sent with the protocol's Content-Length headers, and what it answers is compared one JSON per line. $DIR
 // in them stands for the folder the case runs in.
@@ -55,7 +59,7 @@ fn main(args: List<String>) {
             skipped += 1
             continue
         }
-        for mode in if c.kind == COMMAND { ["run"] } else { ["run", "test"] } {
+        for mode in if c.kind == COMMAND || c.kind == SCRIPT { ["run"] } else { ["run", "test"] } {
             let expectedFile = "tests/{c.path}" + if mode == "run" { ".expected" } else { ".test.expected" }
             if !fileExists(expectedFile) {
                 continue
@@ -72,7 +76,7 @@ fn main(args: List<String>) {
                 continue
             }
             var problem = compare("{c.path} ({mode})", expected, actual, true)
-            if problem == null && native && expected.exitCode != 65 && c.kind != COMMAND {
+            if problem == null && native && expected.exitCode != 65 && c.kind != COMMAND && c.kind != SCRIPT {
                 let built = runCase(c, prepare(c), compiler, [mode, "--native"])
                 problem = compare("{c.path} ({mode} --native)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
                     Ran(built.exitCode, withoutCode(built.output, mode), ""), false)
@@ -94,10 +98,11 @@ fn main(args: List<String>) {
 // A test case: its path in tests/ without the extension, like "class/extension-functions", and its kind
 data Case(path: String, kind: Int)
 
-// The kinds of cases: a .zyn file, a folder with main.zyn, a .command
+// The kinds of cases: a .zyn file, a folder with main.zyn, a .command, a .sh
 let FILE = 0
 let FOLDER = 1
 let COMMAND = 2
+let SCRIPT = 3
 
 // How a program ended
 data Ran(exitCode: Int, output: String, errorOutput: String)
@@ -116,7 +121,9 @@ fn findCases(): List<Case> {
                 cases.add(Case("{group}/{name.substring(0, name.length - 4)}", FILE))
             } else if name.endsWith(".command") {
                 cases.add(Case("{group}/{name.substring(0, name.length - 8)}", COMMAND))
-            } else if isDirectory(path) && !fileExists("{path}.command") && (fileExists("{path}.expected") || fileExists("{path}.test.expected")) {
+            } else if name.endsWith(".sh") {
+                cases.add(Case("{group}/{name.substring(0, name.length - 3)}", SCRIPT))
+            } else if isDirectory(path) && !fileExists("{path}.command") && !fileExists("{path}.sh") && (fileExists("{path}.expected") || fileExists("{path}.test.expected")) {
                 cases.add(Case("{group}/{name}", FOLDER))
             }
         }
@@ -169,11 +176,19 @@ fn runCase(c: Case, dir: String, compiler: String, command: List<String>): Ran {
     let start = ["sh", "-c", script, "sh", dir, compiler]
     let full = if c.kind == COMMAND {
         start + readFile("tests/{c.path}.command").unwrap().lines().filter({ line -> line != "" })
+    } else if c.kind == SCRIPT {
+        ["sh", "-c", script, "sh", dir, "env", "ZYN={compiler}", "sh", absolute("tests/{c.path}.sh")]
     } else {
         start + command + [entryFile(c)] + programArgs
     }
     return match runCommand(full) {
-        Ok(r) -> Ran(r.exitCode, if isLsp { unframe(r.output).replace(place, "$DIR") } else { r.output }, r.errorOutput)
+        Ok(r) -> {
+            if c.kind == FILE || c.kind == FOLDER {
+                Ran(r.exitCode, r.output, r.errorOutput)
+            } else {
+                Ran(r.exitCode, (if isLsp { unframe(r.output) } else { r.output }).replace(place, "$DIR"), r.errorOutput.replace(place, "$DIR"))
+            }
+        }
         Err(message) -> Ran(-1, "", message)
     }
 }
