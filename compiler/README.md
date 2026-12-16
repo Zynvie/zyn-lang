@@ -13,7 +13,7 @@ Kotlin compiler's tests (many of them with mistakes on purpose) and a set of tri
 | Parser | done | `zyn-compiler ast FILE` |
 | Type checker | done | `zyn-compiler check FILE` |
 | C generation | done | `zyn-compiler c FILE`, or `c-test FILE` for a program that runs its tests |
-| Compiling itself | | |
+| Compiling itself | done | stage 2 and stage 3 give the same C |
 
 Build and try it:
 
@@ -31,6 +31,23 @@ The C it prints is built with the runtime in `src/main/resources/native`, as `zy
 ```bash
 zig cc -O2 -std=gnu11 -w -o program main.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c -lm
 ```
+
+## Compiling itself
+
+The Kotlin compiler builds this one (stage 1). Stage 1 compiles its own source to C (stage 2), which is built
+into a new compiler; that one compiles the source again (stage 3). The C of stages 2 and 3 is the same, byte for
+byte, and it's also what the Kotlin compiler makes of the source. `SelfHostTest` checks all of this, and the Tests
+workflow runs it on every push. By hand:
+
+```bash
+cd compiler/src
+../build/zyn-compiler c main.zyn > stage2.c
+zig cc -O2 -std=gnu11 -w -o stage2 stage2.c ...runtime files... -lm
+./stage2 c main.zyn > stage3.c
+cmp stage2.c stage3.c
+```
+
+## Notes
 
 The built-in signatures and the prelude come from the Kotlin compiler: `src/check/builtins.zyn` is written by
 `SelfHostTest` when they change (the test then fails once, so the new file gets committed).

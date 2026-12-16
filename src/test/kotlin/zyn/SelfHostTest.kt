@@ -359,6 +359,31 @@ class SelfHostTest {
         compareC("c-test", withTests, true)
     }
 
+    // ---- Compiling itself ----
+
+    /**
+     * The bootstrap: this compiler builds the Zyn-written one (stage 1), which compiles its own source to C (stage 2).
+     * That C must be what this compiler makes of the same source, and once built, it must compile the source to the
+     * very same C again (stage 3): the Zyn-written compiler then reproduces itself.
+     */
+    @Test
+    fun `the Zyn-written compiler compiles itself to the same C, twice`() {
+        assumeTrue(hasZig(), "Zig is not installed")
+        val main = File(root, "compiler/src/main.zyn")
+        val stage2 = runCompiler("c", main.path)
+        assertEquals(0, stage2.first, "Stage 2 failed:\n${stage2.third}")
+        val (expected, _) = compileToC(main.readText(), main.path, ModuleLoader(main.parentFile))
+        assertEquals(expected, stage2.second, "The Zyn-written compiler's C for itself differs from this compiler's")
+
+        val dir = File(work, "bootstrap")
+        val exe = File(dir, "zyn-compiler-stage2")
+        NativeBuild.compile(stage2.second, dir, exe, null)?.let { fail("Stage 2 didn't build:\n$it") }
+        val process = ProcessBuilder(exe.path, "c", main.path).redirectError(ProcessBuilder.Redirect.INHERIT).start()
+        val stage3 = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        assertEquals(0, process.waitFor(), "Stage 3 failed")
+        assertEquals(stage2.second, stage3, "The compiler built from stage 2 makes different C (stage 3)")
+    }
+
     @Test
     fun `the built-in signatures and prelude in the Zyn-written compiler are up to date`() {
         val file = File(root, "compiler/src/check/builtins.zyn")
