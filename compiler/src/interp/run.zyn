@@ -1,0 +1,62 @@
+// Runs or tests a type-checked program with the interpreter, showing what zyn run and zyn test show (Zyn.run in
+// Main.kt): the program's output, then its error, if any.
+
+import syntax.ast.{Stmt}
+import report.{catchingErrors, StopError, formatted}
+import check.modules.{ModuleLoader}
+import interp.interpreter.{Interpreter, TestResult}
+
+// What running a program did: its exit code, and its output if it was kept
+data Ran(exitCode: Int, output: String)
+
+// Runs (or with [testMode], tests) [program], whose file is [file]. The exit code is 0 if it went well, 1 if tests
+// failed, 70 for an error while running. With [capture], the output is kept instead of printed (errors are printed
+// either way)
+fn interpret(loader: ModuleLoader, program: List<Stmt>, prelude: List<Stmt>, file: String, testMode: Bool, programArgs: List<String>, capture: Bool): Ran {
+    let interpreter = Interpreter(loader)
+    interpreter.programArgs = programArgs
+    let out = StringBuilder()
+    if capture {
+        interpreter.captured = out
+    }
+    if testMode {
+        match catchingErrors({ interpreter.runTests(program, prelude) }) {
+            Ok(results) -> {
+                let code = report(results, file, interpreter)
+                return Ran(code, out.toString())
+            }
+            Err(e) -> return Ran(failed(e), out.toString())
+        }
+    }
+    match catchingErrors({ interpreter.run(program, prelude) }) {
+        Ok(_) -> return Ran(0, out.toString())
+        Err(e) -> return Ran(failed(e), out.toString())
+    }
+}
+
+fn failed(e: StopError): Int {
+    eprintln(e.formatted())
+    return if e.kind == "Runtime error" || e.kind == "Panic" || e.kind == "Assertion failed" { 70 } else { 65 }
+}
+
+// The results of the tests, as zyn test shows them
+fn report(results: List<TestResult>, file: String, interpreter: Interpreter): Int {
+    if results.isEmpty() {
+        interpreter.output("No tests in {file}. Add some with: test \"name\" \{ ... \}\n")
+        return 0
+    }
+    interpreter.output("Running {results.size} test{if results.size == 1 { "" } else { "s" }} in {file}\n")
+    var failures = 0
+    for r in results {
+        let e = r.error
+        if e == null {
+            interpreter.output("  ✓ {r.name}\n")
+        } else {
+            failures += 1
+            interpreter.output("  ✗ {r.name}\n")
+            interpreter.output(e.formatted().lines().map({ line -> "      " + line }).joinToString("\n") + "\n")
+        }
+    }
+    interpreter.output("\n{results.size - failures} passed, {failures} failed\n")
+    return if failures == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,3031 @@
+// Runs a program by walking its syntax tree, as the Kotlin interpreter does (Interpreter.kt and Stdlib.kt): the
+// same results, output and error messages. See values.zyn for how values are kept.
+//
+// Errors stop the program with stop() (catchingErrors gets them back). `break`, `continue` and `return` set [flow]
+// instead: whatever runs code checks it after each part, and stops going on while it's set.
+
+import syntax.token.{Pos, Token, TokenType}
+import syntax.ast.{Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, DataNode, EnumNode, LetDecl, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos}
+import report.{stop, catchingErrors, StopError}
+import check.modules.{ModuleLoader, Module}
+import interp.values.{ZRange, after, empty, holds, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, typeName, showRef}
+
+let FLOW_BREAK = 1
+let FLOW_CONTINUE = 2
+let FLOW_RETURN = 3
+
+let MAX_CALL_DEPTH = 10000
+
+let KNOWN_TYPES = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any", "List", "MutableList", "Map", "MutableMap"]
+
+// How many arguments a built-in method takes (besides its receiver). [max] -1: no limit
+data Arity(min: Int, max: Int)
+
+fn err(message: String, pos: Pos): Nothing = stop("Runtime error", message, pos)
+
+// The result of one test block. [error] is the failure, or null if it passed
+data TestResult(name: String, error: StopError?)
+
+// A named argument, evaluated
+data NamedValue(name: String, value: Any?)
+
+// The items as a list of any values
+fn anyList(items: List<Any?>): MutableList<Any?> {
+    let out = mutableListOf<Any?>()
+    for x in items {
+        out.add(x)
+    }
+    return out
+}
+
+class Interpreter(let loader: ModuleLoader) {
+    // Modules that were already run, by file. Each runs once, however often it's imported
+    let moduleEnvs = mutableMapOf<String, Env>()
+    // The command-line arguments, for args() and fn main(args: List<String>)
+    var programArgs: List<String> = []
+    // In test mode, loose top-level code (like a script's println calls) is skipped
+    var testMode = false
+    // Where the program's output goes, when it's kept instead of printed
+    var captured: StringBuilder? = null
+    // Built-ins live in their own scope, so programs can reuse their names
+    let builtins = newEnv(null)
+    let prelude = newEnv(builtins)
+    let globals = newEnv(prelude)
+    var here = globals
+    var callDepth = 0
+    // Set by break, continue and return (FLOW_...), until the loop or function they leave sees it
+    var flow = 0
+    // Set when exit() is called in a test, so runCatching lets the error through
+    var exitedInTest = false
+    var returnValue: Any? = null
+    // Names of data types, enums and classes declared by the program
+    let userTypes = mutableMapOf<String, Bool>()
+    // method name -> receiver kind -> arity
+    let methods = mutableMapOf<String, MutableMap<String, Arity>>()
+    let functionArity = mutableMapOf<String, Arity>()
+
+    init {
+        installBuiltins()
+    }
+
+    // ---- Running programs ----
+
+    // Runs a program. If it declares `fn main()`, the top level may only declare things (fn, let, var); those run
+    // first, then main is called
+    fn run(program: List<Stmt>, preludeProgram: List<Stmt>) {
+        here = prelude
+        executeStatements(preludeProgram)
+        here = globals
+        var main: FnNode? = null
+        for s in program {
+            match s {
+                FnDecl(f) -> {
+                    if f.name == "main" && main == null {
+                        main = f
+                    }
+                }
+                _ -> {}
+            }
+        }
+        let mainFn = main
+        if mainFn != null {
+            for s in program {
+                let loose = match s {
+                    FnDecl(_) -> false
+                    LetStmt(_) -> false
+                    DataDecl(_) -> false
+                    EnumDecl(_) -> false
+                    ClassDecl(_) -> false
+                    ImportStmt(_, _, _, _) -> false
+                    TestDecl(_, _, _, _) -> false
+                    _ -> true
+                }
+                if loose {
+                    err("This file has fn main(), so the top level can only declare things (fn, let, var, data, enum, class, interface). Move this code into main()", s.pos())
+                }
+            }
+            if mainFn.params.size > 1 {
+                err("main() takes no parameters, or one: fn main(args: List<String>)", mainFn.pos)
+            }
+        }
+        executeStatements(program)
+        if mainFn != null {
+            let args: List<Any?> = if mainFn.params.size == 1 { [anyList(programArgs)] } else { [] }
+            let binding = globals.values["main"]
+            if binding != null {
+                callValue(binding.value, args, mainFn.pos, [])
+            }
+        }
+    }
+
+    // Runs the program's declarations (not main, not loose code), then each test
+    fn runTests(program: List<Stmt>, preludeProgram: List<Stmt>): List<TestResult> {
+        here = prelude
+        executeStatements(preludeProgram)
+        here = globals
+        testMode = true
+        executeStatements(program)
+        let results = mutableListOf<TestResult>()
+        for s in program {
+            match s {
+                TestDecl(name, body, _, _) -> {
+                    here = globals
+                    exitedInTest = false
+                    match catchingErrors({ executeBlock(body, newEnv(globals)) }) {
+                        Ok(_) -> results.add(TestResult(name, null))
+                        Err(e) -> {
+                            recover()
+                            results.add(TestResult(name, e))
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+        return results
+    }
+
+    // After an error: back to the top level
+    fn recover() {
+        here = globals
+        callDepth = 0
+        flow = 0
+    }
+
+    // ---- REPL sessions ----
+
+    fn startSession(preludeProgram: List<Stmt>) {
+        here = prelude
+        executeStatements(preludeProgram)
+        here = globals
+    }
+
+    // Runs one REPL entry in a new scope and returns its last value. If it fails, the entry is forgotten
+    fn runEntry(statements: List<Stmt>): Result<Any?, StopError> {
+        let previous = here
+        here = newEnv(previous)
+        let entry = here
+        let result = catchingErrors({ executeStatements(statements) })
+        match result {
+            Ok(_) -> {
+                here = entry
+                flow = 0
+            }
+            Err(_) -> {
+                here = previous
+                callDepth = 0
+                flow = 0
+            }
+        }
+        return result
+    }
+
+    // ---- Statements ----
+
+    // Runs statements in the current scope and returns the last expression's value. Types and functions are
+    // defined first, so they can be used before the line that declares them
+    fn executeStatements(statements: List<Stmt>): Any? {
+        for s in statements {
+            match s {
+                ImportStmt(path, names, pos, _) -> importModule(path, names, pos)
+                _ -> {}
+            }
+        }
+        let types = statements.filter({ s -> s is DataDecl || s is EnumDecl || s is ClassDecl })
+        for s in types {
+            registerTypeName(s)
+        }
+        for s in types {
+            defineType(s)
+        }
+        let classes = mutableListOf<ClassNode>()
+        for s in statements {
+            match s {
+                ClassDecl(c) -> classes.add(c)
+                _ -> {}
+            }
+        }
+        defineClasses(classes)
+        for s in statements {
+            match s {
+                FnDecl(f) -> defineFunction(f)
+                _ -> {}
+            }
+        }
+        var last: Any? = UNIT
+        for s in statements {
+            let skipped = testMode && here == globals
+            last = match s {
+                FnDecl(_) -> UNIT
+                DataDecl(_) -> UNIT
+                EnumDecl(_) -> UNIT
+                ClassDecl(_) -> UNIT
+                ImportStmt(_, _, _, _) -> UNIT
+                TestDecl(_, _, _, _) -> UNIT
+                ExprStmt(e, _, _) -> if skipped { UNIT } else { evaluate(e) }
+                LetStmt(_) -> {
+                    execute(s)
+                    UNIT
+                }
+                _ -> {
+                    if !skipped {
+                        execute(s)
+                    }
+                    UNIT
+                }
+            }
+            if flow != 0 {
+                return UNIT
+            }
+        }
+        return last
+    }
+
+    fn execute(stmt: Stmt) {
+        match stmt {
+            LetStmt(d) -> {
+                let t = d.type
+                if t != null {
+                    validateType(t)
+                }
+                let value = evaluate(d.value)
+                if flow != 0 {
+                    return
+                }
+                if t != null {
+                    checkType(t, value, d.value.pos(), "Expected a value of type ")
+                }
+                define(here, d.name, value, d.mutable, d.pos, t)
+            }
+            FnDecl(f) -> defineFunction(f)
+            ReturnStmt(value, _, _) -> {
+                var result: Any? = UNIT
+                if value != null {
+                    result = evaluate(value)
+                    if flow != 0 {
+                        return
+                    }
+                }
+                returnValue = result
+                flow = FLOW_RETURN
+            }
+            AssignStmt(target, op, value, pos, _) -> assign(target, op, value, pos)
+            ExprStmt(e, _, _) -> evaluate(e)
+            WhileStmt(condition, body, _, _) -> {
+                while true {
+                    let c = evaluate(condition)
+                    if flow != 0 {
+                        return
+                    }
+                    if !requireBool(c, "while", condition.pos()) {
+                        return
+                    }
+                    executeBlock(body, newEnv(here))
+                    if flow == FLOW_BREAK {
+                        flow = 0
+                        return
+                    }
+                    if flow == FLOW_CONTINUE {
+                        flow = 0
+                    }
+                    if flow != 0 {
+                        return
+                    }
+                }
+            }
+            ForStmt(names, iterable, body, pos, _) -> forLoop(names, iterable, body, pos)
+            BreakStmt(_, _) -> flow = FLOW_BREAK
+            ContinueStmt(_, _) -> flow = FLOW_CONTINUE
+            _ -> {}
+        }
+    }
+
+    // Runs a block in [scope] and returns the value of its last expression (or Unit)
+    fn executeBlock(block: Block, scope: Env): Any? {
+        let previous = here
+        here = scope
+        let value = executeStatements(block.statements)
+        here = previous
+        return value
+    }
+
+    fn define(scope: Env, name: String, value: Any?, mutable: Bool, pos: Pos, type: TypeRef?) {
+        if scope.values.containsKey(name) {
+            err("'{name}' is already defined", pos)
+        }
+        scope.values[name] = Slot(value, mutable, type)
+    }
+
+    // ---- Names ----
+
+    fn lookup(scope: Env, name: String): Slot? {
+        var current: Env? = scope
+        while current != null {
+            let e = current ?? scope
+            let here = e.values[name]
+            if here != null {
+                return here
+            }
+            if e.members {
+                let found = memberBinding(e.thisValue, name, e.parent ?? e)
+                if found != null {
+                    return found
+                }
+            }
+            current = e.parent
+        }
+        return null
+    }
+
+    // Looks [name] up starting from the scope around [scope]
+    fn lookupOuter(scope: Env, name: String): Slot? {
+        let p = scope.parent
+        return if p != null { lookup(p, name) } else { null }
+    }
+
+    // The nearest scope that has a `this`
+    fn findThis(scope: Env): Env? {
+        var current: Env? = scope
+        while current != null {
+            let e = current ?? scope
+            if e.hasThis {
+                return e
+            }
+            current = e.parent
+        }
+        return null
+    }
+
+    // ---- Modules ----
+
+    fn importModule(path: List<String>, names: List<ImportName>?, pos: Pos) {
+        let module = match loader.load(path) {
+            Ok(m) -> m
+            Err(message) -> err(message, pos)
+        }
+        var moduleEnv = moduleEnvs[module.file]
+        if moduleEnv == null {
+            let e = newEnv(prelude)
+            moduleEnvs[module.file] = e
+            let saved = here
+            let savedMode = testMode
+            here = e
+            testMode = false
+            executeStatements(module.program)
+            here = saved
+            testMode = savedMode
+            moduleEnv = e
+        }
+        let menv = moduleEnv ?? prelude
+        if names == null {
+            define(here, path[path.size - 1], ZModule(module.name, menv), false, pos, null)
+            return
+        }
+        for n in names {
+            let found = menv.values[n.name]
+            if found == null {
+                err("'{module.name}' has nothing named '{n.name}'", n.pos)
+            }
+            let value = found.value
+            define(here, n.name, value, false, n.pos, null)
+            // Importing an enum brings its variants too
+            if value is EnumType {
+                for variant in value.variants.keys {
+                    let v = menv.values[variant]
+                    if v == null {
+                        continue
+                    }
+                    let existing = here.values[variant]
+                    if existing == null {
+                        define(here, variant, v.value, false, n.pos, null)
+                    } else {
+                        let old = existing.value
+                        if old is Ambiguous {
+                            here.values[variant] = Slot(Ambiguous(variant, old.owners + [value.name]), false, null)
+                        } else {
+                            let owners = mutableListOf<String>()
+                            let owner = variantOwner(old)
+                            if owner != null {
+                                owners.add(owner)
+                            }
+                            owners.add(value.name)
+                            here.values[variant] = Slot(Ambiguous(variant, owners), false, null)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Data types and enums ----
+
+    fn registerTypeName(stmt: Stmt) {
+        let name = match stmt {
+            DataDecl(d) -> d.name
+            EnumDecl(d) -> d.name
+            ClassDecl(d) -> d.name
+            _ -> return
+        }
+        if KNOWN_TYPES.contains(name) {
+            err("'{name}' is a built-in type name", stmt.pos())
+        }
+        // The type checker already rejected duplicates; a program may redefine a prelude type
+        userTypes[name] = true
+    }
+
+    fn defineType(stmt: Stmt) {
+        match stmt {
+            DataDecl(d) -> {
+                for f in d.fields {
+                    let t = f.type
+                    if t != null {
+                        validateType(t)
+                    }
+                }
+                let shape = Shape(d.name, d.name, d.fields, false)
+                define(here, d.name, Fn(Constructor(shape, here)), false, d.pos, null)
+            }
+            EnumDecl(d) -> {
+                let variants = mutableMapOf<String, Any?>()
+                for v in d.variants {
+                    let fields = v.fields
+                    if fields != null {
+                        for f in fields {
+                            let t = f.type
+                            if t != null {
+                                validateType(t)
+                            }
+                        }
+                    }
+                    let shape = Shape(d.name, v.name, fields ?? [], true)
+                    variants[v.name] = if fields == null { Record(shape, []) } else { Fn(Constructor(shape, here)) }
+                }
+                define(here, d.name, EnumType(d.name, variants), false, d.pos, null)
+                for name in variants.keys {
+                    defineVariant(name, variants[name], d)
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    // Variants can be used without the enum name: `Circle(2.0)`. If two enums share a variant name, the plain name
+    // becomes ambiguous and must be written as `Shape.Empty`
+    fn defineVariant(name: String, value: Any?, decl: EnumNode) {
+        let existing = here.values[name]
+        if existing == null {
+            define(here, name, value, false, decl.pos, null)
+            return
+        }
+        let old = existing.value
+        if old is Ambiguous {
+            here.values[name] = Slot(Ambiguous(name, old.owners + [decl.name]), false, null)
+            return
+        }
+        let owner = variantOwner(old)
+        if owner != null {
+            here.values[name] = Slot(Ambiguous(name, [owner, decl.name]), false, null)
+            return
+        }
+        err("The variant '{name}' clashes with something else named '{name}'", decl.pos)
+    }
+
+    fn variantOwner(value: Any?): String? {
+        if value is Record && value.shape.isVariant {
+            return value.shape.typeName
+        }
+        let shape = constructorShape(value)
+        if shape != null && shape.isVariant {
+            return shape.typeName
+        }
+        return null
+    }
+
+    fn ambiguous(a: Ambiguous, pos: Pos): Nothing {
+        let options = a.owners.map({ o -> "{o}.{a.name}" }).joinToString(" or ")
+        err("'{a.name}' is a variant of {a.owners.joinToString(" and ")}. Write {options}", pos)
+    }
+
+    fn construct(shape: Shape, args: List<Any?>, pos: Pos): Record {
+        for i in 0..<minOf(shape.fields.size, args.size) {
+            let field = shape.fields[i]
+            let t = field.type
+            if t != null {
+                checkType(t, args[i], pos, "Field '{field.name}' of '{shape.name}' must be ")
+            }
+        }
+        return Record(shape, args)
+    }
+
+    // Evaluates an expression in another scope (used for default arguments)
+    fn evaluateIn(scope: Env, expr: Expr): Any? {
+        let previous = here
+        here = scope
+        let value = evaluate(expr)
+        here = previous
+        return value
+    }
+
+    fn defineFunction(decl: FnNode) {
+        for p in decl.params {
+            let t = p.type
+            if t != null {
+                validateType(t)
+            }
+        }
+        let rt = decl.returnType
+        if rt != null {
+            validateType(rt)
+        }
+        if decl.receiver != null {
+            // Extension functions with the same name share one group, picked by receiver
+            let existing = here.values[decl.name]
+            var group: ExtGroup? = if existing != null { groupOf(existing.value) } else { null }
+            if group == null {
+                let g = ExtGroup(decl.name, here)
+                define(here, decl.name, Fn(Extensions(g)), false, decl.pos, null)
+                group = g
+            }
+            let g = group ?? ExtGroup(decl.name, here)
+            g.functions.add(ExtFn(decl, here))
+            return
+        }
+        let f = Fn(UserFn(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, here))
+        define(here, decl.name, f, false, decl.pos, null)
+    }
+
+    fn groupOf(value: Any?): ExtGroup? {
+        if value is Fn {
+            match value.kind {
+                Extensions(g) -> return g
+                _ -> return null
+            }
+        }
+        return null
+    }
+
+    fn constructorShape(value: Any?): Shape? {
+        if value is Fn {
+            match value.kind {
+                Constructor(shape, _) -> return shape
+                _ -> return null
+            }
+        }
+        return null
+    }
+
+    // ---- Classes ----
+
+    // Defines classes, superclasses first (a class may be declared before its superclass)
+    fn defineClasses(decls: List<ClassNode>) {
+        let remaining = decls.toMutableList()
+        while remaining.isNotEmpty() {
+            var ready: ClassNode? = null
+            for d in remaining {
+                if ready == null && d.supers.all({ s -> remaining.none({ r -> r.name == superName(s) }) }) {
+                    ready = d
+                }
+            }
+            let r = ready
+            if r == null {
+                err("These classes inherit from each other in a circle", remaining[0].pos)
+            }
+            remaining.remove(r)
+            let supers = mutableListOf<ZClass>()
+            for s in r.supers {
+                let found = lookup(here, superName(s))
+                let k = if found != null { found.value } else { null }
+                if k is ZClass {
+                    supers.add(k)
+                } else {
+                    err("Unknown class '{superName(s)}'", s.pos)
+                }
+            }
+            let superclass = supers.find({ s -> !s.decl.isInterface })
+            let klass = ZClass(r.name, r, superclass, supers.filter({ s -> s.decl.isInterface }), here)
+            define(here, r.name, klass, false, r.pos, null)
+        }
+    }
+
+    fn superName(s: SuperRef): String = match s.type {
+        NamedType(name, _, _, _) -> name
+        FunctionType(_, _, _) -> ""
+    }
+
+    // A scope whose `this` is [receiver]
+    fn thisScope(receiver: Any?, parent: Env, owner: ZClass?): Env = Env(parent, receiver, true, owner, true)
+
+    // What a bare name means inside a method or extension function: a property or method of `this`
+    fn memberBinding(receiver: Any?, name: String, scope: Env): Slot? {
+        if receiver is ZObject {
+            let field = receiver.fields[name]
+            if field != null {
+                return field
+            }
+            let m = receiver.klass.findMethod(name)
+            if m != null {
+                return Slot(bindMethod(receiver, m), false, null)
+            }
+        }
+        let p = property(receiver, name)
+        if !(p is Absent) {
+            return Slot(p, false, null)
+        }
+        let ext = findExtension(name, receiver, scope)
+        if ext != null {
+            return Slot(ext, false, null)
+        }
+        let method = bindBuiltin(receiver, name)
+        if method != null {
+            return Slot(method, false, null)
+        }
+        return null
+    }
+
+    fn bindMethod(obj: Any?, m: MethodRef): Fn {
+        let d = m.decl
+        return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(obj, m.owner.env, m.owner)))
+    }
+
+    fn instantiate(klass: ZClass, args: List<Any?>, pos: Pos): ZObject {
+        if klass.decl.isInterface {
+            err("'{klass.name}' is an interface, so it can't be created", pos)
+        }
+        let obj = ZObject(klass)
+        initialize(klass, obj, args, pos)
+        return obj
+    }
+
+    // Runs a class's constructor on [obj]: the superclass's first, then properties and init blocks in order
+    fn initialize(klass: ZClass, obj: ZObject, args: List<Any?>, pos: Pos) {
+        let ctorScope = thisScope(obj, klass.env, klass)
+        let params = klass.decl.params
+        for i in 0..<minOf(params.size, args.size) {
+            let cp = params[i]
+            let t = cp.param.type
+            if t != null {
+                checkType(t, args[i], pos, "Argument '{cp.param.name}' of '{klass.name}' must be ")
+            }
+            define(ctorScope, cp.param.name, args[i], false, cp.param.pos, null)
+        }
+        let superRef = klass.decl.supers.find({ s -> s.args != null })
+        let superclass = klass.superclass
+        if superRef != null && superclass != null {
+            let positional = mutableListOf<Any?>()
+            for e in superRef.args ?? [] {
+                positional.add(evaluateIn(ctorScope, e))
+            }
+            let named = mutableListOf<NamedValue>()
+            for n in superRef.named {
+                named.add(NamedValue(n.name, evaluateIn(ctorScope, n.value)))
+            }
+            let superArgs = resolveArgs(superclass, superclass.ctorParams.map({ p -> p.name }), positional, named, superRef.pos)
+            initialize(superclass, obj, superArgs, superRef.pos)
+        }
+        for i in 0..<minOf(params.size, args.size) {
+            let cp = params[i]
+            if cp.property {
+                obj.fields[cp.param.name] = Slot(args[i], cp.mutable, cp.param.type)
+            }
+        }
+        for member in klass.decl.members {
+            match member {
+                LetStmt(d) -> obj.fields[d.name] = Slot(evaluateIn(ctorScope, d.value), d.mutable, d.type)
+                InitBlock(body, _, _) -> executeBlock(body, newEnv(ctorScope))
+                _ -> {}
+            }
+        }
+    }
+
+    // How objects print: their toString() method if they have one, otherwise `Dog(name=Rex, energy=10)`
+    fn showObject(obj: ZObject): String {
+        let custom = obj.klass.findMethod("toString")
+        if custom != null && custom.decl.params.isEmpty() {
+            return stringify(callValue(bindMethod(obj, custom), [], custom.decl.pos, []))
+        }
+        let parts = mutableListOf<String>()
+        for name in obj.fields.keys {
+            let b = obj.fields[name]
+            if b != null {
+                parts.add("{name}={stringify(b.value)}")
+            }
+        }
+        return "{obj.klass.name}(" + parts.joinToString(", ") + ")"
+    }
+
+    // ---- Extension functions ----
+
+    // The extension function [name] for [receiver], already bound to it. Looks through outer scopes too
+    fn findExtension(name: String, receiver: Any?, scope: Env): Fn? {
+        let first = lookup(scope, name)
+        var group: ExtGroup? = if first != null { groupOf(first.value) } else { null }
+        while group != null {
+            let g = group ?? ExtGroup(name, scope)
+            for f in g.functions {
+                let r = f.decl.receiver
+                if r != null && matchesType(r, receiver) {
+                    let d = f.decl
+                    return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(receiver, f.env, null)))
+                }
+            }
+            let outer = lookupOuter(g.scope, name)
+            group = if outer != null { groupOf(outer.value) } else { null }
+        }
+        return null
+    }
+
+    // A plain call like `shout("hey")`: the first argument is the receiver. Falls back to outer names, like the
+    // built-in `map`
+    fn callExtension(group: ExtGroup, args: List<Any?>, pos: Pos): Any? {
+        let found = findExtension(group.name, args[0], group.scope)
+        if found != null {
+            return callValue(found, args.drop(1), pos, [])
+        }
+        let outer = lookupOuter(group.scope, group.name)
+        if outer == null || !isCallable(outer.value) {
+            err("'{group.name}' can't be used on a {typeName(args[0])}", pos)
+        }
+        return callValue(outer.value, args, pos, [])
+    }
+
+    fn forLoop(names: List<String>, iterableExpr: Expr, body: Block, at: Pos) {
+        let iterable = evaluate(iterableExpr)
+        if flow != 0 {
+            return
+        }
+        let twoNames = names.size == 2
+        if iterable is MutableMap<Any?, Any?> {
+            if !twoNames {
+                err("Loop over a Map with two names: for key, value in ...", at)
+            }
+            let keys = iterable.keys.toList()
+            let values = iterable.values.toList()
+            for i in 0..<keys.size {
+                if loopBody(names, [keys[i], values[i]], body, at) {
+                    return
+                }
+            }
+            return
+        }
+        if iterable is ZRange {
+            if iterable.empty() {
+                return
+            }
+            var i = iterable.first
+            var index = 0
+            while true {
+                let row: List<Any?> = if twoNames { [index, i] } else { [i] }
+                if loopBody(names, row, body, at) {
+                    return
+                }
+                let next = iterable.after(i)
+                if next == null {
+                    return
+                }
+                i = next
+                index += 1
+            }
+        }
+        let items: List<Any?> = if iterable is MutableList<Any?> {
+            // A copy, so changing the list in the loop is safe
+            iterable.toList()
+        } else if iterable is String {
+            anyList(iterable.toList())
+        } else {
+            err("Cannot loop over a {typeName(iterable)}", iterableExpr.pos())
+        }
+        for i in 0..<items.size {
+            let row: List<Any?> = if twoNames { [i, items[i]] } else { [items[i]] }
+            if loopBody(names, row, body, at) {
+                return
+            }
+        }
+    }
+
+    // Runs a loop's body once. True if the loop ends here (break, or return)
+    fn loopBody(names: List<String>, row: List<Any?>, body: Block, pos: Pos): Bool {
+        let scope = newEnv(here)
+        for i in 0..<minOf(names.size, row.size) {
+            define(scope, names[i], row[i], false, pos, null)
+        }
+        executeBlock(body, scope)
+        if flow == FLOW_BREAK {
+            flow = 0
+            return true
+        }
+        if flow == FLOW_CONTINUE {
+            flow = 0
+        }
+        return flow != 0
+    }
+
+    // ---- Assignments ----
+
+    fn assign(target: Expr, op: Token, value: Expr, pos: Pos) {
+        match target {
+            Variable(name, _, _) -> assignVariable(name, op, value, pos)
+            Index(obj, index, ipos, _) -> assignIndex(obj, index, ipos, op, value)
+            Get(obj, name, gpos, _, _) -> assignProperty(obj, name, gpos, op, value)
+            _ -> err("Invalid assignment target", pos)
+        }
+    }
+
+    // The new value for `=`, `+=`, `-=` and so on
+    fn combine(op: Token, old: Any?, right: Any?): Any? = match op.type {
+        PLUS_EQ -> arithmetic(PLUS, old, right, op.pos)
+        MINUS_EQ -> arithmetic(MINUS, old, right, op.pos)
+        STAR_EQ -> arithmetic(STAR, old, right, op.pos)
+        SLASH_EQ -> arithmetic(SLASH, old, right, op.pos)
+        PERCENT_EQ -> arithmetic(PERCENT, old, right, op.pos)
+        _ -> right
+    }
+
+    fn assignVariable(name: String, op: Token, valueExpr: Expr, at: Pos) {
+        let binding = lookup(here, name)
+        if binding == null {
+            err("Unknown variable '{name}'", at)
+        }
+        if !binding.mutable {
+            err("Cannot change '{name}' because it was declared with 'let'. Use 'var' if it needs to change", at)
+        }
+        let right = evaluate(valueExpr)
+        if flow != 0 {
+            return
+        }
+        let newValue = combine(op, binding.value, right)
+        // Variables keep their type (the type checker catches this before the program runs). Without a written
+        // type, null may come and go: `var line = readLine()` is a String? that holds a String for now
+        let t = binding.type
+        if t != null {
+            checkType(t, newValue, valueExpr.pos(), "'{name}' has type ")
+        } else if newValue != null && binding.value != null && typeName(newValue) != typeName(binding.value) {
+            err("'{name}' is {typeName(binding.value)}, so it can't hold {typeName(newValue)}", valueExpr.pos())
+        }
+        binding.value = newValue
+    }
+
+    fn assignProperty(objExpr: Expr, name: String, at: Pos, op: Token, valueExpr: Expr) {
+        let obj = evaluate(objExpr)
+        if flow != 0 {
+            return
+        }
+        if obj is ZObject {
+            let binding = obj.fields[name]
+            if binding == null {
+                err("{obj.klass.name} has no property '{name}'", at)
+            }
+            if !binding.mutable {
+                err("Cannot change '{name}' because it was declared with 'let'", at)
+            }
+            let right = evaluate(valueExpr)
+            if flow != 0 {
+                return
+            }
+            let newValue = combine(op, binding.value, right)
+            let t = binding.type
+            if t != null {
+                checkType(t, newValue, valueExpr.pos(), "'{name}' has type ")
+            }
+            binding.value = newValue
+            return
+        }
+        if obj is Record {
+            err("Fields of data types can't be changed. Use copy({name} = ...)", at)
+        }
+        err("Cannot set '{name}' on a {typeName(obj)}", at)
+    }
+
+    fn assignIndex(objExpr: Expr, indexExpr: Expr, at: Pos, op: Token, valueExpr: Expr) {
+        let obj = evaluate(objExpr)
+        if flow != 0 {
+            return
+        }
+        let index = evaluate(indexExpr)
+        if flow != 0 {
+            return
+        }
+        if obj is MutableList<Any?> {
+            if !(index is Int) {
+                err("List index must be an Int, but got {typeName(index)}", indexExpr.pos())
+            }
+            let at = checkIndex(obj, index, at)
+            let right = evaluate(valueExpr)
+            if flow != 0 {
+                return
+            }
+            obj[at] = combine(op, obj[at], right)
+            return
+        }
+        if obj is MutableMap<Any?, Any?> {
+            let right = evaluate(valueExpr)
+            if flow != 0 {
+                return
+            }
+            if op.type == EQ {
+                obj[index] = right
+                return
+            }
+            if !obj.containsKey(index) {
+                err("Key {stringify(index)} is not in the map", at)
+            }
+            obj[index] = combine(op, obj[index], right)
+            return
+        }
+        err("Cannot assign to an index of a {typeName(obj)}", at)
+    }
+
+    // ---- Functions ----
+
+    fn callFunction(name: String, params: List<Param>, usesIt: Bool, returnType: TypeRef?, body: Block, expressionBody: Bool, closure: Env, args: List<Any?>, pos: Pos): Any? {
+        let scope = newEnv(closure)
+        if usesIt {
+            if args.isNotEmpty() {
+                define(scope, "it", args[0], false, pos, null)
+            }
+        } else {
+            for i in 0..<minOf(params.size, args.size) {
+                let p = params[i]
+                let t = p.type
+                if t != null {
+                    checkType(t, args[i], pos, "Argument '{p.name}' of '{name}' must be ")
+                }
+                define(scope, p.name, args[i], false, p.pos, null)
+            }
+        }
+        if callDepth >= MAX_CALL_DEPTH {
+            err("Stack overflow: more than {MAX_CALL_DEPTH} nested calls. Is there a recursion without an end?", pos)
+        }
+        callDepth += 1
+        let value = executeBlock(body, scope)
+        var result: Any? = value
+        if flow == FLOW_RETURN {
+            result = returnValue
+            returnValue = null
+            flow = 0
+        } else if expressionBody || name == "<lambda>" {
+            result = value
+        } else if returnType != null && !isUnit(returnType) {
+            err("'{name}' reached its end without returning a {showRef(returnType)}", body.pos)
+        } else {
+            result = UNIT
+        }
+        callDepth -= 1
+        if returnType != null {
+            checkType(returnType, result, pos, "'{name}' must return ")
+        }
+        return result
+    }
+
+    fn isUnit(t: TypeRef): Bool = match t {
+        NamedType(name, _, nullable, _) -> name == "Unit" && !nullable
+        _ -> false
+    }
+
+    fn isCallable(value: Any?): Bool = value is Fn || value is ZClass
+
+    fn calleeName(callee: Any?): String {
+        if callee is ZClass {
+            return callee.name
+        }
+        if callee is Fn {
+            return match callee.kind {
+                Builtin(name, _, _) -> name
+                Method(name, _, _, _) -> name
+                UserFn(name, _, _, _, _, _, _) -> name
+                Constructor(shape, _) -> shape.name
+                Extensions(g) -> g.name
+                CopyOf(_) -> "copy"
+            }
+        }
+        return "?"
+    }
+
+    // Parameter names, for named arguments and defaults. Null if the callee doesn't take them
+    fn paramNames(callee: Any?): List<String>? {
+        if callee is ZClass {
+            return callee.ctorParams.map({ p -> p.name })
+        }
+        if callee is Fn {
+            return match callee.kind {
+                UserFn(_, params, usesIt, _, _, _, _) -> if usesIt { null } else { params.map({ p -> p.name }) }
+                Constructor(shape, _) -> shape.fieldNames
+                CopyOf(record) -> record.shape.fieldNames
+                _ -> null
+            }
+        }
+        return null
+    }
+
+    fn arityOf(callee: Any?): Arity {
+        if callee is ZClass {
+            return Arity(callee.ctorParams.size, callee.ctorParams.size)
+        }
+        if callee is Fn {
+            return match callee.kind {
+                Builtin(_, min, max) -> Arity(min, max)
+                Method(_, _, min, max) -> Arity(min, max)
+                UserFn(_, params, usesIt, _, _, _, _) -> if usesIt { Arity(0, 1) } else { Arity(params.size, params.size) }
+                Constructor(shape, _) -> Arity(shape.fields.size, shape.fields.size)
+                Extensions(_) -> Arity(1, -1)
+                CopyOf(record) -> Arity(record.values.size, record.values.size)
+            }
+        }
+        return Arity(0, -1)
+    }
+
+    // The default of parameter [i], or ABSENT if it has none
+    fn defaultArg(callee: Any?, i: Int): Any? {
+        if callee is ZClass {
+            let d = callee.ctorParams[i].default
+            return if d != null { evaluateIn(callee.env, d) } else { ABSENT }
+        }
+        if callee is Fn {
+            match callee.kind {
+                UserFn(_, params, _, _, _, _, closure) -> {
+                    let d = params[i].default
+                    return if d != null { evaluateIn(closure, d) } else { ABSENT }
+                }
+                Constructor(shape, closure) -> {
+                    let d = shape.fields[i].default
+                    return if d != null { evaluateIn(closure, d) } else { ABSENT }
+                }
+                CopyOf(record) -> return record.values[i]
+                _ -> return ABSENT
+            }
+        }
+        return ABSENT
+    }
+
+    // Puts positional and named arguments in parameter order, filling in defaults
+    fn resolveArgs(callee: Any?, names: List<String>, positional: List<Any?>, named: List<NamedValue>, pos: Pos): List<Any?> {
+        let name = calleeName(callee)
+        if positional.size > names.size {
+            let noun = if names.size == 1 { "argument" } else { "arguments" }
+            err("'{name}' takes {names.size} {noun}, but got {positional.size}", pos)
+        }
+        let slots = mutableListOf<Any?>()
+        let given = mutableListOf<Bool>()
+        for i in 0..<names.size {
+            slots.add(if i < positional.size { positional[i] } else { null })
+            given.add(i < positional.size)
+        }
+        for n in named {
+            let i = names.indexOf(n.name)
+            if i < 0 {
+                err("'{name}' has no parameter named '{n.name}'", pos)
+            }
+            if given[i] {
+                err("'{n.name}' is given twice", pos)
+            }
+            slots[i] = n.value
+            given[i] = true
+        }
+        for i in 0..<names.size {
+            if !given[i] {
+                let d = defaultArg(callee, i)
+                if d is Absent {
+                    err("'{name}' is missing the argument '{names[i]}'", pos)
+                }
+                slots[i] = d
+            }
+        }
+        return slots
+    }
+
+    // Calls any function value with already evaluated arguments. Used by the built-ins too
+    fn callValue(callee: Any?, positional: List<Any?>, pos: Pos, named: List<NamedValue>): Any? {
+        let names = paramNames(callee)
+        var args = positional
+        if names != null {
+            args = resolveArgs(callee, names, positional, named, pos)
+        } else if named.isNotEmpty() {
+            err("'{calleeName(callee)}' doesn't take named arguments", pos)
+        }
+        let arity = arityOf(callee)
+        if args.size < arity.min || (arity.max >= 0 && args.size > arity.max) {
+            let expected = if arity.min == arity.max { "{arity.min}" } else if arity.max < 0 { "at least {arity.min}" } else { "{arity.min} to {arity.max}" }
+            let noun = if expected == "1" { "argument" } else { "arguments" }
+            err("'{calleeName(callee)}' takes {expected} {noun}, but got {args.size}", pos)
+        }
+        let finalArgs = args
+        if callee is ZClass {
+            return instantiate(callee, finalArgs, pos)
+        }
+        if callee is Fn {
+            return match callee.kind {
+                Builtin(name, _, _) -> callBuiltin(name, finalArgs, pos)
+                Method(name, receiver, _, _) -> callMethod(name, receiver, finalArgs, pos)
+                UserFn(name, params, usesIt, returnType, body, expressionBody, closure) -> callFunction(name, params, usesIt, returnType, body, expressionBody, closure, finalArgs, pos)
+                Constructor(shape, _) -> construct(shape, finalArgs, pos)
+                Extensions(g) -> callExtension(g, finalArgs, pos)
+                CopyOf(record) -> construct(record.shape, finalArgs, pos)
+            }
+        }
+        err("A {typeName(callee)} is not a function", pos)
+    }
+
+    // ---- Types ----
+
+    fn validateType(t: TypeRef) {
+        match t {
+            FunctionType(params, returns, _) -> {
+                for p in params {
+                    validateType(p)
+                }
+                validateType(returns)
+            }
+            NamedType(name, args, _, pos) -> {
+                // Other names (like the T of a generic function) were checked by the type checker
+                let expected = if name == "List" || name == "MutableList" { 1 } else if name == "Map" || name == "MutableMap" { 2 } else { 0 }
+                if expected > 0 && args.isNotEmpty() && args.size != expected {
+                    let example = if expected == 2 { "{name}<String, Int>" } else { "{name}<Int>" }
+                    err("'{name}' takes {expected} type argument(s), like {example}", pos)
+                }
+                for a in args {
+                    validateType(a)
+                }
+            }
+        }
+    }
+
+    fn matchesType(t: TypeRef, value: Any?): Bool = match t {
+        FunctionType(_, _, _) -> isCallable(value)
+        NamedType(name, _, nullable, _) -> {
+            if value == null {
+                nullable
+            } else if name == "Any" {
+                true
+            } else if name == "List" || name == "MutableList" {
+                value is MutableList<Any?>
+            } else if name == "Map" || name == "MutableMap" {
+                value is MutableMap<Any?, Any?>
+            } else if userTypes.containsKey(name) {
+                (value is Record && value.shape.typeName == name) || (value is ZObject && value.klass.isSubtypeOf(name))
+            } else if KNOWN_TYPES.contains(name) {
+                typeName(value) == name
+            } else {
+                // A generic type parameter: the type checker made sure it fits
+                true
+            }
+        }
+    }
+
+    // Stops if [value] isn't a [t]. The message starts with [describe] and the type
+    fn checkType(t: TypeRef, value: Any?, pos: Pos, describe: String) {
+        if !matchesType(t, value) {
+            let got = if value == null { "null" } else { typeName(value) }
+            let start = describe + showRef(t)
+            let message = if describe.endsWith("has type ") { "{start}, so it can't hold this value" } else { start }
+            err("{message}, but got {got}", pos)
+        }
+    }
+
+    // ---- Expressions ----
+
+    fn evaluate(expr: Expr): Any? {
+        return match expr {
+            IntLit(v, _, _) -> v
+            FloatLit(v, _, _) -> v
+            StringLit(v, _, _) -> v
+            CharLit(v, _, _) -> v
+            BoolLit(v, _, _) -> v
+            NullLit(_, _) -> null
+            Variable(name, pos, _) -> {
+                let b = lookup(here, name)
+                if b == null {
+                    err("Unknown variable '{name}'", pos)
+                }
+                let v = b.value
+                if v is Ambiguous {
+                    ambiguous(v, pos)
+                }
+                v
+            }
+            Unary(op, operand, pos, _) -> unary(op, operand, pos)
+            Binary(left, op, right, pos, _) -> binary(left, op, right, pos)
+            Call(c) -> call(c)
+            StringTemplate(parts, _, _) -> {
+                let sb = StringBuilder()
+                for part in parts {
+                    match part {
+                        TextChunk(text) -> sb.append(text)
+                        ExprChunk(e) -> {
+                            let v = evaluate(e)
+                            if flow != 0 {
+                                return null
+                            }
+                            sb.append(stringify(v))
+                        }
+                    }
+                }
+                sb.toString()
+            }
+            IfExpr(condition, thenBlock, elseBlock, _, _) -> {
+                let c = evaluate(condition)
+                if flow != 0 {
+                    return null
+                }
+                if requireBool(c, "if", condition.pos()) {
+                    executeBlock(thenBlock, newEnv(here))
+                } else if elseBlock != null {
+                    executeBlock(elseBlock, newEnv(here))
+                } else {
+                    UNIT
+                }
+            }
+            RangeExpr(startExpr, endExpr, inclusive, pos, _) -> {
+                let start = evaluate(startExpr)
+                if flow != 0 {
+                    return null
+                }
+                let end = evaluate(endExpr)
+                if flow != 0 {
+                    return null
+                }
+                if !(start is Int) || !(end is Int) {
+                    err("Ranges need Int values, but got {typeName(start)} and {typeName(end)}", pos)
+                }
+                if inclusive {
+                    ZRange(start, end, 1)
+                } else {
+                    if end == MIN_INT {
+                        err("Int overflow: the result is too large", pos)
+                    }
+                    ZRange(start, end - 1, 1)
+                }
+            }
+            Get(objExpr, name, pos, safe, _) -> {
+                let obj = evaluate(objExpr)
+                if flow != 0 {
+                    return null
+                }
+                if safe && obj == null { null } else { getMember(obj, name, pos) }
+            }
+            Index(objExpr, indexExpr, pos, _) -> {
+                let obj = evaluate(objExpr)
+                if flow != 0 {
+                    return null
+                }
+                let i = evaluate(indexExpr)
+                if flow != 0 {
+                    return null
+                }
+                index(obj, i, indexExpr, pos)
+            }
+            ListLit(items, _, _) -> {
+                let list = mutableListOf<Any?>()
+                for item in items {
+                    let v = evaluate(item)
+                    if flow != 0 {
+                        return null
+                    }
+                    list.add(v)
+                }
+                list
+            }
+            MapLit(entries, _, _) -> {
+                let map = mutableMapOf<Any?, Any?>()
+                for e in entries {
+                    let k = evaluate(e.key)
+                    if flow != 0 {
+                        return null
+                    }
+                    let v = evaluate(e.value)
+                    if flow != 0 {
+                        return null
+                    }
+                    map[k] = v
+                }
+                map
+            }
+            Lambda(params, body, _, _) -> {
+                for p in params ?? [] {
+                    let t = p.type
+                    if t != null {
+                        validateType(t)
+                    }
+                }
+                Fn(UserFn("<lambda>", params ?? [], params == null, null, body, true, here))
+            }
+            MatchExpr(subject, arms, pos, _) -> matchExpr(subject, arms, pos)
+            IsExpr(valueExpr, target, pos, _) -> {
+                let v = evaluate(valueExpr)
+                if flow != 0 {
+                    return null
+                }
+                isCheck(v, target, pos)
+            }
+            TryExpr(valueExpr, pos, _) -> {
+                let result = evaluate(valueExpr)
+                if flow != 0 {
+                    return null
+                }
+                if !(result is Record) || result.shape.typeName != "Result" {
+                    err("'try' needs a Result, but got {typeName(result)}", pos)
+                }
+                if result.shape.name == "Err" {
+                    // The error goes on to the caller
+                    returnValue = result
+                    flow = FLOW_RETURN
+                    return null
+                }
+                result.values[0]
+            }
+            ThisExpr(pos, _) -> {
+                let scope = findThis(here)
+                if scope == null {
+                    err("'this' can only be used inside a class or extension function", pos)
+                }
+                scope.thisValue
+            }
+            SuperExpr(pos, _) -> {
+                let scope = findThis(here)
+                let owner = if scope != null { scope.ownerClass } else { null }
+                let superclass = if owner != null { owner.superclass } else { null }
+                if scope == null || superclass == null {
+                    err("'super' needs a superclass", pos)
+                }
+                SuperValue(scope.thisValue, superclass)
+            }
+        }
+    }
+
+    // `value is String`, `result is Err`, `shape is Shape.Circle`
+    fn isCheck(value: Any?, target: TypeRef, pos: Pos): Bool {
+        match target {
+            FunctionType(_, _, _) -> return value != null && isCallable(value)
+            NamedType(name, args, nullable, p) -> return isNamed(value, name, args, nullable, p, pos)
+        }
+    }
+
+    fn isNamed(value: Any?, name: String, args: List<TypeRef>, nullable: Bool, typePos: Pos, pos: Pos): Bool {
+        if value == null {
+            return nullable
+        }
+        let parts = name.split(".")
+        let found = lookup(here, parts[0])
+        let thing: Any? = if found != null { found.value } else { null }
+        var variant: Any? = ABSENT
+        if parts.size == 2 {
+            if found == null {
+                err("Unknown enum '{parts[0]}'", pos)
+            }
+            variant = getMember(thing, parts[1], pos)
+        } else {
+            let shape = constructorShape(thing)
+            if shape != null {
+                if shape.isVariant {
+                    variant = thing
+                }
+            } else if thing is Record {
+                if thing.shape.isVariant {
+                    variant = thing
+                }
+            } else if thing is Ambiguous {
+                ambiguous(thing, pos)
+            }
+        }
+        let v = variant
+        let shape = constructorShape(v)
+        if shape != null {
+            return value is Record && value.shape == shape
+        }
+        if v is Record {
+            return value == v
+        }
+        return matchesType(NamedType(name, args, false, typePos), value)
+    }
+
+    // ---- match ----
+
+    fn matchExpr(subjectExpr: Expr?, arms: List<MatchArm>, at: Pos): Any? {
+        var subject: Any? = UNIT
+        if subjectExpr != null {
+            subject = evaluate(subjectExpr)
+            if flow != 0 {
+                return null
+            }
+        }
+        for arm in arms {
+            let scope = newEnv(here)
+            let pattern = arm.pattern
+            var matched = false
+            if pattern != null {
+                matched = matchPattern(pattern, subject, scope)
+            } else {
+                let condition = arm.condition
+                if condition != null {
+                    let c = evaluate(condition)
+                    if flow != 0 {
+                        return null
+                    }
+                    matched = requireBool(c, "match", condition.pos())
+                }
+            }
+            if !matched {
+                continue
+            }
+            let guard = arm.guard
+            if guard != null {
+                let g = evaluateIn(scope, guard)
+                if flow != 0 {
+                    return null
+                }
+                if !requireBool(g, "if", guard.pos()) {
+                    continue
+                }
+            }
+            return executeBlock(arm.body, scope)
+        }
+        if subjectExpr != null {
+            err("No branch of 'match' matched {stringify(subject)}. Add a '_ ->' branch", at)
+        }
+        err("No branch of 'match' was true. Add a '_ ->' branch", at)
+    }
+
+    fn litValue(v: LitValue): Any? = match v {
+        IntVal(x) -> x
+        FloatVal(x) -> x
+        StringVal(x) -> x
+        CharVal(x) -> x
+        BoolVal(x) -> x
+        NullVal -> null
+    }
+
+    // Checks if [value] fits [pattern], defining any names the pattern binds in [scope]
+    fn matchPattern(pattern: Pattern, value: Any?, scope: Env): Bool = match pattern {
+        WildcardPattern(_) -> true
+        LiteralPattern(lit, _) -> value == litValue(lit)
+        RangePattern(startLit, endLit, inclusive, pos) -> {
+            let start = litValue(startLit)
+            let end = litValue(endLit)
+            let comparable = (isNumber(value) && isNumber(start)) || (value is Char && start is Char)
+            if !comparable {
+                false
+            } else if compareValues(value, start, pos, "compare") < 0 {
+                false
+            } else {
+                let c = compareValues(value, end, pos, "compare")
+                if inclusive { c <= 0 } else { c < 0 }
+            }
+        }
+        // Lowercase names bind the value. Uppercase names refer to variants, types or constants
+        NamePattern(name, pos, _) -> {
+            if !isUpper(name) {
+                define(scope, name, value, false, pos, null)
+                true
+            } else {
+                let found = lookup(here, name)
+                if found == null {
+                    err("Unknown variant or type '{name}' in pattern", pos)
+                }
+                let known = found.value
+                if known is Ambiguous {
+                    ambiguous(known, pos)
+                }
+                let shape = constructorShape(known)
+                if shape != null {
+                    value is Record && value.shape == shape
+                } else {
+                    // A fieldless variant like Red, or a constant like PI
+                    value == known
+                }
+            }
+        }
+        ConstructorPattern(path, args, pos, _) -> matchConstructor(path, args, pos, value, scope)
+    }
+
+    fn isUpper(name: String): Bool {
+        if name.isEmpty() {
+            return false
+        }
+        let c = name[0]
+        return c.isLetter() && c.uppercase() == c && c.lowercase() != c
+    }
+
+    fn matchConstructor(path: List<String>, args: List<Pattern>?, pos: Pos, value: Any?, scope: Env): Bool {
+        let found = lookup(here, path[0])
+        if found == null {
+            err("Unknown variant or type '{path[0]}' in pattern", pos)
+        }
+        var target: Any? = found.value
+        for name in path.drop(1) {
+            target = getMember(target, name, pos)
+        }
+        let shown = path.joinToString(".")
+        let t = target
+        if t is Ambiguous {
+            ambiguous(t, pos)
+        }
+        if t is Record {
+            if args != null && args.isNotEmpty() {
+                err("'{shown}' has no fields to match", pos)
+            }
+            return value == t
+        }
+        let shape = constructorShape(t)
+        if shape == null {
+            err("'{shown}' is not a data type or enum variant", pos)
+        }
+        if !(value is Record) || value.shape != shape {
+            return false
+        }
+        if args == null {
+            return true
+        }
+        let fields = shape.fields.size
+        if args.size != fields {
+            err("'{shown}' has {fields} field{if fields == 1 { "" } else { "s" }}, but the pattern lists {args.size}", pos)
+        }
+        for i in 0..<args.size {
+            if !matchPattern(args[i], value.values[i], scope) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn requireBool(value: Any?, keyword: String, pos: Pos): Bool {
+        if value is Bool {
+            return value
+        }
+        err("The condition of '{keyword}' must be a Bool, but got {typeName(value)}", pos)
+    }
+
+    fn index(obj: Any?, i: Any?, indexExpr: Expr, at: Pos): Any? {
+        if obj is MutableList<Any?> {
+            if !(i is Int) {
+                err("List index must be an Int, but got {typeName(i)}", indexExpr.pos())
+            }
+            return obj[checkIndex(obj, i, at)]
+        }
+        if obj is String {
+            if !(i is Int) {
+                err("String index must be an Int, but got {typeName(i)}", indexExpr.pos())
+            }
+            if i < 0 || i >= obj.length {
+                err("Index {i} is out of bounds for a String of length {obj.length}", at)
+            }
+            return obj[i]
+        }
+        // A missing key gives null, so `ages["Bob"] ?? 0` works
+        if obj is MutableMap<Any?, Any?> {
+            return obj[i]
+        }
+        if obj == null {
+            err("Cannot index into null", at)
+        }
+        err("Cannot use [ ] on a {typeName(obj)}", at)
+    }
+
+    fn checkIndex(list: MutableList<Any?>, i: Int, pos: Pos): Int {
+        if i < 0 || i >= list.size {
+            err("Index {i} is out of bounds for a List of size {list.size}", pos)
+        }
+        return i
+    }
+
+    // ---- Members ----
+
+    // Properties stored on values (ABSENT if there's none). Methods come from the built-ins
+    fn property(obj: Any?, name: String): Any? {
+        if obj is String {
+            if name == "length" {
+                return obj.length
+            }
+            if name == "indices" {
+                return ZRange(0, obj.length - 1, 1)
+            }
+            return ABSENT
+        }
+        if obj is MutableList<Any?> {
+            if name == "size" {
+                return obj.size
+            }
+            if name == "indices" {
+                return ZRange(0, obj.size - 1, 1)
+            }
+            return ABSENT
+        }
+        if obj is MutableMap<Any?, Any?> {
+            if name == "size" {
+                return obj.size
+            }
+            if name == "keys" {
+                return obj.keys.toList().toMutableList()
+            }
+            if name == "values" {
+                return obj.values.toList().toMutableList()
+            }
+            return ABSENT
+        }
+        if obj is Char {
+            return if name == "code" { obj.code } else { ABSENT }
+        }
+        if obj is Record {
+            let i = obj.shape.fieldNames.indexOf(name)
+            if i >= 0 {
+                return obj.values[i]
+            }
+            return if name == "copy" { Fn(CopyOf(obj)) } else { ABSENT }
+        }
+        if obj is EnumType {
+            if name == "entries" {
+                return obj.variants.values.toList().filter({ v -> v is Record }).toMutableList()
+            }
+            if obj.variants.containsKey(name) {
+                return obj.variants[name]
+            }
+            return ABSENT
+        }
+        return ABSENT
+    }
+
+    fn getMember(obj: Any?, name: String, pos: Pos): Any? {
+        if obj == null {
+            err("Cannot use '.{name}' on null. Use '?.{name}' to get null instead, or '??' for a default", pos)
+        }
+        if obj is SuperValue {
+            let m = obj.klass.findMethod(name)
+            if m == null {
+                err("{obj.klass.name} has no method '{name}'", pos)
+            }
+            return bindMethod(obj.obj, m)
+        }
+        if obj is ZModule {
+            let found = obj.env.values[name]
+            if found == null {
+                err("'{obj.name}' has nothing named '{name}'", pos)
+            }
+            return found.value
+        }
+        if obj is ZObject {
+            let field = obj.fields[name]
+            if field != null {
+                return field.value
+            }
+            let m = obj.klass.findMethod(name)
+            if m != null {
+                return bindMethod(obj, m)
+            }
+        }
+        let p = property(obj, name)
+        if !(p is Absent) {
+            return p
+        }
+        let ext = findExtension(name, obj, here)
+        if ext != null {
+            return ext
+        }
+        let method = bindBuiltin(obj, name)
+        if method != null {
+            return method
+        }
+        err("{typeName(obj)} has no member '{name}'", pos)
+    }
+
+    // ---- Operators ----
+
+    fn unary(op: Token, operand: Expr, pos: Pos): Any? {
+        let value = evaluate(operand)
+        if flow != 0 {
+            return null
+        }
+        if op.type == MINUS {
+            if value is Int {
+                if value == MIN_INT {
+                    err("Int overflow: the result is too large", pos)
+                }
+                return -value
+            }
+            if value is Float {
+                return -value
+            }
+            err("Cannot negate a {typeName(value)}", pos)
+        }
+        if value is Bool {
+            return !value
+        }
+        err("'!' needs a Bool, but got {typeName(value)}", pos)
+    }
+
+    fn binary(leftExpr: Expr, op: Token, rightExpr: Expr, pos: Pos): Any? {
+        let t = op.type
+        // &&, || and ?? only evaluate the right side when needed
+        if t == AND_AND || t == OR_OR {
+            let leftValue = evaluate(leftExpr)
+            if flow != 0 {
+                return null
+            }
+            let left = requireBoolOp(leftValue, op)
+            if t == AND_AND && !left {
+                return false
+            }
+            if t == OR_OR && left {
+                return true
+            }
+            let rightValue = evaluate(rightExpr)
+            if flow != 0 {
+                return null
+            }
+            return requireBoolOp(rightValue, op)
+        }
+        if t == QUESTION_QUESTION {
+            let left = evaluate(leftExpr)
+            if flow != 0 {
+                return null
+            }
+            return if left == null { evaluate(rightExpr) } else { left }
+        }
+        let left = evaluate(leftExpr)
+        if flow != 0 {
+            return null
+        }
+        let right = evaluate(rightExpr)
+        if flow != 0 {
+            return null
+        }
+        return match t {
+            PLUS -> arithmetic(t, left, right, pos)
+            MINUS -> arithmetic(t, left, right, pos)
+            STAR -> arithmetic(t, left, right, pos)
+            SLASH -> arithmetic(t, left, right, pos)
+            PERCENT -> arithmetic(t, left, right, pos)
+            EQ_EQ -> left == right
+            BANG_EQ -> left != right
+            LT -> compareValues(left, right, op.pos, op.text) < 0
+            LT_EQ -> compareValues(left, right, op.pos, op.text) <= 0
+            GT -> compareValues(left, right, op.pos, op.text) > 0
+            GT_EQ -> compareValues(left, right, op.pos, op.text) >= 0
+            _ -> err("Unknown operator {op.text}", pos)
+        }
+    }
+
+    fn requireBoolOp(value: Any?, op: Token): Bool {
+        if value is Bool {
+            return value
+        }
+        err("'{op.text}' needs Bool values, but got {typeName(value)}", op.pos)
+    }
+
+    fn isNumber(v: Any?): Bool = v is Int || v is Float
+
+    fn toFloat(v: Any?): Float {
+        if v is Int {
+            return v.toFloat()
+        }
+        if v is Float {
+            return v
+        }
+        return 0.0
+    }
+
+    fn arithmetic(op: TokenType, left: Any?, right: Any?, pos: Pos): Any? {
+        if op == PLUS && left is String {
+            return left + stringify(right)
+        }
+        if op == PLUS && left is MutableList<Any?> && right is MutableList<Any?> {
+            let joined = left.toMutableList()
+            joined.addAll(right)
+            return joined
+        }
+        if left is Int && right is Int {
+            return intArithmetic(op, left, right, pos)
+        }
+        // An Int mixed with a Float becomes a Float
+        if isNumber(left) && isNumber(right) {
+            let a = toFloat(left)
+            let b = toFloat(right)
+            return match op {
+                PLUS -> a + b
+                MINUS -> a - b
+                STAR -> a * b
+                SLASH -> a / b
+                _ -> a % b
+            }
+        }
+        let symbol = match op {
+            PLUS -> "+"
+            MINUS -> "-"
+            STAR -> "*"
+            SLASH -> "/"
+            _ -> "%"
+        }
+        err("Cannot use '{symbol}' on {typeName(left)} and {typeName(right)}", pos)
+    }
+
+    fn intArithmetic(op: TokenType, a: Int, b: Int, pos: Pos): Int {
+        match op {
+            PLUS -> {
+                if (b > 0 && a > MAX_INT - b) || (b < 0 && a < MIN_INT - b) {
+                    overflow(pos)
+                }
+                return a + b
+            }
+            MINUS -> {
+                if (b < 0 && a > MAX_INT + b) || (b > 0 && a < MIN_INT + b) {
+                    overflow(pos)
+                }
+                return a - b
+            }
+            STAR -> {
+                if multiplyOverflows(a, b) {
+                    overflow(pos)
+                }
+                return a * b
+            }
+            SLASH -> {
+                if b == 0 {
+                    err("Division by zero", pos)
+                }
+                // The one division that doesn't fit: it wraps around, as on the JVM
+                if a == MIN_INT && b == -1 {
+                    return MIN_INT
+                }
+                return a / b
+            }
+            _ -> {
+                if b == 0 {
+                    err("Division by zero", pos)
+                }
+                if b == -1 {
+                    return 0
+                }
+                return a % b
+            }
+        }
+    }
+
+    fn overflow(pos: Pos): Nothing = err("Int overflow: the result is too large", pos)
+
+    fn multiplyOverflows(a: Int, b: Int): Bool {
+        if a == 0 || b == 0 {
+            return false
+        }
+        if a == -1 {
+            return b == MIN_INT
+        }
+        if b == -1 {
+            return a == MIN_INT
+        }
+        if a > 0 {
+            return if b > 0 { a > MAX_INT / b } else { b < MIN_INT / a }
+        }
+        return if b > 0 { a < MIN_INT / b } else { b < MAX_INT / a }
+    }
+
+    // Compares numbers, strings, chars and bools. Used by < > and by sorting
+    fn compareValues(a: Any?, b: Any?, pos: Pos, op: String): Int {
+        if a is Int && b is Int {
+            return if a < b { -1 } else if a > b { 1 } else { 0 }
+        }
+        if isNumber(a) && isNumber(b) {
+            let x = toFloat(a)
+            let y = toFloat(b)
+            return if x < y { -1 } else if x > y { 1 } else { 0 }
+        }
+        if a is String && b is String {
+            return if a < b { -1 } else if a > b { 1 } else { 0 }
+        }
+        if a is Char && b is Char {
+            return if a < b { -1 } else if a > b { 1 } else { 0 }
+        }
+        if a is Bool && b is Bool {
+            return if a == b { 0 } else if a { 1 } else { -1 }
+        }
+        let how = if op == "compare" { "" } else { " with '{op}'" }
+        err("Cannot compare {typeName(a)} and {typeName(b)}{how}", pos)
+    }
+
+    fn call(c: CallNode): Any? {
+        var callee: Any? = null
+        match c.callee {
+            Variable(name, pos, _) -> {
+                let found = lookup(here, name)
+                if found == null {
+                    err("Unknown function '{name}'", pos)
+                }
+                callee = found.value
+            }
+            Get(objExpr, name, pos, safe, _) -> {
+                // `a?.f()` is null when a is null, without calling anything
+                let obj = evaluate(objExpr)
+                if flow != 0 {
+                    return null
+                }
+                if safe && obj == null {
+                    return null
+                }
+                // An enum's fields can't be read with a dot, so a call on a variant goes to an extension function
+                // even when the variant has a field with that name (as the type checker decided)
+                var ext: Fn? = null
+                if obj is Record && obj.shape.isVariant {
+                    ext = findExtension(name, obj, here)
+                }
+                let e = ext
+                callee = if e != null { e } else { getMember(obj, name, pos) }
+            }
+            _ -> {
+                callee = evaluate(c.callee)
+                if flow != 0 {
+                    return null
+                }
+            }
+        }
+        let f = callee
+        if f is Ambiguous {
+            ambiguous(f, c.callee.pos())
+        }
+        if !isCallable(f) {
+            err("A {typeName(f)} is not a function", c.pos)
+        }
+        let args = mutableListOf<Any?>()
+        for a in c.args {
+            let v = evaluate(a)
+            if flow != 0 {
+                return null
+            }
+            args.add(v)
+        }
+        let named = mutableListOf<NamedValue>()
+        for n in c.named {
+            let v = evaluate(n.value)
+            if flow != 0 {
+                return null
+            }
+            named.add(NamedValue(n.name, v))
+        }
+        return callValue(f, args, c.pos, named)
+    }
+
+    // ---- Showing values ----
+
+    // How a value is printed
+    fn stringify(value: Any?): String {
+        if value == null {
+            return "null"
+        }
+        if value is String {
+            return value
+        }
+        if value is MutableList<Any?> {
+            return "[" + value.map({ v -> stringify(v) }).joinToString(", ") + "]"
+        }
+        if value is MutableMap<Any?, Any?> {
+            if value.isEmpty() {
+                return "[:]"
+            }
+            let parts = mutableListOf<String>()
+            for k in value.keys {
+                parts.add("{stringify(k)}: {stringify(value[k])}")
+            }
+            return "[" + parts.joinToString(", ") + "]"
+        }
+        if value is ZRange {
+            return if value.step == 1 { "{value.first}..{value.last}" } else { "{value.first}..{value.last} step {value.step}" }
+        }
+        if value is Record {
+            let shape = value.shape
+            if shape.fields.isEmpty() && shape.isVariant {
+                return shape.name
+            }
+            if shape.typeName == "Result" && value.values.size == 1 {
+                return "{shape.name}({stringify(value.values[0])})"
+            }
+            let parts = mutableListOf<String>()
+            for i in 0..<minOf(shape.fieldNames.size, value.values.size) {
+                parts.add("{shape.fieldNames[i]}={stringify(value.values[i])}")
+            }
+            return "{shape.name}(" + parts.joinToString(", ") + ")"
+        }
+        if value is ZObject {
+            return showObject(value)
+        }
+        if value is EnumType {
+            return "enum {value.name}"
+        }
+        if value is ZClass {
+            return "<class {value.name}>"
+        }
+        if value is ZModule {
+            return "<module {value.name}>"
+        }
+        if value is Fn {
+            return match value.kind {
+                Builtin(name, _, _) -> "<fn {name}>"
+                Method(name, _, _, _) -> "<fn {name}>"
+                UserFn(name, _, _, _, _, _, _) -> if name == "<lambda>" { "<lambda>" } else { "<fn {name}>" }
+                Constructor(shape, _) -> "<constructor {shape.name}>"
+                Extensions(g) -> "<fn {g.name}>"
+                CopyOf(_) -> "<fn copy>"
+            }
+        }
+        return "{value}"
+    }
+
+    // Strings in quotes, so "1" and 1 look different (in assertion messages)
+    fn show(v: Any?): String = if v is String { "\"{v}\"" } else { stringify(v) }
+
+    // ---- Built-ins ----
+
+    fn method(name: String, receivers: List<String>, min: Int, max: Int) {
+        var versions = methods[name]
+        if versions == null {
+            let v = mutableMapOf<String, Arity>()
+            methods[name] = v
+            versions = v
+        }
+        let vs = versions ?? mutableMapOf<String, Arity>()
+        for r in receivers {
+            vs[r] = Arity(min, max)
+        }
+    }
+
+    fn function(name: String, min: Int, max: Int) {
+        functionArity[name] = Arity(min, max)
+    }
+
+    fn installBuiltins() {
+        let seq = ["List", "Range"]
+        for name in ["map", "mapIndexed", "flatMap", "filter", "forEach", "all", "find", "sumOf", "minBy", "maxBy", "minByOrNull", "maxByOrNull", "sortedBy", "sortedByDescending", "take", "drop", "chunked", "reduce", "groupBy"] {
+            method(name, seq, 1, 1)
+        }
+        for name in ["count", "any", "none", "first", "last"] {
+            method(name, seq, 0, 1)
+        }
+        for name in ["firstOrNull", "lastOrNull", "isEmpty", "isNotEmpty", "sum", "average", "min", "max", "minOrNull", "maxOrNull", "sorted", "sortedDescending", "distinct"] {
+            method(name, seq, 0, 0)
+        }
+        method("indexOf", ["List"], 1, 1)
+        method("contains", ["List", "Range"], 1, 1)
+        method("reversed", seq, 0, 0)
+        method("step", ["Range"], 1, 1)
+        method("flatten", ["List"], 0, 0)
+        method("joinToString", seq, 0, 2)
+        method("fold", seq, 2, 2)
+        method("toList", ["List", "Range", "String"], 0, 0)
+        method("toMutableList", ["List", "Range", "String"], 0, 0)
+
+        method("add", ["List"], 1, 1)
+        method("addAll", ["List"], 1, 1)
+        method("insert", ["List"], 2, 2)
+        method("removeAt", ["List"], 1, 1)
+        method("remove", ["List"], 1, 1)
+        method("clear", ["List"], 0, 0)
+
+        method("containsKey", ["Map"], 1, 1)
+        method("contains", ["Map"], 1, 1)
+        method("getOrDefault", ["Map"], 2, 2)
+        method("isEmpty", ["Map"], 0, 0)
+        method("isNotEmpty", ["Map"], 0, 0)
+        method("remove", ["Map"], 1, 1)
+        method("clear", ["Map"], 0, 0)
+        method("toMutableMap", ["Map"], 0, 0)
+        for name in ["forEach", "map", "filter", "any", "all"] {
+            method(name, ["Map"], 1, 1)
+        }
+        method("count", ["Map"], 0, 1)
+
+        for name in ["uppercase", "lowercase", "trim", "isEmpty", "isNotEmpty", "isBlank", "utf8Size", "lines", "reversed", "toIntOrNull", "toFloatOrNull"] {
+            method(name, ["String"], 0, 0)
+        }
+        for name in ["contains", "startsWith", "endsWith", "indexOf", "split", "repeat"] {
+            method(name, ["String"], 1, 1)
+        }
+        method("replace", ["String"], 2, 2)
+        method("substring", ["String"], 1, 2)
+        for name in ["isDigit", "isLetter", "isWhitespace", "uppercase", "lowercase"] {
+            method(name, ["Char"], 0, 0)
+        }
+
+        method("repeat", ["Int"], 1, 1)
+        method("toFloat", ["Int"], 0, 0)
+        method("toChar", ["Int"], 0, 0)
+        method("toInt", ["Float"], 0, 0)
+        method("toString", ["Int", "Float", "Bool", "Char"], 0, 0)
+
+        function("args", 0, 0)
+        function("sqrt", 1, 1)
+        function("pow", 2, 2)
+        function("abs", 1, 1)
+        function("floor", 1, 1)
+        function("ceil", 1, 1)
+        function("round", 1, 1)
+        function("minOf", 2, 2)
+        function("maxOf", 2, 2)
+        function("exit", 1, 1)
+        function("__eprint", 1, 1)
+        function("env", 1, 1)
+        function("readLine", 0, 0)
+        function("readInput", 0, 1)
+        function("fileExists", 1, 1)
+        function("isDirectory", 1, 1)
+        function("__readFile", 1, 1)
+        function("__writeFile", 2, 2)
+        function("__listFiles", 1, 1)
+        function("__makeDirectory", 1, 1)
+        function("__deleteFile", 1, 1)
+        function("__runCommand", 1, 1)
+        function("__catch", 1, 1)
+        function("__runAttached", 1, 1)
+        function("panic", 1, 1)
+        function("assert", 1, 2)
+        function("assertEq", 2, 2)
+        function("listOf", 0, -1)
+        function("mutableListOf", 0, -1)
+        function("mutableMapOf", 0, 0)
+
+        let noPos = Pos(0, 0, "")
+        define(builtins, "print", Fn(Builtin("print", 1, 1)), false, noPos, null)
+        define(builtins, "println", Fn(Builtin("println", 0, 1)), false, noPos, null)
+        // Methods can be called as functions too, with the receiver first: filter(list) { ... }
+        for name in methods.keys {
+            let versions = methods[name] ?? mutableMapOf<String, Arity>()
+            var min = -1
+            var max = 0
+            for kind in versions.keys {
+                let a = versions[kind] ?? Arity(0, 0)
+                if min < 0 || a.min < min {
+                    min = a.min
+                }
+                if max >= 0 && (a.max < 0 || a.max > max) {
+                    max = a.max
+                }
+            }
+            define(builtins, name, Fn(Builtin(name, min + 1, if max < 0 { -1 } else { max + 1 })), false, noPos, null)
+        }
+        for name in functionArity.keys {
+            let a = functionArity[name] ?? Arity(0, 0)
+            define(builtins, name, Fn(Builtin(name, a.min, a.max)), false, noPos, null)
+        }
+        define(builtins, "PI", 3.141592653589793, false, noPos, null)
+    }
+
+    // The kind of receiver built-in methods are picked by
+    fn kindOf(v: Any?): String = typeName(v)
+
+    // A built-in method for `obj.name`, already bound to obj
+    fn bindBuiltin(obj: Any?, name: String): Fn? {
+        let versions = methods[name]
+        if versions == null {
+            return null
+        }
+        let a = versions[kindOf(obj)]
+        if a == null {
+            return null
+        }
+        return Fn(Method(name, obj, a.min, a.max))
+    }
+
+    fn callBuiltin(name: String, args: List<Any?>, pos: Pos): Any? {
+        if methods.containsKey(name) {
+            // A method called as a function: the receiver comes first
+            let versions = methods[name] ?? mutableMapOf<String, Arity>()
+            let a = versions[kindOf(args[0])]
+            if a == null {
+                err("'{name}' can't be used on a {typeName(args[0])}", pos)
+            }
+            let rest = args.drop(1)
+            if rest.size < a.min || (a.max >= 0 && rest.size > a.max) {
+                let expected = if a.min == a.max { "{a.min}" } else { "{a.min} to {a.max}" }
+                err("'{name}' takes {expected} argument{if expected == "1" { "" } else { "s" }}, but got {rest.size}", pos)
+            }
+            return callMethod(name, args[0], rest, pos)
+        }
+        return callFunctionBuiltin(name, args, pos)
+    }
+
+    // ---- Argument helpers ----
+
+    fn fnArg(v: Any?, name: String, pos: Pos): Any? {
+        if !isCallable(v) {
+            err("'{name}' needs a function, but got {typeName(v)}", pos)
+        }
+        return v
+    }
+
+    fn intArg(v: Any?, name: String, pos: Pos): Int {
+        if v is Int {
+            return v
+        }
+        err("'{name}' needs an Int, but got {typeName(v)}", pos)
+    }
+
+    fn strArg(v: Any?, name: String, pos: Pos): String {
+        if v is String {
+            return v
+        }
+        err("'{name}' needs a String, but got {typeName(v)}", pos)
+    }
+
+    fn numArg(v: Any?, name: String, pos: Pos): Float {
+        if v is Int {
+            return v.toFloat()
+        }
+        if v is Float {
+            return v
+        }
+        err("'{name}' needs a number, but got {typeName(v)}", pos)
+    }
+
+    fn call1(f: Any?, x: Any?, pos: Pos): Any? = callValue(f, [x], pos, [])
+
+    fn call2(f: Any?, x: Any?, y: Any?, pos: Pos): Any? = callValue(f, [x, y], pos, [])
+
+    fn testResult(result: Any?, name: String, pos: Pos): Bool {
+        if result is Bool {
+            return result
+        }
+        err("The function given to '{name}' must return a Bool, but returned {typeName(result)}", pos)
+    }
+
+    fn test1(f: Any?, name: String, x: Any?, pos: Pos): Bool = testResult(call1(f, x, pos), name, pos)
+
+    fn test2(f: Any?, name: String, x: Any?, y: Any?, pos: Pos): Bool = testResult(call2(f, x, y, pos), name, pos)
+
+    // The items of a list or range, as a list
+    fn items(v: Any?): List<Any?> {
+        if v is MutableList<Any?> {
+            return v
+        }
+        if v is String {
+            return anyList(v.toList())
+        }
+        if v is ZRange {
+            let out = mutableListOf<Any?>()
+            if v.empty() {
+                return out
+            }
+            var i = v.first
+            while true {
+                out.add(i)
+                let next = v.after(i)
+                if next == null {
+                    return out
+                }
+                i = next
+            }
+        }
+        return []
+    }
+
+    fn requireNotEmpty(values: List<Any?>, name: String, pos: Pos) {
+        if values.isEmpty() {
+            err("'{name}' was called on an empty list", pos)
+        }
+    }
+
+    fn nonNegative(v: Any?, name: String, pos: Pos): Int {
+        let n = intArg(v, name, pos)
+        if n < 0 {
+            err("'{name}' needs a count of 0 or more, but got {n}", pos)
+        }
+        return n
+    }
+
+    fn sum(values: List<Any?>, name: String, pos: Pos): Any? {
+        if values.all({ v -> v is Int }) {
+            var total = 0
+            for v in values {
+                let x = intArg(v, name, pos)
+                if (x > 0 && total > MAX_INT - x) || (x < 0 && total < MIN_INT - x) {
+                    err("Int overflow in {name}", pos)
+                }
+                total += x
+            }
+            return total
+        }
+        var total = 0.0
+        for v in values {
+            total += numArg(v, name, pos)
+        }
+        return total
+    }
+
+    // Stable sort of [values] by [keys], like Kotlin's sortedWith
+    fn sortBy(values: List<Any?>, keys: List<Any?>, descending: Bool, pos: Pos): MutableList<Any?> {
+        var order = mutableListOf<Int>()
+        for i in 0..<values.size {
+            order.add(i)
+        }
+        var width = 1
+        while width < values.size {
+            let merged = mutableListOf<Int>()
+            var start = 0
+            while start < values.size {
+                let mid = minOf(start + width, values.size)
+                let end = minOf(start + 2 * width, values.size)
+                var a = start
+                var b = mid
+                while a < mid && b < end {
+                    let c = compareValues(keys[order[a]], keys[order[b]], pos, "compare")
+                    let takeLeft = if descending { c >= 0 } else { c <= 0 }
+                    if takeLeft {
+                        merged.add(order[a])
+                        a += 1
+                    } else {
+                        merged.add(order[b])
+                        b += 1
+                    }
+                }
+                while a < mid {
+                    merged.add(order[a])
+                    a += 1
+                }
+                while b < end {
+                    merged.add(order[b])
+                    b += 1
+                }
+                start = end
+            }
+            order = merged
+            width *= 2
+        }
+        return order.map({ i -> values[i] }).toMutableList()
+    }
+
+    // The first item whose key is smallest ([sign] -1) or largest (1)
+    fn extreme(values: List<Any?>, keys: List<Any?>, sign: Int, pos: Pos): Any? {
+        var best = 0
+        for i in 1..<values.size {
+            if compareValues(keys[i], keys[best], pos, "compare") * sign > 0 {
+                best = i
+            }
+        }
+        return values[best]
+    }
+
+    fn mapped(f: Any?, values: List<Any?>, pos: Pos): List<Any?> {
+        let out = mutableListOf<Any?>()
+        for v in values {
+            out.add(call1(f, v, pos))
+        }
+        return out
+    }
+
+    // Items equal as Kotlin's equals has them: 1 and 1.0 differ
+    fn same(a: Any?, b: Any?): Bool = if (a is Int && b is Float) || (a is Float && b is Int) { false } else { a == b }
+
+    fn indexIn(list: List<Any?>, x: Any?): Int {
+        for i in 0..<list.size {
+            if same(list[i], x) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    // ---- Built-in methods ----
+
+    fn callMethod(name: String, r: Any?, a: List<Any?>, p: Pos): Any? {
+        if r is MutableMap<Any?, Any?> {
+            return mapMethod(name, r, a, p)
+        }
+        if r is String {
+            return stringMethod(name, r, a, p)
+        }
+        if r is Char {
+            return match name {
+                "isDigit" -> r.isDigit()
+                "isLetter" -> r.isLetter()
+                "isWhitespace" -> r.isWhitespace()
+                "uppercase" -> r.uppercase()
+                "lowercase" -> r.lowercase()
+                _ -> stringify(r)
+            }
+        }
+        if r is Int {
+            match name {
+                "repeat" -> {
+                    let action = fnArg(a[0], "repeat", p)
+                    for i in 0..<r {
+                        call1(action, i, p)
+                    }
+                    return UNIT
+                }
+                "toFloat" -> return r.toFloat()
+                "toChar" -> {
+                    let code: Int = r
+                    match runCatching({ code.toChar() }) {
+                        Ok(c) -> return c
+                        Err(message) -> err(message, p)
+                    }
+                }
+                _ -> return stringify(r)
+            }
+        }
+        if r is Float {
+            return if name == "toInt" { r.toInt() } else { stringify(r) }
+        }
+        if r is Bool {
+            return stringify(r)
+        }
+        if r is ZRange {
+            match name {
+                "contains" -> {
+                    let x = a[0]
+                    return x is Int && r.holds(x)
+                }
+                "reversed" -> return ZRange(r.last, r.first, -r.step)
+                "step" -> {
+                    let n = intArg(a[0], "step", p)
+                    if n <= 0 {
+                        err("step must be positive, but got {n}", p)
+                    }
+                    return ZRange(r.first, r.last, if r.step > 0 { n } else { -n })
+                }
+                "isEmpty" -> return r.empty()
+                "isNotEmpty" -> return !r.empty()
+                "firstOrNull" -> return if r.empty() { null } else { r.first }
+                _ -> {}
+            }
+            if name == "any" || name == "none" || name == "all" || name == "find" || name == "first" || name == "take" || name == "count" && a.isEmpty() {
+                return rangeShortCircuit(name, r, a, p)
+            }
+        }
+        return sequenceMethod(name, r, a, p)
+    }
+
+    // Methods on a range that may stop early, without making a list of the whole range
+    fn rangeShortCircuit(name: String, r: ZRange, a: List<Any?>, p: Pos): Any? {
+        if name == "count" {
+            return items(r).size
+        }
+        let f = if a.isNotEmpty() && name != "take" { fnArg(a[0], name, p) } else { null }
+        let limit = if name == "take" { nonNegative(a[0], "take", p) } else { 0 }
+        let taken = mutableListOf<Any?>()
+        if !r.empty() {
+            var i = r.first
+            while true {
+                if name == "take" {
+                    if taken.size >= limit {
+                        break
+                    }
+                    taken.add(i)
+                } else if f == null {
+                    // any() / none() / first() without a function
+                    return match name {
+                        "any" -> true
+                        "none" -> false
+                        _ -> i
+                    }
+                } else {
+                    let hit = test1(f, name, i, p)
+                    match name {
+                        "any" -> if hit { return true }
+                        "none" -> if hit { return false }
+                        "all" -> if !hit { return false }
+                        _ -> if hit { return i }
+                    }
+                }
+                let next = r.after(i)
+                if next == null {
+                    break
+                }
+                i = next
+            }
+        }
+        return match name {
+            "take" -> taken
+            "any" -> false
+            "none" -> true
+            "all" -> true
+            "find" -> null
+            _ -> if f == null { err("'first' was called on an empty list", p) } else { err("'first' found no matching item", p) }
+        }
+    }
+
+    fn sequenceMethod(name: String, r: Any?, a: List<Any?>, p: Pos): Any? {
+        let list = items(r)
+        match name {
+            "map" -> return mapped(fnArg(a[0], "map", p), list, p).toMutableList()
+            "mapIndexed" -> {
+                let f = fnArg(a[0], "mapIndexed", p)
+                let out = mutableListOf<Any?>()
+                for i in 0..<list.size {
+                    out.add(call2(f, i, list[i], p))
+                }
+                return out
+            }
+            "flatMap" -> {
+                let f = fnArg(a[0], "flatMap", p)
+                let out = mutableListOf<Any?>()
+                for x in list {
+                    let result = call1(f, x, p)
+                    if !(result is MutableList<Any?>) {
+                        err("The function given to 'flatMap' must return a List", p)
+                    }
+                    out.addAll(result)
+                }
+                return out
+            }
+            "filter" -> {
+                let f = fnArg(a[0], "filter", p)
+                let out = mutableListOf<Any?>()
+                for x in list {
+                    if test1(f, "filter", x, p) {
+                        out.add(x)
+                    }
+                }
+                return out
+            }
+            "forEach" -> {
+                let f = fnArg(a[0], "forEach", p)
+                for x in list.toList() {
+                    call1(f, x, p)
+                }
+                return UNIT
+            }
+            "count" -> {
+                if a.isEmpty() {
+                    return list.size
+                }
+                let f = fnArg(a[0], "count", p)
+                var n = 0
+                for x in list {
+                    if test1(f, "count", x, p) {
+                        n += 1
+                    }
+                }
+                return n
+            }
+            "any" -> {
+                if a.isEmpty() {
+                    return list.isNotEmpty()
+                }
+                let f = fnArg(a[0], "any", p)
+                for x in list {
+                    if test1(f, "any", x, p) {
+                        return true
+                    }
+                }
+                return false
+            }
+            "all" -> {
+                let f = fnArg(a[0], "all", p)
+                for x in list {
+                    if !test1(f, "all", x, p) {
+                        return false
+                    }
+                }
+                return true
+            }
+            "none" -> {
+                if a.isEmpty() {
+                    return list.isEmpty()
+                }
+                let f = fnArg(a[0], "none", p)
+                for x in list {
+                    if test1(f, "none", x, p) {
+                        return false
+                    }
+                }
+                return true
+            }
+            "find" -> {
+                let f = fnArg(a[0], "find", p)
+                for x in list {
+                    if test1(f, "find", x, p) {
+                        return x
+                    }
+                }
+                return null
+            }
+            "first" -> {
+                if a.isEmpty() {
+                    requireNotEmpty(list, "first", p)
+                    return list[0]
+                }
+                let f = fnArg(a[0], "first", p)
+                for x in list {
+                    if test1(f, "first", x, p) {
+                        return x
+                    }
+                }
+                err("'first' found no matching item", p)
+            }
+            "last" -> {
+                if a.isEmpty() {
+                    requireNotEmpty(list, "last", p)
+                    return list[list.size - 1]
+                }
+                let f = fnArg(a[0], "last", p)
+                var i = list.size - 1
+                while i >= 0 {
+                    if test1(f, "last", list[i], p) {
+                        return list[i]
+                    }
+                    i -= 1
+                }
+                err("'last' found no matching item", p)
+            }
+            "firstOrNull" -> return if list.isEmpty() { null } else { list[0] }
+            "lastOrNull" -> return if list.isEmpty() { null } else { list[list.size - 1] }
+            "indexOf" -> return indexIn(list, a[0])
+            "contains" -> return indexIn(list, a[0]) >= 0
+            "isEmpty" -> return list.isEmpty()
+            "isNotEmpty" -> return list.isNotEmpty()
+            "sum" -> return sum(list, "sum", p)
+            "sumOf" -> return sum(mapped(fnArg(a[0], "sumOf", p), list, p), "sumOf", p)
+            "average" -> {
+                requireNotEmpty(list, "average", p)
+                var total = 0.0
+                for x in list {
+                    total += numArg(x, "average", p)
+                }
+                return total / list.size.toFloat()
+            }
+            "min" -> {
+                requireNotEmpty(list, "min", p)
+                return extreme(list, list, -1, p)
+            }
+            "max" -> {
+                requireNotEmpty(list, "max", p)
+                return extreme(list, list, 1, p)
+            }
+            "minBy" -> {
+                let f = fnArg(a[0], "minBy", p)
+                requireNotEmpty(list, "minBy", p)
+                return extreme(list, mapped(f, list, p), -1, p)
+            }
+            "maxBy" -> {
+                let f = fnArg(a[0], "maxBy", p)
+                requireNotEmpty(list, "maxBy", p)
+                return extreme(list, mapped(f, list, p), 1, p)
+            }
+            "minOrNull" -> return if list.isEmpty() { null } else { extreme(list, list, -1, p) }
+            "maxOrNull" -> return if list.isEmpty() { null } else { extreme(list, list, 1, p) }
+            "minByOrNull" -> {
+                let f = fnArg(a[0], "minByOrNull", p)
+                return if list.isEmpty() { null } else { extreme(list, mapped(f, list, p), -1, p) }
+            }
+            "maxByOrNull" -> {
+                let f = fnArg(a[0], "maxByOrNull", p)
+                return if list.isEmpty() { null } else { extreme(list, mapped(f, list, p), 1, p) }
+            }
+            "sorted" -> return sortBy(list, list, false, p)
+            "sortedDescending" -> return sortBy(list, list, true, p)
+            "sortedBy" -> return sortBy(list, mapped(fnArg(a[0], "sortedBy", p), list, p), false, p)
+            "sortedByDescending" -> return sortBy(list, mapped(fnArg(a[0], "sortedByDescending", p), list, p), true, p)
+            "reversed" -> return list.reversed().toMutableList()
+            "take" -> return list.take(nonNegative(a[0], "take", p)).toMutableList()
+            "drop" -> return list.drop(nonNegative(a[0], "drop", p)).toMutableList()
+            "chunked" -> {
+                let n = intArg(a[0], "chunked", p)
+                if n <= 0 {
+                    err("chunked needs a size above 0", p)
+                }
+                let out = mutableListOf<Any?>()
+                var i = 0
+                while i < list.size {
+                    out.add(list.drop(i).take(n).toMutableList())
+                    i += n
+                }
+                return out
+            }
+            "distinct" -> {
+                let out = mutableListOf<Any?>()
+                let seen = mutableMapOf<Any?, Bool>()
+                for x in list {
+                    if !seen.containsKey(x) {
+                        seen[x] = true
+                        out.add(x)
+                    }
+                }
+                return out
+            }
+            "flatten" -> {
+                let out = mutableListOf<Any?>()
+                for x in list {
+                    if !(x is MutableList<Any?>) {
+                        err("flatten needs a List of Lists", p)
+                    }
+                    out.addAll(x)
+                }
+                return out
+            }
+            "joinToString" -> {
+                let separator = if a.isNotEmpty() { strArg(a[0], "joinToString", p) } else { ", " }
+                let transform = if a.size > 1 { fnArg(a[1], "joinToString", p) } else { null }
+                let parts = mutableListOf<String>()
+                for x in list {
+                    parts.add(stringify(if transform != null { call1(transform, x, p) } else { x }))
+                }
+                return parts.joinToString(separator)
+            }
+            "fold" -> {
+                let f = fnArg(a[1], "fold", p)
+                var acc = a[0]
+                for x in list {
+                    acc = call2(f, acc, x, p)
+                }
+                return acc
+            }
+            "reduce" -> {
+                let f = fnArg(a[0], "reduce", p)
+                requireNotEmpty(list, "reduce", p)
+                var acc = list[0]
+                for x in list.drop(1) {
+                    acc = call2(f, acc, x, p)
+                }
+                return acc
+            }
+            "groupBy" -> {
+                let f = fnArg(a[0], "groupBy", p)
+                let groups = mutableMapOf<Any?, Any?>()
+                for x in list {
+                    let key = call1(f, x, p)
+                    let group = groups[key]
+                    if group is MutableList<Any?> {
+                        group.add(x)
+                    } else {
+                        groups[key] = mutableListOf<Any?>(x)
+                    }
+                }
+                return groups
+            }
+            "toList" -> return list.toMutableList()
+            "toMutableList" -> return list.toMutableList()
+            _ -> {}
+        }
+        if r is MutableList<Any?> {
+            match name {
+                "add" -> {
+                    r.add(a[0])
+                    return UNIT
+                }
+                "addAll" -> {
+                    let other = a[0]
+                    if !(other is MutableList<Any?>) {
+                        err("addAll needs a List", p)
+                    }
+                    r.addAll(other.toList())
+                    return UNIT
+                }
+                "insert" -> {
+                    let i = intArg(a[0], "insert", p)
+                    if i < 0 || i > r.size {
+                        err("Index {i} is out of bounds for inserting into a List of size {r.size}", p)
+                    }
+                    r.insert(i, a[1])
+                    return UNIT
+                }
+                "removeAt" -> return r.removeAt(checkIndex(r, intArg(a[0], "removeAt", p), p))
+                "remove" -> {
+                    let i = indexIn(r, a[0])
+                    if i < 0 {
+                        return false
+                    }
+                    r.removeAt(i)
+                    return true
+                }
+                "clear" -> {
+                    r.clear()
+                    return UNIT
+                }
+                _ -> {}
+            }
+        }
+        err("'{name}' can't be used on a {typeName(r)}", p)
+    }
+
+    fn mapMethod(name: String, m: MutableMap<Any?, Any?>, a: List<Any?>, p: Pos): Any? {
+        let keys = m.keys.toList()
+        match name {
+            "containsKey" -> return m.containsKey(a[0])
+            "contains" -> return m.containsKey(a[0])
+            "getOrDefault" -> return if m.containsKey(a[0]) { m[a[0]] } else { a[1] }
+            "isEmpty" -> return m.isEmpty()
+            "isNotEmpty" -> return m.isNotEmpty()
+            "remove" -> {
+                let old = m[a[0]]
+                m.remove(a[0])
+                return old
+            }
+            "clear" -> {
+                m.clear()
+                return UNIT
+            }
+            "toMutableMap" -> {
+                let copy = mutableMapOf<Any?, Any?>()
+                for k in keys {
+                    copy[k] = m[k]
+                }
+                return copy
+            }
+            // Lambdas over maps get (key, value)
+            "forEach" -> {
+                let f = fnArg(a[0], "forEach", p)
+                for k in keys {
+                    call2(f, k, m[k], p)
+                }
+                return UNIT
+            }
+            "map" -> {
+                let f = fnArg(a[0], "map", p)
+                let out = mutableListOf<Any?>()
+                for k in keys {
+                    out.add(call2(f, k, m[k], p))
+                }
+                return out
+            }
+            "filter" -> {
+                let f = fnArg(a[0], "filter", p)
+                let out = mutableMapOf<Any?, Any?>()
+                for k in keys {
+                    if test2(f, "filter", k, m[k], p) {
+                        out[k] = m[k]
+                    }
+                }
+                return out
+            }
+            "count" -> {
+                if a.isEmpty() {
+                    return m.size
+                }
+                let f = fnArg(a[0], "count", p)
+                var n = 0
+                for k in keys {
+                    if test2(f, "count", k, m[k], p) {
+                        n += 1
+                    }
+                }
+                return n
+            }
+            "any" -> {
+                let f = fnArg(a[0], "any", p)
+                for k in keys {
+                    if test2(f, "any", k, m[k], p) {
+                        return true
+                    }
+                }
+                return false
+            }
+            "all" -> {
+                let f = fnArg(a[0], "all", p)
+                for k in keys {
+                    if !test2(f, "all", k, m[k], p) {
+                        return false
+                    }
+                }
+                return true
+            }
+            _ -> err("'{name}' can't be used on a Map", p)
+        }
+    }
+
+    fn stringMethod(name: String, s: String, a: List<Any?>, p: Pos): Any? = match name {
+        "uppercase" -> s.uppercase()
+        "lowercase" -> s.lowercase()
+        "trim" -> s.trim()
+        "isEmpty" -> s.isEmpty()
+        "isNotEmpty" -> s.isNotEmpty()
+        "isBlank" -> s.isBlank()
+        "utf8Size" -> s.utf8Size()
+        "contains" -> {
+            let x = a[0]
+            if x is Char { s.contains("{x}") } else { s.contains(strArg(x, "contains", p)) }
+        }
+        "startsWith" -> s.startsWith(strArg(a[0], "startsWith", p))
+        "endsWith" -> s.endsWith(strArg(a[0], "endsWith", p))
+        "indexOf" -> s.indexOf(strArg(a[0], "indexOf", p))
+        "split" -> anyList(s.split(strArg(a[0], "split", p)))
+        "lines" -> anyList(s.lines())
+        "replace" -> s.replace(strArg(a[0], "replace", p), strArg(a[1], "replace", p))
+        "reversed" -> s.reversed()
+        "repeat" -> s.repeat(nonNegative(a[0], "repeat", p))
+        "substring" -> {
+            let start = intArg(a[0], "substring", p)
+            let end = if a.size > 1 { intArg(a[1], "substring", p) } else { s.length }
+            if start < 0 || end > s.length || start > end {
+                err("substring({start}, {end}) is out of bounds for a String of length {s.length}", p)
+            }
+            s.substring(start, end)
+        }
+        "toIntOrNull" -> s.trim().toIntOrNull()
+        "toFloatOrNull" -> s.trim().toFloatOrNull()
+        "toList" -> anyList(s.toList())
+        "toMutableList" -> anyList(s.toList())
+        _ -> err("'{name}' can't be used on a String", p)
+    }
+
+    // ---- Built-in functions ----
+
+    fn callFunctionBuiltin(name: String, a: List<Any?>, p: Pos): Any? {
+        match name {
+            "print" -> {
+                output(stringify(a[0]))
+                return UNIT
+            }
+            "println" -> {
+                output((if a.isEmpty() { "" } else { stringify(a[0]) }) + "\n")
+                return UNIT
+            }
+            "args" -> return anyList(programArgs)
+            "sqrt" -> return sqrt(numArg(a[0], "sqrt", p))
+            "pow" -> return pow(numArg(a[0], "pow", p), numArg(a[1], "pow", p))
+            "abs" -> {
+                let x = a[0]
+                if x is Int {
+                    if x == MIN_INT {
+                        err("Int overflow", p)
+                    }
+                    return abs(x)
+                }
+                return abs(numArg(x, "abs", p))
+            }
+            "floor" -> return floor(numArg(a[0], "floor", p))
+            "ceil" -> return ceil(numArg(a[0], "ceil", p))
+            // Halves round up (2.5 -> 3), the same on every backend
+            "round" -> return round(numArg(a[0], "round", p))
+            "minOf" -> return if compareValues(a[1], a[0], p, "compare") < 0 { a[1] } else { a[0] }
+            "maxOf" -> return if compareValues(a[1], a[0], p, "compare") > 0 { a[1] } else { a[0] }
+            "exit" -> {
+                let code = intArg(a[0], "exit", p)
+                if testMode {
+                    // runCatching doesn't catch this: the test fails with it
+                    exitedInTest = true
+                    err("exit({code}) was called in a test", p)
+                }
+                exit(code)
+            }
+            "__eprint" -> {
+                __eprint(strArg(a[0], "eprint", p))
+                return UNIT
+            }
+            "env" -> return env(strArg(a[0], "env", p))
+            "readLine" -> return readLine()
+            "readInput" -> {
+                if a.isEmpty() {
+                    return readInput()
+                }
+                let n = intArg(a[0], "readInput", p)
+                match runCatching({ readInput(n) }) {
+                    Ok(text) -> return text
+                    Err(message) -> err(message, p)
+                }
+            }
+            "fileExists" -> return fileExists(strArg(a[0], "fileExists", p))
+            "isDirectory" -> return isDirectory(strArg(a[0], "isDirectory", p))
+            "__readFile" -> return listOfStrings(__readFile(strArg(a[0], "readFile", p)))
+            "__writeFile" -> return __writeFile(strArg(a[0], "writeFile", p), strArg(a[1], "writeFile", p))
+            "__listFiles" -> return listOfStrings(__listFiles(strArg(a[0], "listFiles", p)))
+            "__makeDirectory" -> return __makeDirectory(strArg(a[0], "makeDirectory", p))
+            "__deleteFile" -> return __deleteFile(strArg(a[0], "deleteFile", p))
+            "__runCommand" -> return listOfStrings(__runCommand(stringsOf(a[0], "runCommand", p)))
+            "__runAttached" -> return listOfStrings(__runAttached(stringsOf(a[0], "runAttached", p)))
+            "__catch" -> {
+                let action = fnArg(a[0], "runCatching", p)
+                let savedEnv = here
+                let savedDepth = callDepth
+                match catchingErrors({ callValue(action, [], p, []) }) {
+                    Ok(_) -> return null
+                    Err(e) -> {
+                        if exitedInTest {
+                            stop(e.kind, e.message, e.pos)
+                        }
+                        here = savedEnv
+                        callDepth = savedDepth
+                        flow = 0
+                        return e.message
+                    }
+                }
+            }
+            "panic" -> stop("Panic", stringify(a[0]), p)
+            "assert" -> {
+                if a[0] != true {
+                    stop("Assertion failed", if a.size > 1 { stringify(a[1]) } else { "the condition was false" }, p)
+                }
+                return UNIT
+            }
+            "assertEq" -> {
+                if a[0] != a[1] {
+                    stop("Assertion failed", "expected {show(a[1])}, but got {show(a[0])}", p)
+                }
+                return UNIT
+            }
+            "listOf" -> return a.toMutableList()
+            "mutableListOf" -> return a.toMutableList()
+            "mutableMapOf" -> return mutableMapOf<Any?, Any?>()
+            _ -> err("Unknown function '{name}'", p)
+        }
+    }
+
+    fn output(text: String) {
+        let c = captured
+        if c != null {
+            c.append(text)
+        } else {
+            print(text)
+        }
+    }
+
+    fn listOfStrings(items: List<String>): MutableList<Any?> = anyList(items)
+
+    fn stringsOf(v: Any?, name: String, pos: Pos): List<String> {
+        if !(v is MutableList<Any?>) {
+            err("'{name}' needs a List, but got {typeName(v)}", pos)
+        }
+        return v.map({ x -> strArg(x, name, pos) })
+    }
+}

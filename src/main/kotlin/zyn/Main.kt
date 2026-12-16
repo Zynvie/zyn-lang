@@ -30,7 +30,7 @@ object Zyn {
         var exitCode = 0
         // Each Zyn call uses many JVM stack frames, so run on a thread with a large stack.
         val thread = Thread(null, {
-            val sources = { mapOf(file to source) + loader.sources }
+            val sources = { mapOf(file to source, PRELUDE_FILE to PRELUDE) + loader.sources }
             exitCode = try {
                 val program = Parser(Lexer(source, file = file).tokenize()).parseProgram().onlyTest(loader.onlyTest)
                 val prelude = preludeProgram()

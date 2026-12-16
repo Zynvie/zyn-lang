@@ -37,6 +37,7 @@ import json.{parseJson, write}
 import lsp.analysis.{analyzeText, dumpAnalysis}
 import lsp.server.{runLanguageServer}
 import init.{initProject}
+import interp.run.{interpret, Ran}
 import project.{Project, BUILD_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text}
 
 fn main(args: List<String>) {
@@ -383,11 +384,15 @@ fn run(args: List<String>, testMode: Bool) {
     let command = if testMode { "test" } else { "run" }
     var path: String? = null
     var only: String? = null
+    var native = false
     let programArgs = mutableListOf<String>()
     var i = 0
     while i < args.size {
         let a = args[i]
-        if a == "--only" {
+        if a == "--native" {
+            native = true
+            i += 1
+        } else if a == "--only" {
             if !testMode {
                 usageError("--only is for zyn test: zyn test --only \"test name\" app.zyn")
             }
@@ -428,7 +433,7 @@ fn run(args: List<String>, testMode: Bool) {
     }
     let onlyTest = only
     if input == null && testMode && project != null {
-        testProject(project, onlyTest)
+        testProject(project, onlyTest, native)
     }
     let file = input ?? (if project != null { project.mainFile() } else { noProject(command) })
     let target = programTarget(file, project, input == null)
@@ -440,6 +445,11 @@ fn run(args: List<String>, testMode: Bool) {
             eprintln("Error: {shortPath(file)} has no test named \"{onlyTest}\"" + if names.isEmpty() { "" } else { ". Its tests: " + names.joinToString(", ", { n -> "\"{n}\"" }) })
             exit(1)
         }
+    }
+    if !native {
+        // With the interpreter, as zyn run does
+        let checked = check(program, true) ?? exit(65)
+        exit(interpret(checked.checker.loader, checked.program, checked.prelude, program.name, testMode, programArgs, false).exitCode)
     }
     let c = compileToC(program, testMode) ?? exit(65)
     let exe = builtProgram(c, file, testMode)
@@ -500,7 +510,7 @@ fn printErrors(text: String) {
 
 // zyn-compiler test in a project: the tests of every source file, each as with `zyn-compiler test FILE`, then the
 // totals
-fn testProject(project: Project, only: String?): Nothing {
+fn testProject(project: Project, only: String?, native: Bool): Nothing {
     let files = project.sourceFiles().filter({ f -> hasTests(f, only) })
     if files.isEmpty() {
         if only != null {
@@ -519,14 +529,13 @@ fn testProject(project: Project, only: String?): Nothing {
             println()
         }
         let target = programTarget(file, project, false)
-        let c = compileToC(Program(target.path, target.name, target.root, only), true)
-        if c == null {
+        let r = testFile(Program(target.path, target.name, target.root, only), native)
+        if r == null {
             worst = maxOf(worst, 65)
             continue
         }
-        let r = runCaptured(builtProgram(c, file, true))
         // Each file's totals are added up and shown once, at the end
-        let text = withCodeLines(r.output)
+        let text = r.output
         let lines = text.split("\n")
         let count = if text.endsWith("\n") { lines.size - 1 } else { lines.size }
         var blank = false
@@ -554,6 +563,25 @@ fn testProject(project: Project, only: String?): Nothing {
     }
     println("\n{passed} passed, {failed} failed" + if files.size > 1 { " (in {files.size} files)" } else { "" })
     exit(if worst != 0 { worst } else if failed > 0 { 1 } else { 0 })
+}
+
+// Tests one file of a project: its output (with the line of code after each failure's location), error output
+// and exit code. Null if it has errors found before running
+fn testFile(target: Program, native: Bool): CommandResult? {
+    if !native {
+        let checked = check(target, true)
+        if checked == null {
+            return null
+        }
+        let r = interpret(checked.checker.loader, checked.program, checked.prelude, target.name, true, [], true)
+        return CommandResult(r.exitCode, r.output, "")
+    }
+    let c = compileToC(target, true)
+    if c == null {
+        return null
+    }
+    let r = runCaptured(builtProgram(c, target.path, true))
+    return CommandResult(r.exitCode, withCodeLines(r.output), r.errorOutput)
 }
 
 // The numbers in "3 passed, 1 failed", or null for another line
