@@ -158,6 +158,19 @@ fn runAttached(command: List<String>): Result<Int, String> {
     return Err(r[1])
 }
 
+// ---- Errors ----
+
+// Runs [block] and gives its value, or Err with the message of the runtime error that stopped it (a panic, a failed
+// assert, an index out of bounds, ...) instead of ending the program. exit() still ends it.
+fn runCatching<T>(block: () -> T): Result<T, String> {
+    let value = mutableListOf<T>()
+    let error = __catch({ value.add(block()) })
+    if error != null {
+        return Err(error)
+    }
+    return Ok(value[0])
+}
+
 // ---- Building long strings ----
 
 // Collects pieces of text and joins them once at the end: quicker than adding strings together in a loop

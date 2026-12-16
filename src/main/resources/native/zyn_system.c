@@ -80,7 +80,7 @@ _Noreturn void zs_fn_exit__i(int64_t code, int line) {
     if (zyn_testing()) {
         char m[80];
         snprintf(m, sizeof m, "exit(%lld) was called in a test", (long long)code);
-        zyn_error("Runtime error", m, line);
+        zyn_test_error(m, line);
     }
     fflush(stdout);
     fflush(stderr);

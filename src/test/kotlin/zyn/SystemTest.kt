@@ -193,6 +193,63 @@ class SystemTest {
     }
 
     @Test
+    fun `runCatching turns runtime errors into Err`() {
+        val program = """
+            fn main() {
+                println(runCatching({ 1 + 2 }))
+                println(runCatching({ panic("boom") }))
+                println(runCatching({ [1, 2][5] }))
+                println(runCatching({ 10 / (2 - 2) }))
+                println(runCatching({ assert(1 == 2, "not equal") }))
+                let outer = runCatching({
+                    println("inner: {runCatching({ panic("inner") })}")
+                    panic("outer")
+                })
+                println(outer)
+                var n = 0
+                println(runCatching({ n += 1 }))
+                println("n = {n}")
+                println(nested(3))
+                println(runCatching({ exit(4) }))
+            }
+
+            fn nested(n: Int): String = if n == 0 { "bottom" } else { runCatching({ nested(n - 1) }).getOrElse("?") }
+        """
+        val expected = """
+            Ok(3)
+            Err(boom)
+            Err(Index 5 is out of bounds for a List of size 2)
+            Err(Division by zero)
+            Err(not equal)
+            inner: Err(inner)
+            Err(outer)
+            Ok(Unit)
+            n = 1
+            bottom
+
+        """.trimIndent()
+        assertEquals(expected, run(program, 4).first)
+    }
+
+    @Test
+    fun `runCatching doesn't catch exit in a test`() {
+        val out = StringBuilder()
+        val err = StringBuilder()
+        val code = Backends.run("""
+            test "leaves" {
+                runCatching({ exit(0) })
+            }
+
+            test "catches" {
+                assertEq(runCatching({ panic("p") }), Err("p"))
+            }
+        """.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) }, Mode.TEST)
+        assertEquals(1, code, "Output: $out\nErrors: $err")
+        assertContains(out.toString(), "exit(0) was called in a test")
+        assertContains(out.toString(), "1 passed, 1 failed")
+    }
+
+    @Test
     fun `Int toChar`() {
         assertEquals("A\nz\n✓\n", run("""
             println(65.toChar())
