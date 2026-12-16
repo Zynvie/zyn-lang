@@ -1,0 +1,63 @@
+#!/bin/sh
+# Builds Zyn's compiler from zyn-compiler.c, the C it made of its own source, with nothing but Zig: no Java, no Kotlin.
+# Then it checks the new compiler: it must turn its own source into that very same C.
+#
+#     compiler/bootstrap/build.sh            builds compiler/build/zyn-compiler
+#     compiler/bootstrap/build.sh --update   also writes zyn-compiler.c again from the source, if it changed
+#
+# Zig is found as $ZYN_ZIG, `zig` on the PATH, the one Zyn downloaded (~/.zyn/zig) or `python3 -m ziglang`.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+compiler=$(dirname "$here")
+runtime="$compiler/../src/main/resources/native"
+out="$compiler/build"
+zyn_home=${ZYN_HOME:-$HOME/.zyn}
+
+if [ -n "${ZYN_ZIG:-}" ]; then
+    set -- "$@" -- "$ZYN_ZIG"
+elif command -v zig >/dev/null 2>&1; then
+    set -- "$@" -- zig
+elif [ -x "$zyn_home/zig/0.13.0/ziglang/zig" ]; then
+    set -- "$@" -- "$zyn_home/zig/0.13.0/ziglang/zig"
+elif python3 -m ziglang version >/dev/null 2>&1; then
+    set -- "$@" -- python3 -m ziglang
+else
+    echo "Zig isn't installed. Install it with:  pip install ziglang" >&2
+    echo "or download it from https://ziglang.org/download and put it on your PATH (or set ZYN_ZIG to it)." >&2
+    exit 1
+fi
+
+# The options before "--", then the Zig command after it
+update=false
+while [ "$1" != "--" ]; do
+    case "$1" in
+        --update) update=true ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+shift
+
+mkdir -p "$out"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp "$runtime"/zyn.h "$runtime"/zyn_std.h "$runtime"/*.c "$work"/
+cp "$here/zyn-compiler.c" "$work/program.c"
+
+echo "Building the compiler from zyn-compiler.c ..."
+(cd "$work" && "$@" cc -O2 -std=gnu11 -w -o "$out/zyn-compiler" \
+    program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c -lm)
+
+echo "Checking that it compiles itself to the same C ..."
+(cd "$compiler/src" && "$out/zyn-compiler" c main.zyn > "$work/again.c")
+if cmp -s "$here/zyn-compiler.c" "$work/again.c"; then
+    echo "Done: $out/zyn-compiler"
+elif $update; then
+    cp "$work/again.c" "$here/zyn-compiler.c"
+    echo "The source has changed since zyn-compiler.c was made: it's written again. Run this once more to build from it."
+else
+    echo "The compiler's source has changed since zyn-compiler.c was made, so this compiler is the older one." >&2
+    echo "Run with --update to write zyn-compiler.c again from the source." >&2
+    exit 1
+fi

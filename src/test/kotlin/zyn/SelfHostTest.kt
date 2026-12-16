@@ -441,6 +441,19 @@ class SelfHostTest {
             fail("${file.path} was out of date, and has been written again. Commit it")
         }
     }
+
+    /** compiler/bootstrap/zyn-compiler.c lets the compiler be built with Zig alone, so it must match the source. */
+    @Test
+    fun `the bootstrap C is up to date`() {
+        val src = File(root, "compiler/src")
+        val (expected, result) = compileToC(File(src, "main.zyn").readText(), "main.zyn", ModuleLoader(src))
+        assertTrue(expected != null, "The compiler's source has errors: ${result.typeErrors}")
+        val file = File(root, "compiler/bootstrap/zyn-compiler.c")
+        if (!file.isFile || file.readText() != expected) {
+            file.writeText(expected)
+            fail("${file.path} was out of date, and has been written again. Commit it")
+        }
+    }
 }
 
 /** compiler/src/check/builtins.zyn: the built-in signatures (StdlibTypes.kt), the prelude (Prelude.kt) and Zyn's version as Zyn strings. */
