@@ -40,11 +40,13 @@ The interpreter is written in Kotlin.
 The documentation site, in the style of the Kotlin docs, is built from the Markdown pages in [docs/](docs):
 
 ```bash
-./gradlew docs          # → build/docs/index.html
+compiler/build/zyn-compiler run compiler/src/docsite.zyn --jvm build/install/zyn/bin/zyn   # → build/docs/index.html
 ```
 
-Every example in the docs is run by Zyn while the site is built, and the output shown under it is what it
-printed; a broken example or link fails the build (and `./gradlew test`). The standard library reference is
+Its generator, [compiler/src/docsite.zyn](compiler/src/docsite.zyn), is written in Zyn. Every example in the
+docs is run while the site is built, and the output shown under it is what it printed; a broken example or link
+fails the build. The examples that use Java classes run with the `zyn` given by `--jvm` (from
+`./gradlew installDist`). The standard library reference is
 generated from the type checker's list of built-ins. The [Docs workflow](.github/workflows/docs.yml) publishes
 the site on GitHub Pages on every push to `main`.
 
@@ -180,7 +182,7 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 | `editors/intellij/` | The IntelliJ plugin (highlighting, and the language server through IntelliJ's LSP support), and an LSP4IJ setup for other editions |
 | `tests/` | Test programs and what they must print, with their runner (`run.zyn`) |
 | `docs/` | The documentation site's pages (Markdown), its table of contents and assets |
-| `src/docs/kotlin/zyndocs/` | The docs generator: Markdown to HTML, running the examples, highlighting, search |
+| `compiler/src/docsite.zyn`, `compiler/src/docsite/` | The docs generator: Markdown to HTML, running the examples, highlighting, search |
 
 - [DESIGN.md](DESIGN.md): the language design and roadmap
 - [examples/tour.zyn](examples/tour.zyn): a tour of every planned feature

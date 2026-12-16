@@ -1,0 +1,298 @@
+// Builds the documentation site from docs/ into build/docs: the pages listed in docs/toc.txt (each
+// docs/<name>.md), the files in docs/assets, and a search index. Every example is run while building, and every
+// link between pages is checked; if anything is wrong, nothing is written and the problems are listed. Run it in
+// the repository's folder, with the compiler that compiler/bootstrap/build.sh builds:
+//
+//     compiler/build/zyn-compiler run compiler/src/docsite.zyn [DOCS] [OUT] [--compiler PATH] [--jvm PATH]
+//
+// Examples run with --compiler (compiler/build/zyn-compiler by default). The ones that use Java classes run with
+// --jvm, a `zyn` that runs programs on the JVM.
+
+import json.{Json, write}
+import docsite.highlight.{escapeHtml, isSpace}
+import docsite.examples.{ExampleRunner, shell, quote}
+import docsite.markdown.{Markdown, ReferenceData, Section}
+import docsite.reference.{readStdlibDocs}
+
+let REPO_URL = "https://github.com/Zynvie/zyn-lang"
+
+// A page of the site, from docs/<slug>.md
+class Page(let slug: String, let section: String, let source: String, let label: String?, let markdown: Markdown) {
+    var body = ""
+
+    fn title(): String = markdown.title
+
+    fn name(): String = label ?? markdown.title
+}
+
+class Site(let docs: String, let work: String, let compiler: String, let jvm: String?) {
+    let problems = mutableListOf<String>()
+    let lib = "{docs}/../lib"
+    let version = readFile("{docs}/../lib/version.txt").unwrap().trim()
+
+    fn markdown(slug: String, reference: ReferenceData?): Markdown =
+        Markdown(slug, ExampleRunner("docs/{slug}.md", "{work}/{slug}", compiler, jvm), reference)
+
+    // docs/toc.txt: section titles, each followed by its pages (indented)
+    fn pages(): List<Page> {
+        let pages = mutableListOf<Page>()
+        let reference = ReferenceData(lib, readStdlibDocs(lib))
+        var section = ""
+        for line in readFile("{docs}/toc.txt").unwrap().lines() {
+            if line.isBlank() || line.trim().startsWith("#") {
+                continue
+            }
+            if !isSpace(line[0]) {
+                section = line.trim()
+                continue
+            }
+            let bar = line.indexOf("|")
+            let slug = (if bar >= 0 { line.substring(0, bar) } else { line }).trim()
+            let label = if bar >= 0 { line.substring(bar + 1).trim() } else { "" }
+            let file = "{docs}/{slug}.md"
+            if !fileExists(file) {
+                problems.add("toc.txt names {slug}, but there's no docs/{slug}.md")
+                continue
+            }
+            pages.add(Page(slug, section, readFile(file).unwrap(), if label == "" { null } else { label }, markdown(slug, reference)))
+        }
+        let listed = pages.map({ p -> "{p.slug}.md" })
+        for name in listFiles(docs).unwrap() {
+            if name.endsWith(".md") && !listed.contains(name) {
+                problems.add("docs/{name} isn't in toc.txt")
+            }
+        }
+        return pages
+    }
+
+    fn build(out: String): List<Page> {
+        shell("rm -rf {quote(work)} && mkdir -p {quote(work)}")
+        let pages = pages()
+        for page in pages {
+            match runCatching({ -> page.markdown.render(page.source) }) {
+                Ok(body) -> page.body = body
+                Err(problem) -> problems.add(problem)
+            }
+            if page.title() == "" {
+                problems.add("docs/{page.slug}.md has no # title")
+            }
+        }
+        checkLinks(pages)
+        if problems.isNotEmpty() {
+            return pages
+        }
+        shell("rm -rf {quote(out)} && mkdir -p {quote(out)} && cp -R {quote(docs + "/assets")} {quote(out + "/assets")}")
+        for i in pages.indices {
+            let prev = if i > 0 { pages[i - 1] } else { null }
+            let next = if i + 1 < pages.size { pages[i + 1] } else { null }
+            writeFile("{out}/{pages[i].slug}.html", template(pages[i], pages, prev, next)).unwrap()
+        }
+        writeFile("{out}/assets/search-index.js", "window.ZYN_SEARCH = " + searchIndex(pages) + ";\n").unwrap()
+        writeFile("{out}/404.html", template(notFound(), pages, null, null)).unwrap()
+        // GitHub Pages: serve the files as they are
+        writeFile("{out}/.nojekyll", "").unwrap()
+        return pages
+    }
+
+    fn notFound(): Page {
+        let page = Page("404", "", "# Page not found\n\nThere's no page here. Try the search, or start from the [overview](index.md).", null, markdown("404", null))
+        page.body = page.markdown.render(page.source)
+        return page
+    }
+
+    fn checkLinks(pages: List<Page>) {
+        let ids = mutableMapOf<String, List<String>>()
+        for p in pages {
+            if p.body != "" {
+                ids[p.slug] = idsIn(p.body)
+            }
+        }
+        for page in pages {
+            for link in page.markdown.links {
+                let target = ids[link.page]
+                let anchor = link.anchor
+                if target == null {
+                    problems.add("docs/{page.slug}.md:{link.line}: link to a page that doesn't exist: {link.page}.md")
+                } else if anchor != null && !target.contains(anchor) {
+                    problems.add("docs/{page.slug}.md:{link.line}: {link.page}.md has no heading #{anchor}")
+                }
+            }
+        }
+    }
+
+    fn searchIndex(pages: List<Page>): String = JsonArray(pages.map({ p ->
+        JsonObject([
+            "url": JsonString("{p.slug}.html"),
+            "title": JsonString(p.title()),
+            "section": JsonString(p.section),
+            "parts": JsonArray(p.markdown.sections.map({ s ->
+                JsonObject(["id": JsonString(s.id), "title": JsonString(s.title), "text": JsonString(collapseSpaces(s.text.toString()).trim().toList().take(4000).joinToString(""))])
+            })),
+        ])
+    })).write()
+
+    fn template(page: Page, pages: List<Page>, prev: Page?, next: Page?): String {
+        let sidebar = StringBuilder()
+        let sections = mutableListOf<String>()
+        for p in pages {
+            if !sections.contains(p.section) {
+                sections.add(p.section)
+            }
+        }
+        for section in sections {
+            sidebar.append("<div class=\"nav-section\"><div class=\"nav-title\">").append(escapeHtml(section)).append("</div><ul>")
+            for p in pages.filter({ q -> q.section == section }) {
+                sidebar.append("<li><a href=\"{p.slug}.html\"").append(if p.slug == page.slug { " class=\"current\" aria-current=\"page\"" } else { "" }).append(">")
+                    .append(escapeHtml(p.name())).append("</a></li>")
+            }
+            sidebar.append("</ul></div>")
+        }
+        let toc = page.markdown.headings.filter({ h -> h.level == 2 || h.level == 3 })
+            .map({ h -> "<li class=\"toc-h{h.level}\"><a href=\"#{h.id}\">{escapeHtml(h.text)}</a></li>" }).joinToString("")
+        let pager = StringBuilder()
+        if prev != null {
+            pager.append("<a class=\"prev\" href=\"{prev.slug}.html\"><span>Previous</span>{escapeHtml(prev.name())}</a>")
+        } else {
+            pager.append("<span></span>")
+        }
+        if next != null {
+            pager.append("<a class=\"next\" href=\"{next.slug}.html\"><span>Next</span>{escapeHtml(next.title())}</a>")
+        }
+        let firstText = page.markdown.sections[0].text.toString().lines().drop(1).find({ l -> !l.isBlank() })
+        let description = if firstText != null { firstText.toList().take(160).joinToString("") } else { "The Zyn programming language" }
+        let title = if page.slug == "index" { "Zyn documentation" } else { "{page.title()} | Zyn" }
+        let edit = if page.slug == "404" { "" } else { "<a href=\"{REPO_URL}/edit/main/docs/{page.slug}.md\" target=\"_blank\" rel=\"noopener\">Edit this page on GitHub</a>" }
+        let docsActive = if page.slug != "stdlib" { " class=\"active\"" } else { "" }
+        let stdlibActive = if page.slug == "stdlib" { " class=\"active\"" } else { "" }
+        let onThisPage = if toc != "" { "<div class=\"toc-title\">On this page</div><ul>{toc}</ul>" } else { "" }
+        return [
+            "<!doctype html>",
+            "<html lang=\"en\">",
+            "<head>",
+            "<meta charset=\"utf-8\">",
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+            "<title>{escapeHtml(title)}</title>",
+            "<meta name=\"description\" content=\"{escapeHtml(description)}\">",
+            "<link rel=\"icon\" href=\"assets/logo.svg\" type=\"image/svg+xml\">",
+            "<link rel=\"preconnect\" href=\"https://fonts.googleapis.com\">",
+            "<link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin>",
+            "<link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap\">",
+            "<link rel=\"stylesheet\" href=\"assets/style.css\">",
+            "<script>try\{var t=localStorage.getItem(\"zyn-theme\");if(t)document.documentElement.setAttribute(\"data-theme\",t)}catch(e)\{}</script>",
+            "</head>",
+            "<body>",
+            "<header class=\"topbar\">",
+            "  <button class=\"menu-button\" type=\"button\" aria-label=\"Show the list of pages\" aria-expanded=\"false\"><span></span></button>",
+            "  <a class=\"brand\" href=\"index.html\"><img src=\"assets/logo.svg\" alt=\"\" width=\"26\" height=\"26\">Zyn<span class=\"version\">{version}</span></a>",
+            "  <nav class=\"top-links\">",
+            "    <a href=\"index.html\"{docsActive}>Docs</a>",
+            "    <a href=\"stdlib.html\"{stdlibActive}>Standard library</a>",
+            "    <a href=\"{REPO_URL}\" target=\"_blank\" rel=\"noopener\">GitHub</a>",
+            "  </nav>",
+            "  <div class=\"search\">",
+            "    <input id=\"search\" type=\"search\" placeholder=\"Search the docs\" autocomplete=\"off\" spellcheck=\"false\" aria-label=\"Search the docs\">",
+            "    <kbd>/</kbd>",
+            "    <div class=\"search-results\" role=\"listbox\" hidden></div>",
+            "  </div>",
+            "  <button class=\"theme-toggle\" type=\"button\" aria-label=\"Switch between light and dark\"><span></span></button>",
+            "</header>",
+            "<div class=\"layout\">",
+            "  <aside class=\"sidebar\"><nav aria-label=\"Pages\">{sidebar}</nav></aside>",
+            "  <main class=\"content\">",
+            "    <article>",
+            page.body,
+            "    </article>",
+            "    <nav class=\"pager\" aria-label=\"Previous and next page\">{pager}</nav>",
+            "    <footer class=\"page-footer\">{edit}<span>Zyn {version}</span></footer>",
+            "  </main>",
+            "  <aside class=\"toc\">{onThisPage}</aside>",
+            "</div>",
+            "<script src=\"assets/search-index.js\"></script>",
+            "<script src=\"assets/site.js\"></script>",
+            "</body>",
+            "</html>",
+            "",
+        ].joinToString("\n")
+    }
+}
+
+// The values of the id="..." attributes in [html]
+fn idsIn(html: String): List<String> {
+    let ids = mutableListOf<String>()
+    var rest = html
+    while true {
+        let at = rest.indexOf("id=\"")
+        if at < 0 {
+            break
+        }
+        rest = rest.substring(at + 4)
+        let end = rest.indexOf("\"")
+        if end < 0 {
+            break
+        }
+        if end > 0 {
+            ids.add(rest.substring(0, end))
+        }
+        rest = rest.substring(end + 1)
+    }
+    return ids
+}
+
+// [text] with every run of spaces and line breaks made one space
+fn collapseSpaces(text: String): String {
+    let sb = StringBuilder()
+    var space = false
+    for c in text.toList() {
+        if isSpace(c) {
+            space = true
+        } else {
+            if space {
+                sb.append(" ")
+            }
+            space = false
+            sb.append(c)
+        }
+    }
+    if space {
+        sb.append(" ")
+    }
+    return sb.toString()
+}
+
+fn absolute(path: String): String {
+    let pwd = env("PWD") ?? "."
+    return if path.startsWith("/") { path } else { "{pwd}/{path}" }
+}
+
+fn main(args: List<String>) {
+    let plain = mutableListOf<String>()
+    var compiler = "compiler/build/zyn-compiler"
+    var jvm: String? = null
+    var i = 0
+    while i < args.size {
+        if args[i] == "--compiler" && i + 1 < args.size {
+            compiler = args[i + 1]
+            i += 2
+        } else if args[i] == "--jvm" && i + 1 < args.size {
+            jvm = absolute(args[i + 1])
+            i += 2
+        } else {
+            plain.add(args[i])
+            i += 1
+        }
+    }
+    let docs = if plain.size > 0 { plain[0] } else { "docs" }
+    let out = if plain.size > 1 { plain[1] } else { "build/docs" }
+    let site = Site(docs, out + "-examples", absolute(compiler), jvm)
+    let pages = site.build(out)
+    if site.problems.isNotEmpty() {
+        let n = site.problems.size
+        eprintln("The docs have {n} problem{if n == 1 { "" } else { "s" }}:\n")
+        for problem in site.problems {
+            eprintln(problem + "\n")
+        }
+        exit(1)
+    }
+    let examples = pages.map({ p -> p.source.split("```zyn").size - 1 }).sum()
+    println("Built {pages.size} pages with {examples} examples (all checked): {out}/index.html")
+}

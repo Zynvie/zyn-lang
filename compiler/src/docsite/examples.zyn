@@ -1,0 +1,247 @@
+// The ```zyn code blocks of the docs, and running them. The words after `zyn` say how a block is used:
+//
+//     ```zyn                 run it; it must succeed without warnings, and its output is shown
+//     ```zyn error           it must fail (before or while running); the error is shown
+//     ```zyn warning         it runs, and shows its warnings as well as its output
+//     ```zyn test            run its test blocks, like `zyn test`
+//     ```zyn check           only type-check it (for programs that wait for input, or never end)
+//     ```zyn ignore          not run at all (for pieces of programs)
+//     ```zyn file=lib/x.zyn  a file the later examples of the page can import; shown with its name
+//     ```zyn build           a build.zyn: it must be a correct build file (its dependencies aren't fetched)
+//     ```zyn build-error     a build.zyn with a mistake: the error is shown
+//     args="Ada 36"          command-line arguments for the program
+//     input="Ada\n36"        what the program reads with readLine and readInput (\n for a line break)
+//     no-output              run it, but don't show the output
+//
+// Examples run with zyn-compiler, each in a folder of its own. The ones that use Java classes run with the `zyn`
+// given by --jvm, until zyn-compiler can run them itself.
+
+import docsite.highlight.{isSpace}
+
+data CodeBlock(language: String, mode: String, file: String?, args: List<String>, input: String, showOutput: Bool, code: String)
+
+let FLAGS = ["error", "warning", "test", "check", "ignore", "no-output", "build", "build-error"]
+let OPTIONS = ["file", "args", "input"]
+
+// The code block with the words [info] (after the ```), or what's wrong with them
+fn codeBlock(info: String, code: String): Result<CodeBlock, String> {
+    let words = infoWords(info)
+    let language = if words.isEmpty() { "" } else { words[0] }
+    let flags = mutableListOf<String>()
+    let options = mutableMapOf<String, String>()
+    for w in words.drop(1) {
+        if w.contains("=") {
+            let at = w.indexOf("=")
+            options[w.substring(0, at)] = trimQuotes(w.substring(at + 1))
+        } else if !flags.contains(w) {
+            flags.add(w)
+        }
+    }
+    if language == "zyn" {
+        let unknown = flags.filter({ f -> !FLAGS.contains(f) }) + options.keys.filter({ k -> !OPTIONS.contains(k) })
+        if unknown.isNotEmpty() {
+            return Err("Unknown code block option: {unknown.joinToString(", ")}")
+        }
+    }
+    let file = options["file"]
+    let modeFlag = flags.find({ f -> f != "no-output" })
+    let mode = modeFlag ?? (if file != null { "file" } else { "run" })
+    let args = (options["args"] ?? "").split(" ").filter({ a -> a != "" })
+    let input = (options["input"] ?? "").replace("\\n", "\n")
+    return Ok(CodeBlock(language, mode, file, args, input, !flags.contains("no-output"), code))
+}
+
+// The words of a code block's info, split at spaces that aren't in quotes
+fn infoWords(info: String): List<String> {
+    let words = mutableListOf<String>()
+    let word = StringBuilder()
+    var quoted = false
+    for c in info.trim().toList() {
+        if c == '"' {
+            quoted = !quoted
+        }
+        if isSpace(c) && !quoted {
+            if !word.isEmpty() {
+                words.add(word.toString())
+                word.clear()
+            }
+        } else {
+            word.append(c)
+        }
+    }
+    if !word.isEmpty() {
+        words.add(word.toString())
+    }
+    return words
+}
+
+fn trimQuotes(s: String): String {
+    var a = 0
+    var b = s.length
+    while a < b && s[a] == '"' {
+        a += 1
+    }
+    while b > a && s[b - 1] == '"' {
+        b -= 1
+    }
+    return s.substring(a, b)
+}
+
+// What running an example gave
+data Outcome(code: Int, output: String, errors: String)
+
+// Runs a page's examples in order; files declared with `file=` are importable by the ones after them. They run in
+// folders in [work], with [compiler] (zyn-compiler), or [jvm] when they use Java classes
+class ExampleRunner(let page: String, let work: String, let compiler: String, let jvm: String?) {
+    let files = mutableMapOf<String, String>()
+    var count = 0
+
+    // Runs [block]. Gives the outcome to show, or stops (with panic) if the block doesn't do what it says
+    fn run(block: CodeBlock, line: Int): Outcome? {
+        if block.language != "zyn" {
+            return null
+        }
+        let where = "{page}:{line}"
+        let code = block.code
+        let mode = block.mode
+        if mode == "ignore" {
+            return null
+        }
+        if mode == "file" {
+            files[block.file ?? ""] = code
+            return null
+        }
+        if mode == "build" || mode == "build-error" {
+            let dir = newFolder() + "/my-app"
+            shell("mkdir -p {quote(dir)}")
+            writeFile("{dir}/build.zyn", code).unwrap()
+            let r = runIn(dir, [compiler, "project", "."], "")
+            let error = if r.code == 0 { "" } else { trimEnd(r.errors) }
+            if mode == "build" && error != "" {
+                panic("{where}: this build file has a mistake:\n{error}")
+            }
+            if mode == "build-error" && error == "" {
+                panic("{where}: this build file should have a mistake, but it's fine")
+            }
+            return if error == "" { null } else { Outcome(65, "", error + "\n") }
+        }
+        let java = usesJava(code)
+        let zyn = if java { jvm ?? panic("{where}: this example uses Java, so it needs a zyn that runs on the JVM: --jvm PATH") } else { compiler }
+        if mode == "check" {
+            let o = execute(code, if java { [zyn, "build", "main.zyn", "-o", "main.jar"] } else { [zyn, "check", "main.zyn"] }, "")
+            if o.code != 0 {
+                panic("{where}: this example has errors:\n{o.output}{o.errors}")
+            }
+            return null
+        }
+        let o = execute(code, [zyn, if mode == "test" { "test" } else { "run" }, "main.zyn"] + block.args, block.input)
+        let shown = "{o.output}{o.errors}"
+        if mode == "error" {
+            if o.code != 65 && o.code != 70 {
+                panic("{where}: this example should fail, but it ended with exit code {o.code}:\n{shown}")
+            }
+        } else if mode == "test" {
+            if o.code != 0 && o.code != 1 {
+                panic("{where}: the tests couldn't run (exit code {o.code}):\n{shown}")
+            }
+        } else if mode == "warning" {
+            if o.code != 0 || !o.errors.contains("Warning:") {
+                panic("{where}: this example should run with a warning:\n{shown}")
+            }
+        } else if o.code != 0 || !o.errors.isBlank() {
+            panic("{where}: this example failed (exit code {o.code}):\n{shown}")
+        }
+        return o
+    }
+
+    // Runs [command] in a new folder with the page's files and the example as main.zyn
+    fn execute(code: String, command: List<String>, input: String): Outcome {
+        let dir = newFolder()
+        for path in files.keys {
+            let slash = lastSlash(path)
+            if slash > 0 {
+                shell("mkdir -p {quote(dir + "/" + path.substring(0, slash))}")
+            }
+            writeFile("{dir}/{path}", files[path] ?? "").unwrap()
+        }
+        writeFile("{dir}/main.zyn", code).unwrap()
+        return runIn(dir, command, input)
+    }
+
+    fn newFolder(): String {
+        count += 1
+        let dir = "{work}/{count}"
+        shell("rm -rf {quote(dir)} && mkdir -p {quote(dir)}")
+        return dir
+    }
+
+    // Whether [code] imports a module that isn't one of the page's files: a Java class
+    fn usesJava(code: String): Bool {
+        for line in code.lines() {
+            let t = line.trim()
+            if t.startsWith("import ") {
+                var module = t.substring(7).trim()
+                let brace = module.indexOf(".\{")
+                if brace >= 0 {
+                    module = module.substring(0, brace)
+                }
+                let path = module.replace(".", "/")
+                if !files.containsKey("{path}.zyn") && !files.containsKey(parentModule(path) + ".zyn") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
+// Where the last / in [path] is, or -1
+fn lastSlash(path: String): Int {
+    var k = path.length - 1
+    while k >= 0 && path[k] != '/' {
+        k -= 1
+    }
+    return k
+}
+
+fn parentModule(path: String): String {
+    let slash = lastSlash(path)
+    return if slash > 0 { path.substring(0, slash) } else { path }
+}
+
+// Runs [command] in [dir] with [input], and gives how it ended. Errors end with one line break, as the Kotlin
+// generator showed them
+fn runIn(dir: String, command: List<String>, input: String): Outcome {
+    writeFile("{dir}.stdin", input).unwrap()
+    let script = "cd \"$1\" && shift && exec \"$@\" < \"../$(basename \"$PWD\").stdin\""
+    return match runCommand(["sh", "-c", script, "sh", dir] + command) {
+        Ok(r) -> {
+            // A JVM may say which options it picked up; that isn't the program's
+            let errors = r.errorOutput.lines().filter({ l -> !l.startsWith("Picked up ") }).joinToString("\n")
+            Outcome(r.exitCode, r.output, if errors.isBlank() { "" } else { trimEnd(errors) + "\n" })
+        }
+        Err(message) -> panic("Can't run {command[0]}: {message}")
+    }
+}
+
+fn shell(script: String) {
+    match runCommand(["sh", "-c", script]) {
+        Ok(r) -> {
+            if r.exitCode != 0 {
+                panic("Failed: {script}\n{r.errorOutput}")
+            }
+        }
+        Err(message) -> panic(message)
+    }
+}
+
+// [text] quoted for sh
+fn quote(text: String): String = "'" + text.replace("'", "'\\''") + "'"
+
+fn trimEnd(s: String): String {
+    var end = s.length
+    while end > 0 && isSpace(s[end - 1]) {
+        end -= 1
+    }
+    return s.substring(0, end)
+}

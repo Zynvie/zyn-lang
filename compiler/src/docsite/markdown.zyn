@@ -1,0 +1,639 @@
+// Turns one page's Markdown into HTML. It knows what the docs use: headings, paragraphs, lists (nested by
+// indenting), tables, code blocks (Zyn ones are run, see examples.zyn), callouts (`> [!TIP]`, `[!NOTE]`,
+// `[!WARNING]`), `inline code`, **bold**, *italic*, [links](other-page.md#heading) and the `{{stdlib}}` directive.
+// A mistake in a page stops it with panic, and the site reports it as a problem
+
+import docsite.highlight.{escapeHtml, highlightCode, highlightZyn, isSpace, isWordChar, slice, startsAt}
+import docsite.examples.{CodeBlock, ExampleRunner, codeBlock, trimEnd}
+import docsite.reference.{REF_GROUPS, STRING_BUILDER_SIGNATURES, StdlibDocs, refEntries}
+
+// A heading in the page's outline ("On this page")
+data Heading(level: Int, id: String, text: String)
+
+// A part of a page, for search: the text under one heading
+class Section(let id: String, let title: String) {
+    let text = StringBuilder()
+}
+
+// A link to another page of the docs, checked once every page is known
+data Link(page: String, anchor: String?, line: Int)
+
+// Where the standard library reference gets its data
+data ReferenceData(lib: String, docs: StdlibDocs)
+
+class Markdown(let page: String, let runner: ExampleRunner, let reference: ReferenceData?) {
+    var title = ""
+    let headings = mutableListOf<Heading>()
+    let links = mutableListOf<Link>()
+    // The page's text by section, for search
+    let sections = mutableListOf(Section("", ""))
+    let ids = mutableListOf<String>()
+
+    // Plain text of the current section
+    fn text(): StringBuilder = sections[sections.size - 1].text
+
+    fn render(source: String): String = blocks(source.lines(), 1)
+
+    // Markdown made by the generator (not from a page's file)
+    fn generated(source: String): String = blocks(source.lines(), 0)
+
+    fn flush(html: StringBuilder, paragraph: MutableList<String>, line: Int) {
+        if paragraph.isNotEmpty() {
+            html.append("<p>").append(inline(paragraph.map({ p -> p.trim() }).joinToString(" "), line)).append("</p>\n")
+            paragraph.clear()
+        }
+    }
+
+    fn blocks(lines: List<String>, firstLine: Int): String {
+        let html = StringBuilder()
+        var i = 0
+        let paragraph = mutableListOf<String>()
+        while i < lines.size {
+            let line = lines[i]
+            let trimmed = line.trim()
+            let lineNo = firstLine + i
+            if trimmed == "" {
+                flush(html, paragraph, firstLine + i)
+                i += 1
+            } else if trimmed.startsWith("```") {
+                flush(html, paragraph, firstLine + i)
+                let info = trimmed.substring(3)
+                let code = mutableListOf<String>()
+                let indent = indentOf(line)
+                i += 1
+                while i < lines.size && lines[i].trim() != "```" {
+                    let l = lines[i]
+                    code.add(if l.length >= indent && l.substring(0, indent).isBlank() { l.substring(indent) } else { trimStart(l) })
+                    i += 1
+                }
+                if i >= lines.size {
+                    panic("{page}:{lineNo}: a code block isn't closed")
+                }
+                i += 1
+                let block = match codeBlock(info, code.joinToString("\n")) {
+                    Ok(b) -> b
+                    Err(message) -> panic("{page}:{lineNo}: {message}")
+                }
+                html.append(codeBlockHtml(block, lineNo))
+            } else if trimmed.startsWith("#") {
+                flush(html, paragraph, firstLine + i)
+                var level = 0
+                while level < trimmed.length && trimmed[level] == '#' {
+                    level += 1
+                }
+                let content = trimmed.substring(level).trim()
+                if level == 1 {
+                    title = content
+                    html.append("<h1>").append(inline(content, lineNo)).append("</h1>\n")
+                } else {
+                    let plain = plainText(content)
+                    let id = uniqueId(slug(plain))
+                    if level <= 3 {
+                        headings.add(Heading(level, id, plain))
+                    }
+                    sections.add(Section(id, plain))
+                    html.append("<h{level} id=\"{id}\"><a class=\"anchor\" href=\"#{id}\" aria-label=\"Link to this section\">#</a>")
+                        .append(inline(content, lineNo)).append("</h{level}>\n")
+                }
+                text().append(plainText(content)).append("\n")
+                i += 1
+            } else if trimmed.startsWith(">") {
+                flush(html, paragraph, firstLine + i)
+                let quoted = mutableListOf<String>()
+                while i < lines.size && lines[i].trim().startsWith(">") {
+                    let q = lines[i].trim().substring(1)
+                    quoted.add(if q.startsWith(" ") { q.substring(1) } else { q })
+                    i += 1
+                }
+                let kind = calloutKind(quoted[0])
+                if kind != null {
+                    let label = if kind == "TIP" { "Tip" } else if kind == "NOTE" { "Note" } else { "Watch out" }
+                    html.append("<div class=\"callout {kind.lowercase()}\"><div class=\"callout-title\">{label}</div>")
+                        .append(blocks(quoted.drop(1), lineNo + 1)).append("</div>\n")
+                } else {
+                    html.append("<blockquote>").append(blocks(quoted, lineNo)).append("</blockquote>\n")
+                }
+            } else if trimmed.startsWith("|") {
+                flush(html, paragraph, firstLine + i)
+                let rows = mutableListOf<String>()
+                while i < lines.size && lines[i].trim().startsWith("|") {
+                    rows.add(lines[i].trim())
+                    i += 1
+                }
+                html.append(table(rows, lineNo))
+            } else if isListItem(trimmed) {
+                flush(html, paragraph, firstLine + i)
+                let start = i
+                let ordered = trimmed[0].isDigit()
+                let baseIndent = indentOf(line)
+                let items = mutableListOf<MutableList<String>>()
+                while i < lines.size {
+                    let l = lines[i]
+                    let indent = indentOf(l)
+                    if l.isBlank() {
+                        // A blank line ends the list, unless the list goes on after it
+                        var n = i + 1
+                        while n < lines.size && lines[n].isBlank() {
+                            n += 1
+                        }
+                        if n >= lines.size {
+                            break
+                        }
+                        let next = lines[n]
+                        let nextIndent = indentOf(next)
+                        if nextIndent > baseIndent || (nextIndent == baseIndent && isListItem(next.trim())) {
+                            if items.isNotEmpty() {
+                                items[items.size - 1].add("")
+                            }
+                            i += 1
+                            continue
+                        }
+                        break
+                    }
+                    if indent == baseIndent && isListItem(l.trim()) {
+                        items.add(mutableListOf(withoutMarker(l.trim())))
+                    } else if indent > baseIndent && items.isNotEmpty() {
+                        let cut = minOf(indent, baseIndent + (if ordered { 3 } else { 2 }))
+                        items[items.size - 1].add(l.substring(minOf(cut, l.length)))
+                    } else {
+                        break
+                    }
+                    i += 1
+                }
+                let tag = if ordered { "ol" } else { "ul" }
+                html.append("<{tag}>\n")
+                for item in items {
+                    let inner = blocks(item, firstLine + start)
+                    // A one-paragraph item doesn't need the <p>
+                    let simple = inner.startsWith("<p>") && inner.substring(1).indexOf("<p>") < 0 && trimEnd(inner).endsWith("</p>")
+                    html.append("<li>")
+                    if simple {
+                        var t = inner.trim()
+                        if t.startsWith("<p>") {
+                            t = t.substring(3)
+                        }
+                        if t.endsWith("</p>") {
+                            t = t.substring(0, t.length - 4)
+                        }
+                        html.append(t)
+                    } else {
+                        html.append(inner)
+                    }
+                    html.append("</li>\n")
+                }
+                html.append("</{tag}>\n")
+            } else if trimmed.startsWith("\{\{") && trimmed.endsWith("}}") {
+                flush(html, paragraph, firstLine + i)
+                html.append(directive(trimmed.substring(2, trimmed.length - 2).trim()))
+                i += 1
+            } else if trimmed.startsWith("<") && !trimmed.startsWith("<http") {
+                // Raw HTML, up to a blank line
+                flush(html, paragraph, firstLine + i)
+                while i < lines.size && !lines[i].isBlank() {
+                    html.append(lines[i]).append("\n")
+                    text().append(plainText(withoutTags(lines[i]))).append("\n")
+                    i += 1
+                }
+            } else {
+                paragraph.add(line)
+                i += 1
+            }
+        }
+        flush(html, paragraph, firstLine + i)
+        return html.toString()
+    }
+
+    fn uniqueId(base: String): String {
+        var id = if base == "" { "section" } else { base }
+        var n = 2
+        while ids.contains(id) {
+            id = "{base}-{n}"
+            n += 1
+        }
+        ids.add(id)
+        return id
+    }
+
+    fn table(rows: List<String>, line: Int): String {
+        if rows.size < 2 || !isSeparatorRow(rows[1]) {
+            panic("{page}:{line}: a table needs a header row and a |---| row")
+        }
+        let head = cells(rows[0])
+        let sb = StringBuilder()
+        sb.append("<div class=\"table-wrap\"><table>\n<thead><tr>")
+        for h in head {
+            sb.append("<th>").append(inline(h, line)).append("</th>")
+        }
+        sb.append("</tr></thead>\n<tbody>\n")
+        for r in rows.drop(2) {
+            sb.append("<tr>")
+            let cs = cells(r)
+            for index in cs.indices {
+                let label = if index < head.size { head[index] } else { "" }
+                sb.append("<td data-label=\"").append(escapeHtml(plainText(label))).append("\">").append(inline(cs[index], line)).append("</td>")
+            }
+            sb.append("</tr>\n")
+        }
+        sb.append("</tbody></table></div>\n")
+        return sb.toString()
+    }
+
+    fn codeBlockHtml(block: CodeBlock, line: Int): String {
+        let outcome = runner.run(block, line)
+        let lang = if block.language == "" { "text" } else { block.language }
+        let sb = StringBuilder()
+        sb.append("<div class=\"example\">")
+        let fileName = block.file ?? (if block.mode.startsWith("build") { "build.zyn" } else { null })
+        if fileName != null {
+            sb.append("<div class=\"file-name\">").append(escapeHtml(fileName)).append("</div>")
+        }
+        sb.append("<div class=\"code\"><button class=\"copy\" type=\"button\" aria-label=\"Copy code\">Copy</button><pre><code class=\"lang-{lang}\">")
+            .append(highlightCode(lang, block.code)).append("</code></pre></div>")
+        text().append(block.code).append("\n")
+        if outcome != null && block.showOutput {
+            let mode = block.mode
+            let command = if mode == "test" {
+                "zyn test main.zyn"
+            } else if block.args.isNotEmpty() {
+                "zyn run main.zyn " + block.args.joinToString(" ")
+            } else {
+                ""
+            }
+            let isError = mode == "error" || mode == "build-error"
+            let shown = trimEnd(if isError {
+                outcome.output + outcome.errors
+            } else if mode == "warning" {
+                outcome.errors + "\n" + outcome.output
+            } else {
+                outcome.output
+            })
+            if shown != "" || command != "" {
+                let kind = if isError { "error" } else { "output" }
+                let label = if isError { "Error" } else if mode == "warning" { "Warning and output" } else { "Output" }
+                sb.append("<div class=\"result {kind}\"><div class=\"result-label\"><span>").append(label).append("</span>")
+                if command != "" {
+                    sb.append("<code class=\"command\">$ ").append(escapeHtml(command)).append("</code>")
+                }
+                sb.append("</div><pre>").append(colorOutput(shown)).append("</pre></div>")
+            }
+        }
+        sb.append("</div>\n")
+        return sb.toString()
+    }
+
+    // Inline Markdown: `code`, links, **bold** and *italic*
+    fn inline(text: String, line: Int): String {
+        let s = text.toList()
+        let sb = StringBuilder()
+        var i = 0
+        while i < s.size {
+            let c = s[i]
+            if c == '`' {
+                var ticks = 0
+                while i + ticks < s.size && s[i + ticks] == '`' {
+                    ticks += 1
+                }
+                let end = find(s, "`".repeat(ticks), i + ticks)
+                if end > 0 {
+                    sb.append("<code>").append(escapeHtml(slice(s, i + ticks, end).trim())).append("</code>")
+                    i = end + ticks
+                    continue
+                }
+            }
+            if c == '[' {
+                let m = linkAt(s, i)
+                if m != null {
+                    sb.append(link(m.label, m.target, line))
+                    i = m.end
+                    continue
+                }
+            }
+            if startsAt(s, i, "**") {
+                let end = find(s, "**", i + 2)
+                if end > 0 {
+                    sb.append("<strong>").append(inline(slice(s, i + 2, end), line)).append("</strong>")
+                    i = end + 2
+                    continue
+                }
+            }
+            if c == '*' && i + 1 < s.size && s[i + 1] != ' ' {
+                let end = find(s, "*", i + 1)
+                if end > 0 {
+                    sb.append("<em>").append(inline(slice(s, i + 1, end), line)).append("</em>")
+                    i = end + 1
+                    continue
+                }
+            }
+            if c == '\\' && i + 1 < s.size && "`*[]\\|\{}".contains(s[i + 1]) {
+                sb.append(escapeHtml(s[i + 1].toString()))
+                i += 2
+                continue
+            }
+            sb.append(escapeHtml(c.toString()))
+            i += 1
+        }
+        return sb.toString()
+    }
+
+    fn link(label: String, target: String, line: Int): String {
+        let external = target.startsWith("http://") || target.startsWith("https://")
+        var href = target
+        if !external {
+            if target.startsWith("#") {
+                links.add(Link(page, target.substring(1), line))
+            } else {
+                let hash = target.indexOf("#")
+                let file = if hash >= 0 { target.substring(0, hash) } else { target }
+                let anchor = if hash >= 0 && hash + 1 < target.length { target.substring(hash + 1) } else { null }
+                if !file.endsWith(".md") {
+                    panic("{page}:{line}: links to other pages end in .md: {target}")
+                }
+                let name = file.substring(0, file.length - 3)
+                links.add(Link(name, anchor, line))
+                href = name + ".html" + (if anchor != null { "#{anchor}" } else { "" })
+            }
+        }
+        let attrs = if external { " target=\"_blank\" rel=\"noopener\"" } else { "" }
+        return "<a href=\"{escapeHtml(href)}\"{attrs}>{inline(label, line)}</a>"
+    }
+
+    fn directive(name: String): String {
+        let ref = reference
+        if name == "stdlib" && ref != null {
+            return stdlibHtml(ref)
+        }
+        panic("docs/{page}.md: unknown directive \{\{{name}}}")
+    }
+
+    // ---- The standard library reference ----
+
+    // Every built-in with its description. A built-in without a description is a problem, so the reference is
+    // always complete
+    fn stdlibHtml(ref: ReferenceData): String {
+        let entries = refEntries(ref.lib, ref.docs)
+        let missing = entries.filter({ e -> e.description == null }).map({ e -> e.key })
+        if missing.isNotEmpty() {
+            panic("stdlib: these built-ins need a description in lib/docs.json: {missing.joinToString(", ")}")
+        }
+        let keys = entries.map({ e -> e.key })
+        let stale = ref.docs.functions.keys.filter({ k -> !keys.contains(k) })
+        if stale.isNotEmpty() {
+            panic("stdlib: descriptions of functions that don't exist (any more): {stale.joinToString(", ")}")
+        }
+        let sb = StringBuilder()
+        for g in REF_GROUPS {
+            sb.append(generated("## {g.title}\n\n{g.intro}"))
+            sb.append("<div class=\"api-list\">\n")
+            for p in ref.docs.properties {
+                if p.group == g.id {
+                    sb.append(apiEntry(p.name, [p.signature], p.doc))
+                }
+            }
+            for e in entries {
+                if e.group == g.id {
+                    sb.append(apiEntry(e.key, e.signatures, e.description ?? ""))
+                }
+            }
+            if g.id == "functions" {
+                sb.append(apiEntry("PI", ["let PI: Float"], "π, 3.141592653589793."))
+            }
+            if g.id == "strings" {
+                sb.append(apiEntry("StringBuilder", STRING_BUILDER_SIGNATURES, ref.docs.types["StringBuilder"] ?? ""))
+            }
+            if g.id == "system" {
+                sb.append(apiEntry("CommandResult", ["data CommandResult(exitCode: Int, output: String, errorOutput: String)"], ref.docs.types["CommandResult"] ?? ""))
+            }
+            sb.append("</div>\n")
+        }
+        return sb.toString()
+    }
+
+    fn apiEntry(key: String, signatures: List<String>, description: String): String {
+        let id = "api-" + slug(key)
+        sections.add(Section(id, key))
+        text().append(signatures.joinToString(" ")).append(" ").append(plainText(description)).append("\n")
+        let sb = StringBuilder()
+        sb.append("<div class=\"api\" id=\"{id}\"><div class=\"api-name\"><a href=\"#{id}\">{escapeHtml(key)}</a></div>")
+        for sig in signatures {
+            sb.append("<pre class=\"api-sig\"><code class=\"lang-zyn\">{highlightZyn(sig)}</code></pre>")
+        }
+        sb.append("<div class=\"api-doc\">{inline(description, 0)}</div></div>\n")
+        return sb.toString()
+    }
+}
+
+// ---- Pieces of Markdown ----
+
+// `[label](target)` at [i]: a label without ], a target without ) or spaces
+data LinkMatch(label: String, target: String, end: Int)
+
+fn linkAt(s: List<Char>, i: Int): LinkMatch? {
+    var j = i + 1
+    while j < s.size && s[j] != ']' {
+        j += 1
+    }
+    if j == i + 1 || j + 1 >= s.size || s[j + 1] != '(' {
+        return null
+    }
+    var k = j + 2
+    while k < s.size && s[k] != ')' && !isSpace(s[k]) {
+        k += 1
+    }
+    if k == j + 2 || k >= s.size || s[k] != ')' {
+        return null
+    }
+    return LinkMatch(slice(s, i + 1, j), slice(s, j + 2, k), k + 1)
+}
+
+// Where [text] is in [s] from [from], or -1
+fn find(s: List<Char>, text: String, from: Int): Int {
+    var k = from
+    while k < s.size {
+        if startsAt(s, k, text) {
+            return k
+        }
+        k += 1
+    }
+    return -1
+}
+
+fn indentOf(line: String): Int {
+    var k = 0
+    while k < line.length && isSpace(line[k]) {
+        k += 1
+    }
+    return k
+}
+
+fn trimStart(s: String): String = s.substring(indentOf(s))
+
+// `- `, `* ` or `1. ` and something after it
+fn isListItem(t: String): Bool = markerEnd(t) > 0
+
+// Where the text after a list item's marker and its spaces starts, or -1
+fn markerEnd(t: String): Int {
+    var k = 0
+    if t.startsWith("-") || t.startsWith("*") {
+        k = 1
+    } else {
+        while k < t.length && t[k] >= '0' && t[k] <= '9' {
+            k += 1
+        }
+        if k == 0 || k >= t.length || t[k] != '.' {
+            return -1
+        }
+        k += 1
+    }
+    let afterMarker = k
+    while k < t.length && isSpace(t[k]) {
+        k += 1
+    }
+    return if k == afterMarker || k >= t.length { -1 } else { k }
+}
+
+fn withoutMarker(t: String): String = t.substring(markerEnd(t))
+
+// TIP, NOTE or WARNING for `[!TIP]` and the others
+fn calloutKind(line: String): String? {
+    for kind in ["TIP", "NOTE", "WARNING"] {
+        let start = "[!{kind}]"
+        if line.startsWith(start) && line.substring(start.length).isBlank() {
+            return kind
+        }
+    }
+    return null
+}
+
+// A table row's cells, split at the | that don't have a \ before them
+fn cells(row: String): List<String> {
+    var r = row.trim()
+    if r.startsWith("|") {
+        r = r.substring(1)
+    }
+    if r.endsWith("|") {
+        r = r.substring(0, r.length - 1)
+    }
+    let out = mutableListOf<String>()
+    let cell = StringBuilder()
+    let cs = r.toList()
+    for k in cs.indices {
+        if cs[k] == '|' && (k == 0 || cs[k - 1] != '\\') {
+            out.add(cell.toString())
+            cell.clear()
+        } else {
+            cell.append(cs[k])
+        }
+    }
+    out.add(cell.toString())
+    return out.map({ c -> c.trim().replace("\\|", "|") })
+}
+
+fn isSeparatorRow(row: String): Bool = row.toList().all({ c -> c == '|' || c == ':' || c == '-' || isSpace(c) })
+
+// Errors and warnings in program output: their first line stands out
+fn colorOutput(text: String): String = text.lines().map({ l -> colorLine(l) }).joinToString("\n")
+
+let ERROR_HEADS = ["Type error", "Syntax error", "Runtime error", "Panic", "Assertion failed", "Import error", "Warning", "Error"]
+
+fn colorLine(l: String): String {
+    let t = trimStart(l)
+    if isErrorHead(l) {
+        return "<span class=\"err-head\">" + escapeHtml(l) + "</span>"
+    }
+    if t.startsWith("-->") {
+        return "<span class=\"err-loc\">" + escapeHtml(l) + "</span>"
+    }
+    if t.startsWith("|") && trimStart(t.substring(1)).startsWith("^") {
+        return "<span class=\"err-caret\">" + escapeHtml(l) + "</span>"
+    }
+    if t.startsWith("✓") {
+        return "<span class=\"pass\">" + escapeHtml(l) + "</span>"
+    }
+    if t.startsWith("✗") {
+        return "<span class=\"fail\">" + escapeHtml(l) + "</span>"
+    }
+    return escapeHtml(l)
+}
+
+fn isErrorHead(l: String): Bool {
+    for head in ERROR_HEADS {
+        if l.startsWith(head) {
+            let n = head.length
+            let boundary = n == l.length || !isWordChar(l[n])
+            if boundary && l.substring(n).contains(":") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn slug(text: String): String {
+    let sb = StringBuilder()
+    var dash = false
+    for c in text.lowercase().toList() {
+        if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+            if dash && !sb.isEmpty() {
+                sb.append("-")
+            }
+            dash = false
+            sb.append(c)
+        } else {
+            dash = true
+        }
+    }
+    return sb.toString()
+}
+
+// Markdown without its links, `code` and *emphasis* marks
+fn plainText(markdown: String): String {
+    let s = markdown.toList()
+    let sb = StringBuilder()
+    var i = 0
+    while i < s.size {
+        if s[i] == '[' {
+            // [label](target), where the target can have spaces
+            var j = i + 1
+            while j < s.size && s[j] != ']' {
+                j += 1
+            }
+            if j > i + 1 && j + 1 < s.size && s[j + 1] == '(' {
+                var k = j + 2
+                while k < s.size && s[k] != ')' {
+                    k += 1
+                }
+                if k > j + 2 && k < s.size {
+                    sb.append(slice(s, i + 1, j))
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        sb.append(s[i])
+        i += 1
+    }
+    return sb.toString().replace("`", "").replace("*", "").replace("\\", "")
+}
+
+// HTML without its tags (each one a space)
+fn withoutTags(line: String): String {
+    let s = line.toList()
+    let sb = StringBuilder()
+    var i = 0
+    while i < s.size {
+        if s[i] == '<' {
+            var j = i + 1
+            while j < s.size && s[j] != '>' {
+                j += 1
+            }
+            if j > i + 1 && j < s.size {
+                sb.append(" ")
+                i = j + 1
+                continue
+            }
+        }
+        sb.append(s[i])
+        i += 1
+    }
+    return sb.toString()
+}
