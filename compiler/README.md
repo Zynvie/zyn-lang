@@ -15,7 +15,9 @@ Kotlin compiler's tests (many of them with mistakes on purpose) and a set of tri
 | Type checker | done | `zyn-compiler check FILE` |
 | C generation | done | `zyn-compiler c FILE`, or `c-test FILE` for a program that runs its tests |
 | Compiling itself | done | stage 2 and stage 3 give the same C |
-| Building and running | done | `zyn-compiler build FILE [-o OUT] [--target SYSTEM]`, `run FILE [ARGS...]`, `test FILE` |
+| JVM generation | done | `zyn-compiler java FILE`: Java source, which javac compiles |
+| Building and running | done | `zyn-compiler run FILE [ARGS...]`, `test FILE`, `build FILE [-o OUT]`, each with `--jvm` or `--native` |
+| Maven dependencies | done | `zyn-compiler deps [--update]`, and `zyn.lock`, as `zyn` resolves them |
 | Formatting | done | `zyn-compiler fmt [--check] [FILES OR FOLDERS...]`, or `format FILE` to print one file formatted |
 
 Build and try it:
@@ -37,32 +39,44 @@ zig cc -O2 -std=gnu11 -w -o program main.c zyn.c zyn_values.c zyn_std.c zyn_gc.c
 
 ## Building and running programs
 
-With Zig, it also does what `zyn build --native`, `zyn run --native` and `zyn test --native` do, without Java:
+It does what `zyn run`, `zyn test` and `zyn build` do. Programs are interpreted, unless they use Java or `--jvm` says
+to compile them for the JVM (as Java source, compiled with javac: it needs a JDK), or `--native` to build them with
+Zig:
 
 ```bash
-build/zyn-compiler build app.zyn                    # builds the executable app
-build/zyn-compiler build app.zyn --target windows   # app.exe, for Windows (also linux, macos, linux-arm, macos-arm)
-build/zyn-compiler run app.zyn some arguments       # builds it (unless it hasn't changed) and runs it
-build/zyn-compiler test app.zyn                     # runs the file's tests
+build/zyn-compiler run app.zyn some arguments       # interprets it (on the JVM if it uses Java)
+build/zyn-compiler run --jvm app.zyn                # compiles it for the JVM (unless it hasn't changed) and runs it
+build/zyn-compiler run --native app.zyn             # builds it with Zig (unless it hasn't changed) and runs it
+build/zyn-compiler test app.zyn                     # runs the file's tests (also with --jvm or --native)
+build/zyn-compiler build app.zyn                    # builds app.jar, which java -jar runs
+build/zyn-compiler build --native app.zyn           # builds the executable app
+build/zyn-compiler build --native app.zyn --target windows   # app.exe, for Windows (also linux, macos, linux-arm, macos-arm)
 build/zyn-compiler fmt                              # formats the .zyn files here and below, like zyn fmt
 ```
+
+`--classpath JARS` adds Java libraries to run, test and build.
 
 In a project (a folder with a `build.zyn`, here or above), the file can be left out, as with `zyn`:
 
 ```bash
 zyn-compiler run some arguments    # runs the project's main (arguments that look like options go after --)
 zyn-compiler test                  # runs the tests of every source file, then shows the totals
-zyn-compiler build                 # builds build/<project name>
+zyn-compiler build                 # builds build/<name>-<version>.jar, with the project's libraries inside
+zyn-compiler build --native        # builds build/<project name>
+zyn-compiler deps                  # shows the project's dependencies (--update: resolves them again)
 zyn-compiler fmt                   # formats the project's sources and build.zyn
 ```
 
 The C runtime comes inside it (`src/gen/runtime.zyn`, which `src/embed.zyn` writes from
 `runtime/`). Zig is found as `$ZYN_ZIG`, `zig` on the `PATH`, the one Zyn downloaded into
 `~/.zyn/zig`, or `python3 -m ziglang`; unlike `zyn`, it doesn't download Zig itself. `run` keeps each program's
-build in `~/.zyn/run`, so running a program that hasn't changed starts it at once. The program is attached to the
-terminal, so it can read what's typed; on the other hand a runtime error shows where it happened, but not the line of
-code as `zyn run` does. `build.zyn` is read and checked as `zyn` reads it, but its libraries are for the JVM, so
-native builds don't use them.
+build in `~/.zyn/run` (`~/.zyn/jvm-run` for the JVM), so running a program that hasn't changed starts it at once.
+
+A project's Maven dependencies are resolved as `zyn` resolves them (with Maven's rules: the nearest version wins,
+scopes, exclusions, parent POMs, managed versions and BOMs, version ranges and Gradle's `+`), into the same
+`zyn.lock`, and downloaded into `~/.zyn/maven`. What takes binary files (jars, SHA-256s, downloads) goes to a small
+Java helper (`java/ZynJava.java`), which also reads Java classes for the type checker. Native builds don't use the
+libraries: they're for the JVM.
 
 ## Compiling itself
 

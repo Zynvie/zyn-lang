@@ -1,0 +1,276 @@
+// Maven versions, ordered as Maven Resolver orders them (its GenericVersion): "1.10" is newer than "1.9",
+// "1.0-alpha" older than "1.0", and "1.0-SNAPSHOT" older than "1.0". Also version ranges, like "[1.0,2.0)".
+
+let KIND_MIN = 0
+let KIND_QUALIFIER = 2
+let KIND_STRING = 3
+let KIND_INT = 4
+let KIND_BIGINT = 5
+let KIND_MAX = 8
+
+// One part of a version: a number (in [number], or in [text] when it's too big), a qualifier (its rank in
+// [number]), or a string (in [text])
+data VersionItem(kind: Int, number: Int, text: String)
+
+fn VersionItem.isNumber(): Bool = kind == KIND_INT || kind == KIND_BIGINT || kind == KIND_MIN || kind == KIND_MAX
+
+let QUALIFIER_RANKS = ["alpha": -5, "beta": -4, "milestone": -3, "cr": -2, "rc": -2, "snapshot": -1, "ga": 0, "final": 0,
+    "release": 0, "": 0, "sp": 1]
+
+// How this item compares with nothing there (when the other version has run out)
+fn VersionItem.compareToNothing(): Int = match kind {
+    0 -> -1
+    4 -> number
+    2 -> number
+    _ -> 1
+}
+
+fn VersionItem.compareItem(other: VersionItem): Int {
+    if kind != other.kind {
+        return kind - other.kind
+    }
+    if kind == KIND_INT || kind == KIND_QUALIFIER {
+        return if number < other.number { -1 } else if number > other.number { 1 } else { 0 }
+    }
+    if kind == KIND_BIGINT {
+        if text.length != other.text.length {
+            return if text.length < other.text.length { -1 } else { 1 }
+        }
+        return if text < other.text { -1 } else if text > other.text { 1 } else { 0 }
+    }
+    if kind == KIND_STRING {
+        return if text < other.text { -1 } else if text > other.text { 1 } else { 0 }
+    }
+    return 0
+}
+
+// The parts of a version, as Maven Resolver splits it: at '.', '-' and '_', and where digits and letters meet
+fn versionItems(version: String): List<VersionItem> {
+    let chars = version.toList()
+    let items = mutableListOf<VersionItem>()
+    var index = 0
+    while index < chars.size {
+        // -2: at the start, -1: in letters, 0: in zeros, 1: in digits
+        var state = -2
+        var start = index
+        var end = chars.size
+        var terminatedByNumber = false
+        while index < chars.size {
+            let c = chars[index]
+            if c == '.' || c == '-' || c == '_' {
+                end = index
+                index += 1
+                break
+            }
+            if c.isDigit() {
+                if state == -1 {
+                    end = index
+                    terminatedByNumber = true
+                    break
+                }
+                if state == 0 {
+                    // Leading zeros don't count
+                    start += 1
+                }
+                state = if state > 0 || c != '0' { 1 } else { 0 }
+            } else {
+                if state >= 0 {
+                    end = index
+                    break
+                }
+                state = -1
+            }
+            index += 1
+        }
+        let number = state >= 0
+        let token = if end - start > 0 { version.substring(start, end) } else { "0" }
+        let isNumber = end - start <= 0 || number
+        items.add(itemOf(token, isNumber, terminatedByNumber, index >= chars.size))
+    }
+    trimPadding(items)
+    return items
+}
+
+fn itemOf(token: String, isNumber: Bool, terminatedByNumber: Bool, atEnd: Bool): VersionItem {
+    if isNumber {
+        if token.length < 10 {
+            return VersionItem(KIND_INT, token.toIntOrNull() ?? 0, "")
+        }
+        return VersionItem(KIND_BIGINT, 0, token)
+    }
+    let lower = token.lowercase()
+    if atEnd {
+        if lower == "min" {
+            return VersionItem(KIND_MIN, 0, "")
+        }
+        if lower == "max" {
+            return VersionItem(KIND_MAX, 0, "")
+        }
+    }
+    if terminatedByNumber && token.length == 1 {
+        if lower == "a" {
+            return VersionItem(KIND_QUALIFIER, -5, "")
+        }
+        if lower == "b" {
+            return VersionItem(KIND_QUALIFIER, -4, "")
+        }
+        if lower == "m" {
+            return VersionItem(KIND_QUALIFIER, -3, "")
+        }
+    }
+    let rank = QUALIFIER_RANKS[lower]
+    if rank != null {
+        return VersionItem(KIND_QUALIFIER, rank, "")
+    }
+    return VersionItem(KIND_STRING, 0, lower)
+}
+
+// Takes off parts at the end that change nothing ("1.0.0" is "1")
+fn trimPadding(items: MutableList<VersionItem>) {
+    var number: Bool? = null
+    var end = items.size - 1
+    var i = end
+    while i > 0 {
+        let item = items[i]
+        if number != item.isNumber() {
+            end = i
+            number = item.isNumber()
+        }
+        if end == i && (i == items.size - 1 || items[i - 1].isNumber() == item.isNumber()) && item.compareToNothing() == 0 {
+            items.removeAt(i)
+            end -= 1
+        }
+        i -= 1
+    }
+}
+
+// Negative if [a] is older than [b], positive if newer, 0 if they're the same version
+fn compareVersions(a: String, b: String): Int {
+    let these = versionItems(a)
+    let those = versionItems(b)
+    var number = true
+    var index = 0
+    while true {
+        if index >= these.size && index >= those.size {
+            return 0
+        }
+        if index >= these.size {
+            return -comparePadding(those, index, null)
+        }
+        if index >= those.size {
+            return comparePadding(these, index, null)
+        }
+        let thisItem = these[index]
+        let thatItem = those[index]
+        if thisItem.isNumber() != thatItem.isNumber() {
+            if number == thisItem.isNumber() {
+                return comparePadding(these, index, number)
+            }
+            return -comparePadding(those, index, number)
+        }
+        let rel = thisItem.compareItem(thatItem)
+        if rel != 0 {
+            return rel
+        }
+        number = thisItem.isNumber()
+        index += 1
+    }
+    return 0
+}
+
+fn comparePadding(items: List<VersionItem>, index: Int, number: Bool?): Int {
+    var rel = 0
+    for i in index..<items.size {
+        let item = items[i]
+        if number != null && number != item.isNumber() {
+            break
+        }
+        rel = item.compareToNothing()
+        if rel != 0 {
+            break
+        }
+    }
+    return rel
+}
+
+// Versions from oldest to newest
+fn sortVersions(versions: List<String>): List<String> {
+    let sorted = versions.distinct().toMutableList()
+    // Insertion sort: version lists are short
+    for i in 1..<sorted.size {
+        let v = sorted[i]
+        var j = i - 1
+        while j >= 0 && compareVersions(sorted[j], v) > 0 {
+            sorted[j + 1] = sorted[j]
+            j -= 1
+        }
+        sorted[j + 1] = v
+    }
+    return sorted
+}
+
+// ---- Ranges ----
+
+// One range of a version range: "[1.0,2.0)" is from 1.0 (included) to 2.0 (not included). A missing end is null
+data VersionRange(lower: String?, lowerIncluded: Bool, upper: String?, upperIncluded: Bool)
+
+fn isVersionRange(version: String): Bool = version.startsWith("[") || version.startsWith("(")
+
+// The ranges of "[1.0,2.0),[3.0,)", or null if it isn't a range Maven understands
+fn parseVersionRanges(text: String): List<VersionRange>? {
+    let ranges = mutableListOf<VersionRange>()
+    var rest = text.trim()
+    while rest.isNotEmpty() {
+        if !rest.startsWith("[") && !rest.startsWith("(") {
+            return null
+        }
+        var close = -1
+        let chars = rest.toList()
+        for i in 0..<chars.size {
+            if close < 0 && (chars[i] == ']' || chars[i] == ')') {
+                close = i
+            }
+        }
+        if close < 0 {
+            return null
+        }
+        let inside = rest.substring(1, close)
+        let lowerIncluded = rest.startsWith("[")
+        let upperIncluded = chars[close] == ']'
+        let comma = inside.indexOf(",")
+        if comma < 0 {
+            // [1.0]: exactly that version
+            if !lowerIncluded || !upperIncluded {
+                return null
+            }
+            ranges.add(VersionRange(inside.trim(), true, inside.trim(), true))
+        } else {
+            let lower = inside.substring(0, comma).trim()
+            let upper = inside.substring(comma + 1).trim()
+            ranges.add(VersionRange(if lower.isEmpty() { null } else { lower }, lowerIncluded, if upper.isEmpty() { null } else { upper }, upperIncluded))
+        }
+        rest = rest.substring(close + 1).trim()
+        if rest.startsWith(",") {
+            rest = rest.substring(1).trim()
+        }
+    }
+    return if ranges.isEmpty() { null } else { ranges }
+}
+
+fn VersionRange.contains(version: String): Bool {
+    let lo = lower
+    if lo != null {
+        let c = compareVersions(version, lo)
+        if c < 0 || (c == 0 && !lowerIncluded) {
+            return false
+        }
+    }
+    let hi = upper
+    if hi != null {
+        let c = compareVersions(version, hi)
+        if c > 0 || (c == 0 && !upperIncluded) {
+            return false
+        }
+    }
+    return true
+}

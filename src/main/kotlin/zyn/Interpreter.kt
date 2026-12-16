@@ -137,6 +137,9 @@ class Environment(
 
     fun lookupHere(name: String): Binding? = values[name]
 
+    /** Looks [name] up as declared: not as a member of `this` (which extension functions mustn't find instead). */
+    fun lookupDeclared(name: String): Binding? = values[name] ?: parent?.lookupDeclared(name)
+
     /** Looks [name] up starting from the enclosing scope. */
     fun lookupOuter(name: String): Binding? = parent?.lookup(name)
 
@@ -543,14 +546,14 @@ class Interpreter(
 
     /** Finds the extension function [name] for [receiver], already bound to it. Looks through outer scopes too. */
     private fun findExtension(name: String, receiver: Any, scope: Environment = env): ZynFunction? {
-        var group = scope.lookup(name)?.value as? ExtensionGroup
+        var group = scope.lookupDeclared(name)?.value as? ExtensionGroup
         while (group != null) {
             val found = group.functions.firstOrNull { matchesType(it.first.receiver!!, receiver) }
             if (found != null) {
                 val (decl, defScope) = found
                 return ZynFunction(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, thisScope(receiver, defScope, null))
             }
-            group = group.scope.lookupOuter(name)?.value as? ExtensionGroup
+            group = group.scope.enclosing?.lookupDeclared(name)?.value as? ExtensionGroup
         }
         return null
     }

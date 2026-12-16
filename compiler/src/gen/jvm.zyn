@@ -332,6 +332,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         for f in programFiles {
             classes[f.key] = classFor(f.key)
         }
+        checkClassNames(programFiles)
         for f in programFiles {
             declare(f)
         }
@@ -339,6 +340,37 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
             FileGen(this, f).compile()
         }
         return files
+    }
+
+    // Classes are JVM classes with their own names, in their file's package, so a class can't be named like a
+    // file's class (app.zyn is the class AppZyn), or like another class of the same folder
+    fn checkClassNames(programFiles: List<ProgramFile>) {
+        let taken = mutableMapOf<String, String>()
+        for f in programFiles {
+            let fileClass = classes[f.key] ?? classFor(f.key)
+            let shown = jvmClassName(fileClass)
+            let other = taken[shown]
+            if other != null {
+                eprintln("Compile error: the file {f.name} and {other} would both be the JVM class '{shown}'. Rename one of them")
+                exit(65)
+            }
+            taken[shown] = "the file {f.name}"
+            let dot = lastIndexOf(fileClass, '.')
+            for s in f.statements {
+                match s {
+                    ClassDecl(c) -> {
+                        let name = jvmClassName(if dot < 0 { c.name } else { fileClass.substring(0, dot + 1) + c.name })
+                        let what = (if c.isInterface { "interface " } else { "class " }) + c.name
+                        let clash = taken[name]
+                        if clash != null {
+                            compileError("{what} and {clash} would both be the JVM class '{name}'. Rename one of them", c.pos)
+                        }
+                        taken[name] = what
+                    }
+                    _ -> {}
+                }
+            }
+        }
     }
 
     // Registers a file's declarations, so every file can use them

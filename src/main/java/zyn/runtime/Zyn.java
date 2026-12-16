@@ -476,9 +476,29 @@ public final class Zyn {
         for (StackTraceElement frame : e.getStackTrace()) {
             String file = frame.getFileName();
             if (file != null && file.endsWith(".zyn") && frame.getLineNumber() > 0) {
-                return message + "\n  --> " + file + ":" + frame.getLineNumber();
+                String location = message + "\n  --> " + file + ":" + frame.getLineNumber();
+                String code = codeLine(file, frame.getLineNumber());
+                return code == null ? location : location + "\n" + code;
             }
         }
         return message;
+    }
+
+    /**
+     * The line of code at a location, as zyn shows it under the location, when the sources are known: zyn runs
+     * programs with zyn.sources (where imports start), zyn.mainName and zyn.mainPath (the main file).
+     */
+    private static String codeLine(String file, int line) {
+        String root = System.getProperty("zyn.sources");
+        String path = file.equals(System.getProperty("zyn.mainName")) ? System.getProperty("zyn.mainPath") : root == null ? null : root + "/" + file;
+        if (path == null) return null;
+        try {
+            java.util.List<String> lines = java.nio.file.Files.readAllLines(java.nio.file.Path.of(path), StandardCharsets.UTF_8);
+            if (line > lines.size()) return null;
+            String n = String.valueOf(line);
+            return "  " + " ".repeat(n.length()) + " |\n  " + n + " | " + lines.get(line - 1);
+        } catch (Exception e) {
+            return null;
+        }
     }
 }

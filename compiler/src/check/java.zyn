@@ -298,6 +298,9 @@ fn lastIndexOf(text: String, c: Char): Int {
     return i
 }
 
+// A file's SHA-256 (in hex) and size
+data FileHash(sha256: String, size: Int)
+
 // The Java classes of a program: the JDK's, and those of its classpath (jars and folders)
 class JavaClasses(let classpath: List<String>) {
     var helper: Process? = null
@@ -357,6 +360,70 @@ class JavaClasses(let classpath: List<String>) {
             return Ok(true)
         }
         return Err(answer.get("errors")?.text() ?? answer.get("error")?.text() ?? "javac failed")
+    }
+
+    // Writes a runnable jar [out] (see ZynJava.java's Jar): [sources] are "D:<folder>" (files as they are) or
+    // "L:<jar or folder>" (a library). Ok: the classes that were given more than once
+    fn jar(out: String, mainClass: String, createdBy: String, sources: List<String>): Result<List<String>, String> {
+        let answer = ask("jar " + ([out, mainClass, createdBy] + sources).joinToString("\t"))
+        if answer == null {
+            return Err(problem ?? "The Java helper stopped working")
+        }
+        if answer.get("ok")?.bool() == true {
+            return Ok((answer.get("duplicates")?.items() ?? []).map({ d -> d.text() ?? "" }))
+        }
+        return Err(answer.get("error")?.text() ?? "Couldn't write the jar")
+    }
+
+    // Downloads [url] into the file [out]. Ok(true) when it's there, Ok(false) when the server doesn't have it
+    fn fetch(url: String, out: String, userAgent: String): Result<Bool, String> {
+        let answer = ask("fetch {url}\t{out}\t{userAgent}")
+        if answer == null {
+            return Err(problem ?? "The Java helper stopped working")
+        }
+        if answer.get("ok")?.bool() == true {
+            return Ok(true)
+        }
+        if answer.get("missing")?.bool() == true {
+            return Ok(false)
+        }
+        return Err(answer.get("error")?.text() ?? "Couldn't download {url}")
+    }
+
+    // The SHA-256 of a file, in hex, and its size
+    fn sha256(file: String): Result<FileHash, String> {
+        let answer = ask("sha256 {file}")
+        if answer == null {
+            return Err(problem ?? "The Java helper stopped working")
+        }
+        return match answer.get("sha256")?.text() {
+            null -> Err(answer.get("error")?.text() ?? "Couldn't read {file}")
+            hex -> Ok(FileHash(hex, answer.get("size")?.int() ?? 0))
+        }
+    }
+
+    // Copies a file
+    fn copy(from: String, to: String): Result<Bool, String> {
+        let answer = ask("copy {from}\t{to}")
+        if answer == null {
+            return Err(problem ?? "The Java helper stopped working")
+        }
+        return if answer.get("ok")?.bool() == true { Ok(true) } else { Err(answer.get("error")?.text() ?? "Couldn't copy {from}") }
+    }
+
+    // The JVM's system properties (java.version, os.name, ...)
+    fn systemProperties(): Map<String, String> {
+        let result = mutableMapOf<String, String>()
+        let answer = ask("properties")
+        match answer {
+            JsonObject(fields) -> {
+                for key in fields.keys {
+                    result[key] = fields[key]?.text() ?? ""
+                }
+            }
+            _ -> {}
+        }
+        return result
     }
 
     // Ends the helper, if it was started
@@ -464,12 +531,19 @@ fn startHelper(classpath: List<String>): Result<Process, String> {
     let separator = if onWindows() { ";" } else { ":" }
     var command = [jdkCommand("java"), "-Xshare:auto", "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "-cp", dir, "ZynJava", classpath.joinToString(separator)]
     // The JVM says "Picked up JAVA_TOOL_OPTIONS: ..." on its error output, which is this program's: the helper
-    // goes without them
+    // goes without them. Their system properties (a proxy to download through, say) are given to it directly
     if !onWindows() {
+        let properties = mutableListOf<String>()
         for name in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"] {
-            if env(name) != null {
+            let options = env(name)
+            if options != null {
                 command = ["env", "-u", name] + command
+                properties.addAll(options.split(" ").filter({ o -> o.startsWith("-D") }))
             }
+        }
+        if properties.isNotEmpty() {
+            let at = command.indexOf("-cp")
+            command = command.take(at) + properties + command.drop(at)
         }
     }
     return match startProcess(command) {

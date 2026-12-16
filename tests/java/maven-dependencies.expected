@@ -1,0 +1,98 @@
+exit 0
+stdout
+| == deps
+| exit 0
+|   Downloaded a-1.0.jar
+|   Downloaded api-1.0.jar
+|   Downloaded b-1.0.jar
+|   Downloaded c-1.0.jar
+|   Downloaded child-1.0.jar
+|   Downloaded d-1.0.jar
+|   Downloaded e-1.0.jar
+|   Downloaded f-1.0.jar
+|   Downloaded greet-1.0.jar
+|   Downloaded other-1.0.jar
+| implementation: compiled against, used when running, and bundled in the jar
+| +--- org.demo:a:1.0
+| |    +--- org.demo:b:1.0
+| |    \--- org.demo:c:1.0
+| +--- org.demo:d:1.0
+| |    \--- org.demo:e:1.0
+| +--- org.demo:child:1.0
+| +--- org.demo:greet:1.0
+| \--- org.demo:other:1.0
+|
+| compileOnly: compiled against, but not bundled: whatever runs the program provides it
+| \--- org.demo:api:1.0
+|      \--- org.demo:f:1.0
+| org.demo:a:jar:1.0 compile org/demo/a/1.0/a-1.0.jar
+| org.demo:d:jar:1.0 compile org/demo/d/1.0/d-1.0.jar
+| org.demo:api:jar:1.0 provided org/demo/api/1.0/api-1.0.jar
+| org.demo:child:jar:1.0 compile org/demo/child/1.0/child-1.0.jar
+| org.demo:greet:jar:1.0 compile org/demo/greet/1.0/greet-1.0.jar
+| org.demo:other:jar:1.0 compile org/demo/other/1.0/other-1.0.jar
+| org.demo:b:jar:1.0 compile org/demo/b/1.0/b-1.0.jar
+| org.demo:c:jar:1.0 runtime org/demo/c/1.0/c-1.0.jar
+| org.demo:e:jar:1.0 compile org/demo/e/1.0/e-1.0.jar
+| org.demo:f:jar:1.0 compile org/demo/f/1.0/f-1.0.jar
+| == build: the implementation libraries go into the jar
+| Built build/app-0.1.0.jar (with 9 libraries inside)
+| Its compileOnly libraries aren't inside it: whatever runs it must provide them.
+|  a-1.0 b-1.0 c-1.0 child-1.0 d-1.0 e-1.0 f-1.0 greet-1.0 other-1.0 
+| demo.One
+| demo.Two
+| 0
+| hi
+| == the lock keeps the versions, and works without the repository
+| exit 0
+| hi
+| == on a new computer, locked jars are downloaded again
+|   Downloaded a-1.0.jar
+|   Downloaded api-1.0.jar
+|   Downloaded b-1.0.jar
+|   Downloaded c-1.0.jar
+|   Downloaded child-1.0.jar
+|   Downloaded d-1.0.jar
+|   Downloaded e-1.0.jar
+|   Downloaded f-1.0.jar
+|   Downloaded greet-1.0.jar
+|   Downloaded other-1.0.jar
+| Downloading 10 locked libraries of app...
+| hi
+| == ... and checked
+| exit 69
+|   Downloaded a-1.0.jar
+|   Downloaded api-1.0.jar
+|   Downloaded b-1.0.jar
+|   Downloaded c-1.0.jar
+|   Downloaded child-1.0.jar
+|   Downloaded d-1.0.jar
+|   Downloaded e-1.0.jar
+|   Downloaded f-1.0.jar
+|   Downloaded greet-1.0.jar
+|   Downloaded other-1.0.jar
+| Downloading 10 locked libraries of app...
+| Dependency error: org.demo:b:jar:1.0 isn't what zyn.lock says it should be (its SHA-256 differs). If the library really changed, run 'zyn deps --update'.
+| == + versions pick the newest match
+| implementation: compiled against, used when running, and bundled in the jar
+| \--- org.demo:v:26.3.build.273-stable
+| implementation: compiled against, used when running, and bundled in the jar
+| \--- org.demo:v:1.10.build.2-stable
+| implementation: compiled against, used when running, and bundled in the jar
+| \--- org.demo:v:2.0
+| Dependency error: No version of org.demo:v starts with '3.'. The newest are: 26.3-pre-2.build.0-alpha, 26.3.build.273-stable, 26.3.build.99-stable, 2.0, 1.10.build.2-stable
+|   --> build.zyn:6:20
+|   |
+| 6 |     implementation("org.demo:v:3.+")
+|   |                    ^
+| == a dependency that doesn't exist
+| exit 69
+| Resolving the dependencies of none...
+| Dependency error: Couldn't get the dependencies: The following artifacts could not be resolved: org.demo:nope:pom:9.9 (absent): Could not find artifact org.demo:nope:pom:9.9 in maven1 (file:REPO/)
+| Check the name and version, and that build.zyn lists the repository that has it.
+|   --> build.zyn:7:20
+|   |
+| 7 |     implementation("org.demo:nope:9.9")
+|   |                    ^
+| No such file or directory
+stderr
