@@ -72,35 +72,58 @@ Zyn reads a library's classes with the Java it runs on, so a library made for a 
 
 Zyn's `Int` is 64 bits. Passing one that's too big to an `int` parameter stops the program with an error, instead of silently cutting it.
 
-## Getters as properties
+## Getters and setters as properties
 
-As in Kotlin, Java getters can be read like properties: `user.name` calls `getName()`, and `player.isOp` calls `isOp()`.
+As in Kotlin, Java getters can be read like properties: `user.name` calls `getName()`, and `player.isOp` calls `isOp()`. Setters are set like them: `date.time = 0` calls `setTime(0)`, and `date.time += 1000` calls both.
 
 ```zyn
 jimport java.time.LocalDate
+jimport java.util.Date
 
 let date = LocalDate.of(2026, 3, 14)
 println(date.dayOfWeek)
 println(date.year)
 println(date.isLeapYear)
+
+let d = Date(0)
+d.time += 1000
+println(d.time)
 ```
+
+A call with parentheses always means the method: an executor has `isShutdown()` and `shutdown()`, so `ex.isShutdown` reads the first and `ex.shutdown()` calls the second.
 
 ## Nullability
 
 Java doesn't say which results can be `null`, but many libraries mark them with a `@Nullable` annotation. Zyn reads those (also JetBrains' and others kept only in the class file), so their results have a `?` type and must be checked:
 
 - Results annotated `@Nullable` are nullable: `String?`.
+- So are the JDK's results that are `null` when there's nothing, though the JDK doesn't mark them: a map's `get`, `put` and `remove`, a queue's `poll` and `peek`, `readLine()`, `System.getenv(name)`, `getProperty`, an exception's `message` and `cause`, and others like them.
 - Other results are taken to be non-null, and checked when they arrive: a `null` stops the program with an error that names the method, instead of causing trouble later.
-- Where `null` is fine anyway, say so: `let value: Int? = map.get(key)` accepts a `null`.
+- Where `null` is fine anyway, say so: `let value: Int? = thing.find(key)` accepts a `null`.
 
 ```zyn
 jimport java.util.HashMap
 
 let m = HashMap<String, Int>()
 m.put("x", 1)
-let found: Int? = m.get("x")
-let missing: Int? = m.get("nope")
-println("{found} {missing}")
+println("{m.get("x")} {m.get("nope")}")
+println((m.get("nope") ?? 0) + 1)
+```
+
+## Java enums
+
+A Java enum's constants can be matched, and a `match` without `_` has to name them all:
+
+```zyn
+jimport java.time.{DayOfWeek, LocalDate}
+
+fn kind(day: DayOfWeek): String = match day {
+    DayOfWeek.SATURDAY -> "weekend"
+    DayOfWeek.SUNDAY -> "weekend"
+    _ -> "a weekday"
+}
+
+println(kind(LocalDate.of(2026, 3, 14).dayOfWeek))
 ```
 
 ## Lambdas for Java interfaces

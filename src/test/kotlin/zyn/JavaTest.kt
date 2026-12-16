@@ -167,6 +167,57 @@ class JavaTest {
     }
 
     @Test
+    fun `methods win over getters, setters are properties, and JDK methods that return null say so`() {
+        val out = ok("""
+            jimport java.util.concurrent.Executors
+            jimport java.util.{Date, HashMap, ArrayDeque}
+            let ex = Executors.newSingleThreadExecutor()
+            println(ex.isShutdown)
+            ex.shutdown()
+            println(ex.isShutdown)
+            let d = Date(0)
+            d.time = 1000
+            d.time += 500
+            println(d.time)
+            let m = HashMap<String, Int>()
+            m.put("a", 1)
+            println("{m.get("a")} {m.get("b")} {(m.get("b") ?? 0) + 1}")
+            println(ArrayDeque<String>().poll())
+        """)
+        assertEquals("false\ntrue\n1500\n1 null 1\nnull\n", out)
+        assertContains(typeError("jimport java.util.HashMap\nlet m = HashMap<String, Int>()\nlet x: Int = m.get(\"a\")"), "but got Int?")
+        assertContains(typeError("jimport java.util.Date\nDate(0).time = \"x\""), "'time' takes Int, so it can't be set to")
+    }
+
+    @Test
+    fun `Java enums in match`() {
+        val out = ok("""
+            jimport java.time.DayOfWeek
+            fn weekend(d: DayOfWeek): Bool = match d {
+                DayOfWeek.SATURDAY -> true
+                DayOfWeek.SUNDAY -> true
+                _ -> false
+            }
+            fn number(d: DayOfWeek?): Int = match d {
+                DayOfWeek.MONDAY -> 1
+                DayOfWeek.TUESDAY -> 2
+                DayOfWeek.WEDNESDAY -> 3
+                DayOfWeek.THURSDAY -> 4
+                DayOfWeek.FRIDAY -> 5
+                DayOfWeek.SATURDAY -> 6
+                DayOfWeek.SUNDAY -> 7
+                null -> 0
+            }
+            println("{weekend(DayOfWeek.SUNDAY)} {weekend(DayOfWeek.MONDAY)} {number(DayOfWeek.FRIDAY)} {number(null)}")
+        """)
+        assertEquals("true false 5 0\n", out)
+        val missing = typeError("jimport java.time.DayOfWeek\nfn f(d: DayOfWeek): Int = match d {\n    DayOfWeek.MONDAY -> 1\n}")
+        assertContains(missing, "Missing: DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY")
+        assertContains(typeError("jimport java.time.DayOfWeek\nfn f(d: DayOfWeek): Int = match d {\n    DayOfWeek.FUNDAY -> 1\n    _ -> 0\n}"), "DayOfWeek has no constant 'FUNDAY'. Did you mean 'SUNDAY'?")
+        assertContains(typeError("jimport java.time.DayOfWeek\nfn f(d: Int): Int = match d {\n    DayOfWeek.MONDAY -> 1\n    _ -> 0\n}"), "'DayOfWeek.MONDAY' is a DayOfWeek, but the value being matched is a Int")
+    }
+
+    @Test
     fun `Java can use Zyn classes before the program starts`() {
         // Like a server creating a plugin's class: the file's top-level values must be set up first
         val program = compileSource("""

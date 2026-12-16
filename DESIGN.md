@@ -266,6 +266,11 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 - Numbers: Zyn's 64-bit `Int` passed to an `int`, `short` or `byte` is checked: too big is a runtime error.
   Overloads are chosen by how well the arguments fit (`println(long)` over `println(int)` for an `Int`).
 - Getters read like properties, as in Kotlin: `event.player` calls `getPlayer()`, `player.isOp` calls `isOp()`.
+  Setters too: `date.time = 0` calls `setTime(0)`. A call with parentheses always means a method, so `ex.shutdown()`
+  isn't the value of `isShutdown()`.
+- The JDK's results that are `null` for "nothing" (`Map.get`, `Queue.poll`, `readLine()`, `System.getenv`, ...) are
+  nullable, from a list in JavaInterop.kt, since the JDK doesn't annotate them.
+- Java enums' constants are patterns (`DayOfWeek.MONDAY ->`), and a `match` on one must name every constant or have `_`.
   Inside a class extending a Java class, `server` means `getServer()`.
 - Nullability: results annotated `@Nullable` (any annotation with that name, also ones only kept in the class file,
   like JetBrains' annotations that Paper uses; those are read with ASM) are nullable. Other object results

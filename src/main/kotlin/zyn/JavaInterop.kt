@@ -135,10 +135,49 @@ object JavaInterop {
     private val nullableNames = setOf("Nullable", "CheckForNull")
     private val notNullNames = setOf("NotNull", "NonNull", "Nonnull")
 
-    /** True if Java says this may be null: an annotation named Nullable or CheckForNull. */
+    /**
+     * JDK methods that return null for "nothing", which the JDK doesn't annotate: class → "name/parameter count".
+     * They count for the classes that inherit them too (HashMap.get is Map.get).
+     */
+    private val jdkNullable = mapOf(
+        "java.util.Map" to setOf("get/1", "remove/1", "put/2", "putIfAbsent/2", "replace/2"),
+        "java.util.Queue" to setOf("poll/0", "peek/0"),
+        "java.util.Deque" to setOf("pollFirst/0", "pollLast/0", "peekFirst/0", "peekLast/0"),
+        "java.util.NavigableSet" to setOf("lower/1", "floor/1", "ceiling/1", "higher/1", "pollFirst/0", "pollLast/0"),
+        "java.util.NavigableMap" to setOf(
+            "lowerKey/1", "floorKey/1", "ceilingKey/1", "higherKey/1", "lowerEntry/1", "floorEntry/1", "ceilingEntry/1",
+            "higherEntry/1", "firstEntry/0", "lastEntry/0", "pollFirstEntry/0", "pollLastEntry/0",
+        ),
+        "java.util.concurrent.BlockingQueue" to setOf("poll/2"),
+        "java.io.BufferedReader" to setOf("readLine/0"),
+        "java.lang.System" to setOf("getenv/1", "getProperty/1"),
+        "java.util.Properties" to setOf("getProperty/1"),
+        "java.lang.Class" to setOf("getResource/1", "getResourceAsStream/1"),
+        "java.lang.ClassLoader" to setOf("getResource/1", "getResourceAsStream/1"),
+        "java.lang.Throwable" to setOf("getMessage/0", "getLocalizedMessage/0", "getCause/0"),
+        "java.lang.ref.Reference" to setOf("get/0"),
+    )
+
+    private fun jdkNullableResult(m: Method): Boolean {
+        if (m.returnType.isPrimitive) return false
+        val key = "${m.name}/${m.parameterCount}"
+        val seen = mutableSetOf<Class<*>>()
+        val todo = ArrayDeque<Class<*>>().apply { add(m.declaringClass) }
+        while (todo.isNotEmpty()) {
+            val c = todo.removeFirst()
+            if (!seen.add(c)) continue
+            if (jdkNullable[c.name]?.contains(key) == true) return true
+            c.superclass?.let { todo += it }
+            todo += c.interfaces
+        }
+        return false
+    }
+
+    /** True if Java says this may be null: an annotation named Nullable or CheckForNull, or a JDK method known to. */
     fun nullableResult(m: Method): Boolean =
         (m.annotations.asList() + m.annotatedReturnType.annotations).any { it.annotationClass.java.simpleName in nullableNames } ||
-            ClassFileAnnotations.of(m.declaringClass).nullableResults.contains(m.name + org.objectweb.asm.Type.getMethodDescriptor(m))
+            ClassFileAnnotations.of(m.declaringClass).nullableResults.contains(m.name + org.objectweb.asm.Type.getMethodDescriptor(m)) ||
+            jdkNullableResult(m)
 
     fun nullableField(f: Field): Boolean =
         (f.annotations.asList() + f.annotatedType.annotations).any { it.annotationClass.java.simpleName in nullableNames } ||

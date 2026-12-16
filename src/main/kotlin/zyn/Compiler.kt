@@ -1198,6 +1198,7 @@ class Compiler(private val checker: Checker, private val file: String, private v
         private fun assign(s: AssignStmt) {
             if (s.target is Index) return assignIndex(s, s.target)
             checker.javaFields[s]?.let { f -> return javaFieldSet(s, f) }
+            checker.javaSetters[s]?.let { (setter, getter) -> return javaSetterCall(s, setter, getter) }
             checker.implicitThis[s]?.let { t -> return assignProperty(s, t, (s.target as Variable).name) { loadThis(s.pos) } }
             if (s.target is Get) {
                 val g = s.target
@@ -1540,6 +1541,13 @@ class Compiler(private val checker: Checker, private val file: String, private v
                 }
                 is ConstructorPattern -> {
                     val target = checker.patternTargets.getValue(p)
+                    if (target is java.lang.reflect.Field) {
+                        // A Java enum's constant: the same object
+                        loadBoxed()
+                        mv.visitFieldInsn(GETSTATIC, internalName(target.declaringClass), target.name, org.objectweb.asm.Type.getDescriptor(target.type))
+                        mv.visitJumpInsn(IF_ACMPNE, fail)
+                        return
+                    }
                     shapeTest(target)
                     val args = p.args ?: return
                     for ((i, sub) in args.withIndex()) {
@@ -2428,6 +2436,38 @@ class Compiler(private val checker: Checker, private val file: String, private v
             mv.visitLabel(isNull)
             mv.visitLabel(end)
             return JType.OBJECT
+        }
+
+        /** date.time = 0 → setTime(0); date.time += 1 → setTime(getTime() + 1). */
+        private fun javaSetterCall(s: AssignStmt, setter: java.lang.reflect.Method, getter: java.lang.reflect.Method?) {
+            val target = s.target
+            val receiverType: Type = if (target is Get) typeOf(target.obj) else checker.implicitThis[s]!!
+            val (owner, isInterface) = receiverOwner(receiverType, setter.declaringClass)
+            val invoke = if (isInterface) INVOKEINTERFACE else INVOKEVIRTUAL
+            if (target is Get) coerce(expr(target.obj), JType.OBJECT, s.pos) else loadThis(s.pos)
+            mv.visitTypeInsn(CHECKCAST, owner)
+            val pc = setter.parameterTypes[0]
+            if (s.op.type == EQ || getter == null) {
+                toJava(expr(s.value), pc, s.value.pos)
+            } else {
+                val (getterOwner, getterInterface) = receiverOwner(receiverType, getter.declaringClass)
+                mv.visitInsn(DUP)
+                if (getterOwner != owner) mv.visitTypeInsn(CHECKCAST, getterOwner)
+                mv.visitMethodInsn(if (getterInterface) INVOKEINTERFACE else INVOKEVIRTUAL, getterOwner, getter.name, org.objectweb.asm.Type.getMethodDescriptor(getter), getterInterface)
+                val zt = valueType(JavaInterop.classType(getter.returnType), s.pos)
+                coerce(fromJava(getter.returnType, false, "Java's ${JavaInterop.shortName(getter.declaringClass.name)}.${getter.name}()"), zt, s.pos)
+                val op = when (s.op.type) {
+                    PLUS_EQ -> PLUS; MINUS_EQ -> MINUS; STAR_EQ -> STAR; SLASH_EQ -> SLASH
+                    else -> PERCENT
+                }
+                toJava(arithmetic(op, zt, expr(s.value), zt, s.pos), pc, s.pos)
+            }
+            mv.visitMethodInsn(invoke, owner, setter.name, org.objectweb.asm.Type.getMethodDescriptor(setter), isInterface)
+            when (setter.returnType) {
+                Void.TYPE -> {}
+                Long::class.javaPrimitiveType, Double::class.javaPrimitiveType -> mv.visitInsn(POP2)
+                else -> mv.visitInsn(POP)
+            }
         }
 
         /** point.x = 3, point.x += 1 for Java fields. */
