@@ -239,8 +239,16 @@ data class InitBlock(val body: Block, override val pos: Pos) : Stmt
 /**
  * `import geometry` (use it as geometry.distance(...)) or `import geometry.{Point, distance}`.
  * [path] `utils.text` means the file utils/text.zyn. [names] is null for the first form.
+ * With [java], it's `jimport java.util.UUID` or `jimport java.util.{List as JList, UUID}`: Java classes.
+ * [aliases] maps an imported class's name (the last part of [path], or one of [names]) to the name it's used by.
  */
-data class ImportStmt(val path: List<String>, val names: List<Pair<String, Pos>>?, override val pos: Pos) : Stmt
+data class ImportStmt(
+    val path: List<String>,
+    val names: List<Pair<String, Pos>>?,
+    override val pos: Pos,
+    val java: Boolean = false,
+    val aliases: Map<String, Pair<String, Pos>> = emptyMap(),
+) : Stmt
 
 /** `test "name" { ... }`: runs with `zyn test`, skipped by `zyn run`. */
 data class TestDecl(val name: String, val body: Block, override val pos: Pos) : Stmt

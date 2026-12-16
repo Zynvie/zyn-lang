@@ -9,7 +9,7 @@ enum class TokenType {
 
     // Keywords
     LET, VAR, FN, RETURN, IF, ELSE, WHILE, FOR, IN, BREAK, CONTINUE,
-    MATCH, ENUM, DATA, CLASS, INTERFACE, OPEN, OVERRIDE, IMPORT, TEST, TRY,
+    MATCH, ENUM, DATA, CLASS, INTERFACE, OPEN, OVERRIDE, IMPORT, JIMPORT, TEST, TRY,
     TRUE, FALSE, NULL, IS, THIS, SUPER,
 
     // Punctuation
@@ -69,6 +69,7 @@ val KEYWORDS: Map<String, TokenType> = mapOf(
     "open" to TokenType.OPEN,
     "override" to TokenType.OVERRIDE,
     "import" to TokenType.IMPORT,
+    "jimport" to TokenType.JIMPORT,
     "test" to TokenType.TEST,
     "try" to TokenType.TRY,
     "true" to TokenType.TRUE,

@@ -319,9 +319,11 @@ class TreePrinter {
                 annotations(c.annotations)
             }
             InitBlock(body, p, _) -> node(label, "Init {at(p)}") { block("body", body) }
-            ImportStmt(path, names, p, _) -> {
-                let list = if names == null { "none" } else { "[" + names.map { n -> n.name + at(n.pos) }.joinToString(", ") + "]" }
-                line(label, "Import {path.joinToString(".")} {at(p)} names={list}")
+            ImportStmt(path, names, p, _, java, aliases) -> {
+                let list = if names == null { "none" } else { "[" + names.map { n -> n.name + at(n.pos) + aliasText(aliases, n.name) }.joinToString(", ") + "]" }
+                let whole = if names == null { aliasText(aliases, path.last()) } else { "" }
+                let kind = if java { "JavaImport" } else { "Import" }
+                line(label, "{kind} {path.joinToString(".")}{whole} {at(p)} names={list}")
             }
             TestDecl(name, body, p, _) -> node(label, "Test {quote(name)} {at(p)}") { block("body", body) }
         }
@@ -335,6 +337,11 @@ fn dumpTree(program: List<Stmt>): String {
 }
 
 fn at(p: Pos): String = "@{p.line}:{p.col}"
+
+fn aliasText(aliases: Map<String, ImportName>, name: String): String {
+    let a = aliases[name]
+    return if a != null { " as " + a.name + at(a.pos) } else { "" }
+}
 
 fn typeText(t: TypeRef): String = match t {
     NamedType(name, args, nullable, p) -> {

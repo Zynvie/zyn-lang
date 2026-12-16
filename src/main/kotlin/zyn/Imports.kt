@@ -164,7 +164,7 @@ data class TextChange(val startLine: Int, val startCol: Int, val endLine: Int, v
 /** Adds and tidies the imports of a file's text. */
 object ImportEditor {
     /** One import line of the file. [line] from 0. */
-    private class Line(val line: Int, val path: List<String>, val names: List<String>?)
+    private class Line(val line: Int, val path: List<String>, val names: List<String>?, val java: Boolean, val aliases: Map<String, String>)
 
     private fun importLines(text: String): List<Line> {
         val program = try {
@@ -172,11 +172,17 @@ object ImportEditor {
         } catch (e: ZynError) {
             return emptyList()
         }
-        return program.filterIsInstance<ImportStmt>().map { Line(it.pos.line - 1, it.path, it.names?.map { n -> n.first }) }
+        return program.filterIsInstance<ImportStmt>().map {
+            Line(it.pos.line - 1, it.path, it.names?.map { n -> n.first }, it.java, it.aliases.mapValues { (_, a) -> a.first })
+        }
     }
 
-    private fun render(path: List<String>, names: List<String>?): String =
-        "import " + path.joinToString(".") + (names?.let { ".{" + it.joinToString(", ") + "}" } ?: "")
+    /** `import util.text.{a, b}`, or with [java], `jimport java.util.{List as JList, UUID}`. */
+    private fun render(path: List<String>, names: List<String>?, java: Boolean = false, aliases: Map<String, String> = emptyMap()): String {
+        fun named(n: String) = aliases[n]?.let { "$n as $it" } ?: n
+        val whole = if (names == null) aliases[path.last()]?.let { " as $it" } ?: "" else ""
+        return (if (java) "jimport " else "import ") + path.joinToString(".") + (names?.let { ".{" + it.joinToString(", ", transform = ::named) + "}" } ?: "") + whole
+    }
 
     /**
      * The change that imports [name] from [module] ("util.text", or a Java package): into an import of the same
@@ -189,16 +195,16 @@ object ImportEditor {
         val path = module.split('.')
         fun replace(l: Line, newLine: String) = TextChange(l.line, 0, l.line, lines[l.line].length, newLine)
 
-        imports.firstOrNull { it.path == path && it.names != null }?.let { l ->
-            return replace(l, render(path, (l.names!! + name).distinct().sorted()))
+        imports.firstOrNull { it.path == path && it.names != null && it.java == java }?.let { l ->
+            return replace(l, render(path, (l.names!! + name).distinct().sorted(), java, l.aliases))
         }
         if (java) {
-            // import java.util.Random → import java.util.{Random, UUID}
-            imports.firstOrNull { it.names == null && it.path.size > 1 && it.path.dropLast(1) == path && it.path.last()[0].isUpperCase() }?.let { l ->
-                return replace(l, render(path, listOf(l.path.last(), name).sorted()))
+            // jimport java.util.Random → jimport java.util.{Random, UUID}
+            imports.firstOrNull { it.java && it.names == null && it.path.size > 1 && it.path.dropLast(1) == path }?.let { l ->
+                return replace(l, render(path, listOf(l.path.last(), name).sorted(), java = true, l.aliases))
             }
         }
-        val newLine = if (java) render(path + name, null) else render(path, listOf(name))
+        val newLine = if (java) render(path + name, null, java = true) else render(path, listOf(name))
         if (imports.isEmpty()) {
             // Before the first line of code (after a comment at the top, if there is one)
             val first = lines.indexOfFirst { val t = it.trim(); t.isNotEmpty() && !t.startsWith("//") }.let { if (it < 0) lines.size else it }
@@ -228,15 +234,19 @@ object ImportEditor {
         val zynNamed = LinkedHashMap<List<String>, MutableSet<String>>()
         val zynModules = LinkedHashSet<List<String>>()
         val javaByPackage = LinkedHashMap<List<String>, MutableSet<String>>()
+        val javaAliases = HashMap<List<String>, MutableMap<String, String>>()
         for (l in imports) {
-            val isJavaClass = l.names == null && l.path.last()[0].isUpperCase()
             when {
-                l.names != null -> {
-                    val javaPackage = l.names.all { it[0].isUpperCase() } && l.path.first() in setOf("java", "javax", "org", "com", "net", "io")
-                    val target = if (javaPackage) javaByPackage else zynNamed
-                    target.getOrPut(l.path) { LinkedHashSet() } += l.names.filter(::used)
+                l.java -> {
+                    val pkg = if (l.names == null) l.path.dropLast(1) else l.path
+                    for (n in l.names ?: listOf(l.path.last())) {
+                        val alias = l.aliases[n]
+                        if (!used(alias ?: n)) continue
+                        javaByPackage.getOrPut(pkg) { LinkedHashSet() } += n
+                        if (alias != null) javaAliases.getOrPut(pkg) { HashMap() }[n] = alias
+                    }
                 }
-                isJavaClass -> if (used(l.path.last())) javaByPackage.getOrPut(l.path.dropLast(1)) { LinkedHashSet() } += l.path.last()
+                l.names != null -> zynNamed.getOrPut(l.path) { LinkedHashSet() } += l.names.filter(::used)
                 else -> if (used(l.path.last())) zynModules += l.path
             }
         }
@@ -245,7 +255,8 @@ object ImportEditor {
         for ((p, names) in zynNamed) if (names.isNotEmpty()) rendered += render(p, names.sorted())
         for ((p, names) in javaByPackage) {
             if (names.isEmpty()) continue
-            rendered += if (names.size == 1) render(p + names.single(), null) else render(p, names.sorted())
+            val aliases = javaAliases[p].orEmpty()
+            rendered += if (names.size == 1) render(p + names.single(), null, java = true, aliases) else render(p, names.sorted(), java = true, aliases)
         }
         val newText = rendered.sorted().distinct().joinToString("\n")
         val old = (first..last).joinToString("\n") { lines[it] }

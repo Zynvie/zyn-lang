@@ -182,7 +182,7 @@ class SymbolIndex {
 
             // `import geometry.{Point, distance}` names declarations of the imported file
             for (stmt in program + modules.values.flatten()) {
-                if (stmt !is ImportStmt || stmt.names == null) continue
+                if (stmt !is ImportStmt || stmt.java || stmt.names == null) continue
                 val file = stmt.path.joinToString("/") + ".zyn"
                 val decls = modules[file] ?: continue
                 for ((name, pos) in stmt.names) {

@@ -309,18 +309,21 @@ class SystemTest {
     }
 
     @Test
-    fun `Java's StringBuilder can still be imported`() {
+    fun `Java's StringBuilder can still be imported, with another name`() {
         org.junit.jupiter.api.Assumptions.assumeTrue(System.getenv("ZYN_TEST_COMPILERS") != "0")
         val out = StringBuilder()
         val err = StringBuilder()
         val code = Zyn.run("""
-            import java.lang.StringBuilder
-            let sb = StringBuilder()
+            jimport java.lang.StringBuilder as JStringBuilder
+            let sb = JStringBuilder()
             sb.append("Hello").append(", Java")
             println(sb.toString())
             println(sb.length())
+            let zyn = StringBuilder()
+            zyn.append("Zyn's")
+            println(zyn.length)
         """.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
         assertEquals(0, code, "Errors: $err")
-        assertEquals("Hello, Java\n11\n", out.toString())
+        assertEquals("Hello, Java\n11\n5\n", out.toString())
     }
 }

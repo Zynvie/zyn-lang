@@ -222,12 +222,12 @@ class LanguageServerTest {
         assertOffers(complete("enum Color { Red, Green }\nlet c = Color.|"), "Red", "Green", "entries")
         File(dir, "geometry.zyn").writeText("fn distance(a: Int, b: Int): Int = b - a\nlet origin = 0\n")
         assertOffers(complete("import geometry\nprintln(geometry.|)"), "distance", "origin")
-        assertOffers(complete("import java.lang.Math\nprintln(Math.|)"), "max", "abs", "PI")
+        assertOffers(complete("jimport java.lang.Math\nprintln(Math.|)"), "max", "abs", "PI")
         // Java objects: methods, and getters as properties (getYear() is year)
-        val date = complete("import java.time.LocalDate\nlet d = LocalDate.of(2026, 1, 1).|")
+        val date = complete("jimport java.time.LocalDate\nlet d = LocalDate.of(2026, 1, 1).|")
         assertOffers(date, "plusDays", "year", "dayOfWeek", "isLeapYear", "getYear")
         assertTrue("wait" !in date && "notify" !in date)
-        assertOffers(complete("import java.lang.StringBuilder\nlet s = StringBuilder().append(\"a\").|"), "append", "length", "reverse")
+        assertOffers(complete("jimport java.lang.StringBuilder as JStringBuilder\nlet s = JStringBuilder().append(\"a\").|"), "append", "length", "reverse")
     }
 
     /** "line:col" (from 0) of each place in [result] (locations or highlights). */
@@ -377,7 +377,7 @@ class LanguageServerTest {
         File(dir, "util/text.zyn").writeText("fn shout(s: String): String = s.uppercase()\nfn String.whisper(): String = lowercase()\ndata Size(w: Int)\n")
         // A Java class: offered with its package, and picking it adds the import
         val uuid = completionItem("println(UU|)", "UUID", "java.util")!!
-        assertEquals("import java.util.UUID\n\nprintln(UU)", withEdits("println(UU)", uuid["additionalTextEdits"] as List<Map<String, Any?>>))
+        assertEquals("jimport java.util.UUID\n\nprintln(UU)", withEdits("println(UU)", uuid["additionalTextEdits"] as List<Map<String, Any?>>))
         // A function of another file
         val shout = completionItem("let x = sho|", "shout", "util.text")!!
         assertEquals("import util.text.{shout}\n\nlet x = sho", withEdits("let x = sho", shout["additionalTextEdits"] as List<Map<String, Any?>>))
@@ -428,11 +428,11 @@ class LanguageServerTest {
         // Import all missing names at once (the extension function needs its own fix)
         val all = actions(listOf("source.addMissingImports")).single()
         val fixed = withEdits(source, editsOf(all))
-        assertEquals("import java.util.UUID\nimport util.text.{shout}\n\n$source", fixed)
+        assertEquals("import util.text.{shout}\njimport java.util.UUID\n\n$source", fixed)
         // Organize imports
-        change("import java.util.{UUID, Random}\nimport java.io.File\n\nprintln(UUID.randomUUID())")
+        change("jimport java.util.{UUID, Random}\njimport java.io.File\n\nprintln(UUID.randomUUID())")
         val organize = actions(listOf("source.organizeImports")).single()
-        assertEquals("import java.util.UUID\n\nprintln(UUID.randomUUID())", withEdits("import java.util.{UUID, Random}\nimport java.io.File\n\nprintln(UUID.randomUUID())", editsOf(organize)))
+        assertEquals("jimport java.util.UUID\n\nprintln(UUID.randomUUID())", withEdits("jimport java.util.{UUID, Random}\njimport java.io.File\n\nprintln(UUID.randomUUID())", editsOf(organize)))
     }
 
     @Test
@@ -449,12 +449,13 @@ class LanguageServerTest {
     fun `completion after import`() {
         File(dir, "util").mkdirs()
         File(dir, "util/text.zyn").writeText("fn shout(s: String): String = s\ndata Size(w: Int)\n")
-        assertOffers(complete("import java.ut|"), "util")
-        assertOffers(complete("import java.util.UU|"), "UUID", "Random", "function")
-        assertOffers(complete("import ut|"), "util", "java")
+        assertOffers(complete("jimport java.ut|"), "util")
+        assertOffers(complete("jimport java.util.UU|"), "UUID", "Random", "function")
+        assertOffers(complete("import ut|"), "util")
+        assertTrue("java" !in complete("import ja|"), "Java packages come after jimport")
         assertOffers(complete("import util.|"), "text")
         assertOffers(complete("import util.text.{|}"), "shout", "Size")
-        assertOffers(complete("import java.util.{Ra|}"), "Random", "UUID")
+        assertOffers(complete("jimport java.util.{Ra|}"), "Random", "UUID")
     }
 
     @Test
@@ -671,8 +672,8 @@ class LanguageServerTest {
         assertContains(fixed, "    fn twice(): Float = side * 2.0\n    override fn area(): Float = panic(\"Not written yet\")\n    override fn name(prefix: String): String = panic(\"Not written yet\")\n}")
         assertTrue(clean(fixed))
         // A class without a body gets one; Java interfaces too
-        val runnable = quickFix("import java.lang.Runnable\nclass Job : Runnable", "Implement the missing members (1)")
-        assertEquals("import java.lang.Runnable\nclass Job : Runnable {\n    override fn run(): Unit = panic(\"Not written yet\")\n}", runnable)
+        val runnable = quickFix("jimport java.lang.Runnable\nclass Job : Runnable", "Implement the missing members (1)")
+        assertEquals("jimport java.lang.Runnable\nclass Job : Runnable {\n    override fn run(): Unit = panic(\"Not written yet\")\n}", runnable)
         assertTrue(clean(runnable))
     }
 
@@ -709,7 +710,7 @@ class LanguageServerTest {
     @Suppress("UNCHECKED_CAST")
     fun `semantic highlighting`() {
         val text = """
-            import java.util.UUID
+            jimport java.util.UUID
             enum Color { Red, Green }
             data Point(x: Float, y: Float)
             class Box<T>(let item: T) {
@@ -779,8 +780,8 @@ class LanguageServerTest {
     @Suppress("UNCHECKED_CAST")
     fun `folding and expanding the selection`() {
         open("""
-            import java.util.UUID
-            import java.util.Random
+            jimport java.util.UUID
+            jimport java.util.Random
             // One comment
             // over two lines
             fn f(
@@ -924,16 +925,16 @@ class LanguageServerTest {
     @Test
     @Suppress("UNCHECKED_CAST")
     fun `organize imports on save, when it's turned on`() {
-        val source = "import java.util.UUID\nimport java.util.Random\nimport java.io.File\n\nprintln(UUID.randomUUID())\nprintln(Random().nextInt(3))\n"
+        val source = "jimport java.util.UUID\njimport java.util.Random\njimport java.io.File\n\nprintln(UUID.randomUUID())\nprintln(Random().nextInt(3))\n"
         fun willSave() = request("textDocument/willSaveWaitUntil", mapOf("textDocument" to mapOf("uri" to mainUri), "reason" to 1)) as List<Map<String, Any?>>
         open(source)
         assertEquals(emptyList(), willSave()) // off unless turned on
         notify("workspace/didChangeConfiguration", mapOf("settings" to mapOf("zyn" to mapOf("organizeImportsOnSave" to true))))
         assertEquals(
-            "import java.util.{Random, UUID}\n\nprintln(UUID.randomUUID())\nprintln(Random().nextInt(3))\n",
+            "jimport java.util.{Random, UUID}\n\nprintln(UUID.randomUUID())\nprintln(Random().nextInt(3))\n",
             withEdits(source, willSave()),
         )
-        change("import java.util.UUID\n\nprintln(UUID.randomUUID())\n")
+        change("jimport java.util.UUID\n\nprintln(UUID.randomUUID())\n")
         assertEquals(emptyList(), willSave()) // already organized
         notify("workspace/didChangeConfiguration", mapOf("settings" to mapOf("zyn" to mapOf("organizeImportsOnSave" to false))))
         change(source)

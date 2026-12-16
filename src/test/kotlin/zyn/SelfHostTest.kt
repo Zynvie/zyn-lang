@@ -319,6 +319,12 @@ class SelfHostTest {
             "@EventHandler\nfn onJoin(e: Event) {}\n@Deprecated(since = \"2\", \"x\") @A.B\nclass C",
             "import a.b.c\nimport geometry.{Point, distance,}\nlet x = 1",
             "let x = 1\nimport late",
+            "jimport java.util.UUID\njimport java.util.{List as JList, Map,}\njimport java.lang.StringBuilder as SB\nimport a.b",
+            "import a.b as c",
+            "import a.{b as c}",
+            "jimport java.util.{List as}",
+            "jimport java.\njimport",
+            "let x = 1\njimport late",
             "test \"adds\" { assertEq(1 + 1, 2) }",
             "let s = \"a {b + \"c{d}\"} e\" + \"\"\"\n  multi {x}\n  \"\"\"",
             "x = 1\nx.y += 2\nitems[0] -= 3\na?.b = 4",
@@ -516,7 +522,7 @@ class SelfHostTest {
         val bad = captureCli { runCli(listOf("build", main.path, "--native")) }
         assertEquals(65, bad.first)
         assertTrue("Type error" in bad.third && "--> main.zyn:1:" in bad.third, bad.third)
-        main.writeText("import java.util.UUID\nprintln(UUID.randomUUID())\n")
+        main.writeText("jimport java.util.UUID\nprintln(UUID.randomUUID())\n")
         val java = captureCli { runCli(listOf("build", main.path, "--native")) }
         assertEquals(65, java.first)
         assertTrue("Native programs can't use Java classes" in java.third, java.third)
@@ -551,6 +557,7 @@ class SelfHostTest {
             "let x = listOf<Int>( 1,2 )\n    .map { it*2 }\n    .filter { it>1 }\nlet y = -x[0] + !true\nlet z = a ?: b",
             "fn f(\n    a: Int,\n    b: Int\n): Int {\n    return a +\n    b\n}",
             "let x = 1 +",
+            "jimport  java.util.{ List  as  JList,UUID }\nimport a.b",
         )
         compare("format", cases.mapIndexed { i, s -> "fmt-${i + 1}.zyn" to s }, ::expectedFormat)
     }
@@ -766,7 +773,7 @@ class SelfHostTest {
         assumeTrue(hasZig(), "Zig is not installed")
         // Programs that use Java run on the JVM; what eprintln prints goes past captureCli
         val cases = (testPrograms + corpus.filter { it.first.startsWith("docs/") || it.first.startsWith("examples/") })
-            .filter { "java." !in it.second && "javax." !in it.second && "org.bukkit" !in it.second }
+            .filter { "jimport " !in it.second }
         val dir = File(work, "interpret").also { it.mkdirs() }
         val failures = mutableListOf<String>()
         for ((name, source) in cases) {

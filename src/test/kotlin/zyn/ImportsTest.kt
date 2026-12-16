@@ -13,20 +13,24 @@ class ImportsTest {
     @Test
     fun `adding an import`() {
         // No imports yet: at the top, with a blank line before the code
-        assertEquals("import java.util.UUID\n\nprintln(1)", add("println(1)", "java.util", "UUID", java = true))
+        assertEquals("jimport java.util.UUID\n\nprintln(1)", add("println(1)", "java.util", "UUID", java = true))
         // After a comment at the top
         assertEquals("// My app\nimport util.text.{shout}\n\nprintln(1)", add("// My app\nprintln(1)", "util.text", "shout"))
-        // Among other imports, in order
+        // Among other imports, in order: Java's after Zyn's
         assertEquals(
-            "import a.b\nimport java.util.UUID\nimport z.y\n\nprintln(1)",
+            "import a.b\nimport z.y\njimport java.util.UUID\n\nprintln(1)",
             add("import a.b\nimport z.y\n\nprintln(1)", "java.util", "UUID", java = true),
         )
-        assertEquals("import a.b\nimport b.c\n\nx", add("import b.c\n\nx", "a", "b", java = true))
+        assertEquals("jimport a.b\njimport b.c\n\nx", add("jimport b.c\n\nx", "a", "b", java = true))
+        // Java classes go in a jimport, never into a Zyn import of the same path
+        assertEquals("import a.{c}\njimport a.b\nx", add("import a.{c}\nx", "a", "b", java = true))
+        // Renamed classes keep their names
+        assertEquals("jimport java.util.{List as JList, UUID}\nx", add("jimport java.util.List as JList\nx", "java.util", "UUID", java = true))
         // Into an import of the same module that names things
         assertEquals("import util.text.{shout, whisper}\nx", add("import util.text.{whisper}\nx", "util.text", "shout"))
         // Java: a second class of a package goes on the same line
-        assertEquals("import java.util.{Random, UUID}\nx", add("import java.util.Random\nx", "java.util", "UUID", java = true))
-        assertEquals("import java.util.{Random, Scanner, UUID}\nx", add("import java.util.{Random, UUID}\nx", "java.util", "Scanner", java = true))
+        assertEquals("jimport java.util.{Random, UUID}\nx", add("jimport java.util.Random\nx", "java.util", "UUID", java = true))
+        assertEquals("jimport java.util.{Random, Scanner, UUID}\nx", add("jimport java.util.{Random, UUID}\nx", "java.util", "Scanner", java = true))
         // A module imported as a whole stays, and the name gets an import of its own
         assertEquals("import util.text\nimport util.text.{shout}\nx", add("import util.text\nx", "util.text", "shout"))
     }
@@ -37,17 +41,17 @@ class ImportsTest {
         assertEquals(
             """
             import geometry
-            import java.util.{Random, UUID}
             import util.text.{shout}
+            jimport java.util.{Random, UUID}
 
             println(geometry.origin)
             println(shout("{UUID.randomUUID()} {Random().nextInt()}"))
             """.trimIndent(),
             organize("""
                 import util.text.{whisper, shout}
-                import java.util.UUID
-                import java.io.File
-                import java.util.Random
+                jimport java.util.UUID
+                jimport java.io.File
+                jimport java.util.Random
                 import geometry
                 import unused.module
 
@@ -56,9 +60,14 @@ class ImportsTest {
             """),
         )
         // Already tidy: nothing to do
-        assertNull(organize("import java.util.UUID\n\nprintln(UUID.randomUUID())"))
+        assertNull(organize("jimport java.util.UUID\n\nprintln(UUID.randomUUID())"))
         // Nothing used: the imports go, with the blank line after them
-        assertEquals("println(1)", organize("import java.util.UUID\n\nprintln(1)"))
+        assertEquals("println(1)", organize("jimport java.util.UUID\n\nprintln(1)"))
+        // Renamed classes: kept while the new name is used
+        assertEquals(
+            "jimport java.util.{List as JList, UUID}\n\nprintln(JList.of(UUID.randomUUID()))",
+            organize("jimport java.util.List as JList\njimport java.util.UUID\njimport java.util.Map as JMap\n\nprintln(JList.of(UUID.randomUUID()))"),
+        )
         // A comment between imports: left alone
         assertNull(organize("import a.b\n// keep\nimport c.d\nx"))
     }

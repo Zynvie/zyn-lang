@@ -101,7 +101,7 @@ Programs see these too: a program that panics ends with 70, whether interpreted,
 
 ## Where imports are found
 
-`import utils.text` loads `utils/text.zyn` from the folder of the file you run, from whichever file the import is in. In a [project](projects.md), imports start from the folder of its main file (`src/`). `import java.util.UUID`, when there is no `java/util/UUID.zyn`, imports a Java class. See [Modules](modules.md).
+`import utils.text` loads `utils/text.zyn` from the folder of the file you run, from whichever file the import is in. In a [project](projects.md), imports start from the folder of its main file (`src/`). `jimport java.util.UUID` imports a Java class. See [Modules](modules.md).
 
 ## Building
 

@@ -252,9 +252,11 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 
 ### Java interop
 
-- Java classes use the same `import` as Zyn files *(decided)*: `import java.util.{UUID, Random}`,
-  `import org.example.Thing`. A `.zyn` file at that path wins; otherwise it's a Java class. `--classpath`
-  adds jars and folders; the JDK's classes are always there.
+- Java classes have an import of their own, `jimport` *(decided; it replaced sharing `import` with Zyn files, which
+  hid which names were Java)*: `jimport java.util.{UUID, Random}`, `jimport org.example.Thing`. `import` is only
+  for Zyn files, and says so when it's given a Java class. `as` renames a class (`jimport java.util.List as JList`);
+  a class whose name Zyn already uses (`StringBuilder`, `List`, `Map`, ...) must be renamed, so a name always
+  means one thing. `--classpath` adds jars and folders; the JDK's classes are always there.
 - The type checker reads Java classes through reflection: constructors (`Random(42)`), static members
   (`Math.max(1, 2)`, `Integer.MAX_VALUE`), methods and public fields, including generic ones (`ArrayList<String>()`).
   Java types are named by their full name inside the checker and shown by their short one.

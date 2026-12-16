@@ -319,7 +319,7 @@ class ProjectTest {
         val newer = Runtime.version().feature() + 1
         val classes = javaClass("demo.future.Thing", "package demo.future;\npublic class Thing {}\n")
             .mapValues { (_, bytes) -> bytes.copyOf().also { it[6] = 0; it[7] = (newer + 44).toByte() } }
-        val dir = project("dependencies {\n    implementation(files(\"libs/future.jar\"))\n}", "import demo.future.Thing\nprintln(Thing())")
+        val dir = project("dependencies {\n    implementation(files(\"libs/future.jar\"))\n}", "jimport demo.future.Thing\nprintln(Thing())")
         File(dir, "libs").mkdirs()
         JarOutputStream(File(dir, "libs/future.jar").outputStream()).use { jar ->
             for ((path, bytes) in classes) { jar.putNextEntry(JarEntry(path)); jar.write(bytes); jar.closeEntry() }
@@ -377,7 +377,7 @@ class ProjectTest {
                 compileOnly("org.demo:server:1.0")
             }
         """, """
-            import demo.lib.Greeting
+            jimport demo.lib.Greeting
             import util.names.{everyone}
 
             fn main(args: List<String>) {
@@ -419,7 +419,7 @@ class ProjectTest {
         assertEquals(0, p.waitFor())
 
         // Another file of the project builds to build/<file>.jar, with the project's libraries
-        File(dir, "src/tool.zyn").writeText("import demo.lib.Greeting\nprintln(Greeting.hello(\"tool\"))\n")
+        File(dir, "src/tool.zyn").writeText("jimport demo.lib.Greeting\nprintln(Greeting.hello(\"tool\"))\n")
         val (toolCode, toolOut, toolErr) = cli(dir, "build", File(dir, "src/tool.zyn").path)
         assertEquals(0, toolCode, toolErr)
         assertContains(toolOut, "Built build/tool.jar")
@@ -462,7 +462,7 @@ class ProjectTest {
                 implementation(files("libs/*"))
             }
         """, """
-            import demo.lib.Greeting
+            jimport demo.lib.Greeting
             println(Greeting.hello("files"))
         """)
         lib.copyTo(File(dir, "libs/greet.jar"))
@@ -585,7 +585,7 @@ class ProjectTest {
                 implementation("org.demo:greet:1.0")
             }
         """, """
-            import demo.lib.Greeting
+            jimport demo.lib.Greeting
             import util.names.{everyone}
             println(Greeting.hello(everyone()))
         """)
@@ -596,7 +596,7 @@ class ProjectTest {
         // The library is resolved in the background; then the file is checked again
         editor.server.awaitBackground()
         assertEquals(emptyList(), editor.problems(main))
-        editor.change(main, "import demo.lib.Greeting\nprintln(Greeting.helo(\"x\"))")
+        editor.change(main, "jimport demo.lib.Greeting\nprintln(Greeting.helo(\"x\"))")
         assertContains(editor.problems(main).single(), "Greeting has no static method 'helo'")
     }
 

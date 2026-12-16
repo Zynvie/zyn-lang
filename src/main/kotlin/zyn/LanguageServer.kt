@@ -916,8 +916,8 @@ class LanguageServer(
         }
         // Built-ins, Java, modules: from the checker's view of each name
         val builtins = c.builtinNames()
-        // import geometry: a module (import java.util.UUID is a class)
-        val modules = a.program.orEmpty().filterIsInstance<ImportStmt>().filter { it.names == null && it.path.last()[0].isLowerCase() }.map { it.path.last() }.toSet()
+        // import geometry: a module
+        val modules = a.program.orEmpty().filterIsInstance<ImportStmt>().filter { !it.java && it.names == null }.map { it.path.last() }.toSet()
         for (node in a.all) {
             when (node) {
                 is Variable -> {
@@ -1177,7 +1177,7 @@ class LanguageServer(
         val programs = projectPrograms[projectOf(fileOf(key.uri))?.project?.dir].orEmpty()
         // Uses, not counting import lines (import tools.{helper} doesn't call it)
         val uses = index.of(key).filter { o ->
-            !o.isDeclaration && (docs[o.uri] ?: fileOf(o.uri)?.takeIf { it.isFile }?.readText()).orEmpty().lines().getOrNull(o.line - 1)?.trimStart()?.startsWith("import ") != true
+            !o.isDeclaration && (docs[o.uri] ?: fileOf(o.uri)?.takeIf { it.isFile }?.readText()).orEmpty().lines().getOrNull(o.line - 1)?.trimStart()?.let { it.startsWith("import ") || it.startsWith("jimport ") } != true
         }
         val result = mutableListOf<Map<String, Any?>>()
         for ((u, list) in uses.groupBy { it.uri }) {
@@ -1681,9 +1681,9 @@ class LanguageServer(
             return items.values.toList()
         }
 
-        // After `import`: modules and folders, Java packages and classes; inside { }, what the module offers
-        Regex("""^\s*import\s+([A-Za-z0-9_.]*)(\.\{[^}]*)?$""").find(before)?.let { im ->
-            return importCompletion(uri, im.groupValues[1], im.groupValues[2].isNotEmpty())
+        // After `import`: modules and folders; after `jimport`, Java packages and classes; inside { }, what the module offers
+        Regex("""^\s*(j?)import\s+([A-Za-z0-9_.]*)(\.\{[^}]*)?$""").find(before)?.let { im ->
+            return importCompletion(uri, im.groupValues[2], im.groupValues[3].isNotEmpty(), java = im.groupValues[1].isNotEmpty())
         }
 
         // Check the file with a marker name at the cursor, like IntelliJ does: `user.na|` becomes `user.na<marker>`,
@@ -2110,15 +2110,15 @@ class LanguageServer(
         )
     }
 
-    /** `import java.ut|` or `import util.|`: what can come next; inside `{ }`, what the module or package offers. */
-    private fun importCompletion(uri: String, path: String, inBraces: Boolean): Any {
+    /** `jimport java.ut|` or `import util.|`: what can come next; inside `{ }`, what the module or package offers. */
+    private fun importCompletion(uri: String, path: String, inBraces: Boolean, java: Boolean): Any {
         val a = analyses[uri] ?: current(uri) ?: return emptyList<Any>()
         val items = LinkedHashMap<String, Map<String, Any?>>()
         fun add(label: String, kind: Int, detail: String) { items.putIfAbsent(label, mapOf("label" to label, "kind" to kind, "detail" to detail)) }
-        val zyn = importables(uri, a)
-        val javaNames = if (javaClasses) JavaClassIndex.all(a.loader?.classpath.orEmpty()) else emptySequence()
+        val zyn = if (java) emptyList() else importables(uri, a)
+        val javaNames = if (javaClasses && java) JavaClassIndex.all(a.loader?.classpath.orEmpty()) else emptySequence()
         if (inBraces) {
-            // import util.text.{|}: the module's declarations; import java.util.{|}: the package's classes
+            // import util.text.{|}: the module's declarations; jimport java.util.{|}: the package's classes
             zyn.filter { it.module == path && it.kind != ImportableDecl.Kind.VARIANT && it.kind != ImportableDecl.Kind.EXTENSION }.forEach { add(it.name, 3, it.module) }
             javaNames.filter { it.substringBeforeLast('.') == path }.forEach { add(it.substringAfterLast('.'), 7, path) }
             return items.values.toList()

@@ -63,12 +63,12 @@ class ModuleLoader(
     /** The files imported so far, by file name ("util/text.zyn"). */
     val loaded: Map<String, Module> get() = cache
 
-    /** Java classes, for `import java.util.UUID` when there's no java/util/UUID.zyn. */
+    /** Java classes, for `jimport java.util.UUID`. */
     private val javaClasses = lazy { JavaClasses(classpath) }
     val java by javaClasses
 
     /** If [name] is a Java class too new for the Java running Zyn, says so (instead of "can't find"). */
-    private fun tooNewMessage(name: String): String? {
+    fun tooNewMessage(name: String): String? {
         if (!javaClasses.isInitialized()) return null
         val needed = java.tooNew[name] ?: return null
         return "The Java class $name needs Java $needed, but Zyn is running on Java ${Runtime.version().feature()}. " +

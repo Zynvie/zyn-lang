@@ -156,7 +156,7 @@ Then `HelloPlugin` is `dev.emir.hello_zyn.HelloPlugin`. Single files outside a p
 Once a library is in `build.zyn`, its classes are imported like any [Java class](java-interop.md), and editors with Zyn's language server know them as you type:
 
 ```zyn ignore
-import com.google.gson.{Gson, JsonParser}
+jimport com.google.gson.{Gson, JsonParser}
 
 fn main() {
     let json = JsonParser.parseString("""\{"name": "Zyn", "tags": ["fun", "fast"]\}""").asJsonObject

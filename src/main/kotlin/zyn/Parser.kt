@@ -89,7 +89,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         val statements = mutableListOf<Stmt>()
         skipNewlines()
         while (!check(EOF)) {
-            if (check(IMPORT) && statements.any { it !is ImportStmt }) {
+            if ((check(IMPORT) || check(JIMPORT)) && statements.any { it !is ImportStmt }) {
                 problem("Imports must come at the top of the file", peek().pos)
             }
             val stmt = recovering { statement() }
@@ -119,7 +119,7 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
         match(LET) -> letStatement(mutable = false)
         match(VAR) -> letStatement(mutable = true)
         match(FN) -> function()
-        check(IMPORT) -> importStatement()
+        check(IMPORT) || check(JIMPORT) -> importStatement()
         check(TEST) -> testDeclaration()
         check(DATA) || check(ENUM) || check(CLASS) || check(INTERFACE) || (check(OPEN) && tokens[current + 1].type == CLASS) -> {
             val keyword = advance()
@@ -414,9 +414,11 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
 
     private fun importStatement(): Stmt {
         val keyword = advance()
+        val java = keyword.type == JIMPORT
         if (blockDepth > 0) problem("Imports must be at the top level of a file", keyword.pos)
-        val path = mutableListOf(consume(IDENTIFIER, "Expected a module name after 'import'").text)
+        val path = mutableListOf(consume(IDENTIFIER, if (java) "Expected a Java package after 'jimport'" else "Expected a module name after 'import'").text)
         var names: MutableList<Pair<String, Pos>>? = null
+        val aliases = LinkedHashMap<String, Pair<String, Pos>>()
         while (match(DOT)) {
             if (match(LBRACE)) {
                 names = mutableListOf()
@@ -424,14 +426,25 @@ class Parser(private val tokens: List<Token>, private val signatures: Boolean = 
                     if (check(RBRACE)) break
                     val name = consume(IDENTIFIER, "Expected a name to import")
                     names += name.text to name.pos
+                    alias(java)?.let { aliases[name.text] = it }
                 } while (match(COMMA))
                 consume(RBRACE, "Expected '}' after the imported names")
                 if (names.isEmpty()) throw syntaxError("Name at least one thing to import inside { }", keyword.pos)
                 break
             }
-            path += consume(IDENTIFIER, "Expected a module name after '.'").text
+            path += consume(IDENTIFIER, if (java) "Expected a package or class name after '.'" else "Expected a module name after '.'").text
         }
-        return ImportStmt(path, names, keyword.pos)
+        if (names == null) alias(java)?.let { aliases[path.last()] = it }
+        return ImportStmt(path, names, keyword.pos, java, aliases)
+    }
+
+    /** `as JList` after a Java class in a `jimport`: the name it's used by. */
+    private fun alias(java: Boolean): Pair<String, Pos>? {
+        if (!(check(IDENTIFIER) && peek().text == "as")) return null
+        val token = advance()
+        if (!java) throw syntaxError("Only Java classes can be renamed with 'as' (jimport java.util.List as JList)", token.pos)
+        val name = consume(IDENTIFIER, "Expected the name to use for the class after 'as'")
+        return name.text to name.pos
     }
 
     private fun testDeclaration(): Stmt {
