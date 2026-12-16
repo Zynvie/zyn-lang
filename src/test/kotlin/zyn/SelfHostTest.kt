@@ -5,6 +5,7 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -608,18 +609,50 @@ class SelfHostTest {
     }
 
     /** Runs the Zyn-written compiler in [dir], with its own ZYN_HOME: (exit code, stdout, stderr). */
-    private fun runCompilerIn(dir: File, vararg args: String): Triple<Int, String, String> {
+    private fun runCompilerIn(dir: File, vararg args: String, input: String = ""): Triple<Int, String, String> {
         val builder = ProcessBuilder(compiler.path, *args).directory(dir)
         builder.environment()["ZYN_HOME"] = File(work, "home").path
         builder.environment()["PWD"] = dir.path
         val process = builder.start()
-        process.outputStream.close()
+        process.outputStream.use { it.write(input.toByteArray(Charsets.UTF_8)) }
         val errText = StringBuilder()
         val errThread = Thread { errText.append(process.errorStream.bufferedReader(Charsets.UTF_8).readText()) }.also { it.start() }
         val outText = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
         errThread.join()
         if (!process.waitFor(300, TimeUnit.SECONDS)) fail("The compiler didn't finish: ${args.toList()}")
         return Triple(process.exitValue(), outText, errText.toString())
+    }
+
+    @Test
+    fun `zyn-compiler's REPL shows what zyn's does`() {
+        val dir = File(work, "repl").also { it.mkdirs() }
+        File(dir, "shapes.zyn").writeText("data Point(x: Int, y: Int)\nfn Point.sum(): Int = x + y\n")
+        val sessions = listOf(
+            listOf("1 + 2", "\"hi\".uppercase()", "[1, 2].map { it * 10 }", "'c'", "\"a\\nb\\\"\"", "1.5 * 2", "null", "mapOf(\"a\": 1)"),
+            listOf("let x = 5", "fn double(n: Int): Int = n * 2", "double(x)", "let x = \"now a string\"", "x"),
+            listOf("println(\"hello\")", "let y = 3", "if y > 2 { 1 } else { 2 }", "match y { 3 -> \"three\" _ -> \"other\" }"),
+            listOf("let n: Int = \"oops\"", "n", "let n = 4", "n + 1", "let bad = 1 / 0", "bad", "panic(\"no\")", "["),
+            listOf("fn add(a: Int, b: Int): Int {", "    return a + b", "}", "add(2,", "3)", "fn f(", "", "f"),
+            listOf("let x = 1", ":reset", "x", ":help", ":nope", ":quit", "never reached"),
+            listOf("data D(a: Int)", "D(1)", "enum E { A, B }", "E.B", "class C(let v: Int) {", "fn twice(): Int = v * 2", "}", "C(4).twice()"),
+        )
+        for (lines in sessions) {
+            val input = lines.iterator()
+            val out = StringBuilder()
+            val previous = currentDir
+            currentDir = dir
+            try {
+                Repl({ if (input.hasNext()) input.next() else null }, { out.append(it) }).run()
+            } finally {
+                currentDir = previous
+            }
+            assertEquals(Triple(0, out.toString(), ""), runCompilerIn(dir, "repl", input = lines.joinToString("\n") + "\n"), lines.toString())
+        }
+        // Unlike zyn's REPL, it can import the folder's files, and endless recursion stops with an error
+        val (code, out, _) = runCompilerIn(dir, "repl", input = "import shapes.{Point, sum}\nPoint(1, 2).sum()\nfn loop(n: Int): Int = loop(n + 1)\nloop(0)\n2\n")
+        assertEquals(0, code)
+        assertContains(out, "zyn> zyn> 3\nzyn> zyn> Runtime error: Stack overflow: more than 10000 nested calls")
+        assertContains(out, "zyn> 2\n")
     }
 
     @Test

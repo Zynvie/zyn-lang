@@ -1,0 +1,155 @@
+// The REPL (Read, Eval, Print, Loop): type Zyn code and see the result right away. A port of the Kotlin compiler's
+// Repl.kt:
+//
+//     zyn> let x = 5
+//     zyn> x * 2
+//     10
+//
+// Each entry is checked and run on top of the earlier ones, so names can be redefined. An entry continues on the
+// next line while it's unfinished (an open bracket, or a line ending with an operator)
+
+import syntax.ast.{Stmt}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import check.checker.{Checker}
+import check.modules.{ModuleLoader}
+import check.symbols.{Problem}
+import check.types.{norm, tUnit, tNothing}
+import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION}
+import report.{sources, formatError, catchingErrors, formatted}
+import interp.interpreter.{Interpreter}
+
+// The file name errors in entries show
+let REPL_FILE = "<repl>"
+
+let REPL_HELP = [
+    "Type Zyn code and press Enter. Unfinished code continues on the next line (press Enter on an empty line to stop).",
+    "  :help    Show this help",
+    "  :reset   Forget everything defined so far",
+    "  :quit    Leave (or press Ctrl+D)"
+].joinToString("\n")
+
+// A REPL session. Imports are found from the folder [root]
+class Repl(let root: String) {
+    var prelude: List<Stmt> = []
+    var checker = Checker(ModuleLoader(root))
+    var interpreter = Interpreter(checker.loader)
+
+    // Reads entries until the input ends or :quit
+    fn run() {
+        print("Zyn {ZYN_VERSION}. Type :help for help, :quit to leave.\n")
+        sources[PRELUDE_FILE] = PRELUDE
+        prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
+        reset()
+        while true {
+            print("zyn> ")
+            let line = readLine()
+            if line == null {
+                break
+            }
+            let command = line.trim()
+            if command == "" {
+                continue
+            }
+            if command == ":quit" || command == ":q" || command == ":exit" {
+                break
+            }
+            if command == ":help" || command == ":h" {
+                print(REPL_HELP + "\n")
+                continue
+            }
+            if command == ":reset" {
+                reset()
+                print("Everything was forgotten.\n")
+                continue
+            }
+            if command.startsWith(":") {
+                print("Unknown command {command}. Type :help to see the commands.\n")
+                continue
+            }
+            var source = line
+            while unfinished(source) {
+                print("...> ")
+                let next = readLine()
+                if next == null || next.trim() == "" {
+                    break
+                }
+                source = source + "\n" + next
+            }
+            evaluate(source)
+        }
+        print("\n")
+    }
+
+    // Forgets everything: a new checker and interpreter, with only the prelude
+    fn reset() {
+        checker = Checker(ModuleLoader(root))
+        interpreter = Interpreter(checker.loader)
+        checker.startSession(prelude)
+        interpreter.startSession(prelude)
+    }
+
+    // Checks, runs and shows one entry
+    fn evaluate(source: String) {
+        sources[REPL_FILE] = source
+        let program = match catchingErrors({ Parser(Lexer(source, REPL_FILE).tokenize()).parseProgram() }) {
+            Ok(p) -> p
+            Err(e) -> {
+                print(e.formatted() + "\n")
+                return
+            }
+        }
+        let before = checker.scope
+        let checked = match catchingErrors({ checker.checkEntry(program) }) {
+            Ok(c) -> c
+            Err(e) -> {
+                // A syntax error in an imported file
+                checker.scope = before
+                print(e.formatted() + "\n")
+                return
+            }
+        }
+        if checked.errors.isNotEmpty() {
+            print(checked.errors.take(5).map({ p -> formatError(p.kind, p.message, p.pos) }).joinToString("\n\n") + "\n")
+            return
+        }
+        match interpreter.runEntry(program) {
+            Ok(value) -> {
+                let type = checked.type
+                if type != null {
+                    let t = norm(type)
+                    if t != tUnit && t != tNothing {
+                        print(shown(value) + "\n")
+                    }
+                }
+            }
+            Err(e) -> {
+                checker.forgetEntry()
+                print(e.formatted() + "\n")
+            }
+        }
+    }
+
+    // Strings and chars are shown with quotes, so "5" and 5 look different
+    fn shown(value: Any?): String {
+        if value is String {
+            return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+        }
+        if value is Char {
+            return "'{value}'"
+        }
+        return interpreter.stringify(value)
+    }
+}
+
+// True if the code stops in the middle: an open bracket or string, or a line ending with an operator
+fn unfinished(source: String): Bool {
+    match catchingErrors({ Parser(Lexer(source, REPL_FILE).tokenize()).parseProgram() }) {
+        Ok(_) -> return false
+        Err(e) -> {
+            let atEnd = e.pos.line >= source.lines().size
+            return e.message.contains("never closed") || e.message.contains("Unterminated") ||
+                (atEnd && (e.message.contains("end of file") || e.message.contains("end of line")))
+        }
+    }
+}

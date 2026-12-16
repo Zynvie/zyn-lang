@@ -110,6 +110,9 @@ fn varOf(s: Sym?): VarInfo? = match s {
     _ -> null
 }
 
+// What checking a REPL entry found: its errors, and the type of the value to show (null to show none)
+data EntryCheck(errors: List<Problem>, type: Type?)
+
 class Checker(let loader: ModuleLoader) {
     var errors = mutableListOf<Problem>()
 
@@ -444,6 +447,57 @@ class Checker(let loader: ModuleLoader) {
                 }
             }
             _ -> {}
+        }
+    }
+
+    // ---- REPL sessions: each entry is checked in a new scope on top of the previous ones ----
+
+    fn startSession(prelude: List<Stmt>) {
+        supertypeFinders.clear()
+        supertypeFinders.add({ t -> supertypesOf(t) })
+        loadBuiltins()
+        preludeScope = Scope(builtins)
+        scope = preludeScope
+        currentFile = PRELUDE_FILE
+        checkStatements(prelude, null, false)
+        currentFile = ""
+        let sessionScope = Scope(preludeScope)
+        sessionScope.fileLevel = true
+        scope = sessionScope
+    }
+
+    // Checks one REPL entry. Gives its errors (the entry is then forgotten) and the type of its last expression, so
+    // the REPL can show the value
+    fn checkEntry(statements: List<Stmt>): EntryCheck {
+        errors = mutableListOf()
+        warnings.clear()
+        let previous = scope
+        let entry = Scope(previous)
+        entry.fileLevel = true
+        scope = entry
+        let showValue = if statements.isEmpty() { false } else {
+            match statements.last() {
+                ExprStmt(e, _, _) -> match e {
+                    IfExpr(_, _, _, _, _) -> false
+                    MatchExpr(_, _, _, _) -> false
+                    _ -> true
+                }
+                _ -> false
+            }
+        }
+        let type = checkStatements(statements, null, showValue)
+        if errors.isNotEmpty() {
+            scope = previous
+            return EntryCheck(errors.sortedBy({ e -> e.pos.col }).sortedBy({ e -> e.pos.line }), null)
+        }
+        return EntryCheck([], if showValue { type } else { null })
+    }
+
+    // Forgets the last entry, e.g. because it failed while running
+    fn forgetEntry() {
+        let parent = scope.parent
+        if parent != null {
+            scope = parent
         }
     }
 
