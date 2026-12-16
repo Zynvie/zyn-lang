@@ -148,7 +148,8 @@ compiler/build/zyn-compiler run tests/run.zyn --native
 
 New tests of how programs behave go there. So do tests of the commands: a `.command` file gives the command to
 run (like `repl`, or `lsp` with a `.messages` file of what the editor sends), and a `.sh` script can run several,
-like making a project and running it. `tests/run.zyn` explains the files a case can have.
+like making a project and running it. `tests/run.zyn` explains the files a case can have. It also checks that
+formatting any Zyn file in the repository, or any example in the docs, keeps its tokens and is done in one go.
 
 ## Project layout
 
