@@ -1,0 +1,459 @@
+// `zyn fmt`: Zyn's one code style. This is the Kotlin compiler's Formatter.kt (which describes the style), and it
+// must format every file exactly as that one does.
+//
+// It works on the program's tokens and the gaps between them (where comments are), and changes only spacing.
+// Text is handled as lists of chars, so that positions mean the same in every runtime.
+
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import syntax.token.{Token, TokenType, keywords}
+
+let INDENT = "    "
+
+// An open bracket: its kind, the indentation of the line it's on, that line's number, and if it's the `{` of
+// `import a.{B, C}`, which has no spaces inside
+data Open(type: TokenType, indent: Int, line: Int, tight: Bool)
+
+// A comment in a gap between tokens: its text, how many line breaks come before it in the gap, and the spaces
+// between it and what came before
+data Comment(text: String, newLinesBefore: Int, spaceBefore: String)
+
+// Formats [source]. A syntax error ends it (as the parser's do): call it inside catchingSyntaxErrors
+fn format(source: String, file: String): String {
+    let tokens = Lexer(source, file).tokenize()
+    Parser(tokens).parseProgram()
+    // The code tokens, as indexes into tokens
+    let code = mutableListOf<Int>()
+    for i in 0..<tokens.size {
+        if tokens[i].type != NEWLINE && tokens[i].type != EOF {
+            code.add(i)
+        }
+    }
+    let chars = source.toList()
+    if code.isEmpty() {
+        return formatGapOnly(chars)
+    }
+
+    // Where each line starts in chars, to turn token positions (whose columns count UTF-16 units) into offsets
+    let lineStarts = mutableListOf<Int>()
+    lineStarts.add(0)
+    for i in 0..<chars.size {
+        if chars[i] == '\n' {
+            lineStarts.add(i + 1)
+        }
+    }
+    let generics = genericBrackets(tokens, code)
+
+    let out = StringBuilder()
+    let opened = mutableListOf<Open>()
+    var lineIndent = 0
+    var prevIndex = -1
+    var prevEnd = 0
+    var classHeader = false // in `class A(...) : B`, the colon has a space before it
+
+    for i in 0..<code.size {
+        let t = tokens[code[i]]
+        let start = offsetOf(t, lineStarts, chars)
+        let gap = slice(chars, prevEnd, start)
+        if prevIndex < 0 {
+            // Comments before the first token, then the token
+            writeLeadingGap(out, gap, 0)
+        } else {
+            let p = tokens[prevIndex]
+            let inner = if opened.isEmpty() { null } else { opened.last() }
+            if !gap.contains('\n') {
+                // Same line: a block comment between them, if any, then the space this pair of tokens gets
+                let comments = commentsIn(gap)
+                if comments.isNotEmpty() {
+                    for c in comments {
+                        out.append(" ")
+                        out.append(c.text)
+                    }
+                    out.append(" ")
+                } else if t.type == ARROW && gap.size > 1 && isBlank(gap) {
+                    out.append(text(gap)) // match arms whose `->` are lined up stay lined up
+                } else if (p.type == LBRACE || t.type == RBRACE) && inner != null && inner.tight {
+                    // import a.{B, C}
+                } else if spaced(p, t, if i >= 2 { tokens[code[i - 2]] } else { null }, generics.contains(i - 1), generics.contains(i), classHeader) {
+                    out.append(" ")
+                }
+            } else {
+                let closing = t.type == RBRACE || t.type == RPAREN || t.type == RBRACKET
+                var indent = if inner == null { 0 } else if closing { inner.indent } else { inner.indent + 1 }
+                // A line that continues the one before: after an operator, or starting with `.`, `|>`, ...
+                // (the lexer put no NEWLINE between them). Not after a comma, nor after a lambda's `{ x ->`.
+                let joined = tokens[prevIndex + 1].type != NEWLINE
+                let lambdaArrow = p.type == ARROW && inner != null && inner.type == LBRACE && inner.line == p.pos.line
+                let continues = joined && !closing && p.type != COMMA && !lambdaArrow && (isBinary(p.type) || startsContinuation(t))
+                if continues {
+                    indent += 1
+                }
+                writeGap(out, gap, if closing { indent + 1 } else { indent }, p, t) // comments before `}` belong inside
+                out.append(INDENT.repeat(indent))
+                lineIndent = indent
+            }
+        }
+        out.append(t.text)
+
+        let tokenChars = t.text.toList()
+        if t.type == LBRACE || t.type == LPAREN || t.type == LBRACKET {
+            // Several brackets opened on one line indent their contents once: each remembers the line's indentation
+            let newLines = tokenChars.count({ c -> c == '\n' })
+            opened.add(Open(t.type, lineIndent, t.pos.line + newLines, t.type == LBRACE && prevIndex >= 0 && tokens[prevIndex].type == DOT))
+        } else if t.type == RBRACE || t.type == RPAREN || t.type == RBRACKET {
+            if opened.isNotEmpty() {
+                opened.removeAt(opened.size - 1)
+            }
+        }
+        if t.type == CLASS || t.type == INTERFACE {
+            classHeader = true
+        }
+        if t.type == LBRACE || tokens[code[i] + 1].type == NEWLINE {
+            classHeader = false
+        }
+        prevIndex = code[i]
+        prevEnd = start + tokenChars.size
+    }
+    // Comments after the last token
+    let tail = slice(chars, prevEnd, chars.size)
+    if commentsIn(tail).isNotEmpty() {
+        writeGap(out, tail, 0, tokens[prevIndex], null)
+    }
+    return trimEnd(out.toString()) + "\n"
+}
+
+// Where [t] starts in [chars]: its column counts UTF-16 units
+fn offsetOf(t: Token, lineStarts: List<Int>, chars: List<Char>): Int {
+    var at = lineStarts[t.pos.line - 1]
+    var units = 0
+    while units < t.pos.col - 1 {
+        units += if chars[at].code > 65535 { 2 } else { 1 }
+        at += 1
+    }
+    return at
+}
+
+fn slice(chars: List<Char>, from: Int, to: Int): List<Char> {
+    let out = mutableListOf<Char>()
+    for i in from..<to {
+        out.add(chars[i])
+    }
+    return out
+}
+
+fn text(chars: List<Char>): String {
+    let sb = StringBuilder()
+    for c in chars {
+        sb.append(c)
+    }
+    return sb.toString()
+}
+
+fn isBlank(chars: List<Char>): Bool = chars.all({ c -> c.isWhitespace() })
+
+fn trimEnd(s: String): String {
+    let chars = s.toList()
+    var end = chars.size
+    while end > 0 && chars[end - 1].isWhitespace() {
+        end -= 1
+    }
+    return text(slice(chars, 0, end))
+}
+
+// True if [chars] has [prefix] at [at]
+fn hasAt(chars: List<Char>, at: Int, prefix: String): Bool {
+    let p = prefix.toList()
+    if at + p.size > chars.size {
+        return false
+    }
+    for k in 0..<p.size {
+        if chars[at + k] != p[k] {
+            return false
+        }
+    }
+    return true
+}
+
+// Where the line break after [at] is, or the end
+fn lineEnd(chars: List<Char>, at: Int): Int {
+    var i = at
+    while i < chars.size && chars[i] != '\n' {
+        i += 1
+    }
+    return i
+}
+
+// Where the block comment starting at [at] ends (they nest)
+fn blockEnd(chars: List<Char>, at: Int): Int {
+    var depth = 0
+    var j = at
+    while j < chars.size {
+        if hasAt(chars, j, "/*") {
+            depth += 1
+            j += 2
+        } else if hasAt(chars, j, "*/") {
+            depth -= 1
+            j += 2
+            if depth == 0 {
+                break
+            }
+        } else {
+            j += 1
+        }
+    }
+    return j
+}
+
+fn commentsIn(gap: List<Char>): List<Comment> {
+    let out = mutableListOf<Comment>()
+    var i = 0
+    var newLines = 0
+    var spaceStart = 0
+    while i < gap.size {
+        if gap[i] == '\n' {
+            newLines += 1
+            i += 1
+            spaceStart = i
+        } else if hasAt(gap, i, "//") {
+            let end = lineEnd(gap, i)
+            out.add(Comment(trimEnd(text(slice(gap, i, end))), newLines, text(slice(gap, spaceStart, i))))
+            newLines = 0
+            i = end
+            spaceStart = i
+        } else if hasAt(gap, i, "/*") {
+            let end = blockEnd(gap, i)
+            out.add(Comment(text(slice(gap, i, end)), newLines, text(slice(gap, spaceStart, i))))
+            newLines = 0
+            i = end
+            spaceStart = i
+        } else {
+            i += 1
+        }
+    }
+    return out
+}
+
+// Writes a gap with a line break: comments on the previous token's line stay there (with their distance),
+// comments on lines of their own get the [indent] of the next line, and blank lines shrink to two (none after
+// `{` or before `}`)
+fn writeGap(out: StringBuilder, gap: List<Char>, indent: Int, prev: Token, next: Token?) {
+    let comments = commentsIn(gap)
+    let afterOpen = prev.type == LBRACE || prev.type == LPAREN || prev.type == LBRACKET
+    let beforeClose = next != null && (next.type == RBRACE || next.type == RPAREN || next.type == RBRACKET)
+    var first = true
+    for c in comments {
+        if first && c.newLinesBefore == 0 {
+            // A comment at the end of the previous token's line
+            out.append(if c.spaceBefore.isEmpty() { " " } else { c.spaceBefore })
+            out.append(c.text)
+        } else {
+            out.append(breaks(if first && afterOpen { 1 } else { c.newLinesBefore }))
+            out.append(INDENT.repeat(indent))
+            out.append(c.text)
+        }
+        first = false
+    }
+    if next == null {
+        return
+    }
+    out.append(breaks(if beforeClose || comments.isEmpty() && afterOpen { 1 } else { newLinesAfterLastComment(gap) }))
+}
+
+fn newLinesAfterLastComment(gap: List<Char>): Int {
+    var end = 0
+    var i = 0
+    while i < gap.size {
+        if hasAt(gap, i, "//") {
+            i = lineEnd(gap, i)
+            end = i
+        } else if hasAt(gap, i, "/*") {
+            i = blockEnd(gap, i)
+            end = i
+        } else {
+            i += 1
+        }
+    }
+    return slice(gap, end, gap.size).count({ c -> c == '\n' })
+}
+
+// The comments at the very start of a file, each on its own line, blank lines kept (two at most)
+fn writeLeadingGap(out: StringBuilder, gap: List<Char>, indent: Int) {
+    let comments = commentsIn(gap)
+    for i in 0..<comments.size {
+        if i > 0 {
+            out.append(breaks(comments[i].newLinesBefore))
+        }
+        out.append(INDENT.repeat(indent))
+        out.append(comments[i].text)
+    }
+    if comments.isNotEmpty() {
+        out.append(breaks(newLinesAfterLastComment(gap)))
+    }
+}
+
+// [n] line breaks, at most 3 (two blank lines), at least 1
+fn breaks(n: Int): String = "\n".repeat(minOf(maxOf(n, 1), 3))
+
+// A file with no code: just its comments
+fn formatGapOnly(chars: List<Char>): String {
+    let out = StringBuilder()
+    writeLeadingGap(out, chars, 0)
+    let s = trimEnd(out.toString())
+    return if s.isEmpty() { "" } else { s + "\n" }
+}
+
+// A line starting with one of these continues the line before
+fn startsContinuation(t: Token): Bool = t.type == DOT || t.type == QUESTION_DOT || t.type == PIPE ||
+    t.type == QUESTION_QUESTION || t.type == AND_AND || t.type == OR_OR
+
+fn isBinary(type: TokenType): Bool = match type {
+    PLUS -> true
+    MINUS -> true
+    STAR -> true
+    SLASH -> true
+    PERCENT -> true
+    EQ -> true
+    PLUS_EQ -> true
+    MINUS_EQ -> true
+    STAR_EQ -> true
+    SLASH_EQ -> true
+    PERCENT_EQ -> true
+    EQ_EQ -> true
+    BANG_EQ -> true
+    LT -> true
+    LT_EQ -> true
+    GT -> true
+    GT_EQ -> true
+    AND_AND -> true
+    OR_OR -> true
+    PIPE -> true
+    QUESTION_QUESTION -> true
+    ARROW -> true
+    _ -> false
+}
+
+let keywordTypes = keywords.values
+
+// Things after which `-` or `!` or `[` start something new (a unary minus, a list), not an operation
+fn startsOperand(prev: Token): Bool {
+    let type = prev.type
+    if isBinary(type) || [LPAREN, LBRACKET, LBRACE, COMMA, COLON, DOT_DOT, DOT_DOT_LT, BANG].contains(type) {
+        return true
+    }
+    return keywordTypes.contains(type) && ![TRUE, FALSE, NULL, THIS, SUPER].contains(type)
+}
+
+// The positions (in code) of `<` and `>` that are type arguments, like List<Int> or mutableListOf<String>()
+fn genericBrackets(tokens: List<Token>, code: List<Int>): MutableMap<Int, Bool> {
+    let out = mutableMapOf<Int, Bool>()
+    for i in 0..<code.size {
+        if tokens[code[i]].type != LT || i == 0 || tokens[code[i - 1]].type != IDENTIFIER {
+            continue
+        }
+        var depth = 0
+        var j = i
+        let found = mutableListOf<Int>()
+        while j < code.size {
+            let t = tokens[code[j]]
+            var stop = false
+            match t.type {
+                LT -> {
+                    depth += 1
+                    found.add(j)
+                }
+                GT -> {
+                    depth -= 1
+                    found.add(j)
+                    if depth == 0 {
+                        stop = true
+                    }
+                }
+                IDENTIFIER -> {}
+                COMMA -> {}
+                QUESTION -> {}
+                DOT -> {}
+                LPAREN -> {}
+                RPAREN -> {}
+                ARROW -> {}
+                _ -> {
+                    found.clear()
+                    stop = true
+                }
+            }
+            if stop {
+                break
+            }
+            if t.pos.line != tokens[code[i]].pos.line {
+                found.clear()
+                break
+            }
+            j += 1
+        }
+        if depth == 0 && found.isNotEmpty() {
+            for k in found {
+                out[k] = true
+            }
+        }
+    }
+    return out
+}
+
+// True if there's a space between [a] and [b] (on one line). [beforeA] is the token before [a]; [aGeneric] and
+// [bGeneric] say if they're the < > of type arguments
+fn spaced(a: Token, b: Token, beforeA: Token?, aGeneric: Bool, bGeneric: Bool, classHeader: Bool): Bool {
+    let ai = a.type
+    let bi = b.type
+    // Type arguments: List<Int>, mutableListOf<String>(), fn first<T>(...)
+    if bGeneric {
+        return false
+    }
+    if aGeneric {
+        return ai == GT && ![LPAREN, RPAREN, COMMA, DOT, QUESTION, GT, RBRACKET, QUESTION_DOT, LT].contains(bi)
+    }
+    if ai == AT {
+        return false // @Annotation
+    }
+    if bi == COMMA || bi == RPAREN || bi == RBRACKET {
+        return false
+    }
+    if ai == LPAREN || ai == LBRACKET {
+        return false
+    }
+    if bi == DOT || bi == QUESTION_DOT || ai == DOT || ai == QUESTION_DOT {
+        return false
+    }
+    if ai == DOT_DOT || ai == DOT_DOT_LT || bi == DOT_DOT || bi == DOT_DOT_LT {
+        return false
+    }
+    if bi == QUESTION {
+        return false // String?
+    }
+    if bi == COLON {
+        return ai == RPAREN && classHeader || ai == IDENTIFIER && classHeader && beforeA != null && (beforeA.type == CLASS || beforeA.type == INTERFACE)
+    }
+    if ai == COLON {
+        return bi != RBRACKET // [:]
+    }
+    if ai == LBRACE {
+        return true // { x -> ... }
+    }
+    if bi == RBRACE {
+        return true
+    }
+    if bi == LPAREN {
+        return ![IDENTIFIER, RPAREN, RBRACKET, THIS, SUPER, GT, QUESTION].contains(ai)
+    }
+    if bi == LBRACKET {
+        return ![IDENTIFIER, RPAREN, RBRACKET, STRING, THIS].contains(ai)
+    }
+    if (ai == MINUS || ai == BANG) && (beforeA == null || startsOperand(beforeA)) {
+        return false // -x, !done
+    }
+    if ai == BANG {
+        return false
+    }
+    if ai == QUESTION {
+        return ![RPAREN, COMMA, RBRACKET, GT].contains(bi)
+    }
+    return true
+}
