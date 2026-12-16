@@ -78,7 +78,7 @@ compiler/bootstrap/build.sh
 
 That builds `compiler/build/zyn-compiler` from it, then checks that the new compiler compiles its source to the
 same C again. `SelfHostTest` writes the file again when the source changes (and fails once, so it gets committed);
-`build.sh --update` does the same without Java. The Tests workflow builds from it on Linux and macOS.
+`build.sh --update` does the same without Java. The Tests workflow builds from it on Linux.
 
 ## Notes
 
