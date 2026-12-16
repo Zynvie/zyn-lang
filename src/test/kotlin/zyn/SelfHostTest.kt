@@ -432,6 +432,62 @@ class SelfHostTest {
         assertTrue("Native programs can't use Java classes" in java.third, java.third)
     }
 
+    /** What `zyn fmt` makes of a file: (exit code, formatted text, error output) as `zyn-compiler format` shows it. */
+    private fun expectedFormat(source: String, path: String): Triple<Int, String, String> = try {
+        Triple(0, Formatter.format(source, path), "")
+    } catch (e: ZynError) {
+        Triple(65, "", formatError(e, source, path) + "\n")
+    }
+
+    @Test
+    fun `the same formatting for every Zyn file`() {
+        compare("format", corpus, ::expectedFormat)
+    }
+
+    @Test
+    fun `the same formatting for the programs in the tests`() {
+        // Squeezed onto one line and spread out, so there's something to format
+        val squeezed = testPrograms.map { (name, source) -> name to source.lines().joinToString("\n") { "  " + it.trim() } }
+        compare("format", testPrograms + squeezed.map { (name, source) -> name.replace(".zyn", "-squeezed.zyn") to source }, ::expectedFormat)
+    }
+
+    @Test
+    fun `the same formatting for tricky cases`() {
+        val cases = listOf(
+            "",
+            "// only a comment\n\n\n\n/* and a block */",
+            "fn main() {   // a comment\n  let x = \"🎉🎉\" /* in */   +   \"a\"\n\n\n\n  println(x)   }",
+            "import a.{ B,C }\nclass A(x: Int) : B {\n}\nlet m = match 1 {\n    1    -> 2\n    _    -> 3\n}",
+            "let x = listOf<Int>( 1,2 )\n    .map { it*2 }\n    .filter { it>1 }\nlet y = -x[0] + !true\nlet z = a ?: b",
+            "fn f(\n    a: Int,\n    b: Int\n): Int {\n    return a +\n    b\n}",
+            "let x = 1 +",
+        )
+        compare("format", cases.mapIndexed { i, s -> "fmt-${i + 1}.zyn" to s }, ::expectedFormat)
+    }
+
+    @Test
+    fun `zyn-compiler fmt formats files and folders as zyn fmt does`() {
+        assumeTrue(hasZig(), "Zig is not installed")
+        val dir = File(work, "fmt").also { it.mkdirs() }
+        val ugly = "fn main(){\nprintln( 1+2 )\n}\n"
+        File(dir, "a.zyn").writeText(ugly)
+        File(dir, "sub").mkdirs()
+        File(dir, "sub/b.zyn").writeText(ugly)
+        File(dir, "sub/ok.zyn").writeText(Formatter.format(ugly))
+        File(dir, ".hidden").mkdirs()
+        File(dir, ".hidden/c.zyn").writeText(ugly)
+        File(dir, "broken.zyn").writeText("fn main() {\n")
+
+        val check = runCompilerIn(dir, "fmt", "--check")
+        assertEquals(Triple(1, "a.zyn\nsub/b.zyn\n", "broken.zyn: not formatted, it has a syntax error (line 1): This '{' is never closed\n2 files not formatted. Run: zyn fmt\n"), check)
+        assertEquals(Triple(65, "Formatted a.zyn\nFormatted sub/b.zyn\n", check.third.lines().first() + "\n"), runCompilerIn(dir, "fmt"))
+        assertEquals(Formatter.format(ugly), File(dir, "sub/b.zyn").readText())
+        assertEquals(ugly, File(dir, ".hidden/c.zyn").readText())
+        assertEquals(Triple(0, "", ""), runCompilerIn(dir, "fmt", "--check", "sub", "a.zyn"))
+        assertEquals(66, runCompilerIn(dir, "fmt", "nope.zyn").first)
+        assertEquals(64, runCompilerIn(dir, "fmt", "--fix").first)
+    }
+
     /** Runs the Zyn-written compiler in [dir], with its own ZYN_HOME: (exit code, stdout, stderr). */
     private fun runCompilerIn(dir: File, vararg args: String): Triple<Int, String, String> {
         val builder = ProcessBuilder(compiler.path, *args).directory(dir)

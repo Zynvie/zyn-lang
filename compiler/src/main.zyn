@@ -14,7 +14,7 @@
 
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import report.{sources, formatError}
+import report.{sources, formatError, catchingSyntaxErrors, SyntaxError, formatted}
 import debug.{dumpTokens, dumpTree}
 import check.checker.{Checker}
 import check.modules.{ModuleLoader}
@@ -22,12 +22,24 @@ import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION}
 import check.symbols.{Problem}
 import syntax.ast.{Stmt}
 import gen.native.{NativeCompiler, programFiles}
+import format.{format}
 import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
 
 fn main(args: List<String>) {
     if args.isEmpty() {
         usage()
     }
+    // A syntax error stops everything (except fmt, which goes on with the other files)
+    match catchingSyntaxErrors({ command(args) }) {
+        Ok(_) -> {}
+        Err(error) -> {
+            eprintln(error.formatted())
+            exit(65)
+        }
+    }
+}
+
+fn command(args: List<String>) {
     match args[0] {
         "build" -> build(args.drop(1))
         "run" -> {
@@ -42,6 +54,7 @@ fn main(args: List<String>) {
             }
             run(args[1], [], true)
         }
+        "fmt" -> formatFiles(args.drop(1))
         "--version" -> println("zyn-compiler {ZYN_VERSION}")
         _ -> {
             if args.size != 2 {
@@ -56,6 +69,7 @@ fn main(args: List<String>) {
                 }
                 "c" -> print(compileToC(file, false))
                 "c-test" -> print(compileToC(file, true))
+                "format" -> print(format(read(file), file))
                 _ -> usage()
             }
         }
@@ -66,13 +80,93 @@ fn usage(): Nothing {
     eprintln("Usage: zyn-compiler build FILE [-o OUT] [--target SYSTEM]")
     eprintln("       zyn-compiler run FILE [ARGS...]")
     eprintln("       zyn-compiler test FILE")
-    eprintln("       zyn-compiler check|c|c-test|tokens|ast FILE")
+    eprintln("       zyn-compiler fmt [--check] [FILES OR FOLDERS...]")
+    eprintln("       zyn-compiler check|c|c-test|format|tokens|ast FILE")
     exit(64)
 }
 
 fn usageError(message: String): Nothing {
     eprintln("Error: {message}")
     usage()
+}
+
+// zyn-compiler fmt: formats files (or all the .zyn files in folders; without any, the current folder), like zyn fmt.
+// With --check, only lists the files that aren't formatted.
+fn formatFiles(args: List<String>) {
+    let check = args.contains("--check")
+    let targets = args.filter({ a -> a != "--check" })
+    if targets.any({ a -> a.startsWith("-") }) {
+        eprintln("Usage: zyn-compiler fmt [--check] [files or folders...]")
+        exit(64)
+    }
+    let files = mutableListOf<String>()
+    if targets.isEmpty() {
+        files.addAll(zynFilesIn(".").map({ f -> f.substring(2) }))
+    }
+    for t in targets {
+        if isDirectory(t) {
+            files.addAll(zynFilesIn(t))
+        } else if fileExists(t) {
+            files.add(t)
+        } else {
+            eprintln("Error: not found: {t}")
+            exit(66)
+        }
+    }
+    var changed = 0
+    var broken = 0
+    for file in files.distinct() {
+        let text = read(file)
+        match catchingSyntaxErrors({ format(text, file) }) {
+            Err(error) -> {
+                eprintln("{file}: not formatted, it has a syntax error (line {error.pos.line}): {error.message}")
+                broken += 1
+            }
+            Ok(formatted) -> {
+                if formatted != text {
+                    changed += 1
+                    if check {
+                        println(file)
+                    } else {
+                        match writeFile(file, formatted) {
+                            Ok(_) -> println("Formatted {file}")
+                            Err(message) -> {
+                                eprintln("Error: {message}")
+                                exit(73)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if check && changed > 0 {
+        eprintln("{changed} file{if changed == 1 { "" } else { "s" }} not formatted. Run: zyn fmt")
+        exit(1)
+    }
+    if broken > 0 {
+        exit(65)
+    }
+}
+
+// The .zyn files in [dir] and below, sorted, leaving out build output and hidden folders
+fn zynFilesIn(dir: String): List<String> {
+    let out = mutableListOf<String>()
+    addZynFiles(dir, out)
+    return out.sortedBy({ f -> f })
+}
+
+fn addZynFiles(dir: String, out: MutableList<String>) {
+    for name in listFiles(dir).getOrElse([]) {
+        let path = "{dir}/{name}"
+        if isDirectory(path) {
+            if !name.startsWith(".") && name != "build" && name != "node_modules" {
+                addZynFiles(path, out)
+            }
+        } else if name.endsWith(".zyn") {
+            out.add(path)
+        }
+    }
 }
 
 // zyn-compiler build: the executable goes next to the file (or to -o), named like it without .zyn

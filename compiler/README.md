@@ -16,6 +16,7 @@ Kotlin compiler's tests (many of them with mistakes on purpose) and a set of tri
 | C generation | done | `zyn-compiler c FILE`, or `c-test FILE` for a program that runs its tests |
 | Compiling itself | done | stage 2 and stage 3 give the same C |
 | Building and running | done | `zyn-compiler build FILE [-o OUT] [--target SYSTEM]`, `run FILE [ARGS...]`, `test FILE` |
+| Formatting | done | `zyn-compiler fmt [--check] [FILES OR FOLDERS...]`, or `format FILE` to print one file formatted |
 
 Build and try it:
 
@@ -43,6 +44,7 @@ build/zyn-compiler build app.zyn                    # builds the executable app
 build/zyn-compiler build app.zyn --target windows   # app.exe, for Windows (also linux, macos, linux-arm, macos-arm)
 build/zyn-compiler run app.zyn some arguments       # builds it (unless it hasn't changed) and runs it
 build/zyn-compiler test app.zyn                     # runs the file's tests
+build/zyn-compiler fmt                              # formats the .zyn files here and below, like zyn fmt
 ```
 
 The C runtime comes inside it (`src/gen/runtime.zyn`, which `SelfHostTest` writes from
