@@ -382,6 +382,11 @@ the same C as the Kotlin compiler for every Zyn file in the repository, every do
 tests. It also bootstraps it: the C it makes for itself (stage 2) must be what the Kotlin compiler makes, and the
 compiler built from that C must make the same C again (stage 3).
 
+`compiler/bootstrap/zyn-compiler.c` is that C, committed, so the compiler can be built with only Zig
+(`compiler/bootstrap/build.sh`, which also checks stage 3); `SelfHostTest` keeps it up to date. With the C runtime
+inside it (`gen/runtime.zyn`), it also builds, runs and tests programs itself (`zyn-compiler build|run|test FILE`),
+the first part of a `zyn` that needs no Java.
+
 ### Testing the compilers
 
 Every test that runs a program (in `src/test/kotlin`) runs it with the interpreter, the JVM compiler and
