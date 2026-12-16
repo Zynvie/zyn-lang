@@ -122,7 +122,13 @@ class Lexer(
             else -> when {
                 c.isDigit() -> number()
                 c.isLetter() || c == '_' -> identifier()
-                else -> throw syntaxError("Unexpected character '$c'", startPos)
+                else -> {
+                    // A character past 65535 is two JVM chars: name it whole, and skip both
+                    if (c.isHighSurrogate() && !atEnd() && peek().isLowSurrogate()) {
+                        throw syntaxError("Unexpected character '$c${advance()}'", startPos)
+                    }
+                    throw syntaxError("Unexpected character '$c'", startPos)
+                }
             }
         }
     }

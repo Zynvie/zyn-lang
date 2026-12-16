@@ -12,6 +12,7 @@
 //     zyn-compiler ast FILE              prints the file's syntax tree
 //     zyn-compiler project [FOLDER]      prints the project build.zyn describes
 //     zyn-compiler json FILE             reads a JSON file and writes it again, without spaces
+//     zyn-compiler tolerant FILE         parses a file as editors do: its tree, and every syntax error
 //
 // (tokens, ast, check, project and json are for comparing with the Kotlin compiler.)
 
@@ -76,6 +77,16 @@ fn command(args: List<String>) {
                 "c" -> print(compileToC(target, false) ?? exit(65))
                 "c-test" -> print(compileToC(target, true) ?? exit(65))
                 "format" -> print(format(read(file, file), file))
+                "tolerant" -> {
+                    // As an editor parses: the tree of what could be read, then every syntax error
+                    let lexer = Lexer(read(file, file), file, 1, 1, true)
+                    let parser = Parser(lexer.tokenize(), false, true)
+                    print(dumpTree(parser.parseProgram()))
+                    println("errors:")
+                    for e in lexer.errors + parser.errors {
+                        println("{e.pos.line}:{e.pos.col} {e.kind}: {e.message}")
+                    }
+                }
                 "json" -> {
                     match parseJson(read(file, file)) {
                         Ok(value) -> println(value.write())
@@ -96,7 +107,7 @@ fn usage(): Nothing {
     eprintln("       zyn-compiler run [FILE] [ARGS...]")
     eprintln("       zyn-compiler test [FILE]")
     eprintln("       zyn-compiler fmt [--check] [FILES OR FOLDERS...]")
-    eprintln("       zyn-compiler check|c|c-test|format|tokens|ast|json FILE")
+    eprintln("       zyn-compiler check|c|c-test|format|tokens|ast|tolerant|json FILE")
     eprintln("       zyn-compiler project [FOLDER]")
     eprintln("(In a project, a folder with a build.zyn, FILE can be left out.)")
     exit(64)

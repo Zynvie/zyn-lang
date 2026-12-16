@@ -142,6 +142,15 @@ class SelfHostTest {
         Triple(65, "", formatError(e, source, path) + "\n")
     }
 
+    /** What this compiler's tolerant parser gives for a file, as `zyn-compiler tolerant` prints it. */
+    private fun expectedTolerant(source: String, path: String): Triple<Int, String, String> {
+        val lexer = Lexer(source, file = path, tolerant = true)
+        val parser = Parser(lexer.tokenize(), tolerant = true)
+        val tree = TreeDump().program(parser.parseProgram())
+        val errors = (lexer.errors + parser.errors).joinToString("") { "${it.pos!!.line}:${it.pos!!.col} ${it.kind}: ${it.message}\n" }
+        return Triple(0, tree + "errors:\n" + errors, "")
+    }
+
     /** Writes each (name, source) to a file and compares what both compilers make of it with [command]. */
     private fun compare(command: String, cases: List<Pair<String, String>>, expected: (String, String) -> Triple<Int, String, String>?) {
         assumeTrue(hasZig(), "Zig is not installed")
@@ -158,6 +167,30 @@ class SelfHostTest {
             }
         }
         if (failures.isNotEmpty()) fail("${failures.size} of ${cases.size} files differ:\n\n" + failures.take(10).joinToString("\n\n"))
+    }
+
+    @Test
+    fun `the same trees and syntax errors as editors parse, for finished and unfinished code`() {
+        // Every test program, and the same cut off in the middle: at half its lines, and partway into a line
+        val cut = testPrograms.flatMap { (name, source) ->
+            val lines = source.lines()
+            listOf(
+                name.replace(".zyn", "-half.zyn") to lines.take(lines.size / 2).joinToString("\n"),
+                name.replace(".zyn", "-cut.zyn") to source.take(source.length * 2 / 3),
+                name.replace(".zyn", "-gap.zyn") to lines.filterIndexed { i, _ -> i % 7 != 3 }.joinToString("\n"),
+            )
+        }
+        val broken = listOf(
+            "data User(name: String, age: Int)\nfn greet(u: User): String {\n    let a = u.\n    if u.age > 3\n    foo(u.name,\n    let ok = u.name.length\n    println(&)\n    return \"hi\"\n}\nlet x =\nfn after(): Int = 4\n",
+            "let a = \"never closed\nlet b = 'x\nlet c = \"a {b.} c\"\nlet d = \"{}\"\nlet e = \"{x\n",
+            "fn f() {\n    let x = [1, 2\n    let y = (3 +\n    g(x, y = 2, 3)\n}\n",
+            "import a.b\nlet x = 1\nimport c.d\nfn g() { import e }\nbreak\nreturn 1\nclass C {\n    fn m() {\n",
+            "let m = [1: 2, 3\nlet n = list[0\nmatch x {\n    1 -> \n    _ ->\n}\nwhile true\nfor i in\n",
+            "fn f(a: Int, b: ) = a\nlet f2 = { x -> x + }\nx.?y\n@ann\nlet z = 1 ?? \n|| 2\n",
+            "/* never closed\nlet x = 1",
+            "let x = 1 & 2\nlet y = 2 | 3\nlet c = ''\nlet n = 99999999999999999999\nlet q = $\n",
+        ).mapIndexed { i, s -> "broken$i.zyn" to s }
+        compare("tolerant", corpus + cut + broken, ::expectedTolerant)
     }
 
     @Test
