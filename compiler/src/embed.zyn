@@ -2,6 +2,7 @@
 //
 //     check/builtins.zyn   the built-ins' signatures, the prelude, their docs and Zyn's version (from lib/)
 //     gen/runtime.zyn      the C runtime that native programs are built with (from runtime/)
+//     check/javahelper.zyn the Java helper that tells the compiler about Java classes (from compiler/java/)
 //
 // Run it in compiler/src: `zyn-compiler run embed.zyn` writes the files that changed, and `--check` only says
 // which did (with exit code 1). compiler/bootstrap/build.sh runs it.
@@ -17,7 +18,11 @@ let RUNTIME_NAMES = ["zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c",
 fn main(args: List<String>) {
     let check = args.contains("--check")
     var outdated = 0
-    for file in [GeneratedFile("check/builtins.zyn", builtinSources()), GeneratedFile("gen/runtime.zyn", runtimeSources())] {
+    for file in [
+        GeneratedFile("check/builtins.zyn", builtinSources()),
+        GeneratedFile("gen/runtime.zyn", runtimeSources()),
+        GeneratedFile("check/javahelper.zyn", javaHelperSource()),
+    ] {
         let now = match readFile(file.path) {
             Ok(text) -> text
             Err(_) -> ""
@@ -87,6 +92,12 @@ fn runtimeSources(): String {
         "data RuntimeFile(name: String, text: String)\n\n" +
         "let RUNTIME_FILES = [\n" + files.joinToString(",\n") + "\n]\n"
 }
+
+// check/javahelper.zyn
+fn javaHelperSource(): String =
+    "// The Java helper (see check/java.zyn), from compiler/java/ZynJava.java.\n" +
+        "// compiler/src/embed.zyn writes this file: change compiler/java/ZynJava.java instead.\n\n" +
+        textValue("JAVA_HELPER_SOURCE", readFile("{ROOT}/compiler/java/ZynJava.java").unwrap())
 
 // A map of strings as a Zyn map literal
 fn docsMap(name: String, entries: List<DocEntry>): String {

@@ -1,0 +1,45 @@
+// A program that answers each line it reads
+let echo = startProcess(["sh", "-c", "while read line; do echo \"got $line\"; done; echo done; exit 4"]).unwrap()
+println(echo.write("one\n"))
+println(echo.readLine())
+echo.write("two\nthree, ü\n")
+println(echo.readLine())
+println(echo.readLine())
+echo.closeInput()
+println(echo.readLine())
+println(echo.readLine())
+println(echo.wait())
+println(echo.wait())
+println(echo.write("more\n"))
+
+// One that reads all of its input before it prints anything
+let sorter = startProcess(["sort"]).unwrap()
+sorter.write("pear\napple\nfig\n")
+sorter.closeInput()
+var line = sorter.readLine()
+while line != null {
+    println(line)
+    line = sorter.readLine()
+}
+println(sorter.wait())
+
+// Lines end with "\n" or "\r\n"; the last one may have no line break
+let lines = startProcess(["printf", "a\r\nb\n\nc"]).unwrap()
+for _ in 0..<5 {
+    println("[{lines.readLine()}]")
+}
+println(lines.wait())
+
+// wait() skips what wasn't read
+let talker = startProcess(["sh", "-c", "seq 1 100000; exit 2"]).unwrap()
+println(talker.readLine())
+println(talker.wait())
+
+// One that has ended can't be written to
+let ended = startProcess(["true"]).unwrap()
+println(ended.readLine())
+println(ended.write("x".repeat(100000)))
+println(ended.wait())
+
+println(startProcess(["no-such-program-zyn"]))
+println(startProcess([]))

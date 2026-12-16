@@ -27,7 +27,7 @@ let REF_GROUPS = [
     RefGroup("result", "Result", "`Result<T, E>` is `Ok(value)` or `Err(error)`; it's written in Zyn, in the prelude every program gets. See [Errors](errors.md)."),
 ]
 
-let SYSTEM_FUNCTIONS = ["eprint", "eprintln", "exit", "env", "fileExists", "isDirectory", "readFile", "writeFile", "listFiles", "makeDirectory", "deleteFile", "runCommand", "runAttached", "readLine", "readInput"]
+let SYSTEM_FUNCTIONS = ["eprint", "eprintln", "exit", "env", "fileExists", "isDirectory", "readFile", "writeFile", "listFiles", "makeDirectory", "deleteFile", "runCommand", "runAttached", "startProcess", "readLine", "readInput"]
 
 let STRING_BUILDER_SIGNATURES = [
     "class StringBuilder",
@@ -37,6 +37,14 @@ let STRING_BUILDER_SIGNATURES = [
     "fn isEmpty(): Bool",
     "fn clear()",
     "fn toString(): String",
+]
+
+let PROCESS_SIGNATURES = [
+    "class Process",
+    "fn write(text: String): Result<Unit, String>",
+    "fn readLine(): String?",
+    "fn closeInput()",
+    "fn wait(): Int",
 ]
 
 fn readStdlibDocs(lib: String): StdlibDocs {
@@ -53,7 +61,7 @@ fn readStdlibDocs(lib: String): StdlibDocs {
         RefProperty(p.get("group")?.text() ?? "", p.get("name")?.text() ?? "", p.get("signature")?.text() ?? "", p.get("doc")?.text() ?? "")
     })
     let types = mutableMapOf<String, String>()
-    for name in ["StringBuilder", "CommandResult"] {
+    for name in ["StringBuilder", "CommandResult", "Process"] {
         types[name] = json.get("types")?.get(name)?.text() ?? ""
     }
     return StdlibDocs(functions, properties, types)

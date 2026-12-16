@@ -23,7 +23,8 @@
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, formatError, catchingErrors, StopError, formatted}
-import debug.{dumpTokens, dumpTree}
+import debug.{dumpTokens, dumpTree, dumpJavaClass}
+import check.java.{JavaClasses}
 import check.checker.{Checker}
 import check.modules.{ModuleLoader}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION}
@@ -93,6 +94,20 @@ fn command(args: List<String>) {
             let file = args[1]
             let target = Program(file, file, if file.contains("/") { file.substring(0, lastSlash(file)) } else { "" }, null)
             match args[0] {
+                "java-class" -> {
+                    // The Java helper's view of a class (to test it): java-class java.util.HashMap
+                    let classes = JavaClasses(env("CLASSPATH")?.split(if onWindows() { ";" } else { ":" }) ?? [])
+                    let c = classes.find(file)
+                    classes.close()
+                    if c == null {
+                        eprintln(classes.problem ?? "There's no Java class '{file}'" + match classes.tooNew[file] {
+                            null -> ""
+                            v -> ": it needs Java {v}"
+                        })
+                        exit(1)
+                    }
+                    print(dumpJavaClass(c))
+                }
                 "tokens" -> print(dumpTokens(read(file, file), file))
                 "ast" -> print(dumpTree(Parser(Lexer(read(file, file), file).tokenize()).parseProgram()))
                 "check" -> {

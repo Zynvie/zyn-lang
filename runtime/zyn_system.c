@@ -21,6 +21,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -444,6 +445,105 @@ ZynVal zs_fn___runAttached__v(ZynVal command, int line) {
     return exit_code_list((long)code);
 }
 
+
+/* A program started with startProcess (see "Processes" below) */
+typedef struct {
+    HANDLE process;
+    HANDLE in;  /* its input; NULL once closed */
+    HANDLE out; /* its output; NULL once closed */
+    char* name;
+    char* buf;
+    size_t start, len, cap;
+    bool ended; /* its output ended */
+    bool waited;
+    long code;
+} Proc;
+
+static ZynString* start_proc(ZynList* items, Proc* proc) {
+    ZynString* name = zyn_as_str(items->items[0]);
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    for (int64_t i = 0; i < items->len; i++) {
+        if (i > 0) zyn_sb_add_bytes(&sb, " ", 1);
+        add_argument(&sb, zyn_as_str(items->items[i]));
+    }
+    ZynString* commandLine = zyn_sb_done(&sb);
+
+    SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
+    HANDLE inRead, inWrite, outRead, outWrite;
+    CreatePipe(&inRead, &inWrite, &inherit, 0);
+    CreatePipe(&outRead, &outWrite, &inherit, 0);
+    SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = inRead;
+    si.hStdOutput = outWrite;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi;
+    fflush(stdout);
+    fflush(stderr);
+    BOOL started = CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    DWORD startError = GetLastError();
+    CloseHandle(inRead);
+    CloseHandle(outWrite);
+    if (!started) {
+        CloseHandle(inWrite);
+        CloseHandle(outRead);
+        if (startError == ERROR_FILE_NOT_FOUND || startError == ERROR_PATH_NOT_FOUND) return message("Can't run '", name->data, "': it wasn't found", NULL);
+        return message("Can't run '", name->data, "': ", win_reason(startError), NULL);
+    }
+    CloseHandle(pi.hThread);
+    proc->process = pi.hProcess;
+    proc->in = inWrite;
+    proc->out = outRead;
+    return NULL;
+}
+
+/* Bytes of its output: 0 at the end */
+static long proc_read(Proc* p, char* into, size_t n) {
+    DWORD got = 0;
+    if (!ReadFile(p->out, into, (DWORD)n, &got, NULL)) return 0;
+    return (long)got;
+}
+
+/* NULL, or why it couldn't be written */
+static const char* proc_write(Proc* p, const char* data, size_t n) {
+    while (n > 0) {
+        DWORD wrote = 0;
+        if (!WriteFile(p->in, data, (DWORD)n, &wrote, NULL)) {
+            DWORD e = GetLastError();
+            return e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA ? "it has stopped reading its input" : win_reason(e);
+        }
+        data += wrote;
+        n -= wrote;
+    }
+    return NULL;
+}
+
+static void proc_close_input(Proc* p) {
+    if (p->in != NULL) CloseHandle(p->in);
+    p->in = NULL;
+}
+
+static void proc_close_output(Proc* p) {
+    if (p->out != NULL) CloseHandle(p->out);
+    p->out = NULL;
+}
+
+static long proc_wait(Proc* p) {
+    WaitForSingleObject(p->process, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(p->process, &code);
+    CloseHandle(p->process);
+    return (long)code;
+}
+
+#define PROC_INPUT_CLOSED(p) ((p)->in == NULL)
+
 #else
 
 /* ---- POSIX ---- */
@@ -636,7 +736,209 @@ ZynVal zs_fn___runAttached__v(ZynVal command, int line) {
     return exit_code_list(WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
 }
 
+
+/* A program started with startProcess (see "Processes" below) */
+typedef struct {
+    pid_t pid;
+    int in;  /* its input; -1 once closed */
+    int out; /* its output; -1 once closed */
+    char* name;
+    char* buf;
+    size_t start, len, cap;
+    bool ended; /* its output ended */
+    bool waited;
+    long code;
+} Proc;
+
+/* A pipe whose ends later programs don't inherit (only the one it's given to, through dup2) */
+static int private_pipe(int fds[2]) {
+    if (pipe(fds) != 0) return -1;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+}
+
+static ZynString* start_proc(ZynList* items, Proc* proc) {
+    ZynString* name = zyn_as_str(items->items[0]);
+    /* Writing to a program that has ended is an error to report, not a reason to end this one */
+    signal(SIGPIPE, SIG_IGN);
+    int in[2], out[2];
+    if (private_pipe(in) != 0) return message("Can't run '", name->data, "': ", reason(errno), NULL);
+    if (private_pipe(out) != 0) {
+        int e = errno;
+        close(in[0]);
+        close(in[1]);
+        return message("Can't run '", name->data, "': ", reason(e), NULL);
+    }
+    char** argv = malloc(sizeof(char*) * (size_t)(items->len + 1));
+    for (int64_t i = 0; i < items->len; i++) argv[i] = zyn_as_str(items->items[i])->data;
+    argv[items->len] = NULL;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid;
+    int started = posix_spawnp(&pid, name->data, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    free(argv);
+    close(in[0]);
+    close(out[1]);
+    if (started != 0) {
+        close(in[1]);
+        close(out[0]);
+        if (started == ENOENT) return message("Can't run '", name->data, "': it wasn't found", NULL);
+        return message("Can't run '", name->data, "': ", reason(started), NULL);
+    }
+    proc->pid = pid;
+    proc->in = in[1];
+    proc->out = out[0];
+    return NULL;
+}
+
+/* Bytes of its output: 0 at the end */
+static long proc_read(Proc* p, char* into, size_t n) {
+    for (;;) {
+        ssize_t got = read(p->out, into, n);
+        if (got >= 0) return (long)got;
+        if (errno != EINTR) return 0;
+    }
+}
+
+/* NULL, or why it couldn't be written */
+static const char* proc_write(Proc* p, const char* data, size_t n) {
+    while (n > 0) {
+        ssize_t wrote = write(p->in, data, n);
+        if (wrote < 0) {
+            if (errno == EINTR) continue;
+            return errno == EPIPE ? "it has stopped reading its input" : reason(errno);
+        }
+        data += wrote;
+        n -= (size_t)wrote;
+    }
+    return NULL;
+}
+
+static void proc_close_input(Proc* p) {
+    if (p->in >= 0) close(p->in);
+    p->in = -1;
+}
+
+static void proc_close_output(Proc* p) {
+    if (p->out >= 0) close(p->out);
+    p->out = -1;
+}
+
+static long proc_wait(Proc* p) {
+    int status = 0;
+    while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+}
+
+#define PROC_INPUT_CLOSED(p) ((p)->in < 0)
+
 #endif
+
+/* ---- Processes: programs started with startProcess, running alongside this one (both systems) ---- */
+
+/* Each one started, by its number (from 1) */
+static Proc** procs = NULL;
+static int64_t proc_count = 0;
+
+static Proc* proc_of(int64_t id, int line) {
+    if (id < 1 || id > proc_count) zyn_error("Runtime error", "There's no process with that number", line);
+    return procs[id - 1];
+}
+
+ZynVal zs_fn___startProcess__v(ZynVal command, int line) {
+    (void)line;
+    ZynList* items = command.p;
+    if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
+    Proc* p = calloc(1, sizeof(Proc));
+    ZynString* error = start_proc(items, p);
+    if (error != NULL) {
+        free(p);
+        return err_list(error);
+    }
+    ZynString* name = zyn_as_str(items->items[0]);
+    p->name = malloc((size_t)name->len + 1);
+    memcpy(p->name, name->data, (size_t)name->len + 1);
+    procs = realloc(procs, sizeof(Proc*) * (size_t)(proc_count + 1));
+    procs[proc_count++] = p;
+    char number[24];
+    snprintf(number, sizeof number, "%lld", (long long)proc_count);
+    ZynList* l = zyn_list_new(2);
+    zyn_list_push(l, zyn_v_str(str("ok")));
+    zyn_list_push(l, zyn_v_str(str(number)));
+    return zyn_v_list(l);
+}
+
+ZynVal zs_fn___processWrite__is(int64_t id, ZynString* text, int line) {
+    Proc* p = proc_of(id, line);
+    if (p->waited || PROC_INPUT_CLOSED(p)) return zyn_v_str(message("Can't write to '", p->name, "': its input is closed", NULL));
+    const char* error = proc_write(p, text->data, (size_t)text->len);
+    if (error != NULL) return zyn_v_str(message("Can't write to '", p->name, "': ", error, NULL));
+    return ZYN_NULLV;
+}
+
+/* The next line of its output, without the line break ("\n" or "\r\n"); null at the end */
+ZynVal zs_fn___processReadLine__i(int64_t id, int line) {
+    Proc* p = proc_of(id, line);
+    for (;;) {
+        char* nl = p->len > p->start ? memchr(p->buf + p->start, '\n', p->len - p->start) : NULL;
+        if (nl != NULL || (p->ended && p->len > p->start)) {
+            size_t end = nl != NULL ? (size_t)(nl - p->buf) : p->len;
+            size_t textEnd = end;
+            if (nl != NULL && textEnd > p->start && p->buf[textEnd - 1] == '\r') textEnd--;
+            ZynString* text = zyn_string(p->buf + p->start, (int64_t)(textEnd - p->start));
+            p->start = nl != NULL ? end + 1 : end;
+            return zyn_v_str(text);
+        }
+        if (p->ended || p->waited) return ZYN_NULLV;
+        /* Keep only what's not been returned yet, then read more */
+        if (p->start > 0) {
+            memmove(p->buf, p->buf + p->start, p->len - p->start);
+            p->len -= p->start;
+            p->start = 0;
+        }
+        if (p->len + 8192 > p->cap) {
+            p->cap = p->cap * 2 + 8192;
+            p->buf = realloc(p->buf, p->cap);
+        }
+        fflush(stdout); /* what this program printed shows before it waits */
+        long got = proc_read(p, p->buf + p->len, 8192);
+        if (got <= 0) {
+            p->ended = true;
+            proc_close_output(p);
+        } else {
+            p->len += (size_t)got;
+        }
+    }
+}
+
+void zs_fn___processCloseInput__i(int64_t id, int line) {
+    proc_close_input(proc_of(id, line));
+}
+
+/* Closes its input, skips the rest of its output, waits for it to end and gives its exit code */
+int64_t zs_fn___processWait__i(int64_t id, int line) {
+    Proc* p = proc_of(id, line);
+    if (p->waited) return p->code;
+    proc_close_input(p);
+    char chunk[8192];
+    while (!p->ended) {
+        if (proc_read(p, chunk, sizeof chunk) <= 0) p->ended = true;
+    }
+    proc_close_output(p);
+    free(p->buf);
+    p->buf = NULL;
+    p->start = p->len = p->cap = 0;
+    p->code = proc_wait(p);
+    p->waited = true;
+    return p->code;
+}
+
 
 /* ---- Reading and writing files (both systems) ---- */
 

@@ -3,6 +3,7 @@
 
 import syntax.token.{Pos, Token, Literal, StringPart}
 import syntax.lexer.{Lexer}
+import check.java.{JavaClass, JParam, JType}
 import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, Annotation, EnumVariantDecl, ClassParam, SuperRef, ImportName}
 
 // One line per token: position, type, text and value
@@ -363,4 +364,49 @@ fn litText(v: LitValue): String = match v {
     CharVal(c) -> "char {c.code}"
     BoolVal(b) -> "bool {b}"
     NullVal -> "null"
+}
+
+// A Java class as the Java helper describes it (zyn-compiler java-class java.util.HashMap), one member a line
+fn dumpJavaClass(c: JavaClass): String {
+    let out = StringBuilder()
+    let kind = if c.isAnnotation { "annotation" } else if c.isInterface { "interface" } else if c.isEnum { "enum" } else { "class" }
+    let params = if c.typeParams.isEmpty() { "" } else { "<" + c.typeParams.joinToString(", ") + ">" }
+    out.append("{kind} {c.name}{params}")
+    if c.supers.isNotEmpty() {
+        out.append(" : " + c.supers.map({ t -> jtypeText(t) }).joinToString(", "))
+    }
+    out.append("\n")
+    if c.needs != null {
+        out.append("  needs {c.needs}\n")
+    }
+    for k in c.constructors {
+        out.append("  constructor{javaTypeParams(k.typeParams)}({paramsText(k.params, k.varargs)}){if k.isProtected { " protected" } else { "" }}\n")
+    }
+    for f in c.fields {
+        out.append("  {if f.isStatic { "static " } else { "" }}{if f.isFinal { "let" } else { "var" }} {f.name}: {jtypeText(f.type)}{if f.nullable { "?" } else { "" }}\n")
+    }
+    for m in c.methods {
+        let mods = (if m.isStatic { "static " } else { "" }) + (if m.isAbstract { "abstract " } else { "" })
+        out.append("  {mods}fn {m.name}{javaTypeParams(m.typeParams)}({paramsText(m.params, m.varargs)}): {jtypeText(m.returns)}{if m.nullable { "?" } else { "" }}\n")
+    }
+    if c.sam != null {
+        out.append("  sam {c.sam}\n")
+    }
+    if c.enumConstants.isNotEmpty() {
+        out.append("  constants " + c.enumConstants.joinToString(", ") + "\n")
+    }
+    return out.toString()
+}
+
+fn javaTypeParams(names: List<String>): String = if names.isEmpty() { "" } else { "<" + names.joinToString(", ") + ">" }
+
+fn paramsText(params: List<JParam>, varargs: Bool): String = params.mapIndexed({ i, p ->
+    let t = if varargs && i == params.size - 1 { "vararg " } else { "" }
+    t + jtypeText(p.type) + if p.notNull { "!" } else { "" }
+}).joinToString(", ")
+
+fn jtypeText(t: JType): String = match t {
+    JClass(name, _, args) -> if args.isEmpty() { name } else { name + "<" + args.map({ a -> jtypeText(a) }).joinToString(", ") + ">" }
+    JVar(name) -> name
+    JArray(item) -> jtypeText(item) + "[]"
 }

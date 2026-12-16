@@ -57,6 +57,9 @@ class Interpreter(let loader: ModuleLoader) {
     var flow = 0
     // Set when exit() is called in a test, so runCatching lets the error through
     var exitedInTest = false
+    // The numbers of the processes the program started (startProcess): this program's own, so a wrong number is the
+    // program's error, not the interpreter's
+    let processes = mutableListOf<Int>()
     var returnValue: Any? = null
     // Names of data types, enums and classes declared by the program
     let userTypes = mutableMapOf<String, Bool>()
@@ -2128,6 +2131,11 @@ class Interpreter(let loader: ModuleLoader) {
         function("__runCommand", 1, 1)
         function("__catch", 1, 1)
         function("__runAttached", 1, 1)
+        function("__startProcess", 1, 1)
+        function("__processWrite", 2, 2)
+        function("__processReadLine", 1, 1)
+        function("__processCloseInput", 1, 1)
+        function("__processWait", 1, 1)
         function("panic", 1, 1)
         function("assert", 1, 2)
         function("assertEq", 2, 2)
@@ -2209,6 +2217,14 @@ class Interpreter(let loader: ModuleLoader) {
             return v
         }
         err("'{name}' needs an Int, but got {typeName(v)}", pos)
+    }
+
+    fn processArg(v: Any?, name: String, pos: Pos): Int {
+        let id = intArg(v, name, pos)
+        if !processes.contains(id) {
+            err("There's no process with that number", pos)
+        }
+        return id
     }
 
     fn strArg(v: Any?, name: String, pos: Pos): String {
@@ -2974,6 +2990,20 @@ class Interpreter(let loader: ModuleLoader) {
             "__deleteFile" -> return __deleteFile(strArg(a[0], "deleteFile", p))
             "__runCommand" -> return listOfStrings(__runCommand(stringsOf(a[0], "runCommand", p)))
             "__runAttached" -> return listOfStrings(__runAttached(stringsOf(a[0], "runAttached", p)))
+            "__startProcess" -> {
+                let r = __startProcess(stringsOf(a[0], "startProcess", p))
+                if r[0] == "ok" {
+                    processes.add(r[1].toIntOrNull() ?? -1)
+                }
+                return listOfStrings(r)
+            }
+            "__processWrite" -> return __processWrite(processArg(a[0], "write", p), strArg(a[1], "write", p))
+            "__processReadLine" -> return __processReadLine(processArg(a[0], "readLine", p))
+            "__processCloseInput" -> {
+                __processCloseInput(processArg(a[0], "closeInput", p))
+                return UNIT
+            }
+            "__processWait" -> return __processWait(processArg(a[0], "wait", p))
             "__catch" -> {
                 let action = fnArg(a[0], "runCatching", p)
                 let savedEnv = here
