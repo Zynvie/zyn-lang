@@ -1,0 +1,3415 @@
+// The type checker, a port of the Kotlin compiler's Checker.kt without its parts for Java and for editors.
+// It reads the whole program before it's compiled and reports type errors, in the same words and order.
+//
+// - Types are inferred: `let x = 5` is an Int. Unknowns (like the element type of `mutableListOf()`)
+//   are VarTypes, filled in by later uses.
+// - Null safety: a `String?` can't be used as a `String` until it's checked (`if x != null`, `?.`, `??`).
+// - Generics: `fn first<T>(items: List<T>): T?`, `data Box<T>(value: T)`.
+// - `match` must cover every case.
+//
+// What it finds out about the program (the type of each expression, which function each call uses, ...) is kept
+// in maps keyed by the syntax tree's node ids, for the code generator.
+
+import syntax.token.{Pos, Token, TokenType}
+import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, nextId, pos, id}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, markTrail, undoTo, assignable, sameType}
+import check.symbols.{SigParam, SigKind, Sig, Field, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem}
+import check.modules.{Module, ModuleLoader}
+import check.suggest.{didYouMean}
+import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
+
+// A narrowed type for a name, from a check like `x != null`
+data Fact(name: String, type: Type, original: VarInfo?)
+
+// What we learn from a condition being true or false
+data Facts(whenTrue: List<Fact>, whenFalse: List<Fact>)
+
+// The function being checked. [inferring]: its return type is being worked out from its body
+data FnContext(name: String, returnType: Type, isLambda: Bool, inferring: Bool)
+
+// What a name refers to: a symbol, or a member of `this`
+enum Resolved {
+    SymRef(sym: Sym)
+    MemberRef(thisType: Type, name: String)
+}
+
+// A method found on a class type, with the class's type arguments
+data FoundMethod(method: MethodInfo, map: Map<String, Type>)
+
+// A property found on a class type, with its type
+data FoundProperty(prop: PropInfo, type: Type)
+
+// Arguments matched to parameters: parameter index -> argument expressions (several for vararg)
+data Binding(args: Map<Int, List<Expr>>, error: String?)
+
+// One argument with the index of its parameter
+data BoundArg(index: Int, arg: Expr)
+
+let builtinTypes = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any", "Nothing"]
+let genericBuiltins = ["List": 1, "MutableList": 1, "Map": 2, "MutableMap": 2]
+
+// Adds [item] to a list used as a set (keeping the order things were first added in). True if it's new
+fn addNew(set: MutableList<String>, item: String): Bool {
+    if set.contains(item) {
+        return false
+    }
+    set.add(item)
+    return true
+}
+
+fn addAllNew(set: MutableList<String>, items: List<String>) {
+    for item in items {
+        addNew(set, item)
+    }
+}
+
+fn addSig(map: MutableMap<String, MutableList<Sig>>, name: String, sig: Sig) {
+    let list = map[name]
+    if list == null {
+        map[name] = mutableListOf(sig)
+    } else {
+        list.add(sig)
+    }
+}
+
+fn zipMap(names: List<String>, types: List<Type>): Map<String, Type> {
+    let map = mutableMapOf<String, Type>()
+    for i in 0..<minOf(names.size, types.size) {
+        map[names[i]] = types[i]
+    }
+    return map
+}
+
+fn typeRef(t: TypeRef?): TypeRef = t ?? panic("A type is missing")
+
+fn isLambda(e: Expr): Bool = e is Lambda
+
+fn isNullLit(e: Expr): Bool = e is NullLit
+
+fn startsUpper(name: String): Bool = name.isNotEmpty() && name.toList()[0].uppercase() == name.toList()[0] && name.toList()[0].isLetter()
+
+fn dataOf(t: TypeInfo?): DataInfo? = match t {
+    IsData(info) -> info
+    _ -> null
+}
+
+fn enumOf(t: TypeInfo?): EnumInfo? = match t {
+    IsEnum(info) -> info
+    _ -> null
+}
+
+fn classOf(t: TypeInfo?): ClassInfo? = match t {
+    IsClass(info) -> info
+    _ -> null
+}
+
+fn varOf(s: Sym?): VarInfo? = match s {
+    VarSym(v) -> v
+    _ -> null
+}
+
+class Checker(let loader: ModuleLoader) {
+    var errors = mutableListOf<Problem>()
+
+    // Things that are probably mistakes but don't stop the program, like unused variables
+    let warnings = mutableListOf<Problem>()
+    let builtins = Scope(null)
+    var scope = Scope(null)
+    var preludeScope = Scope(null)
+    let fnStack = mutableListOf<FnContext>()
+    let methods = mutableMapOf<String, MutableList<Sig>>()
+
+    // If-expressions whose then-branch never finishes (return, break, ...), for narrowing after them
+    let divergingThen = mutableMapOf<Int, Bool>()
+    let moduleScopes = mutableMapOf<String, Scope>()
+    let modulesBeingChecked = mutableListOf<String>()
+
+    // ---- What the code generator needs to know, by node id ----
+
+    // The type of every expression
+    let exprTypes = mutableMapOf<Int, Type>()
+    // The type of every `let`/`var` (by its LetDecl's id)
+    let letTypes = mutableMapOf<Int, Type>()
+    // The signature of every fn (by its FnNode's id)
+    let fnSigs = mutableMapOf<Int, Sig>()
+    // For each call, the signature it uses (which overload, for built-ins)
+    let callSigs = mutableMapOf<Int, Sig>()
+    // What a constructor call makes
+    let constructorTargets = mutableMapOf<Int, Target>()
+    // Expressions that name a variant without fields, like `Red` or `Color.Red`
+    let variantRefs = mutableMapOf<Int, VariantInfo>()
+    // The type of the value each name or constructor pattern is matched against
+    let patternTypes = mutableMapOf<Int, Type>()
+    // What a pattern or `is` (by the IsExpr's id) names. Constants (PI) map to their type
+    let patternTargets = mutableMapOf<Int, Target>()
+    // Names that mean a member of `this`: a Variable (read), a Call (method call) or an AssignStmt -> the type of `this`
+    let implicitThis = mutableMapOf<Int, Type>()
+    // Class method calls: the method found (the compiler dispatches on it)
+    let methodTargets = mutableMapOf<Int, MethodInfo>()
+
+    // The file being checked: "" for the main file, PRELUDE_FILE, or a module's file like "utils/text.zyn"
+    var currentFile = ""
+    // Top-level fns and let/vars (by their FnNode's or LetDecl's id) -> the file they're in
+    let topFile = mutableMapOf<Int, String>()
+    // Variables, module members (geometry.origin) and assignments that mean a top-level let/var or fn
+    let topRefs = mutableMapOf<Int, TopDecl>()
+    // Every data type, enum and class in the program, from any file. Type names are unique across files
+    let allTypes = mutableMapOf<String, TypeInfo>()
+    let typeFiles = mutableMapOf<String, String>()
+    // Each data, enum and class declaration (by its node's id) -> what it declares
+    let declInfos = mutableMapOf<Int, TypeInfo>()
+    // Type names declared in more than one file (the compilers can't tell those apart yet)
+    let duplicateTypes = mutableListOf<String>()
+    // Imported files in the order they first run
+    let moduleOrder = mutableListOf<Module>()
+    // Each file's imports: "" (the main file) or a module's file -> the files it imports, in order
+    let importsOf = mutableMapOf<String, MutableList<String>>()
+
+    fn isTopLevel(): Bool = scope.fileLevel || scope == preludeScope
+
+    fn recordRef(node: Int, sym: Sym?) {
+        match sym {
+            VarSym(v) -> {
+                let decl = v.original().topDecl
+                if decl != null {
+                    topRefs[node] = TopLet(decl)
+                }
+            }
+            FnSym(f) -> {
+                if topFile.containsKey(f.decl.id) {
+                    topRefs[node] = TopFn(f.decl)
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    // Checks a program. Returns the errors found, sorted by position
+    fn check(program: List<Stmt>, prelude: List<Stmt>): List<Problem> {
+        supertypeFinders.clear()
+        supertypeFinders.add({ t -> supertypesOf(t) })
+        loadBuiltins()
+        // The prelude (Result, toInt, ...) gets its own scope between the built-ins and the program
+        preludeScope = Scope(builtins)
+        scope = preludeScope
+        currentFile = PRELUDE_FILE
+        checkStatements(prelude, null, false)
+        currentFile = ""
+        let programScope = Scope(preludeScope)
+        programScope.fileLevel = true
+        scope = programScope
+        checkStatements(program, null, false)
+        checkMain(program)
+        return errors.distinct().sortedBy({ e -> e.pos.col }).sortedBy({ e -> e.pos.line })
+    }
+
+    // fn main() or fn main(args: List<String>): the command-line arguments are the only thing main can take
+    fn checkMain(program: List<Stmt>) {
+        for stmt in program {
+            match stmt {
+                FnDecl(main) if main.name == "main" && main.receiver == null -> {
+                    let sig = fnSigs[main.id]
+                    if sig == null {
+                        return
+                    }
+                    let ok = match sig.params.size {
+                        0 -> true
+                        1 -> sameType(sig.params[0].type, listOfType(tString)) && !main.params[0].vararg
+                        _ -> false
+                    }
+                    if !ok {
+                        error("main() takes no parameters, or the command-line arguments: fn main(args: List<String>)", main.pos)
+                    }
+                    return
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    fn error(message: String, at: Pos) {
+        errors.add(Problem("Type error", message, at))
+    }
+
+    fn warn(message: String, at: Pos) {
+        warnings.add(Problem("Warning", message, at))
+    }
+
+    // A scope for the type parameters [names] inside the current one (or the current one if there are none)
+    fn withTypeParams(names: List<String>): Scope {
+        if names.isEmpty() {
+            return scope
+        }
+        let s = Scope(scope)
+        s.typeParams.addAll(names)
+        return s
+    }
+
+    // ---- Built-ins ----
+
+    fn loadBuiltins() {
+        let decls = Parser(Lexer(STDLIB_SIGNATURES, "").tokenize(), true).parseSignatures()
+        let functions = mutableMapOf<String, MutableList<Sig>>()
+        let saved = scope
+        scope = builtins
+        for decl in decls {
+            let sig = signatureOf(decl, true)
+            sig.isBuiltin = true
+            if decl.receiver != null {
+                addSig(methods, decl.name, sig)
+            } else {
+                addSig(functions, decl.name, sig)
+            }
+        }
+        scope = saved
+        // Methods can also be called as plain functions: filter(list) \{ ... \}, list |> filter \{ ... \}
+        for name, sigs in methods {
+            for sig in sigs {
+                addSig(functions, name, sig)
+            }
+        }
+        for name, sigs in functions {
+            builtins.symbols[name] = BuiltinSym(sigs)
+        }
+        builtins.symbols["PI"] = VarSym(VarInfo(tFloat, false, true))
+    }
+
+    fn signatureOf(decl: FnNode, allowBounds: Bool): Sig {
+        let saved = scope
+        scope = withTypeParams(decl.typeParams.map({ tp -> tp.name }))
+        let params = decl.params.map({ p -> SigParam(p.name, resolveType(typeRef(p.type), allowBounds), p.default != null, p.vararg) })
+        let returnType = decl.returnType
+        let ret = if returnType != null { resolveType(returnType, allowBounds) } else { tUnit }
+        let receiverRef = decl.receiver
+        let receiver = if receiverRef != null { resolveType(receiverRef, allowBounds) } else { null }
+        scope = saved
+        return Sig(decl.name, decl.typeParams, receiver, params, ret, if receiver != null { KindMethod } else { KindFunction })
+    }
+
+    // ---- Type annotations ----
+
+    fn resolveType(ref: TypeRef, allowBounds: Bool = false): Type = match ref {
+        FunctionType(params, returns, _) -> FnType(params.map({ p -> resolveType(p, allowBounds) }), resolveType(returns, allowBounds))
+        NamedType(name, args, isNullable, at) -> {
+            let base = resolveNamed(name, args, at, allowBounds)
+            if isNullable { nullable(base) } else { base }
+        }
+    }
+
+    fn expectArgs(name: String, args: List<Type>, count: Int, example: String, at: Pos): Type {
+        if args.size == count {
+            return SimpleType(name, args)
+        }
+        if args.isEmpty() {
+            error("'{name}' needs type arguments, like {example}", at)
+        } else {
+            error("'{name}' takes {count} type argument{if count == 1 { "" } else { "s" }}, but got {args.size}", at)
+        }
+        return ErrorType
+    }
+
+    fn resolveNamed(name: String, argRefs: List<TypeRef>, at: Pos, allowBounds: Bool): Type {
+        let args = argRefs.map({ a -> resolveType(a, allowBounds) })
+        if builtinTypes.contains(name) {
+            if args.isNotEmpty() {
+                error("'{name}' doesn't take type arguments", at)
+            }
+            return SimpleType(name, [])
+        }
+        let generic = genericBuiltins[name]
+        if generic != null {
+            return expectArgs(name, args, generic, if generic == 1 { "{name}<Int>" } else { "{name}<String, Int>" }, at)
+        }
+        if allowBounds && name == "Iterable" {
+            return SimpleType(name, args)
+        }
+        if scope.isTypeParam(name) {
+            if args.isNotEmpty() {
+                error("The type parameter '{name}' doesn't take type arguments", at)
+            }
+            return ParamType(name)
+        }
+        let typeParams = match scope.lookupType(name) {
+            IsData(info) -> info.typeParams
+            IsEnum(info) -> info.typeParams
+            IsClass(info) -> info.typeParams
+            null -> {
+                error("Unknown type '{name}'{didYouMean(name, typeNames())}", at)
+                return ErrorType
+            }
+        }
+        if typeParams.isEmpty() {
+            if args.isNotEmpty() {
+                error("'{name}' doesn't take type arguments", at)
+            }
+            return SimpleType(name, [])
+        }
+        return expectArgs(name, args, typeParams.size, "{name}<{typeParams.joinToString(", ", { p -> "Int" })}>", at)
+    }
+
+    // ---- Statements ----
+
+    // Checks statements in the current scope. Returns the type of the last expression if [used],
+    // Nothing if the statements never finish (return, break, ...), and Unit otherwise
+    fn checkStatements(statements: List<Stmt>, expected: Type?, used: Bool): Type {
+        let base = scope
+        hoist(statements)
+        var result = tUnit
+        var diverges = false
+        for i in 0..<statements.size {
+            let stmt = statements[i]
+            let last = i == statements.size - 1
+            var lastExpr: Expr? = null
+            match stmt {
+                ExprStmt(e, _, _) -> {
+                    lastExpr = e
+                }
+                _ -> {}
+            }
+            let valueExpr = lastExpr
+            if valueExpr != null && last && used {
+                result = checkExpr(valueExpr, expected)
+                if norm(result) == tNothing {
+                    diverges = true
+                }
+            } else if checkStatement(stmt) {
+                diverges = true
+            }
+
+            // `if x == null \{ return \}` means x isn't null below
+            match valueExpr {
+                IfExpr(condition, _, elseBlock, _, ifId) if elseBlock == null && divergingThen.containsKey(ifId) -> {
+                    let facts = factsOf(condition).whenFalse
+                    if facts.isNotEmpty() {
+                        let narrowedScope = Scope(scope)
+                        narrowedScope.fileLevel = scope.fileLevel
+                        scope = narrowedScope
+                        for f in facts {
+                            scope.symbols[f.name] = VarSym(narrowed(f))
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+        // Function and class bodies are checked last, so they can use everything declared around them
+        for f in base.pendingFunctions {
+            checkFunctionBody(f)
+        }
+        for info in base.pendingClasses {
+            checkClass(info)
+        }
+        for testBody in base.pendingTests {
+            checkBlock(testBody, null, false)
+        }
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            warnUnused(current)
+            if current == base {
+                break
+            }
+            s = current.parent
+        }
+        scope = base
+        if diverges {
+            return tNothing
+        }
+        if used && statements.isNotEmpty() && statements.last() is ExprStmt {
+            return result
+        }
+        return tUnit
+    }
+
+    // Warns about variables in [s] that are never used, or never changed
+    fn warnUnused(s: Scope) {
+        if s.fileLevel {
+            return
+        }
+        for sym in s.symbols.values {
+            let v = varOf(sym)
+            if v == null {
+                continue
+            }
+            let kind = v.warnAs
+            let at = v.pos
+            if kind == null || v.origin != null || v.name.startsWith("_") || at == null {
+                continue
+            }
+            if !v.used {
+                match kind {
+                    UnusedVariable -> warn("'{v.name}' is never used", at)
+                    UnusedLoop -> warn("The loop variable '{v.name}' is never used. Name it _ if you don't need it", at)
+                    UnusedPattern -> warn("'{v.name}' is never used. Use _ in the pattern if you don't need it", at)
+                }
+            } else if v.mutable && !v.assigned && kind == UnusedVariable {
+                warn("'{v.name}' never changes, so it can be 'let' instead of 'var'", at)
+            }
+        }
+    }
+
+    fn narrowed(f: Fact): VarInfo = VarInfo(f.type, false, false, f.original)
+
+    fn checkBlock(block: Block, expected: Type?, used: Bool, newScope: Scope? = null): Type {
+        let saved = scope
+        scope = newScope ?? Scope(scope)
+        let t = checkStatements(block.statements, expected, used)
+        scope = saved
+        return t
+    }
+
+    // Defines the types and functions declared in a block, so they can be used before their line
+    fn hoist(statements: List<Stmt>) {
+        for stmt in statements {
+            match stmt {
+                ImportStmt(path, names, at, _) -> importModule(path, names, at)
+                _ -> {}
+            }
+        }
+        for stmt in statements {
+            match stmt {
+                TestDecl(_, body, _, _) -> scope.pendingTests.add(body)
+                _ -> {}
+            }
+        }
+        let dataDecls = mutableListOf<DataNode>()
+        let enumDecls = mutableListOf<EnumNode>()
+        let classDecls = mutableListOf<ClassNode>()
+        let fnDecls = mutableListOf<FnNode>()
+        for stmt in statements {
+            match stmt {
+                DataDecl(d) -> dataDecls.add(d)
+                EnumDecl(e) -> enumDecls.add(e)
+                ClassDecl(c) -> classDecls.add(c)
+                FnDecl(f) -> fnDecls.add(f)
+                _ -> {}
+            }
+        }
+
+        let definedData = mutableListOf<DataNode>()
+        let dataInfos = mutableListOf<DataInfo>()
+        for d in dataDecls {
+            let info = DataInfo(d.name, d.typeParams.map({ tp -> tp.name }))
+            if registerType(d.name, d.pos, IsData(info)) {
+                definedData.add(d)
+                dataInfos.add(info)
+                declInfos[d.id] = IsData(info)
+            }
+        }
+        let definedEnums = mutableListOf<EnumNode>()
+        let enumInfos = mutableListOf<EnumInfo>()
+        for e in enumDecls {
+            let info = EnumInfo(e.name, e.typeParams.map({ tp -> tp.name }))
+            if registerType(e.name, e.pos, IsEnum(info)) {
+                definedEnums.add(e)
+                enumInfos.add(info)
+                declInfos[e.id] = IsEnum(info)
+            }
+        }
+        let classes = mutableListOf<ClassInfo>()
+        for c in classDecls {
+            let info = ClassInfo(c.name, c.typeParams.map({ tp -> tp.name }), c, scope)
+            if registerType(c.name, c.pos, IsClass(info)) {
+                classes.add(info)
+                declInfos[c.id] = IsClass(info)
+            }
+        }
+
+        for f in fnDecls {
+            let existing = scope.symbols[f.name]
+            let sym = FnInfo(f, scope)
+            if isTopLevel() {
+                topFile[f.id] = currentFile
+            }
+            var defined = true
+            if f.receiver != null {
+                match existing {
+                    null -> {
+                        scope.symbols[f.name] = ExtensionSym(mutableListOf(sym))
+                    }
+                    ExtensionSym(functions) -> functions.add(sym)
+                    _ -> {
+                        error("'{f.name}' is already defined", f.pos)
+                        defined = false
+                    }
+                }
+            } else if existing != null {
+                error("'{f.name}' is already defined", f.pos)
+                defined = false
+            } else {
+                scope.symbols[f.name] = FnSym(sym)
+            }
+            if defined {
+                scope.pendingFunctions.add(sym)
+            }
+        }
+
+        for i in 0..<definedData.size {
+            defineData(definedData[i], dataInfos[i])
+        }
+        for i in 0..<definedEnums.size {
+            defineEnum(definedEnums[i], enumInfos[i])
+        }
+        for info in classes {
+            defineClass(info)
+        }
+        checkInheritanceCycles(classes)
+        for stmt in statements {
+            match stmt {
+                FnDecl(f) -> checkAnnotations(f.annotations)
+                LetStmt(l) -> checkAnnotations(l.annotations)
+                _ -> {}
+            }
+        }
+    }
+
+    // Annotations name Java classes, which programs compiled to C can't use
+    fn checkAnnotations(annotations: List<Annotation>) {
+        for a in annotations {
+            error("Unknown annotation '@{a.name}'. Import its Java class, like: import org.example.{a.name}", a.pos)
+        }
+    }
+
+    // Every name that can be used here: variables, functions, types, and members of `this`
+    fn visibleNames(): List<String> {
+        let names = mutableListOf<String>()
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            addAllNew(names, current.symbols.keys)
+            let t = current.thisType
+            if t != null {
+                addAllNew(names, memberNames(t))
+            }
+            s = current.parent
+        }
+        return names
+    }
+
+    fn typeNames(): List<String> {
+        let names = mutableListOf<String>()
+        addAllNew(names, builtinTypes)
+        addAllNew(names, genericBuiltins.keys)
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            addAllNew(names, current.types.keys)
+            addAllNew(names, current.typeParams)
+            s = current.parent
+        }
+        return names
+    }
+
+    // The properties and methods a value of type [t] has
+    fn memberNames(t: Type): List<String> {
+        let n = norm(nonNull(t))
+        let name = simpleName(n)
+        if name == null {
+            return []
+        }
+        let names = mutableListOf<String>()
+        let info = classInfoOf(n)
+        if info != null {
+            addAllNew(names, info.properties.keys)
+            addAllNew(names, info.methods.keys)
+            for s in supertypesOf(n) {
+                addAllNew(names, memberNames(s))
+            }
+            return names
+        }
+        match name {
+            "String" -> addAllNew(names, ["length", "indices"])
+            "List" -> addAllNew(names, ["size", "indices"])
+            "MutableList" -> addAllNew(names, ["size", "indices"])
+            "Map" -> addAllNew(names, ["size", "keys", "values"])
+            "MutableMap" -> addAllNew(names, ["size", "keys", "values"])
+            "Char" -> addAllNew(names, ["code"])
+            _ -> {}
+        }
+        let d = dataOf(zynType(name))
+        if d != null {
+            addAllNew(names, d.fields.map({ f -> f.name }))
+            addNew(names, "copy")
+        }
+        for methodName, sigs in methods {
+            if sigs.any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }) {
+                addNew(names, methodName)
+            }
+        }
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            for symName, sym in current.symbols {
+                match sym {
+                    ExtensionSym(functions) -> {
+                        if functions.any({ f -> extensionFits(n, f) }) {
+                            addNew(names, symName)
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+            s = current.parent
+        }
+        return names
+    }
+
+    fn extensionFits(n: Type, f: FnInfo): Bool {
+        let receiver = sigOf(f).receiver
+        if receiver == null {
+            return false
+        }
+        return receiverFits(n, receiver, sigOf(f))
+    }
+
+    // ---- Modules ----
+
+    // Checks an imported file (once) and brings the names asked for into the current scope
+    fn importModule(path: List<String>, names: List<ImportName>?, at: Pos) {
+        let module = match loader.load(path) {
+            Ok(m) -> m
+            Err(message) -> {
+                errors.add(Problem("Import error", message, at))
+                return
+            }
+        }
+        var moduleScope = moduleScopes[module.file]
+        if moduleScope == null {
+            if modulesBeingChecked.contains(module.file) {
+                let cycle = modulesBeingChecked.drop(modulesBeingChecked.indexOf(module.file)) + [module.file]
+                error("These files import each other in a circle: {cycle.joinToString(" -> ")}", at)
+                return
+            }
+            modulesBeingChecked.add(module.file)
+            let s = Scope(preludeScope)
+            s.fileLevel = true
+            let savedFns = fnStack.toList()
+            fnStack.clear()
+            let savedFile = currentFile
+            currentFile = module.file
+            let savedScope = scope
+            scope = s
+            checkStatements(module.program, null, false)
+            scope = savedScope
+            currentFile = savedFile
+            fnStack.addAll(savedFns)
+            modulesBeingChecked.removeAt(modulesBeingChecked.size - 1)
+            moduleScopes[module.file] = s
+            moduleOrder.add(module)
+            moduleScope = s
+        }
+        let ms = moduleScope ?? scope
+        let imports = importsOf[currentFile]
+        if imports == null {
+            importsOf[currentFile] = mutableListOf(module.file)
+        } else if !imports.contains(module.file) {
+            imports.add(module.file)
+        }
+
+        if names == null {
+            defineSymbol(scope, path.last(), ModuleSym(module.name, ms), at)
+            return
+        }
+        for importName in names {
+            let name = importName.name
+            let namePos = importName.pos
+            let type = ms.types[name]
+            let sym = ms.symbols[name]
+            if type == null && sym == null {
+                error("'{module.name}' has nothing named '{name}'{didYouMean(name, ms.symbols.keys + ms.types.keys.filter({ k -> !ms.symbols.containsKey(k) }))}", namePos)
+                continue
+            }
+            if type != null {
+                if scope.types.containsKey(name) {
+                    error("The type '{name}' is already defined", namePos)
+                } else {
+                    scope.types[name] = type
+                }
+            }
+            if sym != null {
+                defineSymbol(scope, name, sym, namePos)
+            }
+            // Importing an enum brings its variants too, so they can be used without the enum's name
+            let enumInfo = enumOf(type)
+            if enumInfo != null {
+                for v in enumInfo.variants {
+                    let vSym = ms.symbols[v.name]
+                    if vSym == null {
+                        continue
+                    }
+                    let existing = scope.symbols[v.name]
+                    scope.symbols[v.name] = match existing {
+                        null -> vSym
+                        AmbiguousSym(_, owners) -> AmbiguousSym(v.name, owners + [enumInfo.name])
+                        _ -> {
+                            let owner = variantOwnerName(existing)
+                            AmbiguousSym(v.name, if owner != null { [owner, enumInfo.name] } else { [enumInfo.name] })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn variantOwnerName(sym: Sym?): String? = match sym {
+        UnitVariantSym(v) -> v.owner.name
+        ConstructorSym(_, _, v, _) -> v?.owner?.name
+        _ -> null
+    }
+
+    fn registerType(name: String, at: Pos, info: TypeInfo): Bool {
+        if builtinTypes.contains(name) || genericBuiltins.containsKey(name) {
+            error("'{name}' is a built-in type name", at)
+            return false
+        }
+        if scope.types.containsKey(name) {
+            error("The type '{name}' is already defined", at)
+            return false
+        }
+        scope.types[name] = info
+        // A program may declare its own Result: it hides the prelude's
+        let file = typeFiles[name]
+        if file == null || file == PRELUDE_FILE {
+            allTypes[name] = info
+            typeFiles[name] = currentFile
+        } else {
+            addNew(duplicateTypes, name)
+        }
+        return true
+    }
+
+    fn fieldsOf(params: List<Param>): List<Field> = params.map({ p -> Field(p.name, resolveType(typeRef(p.type))) })
+
+    fn defineData(decl: DataNode, info: DataInfo) {
+        let outer = scope
+        scope = withTypeParams(info.typeParams)
+        info.fields = fieldsOf(decl.fields)
+        let params = mutableListOf<SigParam>()
+        for i in 0..<decl.fields.size {
+            params.add(SigParam(info.fields[i].name, info.fields[i].type, decl.fields[i].default != null, false))
+        }
+        let sig = Sig(decl.name, decl.typeParams, null, params, info.type(), KindConstructor)
+        defineSymbol(outer, decl.name, ConstructorSym(sig, info, null, null), decl.pos)
+        checkDefaults(decl.fields, info.fields)
+        scope = outer
+    }
+
+    fn defineEnum(decl: EnumNode, info: EnumInfo) {
+        let outer = scope
+        scope = withTypeParams(info.typeParams)
+        info.variants = decl.variants.map({ v ->
+            let fields = v.fields
+            VariantInfo(info, v.name, if fields != null { fieldsOf(fields) } else { null })
+        })
+        defineSymbol(outer, decl.name, EnumTypeSym(info), decl.pos)
+        for i in 0..<info.variants.size {
+            let v = info.variants[i]
+            let vDecl = decl.variants[i]
+            let sym = variantSym(v, vDecl.fields ?? [], decl)
+            let existing = outer.symbols[v.name]
+            outer.symbols[v.name] = match existing {
+                null -> sym
+                AmbiguousSym(_, owners) -> AmbiguousSym(v.name, owners + [info.name])
+                UnitVariantSym(other) -> AmbiguousSym(v.name, [other.owner.name, info.name])
+                ConstructorSym(_, _, other, _) if other != null -> AmbiguousSym(v.name, [other?.owner?.name ?? "", info.name])
+                _ -> {
+                    error("The variant '{v.name}' clashes with something else named '{v.name}'", vDecl.pos)
+                    existing ?? sym
+                }
+            }
+            let vFields = vDecl.fields
+            let infoFields = v.fields
+            if vFields != null && infoFields != null {
+                checkDefaults(vFields, infoFields)
+            }
+        }
+        scope = outer
+    }
+
+    fn variantSym(v: VariantInfo, params: List<Param>, decl: EnumNode): Sym {
+        let fields = v.fields
+        if fields == null {
+            return UnitVariantSym(v)
+        }
+        let sigParams = mutableListOf<SigParam>()
+        for i in 0..<minOf(params.size, fields.size) {
+            sigParams.add(SigParam(fields[i].name, fields[i].type, params[i].default != null, false))
+        }
+        let sig = Sig(v.name, decl.typeParams, null, sigParams, v.owner.type(), KindConstructor)
+        return ConstructorSym(sig, null, v, null)
+    }
+
+    fn checkDefaults(params: List<Param>, fields: List<Field>) {
+        for i in 0..<minOf(params.size, fields.size) {
+            let p = params[i]
+            let d = p.default
+            if d == null {
+                continue
+            }
+            let t = checkExpr(d, fields[i].type)
+            if !assignable(t, fields[i].type) {
+                error("The default for '{p.name}' must be {show(fields[i].type)}, but got {show(t)}", d.pos())
+            }
+        }
+    }
+
+    fn defineSymbol(target: Scope, name: String, sym: Sym, at: Pos) {
+        if target.symbols.containsKey(name) {
+            error("'{name}' is already defined", at)
+            return
+        }
+        target.symbols[name] = sym
+    }
+
+    // Checks one statement. Returns true if it never finishes normally (return, break, continue, ...)
+    fn checkStatement(stmt: Stmt): Bool {
+        match stmt {
+            ExprStmt(e, _, _) -> return norm(checkExpr(e, null, false)) == tNothing
+            LetStmt(decl) -> checkLet(decl)
+            AssignStmt(target, op, value, at, assignId) -> checkAssign(target, op, value, at, assignId)
+            ReturnStmt(value, at, _) -> {
+                checkReturn(value, at)
+                return true
+            }
+            BreakStmt(_, _) -> return true
+            ContinueStmt(_, _) -> return true
+            WhileStmt(condition, body, _, _) -> {
+                let cond = checkExpr(condition, tBool)
+                requireBool(cond, "The condition of 'while'", condition.pos())
+                checkBlock(body, null, false, narrowedScope(factsOf(condition).whenTrue))
+            }
+            ForStmt(names, iterable, body, at, _) -> checkFor(names, iterable, body, at)
+            // Declarations are handled by hoist, init blocks with their class
+            _ -> {}
+        }
+        return false
+    }
+
+    fn checkLet(stmt: LetDecl) {
+        let typeAnnotation = stmt.type
+        let declared = if typeAnnotation != null { resolveType(typeAnnotation) } else { null }
+        let t = checkExpr(stmt.value, declared)
+        var type = t
+        if declared != null {
+            if !assignable(t, declared) {
+                error("Expected a value of type {show(declared)}, but got {showValue(t)}", stmt.value.pos())
+            }
+            type = declared
+        } else if norm(t) == tNull {
+            error("Can't tell the type from null alone. Write it like: {if stmt.mutable { "var" } else { "let" }} {stmt.name}: String? = null", stmt.pos)
+            type = ErrorType
+        } else if norm(t) == tNothing {
+            type = tNothing
+        }
+        if scope.symbols.containsKey(stmt.name) {
+            error("'{stmt.name}' is already defined", stmt.pos)
+            return
+        }
+        letTypes[stmt.id] = type
+        let v = VarInfo(type, stmt.mutable, declared != null, null, UnusedVariable, stmt.name, stmt.pos)
+        scope.symbols[stmt.name] = VarSym(v)
+        if isTopLevel() {
+            v.topDecl = stmt
+            topFile[stmt.id] = currentFile
+        }
+    }
+
+    fn showValue(t: Type): String = if norm(t) == tNull { "null" } else { show(t) }
+
+    fn checkAssign(target: Expr, op: Token, value: Expr, at: Pos, assignId: Int) {
+        match target {
+            Get(obj, name, namePos, _, _) -> {
+                let objType = if obj is SuperExpr { ErrorType } else { checkExpr(obj) }
+                assignProperty(objType, name, op, value, namePos)
+            }
+            Variable(name, namePos, targetId) -> {
+                let resolved = resolve(name)
+                match resolved {
+                    MemberRef(thisType, _) -> {
+                        implicitThis[assignId] = thisType
+                        let p = quietProperty(thisType, name)
+                        if p != null {
+                            exprTypes[targetId] = p
+                        }
+                        assignProperty(thisType, name, op, value, namePos)
+                        return
+                    }
+                    _ -> {}
+                }
+                let sym = match resolved {
+                    SymRef(s) -> s
+                    _ -> null
+                }
+                match sym {
+                    null -> {
+                        error("Unknown variable '{name}'{didYouMean(name, visibleNames())}", namePos)
+                        checkExpr(value)
+                    }
+                    VarSym(v) -> {
+                        recordRef(assignId, sym)
+                        exprTypes[targetId] = v.type
+                        v.markAssigned()
+                        // x += 1 reads x
+                        if op.type != EQ {
+                            v.markUsed()
+                        }
+                        if !v.mutable {
+                            error("Cannot change '{name}' because it was declared with 'let'. Use 'var' if it needs to change", at)
+                        }
+                        let newType = assignedType(op, value, v.type)
+                        if !assignable(newType, v.type) {
+                            if v.declaredType {
+                                error("'{name}' has type {show(v.type)}, so it can't hold {showValue(newType)}", value.pos())
+                            } else {
+                                error("'{name}' is {show(v.type)}, so it can't hold {showValue(newType)}", value.pos())
+                            }
+                        }
+                    }
+                    _ -> {
+                        error("Only variables can be assigned to, and '{name}' isn't one", namePos)
+                        checkExpr(value)
+                    }
+                }
+            }
+            Index(obj, index, indexPos, _) -> {
+                let o = norm(nonNullForAccess(checkExpr(obj), "[ ]", indexPos))
+                var elementType = ErrorType
+                match o {
+                    ErrorType -> {}
+                    SimpleType("MutableList", args) -> {
+                        requireType(checkExpr(index, tInt), tInt, "List index", index.pos())
+                        elementType = args[0]
+                    }
+                    SimpleType("MutableMap", args) -> {
+                        let k = checkExpr(index, args[0])
+                        if !assignable(k, args[0]) {
+                            error("Map key must be {show(args[0])}, but got {show(k)}", index.pos())
+                        }
+                        elementType = args[1]
+                    }
+                    SimpleType(name, _) if name == "List" || name == "Map" -> {
+                        let make = if name == "List" { "mutableListOf() or call .toMutableList()" } else { "mutableMapOf() or call .toMutableMap()" }
+                        error("This {name} is read-only. Create it with {make}", indexPos)
+                        checkExpr(index)
+                    }
+                    _ -> error("Cannot assign to an index of a {show(o)}", indexPos)
+                }
+                let newType = assignedType(op, value, elementType)
+                if !assignable(newType, elementType) {
+                    error("This holds {show(elementType)}, so it can't hold {showValue(newType)}", value.pos())
+                }
+            }
+            _ -> checkExpr(value)
+        }
+    }
+
+    fn assignProperty(objType: Type, name: String, op: Token, value: Expr, at: Pos) {
+        let o = norm(objType)
+        if o is ErrorType {
+            checkExpr(value)
+            return
+        }
+        if o is NullableType {
+            error("Cannot set '.{name}' on a {show(o)}, which might be null. Check it with 'if x != null' first", at)
+            checkExpr(value)
+            return
+        }
+        if isData(o) {
+            error("Fields of data types can't be changed. Use copy({name} = ...) to make a changed copy", at)
+            checkExpr(value)
+            return
+        }
+        let found = if o is SimpleType { findProperty(o, name) } else { null }
+        if found == null {
+            error("{show(o)} has no property '{name}'", at)
+            checkExpr(value)
+            return
+        }
+        if !found.prop.mutable {
+            error("Cannot change '{name}' because it was declared with 'let'. Use 'var' if it needs to change", at)
+        }
+        let newType = assignedType(op, value, found.type)
+        if !assignable(newType, found.type) {
+            error("'{name}' has type {show(found.type)}, so it can't hold {showValue(newType)}", value.pos())
+        }
+    }
+
+    // The type a variable gets from `=`, `+=`, ...
+    fn assignedType(op: Token, valueExpr: Expr, current: Type): Type {
+        let value = checkExpr(valueExpr, if op.type == EQ { current } else { null })
+        let arithmetic = match op.type {
+            EQ -> return value
+            PLUS_EQ -> PLUS
+            MINUS_EQ -> MINUS
+            STAR_EQ -> STAR
+            SLASH_EQ -> SLASH
+            _ -> PERCENT
+        }
+        return arithmeticType(arithmetic, current, value, op.pos)
+    }
+
+    fn checkReturn(value: Expr?, at: Pos) {
+        if fnStack.isEmpty() {
+            return
+        }
+        let ctx = fnStack.last()
+        let expected = ctx.returnType
+        let isUnit = norm(expected) == tUnit
+        if value == null {
+            if !isUnit && !isError(expected) {
+                error("'{ctx.name}' must return {show(expected)}, so 'return' needs a value", at)
+            }
+            return
+        }
+        let t = checkExpr(value, if isUnit { null } else { expected })
+        if isUnit && norm(t) != tUnit {
+            error("'{ctx.name}' has no return type, so it can't return a value. Add one: fn {ctx.name}(...): {show(t)}", value.pos())
+        } else if !assignable(t, expected) {
+            error("'{ctx.name}' must return {show(expected)}, but got {showValue(t)}", value.pos())
+        }
+    }
+
+    fn checkFor(names: List<String>, iterable: Expr, body: Block, at: Pos) {
+        let t = norm(checkExpr(iterable))
+        let two = names.size == 2
+        let errorTypes = names.map({ n -> ErrorType })
+        let types = match t {
+            ErrorType -> errorTypes
+            SimpleType(name, args) if name == "Map" || name == "MutableMap" -> {
+                if !two {
+                    error("Loop over a Map with two names: for key, value in ...", at)
+                }
+                args
+            }
+            SimpleType(name, args) if name == "List" || name == "MutableList" -> if two { [tInt, args[0]] } else { [args[0]] }
+            SimpleType("Range", _) -> if two { [tInt, tInt] } else { [tInt] }
+            SimpleType("String", _) -> if two { [tInt, tChar] } else { [tChar] }
+            VarType(_) -> {
+                error("Can't work out what this is, so it can't be looped over. Add a type annotation", iterable.pos())
+                errorTypes
+            }
+            _ -> {
+                error("Cannot loop over a {show(t)}", iterable.pos())
+                errorTypes
+            }
+        }
+        let loopScope = Scope(scope)
+        for i in 0..<minOf(names.size, types.size) {
+            loopScope.symbols[names[i]] = VarSym(VarInfo(types[i], false, false, null, UnusedLoop, names[i], at))
+        }
+        checkBlock(body, null, false, loopScope)
+        warnUnused(loopScope)
+    }
+
+    // ---- Functions ----
+
+    fn sigOf(sym: FnInfo): Sig {
+        let cached = sym.sig
+        if cached != null {
+            return cached
+        }
+        let decl = sym.decl
+        let saved = scope
+        scope = sym.declScope
+        scope = withTypeParams(decl.typeParams.map({ tp -> tp.name }))
+        let params = decl.params.map({ p -> SigParam(p.name, resolveType(typeRef(p.type)), p.default != null, false) })
+        let receiverRef = decl.receiver
+        let receiver = if receiverRef != null { resolveType(receiverRef) } else { null }
+        let kind = if receiver != null { KindMethod } else { KindFunction }
+        let returnRef = decl.returnType
+        var ret = tUnit
+        if returnRef != null {
+            ret = resolveType(returnRef)
+        } else if !decl.expressionBody {
+            ret = tUnit
+        } else if sym.inferring {
+            error("'{decl.name}' calls itself, so it needs a return type, like: fn {decl.name}(...): Int", decl.pos)
+            ret = ErrorType
+        } else {
+            // Infer the return type from the body: fn double(x: Int) = x * 2
+            sym.inferring = true
+            let partial = Sig(decl.name, decl.typeParams, receiver, params, ErrorType, kind)
+            sym.sig = partial
+            let t = checkFunctionBodyWith(sym, partial, true)
+            sym.inferring = false
+            sym.sig = null
+            ret = t
+        }
+        let sig = Sig(decl.name, decl.typeParams, receiver, params, ret, kind)
+        sym.sig = sig
+        fnSigs[decl.id] = sig
+        scope = saved
+        return sig
+    }
+
+    fn checkFunctionBody(sym: FnInfo) {
+        if sym.decl.isAbstract {
+            sym.bodyChecked = true
+            sigOf(sym)
+            return
+        }
+        if sym.bodyChecked {
+            return
+        }
+        let sig = sigOf(sym)
+        // Inferring the return type checked it
+        if sym.bodyChecked {
+            return
+        }
+        checkFunctionBodyWith(sym, sig, false)
+    }
+
+    fn checkFunctionBodyWith(sym: FnInfo, sig: Sig, inferred: Bool): Type {
+        sym.bodyChecked = true
+        let decl = sym.decl
+        let bodyScope = Scope(sym.declScope)
+        bodyScope.typeParams.addAll(decl.typeParams.map({ tp -> tp.name }))
+        // An extension function
+        if sig.receiver != null {
+            bodyScope.thisType = sig.receiver
+        }
+        let saved = scope
+        scope = bodyScope
+        for i in 0..<minOf(decl.params.size, sig.params.size) {
+            let p = decl.params[i]
+            let sp = sig.params[i]
+            let d = p.default
+            if d != null {
+                let t = checkExpr(d, sp.type)
+                if !assignable(t, sp.type) {
+                    error("The default for '{p.name}' must be {show(sp.type)}, but got {show(t)}", d.pos())
+                }
+            }
+            scope.symbols[p.name] = VarSym(VarInfo(sp.type, false, true, null, null, p.name, p.pos))
+        }
+        fnStack.add(FnContext(decl.name, if inferred { ErrorType } else { sig.ret }, false, inferred))
+        var result = tUnit
+        if decl.expressionBody {
+            let expr = match decl.body.statements[0] {
+                ExprStmt(e, _, _) -> e
+                _ -> panic("An expression body must be an expression")
+            }
+            let t = checkExpr(expr, if inferred { null } else { sig.ret })
+            if !inferred && !assignable(t, sig.ret) {
+                error("'{decl.name}' must return {show(sig.ret)}, but got {showValue(t)}", expr.pos())
+            }
+            result = t
+        } else {
+            let t = checkStatements(decl.body.statements, null, false)
+            let ret = norm(sig.ret)
+            if ret != tUnit && !(ret is ErrorType) && norm(t) != tNothing {
+                error("'{decl.name}' can reach its end without returning a {show(ret)}", decl.body.pos)
+            }
+        }
+        fnStack.removeAt(fnStack.size - 1)
+        scope = saved
+        return result
+    }
+
+    // ---- Expressions ----
+
+    // Returns the type of [expr]. [expected] is the type the surrounding code wants, which helps
+    // inference (lambda parameters, empty lists). [used] is false when the value is thrown away,
+    // so `if`/`match` branches may have different types
+    fn checkExpr(expr: Expr, expected: Type? = null, used: Bool = true): Type {
+        let t = checkExprInner(expr, expected, used)
+        exprTypes[expr.id()] = t
+        return t
+    }
+
+    fn checkExprInner(expr: Expr, expected: Type?, used: Bool): Type = match expr {
+        IntLit(_, _, _) -> tInt
+        FloatLit(_, _, _) -> tFloat
+        StringLit(_, _, _) -> tString
+        CharLit(_, _, _) -> tChar
+        BoolLit(_, _, _) -> tBool
+        NullLit(_, _) -> tNull
+        Variable(name, at, varId) -> variableType(name, at, varId)
+        StringTemplate(parts, _, _) -> {
+            for part in parts {
+                match part {
+                    ExprChunk(e) -> checkExpr(e)
+                    _ -> {}
+                }
+            }
+            tString
+        }
+        Unary(op, operand, at, _) -> unaryType(op, operand, at)
+        Binary(left, op, right, at, _) -> binaryType(left, op, right, at, expected)
+        RangeExpr(start, end, _, at, _) -> {
+            let a = checkExpr(start, tInt)
+            let b = checkExpr(end, tInt)
+            if !assignable(a, tInt) || !assignable(b, tInt) {
+                error("Ranges need Int values, but got {show(a)} and {show(b)}", at)
+            }
+            tRange
+        }
+        IfExpr(condition, thenBlock, elseBlock, at, ifId) -> ifType(condition, thenBlock, elseBlock, at, ifId, expected, used)
+        MatchExpr(subject, arms, at, _) -> matchType(subject, arms, at, expected, used)
+        ListLit(items, at, _) -> listType(items, at, expected)
+        MapLit(entries, at, _) -> mapType(entries, at, expected)
+        Index(obj, index, at, _) -> indexType(obj, index, at)
+        Get(obj, name, at, safe, getId) -> getType(obj, name, at, safe, getId)
+        Call(call) -> callType(call, expected)
+        Lambda(params, body, at, _) -> lambdaType(params, body, at, expected)
+        IsExpr(value, target, _, isId) -> {
+            checkExpr(value)
+            resolveIsTarget(target, isId)
+            tBool
+        }
+        TryExpr(value, at, _) -> tryType(value, at)
+        ThisExpr(at, _) -> {
+            let t = thisType()
+            if t == null {
+                error("'this' can only be used inside a class or extension function", at)
+                ErrorType
+            } else {
+                t
+            }
+        }
+        SuperExpr(at, _) -> {
+            error("'super' must be followed by a method call, like super.speak()", at)
+            ErrorType
+        }
+    }
+
+    // `try r`: r must be a Result, and the function must return a Result whose error type fits
+    fn tryType(value: Expr, at: Pos): Type {
+        let t = norm(checkExpr(value))
+        if t is ErrorType {
+            return ErrorType
+        }
+        let args = simpleArgs(t)
+        if simpleName(t) != "Result" || args.size != 2 {
+            error("'try' needs a Result, but got {show(t)}", at)
+            return ErrorType
+        }
+        if fnStack.isEmpty() {
+            error("'try' can only be used inside a fn that returns a Result", at)
+            return args[0]
+        }
+        let ctx = fnStack.last()
+        if ctx.isLambda {
+            error("'try' can't be used in a lambda. Use match, or getOrElse()", at)
+        } else if ctx.inferring {
+            error("'{ctx.name}' uses 'try', so it needs a return type, like: fn {ctx.name}(...): Result<Int, String>", at)
+        } else {
+            let ret = norm(ctx.returnType)
+            if ret is ErrorType {
+                return args[0]
+            }
+            let retArgs = simpleArgs(ret)
+            if simpleName(ret) != "Result" || retArgs.size != 2 {
+                error("'try' passes errors on to the caller, so '{ctx.name}' must return a Result, like Result<{show(ret)}, {show(args[1])}>", at)
+            } else if !assignable(args[1], retArgs[1]) {
+                error("This error is a {show(args[1])}, but '{ctx.name}' returns errors of type {show(retArgs[1])}", at)
+            }
+        }
+        return args[0]
+    }
+
+    fn thisType(): Type? {
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            let t = current.thisType
+            if t != null {
+                return t
+            }
+            s = current.parent
+        }
+        return null
+    }
+
+    fn currentClass(): ClassInfo? {
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            let c = current.classInfo
+            if c != null {
+                return c
+            }
+            s = current.parent
+        }
+        return null
+    }
+
+    // Finds what a name means: local names first, then members of `this`, then outer names
+    fn resolve(name: String): Resolved? {
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            let sym = current.symbols[name]
+            if sym != null {
+                return SymRef(sym)
+            }
+            let t = current.thisType
+            if t != null && hasMember(t, name) {
+                return MemberRef(t, name)
+            }
+            s = current.parent
+        }
+        return null
+    }
+
+    // ---- Classes ----
+
+    // A data type, enum or class: one in scope, or else any in the program (type names are unique across files)
+    fn zynType(name: String): TypeInfo? = scope.lookupType(name) ?? allTypes[name]
+
+    fn classInfoOf(t: Type): ClassInfo? {
+        let name = simpleName(t)
+        if name == null {
+            return null
+        }
+        return classOf(zynType(name))
+    }
+
+    fn argsMap(info: ClassInfo, t: Type): Map<String, Type> = zipMap(info.typeParams, simpleArgs(t))
+
+    // The superclass and interfaces of a class type, with its type arguments filled in
+    fn supertypesOf(t: Type): List<Type> {
+        let info = classInfoOf(t)
+        if info == null {
+            return []
+        }
+        let map = argsMap(info, t)
+        let result = mutableListOf<Type>()
+        let superclass = info.superclass
+        if superclass != null {
+            result.add(substitute(superclass, map))
+        }
+        for i in info.interfaces {
+            result.add(substitute(i, map))
+        }
+        return result
+    }
+
+    // A property of a class type (including inherited ones), with its type
+    fn findProperty(t: Type, name: String): FoundProperty? {
+        let info = classInfoOf(t)
+        if info == null {
+            return null
+        }
+        let p = info.properties[name]
+        if p != null {
+            return FoundProperty(p, substitute(propertyType(info, p), argsMap(info, t)))
+        }
+        let superclass = info.superclass
+        if superclass == null {
+            return null
+        }
+        return findProperty(substitute(superclass, argsMap(info, t)), name)
+    }
+
+    // A method of a class type: its own, its superclass's, or an interface's. Includes the type arguments
+    fn findMethod(t: Type, name: String): FoundMethod? {
+        let info = classInfoOf(t)
+        if info == null {
+            return null
+        }
+        let map = argsMap(info, t)
+        let m = info.methods[name]
+        if m != null {
+            return FoundMethod(m, map)
+        }
+        for s in supertypesOf(t) {
+            let found = findMethod(s, name)
+            if found != null {
+                return found
+            }
+        }
+        return null
+    }
+
+    fn methodSig(m: MethodInfo, map: Map<String, Type>): Sig {
+        let sig = sigOf(m.sym)
+        return Sig(sig.name, sig.typeParams, null, sig.params.map({ p -> SigParam(p.name, substitute(p.type, map), p.hasDefault, false) }),
+            substitute(sig.ret, map), KindMethod)
+    }
+
+    fn propertyType(info: ClassInfo, p: PropInfo): Type {
+        let known = p.type
+        if known != null {
+            return known
+        }
+        if p.inferring {
+            error("Can't work out the type of '{p.name}' because it depends on itself. Add a type: let {p.name}: Int = ...", info.decl.pos)
+            return ErrorType
+        }
+        let init = p.init ?? panic("A property without a type or a value")
+        p.inferring = true
+        let saved = scope
+        scope = constructorScope(info)
+        let t = checkExpr(init)
+        scope = saved
+        p.inferring = false
+        if norm(t) == tNull {
+            error("Can't tell the type of '{p.name}' from null alone. Add a type: var {p.name}: String? = null", init.pos())
+            p.type = ErrorType
+            return ErrorType
+        }
+        p.type = t
+        return t
+    }
+
+    // Where property initializers, init blocks and the superclass call run: constructor parameters are visible
+    fn constructorScope(info: ClassInfo): Scope {
+        let s = Scope(info.classScope)
+        let sig = info.ctorSig
+        if sig == null {
+            return s
+        }
+        for i in 0..<minOf(sig.params.size, info.decl.params.size) {
+            let p = sig.params[i]
+            s.symbols[p.name] = VarSym(VarInfo(p.type, false, true, null, null, p.name, info.decl.params[i].param.pos))
+        }
+        return s
+    }
+
+    // True if `this.name` exists, so a bare `name` can mean it. Reports no errors
+    fn hasMember(t: Type, name: String): Bool {
+        let n = norm(t)
+        if !(n is SimpleType) {
+            return false
+        }
+        if classInfoOf(n) != null {
+            return findProperty(n, name) != null || findMethod(n, name) != null ||
+                extensionSigs(name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) })
+        }
+        if quietProperty(n, name) != null {
+            return true
+        }
+        if name == "copy" && isData(n) {
+            return true
+        }
+        if extensionSigs(name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }) {
+            return true
+        }
+        let builtinMethods = methods[name]
+        return builtinMethods != null && builtinMethods.any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) })
+    }
+
+    fn quietProperty(t: Type, name: String): Type? {
+        let saved = errors
+        errors = mutableListOf()
+        let p = property(t, name, Pos(0, 0, ""))
+        errors = saved
+        return p
+    }
+
+    // User extension functions named [name], from the innermost scope outwards
+    fn extensionSigs(name: String): List<Sig> = callableSigs(name).filter({ sig -> sig.kind == KindMethod && !sig.isBuiltin })
+
+    // Everything callable named [name] that extension functions and built-ins provide, innermost first.
+    // Stops at any other kind of name (a local variable or fn hides outer ones)
+    fn callableSigs(name: String): List<Sig> {
+        let result = mutableListOf<Sig>()
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            match current.symbols[name] {
+                null -> {}
+                ExtensionSym(functions) -> {
+                    for f in functions {
+                        result.add(sigOf(f))
+                    }
+                }
+                BuiltinSym(sigs) -> result.addAll(sigs)
+                _ -> return result
+            }
+            s = current.parent
+        }
+        return result
+    }
+
+    fn defineClass(info: ClassInfo) {
+        let decl = info.decl
+        let outer = scope
+        scope = withTypeParams(info.typeParams)
+        for ref in decl.supers {
+            let t = norm(resolveType(ref.type))
+            let tName = simpleName(t)
+            if tName == null {
+                continue
+            }
+            let target = classOf(zynType(tName))
+            if target == null {
+                error("Can't extend '{tName}'. Only open classes and interfaces can be extended", ref.pos)
+            } else if target.isInterface() {
+                if ref.args != null {
+                    error("'{tName}' is an interface, so it has no constructor. Remove the ( )", ref.pos)
+                }
+                info.interfaces = info.interfaces + [t]
+            } else if decl.isInterface {
+                error("An interface can only extend other interfaces", ref.pos)
+            } else if ref.args == null {
+                error("Call the superclass's constructor: {tName}(...)", ref.pos)
+            } else if info.superclass != null {
+                error("A class can only extend one class", ref.pos)
+            } else {
+                if !target.decl.isOpen {
+                    error("'{tName}' isn't open, so it can't be extended. Declare it as 'open class {tName}'", ref.pos)
+                }
+                // Even if it isn't open, to avoid follow-up errors
+                info.superclass = t
+            }
+        }
+
+        let params = decl.params.map({ cp -> SigParam(cp.param.name, resolveType(typeRef(cp.param.type)), cp.param.default != null, false) })
+        let ctorSig = Sig(decl.name, decl.typeParams, null, params, info.type(), KindConstructor)
+        info.ctorSig = ctorSig
+        for i in 0..<decl.params.size {
+            let cp = decl.params[i]
+            if cp.property {
+                info.properties[cp.param.name] = PropInfo(cp.param.name, cp.mutable, null, params[i].type)
+            }
+        }
+        for member in decl.members {
+            match member {
+                LetStmt(l) -> {
+                    if info.properties.containsKey(l.name) || info.methods.containsKey(l.name) {
+                        error("'{l.name}' is already defined in {decl.name}", l.pos)
+                    } else {
+                        let typeAnnotation = l.type
+                        info.properties[l.name] = PropInfo(l.name, l.mutable, l.value, if typeAnnotation != null { resolveType(typeAnnotation) } else { null })
+                    }
+                }
+                FnDecl(f) -> {
+                    if info.properties.containsKey(f.name) || info.methods.containsKey(f.name) {
+                        error("'{f.name}' is already defined in {decl.name}", f.pos)
+                    } else {
+                        info.methods[f.name] = MethodInfo(FnInfo(f, info.classScope), info)
+                    }
+                }
+                _ -> {}
+            }
+        }
+        scope = outer
+        if decl.isInterface {
+            defineSymbol(outer, decl.name, InterfaceSym(info), decl.pos)
+        } else {
+            defineSymbol(outer, decl.name, ConstructorSym(ctorSig, null, null, info), decl.pos)
+        }
+        outer.pendingClasses.add(info)
+    }
+
+    fn directSupers(info: ClassInfo): List<Type> {
+        let superclass = info.superclass
+        if superclass == null {
+            return info.interfaces
+        }
+        return [superclass] + info.interfaces
+    }
+
+    fn checkInheritanceCycles(classes: List<ClassInfo>) {
+        for info in classes {
+            let seen = mutableListOf(info.name)
+            var frontier = directSupers(info)
+            while frontier.isNotEmpty() {
+                if frontier.any({ t -> simpleName(t) == info.name }) {
+                    error("'{info.name}' inherits from itself", info.decl.pos)
+                    info.superclass = null
+                    info.interfaces = []
+                    break
+                }
+                let next = mutableListOf<Type>()
+                for t in frontier {
+                    if addNew(seen, simpleName(t) ?? "") {
+                        let i = classInfoOf(t)
+                        if i != null {
+                            next.addAll(directSupers(i))
+                        }
+                    }
+                }
+                frontier = next
+            }
+        }
+    }
+
+    fn checkClass(info: ClassInfo) {
+        let decl = info.decl
+        let ctorSig = info.ctorSig ?? panic("A class without a constructor")
+        let saved = scope
+        scope = constructorScope(info)
+        for i in 0..<minOf(decl.params.size, ctorSig.params.size) {
+            let cp = decl.params[i]
+            let sp = ctorSig.params[i]
+            let d = cp.param.default
+            if d != null {
+                let t = checkExpr(d, sp.type)
+                if !assignable(t, sp.type) {
+                    error("The default for '{cp.param.name}' must be {show(sp.type)}, but got {show(t)}", d.pos())
+                }
+            }
+        }
+        // The superclass's constructor
+        let superRef = decl.supers.find({ r -> r.args != null })
+        let superclass = info.superclass
+        if superRef != null && superclass != null {
+            let superSym = scope.lookup(simpleName(superclass) ?? "")
+            match superSym {
+                ConstructorSym(superSig, _, _, _) -> {
+                    let call = CallNode(Variable(simpleName(superclass) ?? "", superRef.pos, nextId()), superRef.args ?? [], superRef.pos, superRef.named, [], [], nextId())
+                    let ret = callSig(superSig, null, call, false)
+                    assignable(ret, superclass)
+                }
+                _ -> {}
+            }
+        }
+        for member in decl.members {
+            match member {
+                LetStmt(l) -> {
+                    let prop = info.properties[l.name]
+                    if prop != null {
+                        let declared = if l.type != null { prop.type } else { null }
+                        if declared != null {
+                            let t = checkExpr(l.value, declared)
+                            if !assignable(t, declared) {
+                                error("Expected a value of type {show(declared)}, but got {showValue(t)}", l.value.pos())
+                            }
+                        } else {
+                            propertyType(info, prop)
+                        }
+                        // Properties can't hide the superclass's
+                        if superclass != null && findProperty(superclass, l.name) != null {
+                            error("'{l.name}' is already a property of {simpleName(superclass) ?? ""}", l.pos)
+                        }
+                    }
+                }
+                InitBlock(body, _, _) -> checkBlock(body, null, false)
+                _ -> {}
+            }
+        }
+        scope = saved
+        for m in info.methods.values {
+            checkFunctionBody(m.sym)
+        }
+        checkOverrides(info)
+        checkAnnotations(decl.annotations)
+        for member in decl.members {
+            match member {
+                FnDecl(f) -> checkAnnotations(f.annotations)
+                LetStmt(l) -> checkAnnotations(l.annotations)
+                _ -> {}
+            }
+        }
+    }
+
+    fn checkOverrides(info: ClassInfo) {
+        let self = info.type()
+        let supers = supertypesOf(self)
+        for m in info.methods.values {
+            let decl = m.decl()
+            var inherited: FoundMethod? = null
+            for s in supers {
+                if inherited == null {
+                    inherited = findMethod(s, decl.name)
+                }
+            }
+            let found = inherited
+            if found == null {
+                if decl.isOverride {
+                    error("'{decl.name}' doesn't override anything. Remove 'override'", decl.pos)
+                }
+                continue
+            }
+            let parent = found.method
+            let owner = parent.owner
+            if !decl.isOverride {
+                error("'{decl.name}' is already in {owner.name}. Mark it 'override' to replace it", decl.pos)
+            } else if !owner.isInterface() && !parent.decl().isOpen && !parent.decl().isOverride {
+                error("'{decl.name}' in {owner.name} isn't open, so it can't be overridden. Declare it 'open fn {decl.name}'", decl.pos)
+            } else {
+                let mine = sigOf(m.sym)
+                let theirs = methodSig(parent, found.map)
+                var same = mine.params.size == theirs.params.size
+                if same {
+                    for i in 0..<mine.params.size {
+                        if same && !sameType(mine.params[i].type, theirs.params[i].type) {
+                            same = false
+                        }
+                    }
+                }
+                same = same && assignable(mine.ret, theirs.ret)
+                if !same {
+                    let shown = "(" + theirs.params.joinToString(", ", { p -> "{p.name}: {show(p.type)}" }) + "): " + show(theirs.ret)
+                    error("'{decl.name}' must match the version in {owner.name}: fn {decl.name}{shown}", decl.pos)
+                }
+            }
+        }
+
+        // A class must implement every interface method that has no default body
+        if info.isInterface() {
+            return
+        }
+        for required in abstractMethods(self) {
+            let m = required.method
+            let impl = findMethod(self, m.decl().name)
+            if impl == null || impl.method.decl().isAbstract {
+                error("{info.name} must implement '{m.decl().name}' from {m.owner.name}", info.decl.pos)
+            }
+        }
+    }
+
+    // Interface methods without a body, from all interfaces a type has
+    fn abstractMethods(t: Type): List<FoundMethod> {
+        let info = classInfoOf(t)
+        if info == null {
+            return []
+        }
+        let result = mutableListOf<FoundMethod>()
+        if info.isInterface() {
+            for m in info.methods.values {
+                if m.decl().isAbstract {
+                    result.add(FoundMethod(m, argsMap(info, t)))
+                }
+            }
+        }
+        for s in supertypesOf(t) {
+            result.addAll(abstractMethods(s))
+        }
+        return result
+    }
+
+    fn variableType(name: String, at: Pos, varId: Int): Type {
+        // The parser's stand-in for a missing expression (in editors): already reported as a syntax error
+        if name.isEmpty() {
+            return ErrorType
+        }
+        let resolved = resolve(name)
+        match resolved {
+            MemberRef(thisType, _) -> {
+                implicitThis[varId] = thisType
+                let p = memberProperty(thisType, name, at)
+                if p == null {
+                    error("'{name}' is a method, so it needs parentheses: {name}()", at)
+                    return ErrorType
+                }
+                return p
+            }
+            _ -> {}
+        }
+        let sym = match resolved {
+            SymRef(s) -> s
+            _ -> null
+        }
+        recordRef(varId, sym)
+        return symbolType(sym, name, at, varId)
+    }
+
+    // The type of `this.name` as a value (not a call), or null if it's a method
+    fn memberProperty(thisType: Type, name: String, at: Pos): Type? = property(thisType, name, at)
+
+    fn symbolType(sym: Sym?, name: String, at: Pos, nodeId: Int): Type = match sym {
+        null -> {
+            error("Unknown variable '{name}'{didYouMean(name, visibleNames())}", at)
+            ErrorType
+        }
+        InterfaceSym(_) -> {
+            error("'{name}' is an interface, not a value", at)
+            ErrorType
+        }
+        ExtensionSym(_) -> {
+            error("'{name}' is an extension function. Call it: x.{name}() or x |> {name}", at)
+            ErrorType
+        }
+        ModuleSym(_, _) -> {
+            error("'{name}' is a module. Use what's in it, like {name}.something", at)
+            ErrorType
+        }
+        VarSym(v) -> {
+            v.markUsed()
+            v.type
+        }
+        FnSym(f) -> instantiateAsValue(sigOf(f))
+        ConstructorSym(sig, _, _, _) -> instantiateAsValue(sig)
+        UnitVariantSym(v) -> {
+            variantRefs[nodeId] = v
+            variantValueType(v)
+        }
+        EnumTypeSym(info) -> {
+            error("'{name}' is an enum type. Use one of its variants, like {name}.{info.variants[0].name}", at)
+            ErrorType
+        }
+        AmbiguousSym(ambiguousName, owners) -> ambiguous(ambiguousName, owners, at)
+        BuiltinSym(sigs) -> {
+            let sig = sigs[0]
+            if sigs.size == 1 && sig.receiver == null {
+                instantiateAsValue(sig)
+            } else {
+                error("'{name}' can only be called, not used as a value. Wrap it in a lambda: \{ {name}(it) \}", at)
+                ErrorType
+            }
+        }
+    }
+
+    fn ambiguous(name: String, owners: List<String>, at: Pos): Type {
+        let options = owners.joinToString(" or ", { o -> "{o}.{name}" })
+        error("'{name}' is a variant of {owners.joinToString(" and ")}. Write {options}", at)
+        return ErrorType
+    }
+
+    // The type of a fieldless variant like `None`: unused type parameters become Nothing, so it fits any Option<T>
+    fn variantValueType(v: VariantInfo): Type = SimpleType(v.owner.name, v.owner.typeParams.map({ p -> tNothing }))
+
+    fn freshMap(typeParams: List<TypeParam>): MutableMap<String, Type> {
+        let map = mutableMapOf<String, Type>()
+        for tp in typeParams {
+            map[tp.name] = freshVar()
+        }
+        return map
+    }
+
+    fn instantiateAsValue(sig: Sig): Type {
+        let map = freshMap(sig.typeParams)
+        return FnType(sig.params.map({ p -> substitute(p.type, map) }), substitute(sig.ret, map))
+    }
+
+    fn requireBool(t: Type, what: String, at: Pos) {
+        if !assignable(t, tBool) {
+            error("{what} must be a Bool, but got {show(t)}", at)
+        }
+    }
+
+    fn requireType(t: Type, expected: Type, what: String, at: Pos) {
+        if !assignable(t, expected) {
+            error("{what} must be {show(expected)}, but got {show(t)}", at)
+        }
+    }
+
+    fn unaryType(op: Token, operand: Expr, at: Pos): Type {
+        let t = checkExpr(operand)
+        let n = norm(t)
+        if op.type == MINUS {
+            if n is ErrorType {
+                return ErrorType
+            }
+            if n is VarType {
+                assignable(n, tInt)
+                return tInt
+            }
+            if n == tInt || n == tFloat {
+                return n
+            }
+            error("Cannot negate a {show(n)}", at)
+            return ErrorType
+        }
+        if !assignable(t, tBool) {
+            error("'!' needs a Bool, but got {show(t)}", at)
+        }
+        return tBool
+    }
+
+    fn isNumber(t: Type): Bool {
+        let n = norm(t)
+        return n == tInt || n == tFloat
+    }
+
+    // If one side is still unknown and the other is a plain type, assume they're the same: `\{ it + 1 \}`
+    fn guessFrom(a: Type, b: Type) {
+        let na = norm(a)
+        let nb = norm(b)
+        if na is VarType && !(nb is VarType) && !(nb is ErrorType) {
+            assignable(na, nb)
+        } else if nb is VarType && !(na is VarType) && !(na is ErrorType) {
+            assignable(nb, na)
+        }
+    }
+
+    fn isListName(name: String?): Bool = name == "List" || name == "MutableList"
+
+    fn arithmeticType(op: TokenType, left: Type, right: Type, at: Pos): Type {
+        guessFrom(left, right)
+        let a = norm(left)
+        let b = norm(right)
+        if a is ErrorType || b is ErrorType {
+            return ErrorType
+        }
+        let symbol = match op {
+            PLUS -> "+"
+            MINUS -> "-"
+            STAR -> "*"
+            SLASH -> "/"
+            PERCENT -> "%"
+            _ -> "null"
+        }
+        if a is VarType || b is VarType {
+            error("Can't work out the types for '{symbol}'. Add type annotations, like \{ a: Int, b: Int -> a + b \}", at)
+            return ErrorType
+        }
+        if op == PLUS && a == tString {
+            return tString
+        }
+        if op == PLUS && isListName(simpleName(a)) && isListName(simpleName(b)) {
+            let joined = join([listOfType(simpleArgs(a)[0]), listOfType(simpleArgs(b)[0])])
+            if joined != null {
+                return joined
+            }
+        }
+        if a == tInt && b == tInt {
+            return tInt
+        }
+        if isNumber(a) && isNumber(b) {
+            return tFloat
+        }
+        error("Cannot use '{symbol}' on {show(a)} and {show(b)}", at)
+        return ErrorType
+    }
+
+    fn binaryType(leftExpr: Expr, op: Token, rightExpr: Expr, at: Pos, expected: Type?): Type {
+        let opType = op.type
+        if opType == AND_AND || opType == OR_OR {
+            let left = checkExpr(leftExpr, tBool)
+            let leftFacts = factsOf(leftExpr)
+            let saved = scope
+            scope = narrowedScope(if opType == AND_AND { leftFacts.whenTrue } else { leftFacts.whenFalse })
+            let right = checkExpr(rightExpr, tBool)
+            scope = saved
+            for t in [left, right] {
+                if !assignable(t, tBool) {
+                    error("'{op.text}' needs Bool values, but got {show(t)}", at)
+                }
+            }
+            return tBool
+        }
+        if opType == QUESTION_QUESTION {
+            let left = checkExpr(leftExpr, if expected != null { nullable(expected) } else { null })
+            let right = checkExpr(rightExpr, expected ?? nonNull(left))
+            let l = nonNull(left)
+            guessFrom(l, right)
+            let joined = join([l, right])
+            if joined == null {
+                error("The two sides of '??' have different types: {show(l)} and {show(right)}", at)
+                return ErrorType
+            }
+            return joined
+        }
+
+        let left = checkExpr(leftExpr)
+        let right = checkExpr(rightExpr)
+        if opType == PLUS || opType == MINUS || opType == STAR || opType == SLASH || opType == PERCENT {
+            return arithmeticType(opType, left, right, at)
+        }
+        if opType == EQ_EQ || opType == BANG_EQ {
+            guessFrom(left, right)
+            let comparable = (isNumber(left) && isNumber(right)) ||
+                assignable(left, right) || assignable(right, left) ||
+                assignable(nonNull(left), nonNull(right)) || assignable(nonNull(right), nonNull(left))
+            if !comparable {
+                error("Comparing {showValue(left)} and {showValue(right)} with '{op.text}' is always {opType == BANG_EQ}", at)
+            }
+            return tBool
+        }
+        // < <= > >=
+        guessFrom(left, right)
+        let a = norm(left)
+        let b = norm(right)
+        let ok = a is ErrorType || b is ErrorType || (isNumber(a) && isNumber(b)) ||
+            (a == b && (a == tString || a == tChar || a == tBool))
+        if !ok {
+            error("Cannot compare {show(a)} and {show(b)} with '{op.text}'", op.pos)
+        }
+        return tBool
+    }
+
+    // The common type of several branches, or null if they don't fit together. Nothing (from return/break) is ignored
+    fn join(types: List<Type>): Type? {
+        let real = types.filter({ t -> norm(t) != tNothing })
+        if real.isEmpty() {
+            return tNothing
+        }
+        var result = real[0]
+        for i in 1..<real.size {
+            let joined = join2(result, real[i])
+            if joined == null {
+                return null
+            }
+            result = joined
+        }
+        return result
+    }
+
+    fn join2(a: Type, b: Type): Type? {
+        if assignable(b, a) {
+            return a
+        }
+        if assignable(a, b) {
+            return b
+        }
+        let na = norm(a)
+        let nb = norm(b)
+        if na is NullableType || nb is NullableType {
+            let inner = join2(nonNull(na), nonNull(nb))
+            if inner == null {
+                return null
+            }
+            return nullable(inner)
+        }
+        // Ok(1) and Err("x") join to Result<Int, String>; [1] and [] to List<Int>
+        let aName = simpleName(na)
+        let bName = simpleName(nb)
+        let aArgs = simpleArgs(na)
+        let bArgs = simpleArgs(nb)
+        if aName != null && bName != null && aName == bName && aArgs.size == bArgs.size && aArgs.isNotEmpty() && !aName.startsWith("Mutable") {
+            let args = mutableListOf<Type?>()
+            for i in 0..<aArgs.size {
+                args.add(join2(aArgs[i], bArgs[i]))
+            }
+            if args.all({ x -> x != null }) {
+                return SimpleType(aName, args.map({ x -> x ?? ErrorType }))
+            }
+        }
+        // Dog and Cat join to Animal: the nearest supertype both fit
+        if aName != null && bName != null {
+            var frontier = supertypesOf(na)
+            while frontier.isNotEmpty() {
+                for s in frontier {
+                    if assignable(nb, s) {
+                        return s
+                    }
+                }
+                frontier = frontier.flatMap({ s -> supertypesOf(s) })
+            }
+        }
+        return null
+    }
+
+    // ---- if and smart casts ----
+
+    fn nonNullFact(e: Expr): List<Fact> {
+        match e {
+            Variable(name, _, _) -> {
+                let v = varOf(scope.lookup(name))
+                if v == null || v.mutable || !isNullable(v.type) {
+                    return []
+                }
+                return [Fact(name, nonNull(v.type), v)]
+            }
+            _ -> return []
+        }
+    }
+
+    // What we learn from a condition being true or false, e.g. `x != null` means x isn't null
+    fn factsOf(cond: Expr): Facts {
+        match cond {
+            Binary(left, op, right, _, _) -> {
+                if (op.type == BANG_EQ || op.type == EQ_EQ) && (isNullLit(right) || isNullLit(left)) {
+                    let other = if isNullLit(right) { left } else { right }
+                    let f = nonNullFact(other)
+                    return if op.type == BANG_EQ { Facts(f, []) } else { Facts([], f) }
+                }
+                if op.type == AND_AND {
+                    let a = factsOf(left)
+                    let saved = scope
+                    scope = narrowedScope(a.whenTrue)
+                    let b = factsOf(right)
+                    scope = saved
+                    return Facts(a.whenTrue + b.whenTrue, [])
+                }
+                if op.type == OR_OR {
+                    let a = factsOf(left)
+                    let saved = scope
+                    scope = narrowedScope(a.whenFalse)
+                    let b = factsOf(right)
+                    scope = saved
+                    return Facts([], a.whenFalse + b.whenFalse)
+                }
+                return Facts([], [])
+            }
+            Unary(op, operand, _, _) if op.type == BANG -> {
+                let f = factsOf(operand)
+                return Facts(f.whenFalse, f.whenTrue)
+            }
+            IsExpr(Variable(name, _, _), target, _, _) -> {
+                let v = varOf(scope.lookup(name))
+                let targetType = isTargetType(target)
+                if v == null || v.mutable || targetType == null {
+                    return Facts([], [])
+                }
+                return Facts([Fact(name, targetType, v)], [])
+            }
+            _ -> return Facts([], [])
+        }
+    }
+
+    fn narrowedScope(facts: List<Fact>): Scope {
+        let s = Scope(scope)
+        for f in facts {
+            s.symbols[f.name] = VarSym(narrowed(f))
+        }
+        return s
+    }
+
+    fn ifType(condition: Expr, thenBlock: Block, elseBlock: Block?, at: Pos, ifId: Int, expected: Type?, used: Bool): Type {
+        let cond = checkExpr(condition, tBool)
+        requireBool(cond, "The condition of 'if'", condition.pos())
+        let f = factsOf(condition)
+        let valueWanted = used && elseBlock != null
+        let thenType = checkBlock(thenBlock, expected, valueWanted, narrowedScope(f.whenTrue))
+        if norm(thenType) == tNothing {
+            divergingThen[ifId] = true
+        }
+        if elseBlock == null {
+            return tUnit
+        }
+        let elseType = checkBlock(elseBlock, expected, valueWanted, narrowedScope(f.whenFalse))
+        if norm(thenType) == tNothing && norm(elseType) == tNothing {
+            return tNothing
+        }
+        if !used {
+            return tUnit
+        }
+        if expected != null && assignable(thenType, expected) && assignable(elseType, expected) {
+            return expected
+        }
+        let joined = join([thenType, elseType])
+        if joined == null {
+            error("The branches of 'if' have different types: {show(thenType)} and {show(elseType)}", at)
+            return ErrorType
+        }
+        return joined
+    }
+
+    // ---- Collections ----
+
+    fn elementExpected(expected: Type?, a: String, b: String): List<Type>? {
+        if expected == null {
+            return null
+        }
+        let e = nonNull(expected)
+        let name = simpleName(e)
+        if name == a || name == b {
+            return simpleArgs(e)
+        }
+        return null
+    }
+
+    fn listType(items: List<Expr>, at: Pos, expected: Type?): Type {
+        let args = elementExpected(expected, "List", "MutableList")
+        let elemExpected = if args != null { args[0] } else { null }
+        if items.isEmpty() {
+            return listOfType(elemExpected ?? freshVar())
+        }
+        let types = items.map({ item -> checkExpr(item, elemExpected) })
+        let elem = join(types)
+        if elem == null {
+            error("List items have different types: {types.map({ t -> show(t) }).distinct().joinToString(" and ")}", at)
+            return listOfType(ErrorType)
+        }
+        return listOfType(elem)
+    }
+
+    fn mapType(entries: List<MapEntry>, at: Pos, expected: Type?): Type {
+        let args = elementExpected(expected, "Map", "MutableMap")
+        let keyExpected = if args != null { args[0] } else { null }
+        let valueExpected = if args != null { args[1] } else { null }
+        if entries.isEmpty() {
+            return mapOfType(keyExpected ?? freshVar(), valueExpected ?? freshVar())
+        }
+        let keys = entries.map({ e -> checkExpr(e.key, keyExpected) })
+        let values = entries.map({ e -> checkExpr(e.value, valueExpected) })
+        var k = join(keys)
+        if k == null {
+            error("Map keys have different types", at)
+            k = ErrorType
+        }
+        var v = join(values)
+        if v == null {
+            error("Map values have different types", at)
+            v = ErrorType
+        }
+        return mapOfType(k ?? ErrorType, v ?? ErrorType)
+    }
+
+    fn nonNullForAccess(t: Type, what: String, at: Pos): Type {
+        let n = norm(t)
+        if n is NullableType {
+            error("Cannot use {what} on a {show(n)}, which might be null. Check it with 'if x != null' first, or use '??' for a default", at)
+            return ErrorType
+        }
+        return n
+    }
+
+    fn indexType(obj: Expr, index: Expr, at: Pos): Type {
+        let o = norm(nonNullForAccess(checkExpr(obj), "[ ]", at))
+        match o {
+            ErrorType -> {
+                checkExpr(index)
+                return ErrorType
+            }
+            SimpleType(name, args) if name == "List" || name == "MutableList" -> {
+                requireType(checkExpr(index, tInt), tInt, "List index", index.pos())
+                return args[0]
+            }
+            SimpleType("String", _) -> {
+                requireType(checkExpr(index, tInt), tInt, "String index", index.pos())
+                return tChar
+            }
+            SimpleType(name, args) if name == "Map" || name == "MutableMap" -> {
+                let k = checkExpr(index, args[0])
+                if !assignable(k, args[0]) {
+                    error("Map key must be {show(args[0])}, but got {show(k)}", index.pos())
+                }
+                // A missing key gives null
+                return nullable(args[1])
+            }
+            VarType(_) -> {
+                error("Can't work out what this is, so it can't be indexed. Add a type annotation", at)
+                return ErrorType
+            }
+            _ -> {
+                error("Cannot use [ ] on a {show(o)}", at)
+                checkExpr(index)
+                return ErrorType
+            }
+        }
+    }
+
+    // ---- Members ----
+
+    // `x.name`, or `x?.name`. The receiver of a safe call may be null; the result then is too
+    fn receiverType(objType: Type, name: String, safe: Bool, at: Pos): Type? {
+        let n = norm(objType)
+        if n is ErrorType {
+            return null
+        }
+        if n is NullableType {
+            if !safe {
+                error("Cannot use '.{name}' on a {show(n)}, which might be null. Use '?.{name}' to get null instead, or '??' for a default", at)
+                return null
+            }
+            return nonNull(n)
+        }
+        if n is VarType {
+            error("Can't work out the type here, so '.{name}' can't be checked. Add a type annotation", at)
+            return null
+        }
+        return n
+    }
+
+    fn property(o: Type, name: String, at: Pos): Type? {
+        let n = norm(o)
+        let typeName = simpleName(n)
+        if typeName == null {
+            return null
+        }
+        let args = simpleArgs(n)
+        if classInfoOf(n) != null {
+            return findProperty(n, name)?.type
+        }
+        return match typeName {
+            "String" -> match name {
+                "length" -> tInt
+                "indices" -> tRange
+                _ -> null
+            }
+            "List" -> listProperty(name)
+            "MutableList" -> listProperty(name)
+            "Map" -> mapProperty(name, args)
+            "MutableMap" -> mapProperty(name, args)
+            "Char" -> if name == "code" { tInt } else { null }
+            _ -> match zynType(typeName) {
+                IsData(info) -> {
+                    let field = info.fields.find({ f -> f.name == name })
+                    if field != null { substitute(field.type, zipMap(info.typeParams, args)) } else { null }
+                }
+                IsEnum(info) -> {
+                    if info.variants.any({ v -> (v.fields ?? []).any({ f -> f.name == name }) }) {
+                        error("A {info.name} might be any variant, so its fields can't be read directly. Use match: match x \{ Circle(r) -> ... \}", at)
+                        ErrorType
+                    } else {
+                        null
+                    }
+                }
+                _ -> null
+            }
+        }
+    }
+
+    fn listProperty(name: String): Type? = match name {
+        "size" -> tInt
+        "indices" -> tRange
+        _ -> null
+    }
+
+    fn mapProperty(name: String, args: List<Type>): Type? = match name {
+        "size" -> tInt
+        "keys" -> listOfType(args[0])
+        "values" -> listOfType(args[1])
+        _ -> null
+    }
+
+    fn getType(obj: Expr, name: String, at: Pos, safe: Bool, getId: Int): Type {
+        // Shape.Circle, Color.entries, geometry.origin
+        match obj {
+            Variable(objName, _, _) -> {
+                let sym = scope.lookup(objName)
+                match sym {
+                    EnumTypeSym(info) -> {
+                        let v = info.variants.find({ v -> v.name == name && v.fields == null })
+                        if v != null {
+                            variantRefs[getId] = v
+                        }
+                        return enumMember(info, name, at)
+                    }
+                    ModuleSym(moduleName, moduleScope) -> {
+                        let member = moduleScope.symbols[name]
+                        if member == null {
+                            error("'{moduleName}' has nothing named '{name}'{didYouMean(name, moduleScope.symbols.keys)}", at)
+                            return ErrorType
+                        }
+                        recordRef(getId, member)
+                        return symbolType(member, name, at, -1)
+                    }
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+        let o = receiverType(checkExpr(obj), name, safe, at)
+        if o == null {
+            return ErrorType
+        }
+        let result = property(o, name, at)
+        if result == null {
+            let isMethod = methods.containsKey(name) || (name == "copy" && isData(o)) ||
+                (o is SimpleType && findMethod(o, name) != null) || extensionSigs(name).isNotEmpty()
+            if isMethod {
+                error("'{name}' is a method, so it needs parentheses: .{name}()", at)
+            } else {
+                error("{show(o)} has no member '{name}'{didYouMean(name, memberNames(o))}", at)
+            }
+            return ErrorType
+        }
+        return if safe { nullable(result) } else { result }
+    }
+
+    fn isData(t: Type): Bool {
+        let name = simpleName(t)
+        return name != null && zynType(name) is IsData
+    }
+
+    fn enumMember(info: EnumInfo, name: String, at: Pos): Type {
+        if name == "entries" {
+            return listOfType(SimpleType(info.name, info.typeParams.map({ p -> tNothing })))
+        }
+        let v = info.variants.find({ v -> v.name == name })
+        if v == null {
+            error("{info.name} has no variant '{name}'", at)
+            return ErrorType
+        }
+        if v.fields == null {
+            return variantValueType(v)
+        }
+        return instantiateAsValue(variantSig(v))
+    }
+
+    fn variantSig(v: VariantInfo): Sig {
+        match scope.lookup(v.name) {
+            ConstructorSym(sig, _, variant, _) if variant == v -> return sig
+            _ -> {}
+        }
+        let fields = v.fields ?? []
+        return Sig(v.name, v.owner.typeParams.map({ p -> TypeParam(p, null, Pos(0, 0, "")) }), null,
+            fields.map({ f -> SigParam(f.name, f.type, false, false) }), v.owner.type(), KindConstructor)
+    }
+
+    fn resolveIsTarget(target: TypeRef, isId: Int) {
+        match target {
+            NamedType(name, _, _, at) -> {
+                let sym = scope.lookup(name)
+                let isVariant = name.contains(".") || sym is UnitVariantSym || sym is AmbiguousSym || isVariantConstructor(sym)
+                if isVariant {
+                    let v = variantFor(name, at)
+                    if v != null {
+                        patternTargets[isId] = VariantTarget(v)
+                    }
+                } else if scope.isTypeParam(name) {
+                    error("Can't check 'is {name}' for a generic type parameter", at)
+                } else {
+                    patternTargets[isId] = TypeTarget(resolveType(target))
+                }
+            }
+            _ -> {
+                patternTargets[isId] = TypeTarget(resolveType(target))
+            }
+        }
+    }
+
+    fn isVariantConstructor(sym: Sym?): Bool = match sym {
+        ConstructorSym(_, _, variant, _) -> variant != null
+        _ -> false
+    }
+
+    // The type to narrow to after `x is T`, or null if `is` names a variant
+    fn isTargetType(target: TypeRef): Type? {
+        match target {
+            NamedType(name, _, _, _) -> {
+                if name.contains(".") {
+                    return null
+                }
+                let sym = scope.lookup(name)
+                if sym is UnitVariantSym || isVariantConstructor(sym) {
+                    return null
+                }
+                if scope.isTypeParam(name) {
+                    return null
+                }
+            }
+            _ -> {}
+        }
+        let saved = errors
+        errors = mutableListOf()
+        let t = resolveType(target)
+        errors = saved
+        return if norm(t) is ErrorType { null } else { t }
+    }
+
+    fn variantFor(path: String, at: Pos): VariantInfo? {
+        let parts = path.split(".")
+        if parts.size == 2 {
+            let enumInfo = match scope.lookup(parts[0]) {
+                EnumTypeSym(info) -> info
+                _ -> {
+                    error("'{parts[0]}' is not an enum", at)
+                    return null
+                }
+            }
+            let v = enumInfo.variants.find({ v -> v.name == parts[1] })
+            if v == null {
+                error("{parts[0]} has no variant '{parts[1]}'", at)
+            }
+            return v
+        }
+        return match scope.lookup(path) {
+            UnitVariantSym(v) -> v
+            ConstructorSym(_, _, v, _) -> v
+            AmbiguousSym(name, owners) -> {
+                ambiguous(name, owners, at)
+                null
+            }
+            _ -> null
+        }
+    }
+
+    // ---- Calls ----
+
+    fn callType(call: CallNode, expected: Type?): Type {
+        let callee = call.callee
+        match callee {
+            // geometry.distance(a, b): a function from a module
+            Get(Variable(objName, _, _), name, namePos, _, _) -> {
+                match scope.lookup(objName) {
+                    ModuleSym(moduleName, moduleScope) -> {
+                        let member = moduleScope.symbols[name]
+                        if member == null {
+                            error("'{moduleName}' has nothing named '{name}'{didYouMean(name, moduleScope.symbols.keys)}", namePos)
+                            checkArgsLoosely(call)
+                            return ErrorType
+                        }
+                        let result = callSymbol(member, name, namePos, call)
+                        if result != null {
+                            return result
+                        }
+                        // A variable in the module that holds a function
+                        let t = norm(varOf(member)?.type ?? ErrorType)
+                        match t {
+                            FnType(params, ret) -> return callFunctionValue(params, ret, call, name)
+                            _ -> {}
+                        }
+                        error("'{name}' is a {show(t)}, not a function", call.pos)
+                        return ErrorType
+                    }
+                    _ -> {}
+                }
+            }
+            Variable(name, namePos, _) -> {
+                let resolved = resolve(name)
+                match resolved {
+                    // A method of `this`, called by name: speak()
+                    MemberRef(thisType, _) -> {
+                        implicitThis[call.id] = thisType
+                        return methodCall(ThisExpr(namePos, nextId()), name, false, namePos, call, thisType)
+                    }
+                    SymRef(sym) -> {
+                        let result = callSymbol(sym, name, namePos, call)
+                        if result != null {
+                            return result
+                        }
+                    }
+                    null -> {
+                        let result = callSymbol(null, name, namePos, call)
+                        if result != null {
+                            return result
+                        }
+                    }
+                }
+            }
+            _ -> {}
+        }
+
+        match callee {
+            Get(obj, name, namePos, safe, _) -> {
+                match obj {
+                    Variable(objName, _, _) -> {
+                        match scope.lookup(objName) {
+                            EnumTypeSym(info) -> {
+                                let v = info.variants.find({ v -> v.name == name })
+                                if v == null {
+                                    error("{info.name} has no variant '{name}'", namePos)
+                                    checkArgsLoosely(call)
+                                    return ErrorType
+                                }
+                                if v.fields == null {
+                                    error("'{v.name}' has no fields, so it isn't called with ( )", call.pos)
+                                    return variantValueType(v)
+                                }
+                                constructorTargets[call.id] = VariantTarget(v)
+                                return callSig(variantSig(v), null, call, false)
+                            }
+                            _ -> {}
+                        }
+                    }
+                    _ -> {}
+                }
+                return methodCall(obj, name, safe, namePos, call, null)
+            }
+            _ -> {}
+        }
+        let t = norm(checkExpr(callee))
+        match t {
+            FnType(params, ret) -> return callFunctionValue(params, ret, call, describe(callee))
+            ErrorType -> {
+                checkArgsLoosely(call)
+                return ErrorType
+            }
+            _ -> {
+                error("A {show(t)} is not a function", call.pos)
+                checkArgsLoosely(call)
+                return ErrorType
+            }
+        }
+    }
+
+    // Calls a named thing (fn, constructor, built-in, ...). Returns null for a variable holding a function
+    fn callSymbol(sym: Sym?, name: String, namePos: Pos, call: CallNode): Type? {
+        match sym {
+            null -> {
+                error("Unknown function '{name}'{didYouMean(name, visibleNames())}", namePos)
+                checkArgsLoosely(call)
+                return ErrorType
+            }
+            InterfaceSym(_) -> {
+                error("'{name}' is an interface, so it can't be created. Create a class that implements it", call.pos)
+                checkArgsLoosely(call)
+                return ErrorType
+            }
+            ExtensionSym(_) -> return callOverloads(callableSigs(name), name, null, call)
+            FnSym(f) -> return callSig(sigOf(f), null, call, false)
+            ConstructorSym(sig, dataInfo, variant, klass) -> {
+                if dataInfo != null {
+                    constructorTargets[call.id] = DataTarget(dataInfo)
+                } else if variant != null {
+                    constructorTargets[call.id] = VariantTarget(variant)
+                } else if klass != null {
+                    constructorTargets[call.id] = ClassTarget(klass)
+                }
+                return callSig(sig, null, call, false)
+            }
+            BuiltinSym(_) -> return callOverloads(callableSigs(name), name, null, call)
+            AmbiguousSym(ambiguousName, owners) -> {
+                checkArgsLoosely(call)
+                return ambiguous(ambiguousName, owners, namePos)
+            }
+            UnitVariantSym(v) -> {
+                error("'{name}' has no fields, so it isn't called with ( )", call.pos)
+                return variantValueType(v)
+            }
+            EnumTypeSym(_) -> {
+                error("'{name}' is an enum type and can't be called. Use one of its variants", call.pos)
+                return ErrorType
+            }
+            ModuleSym(_, _) -> {
+                error("'{name}' is a module and can't be called", call.pos)
+                checkArgsLoosely(call)
+                return ErrorType
+            }
+            // A variable holding a function: handled by the caller
+            VarSym(_) -> return null
+        }
+    }
+
+    fn describe(e: Expr): String = match e {
+        Variable(name, _, _) -> name
+        Get(_, name, _, _, _) -> name
+        _ -> "this function"
+    }
+
+    fn checkArgsLoosely(call: CallNode) {
+        for arg in call.args {
+            if !isLambda(arg) {
+                checkExpr(arg)
+            }
+        }
+        for named in call.named {
+            checkExpr(named.value)
+        }
+    }
+
+    fn methodCall(obj: Expr, name: String, safe: Bool, namePos: Pos, call: CallNode, implicitThisType: Type?): Type {
+        if obj is SuperExpr {
+            return superCall(obj.pos(), name, namePos, call)
+        }
+        let objType = implicitThisType ?? checkExpr(obj)
+        let o = receiverType(objType, name, safe, namePos)
+        if o == null {
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+
+        // A field that holds a function: config.handler(x). An enum's fields can't be read like that, so on an enum
+        // `shape.area()` calls the extension function even if some variant has a field named `area`
+        let oName = simpleName(o)
+        let enumWithExtension = oName != null && zynType(oName) is IsEnum && extensionSigs(name).isNotEmpty()
+        if !enumWithExtension {
+            let p = property(o, name, namePos)
+            if p != null {
+                let fnType = norm(p)
+                var result = ErrorType
+                match fnType {
+                    FnType(params, ret) -> {
+                        result = callFunctionValue(params, ret, call, name)
+                    }
+                    ErrorType -> {}
+                    _ -> error("'{name}' is a {show(fnType)}, not a function", call.pos)
+                }
+                return if safe { nullable(result) } else { result }
+            }
+        }
+
+        let classMethod = if o is SimpleType { findMethod(o, name) } else { null }
+        var result = ErrorType
+        if classMethod != null {
+            methodTargets[call.id] = classMethod.method
+            result = callSig(methodSig(classMethod.method, classMethod.map), null, call, false)
+        } else if name == "copy" && isData(o) {
+            let info = dataOf(zynType(oName ?? "")) ?? panic("Not a data type")
+            let map = zipMap(info.typeParams, simpleArgs(o))
+            let sig = Sig("copy", [], null, info.fields.map({ f -> SigParam(f.name, substitute(f.type, map), true, false) }), norm(o), KindConstructor)
+            result = callSig(sig, null, call, false)
+        } else {
+            // User extension functions come before built-ins
+            let candidates = extensionSigs(name) + (methods[name] ?? [])
+            if candidates.isEmpty() {
+                error("{show(o)} has no member '{name}'{didYouMean(name, memberNames(o))}", namePos)
+                checkArgsLoosely(call)
+                result = ErrorType
+            } else {
+                result = callOverloads(candidates, name, o, call)
+            }
+        }
+        return if safe { nullable(result) } else { result }
+    }
+
+    fn superCall(superPos: Pos, name: String, namePos: Pos, call: CallNode): Type {
+        let info = currentClass()
+        let superclass = info?.superclass
+        if info == null || superclass == null {
+            error(if info == null { "'super' can only be used inside a class" } else { "{info?.name ?? ""} has no superclass" }, superPos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        let m = findMethod(superclass, name)
+        if m == null {
+            error("{simpleName(superclass) ?? ""} has no method '{name}'", namePos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        if m.method.decl().isAbstract {
+            error("'{name}' has no body in {m.method.owner.name}, so super.{name}() can't be called", namePos)
+        }
+        methodTargets[call.id] = m.method
+        return callSig(methodSig(m.method, m.map), null, call, false)
+    }
+
+    // Calls a value of function type, like a lambda in a variable. Only positional arguments
+    fn callFunctionValue(params: List<Type>, ret: Type, call: CallNode, name: String): Type {
+        if call.named.isNotEmpty() {
+            error("Named arguments only work when calling a fn or data type by name", call.pos)
+        }
+        if call.args.size != params.size {
+            let noun = if params.size == 1 { "argument" } else { "arguments" }
+            error("'{name}' takes {params.size} {noun}, but got {call.args.size}", call.pos)
+            checkArgsLoosely(call)
+            return ret
+        }
+        let order = (0..<call.args.size).toList().sortedBy({ i -> if isLambda(call.args[i]) { 1 } else { 0 } })
+        for i in order {
+            let arg = call.args[i]
+            let t = checkExpr(arg, params[i])
+            if !assignable(t, params[i]) {
+                error("Argument {i + 1} of '{name}' must be {show(params[i])}, but got {showValue(t)}", arg.pos())
+            }
+        }
+        return ret
+    }
+
+    fn bindArgs(sig: Sig, call: CallNode, positional: List<Expr>): Binding {
+        let result = mutableMapOf<Int, MutableList<Expr>>()
+        let params = sig.params
+        var p = 0
+        for arg in positional {
+            if p >= params.size {
+                let noun = if params.size == 1 { "argument" } else { "arguments" }
+                return Binding(result, "'{sig.name}' takes {params.size} {noun}, but got {positional.size}")
+            }
+            let list = result[p]
+            if list == null {
+                result[p] = mutableListOf(arg)
+            } else {
+                list.add(arg)
+            }
+            if !params[p].vararg {
+                p += 1
+            }
+        }
+        for named in call.named {
+            var i = -1
+            for j in 0..<params.size {
+                if i < 0 && params[j].name == named.name {
+                    i = j
+                }
+            }
+            if i < 0 {
+                return Binding(result, "'{sig.name}' has no parameter named '{named.name}'{didYouMean(named.name, params.map({ x -> x.name }))}")
+            }
+            if result.containsKey(i) {
+                return Binding(result, "'{named.name}' is given twice")
+            }
+            result[i] = mutableListOf(named.value)
+        }
+        for i in 0..<params.size {
+            let param = params[i]
+            if !result.containsKey(i) && !param.hasDefault && !param.vararg {
+                return Binding(result, "'{sig.name}' is missing the argument '{param.name}'")
+            }
+        }
+        return Binding(result, null)
+    }
+
+    // As a plain call, a method's receiver is the first argument: filter(list) \{ ... \}
+    fn overloadFits(sig: Sig, receiver: Type?, call: CallNode): Bool {
+        let sigReceiver = sig.receiver
+        if receiver != null {
+            if sigReceiver == null || !receiverFits(receiver, sigReceiver, sig) {
+                return false
+            }
+        } else if sigReceiver != null && call.args.isEmpty() {
+            return false
+        }
+        let positional = if receiver == null && sigReceiver != null { call.args.drop(1) } else { call.args }
+        return bindArgs(sig, call, positional).error == null
+    }
+
+    fn runOverload(sig: Sig, receiver: Type?, plainReceiverType: Type?, call: CallNode): Type {
+        let recv = receiver ?? (if sig.receiver != null { plainReceiverType } else { null })
+        return callSig(sig, recv, call, sig.receiver != null && receiver == null)
+    }
+
+    fn callOverloads(sigs: List<Sig>, name: String, receiver: Type?, call: CallNode): Type {
+        let fitting = sigs.filter({ sig -> overloadFits(sig, receiver, call) })
+
+        // For a plain call of a method, work out the receiver's type once
+        let plainReceiverType = if receiver == null && sigs.any({ s -> s.receiver != null }) && call.args.isNotEmpty() { checkExpr(call.args[0]) } else { null }
+
+        if fitting.size == 1 {
+            return runOverload(fitting[0], receiver, plainReceiverType, call)
+        }
+        for sig in fitting {
+            // Tries this version without reporting its errors, and keeps its inferences if it has none
+            let saved = errors
+            errors = mutableListOf()
+            let mark = markTrail()
+            let result = runOverload(sig, receiver, plainReceiverType, call)
+            let ok = errors.isEmpty()
+            errors = saved
+            if ok {
+                return result
+            }
+            undoTo(mark)
+        }
+
+        // Nothing fits. If the receiver itself is wrong, say so
+        if receiver != null && sigs.none({ sig -> receiverOk(receiver, sig) }) {
+            let r = norm(receiver)
+            let rName = simpleName(r)
+            let hasMutableVersion = sigs.any({ sig -> (simpleName(sig.receiver ?? tUnit) ?? "").startsWith("Mutable") })
+            if hasMutableVersion && (rName == "List" || rName == "Map") {
+                let make = if rName == "List" { "mutableListOf() or call .toMutableList()" } else { "mutableMapOf() or call .toMutableMap()" }
+                error("Can't {name}: this {rName ?? ""} is read-only. Create it with {make}", call.pos)
+            } else {
+                error("{show(receiver)} has no member '{name}'{didYouMean(name, memberNames(receiver))}", call.pos)
+            }
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+
+        // Otherwise report the errors of the first version that takes this many arguments (or of the first version)
+        let candidates = if receiver != null { sigs.filter({ sig -> receiverOk(receiver, sig) }) } else { sigs }
+        let best = if fitting.isNotEmpty() { fitting[0] } else { candidates[0] }
+        if !fitting.contains(best) {
+            let positional = if receiver == null && best.receiver != null { call.args.drop(1) } else { call.args }
+            error(bindArgs(best, call, positional).error ?? "No version of '{name}' accepts these arguments", call.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        return runOverload(best, receiver, plainReceiverType, call)
+    }
+
+    fn receiverOk(receiver: Type, sig: Sig): Bool {
+        let sigReceiver = sig.receiver
+        return sigReceiver != null && receiverFits(receiver, sigReceiver, sig)
+    }
+
+    fn receiverFits(actual: Type, declared: Type, sig: Sig): Bool {
+        let map = freshMap(sig.typeParams)
+        let m = markTrail()
+        let ok = assignable(actual, substitute(declared, map))
+        undoTo(m)
+        return ok
+    }
+
+    // Checks a call against a signature and returns the result type
+    fn callSig(sig: Sig, receiver: Type?, call: CallNode, receiverChecked: Bool): Type {
+        callSigs[call.id] = sig
+        let map = freshMap(sig.typeParams)
+
+        if call.typeArgs.isNotEmpty() {
+            if call.typeArgs.size != sig.typeParams.size {
+                error("'{sig.name}' takes {sig.typeParams.size} type argument(s), but got {call.typeArgs.size}", call.pos)
+            } else {
+                for i in 0..<sig.typeParams.size {
+                    assignable(map[sig.typeParams[i].name] ?? ErrorType, resolveType(call.typeArgs[i]))
+                }
+            }
+        }
+
+        var positional = call.args
+        let sigReceiver = sig.receiver
+        if sigReceiver != null {
+            let declared = substitute(sigReceiver, map)
+            let actual = receiver ?? ErrorType
+            if receiverChecked {
+                positional = positional.drop(1)
+            }
+            if !assignable(actual, declared) {
+                error("'{sig.name}' can't be used on a {show(actual)}", call.pos)
+                return ErrorType
+            }
+        }
+
+        let binding = bindArgs(sig, call, positional)
+        let bindingError = binding.error
+        if bindingError != null {
+            error(bindingError, call.pos)
+            checkArgsLoosely(call)
+            return substitute(sig.ret, map)
+        }
+
+        // Plain arguments first, so lambdas know their parameter types: fold(0) \{ acc, x -> ... \}
+        let entries = mutableListOf<BoundArg>()
+        for i, args in binding.args {
+            for arg in args {
+                entries.add(BoundArg(i, arg))
+            }
+        }
+        let ordered = entries.sortedBy({ e -> if isLambda(e.arg) { 1 } else { 0 } })
+        for entry in ordered {
+            let param = sig.params[entry.index]
+            let expected = substitute(param.type, map)
+            let t = checkExpr(entry.arg, expected)
+            if !assignable(t, expected) {
+                if sig.kind == KindConstructor {
+                    error("Field '{param.name}' of '{sig.name}' must be {show(expected)}, but got {showValue(t)}", entry.arg.pos())
+                } else {
+                    error("Argument '{param.name}' of '{sig.name}' must be {show(expected)}, but got {showValue(t)}", entry.arg.pos())
+                }
+            }
+        }
+
+        // Bounds like <N: Number>
+        for tp in sig.typeParams {
+            let bound = tp.bound
+            if bound == null {
+                continue
+            }
+            let actual = norm(map[tp.name] ?? ErrorType)
+            if actual is VarType || actual is ErrorType {
+                continue
+            }
+            if !assignable(actual, SimpleType(bound, [])) {
+                let what = if bound == "Number" { "Int or Float" } else { "Int, Float, String, Char or Bool" }
+                error("'{sig.name}' needs {what} here, but got {show(actual)}", call.pos)
+            }
+        }
+
+        // Type parameters only used in the result, like the E of Ok(5): Result<Int, E>, become Nothing
+        let ret = substitute(sig.ret, map)
+        if sig.kind == KindConstructor {
+            for tp in sig.typeParams {
+                let v = norm(map[tp.name] ?? ErrorType)
+                if v is VarType && sig.params.none({ p -> mentions(p.type, tp.name) }) {
+                    assignable(v, tNothing)
+                }
+            }
+        }
+        return ret
+    }
+
+    fn mentions(t: Type, name: String): Bool = match norm(t) {
+        ParamType(n) -> n == name
+        SimpleType(_, args) -> args.any({ a -> mentions(a, name) })
+        FnType(params, ret) -> params.any({ p -> mentions(p, name) }) || mentions(ret, name)
+        NullableType(inner) -> mentions(inner, name)
+        _ -> false
+    }
+
+    // ---- Lambdas ----
+
+    fn lambdaType(params: List<Param>?, body: Block, at: Pos, expected: Type?): Type {
+        var expParams: List<Type>? = null
+        var expRet: Type? = null
+        if expected != null {
+            match nonNull(expected) {
+                FnType(ps, r) -> {
+                    expParams = ps
+                    expRet = r
+                }
+                _ -> {}
+            }
+        }
+        let exp = expParams
+        let lambdaScope = Scope(scope)
+        // Parameter types we had to guess
+        let createdNames = mutableListOf<String>()
+        let createdTypes = mutableListOf<Type>()
+        let paramTypes = mutableListOf<Type>()
+        var itSym: VarInfo? = null
+
+        if params == null {
+            if exp != null && exp.size == 1 {
+                let v = VarInfo(exp[0], false, false)
+                itSym = v
+                lambdaScope.symbols["it"] = VarSym(v)
+                paramTypes.add(exp[0])
+            } else if exp != null && exp.isEmpty() {
+            } else if exp != null {
+                error("This lambda gets {exp.size} values. Name them: \{ a, b -> ... \}", at)
+            } else {
+                let fresh = freshVar()
+                let v = VarInfo(fresh, false, false)
+                itSym = v
+                lambdaScope.symbols["it"] = VarSym(v)
+                createdNames.add("it")
+                createdTypes.add(fresh)
+            }
+        } else {
+            if exp != null && exp.size != params.size {
+                error("This lambda should take {exp.size} parameter{if exp.size == 1 { "" } else { "s" }}, but has {params.size}", at)
+            }
+            for i in 0..<params.size {
+                let p = params[i]
+                let fromExpected = if exp != null && i < exp.size { exp[i] } else { null }
+                let typeAnnotation = p.type
+                var type = ErrorType
+                if typeAnnotation != null {
+                    let declared = resolveType(typeAnnotation)
+                    if fromExpected != null && !assignable(fromExpected, declared) {
+                        error("Parameter '{p.name}' gets {show(fromExpected)} here, not {show(declared)}", p.pos)
+                    }
+                    type = declared
+                } else if fromExpected != null {
+                    type = fromExpected
+                } else {
+                    type = freshVar()
+                    createdNames.add(p.name)
+                    createdTypes.add(type)
+                }
+                lambdaScope.symbols[p.name] = VarSym(VarInfo(type, false, typeAnnotation != null, null, null, p.name, p.pos))
+                paramTypes.add(type)
+            }
+        }
+
+        let retExpected = expRet
+        let returnsValue = retExpected == null || norm(retExpected) != tUnit
+        fnStack.add(FnContext("lambda", ErrorType, true, false))
+        let bodyType = checkBlock(body, if returnsValue { retExpected } else { null }, returnsValue, lambdaScope)
+        fnStack.removeAt(fnStack.size - 1)
+        if retExpected != null && returnsValue && !assignable(bodyType, retExpected) {
+            error("This lambda must return {show(retExpected)}, but returns {showValue(bodyType)}", at)
+        }
+
+        // A lambda without `->` and no expected type takes `it` only if its body uses it
+        if params == null && exp == null {
+            if itSym?.used ?? false {
+                paramTypes.add(createdTypes[0])
+            } else {
+                createdNames.clear()
+                createdTypes.clear()
+            }
+        }
+        for i in 0..<createdNames.size {
+            if norm(createdTypes[i]) is VarType {
+                error("Can't work out the type of '{createdNames[i]}'. Write it like: \{ {createdNames[i]}: Int -> ... \}", at)
+                settle(createdTypes[i], ErrorType)
+            }
+        }
+        return FnType(paramTypes, retExpected ?? bodyType)
+    }
+
+    // ---- match ----
+
+    fn matchType(subject: Expr?, arms: List<MatchArm>, at: Pos, expected: Type?, used: Bool): Type {
+        let subjectType = if subject != null { checkExpr(subject) } else { null }
+        let armTypes = mutableListOf<Type>()
+        var nullHandled = false
+        let coverage = Coverage()
+
+        for arm in arms {
+            let armScope = Scope(scope)
+            let pattern = arm.pattern
+            let condition = arm.condition
+            if subjectType != null && pattern != null {
+                let patternType = if nullHandled { nonNull(subjectType) } else { subjectType }
+                let saved = scope
+                scope = armScope
+                checkPattern(pattern, patternType)
+                scope = saved
+                if arm.guard == null {
+                    addCoverage(coverage, pattern)
+                }
+                if arm.guard == null && isNullPattern(pattern) {
+                    nullHandled = true
+                }
+            } else if condition != null {
+                let saved = scope
+                scope = armScope
+                let t = checkExpr(condition, tBool)
+                scope = saved
+                requireBool(t, "A 'match' condition", condition.pos())
+            } else if arm.guard == null {
+                coverage.catchAll = true
+            }
+            var bodyScope = armScope
+            if condition != null {
+                let saved = scope
+                scope = armScope
+                bodyScope = narrowedScope(factsOf(condition).whenTrue)
+                scope = saved
+            }
+            let guard = arm.guard
+            if guard != null {
+                let saved = scope
+                scope = armScope
+                let t = checkExpr(guard, tBool)
+                scope = saved
+                requireBool(t, "The guard after 'if'", guard.pos())
+            }
+            armTypes.add(checkBlock(arm.body, if used { expected } else { null }, used, bodyScope))
+            warnUnused(armScope)
+        }
+
+        if subjectType == null {
+            if !coverage.catchAll {
+                error("A 'match' without a subject needs a '_ ->' branch for when nothing else is true", at)
+            }
+        } else {
+            let missing = missingCases(coverage, subjectType)
+            if missing != null {
+                error(missing, at)
+            }
+        }
+
+        if armTypes.all({ t -> norm(t) == tNothing }) {
+            return tNothing
+        }
+        if !used {
+            return tUnit
+        }
+        if expected != null && armTypes.all({ t -> assignable(t, expected) }) {
+            return expected
+        }
+        let joined = join(armTypes)
+        if joined == null {
+            let shown = armTypes.filter({ t -> norm(t) != tNothing }).map({ t -> show(t) }).distinct().joinToString(" and ")
+            error("The branches of 'match' have different types: {shown}", at)
+            return ErrorType
+        }
+        return joined
+    }
+
+    fn isNullPattern(p: Pattern): Bool = match p {
+        LiteralPattern(NullVal, _) -> true
+        _ -> false
+    }
+
+    fn addCoverage(coverage: Coverage, p: Pattern) {
+        if irrefutable(p) {
+            coverage.catchAll = true
+            return
+        }
+        match p {
+            LiteralPattern(NullVal, _) -> {
+                coverage.nullCovered = true
+            }
+            LiteralPattern(BoolVal(b), _) -> addNew(coverage.bools, "{b}")
+            _ -> {
+                let v = coveredVariant(p)
+                if v != null {
+                    addNew(coverage.variants, v)
+                }
+            }
+        }
+    }
+
+    // An error message if a case is missing, or null if everything is covered
+    fn missingCases(coverage: Coverage, subject: Type): String? {
+        if coverage.catchAll {
+            return null
+        }
+        let missing = mutableListOf<String>()
+        if isNullable(subject) && !coverage.nullCovered {
+            missing.add("null")
+        }
+        let s = nonNull(subject)
+        if s is ErrorType || s is VarType {
+            return null
+        }
+        let name = simpleName(s)
+        if s == tBool {
+            for b in ["true", "false"] {
+                if !coverage.bools.contains(b) {
+                    missing.add(b)
+                }
+            }
+        } else if name != null && zynType(name) is IsEnum {
+            let info = enumOf(zynType(name)) ?? panic("Not an enum")
+            for v in info.variants {
+                if !coverage.variants.contains(v.name) {
+                    missing.add(v.name)
+                }
+            }
+        } else if name != null && zynType(name) is IsData {
+            if !coverage.variants.contains(name) {
+                missing.add(name)
+            }
+        } else {
+            return "'match' doesn't cover every {show(s)}{if missing.isEmpty() { "" } else { " or null" }}. Add a '_ ->' branch"
+        }
+        if missing.isEmpty() {
+            return null
+        }
+        return "'match' doesn't cover every case. Missing: {missing.joinToString(", ")}. Add {if missing.size == 1 { "it" } else { "them" }} or a '_ ->' branch"
+    }
+
+    // True if the pattern matches every value: `_`, a binding name, or a data/variant pattern made of those
+    fn irrefutable(p: Pattern): Bool = match p {
+        WildcardPattern(_) -> true
+        NamePattern(name, _, _) -> !startsUpper(name)
+        ConstructorPattern(path, args, _, _) -> {
+            let sym = if path.size == 1 { scope.lookup(path[0]) } else { null }
+            match sym {
+                ConstructorSym(_, dataInfo, _, _) -> dataInfo != null && (args == null || (args ?? []).all({ a -> irrefutable(a) }))
+                _ -> false
+            }
+        }
+        _ -> false
+    }
+
+    // The variant (or data type) name a pattern fully covers, if any
+    fn coveredVariant(p: Pattern): String? = match p {
+        NamePattern(name, _, _) -> match scope.lookup(name) {
+            UnitVariantSym(v) -> v.name
+            ConstructorSym(_, dataInfo, variant, _) -> variant?.name ?? dataInfo?.name
+            _ -> null
+        }
+        ConstructorPattern(path, args, _, _) -> if args == null || (args ?? []).all({ a -> irrefutable(a) }) { path.last() } else { null }
+        _ -> null
+    }
+
+    // Checks a pattern against the subject's type and defines the names it binds in the current scope
+    fn checkPattern(p: Pattern, subject: Type) {
+        match p {
+            WildcardPattern(_) -> {}
+            LiteralPattern(value, at) -> checkLiteralPattern(value, subject, at)
+            RangePattern(start, end, _, at) -> {
+                checkLiteralPattern(start, subject, at)
+                checkLiteralPattern(end, subject, at)
+            }
+            NamePattern(name, at, patternId) -> {
+                patternTypes[patternId] = subject
+                checkNamePattern(name, at, patternId, subject)
+            }
+            ConstructorPattern(path, args, at, patternId) -> {
+                patternTypes[patternId] = subject
+                checkConstructorPattern(path, args, at, patternId, subject)
+            }
+        }
+    }
+
+    fn checkNamePattern(name: String, at: Pos, patternId: Int, subject: Type) {
+        if !startsUpper(name) {
+            if scope.symbols.containsKey(name) {
+                error("'{name}' is bound twice in this pattern", at)
+            }
+            scope.symbols[name] = VarSym(VarInfo(subject, false, false, null, UnusedPattern, name, at))
+            return
+        }
+        let sym = scope.lookup(name)
+        match sym {
+            null -> error("Unknown variant or type '{name}' in pattern{didYouMean(name, visibleNames().filter({ n -> startsUpper(n) }))}", at)
+            AmbiguousSym(ambiguousName, owners) -> ambiguous(ambiguousName, owners, at)
+            UnitVariantSym(v) -> {
+                patternTargets[patternId] = VariantTarget(v)
+                checkVariantSubject(v.owner.name, name, subject, at)
+            }
+            ConstructorSym(_, dataInfo, variant, klass) -> {
+                if dataInfo != null {
+                    patternTargets[patternId] = DataTarget(dataInfo)
+                } else if variant != null {
+                    patternTargets[patternId] = VariantTarget(variant)
+                }
+                if klass != null {
+                    error("Classes can't be used as patterns. Use 'is': match \{ x is {name} -> ... \}", at)
+                    return
+                }
+                let owner = variant?.owner?.name ?? dataInfo?.name ?? ""
+                checkVariantSubject(owner, name, subject, at)
+            }
+            VarSym(v) -> {
+                let firstTime = !patternTargets.containsKey(patternId)
+                patternTargets[patternId] = TypeTarget(v.type)
+                if firstTime && !assignable(v.type, nonNull(subject)) && !assignable(nonNull(subject), v.type) {
+                    error("'{name}' is {show(v.type)}, so it can't match a {show(subject)}", at)
+                }
+            }
+            _ -> error("'{name}' can't be used in a pattern", at)
+        }
+    }
+
+    fn checkLiteralPattern(value: LitValue, subject: Type, at: Pos) {
+        let t = match value {
+            NullVal -> {
+                if !isNullable(subject) && !(norm(subject) is ErrorType) {
+                    error("This value can't be null, so 'null' never matches", at)
+                }
+                return
+            }
+            IntVal(_) -> tInt
+            FloatVal(_) -> tFloat
+            StringVal(_) -> tString
+            CharVal(_) -> tChar
+            BoolVal(_) -> tBool
+        }
+        let s = nonNull(subject)
+        if s is ErrorType {
+            return
+        }
+        if !(isNumber(t) && isNumber(s)) && !assignable(t, s) {
+            error("The pattern {literalText(value)} is {show(t)}, so it can't match a {show(s)}", at)
+        }
+    }
+
+    fn literalText(value: LitValue): String = match value {
+        IntVal(v) -> "{v}"
+        FloatVal(v) -> "{v}"
+        StringVal(v) -> v
+        CharVal(v) -> "{v}"
+        BoolVal(v) -> "{v}"
+        NullVal -> "null"
+    }
+
+    fn checkVariantSubject(owner: String, name: String, subject: Type, at: Pos) {
+        let s = nonNull(subject)
+        if s is ErrorType || s is VarType {
+            return
+        }
+        if simpleName(s) != owner {
+            error("'{name}' is a {owner}, but the value being matched is a {show(subject)}", at)
+        }
+    }
+
+    fn checkConstructorPattern(path: List<String>, args: List<Pattern>?, at: Pos, patternId: Int, subject: Type) {
+        let shown = path.joinToString(".")
+        var target: Sym? = null
+        if path.size == 1 {
+            target = scope.lookup(path[0])
+        } else if path.size == 2 {
+            let enumInfo = match scope.lookup(path[0]) {
+                EnumTypeSym(info) -> info
+                _ -> {
+                    error("'{path[0]}' is not an enum", at)
+                    return
+                }
+            }
+            let v = enumInfo.variants.find({ v -> v.name == path[1] })
+            if v == null {
+                error("{enumInfo.name} has no variant '{path[1]}'", at)
+                return
+            }
+            target = if v.fields == null { UnitVariantSym(v) } else { ConstructorSym(variantSig(v), null, v, null) }
+        }
+        match target {
+            null -> {
+                let upper = visibleNames().filter({ n -> startsUpper(n) })
+                error("Unknown variant or type '{shown}' in pattern{didYouMean(shown, upper)}", at)
+            }
+            AmbiguousSym(ambiguousName, owners) -> ambiguous(ambiguousName, owners, at)
+            UnitVariantSym(v) -> {
+                patternTargets[patternId] = VariantTarget(v)
+                if (args ?? []).isNotEmpty() {
+                    error("'{shown}' has no fields to match", at)
+                }
+                checkVariantSubject(v.owner.name, shown, subject, at)
+            }
+            ConstructorSym(sig, dataInfo, variant, klass) -> {
+                if dataInfo != null {
+                    patternTargets[patternId] = DataTarget(dataInfo)
+                } else if variant != null {
+                    patternTargets[patternId] = VariantTarget(variant)
+                }
+                if klass != null {
+                    error("Classes can't be used as patterns. Use 'is': match \{ x is {shown} -> ... \}", at)
+                    return
+                }
+                let owner = variant?.owner?.name ?? dataInfo?.name ?? ""
+                checkVariantSubject(owner, shown, subject, at)
+                let map = freshMap(sig.typeParams)
+                assignable(substitute(sig.ret, map), nonNull(subject))
+                if args == null {
+                    return
+                }
+                let fields = sig.params
+                if args.size != fields.size {
+                    error("'{shown}' has {fields.size} field{if fields.size == 1 { "" } else { "s" }}, but the pattern lists {args.size}", at)
+                    return
+                }
+                for i in 0..<args.size {
+                    checkPattern(args[i], substitute(fields[i].type, map))
+                }
+            }
+            _ -> error("'{shown}' is not a data type or enum variant", at)
+        }
+    }
+}
+
+// Tracks which cases a match has handled, to find missing ones
+class Coverage {
+    var catchAll = false
+    var nullCovered = false
+    let variants = mutableListOf<String>()
+    let bools = mutableListOf<String>()
+}

@@ -1,0 +1,191 @@
+// What the type checker knows about names and declarations, as in the Kotlin compiler's Checker.kt
+
+import syntax.token.{Pos}
+import syntax.ast.{TypeParam, FnNode, ClassNode, Expr, Block, LetDecl, Stmt}
+import check.types.{Type}
+
+// ---- Function signatures ----
+
+data SigParam(name: String, type: Type, hasDefault: Bool, vararg: Bool)
+
+enum SigKind {
+    KindFunction
+    KindConstructor
+    KindMethod
+}
+
+// The type of something callable: a fn, a constructor or a built-in. Type parameters are ParamTypes
+class Sig(let name: String, let typeParams: List<TypeParam>, let receiver: Type?, let params: List<SigParam>, let ret: Type, let kind: SigKind) {
+    // True for the built-in functions, which the compiler calls in the runtime library
+    var isBuiltin = false
+}
+
+// ---- Declared types ----
+
+data Field(name: String, type: Type)
+
+fn typeOfDecl(name: String, typeParams: List<String>): Type = SimpleType(name, typeParams.map({ p -> ParamType(p) }))
+
+class DataInfo(let name: String, let typeParams: List<String>) {
+    var fields: List<Field> = []
+    fn type(): Type = typeOfDecl(name, typeParams)
+}
+
+class EnumInfo(let name: String, let typeParams: List<String>) {
+    var variants: List<VariantInfo> = []
+    fn type(): Type = typeOfDecl(name, typeParams)
+}
+
+// [fields] is null for a variant without data, like `Red`
+class VariantInfo(let owner: EnumInfo, let name: String, let fields: List<Field>?)
+
+// A class or interface
+class ClassInfo(let name: String, let typeParams: List<String>, let decl: ClassNode, let declScope: Scope) {
+    var superclass: Type? = null
+    var interfaces: List<Type> = []
+    let properties = mutableMapOf<String, PropInfo>()
+    let methods = mutableMapOf<String, MethodInfo>()
+    var ctorSig: Sig? = null
+
+    // The scope methods run in: `this` is an object of this class
+    let classScope = Scope(declScope)
+
+    init {
+        classScope.typeParams.addAll(typeParams)
+        classScope.thisType = type()
+        classScope.classInfo = this
+    }
+
+    fn isInterface(): Bool = decl.isInterface
+    fn type(): Type = typeOfDecl(name, typeParams)
+}
+
+// A property. Its type comes from the annotation, or is inferred from [init] when first needed
+class PropInfo(let name: String, let mutable: Bool, let init: Expr?, var type: Type?) {
+    var inferring = false
+}
+
+class MethodInfo(let sym: FnInfo, let owner: ClassInfo) {
+    fn decl(): FnNode = sym.decl
+}
+
+// A data type, enum or class
+enum TypeInfo {
+    IsData(info: DataInfo)
+    IsEnum(info: EnumInfo)
+    IsClass(info: ClassInfo)
+}
+
+// What a constructor call makes, or what a pattern or `is` names
+enum Target {
+    DataTarget(info: DataInfo)
+    VariantTarget(variant: VariantInfo)
+    ClassTarget(info: ClassInfo)
+    TypeTarget(type: Type)
+}
+
+// A top-level declaration that a name refers to
+enum TopDecl {
+    TopLet(decl: LetDecl)
+    TopFn(decl: FnNode)
+}
+
+// ---- Names in scope ----
+
+enum UnusedKind {
+    UnusedVariable
+    UnusedLoop
+    UnusedPattern
+}
+
+// A variable or parameter. [origin] is the original variable when this one is a narrowed copy (after
+// `if x != null`). [warnAs] says which warning applies if it's never used (null: no warning)
+class VarInfo(let type: Type, let mutable: Bool, let declaredType: Bool, let origin: VarInfo? = null, let warnAs: UnusedKind? = null, let name: String = "", let pos: Pos? = null) {
+    var used = false
+    var assigned = false
+
+    // The top-level let/var that declares it, if it is one
+    var topDecl: LetDecl? = null
+
+    fn markUsed() {
+        used = true
+        origin?.markUsed()
+    }
+
+    fn markAssigned() {
+        assigned = true
+        origin?.markAssigned()
+    }
+
+    // The variable this one is a narrowed copy of, or itself
+    fn original(): VarInfo {
+        let o = origin
+        if o == null {
+            return this
+        }
+        return o.original()
+    }
+}
+
+class FnInfo(let decl: FnNode, let declScope: Scope) {
+    var sig: Sig? = null
+    var inferring = false
+    var bodyChecked = false
+}
+
+enum Sym {
+    VarSym(v: VarInfo)
+    FnSym(f: FnInfo)
+    ConstructorSym(sig: Sig, dataInfo: DataInfo?, variant: VariantInfo?, klass: ClassInfo?)
+    InterfaceSym(info: ClassInfo)
+    // Extension functions sharing a name, like `fn String.shout()` and `fn Int.shout()`
+    ExtensionSym(functions: MutableList<FnInfo>)
+    UnitVariantSym(variant: VariantInfo)
+    EnumTypeSym(info: EnumInfo)
+    AmbiguousSym(name: String, owners: List<String>)
+    BuiltinSym(sigs: List<Sig>)
+    // `import geometry`: the module itself, used as geometry.distance(...)
+    ModuleSym(name: String, scope: Scope)
+}
+
+class Scope(let parent: Scope?) {
+    let symbols = mutableMapOf<String, Sym>()
+    let types = mutableMapOf<String, TypeInfo>()
+    let typeParams = mutableListOf<String>()
+    let pendingFunctions = mutableListOf<FnInfo>()
+    let pendingClasses = mutableListOf<ClassInfo>()
+    let pendingTests = mutableListOf<Block>()
+
+    // The top level of a file. Variables there aren't warned about, since other files may import them
+    var fileLevel = false
+
+    // Inside a method or extension function: the type of `this`, whose members can be used by name
+    var thisType: Type? = null
+    var classInfo: ClassInfo? = null
+
+    fn lookup(name: String): Sym? {
+        let s = symbols[name]
+        if s != null {
+            return s
+        }
+        return parent?.lookup(name)
+    }
+
+    fn lookupType(name: String): TypeInfo? {
+        let t = types[name]
+        if t != null {
+            return t
+        }
+        return parent?.lookupType(name)
+    }
+
+    fn isTypeParam(name: String): Bool {
+        if typeParams.contains(name) {
+            return true
+        }
+        return parent?.isTypeParam(name) ?? false
+    }
+}
+
+// An error or warning found by the checker
+data Problem(kind: String, message: String, pos: Pos)
