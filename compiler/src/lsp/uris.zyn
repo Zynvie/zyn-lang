@@ -1,0 +1,144 @@
+// file: URIs, as editors name documents, and the paths they stand for (as Java's File(URI) and Path.toUri do)
+
+import paths.{absolutePath, normalize}
+
+// The path of a file: URI, or null for other kinds of URI
+fn fileOf(uri: String): String? {
+    if !uri.startsWith("file:") {
+        return null
+    }
+    var rest = uri.substring(5)
+    // file:///path (an empty authority) or file:/path
+    if rest.startsWith("//") {
+        rest = rest.substring(2)
+        let slash = rest.indexOf("/")
+        if slash < 0 {
+            return null
+        }
+        rest = rest.substring(slash)
+    }
+    let decoded = percentDecoded(rest)
+    if decoded == null {
+        return null
+    }
+    // file:///C:/dir on Windows
+    let path = decoded ?? ""
+    if path.length >= 3 && path[2] == ':' {
+        return path.substring(1)
+    }
+    return path
+}
+
+// The file: URI of a path (made absolute)
+fn uriOf(path: String): String {
+    var p = normalize(absolutePath(path))
+    if !p.startsWith("/") {
+        p = "/" + p
+    }
+    return "file://" + percentEncoded(p)
+}
+
+let HEX_DIGITS = "0123456789ABCDEF"
+
+// Characters a URI's path can have as they are
+fn keptInPath(c: Char): Bool =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "-_.!~*'()/:@&=+$,;".contains(c)
+
+fn percentEncoded(text: String): String {
+    let out = StringBuilder()
+    for c in text {
+        if keptInPath(c) {
+            out.append(c)
+        } else {
+            for b in utf8Bytes(c.code) {
+                out.append('%')
+                out.append(HEX_DIGITS[b / 16])
+                out.append(HEX_DIGITS[b % 16])
+            }
+        }
+    }
+    return out.toString()
+}
+
+// The UTF-8 bytes of a character
+fn utf8Bytes(code: Int): List<Int> {
+    if code < 128 {
+        return [code]
+    }
+    if code < 2048 {
+        return [192 + code / 64, 128 + code % 64]
+    }
+    if code < 65536 {
+        return [224 + code / 4096, 128 + (code / 64) % 64, 128 + code % 64]
+    }
+    return [240 + code / 262144, 128 + (code / 4096) % 64, 128 + (code / 64) % 64, 128 + code % 64]
+}
+
+fn hexValue(c: Char): Int {
+    if c >= '0' && c <= '9' {
+        return c.code - '0'.code
+    }
+    if c >= 'a' && c <= 'f' {
+        return c.code - 'a'.code + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return c.code - 'A'.code + 10
+    }
+    return -1
+}
+
+// %XX escapes as the UTF-8 bytes they stand for; null if one is broken
+fn percentDecoded(text: String): String? {
+    let chars = text.toList()
+    let out = StringBuilder()
+    let bytes = mutableListOf<Int>()
+    var i = 0
+    while i < chars.size {
+        if chars[i] == '%' {
+            if i + 2 >= chars.size {
+                return null
+            }
+            let high = hexValue(chars[i + 1])
+            let low = hexValue(chars[i + 2])
+            if high < 0 || low < 0 {
+                return null
+            }
+            bytes.add(high * 16 + low)
+            i += 3
+        } else {
+            appendUtf8(bytes, out)
+            out.append(chars[i])
+            i += 1
+        }
+    }
+    appendUtf8(bytes, out)
+    return out.toString()
+}
+
+// Decodes [bytes] (UTF-8) onto [out], and empties it
+fn appendUtf8(bytes: MutableList<Int>, out: StringBuilder) {
+    var i = 0
+    while i < bytes.size {
+        let b = bytes[i]
+        var code = b
+        var more = 0
+        if b >= 240 {
+            code = b % 8
+            more = 3
+        } else if b >= 224 {
+            code = b % 16
+            more = 2
+        } else if b >= 192 {
+            code = b % 32
+            more = 1
+        }
+        i += 1
+        while more > 0 && i < bytes.size {
+            code = code * 64 + bytes[i] % 64
+            i += 1
+            more -= 1
+        }
+        out.append(code.toChar())
+    }
+    bytes.clear()
+}

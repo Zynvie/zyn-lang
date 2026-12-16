@@ -861,6 +861,158 @@ class SelfHostTest {
     }
 
     /** Writes [file] again if it doesn't hold [expected], and fails so that the new one gets committed. */
+    // ---- The language server ----
+
+    /** A request or notification, as an editor sends it. */
+    private fun lspMessage(id: Int?, method: String, params: Map<String, Any?>): String =
+        Json.write(if (id == null) mapOf("jsonrpc" to "2.0", "method" to method, "params" to params) else mapOf("jsonrpc" to "2.0", "id" to id, "method" to method, "params" to params))
+
+    /**
+     * What an editor might send about [source] (at [uri]): open it, ask for its outline, and at names in it (up to
+     * [names] of them, spread over the file) ask the [requests] that take a position.
+     */
+    private fun lspSession(
+        uri: String, rootUri: String, source: String, requests: List<String>, names: Int = 40,
+        fileRequests: Boolean = false, items: List<Any?> = emptyList(),
+    ): List<String> {
+        var id = 0
+        val doc = mapOf("uri" to uri)
+        val out = mutableListOf(
+            lspMessage(++id, "initialize", mapOf("rootUri" to rootUri)),
+            lspMessage(null, "textDocument/didOpen", mapOf("textDocument" to mapOf("uri" to uri, "languageId" to "zyn", "version" to 1, "text" to source))),
+            lspMessage(++id, "textDocument/documentSymbol", mapOf("textDocument" to doc)),
+        )
+        val all = Lexer(source, file = "x.zyn", tolerant = true).tokenize()
+        val tokens = all.filter { it.type == TokenType.IDENTIFIER || it.type == TokenType.THIS }
+        val step = maxOf(1, tokens.size / names)
+        val positions = tokens.filterIndexed { i, _ -> i % step == 0 }.map { t -> mapOf("line" to t.pos.line - 1, "character" to t.pos.col - 1) }
+        if (fileRequests) {
+            for (r in listOf("textDocument/semanticTokens/full", "textDocument/foldingRange", "textDocument/codeLens", "textDocument/formatting")) {
+                out += lspMessage(++id, r, mapOf("textDocument" to doc))
+            }
+            val end = mapOf("line" to source.lines().size, "character" to 0)
+            out += lspMessage(++id, "textDocument/inlayHint", mapOf("textDocument" to doc, "range" to mapOf("start" to mapOf("line" to 0, "character" to 0), "end" to end)))
+            out += lspMessage(++id, "textDocument/inlayHint", mapOf("textDocument" to doc, "range" to mapOf("start" to mapOf("line" to 3, "character" to 0), "end" to mapOf("line" to 8, "character" to 0))))
+            out += lspMessage(++id, "textDocument/selectionRange", mapOf("textDocument" to doc, "positions" to positions))
+            for (q in listOf("", "a", "ma", "zz")) out += lspMessage(++id, "workspace/symbol", mapOf("query" to q))
+            // Signature help just inside calls: after each ( and ,
+            val inCalls = all.filter { it.type == TokenType.LPAREN || it.type == TokenType.COMMA }
+            for (t in inCalls.filterIndexed { i, _ -> i % maxOf(1, inCalls.size / names) == 0 }) {
+                out += lspMessage(++id, "textDocument/signatureHelp", mapOf("textDocument" to doc, "position" to mapOf("line" to t.pos.line - 1, "character" to t.pos.col)))
+            }
+        }
+        for (position in positions) {
+            for (r in requests) out += lspMessage(++id, r, mapOf("textDocument" to doc, "position" to position, "context" to mapOf("includeDeclaration" to true)))
+        }
+        for (item in items) {
+            out += lspMessage(++id, "callHierarchy/incomingCalls", mapOf("item" to item))
+            out += lspMessage(++id, "callHierarchy/outgoingCalls", mapOf("item" to item))
+        }
+        out += lspMessage(++id, "bogus/method", emptyMap())
+        out += lspMessage(++id, "shutdown", emptyMap())
+        out += lspMessage(null, "exit", emptyMap())
+        return out
+    }
+
+    /** What this compiler's language server sends back for [messages], as JSON text. */
+    @Suppress("UNCHECKED_CAST")
+    private fun expectedLsp(messages: List<String>): List<String> {
+        val sent = mutableListOf<String>()
+        val server = LanguageServer { sent += Json.write(it) }
+        for (m in messages) server.handle(Json.parse(m) as Map<String, Any?>)
+        return sent
+    }
+
+    /** What `zyn-compiler lsp` sends back for [messages]. */
+    private fun zynLsp(messages: List<String>): List<String> {
+        val process = ProcessBuilder(compiler.path, "lsp").start()
+        val writer = Thread {
+            process.outputStream.use { out ->
+                for (m in messages) {
+                    val bytes = m.toByteArray(Charsets.UTF_8)
+                    out.write("Content-Length: ${bytes.size}\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.write(bytes)
+                }
+            }
+        }.also { it.start() }
+        val err = StringBuilder()
+        val errThread = Thread { err.append(process.errorStream.bufferedReader().readText()) }.also { it.start() }
+        val bytes = process.inputStream.readBytes()
+        writer.join()
+        errThread.join()
+        if (!process.waitFor(60, TimeUnit.SECONDS)) fail("zyn-compiler lsp didn't finish")
+        val result = mutableListOf<String>()
+        var i = 0
+        while (i < bytes.size) {
+            val headerEnd = (i until bytes.size - 3).firstOrNull { bytes[it] == '\r'.code.toByte() && bytes[it + 1] == '\n'.code.toByte() && bytes[it + 2] == '\r'.code.toByte() && bytes[it + 3] == '\n'.code.toByte() }
+                ?: break
+            val length = String(bytes, i, headerEnd - i, Charsets.US_ASCII).substringAfter(":").trim().toInt()
+            result += String(bytes, headerEnd + 4, length, Charsets.UTF_8)
+            i = headerEnd + 4 + length
+        }
+        if (err.isNotEmpty()) result += "stderr: $err"
+        result += "exit ${process.exitValue()}"
+        return result
+    }
+
+    /** Opens each case in a language server of each compiler, sends both the same session, and compares what they send back. */
+    private fun compareLsp(cases: List<Pair<String, String>>, requests: List<String>, fileRequests: Boolean = false) {
+        assumeTrue(hasZig(), "Zig is not installed")
+        val failures = mutableListOf<String>()
+        for ((name, source) in cases) {
+            val file = File(work, "lsp/$name").also { it.parentFile.mkdirs(); it.writeText(source) }
+            // Java classes are for the JVM, which this compiler doesn't build for
+            if (expectedAnalysis(source, file.path) == null) continue
+            val uri = file.toPath().toUri().toString()
+            val rootUri = file.parentFile.toPath().toUri().toString()
+            // The call hierarchy starts from what prepareCallHierarchy finds
+            val items = if ("textDocument/prepareCallHierarchy" !in requests) emptyList() else
+                expectedLsp(lspSession(uri, rootUri, source, listOf("textDocument/prepareCallHierarchy")))
+                    .mapNotNull { (Json.parse(it) as Map<*, *>)["result"] as? List<*> }.flatten()
+                    .filter { (it as? Map<*, *>)?.containsKey("data") == true }.distinct()
+            val messages = lspSession(uri, rootUri, source, requests, fileRequests = fileRequests, items = items)
+            val want = unordered(expectedLsp(messages), messages) + "exit 0"
+            val got = unordered(zynLsp(messages), messages)
+            if (want != got) {
+                // Kept for replaying by hand: one message per line
+                File(root, "build/lsp-failures/$name.jsonl").also { it.parentFile.mkdirs() }.writeText(messages.joinToString("\n"))
+                val at = want.indices.firstOrNull { want[it] != got.getOrNull(it) } ?: want.size
+                failures += "$name, first difference at message ${at + 1}:\n  expected: ${want.getOrNull(at)?.take(600)}\n  got:      ${got.getOrNull(at)?.take(600)}"
+            }
+        }
+        if (failures.isNotEmpty()) fail("${failures.size} of ${cases.size} sessions differ:\n\n" + failures.take(8).joinToString("\n\n"))
+    }
+
+    /**
+     * The responses to call hierarchy requests with their lists sorted: which calls are found first depends on
+     * the order of an identity map in the Kotlin server.
+     */
+    private fun unordered(responses: List<String>, messages: List<String>): List<String> {
+        val calls = messages.map { Json.parse(it) as Map<*, *> }.filter { (it["method"] as String).startsWith("callHierarchy/") }.map { it["id"] }.toSet()
+        fun sortedJson(list: List<*>) = list.sortedBy { Json.write(it) }
+        return responses.map { r ->
+            val m = (try { Json.parse(r) } catch (e: Exception) { null }) as? Map<*, *> ?: return@map r
+            val result = m["result"] as? List<*>
+            if (m["id"] !in calls || result == null) return@map r
+            val items = result.map { item ->
+                val i = item as Map<*, *>
+                i + ("fromRanges" to sortedJson(i["fromRanges"] as List<*>))
+            }
+            Json.write(m + ("result" to sortedJson(items)))
+        }
+    }
+
+    @Test
+    fun `the language server's other features answer as zyn lsp's do`() {
+        compareLsp(testPrograms + unfinished.filterIndexed { i, _ -> i % 3 == 0 }, listOf("textDocument/prepareCallHierarchy"), fileRequests = true)
+    }
+
+    @Test
+    fun `the language server answers hovers, definitions and references as zyn lsp does`() {
+        compareLsp(testPrograms + unfinished.filterIndexed { i, _ -> i % 3 == 0 },
+            listOf("textDocument/hover", "textDocument/definition", "textDocument/documentHighlight", "textDocument/references"))
+    }
+
     private fun upToDate(file: File, expected: String) {
         if (!file.isFile || file.readText() != expected) {
             file.writeText(expected)
@@ -892,8 +1044,15 @@ class SelfHostTest {
 fun builtinSources(): String {
     return "// The built-in signatures and the prelude, from the Kotlin compiler's StdlibTypes.kt and Prelude.kt.\n" +
         "// SelfHostTest writes this file: don't change it by hand.\n\n" +
-        "let PRELUDE_FILE = \"$PRELUDE_FILE\"\n\nlet ZYN_VERSION = \"$ZYN_VERSION\"\n\n" + lines("STDLIB_SIGNATURES", STDLIB_SIGNATURES) + "\n" + lines("PRELUDE", PRELUDE)
+        "let PRELUDE_FILE = \"$PRELUDE_FILE\"\n\nlet ZYN_VERSION = \"$ZYN_VERSION\"\n\n" + lines("STDLIB_SIGNATURES", STDLIB_SIGNATURES) + "\n" + lines("PRELUDE", PRELUDE) + "\n" +
+        "// What each built-in function does (\"println\", \"String.trim\"), for hovers in editors\n" + docsMap("STDLIB_DOCS", STDLIB_DOCS) + "\n" +
+        "// What each built-in property does (\"String.length\")\n" +
+        docsMap("STDLIB_PROPERTY_DOCS", STDLIB_PROPERTY_DOCS.distinctBy { it.second }.associate { it.second to it.third.second })
 }
+
+/** A map of strings as a Zyn map literal. */
+private fun docsMap(name: String, docs: Map<String, String>) =
+    "let $name = [\n" + docs.entries.joinToString("") { (k, v) -> "    \"${zynEscape(k)}\": \"${zynEscape(v).replace("\n", "\\n")}\",\n" } + "]\n"
 
 /** A line of text as the inside of a Zyn string literal. */
 private fun zynEscape(line: String) = line.replace("\\", "\\\\").replace("\"", "\\\"").replace("{", "\\{").replace("}", "\\}")

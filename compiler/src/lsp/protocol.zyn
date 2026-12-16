@@ -1,0 +1,35 @@
+// Building the language server's JSON messages
+
+import json.{Json}
+
+fn jstr(s: String): Json = JsonString(s)
+
+fn jint(n: Int): Json = JsonInt(n)
+
+fn jarray(items: List<Json>): Json = JsonArray(items)
+
+fn jobj(fields: Map<String, Json>): Json = JsonObject(fields)
+
+fn jstrOrNull(s: String?): Json = if s == null { JsonNull } else { JsonString(s) }
+
+fn range(l1: Int, c1: Int, l2: Int, c2: Int): Json = jobj([
+    "start": jobj(["line": jint(l1), "character": jint(c1)]),
+    "end": jobj(["line": jint(l2), "character": jint(c2)]),
+])
+
+// How many UTF-16 code units [text] has (what editors count columns in)
+fn utf16Length(text: String): Int {
+    var n = 0
+    for c in text {
+        n += if c.code >= 65536 { 2 } else { 1 }
+    }
+    return n
+}
+
+// True for an uppercase letter (as Kotlin's Char.isUpperCase)
+fn isUpper(c: Char): Bool = c.lowercase() != c
+
+// True for a lowercase letter (as Kotlin's Char.isLowerCase)
+fn isLower(c: Char): Bool = c.uppercase() != c
+
+fn startsUpper(name: String): Bool = name.isNotEmpty() && isUpper(name[0])

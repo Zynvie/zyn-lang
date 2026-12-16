@@ -17,7 +17,7 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     let cache = mutableMapOf<String, Module>()
     let syntaxErrors = mutableListOf<StopError>()
     // The text of each file read, by its name (like "utils/text.zyn")
-    let sources = mutableMapOf<String, String>()
+    let loadedSources = mutableMapOf<String, String>()
 
     fn pathOf(file: String): String = if baseDir.isEmpty() { file } else { baseDir + "/" + file }
 
@@ -43,7 +43,7 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
             Err(_) -> return Err("Can't find the module '{dotted}'. Looked for {file}")
         }
         sources[file] = source
-        this.sources[file] = source
+        loadedSources[file] = source
         let program = if !tolerant {
             Parser(Lexer(source, file).tokenize()).parseProgram()
         } else {

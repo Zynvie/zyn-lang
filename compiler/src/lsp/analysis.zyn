@@ -12,10 +12,50 @@ import check.modules.{ModuleLoader}
 import check.builtins.{PRELUDE, PRELUDE_FILE}
 import check.symbols.{Problem}
 import check.types.{show}
+import lsp.nodes.{SourceIndex}
+import lsp.index.{SymbolIndex, IndexBuilder}
 
-// [file] is the document's name ("main.zyn"), [baseDir] the folder its imports are found in ("" for none).
-// [tokens], [program] and [checker] are null if checking stopped before them
-class Analysis(let text: String, let file: String, let baseDir: String, let tokens: List<Token>?, let program: List<Stmt>?, let checker: Checker?, let diagnostics: List<Problem>, let loader: ModuleLoader)
+// The check of document [uri]: [file] is its name ("main.zyn"), [baseDir] the folder its imports are found in
+// ("" for none). [tokens], [program] and [checker] are null if checking stopped before them
+class Analysis(let uri: String, let text: String, let file: String, let baseDir: String, let tokens: List<Token>?, let program: List<Stmt>?, let checker: Checker?, let diagnostics: List<Problem>, let loader: ModuleLoader) {
+    var nodesMade: SourceIndex? = null
+    var indexMade: SymbolIndex? = null
+
+    // Declarations and names in the program, found by position
+    fn nodes(): SourceIndex {
+        let made = nodesMade
+        if made != null {
+            return made
+        }
+        let index = SourceIndex(program ?? [])
+        nodesMade = index
+        return index
+    }
+
+    // Which declaration each name refers to, in this file and the files it imports
+    fn index(): SymbolIndex {
+        let made = indexMade
+        if made != null {
+            return made
+        }
+        let c = checker
+        var index = SymbolIndex()
+        if c != null {
+            let texts = mutableMapOf<String, String>()
+            texts[file] = text
+            for f, t in loader.loadedSources {
+                texts[f] = t
+            }
+            let modules = mutableMapOf<String, List<Stmt>>()
+            for f, m in loader.cache {
+                modules[f] = m.program
+            }
+            index = IndexBuilder(program ?? [], c, file, uri, baseDir, texts, modules).build()
+        }
+        indexMade = index
+        return index
+    }
+}
 
 var preludeCache: List<Stmt>? = null
 
@@ -35,7 +75,7 @@ fn problemOf(e: StopError): Problem = Problem(e.kind, e.message, e.pos)
 
 // Checks [text] as the file [file] in [baseDir], with [virtualFiles] (by path from [baseDir]) read instead of
 // what's on disk. With a [probe], completion's marker: what's visible where a name containing it is used is kept
-fn analyzeText(text: String, file: String, baseDir: String, virtualFiles: Map<String, String> = mutableMapOf(), probe: String? = null): Analysis {
+fn analyzeText(uri: String, text: String, file: String, baseDir: String, virtualFiles: Map<String, String> = mutableMapOf(), probe: String? = null): Analysis {
     let loader = ModuleLoader(baseDir, virtualFiles, true)
     let diagnostics = mutableListOf<Problem>()
     var tokens: List<Token>? = null
@@ -66,7 +106,7 @@ fn analyzeText(text: String, file: String, baseDir: String, virtualFiles: Map<St
         Err(e) -> diagnostics.add(problemOf(e))
         Ok(_) -> {}
     }
-    return Analysis(text, file, baseDir, tokens, program, checker, diagnostics.distinct(), loader)
+    return Analysis(uri, text, file, baseDir, tokens, program, checker, diagnostics.distinct(), loader)
 }
 
 // The checker's tables for editors, one line each, sorted: for comparing with the Kotlin checker's
