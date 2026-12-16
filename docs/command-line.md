@@ -67,6 +67,24 @@ println("The sum is {numbers.sum()}")
 
 Built programs get theirs the usual way: `java -jar app.jar a b` and `./app a b`.
 
+## Reading input
+
+`readLine()` reads the next line that's typed (or piped in: `zyn run app.zyn < names.txt`), without its line
+ending. Once the input has ended it gives `null`, so a loop can read until then:
+
+```zyn input="Ada\nGrace\n"
+println("Who's there?")
+var name = readLine()
+while name != null {
+    println("Hello, {name}!")
+    name = readLine()
+}
+```
+
+What was printed before is shown before the program waits, so a prompt with `print` (no line break) works too.
+`readInput()` reads all the rest of the input at once, and `readInput(n)` exactly `n` bytes of it, for formats that
+say how long the next part is (`"é".utf8Size()` is how many bytes a string takes).
+
 ## Exit codes
 
 | Code | Meaning |

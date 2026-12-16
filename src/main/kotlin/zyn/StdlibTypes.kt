@@ -34,6 +34,9 @@ fn maxOf<T: Comparable>(a: T, b: T): T
 fn exit(code: Int): Nothing
 fn __eprint(text: String): Unit
 fn env(name: String): String?
+fn readLine(): String?
+fn readInput(): String
+fn readInput(byteCount: Int): String?
 fn fileExists(path: String): Bool
 fn isDirectory(path: String): Bool
 fn __readFile(path: String): List<String>
@@ -132,6 +135,7 @@ fn String.trim(): String
 fn String.isEmpty(): Bool
 fn String.isNotEmpty(): Bool
 fn String.isBlank(): Bool
+fn String.utf8Size(): Int
 fn String.contains(text: String): Bool
 fn String.contains(char: Char): Bool
 fn String.startsWith(prefix: String): Bool

@@ -30,6 +30,9 @@ ZynVal zs_fn___makeDirectory__s(ZynString* path, int line);
 ZynVal zs_fn___deleteFile__s(ZynString* path, int line);
 ZynVal zs_fn___runCommand__v(ZynVal command, int line);
 ZynVal zs_fn___runAttached__v(ZynVal command, int line);
+ZynVal zs_fn_readLine__(int line);
+ZynString* zs_fn_readInput__(int line);
+ZynVal zs_fn_readInput__i(int64_t byteCount, int line);
 ZynVal zs_fn___catch__v(ZynVal action, int line);
 
 int64_t zs_seq_count__(ZynVal seq, int line);
@@ -91,6 +94,7 @@ ZynString* zs_string_trim__(ZynString* s, int line);
 bool zs_string_isEmpty__(ZynString* s, int line);
 bool zs_string_isNotEmpty__(ZynString* s, int line);
 bool zs_string_isBlank__(ZynString* s, int line);
+int64_t zs_string_utf8Size__(ZynString* s, int line);
 bool zs_string_contains__s(ZynString* s, ZynString* text, int line);
 bool zs_string_contains__c(ZynString* s, uint32_t c, int line);
 bool zs_string_startsWith__s(ZynString* s, ZynString* prefix, int line);

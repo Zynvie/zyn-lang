@@ -311,7 +311,7 @@ private fun usageError(message: String): Int {
 
 private fun runRepl(): Int {
     val thread = Thread(null, {
-        Repl(readLine = { readlnOrNull() }, output = { print(it); System.out.flush() }).run()
+        Repl(readLine = { zyn.runtime.Std.fn_readLine() as String? }, output = { print(it); System.out.flush() }).run()
     }, "zyn-repl", 1L shl 30)
     thread.start()
     thread.join()

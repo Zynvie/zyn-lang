@@ -745,6 +745,32 @@ class SelfHostTest {
         assertTrue("there's no build.zyn here" in none.third, none.third)
     }
 
+    @Test
+    fun `zyn-compiler reads and writes JSON as zyn does`() {
+        val cases = listOf(
+            "{}", "[]", "null", "true", "false", "0", "-0", "42", "-7", "9223372036854775807",
+            "1.5", "-2.25", "1.0", "1e3", "2E-2", "1.5e300",
+            "\"\"", "\"plain\"", "\"q\\\" b\\\\ s\\/ n\\n t\\t r\\r b\\b f\\f\"", "\"\\u0041\\u00e9\\u2713\\ud83d\\ude00\\u0001\"",
+            "\"é ✓ 😀\"", "\"\u0007\"",
+            " { \"a\" : [1, 2.5, {\"b\": null}], \"c\": \"d\", \"a\": true }\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":\"file:///x\",\"capabilities\":{}}}",
+            "[[[]], {}, [{}]]",
+            "", "   ", "[1, 2", "[1 2]", "{\"a\" 1}", "{\"a\": 1,}", "{1: 2}", "tru", "nul", "\"open", "[1]]", "@", "{\"a\":1} x",
+        )
+        val failures = mutableListOf<String>()
+        for ((i, text) in cases.withIndex()) {
+            val file = File(work, "json/case$i.json").also { it.parentFile.mkdirs(); it.writeText(text) }
+            val actual = runCompiler("json", file.path)
+            val expected = try {
+                Triple(0, Json.write(Json.parse(text)) + "\n", "")
+            } catch (e: IllegalArgumentException) {
+                Triple(65, "", e.message + "\n")
+            }
+            if (expected != actual) failures += "case $i: $text\n  expected: $expected\n  got:      $actual"
+        }
+        if (failures.isNotEmpty()) fail("${failures.size} of ${cases.size} differ:\n\n" + failures.joinToString("\n\n"))
+    }
+
     /** Writes [file] again if it doesn't hold [expected], and fails so that the new one gets committed. */
     private fun upToDate(file: File, expected: String) {
         if (!file.isFile || file.readText() != expected) {

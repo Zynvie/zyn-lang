@@ -471,6 +471,11 @@ bool zs_string_isBlank__(ZynString* s, int line) {
     return true;
 }
 
+int64_t zs_string_utf8Size__(ZynString* s, int line) {
+    (void)line;
+    return s->len;
+}
+
 /** The byte position of [text] in [s] at or after [from], or -1. */
 static int64_t find(ZynString* s, ZynString* text, int64_t from) {
     if (text->len == 0) return from <= s->len ? from : -1;
