@@ -2072,6 +2072,20 @@ class Compiler(private val checker: Checker, private val file: String, private v
             val isPrint = e.callee is Variable && (e.callee as Variable).name.let { it == "print" || it == "println" } &&
                 lookupVar((e.callee as Variable).name) == null && (e.callee as Variable).name !in functions
             if (usedSig != null && usedSig in checker.builtinSigSet && !isPrint) return builtinCall(e, usedSig)
+            // A property that holds a function: config.handler(x), or handler(x) in a method
+            checker.functionProperties[e]?.let { fn ->
+                val g = e.callee
+                val t = if (g is Get) {
+                    if (g.safe) notYet("calling a function in a property with ?.", "C5", e.pos)
+                    expr(g.obj)
+                    property(nonNull(typeOf(g.obj)), g.name, e.pos)
+                } else {
+                    loadThis(e.pos)
+                    property(checker.implicitThis[e]!!, (g as Variable).name, e.pos)
+                }
+                coerce(t, JType.OBJECT, e.pos)
+                return callValue(e.args, fn.params, fn.ret, e.pos)
+            }
             val callee = e.callee as? Variable
             if (callee == null) {
                 // Calling any expression that gives a function: makeAdder(1)(2), { it * 2 }(5)

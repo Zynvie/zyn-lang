@@ -1975,9 +1975,22 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     TopLet(_) -> return callValue(boxed(c.callee), c.args, c.pos)
                     _ -> {}
                 }
+                // A property of this that holds a function: handler(x) in a method
+                let thisType = nc.checker.implicitThis[c.id]
+                if thisType != null {
+                    let p = property(thisValue(c.pos), thisType, name, c.pos)
+                    return callValue(adapt(p.text, p.ctype, "ZynVal"), c.args, c.pos)
+                }
                 return userCall(c, name)
             }
-            Get(_, _, _, _, _) -> nativeNotYet("calling methods", c.pos)
+            // A property that holds a function: config.handler(x)
+            Get(obj, name, _, isSafe, _) -> {
+                if isSafe {
+                    nativeNotYet("calling a function in a property with ?.", c.pos)
+                }
+                let p = property(boxed(obj), typeOf(obj), name, c.pos)
+                return callValue(adapt(p.text, p.ctype, "ZynVal"), c.args, c.pos)
+            }
             _ -> {}
         }
         // Calling any expression that gives a function: makeAdder(1)(2), { it * 2 }(5)
