@@ -1,0 +1,2 @@
+analyze
+input.zyn

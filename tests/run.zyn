@@ -26,6 +26,9 @@
 // They're sent with the protocol's Content-Length headers, and what it answers is compared one JSON per line. $DIR
 // in them stands for the folder the case runs in.
 //
+// Then it checks the formatter on every Zyn file of the repository and every example in docs/: formatting keeps
+// the program's tokens, and formatting again changes nothing more. The filter `formatting` runs only that.
+//
 // A case with a <name>.skip file doesn't run: the file says why.
 //
 // Native executables must end with the same exit code and print the same output, but their errors aren't compared:
@@ -46,7 +49,8 @@ fn main(args: List<String>) {
     let filters = args.filter({ a -> !a.startsWith("--") })
     let compiler = absolute(COMPILER)
     let cases = findCases().filter({ c -> filters.isEmpty() || filters.any({ f -> c.path.contains(f) }) })
-    if cases.isEmpty() {
+    let formatting = !update && (filters.isEmpty() || filters.contains("formatting"))
+    if cases.isEmpty() && !formatting {
         eprintln("No test cases match {filters}")
         exit(1)
     }
@@ -85,6 +89,14 @@ fn main(args: List<String>) {
                 failures += 1
                 println(problem)
             }
+        }
+    }
+    if formatting {
+        runs += 1
+        let problem = checkFormatting(compiler)
+        if problem != null {
+            failures += 1
+            println(problem)
         }
     }
     if !update {
@@ -303,6 +315,115 @@ fn showBlock(text: String): List<String> {
         shown.add("\\ no newline at end")
     }
     return shown
+}
+
+// ---- The formatter ----
+
+// Null if formatting keeps the tokens of every Zyn file and docs example, and formatting twice changes nothing more;
+// else what went wrong
+fn checkFormatting(compiler: String): String? {
+    let dir = "{WORK}/formatting"
+    sh("rm -rf {quote(dir)} && mkdir -p {quote(dir)}")
+    let files = mutableListOf<String>()
+    for folder in ["examples", "tests", "compiler/src", "lib"] {
+        files.addAll(zynFiles(folder))
+    }
+    for name in listFiles("docs").unwrap() {
+        if name.endsWith(".md") {
+            var i = 0
+            for example in docsExamples(readFile("docs/{name}").unwrap()) {
+                let file = "{dir}/{name.substring(0, name.length - 3)}-{i}.zyn"
+                writeFile(file, example).unwrap()
+                files.add(file)
+                i += 1
+            }
+        }
+    }
+    var count = 0
+    for file in files {
+        let once = run([compiler, "format", file])
+        if once.exitCode != 0 {
+            continue // examples of mistakes
+        }
+        let formatted = "{dir}/formatted.zyn"
+        writeFile(formatted, once.output).unwrap()
+        if tokensOf(compiler, file) != tokensOf(compiler, formatted) {
+            return "✗ formatting {file} changes its tokens:\n{indent(once.output)}"
+        }
+        let twice = run([compiler, "format", formatted])
+        if twice.output != once.output {
+            return "✗ formatting {file} again changes it:\n{difference(once.output, twice.output)}"
+        }
+        count += 1
+    }
+    if count < 500 {
+        return "✗ formatting: only {count} files were formatted"
+    }
+    return null
+}
+
+// The .zyn files in [folder] and the folders in it
+fn zynFiles(folder: String): List<String> {
+    let files = mutableListOf<String>()
+    for name in listFiles(folder).unwrap() {
+        let path = "{folder}/{name}"
+        if isDirectory(path) {
+            files.addAll(zynFiles(path))
+        } else if name.endsWith(".zyn") {
+            files.add(path)
+        }
+    }
+    return files
+}
+
+// The ```zyn examples in a Markdown text, without the ones marked ignore or build
+fn docsExamples(text: String): List<String> {
+    let examples = mutableListOf<String>()
+    var code: StringBuilder? = null
+    for line in text.lines() {
+        let current = code
+        if current != null {
+            if line == "```" {
+                examples.add(current.toString())
+                code = null
+            } else {
+                current.append(line + "\n")
+            }
+        } else if line.startsWith("```zyn") && !line.contains("ignore") && !line.contains("build") {
+            code = StringBuilder()
+        }
+    }
+    return examples
+}
+
+// A file's tokens, without their positions (a token's, and those of the code in its string)
+fn tokensOf(compiler: String, file: String): List<String> =
+    run([compiler, "tokens", file]).output.lines().map({ line -> withoutPositions(line.substring(line.indexOf(" ") + 1, line.length)) })
+
+// [text] without the line:column after each " C"
+fn withoutPositions(text: String): String {
+    let parts = text.split(" C")
+    let out = StringBuilder()
+    out.append(parts[0])
+    for part in parts.drop(1) {
+        let quote = part.indexOf("\"")
+        let position = if quote > 0 { part.substring(0, quote) } else { "" }
+        if position != "" && position.toList().all({ ch -> ch.isDigit() || ch == ':' }) {
+            out.append(" C" + part.substring(quote, part.length))
+        } else {
+            out.append(" C" + part)
+        }
+    }
+    return out.toString()
+}
+
+// Runs a command, which must start
+fn run(command: List<String>): CommandResult = match runCommand(command) {
+    Ok(r) -> r
+    Err(message) -> {
+        eprintln(message)
+        exit(1)
+    }
 }
 
 // ---- Paths and commands ----

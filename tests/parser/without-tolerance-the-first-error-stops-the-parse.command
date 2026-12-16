@@ -1,0 +1,2 @@
+check
+input.zyn
