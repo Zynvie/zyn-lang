@@ -5,6 +5,7 @@
 //     zyn-compiler run [FILE] [ARGS...]  builds the program (if it changed since the last run) and runs it
 //     zyn-compiler test [FILE]           builds and runs the file's tests (in a project: every source file's)
 //     zyn-compiler fmt [--check] [FILES OR FOLDERS...]   formats files, like zyn fmt
+//     zyn-compiler init [NAME]           makes a project (in a new folder NAME, or here), like zyn init
 //     zyn-compiler check FILE            prints the program's type errors and warnings
 //     zyn-compiler c FILE                prints the program as C (to build with the runtime, like `zyn build --native`)
 //     zyn-compiler c-test FILE           the same, for a program that runs the file's tests
@@ -34,6 +35,7 @@ import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPa
 import json.{parseJson, write}
 import lsp.analysis.{analyzeText, dumpAnalysis}
 import lsp.server.{runLanguageServer}
+import init.{initProject}
 import project.{Project, BUILD_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text}
 
 fn main(args: List<String>) {
@@ -56,6 +58,7 @@ fn command(args: List<String>) {
         "run" -> run(args.drop(1), false)
         "test" -> run(args.drop(1), true)
         "fmt" -> formatFiles(args.drop(1))
+        "init" -> initProject(args.drop(1))
         "--version" -> println("zyn-compiler {ZYN_VERSION}")
         "lsp" -> exit(runLanguageServer())
         "project" -> {
@@ -113,6 +116,7 @@ fn usage(): Nothing {
     eprintln("       zyn-compiler run [FILE] [ARGS...]")
     eprintln("       zyn-compiler test [FILE]")
     eprintln("       zyn-compiler fmt [--check] [FILES OR FOLDERS...]")
+    eprintln("       zyn-compiler init [NAME]")
     eprintln("       zyn-compiler check|c|c-test|format|tokens|ast|tolerant|analyze|json FILE")
     eprintln("       zyn-compiler lsp")
     eprintln("       zyn-compiler project [FOLDER]")

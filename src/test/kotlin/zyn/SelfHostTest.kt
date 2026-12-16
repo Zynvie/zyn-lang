@@ -577,6 +577,36 @@ class SelfHostTest {
         assertEquals(64, runCompilerIn(dir, "fmt", "--fix").first)
     }
 
+    @Test
+    fun `zyn-compiler init makes the projects zyn init makes`() {
+        assumeTrue(hasZig(), "Zig is not installed")
+        val cases = listOf(
+            listOf("my app"), listOf("here"), listOf("here"), listOf(), listOf("a", "b"), listOf("--x"), listOf("f"),
+            listOf("ignored"), listOf("unignored"),
+        )
+        fun setUp(root: File) {
+            File(root, "f").writeText("")
+            File(root, "ignored").mkdirs()
+            File(root, "ignored/.gitignore").writeText("/build\n")
+            File(root, "unignored").mkdirs()
+            File(root, "unignored/.gitignore").writeText("out")
+            File(root, "unignored/src").mkdirs()
+            File(root, "unignored/src/main.zyn").writeText("println(1)\n")
+        }
+        val kotlin = File(work, "init-kotlin/projects").also { it.deleteRecursively(); it.mkdirs(); setUp(it) }
+        val zyn = File(work, "init-zyn/projects").also { it.deleteRecursively(); it.mkdirs(); setUp(it) }
+        for (args in cases) {
+            val saved = currentDir
+            currentDir = kotlin
+            val expected = try { captureCli { initProject(args) } } finally { currentDir = saved }
+            val actual = runCompilerIn(zyn, "init", *args.toTypedArray())
+            fun same(t: Triple<Int, String, String>, root: File) = Triple(t.first, t.second.replace(root.path, "ROOT"), t.third.replace(root.path, "ROOT"))
+            assertEquals(same(expected, kotlin), same(actual, zyn), "zyn init $args")
+        }
+        val files = { root: File -> root.walk().filter { it.isFile }.associate { it.relativeTo(root).path to it.readText() }.toSortedMap() }
+        assertEquals(files(kotlin), files(zyn))
+    }
+
     /** Runs the Zyn-written compiler in [dir], with its own ZYN_HOME: (exit code, stdout, stderr). */
     private fun runCompilerIn(dir: File, vararg args: String): Triple<Int, String, String> {
         val builder = ProcessBuilder(compiler.path, *args).directory(dir)

@@ -1,0 +1,70 @@
+// `zyn init [name]`: makes a project, as the Kotlin compiler's initProject does: a build.zyn, src/main.zyn with a
+// test, and build/ in .gitignore
+
+import paths.{currentFolder, absolutePath, nameOf}
+import project.{BUILD_FILE}
+
+fn initProject(args: List<String>) {
+    if args.size > 1 || args.any({ a -> a.startsWith("-") }) {
+        eprintln("Usage: zyn init [name]   (makes the project in a new folder <name>, or in this folder)")
+        exit(64)
+    }
+    let dir = absolutePath(if args.isEmpty() { currentFolder() } else { args[0] })
+    let name = projectName(nameOf(dir))
+    let buildPath = "{dir}/{BUILD_FILE}"
+    if fileExists(buildPath) {
+        eprintln("Error: there's already a project here: {buildPath}")
+        exit(73)
+    }
+    if fileExists(dir) && !isDirectory(dir) {
+        eprintln("Error: {dir} is a file")
+        exit(73)
+    }
+    makeDirectory(dir)
+    write(buildPath, "project \{\n    name = \"{name}\"\n    version = \"0.1.0\"\n\}\n\nrepositories \{\n    mavenCentral()\n\}\n\n" +
+        "dependencies \{\n    // implementation(\"com.google.code.gson:gson:2.11.0\")\n\}\n")
+    let main = "{dir}/src/main.zyn"
+    if !fileExists(main) {
+        makeDirectory("{dir}/src")
+        write(main, "fn greeting(name: String): String = \"Hello, \{name\}!\"\n\nfn main() \{\n    println(greeting(\"{name}\"))\n\}\n\n" +
+            "test \"greeting\" \{\n    assertEq(greeting(\"Zyn\"), \"Hello, Zyn!\")\n\}\n")
+    }
+    let ignore = "{dir}/.gitignore"
+    let old = if fileExists(ignore) && !isDirectory(ignore) { readFile(ignore).getOrElse("") } else { "" }
+    let ignored = old.lines().map({ l -> l.trim() })
+    if !ignored.contains("build/") && !ignored.contains("build") && !ignored.contains("/build") && !ignored.contains("/build/") {
+        write(ignore, old + (if old.isNotEmpty() && !old.endsWith("\n") { "\n" } else { "" }) + "build/\n")
+    }
+    let where = if args.isEmpty() { "" } else { "cd {args[0]}\n  " }
+    println("Made the project '{name}' in {dir}:")
+    println("  build.zyn       the project and its dependencies")
+    println("  src/main.zyn    the program")
+    println()
+    println("Next:\n  {where}zyn run\n  zyn test\n  zyn build")
+}
+
+// A folder's name as a project name: characters other than letters, digits, _, . and - become -
+fn projectName(folder: String): String {
+    let out = StringBuilder()
+    for c in folder {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        if ok {
+            out.append(c)
+        } else {
+            // One - for each UTF-16 unit, as Java's regex sees them
+            out.append(if c.code >= 65536 { "--" } else { "-" })
+        }
+    }
+    let name = out.toString()
+    return if name.isEmpty() { "app" } else { name }
+}
+
+fn write(path: String, text: String) {
+    match writeFile(path, text) {
+        Ok(_) -> {}
+        Err(message) -> {
+            eprintln("Error: can't write {path}: {message}")
+            exit(74)
+        }
+    }
+}
