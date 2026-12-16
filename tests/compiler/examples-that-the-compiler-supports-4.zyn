@@ -1,0 +1,63 @@
+// Milestone 3: functions, lambdas and pipes.
+// Try it:  zyn run examples/m3-functions.zyn
+
+// One-line functions use =
+fn double(x: Int): Int = x * 2
+fn addOne(x: Int): Int = x + 1
+fn square(x: Int): Int = x * x
+
+// Bigger functions use a block and return
+fn fib(n: Int): Int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+// Functions can take other functions
+fn applyTwice(x: Int, f: (Int) -> Int): Int = f(f(x))
+
+fn times(n: Int, action: (Int) -> Unit) {
+    for i in 1..n { action(i) }
+}
+
+// Functions can return functions (closures remember their variables)
+fn makeCounter(): () -> Int {
+    var count = 0
+    return {
+        count += 1
+        count
+    }
+}
+
+fn makeAdder(amount: Int): (Int) -> Int = { it + amount }
+
+fn main() {
+    println("fib(20) = {fib(20)}")
+
+    // Pipes read left to right
+    5 |> double |> addOne |> println                 // 11
+
+    // x |> f(a) means f(x, a), so store a made-up function in a variable to pipe into it
+    let add100 = makeAdder(100)
+    let result = 3
+        |> square
+        |> double
+        |> add100
+    println("3 squared, doubled, plus 100 = {result}")   // 118
+
+    // Lambdas and trailing lambdas
+    println(applyTwice(3) { it * it })               // 81
+    println(applyTwice(10, { x: Int -> x - 1 }))     // 8
+
+    times(3) { i ->
+        println("Round {i}")
+    }
+
+    // Closures
+    let counter = makeCounter()
+    counter()
+    counter()
+    println("Counter is at {counter()}")             // 3
+
+    let shout = { text: String -> text.uppercase() + "!" }
+    "hello" |> shout |> println                      // HELLO!
+}

@@ -89,6 +89,8 @@ tasks.test {
     inputs.dir("compiler/src")
     inputs.file("compiler/build.zyn")
     inputs.dir("docs")
+    // CasesTest runs the programs in tests/
+    inputs.dir("tests")
 }
 
 // The documentation site (docs/ → build/docs). Its generator is in src/docs: it runs every example in the

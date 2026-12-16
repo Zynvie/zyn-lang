@@ -138,6 +138,16 @@ Files in a `resources/` folder next to the program go into the jar.
 Run Zyn's own tests with `./gradlew test`. They run every test program on all three backends;
 `ZYN_TEST_NATIVE=0` skips the native one, `ZYN_TEST_COMPILERS=0` skips both compilers.
 
+The test programs in [`tests/`](tests) need no Java: each `.zyn` file there has an `.expected` file with its exit
+code and everything it prints. `tests/run.zyn` runs them with the Zyn-written compiler (`--native` builds them
+too, and `--update` writes new `.expected` files after a change on purpose):
+
+```bash
+compiler/build/zyn-compiler run tests/run.zyn --native
+```
+
+New tests of how programs behave go there.
+
 ## Project layout
 
 | File | What it does |
@@ -165,6 +175,7 @@ Run Zyn's own tests with `./gradlew test`. They run every test program on all th
 | `src/main/kotlin/zyn/LanguageServer.kt` | `zyn lsp`, the language server for editors |
 | `editors/vscode/` | The VS Code extension: highlighting, and the language server (see its README to install it) |
 | `editors/intellij/` | The IntelliJ plugin (highlighting, and the language server through IntelliJ's LSP support), and an LSP4IJ setup for other editions |
+| `tests/` | Test programs and what they must print, with their runner (`run.zyn`) |
 | `docs/` | The documentation site's pages (Markdown), its table of contents and assets |
 | `src/docs/kotlin/zyndocs/` | The docs generator: Markdown to HTML, running the examples, highlighting, search |
 

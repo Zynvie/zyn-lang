@@ -1,0 +1,66 @@
+// Milestone 4: lists, maps and the functions that work on them.
+// Try it:  zyn run examples/m4-collections.zyn
+
+fn main() {
+    // ---- Lists ----
+    let scores = [72, 95, 88, 61, 99, 84]
+    println("Scores: {scores}")
+    println("Best: {scores.max()}, worst: {scores.min()}, average: {scores.average()}")
+
+    // Pipes and methods use the same functions
+    let top3 = scores
+        |> sortedDescending
+        |> take(3)
+    println("Top 3: {top3}")
+
+    let passed = scores.filter { it >= 70 }.count()
+    println("{passed} of {scores.size} passed")
+
+    let grades = scores.map { score ->
+        if score >= 90 { "A" } else if score >= 80 { "B" } else if score >= 70 { "C" } else { "F" }
+    }
+    println("Grades: {grades.joinToString(" ")}")
+
+    // ---- Mutable lists ----
+    let todo = mutableListOf<String>()
+    todo.add("design Zyn")
+    todo.add("build the lexer")
+    todo.add("build the parser")
+    todo.removeAt(0)
+    for i, task in todo {
+        println("{i + 1}. {task}")
+    }
+
+    // ---- Maps ----
+    let ages = ["Ada": 36, "Linus": 54, "Grace": 85]
+    for name, age in ages {
+        println("{name} is {age}")
+    }
+    println("Bob's age: {ages["Bob"] ?? 0}")            // missing keys give null
+
+    let adults = ages.filter { name, age -> age > 50 }
+    println("Over 50: {adults.keys}")
+
+    // ---- Counting words ----
+    let text = "the quick brown fox jumps over the lazy dog the end"
+    let counts = mutableMapOf()
+    for word in text.split(" ") {
+        counts[word] = (counts[word] ?? 0) + 1
+    }
+    let common = counts.keys
+        |> sortedByDescending { counts[it] ?? 0 }
+        |> take(2)
+    println("Most common words: {common}, 'the' appears {counts["the"]} times")
+
+    // ---- Grouping ----
+    let words = ["apple", "avocado", "banana", "blueberry", "cherry"]
+    let byLetter = words.groupBy { it[0] }
+    println(byLetter)
+
+    // ---- Null safety basics ----
+    let nickname: String? = null
+    println("Nickname length: {nickname?.length ?? 0}")
+
+    repeat(3) { i -> print("{i} ") }
+    println()
+}

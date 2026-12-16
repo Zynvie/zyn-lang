@@ -1,0 +1,63 @@
+// Milestone 8: errors as values with Result, and passing them on with try.
+// Try it:  zyn run examples/m8-errors.zyn
+
+data Order(item: String, quantity: Int, price: Float)
+
+enum OrderError {
+    BadNumber(text: String)
+    TooMany(quantity: Int)
+    UnknownItem(name: String)
+}
+
+let prices = ["apple": 0.5, "bread": 2.25, "cheese": 4.0]
+
+fn parseQuantity(text: String): Result<Int, OrderError> {
+    let n = text.toInt().getOrNull()
+    if n == null { return Err(BadNumber(text)) }
+    if n > 100 { return Err(TooMany(n)) }
+    return Ok(n)
+}
+
+fn findPrice(item: String): Result<Float, OrderError> {
+    let price = prices[item]
+    if price == null { return Err(UnknownItem(item)) }
+    return Ok(price)
+}
+
+// `try` gives the value of an Ok, or returns the Err right away
+fn parseOrder(line: String): Result<Order, OrderError> {
+    let parts = line.split(" ")
+    let quantity = try parseQuantity(parts[0])
+    let item = parts[1]
+    let price = try findPrice(item)
+    return Ok(Order(item, quantity, price))
+}
+
+fn explain(error: OrderError): String = match error {
+    BadNumber(text) -> "'{text}' is not a number"
+    TooMany(n) -> "{n} is too many (100 at most)"
+    UnknownItem(name) -> "we don't sell {name}"
+}
+
+fn main() {
+    let lines = ["3 apple", "2 bread", "x cheese", "500 apple", "1 caviar", "2 cheese"]
+    var total = 0.0
+
+    for line in lines {
+        match parseOrder(line) {
+            Ok(order) -> {
+                let cost = order.quantity * order.price
+                total += cost
+                println("✓ {order.quantity} x {order.item} = {cost}")
+            }
+            Err(error) -> println("✗ \"{line}\": {explain(error)}")
+        }
+    }
+    println("Total: {total}")
+
+    // Helpers for when you don't need the details
+    println("42".toInt().getOrElse(0))
+    println("forty-two".toInt().getOrElse(0))
+    println("7".toInt().map { it * 6 })
+    println(["1", "2", "x", "4"].map { it.toInt().getOrNull() })
+}
