@@ -3,8 +3,10 @@
 //     zyn-compiler tokens FILE    prints the file's tokens
 //     zyn-compiler ast FILE       prints the file's syntax tree
 //     zyn-compiler check FILE     prints the program's type errors and warnings
+//     zyn-compiler c FILE         prints the program as C (to build with the runtime, like `zyn build --native`)
+//     zyn-compiler c-test FILE    the same, for a program that runs the file's tests
 //
-// (These are for comparing with the Kotlin compiler.)
+// (tokens, ast and check are for comparing with the Kotlin compiler.)
 
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
@@ -14,6 +16,8 @@ import check.checker.{Checker}
 import check.modules.{ModuleLoader}
 import check.builtins.{PRELUDE, PRELUDE_FILE}
 import check.symbols.{Problem}
+import syntax.ast.{Stmt}
+import gen.native.{NativeCompiler, programFiles}
 
 fn main(args: List<String>) {
     if args.size != 2 {
@@ -23,13 +27,17 @@ fn main(args: List<String>) {
     match args[0] {
         "tokens" -> print(dumpTokens(read(file), file))
         "ast" -> print(dumpTree(Parser(Lexer(read(file), file).tokenize()).parseProgram()))
-        "check" -> check(file)
+        "check" -> {
+            check(file, true)
+        }
+        "c" -> print(compileToC(file, false))
+        "c-test" -> print(compileToC(file, true))
         _ -> usage()
     }
 }
 
 fn usage(): Nothing {
-    eprintln("Usage: zyn-compiler tokens|ast|check FILE")
+    eprintln("Usage: zyn-compiler tokens|ast|check|c|c-test FILE")
     exit(64)
 }
 
@@ -50,15 +58,18 @@ fn read(path: String): String {
 // At most this many errors are shown
 let maxErrors = 10
 
-// Type-checks a program, and shows its errors (or, if there are none, its warnings) like `zyn run` does
-fn check(file: String) {
+// A type-checked program
+data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
+
+// Type-checks a program, and shows its errors (or, if there are none and [showWarnings], its warnings) like `zyn run` does
+fn check(file: String, showWarnings: Bool): Checked {
     let program = Parser(Lexer(read(file), file).tokenize()).parseProgram()
     sources[PRELUDE_FILE] = PRELUDE
     let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
     let folder = if file.contains("/") { file.substring(0, lastSlash(file)) } else { "" }
     let checker = Checker(ModuleLoader(folder))
     let errors = checker.check(program, prelude)
-    if errors.isEmpty() && checker.warnings.isNotEmpty() {
+    if showWarnings && errors.isEmpty() && checker.warnings.isNotEmpty() {
         let sorted = checker.warnings.distinct().sortedBy({ w -> w.pos.col }).sortedBy({ w -> w.pos.line }).sortedBy({ w -> w.pos.file })
         eprintln(sorted.joinToString("\n\n", { w -> show(w) }) + "\n")
     }
@@ -69,6 +80,14 @@ fn check(file: String) {
         }
         exit(65)
     }
+    return Checked(checker, program, prelude)
+}
+
+// A program as C. With [testMode], the program runs the main file's tests
+fn compileToC(file: String, testMode: Bool): String {
+    let checked = check(file, false)
+    let files = programFiles(checked.checker, checked.program, checked.prelude, file)
+    return NativeCompiler(checked.checker, file).compile(files, testMode)
 }
 
 fn show(problem: Problem): String = formatError(problem.kind, problem.message, problem.pos)

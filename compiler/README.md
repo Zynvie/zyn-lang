@@ -12,7 +12,7 @@ Kotlin compiler's tests (many of them with mistakes on purpose) and a set of tri
 | Lexer | done | `zyn-compiler tokens FILE` |
 | Parser | done | `zyn-compiler ast FILE` |
 | Type checker | done | `zyn-compiler check FILE` |
-| C generation | | |
+| C generation | done | `zyn-compiler c FILE`, or `c-test FILE` for a program that runs its tests |
 | Compiling itself | | |
 
 Build and try it:
@@ -23,6 +23,13 @@ zyn build --native
 build/zyn-compiler tokens src/main.zyn
 build/zyn-compiler ast src/main.zyn
 build/zyn-compiler check src/main.zyn
+build/zyn-compiler c src/main.zyn > main.c
+```
+
+The C it prints is built with the runtime in `src/main/resources/native`, as `zyn build --native` does:
+
+```bash
+zig cc -O2 -std=gnu11 -w -o program main.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c -lm
 ```
 
 The built-in signatures and the prelude come from the Kotlin compiler: `src/check/builtins.zyn` is written by

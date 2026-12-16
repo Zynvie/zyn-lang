@@ -35,6 +35,8 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
 
     /** Top-level let/vars of every file → their C global, and each file's by name (for match patterns). */
     private val globals = java.util.IdentityHashMap<LetStmt, NVar>()
+    /** The same globals in the order they're declared, so the C text is the same every time. */
+    private val globalList = mutableListOf<NVar>()
     private val fileGlobals = mutableMapOf<String, MutableMap<String, LetStmt>>()
 
     /** The program's files: an error's line number says which one (see ZYN_FILE_LINES in zyn.h). */
@@ -129,7 +131,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         out.appendLine()
         for (lit in literals) out.appendLine("static ZynString* $lit;")
         out.append(shapeText)
-        for (v in globals.values) out.appendLine("static ${v.storage} ${v.c};")
+        for (v in globalList) out.appendLine("static ${v.storage} ${v.c};")
         for (f in files) for (fn in f.statements.filterIsInstance<FnDecl>()) out.appendLine(prototype(fn) + ";")
         for (f in files) if (f.key != "") out.appendLine("static void zyn_init_${fileNumbers.getValue(f.name)}(void);")
         out.append(classPrototypes)
@@ -148,7 +150,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
         out.appendLine("    zyn_nfiles = ${fileNames.size};")
         // Globals that may point into the heap, for the garbage collector
         for (lit in literals) out.appendLine("    zyn_gc_root(&$lit, sizeof $lit);")
-        for (v in globals.values) if (v.storage == "ZynVal" || v.storage == "ZynString*") out.appendLine("    zyn_gc_root(&${v.c}, sizeof ${v.c});")
+        for (v in globalList) if (v.storage == "ZynVal" || v.storage == "ZynString*") out.appendLine("    zyn_gc_root(&${v.c}, sizeof ${v.c});")
         if (testMode) {
             val n = main.statements.count { it is TestDecl }
             out.appendLine("    return zyn_start_tests(zyn_test_init, $n, ${if (n == 0) "NULL" else "zyn_test_names"}, ${if (n == 0) "NULL" else "zyn_tests"}, ${cString(file)});")
@@ -173,7 +175,7 @@ class NativeCompiler(private val checker: Checker, private val file: String) {
                 }
                 is LetStmt -> {
                     val type = checker.letTypes.getValue(stmt)
-                    globals[stmt] = NVar("zg_$pre${stmt.name}", type, cType(type, stmt.pos))
+                    globals[stmt] = NVar("zg_$pre${stmt.name}", type, cType(type, stmt.pos)).also { globalList += it }
                     lets[stmt.name] = stmt
                 }
                 is DataDecl -> addShape("zshape_$pre${stmt.name}", checker.declInfos.getValue(stmt), stmt.name, stmt.name, stmt.fields, false)

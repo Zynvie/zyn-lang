@@ -1,0 +1,231 @@
+// Which names lambdas and nested functions use, so the C generator knows what to capture (the Kotlin compiler's
+// FreeVars.kt).
+//
+// It works on names and is generous: it may say a lambda uses an outer `x` when the lambda only uses its own inner
+// `x`. That's harmless (the generator captures something it doesn't need); missing a name wouldn't be.
+//
+// Sets of names are maps to true, which keep the order names were first added in.
+
+import syntax.ast.{Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, Stmt, LetDecl, FnNode, Param, NamedArg}
+
+// Every name read or assigned anywhere inside [stmts], including inside nested lambdas
+fn usedNames(stmts: List<Stmt>): MutableMap<String, Bool> {
+    let names = mutableMapOf<String, Bool>()
+    for s in stmts {
+        namesInStmt(s, names)
+    }
+    return names
+}
+
+fn usedNamesIn(e: Expr): MutableMap<String, Bool> {
+    let names = mutableMapOf<String, Bool>()
+    namesInExpr(e, names)
+    return names
+}
+
+// The names used inside lambdas and nested functions in [stmts] (not counting [stmts] itself). A `var` with one of
+// these names must be stored in a cell, so the lambda and the outside share it
+fn capturedInside(stmts: List<Stmt>): MutableMap<String, Bool> {
+    let result = mutableMapOf<String, Bool>()
+    for s in stmts {
+        capturedIn(s, result)
+    }
+    return result
+}
+
+fn addNames(to: MutableMap<String, Bool>, names: Map<String, Bool>) {
+    for name, _ in names {
+        to[name] = true
+    }
+}
+
+fn capturedIn(s: Stmt, result: MutableMap<String, Bool>) {
+    match s {
+        FnDecl(f) -> {
+            addNames(result, usedNames(f.body.statements))
+            for p in f.params {
+                let d = p.default
+                if d != null {
+                    addNames(result, usedNamesIn(d))
+                }
+            }
+        }
+        _ -> walkStmt(s, { e -> capturedInExpr(e, result) }, { inner -> capturedIn(inner, result) })
+    }
+}
+
+fn capturedInExpr(e: Expr, result: MutableMap<String, Bool>) {
+    walkExpr(e, { node ->
+        match node {
+            Lambda(_, body, _, _) -> addNames(result, usedNames(body.statements))
+            _ -> {}
+        }
+    })
+}
+
+fn namesInStmt(s: Stmt, names: MutableMap<String, Bool>) {
+    match s {
+        AssignStmt(target, _, _, _, _) -> {
+            match target {
+                Variable(name, _, _) -> names[name] = true
+                _ -> {}
+            }
+        }
+        FnDecl(f) -> names[f.name] = true
+        _ -> {}
+    }
+    walkStmt(s, { e -> namesInExpr(e, names) }, { inner -> namesInStmt(inner, names) })
+}
+
+fn namesInExpr(e: Expr, names: MutableMap<String, Bool>) {
+    walkExpr(e, { node ->
+        match node {
+            Variable(name, _, _) -> names[name] = true
+            Lambda(_, body, _, _) -> {
+                for s in body.statements {
+                    namesInStmt(s, names)
+                }
+            }
+            _ -> {}
+        }
+    })
+}
+
+// Calls [visit] on [e] and every expression inside it (not inside lambda bodies; those are statements)
+fn walkExpr(e: Expr, visit: (Expr) -> Unit) {
+    visit(e)
+    match e {
+        Unary(_, operand, _, _) -> walkExpr(operand, visit)
+        Binary(left, _, right, _, _) -> {
+            walkExpr(left, visit)
+            walkExpr(right, visit)
+        }
+        Call(c) -> {
+            walkExpr(c.callee, visit)
+            for a in c.args {
+                walkExpr(a, visit)
+            }
+            for n in c.named {
+                walkExpr(n.value, visit)
+            }
+        }
+        StringTemplate(parts, _, _) -> {
+            for part in parts {
+                match part {
+                    ExprChunk(x) -> walkExpr(x, visit)
+                    _ -> {}
+                }
+            }
+        }
+        Get(obj, _, _, _, _) -> walkExpr(obj, visit)
+        Index(obj, index, _, _) -> {
+            walkExpr(obj, visit)
+            walkExpr(index, visit)
+        }
+        RangeExpr(start, end, _, _, _) -> {
+            walkExpr(start, visit)
+            walkExpr(end, visit)
+        }
+        IfExpr(condition, thenBlock, elseBlock, _, _) -> {
+            walkExpr(condition, visit)
+            walkBlockIn(thenBlock, visit)
+            if elseBlock != null {
+                walkBlockIn(elseBlock, visit)
+            }
+        }
+        ListLit(items, _, _) -> {
+            for item in items {
+                walkExpr(item, visit)
+            }
+        }
+        MapLit(entries, _, _) -> {
+            for entry in entries {
+                walkExpr(entry.key, visit)
+                walkExpr(entry.value, visit)
+            }
+        }
+        MatchExpr(subject, arms, _, _) -> {
+            if subject != null {
+                walkExpr(subject, visit)
+            }
+            for arm in arms {
+                let condition = arm.condition
+                if condition != null {
+                    walkExpr(condition, visit)
+                }
+                let guard = arm.guard
+                if guard != null {
+                    walkExpr(guard, visit)
+                }
+                walkBlockIn(arm.body, visit)
+            }
+        }
+        TryExpr(value, _, _) -> walkExpr(value, visit)
+        IsExpr(value, _, _, _) -> walkExpr(value, visit)
+        _ -> {}
+    }
+}
+
+// The statements of a block inside an expression (an if or match branch)
+fn walkBlockIn(b: Block, visit: (Expr) -> Unit) {
+    for s in b.statements {
+        walkStmt(s, { x -> walkExpr(x, visit) }, { inner -> walkStmtDeep(inner, visit) })
+    }
+}
+
+fn walkStmtDeep(s: Stmt, visit: (Expr) -> Unit) {
+    walkStmt(s, { x -> walkExpr(x, visit) }, { inner -> walkStmtDeep(inner, visit) })
+}
+
+// Calls [onExpr] on the expressions directly in [s], and [onStmt] on the statements in its blocks
+fn walkStmt(s: Stmt, onExpr: (Expr) -> Unit, onStmt: (Stmt) -> Unit) {
+    match s {
+        ExprStmt(e, _, _) -> onExpr(e)
+        LetStmt(d) -> onExpr(d.value)
+        AssignStmt(target, _, value, _, _) -> {
+            if !(target is Variable) {
+                onExpr(target)
+            }
+            onExpr(value)
+        }
+        ReturnStmt(value, _, _) -> {
+            if value != null {
+                onExpr(value)
+            }
+        }
+        WhileStmt(condition, body, _, _) -> {
+            onExpr(condition)
+            for inner in body.statements {
+                onStmt(inner)
+            }
+        }
+        ForStmt(_, iterable, body, _, _) -> {
+            onExpr(iterable)
+            for inner in body.statements {
+                onStmt(inner)
+            }
+        }
+        FnDecl(f) -> {
+            for inner in f.body.statements {
+                onStmt(inner)
+            }
+            for p in f.params {
+                let d = p.default
+                if d != null {
+                    onExpr(d)
+                }
+            }
+        }
+        TestDecl(_, body, _, _) -> {
+            for inner in body.statements {
+                onStmt(inner)
+            }
+        }
+        InitBlock(body, _, _) -> {
+            for inner in body.statements {
+                onStmt(inner)
+            }
+        }
+        _ -> {}
+    }
+}
