@@ -179,4 +179,40 @@ class ModuleTest {
     fun `no tests`() {
         assertContains(run("let x = 1", mode = Mode.TEST).out, "No tests in main.zyn")
     }
+
+    @Test
+    fun `fields of a type that isn't imported can be read`() {
+        val r = run("""
+            import shapes.{Box}
+            println(Box(Inner(4)).inner.size)
+        """.replace("Box(Inner(4))", "make()").replace("{Box}", "{Box, make}"), mapOf("shapes.zyn" to """
+            data Inner(size: Int)
+            data Box(inner: Inner)
+            fn make(): Box = Box(Inner(4))
+        """))
+        assertEquals(0, r.code, r.err)
+        assertEquals("4\n", r.out)
+    }
+
+    @Test
+    fun `an extension function on an enum whose variants have a field of the same name`() {
+        val r = run("""
+            import nodes.{Node, Pos, pos}
+            let n: Node = Leaf(Pos(7))
+            println(n.pos().line)
+            println(Pair(Leaf(Pos(1)), Pos(9)).pos())
+        """, mapOf("nodes.zyn" to """
+            data Pos(line: Int)
+            enum Node {
+                Leaf(pos: Pos)
+                Pair(first: Node, pos: Pos)
+            }
+            fn Node.pos(): Pos = match this {
+                Leaf(p) -> p
+                Pair(_, p) -> p
+            }
+        """))
+        assertEquals(0, r.code, r.err)
+        assertEquals("7\nPos(line=9)\n", r.out)
+    }
 }

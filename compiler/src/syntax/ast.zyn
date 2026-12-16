@@ -1,0 +1,278 @@
+// The syntax tree, the same as the Kotlin compiler's (Ast.kt).
+//
+// Expressions, statements and some patterns have an [id], unique in the whole program: the type checker keeps
+// what it finds out about a node (its type, what a name refers to) in maps keyed by it.
+
+import syntax.token.{Pos, Token}
+
+var lastId = 0
+
+// A new node id
+fn nextId(): Int {
+    lastId += 1
+    return lastId
+}
+
+// A type written in source code
+enum TypeRef {
+    // `Int`, `String?` or `List<Int>`
+    NamedType(name: String, args: List<TypeRef>, nullable: Bool, pos: Pos)
+    // `(Int, Int) -> Int`
+    FunctionType(params: List<TypeRef>, returns: TypeRef, pos: Pos)
+}
+
+fn TypeRef.pos(): Pos = match this {
+    NamedType(_, _, _, p) -> p
+    FunctionType(_, _, p) -> p
+}
+
+// A function, lambda or data field parameter. Lambda parameters may leave out the type. [vararg] is only for
+// built-in signatures, like listOf(vararg items: T)
+data Param(name: String, type: TypeRef?, pos: Pos, default: Expr?, vararg: Bool)
+
+// A generic type parameter: the `T` in `fn first<T>(...)`. [bound] limits what T can be (built-ins only)
+data TypeParam(name: String, bound: String?, pos: Pos)
+
+// `name = value`, in a call or an annotation
+data NamedArg(name: String, value: Expr)
+
+// ---- Expressions ----
+
+enum Expr {
+    IntLit(value: Int, pos: Pos, id: Int)
+    FloatLit(value: Float, pos: Pos, id: Int)
+    StringLit(value: String, pos: Pos, id: Int)
+    CharLit(value: Char, pos: Pos, id: Int)
+    BoolLit(value: Bool, pos: Pos, id: Int)
+    Variable(name: String, pos: Pos, id: Int)
+    Unary(op: Token, operand: Expr, pos: Pos, id: Int)
+    Binary(left: Expr, op: Token, right: Expr, pos: Pos, id: Int)
+    // `f(a, b)`, or with named arguments: `user.copy(age = 37)`
+    Call(call: CallNode)
+    // `value is String` or `result is Err`. A qualified variant is written with a dot in the type's name
+    IsExpr(value: Expr, target: TypeRef, pos: Pos, id: Int)
+    // `"Hi {name}!"`
+    StringTemplate(parts: List<TemplatePart>, pos: Pos, id: Int)
+    // `obj.name` or `obj?.name`
+    Get(obj: Expr, name: String, pos: Pos, safe: Bool, id: Int)
+    // `items[0]` or `ages["Ada"]`
+    Index(obj: Expr, index: Expr, pos: Pos, id: Int)
+    ListLit(items: List<Expr>, pos: Pos, id: Int)
+    // `["Ada": 36]`, or `[:]` for an empty map
+    MapLit(entries: List<MapEntry>, pos: Pos, id: Int)
+    NullLit(pos: Pos, id: Int)
+    // `try result`: the value of an Ok, or returns the Err from the current function
+    TryExpr(value: Expr, pos: Pos, id: Int)
+    ThisExpr(pos: Pos, id: Int)
+    // `super`, only as `super.method(...)`
+    SuperExpr(pos: Pos, id: Int)
+    // `start..end` (inclusive) or `start..<end`
+    RangeExpr(start: Expr, end: Expr, inclusive: Bool, pos: Pos, id: Int)
+    // `else if` is an else block holding another IfExpr
+    IfExpr(condition: Expr, thenBlock: Block, elseBlock: Block?, pos: Pos, id: Int)
+    // [params] is null when no `->` was written: the lambda then takes 0 or 1 arguments, named `it`
+    Lambda(params: List<Param>?, body: Block, pos: Pos, id: Int)
+    // `match subject { ... }`, or without a subject: `match { x > 0 -> ... }`
+    MatchExpr(subject: Expr?, arms: List<MatchArm>, pos: Pos, id: Int)
+}
+
+// [namedPos] is where each named argument's name is written
+data CallNode(callee: Expr, args: List<Expr>, pos: Pos, named: List<NamedArg>, typeArgs: List<TypeRef>, namedPos: List<Pos>, id: Int)
+
+enum TemplatePart {
+    TextChunk(text: String)
+    ExprChunk(expr: Expr)
+}
+
+data MapEntry(key: Expr, value: Expr)
+
+// One branch of a match. With a subject it has a [pattern]; without one, a [condition]
+data MatchArm(pattern: Pattern?, condition: Expr?, guard: Expr?, body: Block, pos: Pos)
+
+// `{ statements }`. Each block has its own scope
+data Block(statements: List<Stmt>, pos: Pos)
+
+fn Expr.pos(): Pos = match this {
+    IntLit(_, p, _) -> p
+    FloatLit(_, p, _) -> p
+    StringLit(_, p, _) -> p
+    CharLit(_, p, _) -> p
+    BoolLit(_, p, _) -> p
+    Variable(_, p, _) -> p
+    Unary(_, _, p, _) -> p
+    Binary(_, _, _, p, _) -> p
+    Call(c) -> c.pos
+    IsExpr(_, _, p, _) -> p
+    StringTemplate(_, p, _) -> p
+    Get(_, _, p, _, _) -> p
+    Index(_, _, p, _) -> p
+    ListLit(_, p, _) -> p
+    MapLit(_, p, _) -> p
+    NullLit(p, _) -> p
+    TryExpr(_, p, _) -> p
+    ThisExpr(p, _) -> p
+    SuperExpr(p, _) -> p
+    RangeExpr(_, _, _, p, _) -> p
+    IfExpr(_, _, _, p, _) -> p
+    Lambda(_, _, p, _) -> p
+    MatchExpr(_, _, p, _) -> p
+}
+
+fn Expr.id(): Int = match this {
+    IntLit(_, _, i) -> i
+    FloatLit(_, _, i) -> i
+    StringLit(_, _, i) -> i
+    CharLit(_, _, i) -> i
+    BoolLit(_, _, i) -> i
+    Variable(_, _, i) -> i
+    Unary(_, _, _, i) -> i
+    Binary(_, _, _, _, i) -> i
+    Call(c) -> c.id
+    IsExpr(_, _, _, i) -> i
+    StringTemplate(_, _, i) -> i
+    Get(_, _, _, _, i) -> i
+    Index(_, _, _, i) -> i
+    ListLit(_, _, i) -> i
+    MapLit(_, _, i) -> i
+    NullLit(_, i) -> i
+    TryExpr(_, _, i) -> i
+    ThisExpr(_, i) -> i
+    SuperExpr(_, i) -> i
+    RangeExpr(_, _, _, _, i) -> i
+    IfExpr(_, _, _, _, i) -> i
+    Lambda(_, _, _, i) -> i
+    MatchExpr(_, _, _, i) -> i
+}
+
+// ---- Patterns (used by match) ----
+
+// The value of a literal pattern
+enum LitValue {
+    IntVal(value: Int)
+    FloatVal(value: Float)
+    StringVal(value: String)
+    CharVal(value: Char)
+    BoolVal(value: Bool)
+    NullVal
+}
+
+enum Pattern {
+    // `_` matches anything
+    WildcardPattern(pos: Pos)
+    // `42`, `"hi"`, `'c'`, `true` or `null`
+    LiteralPattern(value: LitValue, pos: Pos)
+    // `0..<13` or `'a'..'z'`
+    RangePattern(start: LitValue, end: LitValue, inclusive: Bool, pos: Pos)
+    // A bare name: an enum variant without fields (`Red`) matches that variant; anything else matches any value
+    // and names it (`x`)
+    NamePattern(name: String, pos: Pos, id: Int)
+    // `Circle(r)`, `Shape.Circle(r)` or `Color.Red`. [args] is null when there are no parentheses
+    ConstructorPattern(path: List<String>, args: List<Pattern>?, pos: Pos, id: Int)
+}
+
+fn Pattern.pos(): Pos = match this {
+    WildcardPattern(p) -> p
+    LiteralPattern(_, p) -> p
+    RangePattern(_, _, _, p) -> p
+    NamePattern(_, p, _) -> p
+    ConstructorPattern(_, _, p, _) -> p
+}
+
+// ---- Statements ----
+
+enum Stmt {
+    // `let x = ...` or `var x: Int = ...`
+    LetStmt(decl: LetDecl)
+    // `x = ...`, `items[0] += ...`, `dog.energy -= 1`. [target] is a Variable, Index or Get
+    AssignStmt(target: Expr, op: Token, value: Expr, pos: Pos, id: Int)
+    ExprStmt(expr: Expr, pos: Pos, id: Int)
+    WhileStmt(condition: Expr, body: Block, pos: Pos, id: Int)
+    // `for x in items`, or with two names: `for key, value in map` / `for index, item in list`
+    ForStmt(names: List<String>, iterable: Expr, body: Block, pos: Pos, id: Int)
+    BreakStmt(pos: Pos, id: Int)
+    ContinueStmt(pos: Pos, id: Int)
+    FnDecl(decl: FnNode)
+    ReturnStmt(value: Expr?, pos: Pos, id: Int)
+    // `data User(name: String, age: Int = 0)` or `data Box<T>(value: T)`
+    DataDecl(decl: DataNode)
+    // `enum Shape { Circle(radius: Float), Empty }`
+    EnumDecl(decl: EnumNode)
+    // `open class Animal(let name: String) : Speaker { ... }` or `interface Speaker { ... }`
+    ClassDecl(decl: ClassNode)
+    // `init { ... }` in a class body
+    InitBlock(body: Block, pos: Pos, id: Int)
+    // `import geometry` or `import geometry.{Point, distance}`. [names] is null for the first form
+    ImportStmt(path: List<String>, names: List<ImportName>?, pos: Pos, id: Int)
+    // `test "name" { ... }`
+    TestDecl(name: String, body: Block, pos: Pos, id: Int)
+}
+
+data LetDecl(name: String, mutable: Bool, type: TypeRef?, value: Expr, pos: Pos, annotations: List<Annotation>, id: Int)
+
+// `@EventHandler` or `@Deprecated(since = "2")` before a declaration. A single value without a name is `value`
+data Annotation(name: String, args: List<NamedArg>, pos: Pos)
+
+// `fn name(a: Int): Int { ... }` or `fn name(a: Int): Int = expr`. [receiver] is for extension functions:
+// `fn String.shout()`. [isAbstract] is an interface method without a body
+data FnNode(
+    name: String,
+    params: List<Param>,
+    returnType: TypeRef?,
+    body: Block,
+    expressionBody: Bool,
+    pos: Pos,
+    typeParams: List<TypeParam>,
+    receiver: TypeRef?,
+    isOpen: Bool,
+    isOverride: Bool,
+    isAbstract: Bool,
+    annotations: List<Annotation>,
+    id: Int,
+)
+
+data DataNode(name: String, fields: List<Param>, pos: Pos, typeParams: List<TypeParam>, id: Int)
+
+data EnumNode(name: String, variants: List<EnumVariantDecl>, pos: Pos, typeParams: List<TypeParam>, id: Int)
+
+// One variant. [fields] is null for a variant without data, like `Red`
+data EnumVariantDecl(name: String, fields: List<Param>?, pos: Pos)
+
+// [members] holds LetStmt (properties), FnDecl (methods) and InitBlock
+data ClassNode(
+    name: String,
+    typeParams: List<TypeParam>,
+    params: List<ClassParam>,
+    supers: List<SuperRef>,
+    members: List<Stmt>,
+    isOpen: Bool,
+    isInterface: Bool,
+    pos: Pos,
+    annotations: List<Annotation>,
+    id: Int,
+)
+
+// A constructor parameter. With `let`/`var` it's also a property
+data ClassParam(param: Param, property: Bool, mutable: Bool)
+
+// `Animal(name)` (a superclass, with constructor arguments) or `Speaker` (an interface) after the ':'
+data SuperRef(type: TypeRef, args: List<Expr>?, named: List<NamedArg>, pos: Pos)
+
+data ImportName(name: String, pos: Pos)
+
+fn Stmt.pos(): Pos = match this {
+    LetStmt(d) -> d.pos
+    AssignStmt(_, _, _, p, _) -> p
+    ExprStmt(_, p, _) -> p
+    WhileStmt(_, _, p, _) -> p
+    ForStmt(_, _, _, p, _) -> p
+    BreakStmt(p, _) -> p
+    ContinueStmt(p, _) -> p
+    FnDecl(d) -> d.pos
+    ReturnStmt(_, p, _) -> p
+    DataDecl(d) -> d.pos
+    EnumDecl(d) -> d.pos
+    ClassDecl(d) -> d.pos
+    InitBlock(_, p, _) -> p
+    ImportStmt(_, _, p, _) -> p
+    TestDecl(_, _, p, _) -> p
+}

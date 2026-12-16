@@ -1173,7 +1173,10 @@ class Interpreter(
                 // `a?.f()` is null when a is null, without calling anything.
                 val obj = evaluate(c.obj)
                 if (c.safe && obj == ZynNull) return ZynNull
-                getMember(obj, c.name, c.pos)
+                // An enum's fields can't be read with a dot, so a call on a variant goes to an extension function
+                // even when the variant has a field with that name (as the type checker decided)
+                (if (obj is ZynRecord && obj.shape.isVariant) findExtension(c.name, obj) else null)
+                    ?: getMember(obj, c.name, c.pos)
             }
             else -> evaluate(c)
         }

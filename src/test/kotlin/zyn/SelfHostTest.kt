@@ -81,25 +81,18 @@ class SelfHostTest {
         }
     }
 
-    private fun quote(text: String): String = buildString {
-        append('"')
-        for (c in text) {
-            when {
-                c == '\\' -> append("\\\\")
-                c == '"' -> append("\\\"")
-                c == '\n' -> append("\\n")
-                c == '\r' -> append("\\r")
-                c == '\t' -> append("\\t")
-                c.code < 32 -> append("\\x${c.code}")
-                else -> append(c)
-            }
-        }
-        append('"')
-    }
+    private fun quote(text: String) = TreeDump.quote(text)
 
     /** What this compiler's lexer gives for a file: (exit code, output, error output) as the CLI would. */
     private fun expectedTokens(source: String, path: String): Triple<Int, String, String> = try {
         Triple(0, dumpTokens(source, path), "")
+    } catch (e: ZynError) {
+        Triple(65, "", formatError(e, source, path) + "\n")
+    }
+
+    /** What this compiler's parser gives for a file: (exit code, tree, error output) as the CLI would. */
+    private fun expectedTree(source: String, path: String): Triple<Int, String, String> = try {
+        Triple(0, TreeDump().program(Parser(Lexer(source, file = path).tokenize()).parseProgram()), "")
     } catch (e: ZynError) {
         Triple(65, "", formatError(e, source, path) + "\n")
     }
@@ -166,5 +159,79 @@ class SelfHostTest {
             "\"\"\"\n  x {g(\n    2,\n  3)} y\n  \"\"\" z",
         )
         compare("tokens", cases.mapIndexed { i, s -> "case-${i + 1}.zyn" to s }, ::expectedTokens)
+    }
+
+    @Test
+    fun `the same syntax tree for every Zyn file`() {
+        compare("ast", corpus, ::expectedTree)
+    }
+
+    @Test
+    fun `the same syntax trees and syntax errors for tricky cases`() {
+        val cases = listOf(
+            "fn String.shout(): String = uppercase() + \"!\"\nfn List<T>.second<T>(): T = this[1]\nfn (Int) -> Int.x() {}",
+            "fn f<T, T>() {}",
+            "let a = b < c\nlet d = listOf<Int>(1)\nlet e = f < g > (h)\nlet m = mutableMapOf<String, List<Int?>>()",
+            "let f = { x: Int, y -> x + y }\nlet g = { it * 2 }\nlet h = { -> 1 }\nlet i = { a: (Int) -> Int -> a(1) }",
+            "items.map { it }.filter { x -> x > 1 }\nfoo(1, b = 2) { 3 }\nx |> f |> g(1) |> h { it }",
+            "if a { 1 } else if b { 2 }\nelse { 3 }\nwhile list.any({ it > 3 }) { break }",
+            "for k, v in m { continue }\nfor x in 0..<10 { }\nlet r = 1..10",
+            "match x {\n  0 -> \"zero\"\n  -1 -> \"minus\"\n  1..<5 -> \"few\"\n  'a'..'z' -> \"letter\"\n  Circle(r) if r > 1.5 -> big\n  Shape.Rect(_, h) -> h\n  Color.Red -> red\n  null -> n\n  name -> name\n}",
+            "match {\n  x > 0 -> 1, _ -> 2\n}",
+            "data User(name: String, age: Int = 0)\ndata Box<T>(value: T)\nenum Shape { Circle(r: Float), Empty }\nenum Opt<T> {\n  Some(v: T)\n  None\n}",
+            "open class Animal(let name: String, var age: Int, plain: Int) : Base(name, x = 1), Speaker {\n  let a = 1\n  var b: Int? = null\n  init { println(a) }\n  open fn speak(): String = \"...\"\n  override fn toString(): String { return name }\n}",
+            "interface Speaker {\n  fn speak(): String\n  fn loud(): String = speak().uppercase()\n}",
+            "@EventHandler\nfn onJoin(e: Event) {}\n@Deprecated(since = \"2\", \"x\") @A.B\nclass C",
+            "import a.b.c\nimport geometry.{Point, distance,}\nlet x = 1",
+            "let x = 1\nimport late",
+            "test \"adds\" { assertEq(1 + 1, 2) }",
+            "let s = \"a {b + \"c{d}\"} e\" + \"\"\"\n  multi {x}\n  \"\"\"",
+            "x = 1\nx.y += 2\nitems[0] -= 3\na?.b = 4",
+            "f(x) = 3",
+            "let t = try parse(s)\nlet u = -x + !y * z % w\nlet v = a ?? b ?? c\nlet w = q is Shape.Circle\nlet z = r is List<Int>?",
+            "let m = [\"a\": 1, \"b\": 2,]\nlet e = [:]\nlet l = [1, 2,]\nlet n = []",
+            "fn f() {\n  return\n}\nfn g(): Int = super.x()",
+            "return 1",
+            "break",
+            "let f = { return 1 }",
+            "{ a }",
+            "fn f(a: Int, a: Int) {}",
+            "data X(a: Int) { }",
+            "data class Y(a: Int)",
+            "enum E { }",
+            "enum E { A, A }",
+            "class C(let a: Int, let a: Int)",
+            "interface I(x: Int)",
+            "interface I { let x = 1 }",
+            "class C { open let x = 1 }",
+            "class C { fn String.ext() {} }",
+            "class C { 42 }",
+            "fn f() { data D(x: Int) }",
+            "let x",
+            "let = 1",
+            "fn f(x) {}",
+            "fn f()",
+            "foo(a = 1, 2)",
+            "foo(a = 1, a = 2)",
+            "let x = (1 + 2",
+            "let x = [1, 2",
+            "match x { else -> 1 }",
+            "match x { }",
+            "match x { 1 -> let y = 2 }",
+            "match x { -\"a\" -> 1 }",
+            "match x { \"{y}\" -> 1 }",
+            "test \"{x}\" { }",
+            "let x = super",
+            "@A let x = 1\n@B while true { }",
+            "open fn f() {}",
+            "x?.y = 1",
+            "1 + 2 3",
+            "}",
+            "fn f() = 1 + 2\nfn g(): Unit {\n  if x { y } else { z }\n}",
+            "let x = \"{1 2}\"",
+            "let x = \"{ }\"",
+            "let x = if a\n{ 1 }",
+        )
+        compare("ast", cases.mapIndexed { i, s -> "parse-${i + 1}.zyn" to s }, ::expectedTree)
     }
 }
