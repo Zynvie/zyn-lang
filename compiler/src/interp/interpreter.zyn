@@ -719,8 +719,22 @@ class Interpreter(let loader: ModuleLoader) {
     // ---- Extension functions ----
 
     // The extension function [name] for [receiver], already bound to it. Looks through outer scopes too
+    // [name] as declared: not as a member of `this` (which extension functions mustn't find instead)
+    fn lookupDeclared(scope: Env, name: String): Slot? {
+        var current: Env? = scope
+        while current != null {
+            let e = current ?? scope
+            let here = e.values[name]
+            if here != null {
+                return here
+            }
+            current = e.parent
+        }
+        return null
+    }
+
     fn findExtension(name: String, receiver: Any?, scope: Env): Fn? {
-        let first = lookup(scope, name)
+        let first = lookupDeclared(scope, name)
         var group: ExtGroup? = if first != null { groupOf(first.value) } else { null }
         while group != null {
             let g = group ?? ExtGroup(name, scope)
@@ -731,7 +745,8 @@ class Interpreter(let loader: ModuleLoader) {
                     return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(receiver, f.env, null)))
                 }
             }
-            let outer = lookupOuter(g.scope, name)
+            let p = g.scope.parent
+            let outer = if p != null { lookupDeclared(p, name) } else { null }
             group = if outer != null { groupOf(outer.value) } else { null }
         }
         return null

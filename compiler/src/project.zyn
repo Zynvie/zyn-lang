@@ -16,6 +16,7 @@ import report.{stop}
 import paths.{absolutePath, parentOf, nameOf, relativeTo}
 
 let BUILD_FILE = "build.zyn"
+let LOCK_FILE = "zyn.lock"
 
 data Repository(name: String, url: String)
 
@@ -39,6 +40,29 @@ fn Project.mainFile(): String = "{dir}/{main}"
 fn Project.sourceDir(): String = parentOf(mainFile()) ?? dir
 
 fn Project.outputDir(): String = "{dir}/build"
+
+// Files that go into the jar as they are (config files, plugin.yml, images, ...)
+fn Project.resourcesDir(): String = "{dir}/resources"
+
+// The exact versions of the project's Maven dependencies
+fn Project.lockFile(): String = "{dir}/{LOCK_FILE}"
+
+// The Java package of the project's classes: the group, then the name. hello-zyn → zynproject.hello_zyn; a class
+// Dog in src/pets/dogs.zyn is then zynproject.hello_zyn.pets.Dog
+fn Project.jvmPackage(): String = group + "." + packageSegment(name)
+
+// A project name as a package name: hello-zyn → hello_zyn, 2d-game → _2d_game
+fn packageSegment(name: String): String {
+    let sb = StringBuilder()
+    for c in name.lowercase() {
+        sb.append(if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' { "{c}" } else { "_" })
+    }
+    var s = sb.toString()
+    if s.isEmpty() || s.toList()[0].isDigit() {
+        s = "_" + s
+    }
+    return if JAVA_KEYWORDS.contains(s) { s + "_" } else { s }
+}
 
 // The folder imports of [file] start from: the source folder, if the file is in it
 fn Project.importRoot(file: String): String =

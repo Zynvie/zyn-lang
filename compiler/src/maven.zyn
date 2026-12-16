@@ -1,0 +1,981 @@
+// Maven dependencies, resolved as Maven itself resolves them (as Maven Resolver does, with Maven 3's rules):
+// transitive dependencies, parent POMs, properties, BOMs, profiles, version conflicts (the nearest version wins)
+// and scopes. Only build.zyn says where libraries come from: repositories that POMs list aren't used, as in Gradle.
+// Downloads are kept in ~/.zyn/maven (or $ZYN_HOME/maven), shared by all projects, and the exact artifacts in the
+// project's zyn.lock, so nothing is resolved again until build.zyn changes.
+
+import project.{Project, Repository, Dependency, Coordinates, lockFile, text}
+import report.{stop}
+import syntax.token.{Pos}
+import gen.zig.{zynHome, hashName}
+import check.java.{JavaClasses, FileHash}
+import check.builtins.{ZYN_VERSION}
+import xml.{XmlElement, parseXml, child, childrenNamed, childText, at}
+import mavenversion.{compareVersions, sortVersions, isVersionRange, parseVersionRanges, VersionRange, contains}
+
+// A resolved Maven artifact (a jar), as kept in zyn.lock. [path] is relative to the local repository
+data LockedArtifact(id: String, scope: String, size: Int, sha256: String, path: String)
+
+// Where downloads are kept, shared by all projects
+fn localRepository(): String = "{zynHome()}/maven"
+
+// Maven's scope for each kind of dependency
+fn scopeOf(kind: String): String = match kind {
+    "implementation" -> "compile"
+    "compileOnly" -> "provided"
+    _ -> "test"
+}
+
+fn dependencyError(message: String, pos: Pos?): Nothing = stop("Dependency error", message, pos ?? Pos(0, 0, ""))
+
+// ---- zyn.lock ----
+
+// zyn.lock: the exact Maven artifacts a project uses, so every build uses the same ones. [key] says what it was
+// made from (see inputKey). Each line: id, scope, size, SHA-256, path
+data Lock(key: String, artifacts: List<LockedArtifact>)
+
+fn writeLock(lock: Lock, file: String) {
+    let sb = StringBuilder()
+    sb.append("# zyn.lock: the exact versions of this project's Maven dependencies. Made by Zyn: commit it, but don't edit it.\n")
+    sb.append("# 'zyn deps' shows them as a tree; 'zyn deps --update' resolves them again.\n")
+    sb.append("inputs {lock.key}\n")
+    for a in lock.artifacts {
+        sb.append("{a.id} {a.scope} {a.size} {a.sha256} {a.path}\n")
+    }
+    let text = sb.toString()
+    if readFile(file) != Ok(text) {
+        writeFile(file, text)
+    }
+}
+
+fn readLock(file: String): Lock? {
+    let text = match readFile(file) {
+        Ok(t) -> t
+        Err(_) -> return null
+    }
+    var key: String? = null
+    let artifacts = mutableListOf<LockedArtifact>()
+    for line in text.lines() {
+        if line.isBlank() || line.startsWith("#") {
+            continue
+        }
+        let parts = line.trim().split(" ")
+        if parts[0] == "inputs" && parts.size == 2 {
+            key = parts[1]
+            continue
+        }
+        if parts.size != 5 {
+            return null
+        }
+        let size = parts[2].toIntOrNull()
+        if size == null {
+            return null
+        }
+        artifacts.add(LockedArtifact(parts[0], parts[1], size, parts[3], parts[4]))
+    }
+    let k = key
+    return if k == null { null } else { Lock(k, artifacts) }
+}
+
+// What zyn.lock depends on: the repositories and Maven dependencies of build.zyn (a SHA-256)
+fn inputKey(project: Project, java: JavaClasses): String {
+    let text = project.repositories.map({ r -> "repository {r.url}" }).joinToString("\n") + "\n" +
+        project.dependencies.filter({ d -> d.coordinates != null }).map({ d -> "{d.kind} {d.coordinates?.text() ?? ""}" }).joinToString("\n")
+    let file = "{zynHome()}/inputs-{hashName(text)}.txt"
+    makeDirectory(zynHome())
+    writeFile(file, text)
+    let hash = java.sha256(file)
+    deleteFile(file)
+    return match hash {
+        Ok(h) -> h.sha256
+        Err(message) -> dependencyError(message, null)
+    }
+}
+
+// The project's Maven artifacts: from zyn.lock if it's up to date, or resolved (and locked) now
+fn mavenArtifacts(project: Project, offline: Bool, update: Bool, log: (String) -> Unit): List<LockedArtifact> {
+    if project.dependencies.all({ d -> d.coordinates == null }) {
+        if fileExists(project.lockFile()) {
+            deleteFile(project.lockFile())
+        }
+        return []
+    }
+    let java = JavaClasses([])
+    let key = inputKey(project, java)
+    let lock = if update { null } else { readLock(project.lockFile()) }
+    if lock != null && lock.key == key {
+        let missing = lock.artifacts.filter({ a -> !fileExists("{localRepository()}/{a.path}") })
+        if missing.isNotEmpty() {
+            log("Downloading {missing.size} locked {if missing.size == 1 { "library" } else { "libraries" }} of {project.name}...")
+            let maven = Maven(project.repositories, offline, update, java, log)
+            // All of them first, as Maven does, then their checks
+            let hashes = missing.map({ a -> maven.fetchLocked(a) })
+            for i in 0..<missing.size {
+                let a = missing[i]
+                if hashes[i] != a.sha256 {
+                    dependencyError("{a.id} isn't what zyn.lock says it should be (its SHA-256 differs). " +
+                        "If the library really changed, run 'zyn deps --update'.", null)
+                }
+            }
+        }
+        java.close()
+        return lock.artifacts
+    }
+    log("Resolving the dependencies of {project.name}...")
+    let resolution = Maven(project.repositories, offline, update, java, log).resolve(project)
+    writeLock(Lock(key, resolution.artifacts), project.lockFile())
+    java.close()
+    return resolution.artifacts
+}
+
+// Resolves the project's Maven dependencies again (rewriting zyn.lock), for `zyn deps`: the trees of its direct
+// dependencies (with their scopes in finalScope)
+fn resolveAgain(project: Project, offline: Bool, update: Bool, log: (String) -> Unit): List<DepNode> {
+    if project.dependencies.all({ d -> d.coordinates == null }) {
+        return []
+    }
+    let java = JavaClasses([])
+    let resolution = Maven(project.repositories, offline, update, java, log).resolve(project)
+    writeLock(Lock(inputKey(project, java), resolution.artifacts), project.lockFile())
+    java.close()
+    return resolution.roots
+}
+
+// ---- POMs ----
+
+// A dependency as a POM lists it. [exclusions]: "group:artifact", either of which may be "*"
+data MavenDep(group: String, artifact: String, version: String?, type: String, classifier: String?, scope: String?, optional: Bool, exclusions: List<String>)
+
+// Dependencies are managed (and merged) by this
+fn MavenDep.key(): String = "{group}:{artifact}:{type}:{classifier ?? ""}"
+
+data Gav(group: String, artifact: String, version: String)
+
+// A POM: its own coordinates (group and version may come from the parent: "" here), its properties, managed and
+// direct dependencies
+data Pom(group: String, artifact: String, version: String, packaging: String, parent: Gav?, properties: Map<String, String>,
+    managed: List<MavenDep>, deps: List<MavenDep>, relocation: Gav?)
+
+fn readDep(e: XmlElement): MavenDep {
+    let exclusions = (e.child("exclusions")?.childrenNamed("exclusion") ?? []).map({ x -> "{x.childText("groupId") ?? "*"}:{x.childText("artifactId") ?? "*"}" })
+    let classifier = e.childText("classifier")
+    return MavenDep(e.childText("groupId") ?? "", e.childText("artifactId") ?? "", e.childText("version"), e.childText("type") ?? "jar",
+        if classifier == null || classifier == "" { null } else { classifier }, e.childText("scope"), e.childText("optional") == "true", exclusions)
+}
+
+fn readDeps(e: XmlElement?): List<MavenDep> = (e?.childrenNamed("dependency") ?? []).map({ d -> readDep(d) })
+
+fn readProperties(e: XmlElement?): Map<String, String> {
+    let result = mutableMapOf<String, String>()
+    for p in e?.children ?? [] {
+        result[p.name] = p.text.trim()
+    }
+    return result
+}
+
+// [base] with [extra]'s entries put over it: those with the same key replace base's (where they are), and the
+// others come after
+fn mergeDeps(base: List<MavenDep>, extra: List<MavenDep>): List<MavenDep> {
+    let result = base.toMutableList()
+    for d in extra {
+        var i = -1
+        for j in 0..<result.size {
+            if i < 0 && result[j].key() == d.key() {
+                i = j
+            }
+        }
+        if i >= 0 {
+            result[i] = d
+        } else {
+            result.add(d)
+        }
+    }
+    return result
+}
+
+// [child]'s list, then [parent]'s entries it doesn't have (as Maven's inheritance merges them)
+fn inheritDeps(child: List<MavenDep>, parent: List<MavenDep>): List<MavenDep> {
+    let keys = child.map({ d -> d.key() })
+    return child + parent.filter({ d -> !keys.contains(d.key()) })
+}
+
+// ---- Resolving ----
+
+// A node of the dependency tree: an artifact, the scope it was asked for with, and what it depends on
+class DepNode(let group: String, let artifact: String, let version: String, let ext: String, let classifier: String?, let scope: String,
+    let depth: Int, let parent: DepNode?, let pos: Pos?) {
+    let children = mutableListOf<DepNode>()
+    var alive = false
+    var finalScope = ""
+    // For a snapshot, the version of the file used (1.0-20240101.120000-1)
+    var resolvedVersion = ""
+}
+
+fn DepNode.conflictKey(): String = "{group}:{artifact}:{ext}:{classifier ?? ""}"
+
+fn DepNode.id(): String = "{group}:{artifact}:{ext}" + (if classifier != null { ":{classifier}" } else { "" }) + ":{version}"
+
+data Resolution(artifacts: List<LockedArtifact>, roots: List<DepNode>)
+
+// The extension and classifier of an artifact of a dependency [type] (as Maven's type registry says)
+fn extensionOf(type: String): String = match type {
+    "maven-plugin" -> "jar"
+    "ejb" -> "jar"
+    "ejb-client" -> "jar"
+    "test-jar" -> "jar"
+    "javadoc" -> "jar"
+    "java-source" -> "jar"
+    _ -> type
+}
+
+fn classifierOf(type: String): String? = match type {
+    "ejb-client" -> "client"
+    "test-jar" -> "tests"
+    "javadoc" -> "javadoc"
+    "java-source" -> "sources"
+    _ -> null
+}
+
+// The scope of a dependency declared with [child] by an artifact used with [parent]
+fn derivedScope(parent: String, child: String): String {
+    if child == "system" {
+        return "system"
+    }
+    if parent == "" || parent == "compile" {
+        return child
+    }
+    if parent == "test" || parent == "runtime" {
+        return parent
+    }
+    if parent == "system" || parent == "provided" {
+        return "provided"
+    }
+    return "runtime"
+}
+
+fn widestScope(scopes: List<String>): String {
+    var s = scopes.distinct()
+    if s.size > 1 {
+        s = s.filter({ x -> x != "system" })
+    }
+    if s.size == 1 {
+        return s[0]
+    }
+    for candidate in ["compile", "runtime", "provided", "test"] {
+        if s.contains(candidate) {
+            return candidate
+        }
+    }
+    return s.firstOrNull() ?? "compile"
+}
+
+fn excludedBy(exclusions: List<String>, group: String, artifact: String): Bool = exclusions.any({ x ->
+    let parts = x.split(":")
+    (parts[0] == "*" || parts[0] == group) && (parts.size < 2 || parts[1] == "*" || parts[1] == artifact)
+})
+
+// The local repository's path of an artifact: the folder is named by [baseVersion] (1.0-SNAPSHOT), the file by
+// [fileVersion] (1.0-20240101.120000-1, for a snapshot)
+fn artifactPath(group: String, artifact: String, baseVersion: String, fileVersion: String, classifier: String?, ext: String): String =
+    "{group.replace(".", "/")}/{artifact}/{baseVersion}/{artifact}-{fileVersion}" + (if classifier != null { "-{classifier}" } else { "" }) + ".{ext}"
+
+fn sizeText(bytes: Int): String {
+    if bytes >= 1048576 {
+        let tenths = (bytes * 10 + 524288) / 1048576
+        return "{tenths / 10}.{tenths % 10} MB"
+    }
+    if bytes >= 1024 {
+        return "{bytes / 1024} KB"
+    }
+    return "{bytes} bytes"
+}
+
+// "1.0-20240101.120000-3" → "1.0-SNAPSHOT"; other versions as they are
+fn baseVersionOf(version: String): String {
+    let parts = version.split("-")
+    if parts.size >= 3 {
+        let stamp = parts[parts.size - 2]
+        let build = parts[parts.size - 1]
+        if stamp.length == 15 && stamp.substring(8, 9) == "." && build.isNotEmpty() && build.toList().all({ c -> c.isDigit() }) &&
+            stamp.replace(".", "").toList().all({ c -> c.isDigit() }) {
+            return parts.take(parts.size - 2).joinToString("-") + "-SNAPSHOT"
+        }
+    }
+    return version
+}
+
+class Maven(let repositories: List<Repository>, let offline: Bool, let update: Bool, let java: JavaClasses, let log: (String) -> Unit) {
+    let rawPoms = mutableMapOf<String, Pom>()
+    let effectivePoms = mutableMapOf<String, Pom>()
+    let versionLists = mutableMapOf<String, List<String>>()
+    // Snapshot versions: "g:a:v:ext:classifier" → the version of the file (1.0-20240101.120000-1)
+    let snapshots = mutableMapOf<String, String>()
+    var systemProps: Map<String, String>? = null
+    // The dependency of build.zyn being resolved (where errors point)
+    var currentPos: Pos? = null
+
+    fn properties(): Map<String, String> {
+        let known = systemProps
+        if known != null {
+            return known
+        }
+        let p = java.systemProperties()
+        systemProps = p
+        return p
+    }
+
+    fn repositoryNames(): String = repositories.map({ r -> "{r.name} ({r.url})" }).joinToString(", ")
+
+    fn notFound(what: String): Nothing {
+        let hint = if offline { "\n(Zyn is offline: it can only use what was downloaded before)" } else { "\nCheck the name and version, and that build.zyn lists the repository that has it." }
+        dependencyError("Couldn't get the dependencies: The following artifacts could not be resolved: {what} (absent): Could not find artifact {what} in {repositoryNames()}{hint}", currentPos)
+    }
+
+    fn url(repo: Repository, path: String): String = if repo.url.endsWith("/") { repo.url + path } else { repo.url + "/" + path }
+
+    // Downloads [remotePath] from the first repository that has it into [local]. False if none has it
+    fn download(remotePath: String, local: String): Bool {
+        if offline {
+            return false
+        }
+        for repo in repositories {
+            match java.fetch(url(repo, remotePath), local, "Zyn/{ZYN_VERSION}") {
+                Ok(found) -> if found {
+                    return true
+                }
+                Err(message) -> {
+                    let hint = if message.contains("429") { "\n(The repository is refusing requests right now because there were too many. Try again in a minute.)" } else { "" }
+                    dependencyError("Couldn't get the dependencies: {message}{hint}", currentPos)
+                }
+            }
+        }
+        return false
+    }
+
+    // The local file of an artifact, downloaded if it isn't there yet (null if no repository has it)
+    fn artifactFile(group: String, artifact: String, version: String, classifier: String?, ext: String): String? {
+        if version.endsWith("-SNAPSHOT") {
+            return snapshotFile(group, artifact, version, classifier, ext)
+        }
+        let path = artifactPath(group, artifact, version, version, classifier, ext)
+        let local = "{localRepository()}/{path}"
+        if fileExists(local) || download(path, local) {
+            return local
+        }
+        return null
+    }
+
+    // A snapshot's file: the newest the repositories' metadata names, kept under its own name and as -SNAPSHOT
+    fn snapshotFile(group: String, artifact: String, version: String, classifier: String?, ext: String): String? {
+        let fileVersion = snapshotVersion(group, artifact, version, classifier, ext)
+        let local = "{localRepository()}/{artifactPath(group, artifact, version, version, classifier, ext)}"
+        if fileVersion == version {
+            return if fileExists(local) || download(artifactPath(group, artifact, version, version, classifier, ext), local) { local } else { null }
+        }
+        let stamped = artifactPath(group, artifact, version, fileVersion, classifier, ext)
+        let stampedLocal = "{localRepository()}/{stamped}"
+        if !fileExists(stampedLocal) && !download(stamped, stampedLocal) {
+            return if fileExists(local) { local } else { null }
+        }
+        java.copy(stampedLocal, local)
+        return local
+    }
+
+    // The version of a snapshot's file, from the repositories' maven-metadata.xml (or the snapshot's own version)
+    fn snapshotVersion(group: String, artifact: String, version: String, classifier: String?, ext: String): String {
+        let key = "{group}:{artifact}:{version}:{ext}:{classifier ?? ""}"
+        let known = snapshots[key]
+        if known != null {
+            return known
+        }
+        var result = version
+        let folder = "{group.replace(".", "/")}/{artifact}/{version}"
+        for repo in repositories {
+            let local = "{localRepository()}/{folder}/maven-metadata-{repo.name}.xml"
+            if !offline && !repo.url.startsWith("file:") {
+                match java.fetch(url(repo, "{folder}/maven-metadata.xml"), local, "Zyn/{ZYN_VERSION}") {
+                    Ok(_) -> {}
+                    Err(_) -> {}
+                }
+            }
+            let text = readFile(local).getOrElse("")
+            if text == "" {
+                continue
+            }
+            let metadata = match parseXml(text) {
+                Ok(m) -> m
+                Err(_) -> continue
+            }
+            let found = metadata.at("versioning/snapshotVersions")?.childrenNamed("snapshotVersion")?.find({ s ->
+                (s.childText("extension") ?? "") == ext && (s.childText("classifier") ?? "") == (classifier ?? "")
+            })?.childText("value")
+            if found != null {
+                result = found
+                break
+            }
+            let stamp = metadata.at("versioning/snapshot")
+            let timestamp = stamp?.childText("timestamp")
+            let build = stamp?.childText("buildNumber")
+            if timestamp != null && build != null && stamp?.childText("localCopy") != "true" {
+                result = version.substring(0, version.length - 8) + "{timestamp}-{build}"
+                break
+            }
+        }
+        snapshots[key] = result
+        return result
+    }
+
+    // Downloads a locked artifact that isn't in the local repository (on a new computer, say)
+    // Its SHA-256
+    fn fetchLocked(a: LockedArtifact): String {
+        // group:artifact:extension[:classifier]:version
+        let parts = a.id.split(":")
+        if parts.size < 4 {
+            return ""
+        }
+        let version = parts[parts.size - 1]
+        let classifier = if parts.size == 5 { parts[3] } else { null }
+        let base = baseVersionOf(version)
+        let remote = artifactPath(parts[0], parts[1], base, version, classifier, parts[2])
+        let local = "{localRepository()}/{a.path}"
+        if !download(remote, local) {
+            notFound("{parts[0]}:{parts[1]}:{parts[2]}:{version}")
+        }
+        return match java.sha256(local) {
+            Ok(h) -> {
+                log("  Downloaded {nameOfPath(remote)} ({sizeText(h.size)})")
+                h.sha256
+            }
+            Err(message) -> dependencyError(message, currentPos)
+        }
+    }
+
+    // The versions of group:artifact the repositories have, oldest first
+    fn versionsOf(group: String, artifact: String): List<String> {
+        let key = "{group}:{artifact}"
+        let known = versionLists[key]
+        if known != null {
+            return known
+        }
+        let all = mutableListOf<String>()
+        let folder = "{group.replace(".", "/")}/{artifact}"
+        for repo in repositories {
+            let local = "{localRepository()}/{folder}/maven-metadata-{repo.name}.xml"
+            if !offline {
+                match java.fetch(url(repo, "{folder}/maven-metadata.xml"), local, "Zyn/{ZYN_VERSION}") {
+                    Ok(_) -> {}
+                    Err(message) -> dependencyError("Couldn't get the dependencies: {message}", currentPos)
+                }
+            }
+            match parseXml(readFile(local).getOrElse("")) {
+                Ok(metadata) -> all.addAll((metadata.at("versioning/versions")?.childrenNamed("version") ?? []).map({ v -> v.text.trim() }))
+                Err(_) -> {}
+            }
+        }
+        let sorted = sortVersions(all)
+        versionLists[key] = sorted
+        return sorted
+    }
+
+    // The newest version in a range ("[1.0,2.0)")
+    fn versionInRange(group: String, artifact: String, range: String): String {
+        let ranges = parseVersionRanges(range) ?? dependencyError("Couldn't get the dependencies: Invalid version range '{range}' for {group}:{artifact}", currentPos)
+        let versions = versionsOf(group, artifact)
+        let matching = versions.filter({ v -> ranges.any({ r -> r.contains(v) }) })
+        if matching.isEmpty() {
+            dependencyError("Couldn't get the dependencies: No versions of {group}:{artifact} match the range {range} in {repositoryNames()}", currentPos)
+        }
+        return matching[matching.size - 1]
+    }
+
+    // A Gradle-style version: "26.3.build.+" is the newest version starting with "26.3.build.", and "+" the newest
+    // of all. Maven has no such versions, so the repositories' version lists are read
+    fn newestMatching(c: Coordinates, pos: Pos): String {
+        let prefix = c.version.substring(0, c.version.length - 1)
+        let versions = versionsOf(c.group, c.artifact)
+        let releases = versions.filter({ v -> v.startsWith(prefix) && !v.endsWith("-SNAPSHOT") })
+        if releases.isNotEmpty() {
+            return releases[releases.size - 1]
+        }
+        let any = versions.filter({ v -> v.startsWith(prefix) })
+        if any.isNotEmpty() {
+            return any[any.size - 1]
+        }
+        if versions.isEmpty() {
+            dependencyError("Couldn't find any version of {c.group}:{c.artifact} in {repositories.map({ r -> r.url }).joinToString(", ")}. " +
+                "Check the name, and that build.zyn lists the repository that has it.", pos)
+        }
+        dependencyError("No version of {c.group}:{c.artifact} starts with '{prefix}'. The newest are: {versions.reversed().take(5).joinToString(", ")}", pos)
+    }
+
+    // ---- Reading POMs ----
+
+    // A POM as its file says (with its active profiles), downloaded if it isn't here yet
+    fn rawPom(group: String, artifact: String, version: String): Pom {
+        let key = "{group}:{artifact}:{version}"
+        let known = rawPoms[key]
+        if known != null {
+            return known
+        }
+        let file = artifactFile(group, artifact, version, null, "pom") ?? notFound("{group}:{artifact}:pom:{version}")
+        let root = match parseXml(readFile(file).getOrElse("")) {
+            Ok(r) -> r
+            Err(message) -> dependencyError("Couldn't get the dependencies: The POM of {key} is broken: {message}", currentPos)
+        }
+        let parentElement = root.child("parent")
+        let parent = if parentElement == null { null } else {
+            Gav(parentElement.childText("groupId") ?? "", parentElement.childText("artifactId") ?? "", parentElement.childText("version") ?? "")
+        }
+        let properties = readProperties(root.child("properties")).toMutableMap()
+        var managed = readDeps(root.child("dependencyManagement")?.child("dependencies"))
+        var deps = readDeps(root.child("dependencies"))
+        // Profiles that are active here add to the POM
+        let profiles = root.child("profiles")?.childrenNamed("profile") ?? []
+        var active = profiles.filter({ p -> isActive(p) })
+        if active.isEmpty() {
+            active = profiles.filter({ p -> p.at("activation/activeByDefault")?.text?.trim() == "true" })
+        }
+        for p in active {
+            let extra = readProperties(p.child("properties"))
+            for name in extra.keys {
+                properties[name] = extra[name] ?? ""
+            }
+            managed = mergeDeps(managed, readDeps(p.child("dependencyManagement")?.child("dependencies")))
+            deps = mergeDeps(deps, readDeps(p.child("dependencies")))
+        }
+        let relocationElement = root.at("distributionManagement/relocation")
+        let relocation = if relocationElement == null { null } else {
+            Gav(relocationElement.childText("groupId") ?? "", relocationElement.childText("artifactId") ?? "", relocationElement.childText("version") ?? "")
+        }
+        let pom = Pom(root.childText("groupId") ?? "", root.childText("artifactId") ?? artifact, root.childText("version") ?? "",
+            root.childText("packaging") ?? "jar", parent, properties, managed, deps, relocation)
+        rawPoms[key] = pom
+        return pom
+    }
+
+    // True if a profile's activation (by JDK, OS or property) holds. Profiles activated by files never are
+    fn isActive(profile: XmlElement): Bool {
+        let activation = profile.child("activation")
+        if activation == null {
+            return false
+        }
+        var any = false
+        let jdk = activation.childText("jdk")
+        if jdk != null {
+            any = true
+            if !jdkMatches(jdk) {
+                return false
+            }
+        }
+        let os = activation.child("os")
+        if os != null {
+            any = true
+            if !osMatches(os) {
+                return false
+            }
+        }
+        let property = activation.child("property")
+        if property != null {
+            any = true
+            let name = property.childText("name") ?? ""
+            let value = property.childText("value")
+            let negated = name.startsWith("!")
+            let actual = properties()[if negated { name.substring(1) } else { name }]
+            let holds = if value == null {
+                actual != null
+            } else if value.startsWith("!") {
+                actual != value.substring(1)
+            } else {
+                actual == value
+            }
+            if holds == negated {
+                return false
+            }
+        }
+        if activation.child("file") != null {
+            return false
+        }
+        return any
+    }
+
+    fn jdkMatches(jdk: String): Bool {
+        let version = properties()["java.version"] ?? ""
+        if jdk.startsWith("!") {
+            return !version.startsWith(jdk.substring(1))
+        }
+        if isVersionRange(jdk) {
+            let ranges = parseVersionRanges(jdk) ?? []
+            return ranges.any({ r -> r.contains(version) })
+        }
+        return version.startsWith(jdk)
+    }
+
+    fn osMatches(os: XmlElement): Bool {
+        let name = (properties()["os.name"] ?? "").lowercase()
+        let arch = (properties()["os.arch"] ?? "").lowercase()
+        let windows = name.contains("windows")
+        let mac = name.contains("mac")
+        let checks = [
+            ["family", if windows { "windows" } else if mac { "mac" } else { "unix" }],
+            ["name", name],
+            ["arch", arch],
+        ]
+        for check in checks {
+            var wanted = (os.childText(check[0]) ?? "").lowercase()
+            if wanted == "" {
+                continue
+            }
+            let negated = wanted.startsWith("!")
+            if negated {
+                wanted = wanted.substring(1)
+            }
+            // A Mac is also unix
+            let holds = wanted == check[1] || (check[0] == "family" && wanted == "unix" && mac)
+            if holds == negated {
+                return false
+            }
+        }
+        return true
+    }
+
+    // A POM with what its parents give it, its ${properties} filled in, its BOMs imported, and the versions and
+    // scopes its dependencies get from its dependency management
+    fn effectivePom(group: String, artifact: String, version: String): Pom {
+        let pomKey = "{group}:{artifact}:{version}"
+        let known = effectivePoms[pomKey]
+        if known != null {
+            return known
+        }
+        // The POM and its parents, the farthest parent first
+        let lineage = mutableListOf<Pom>()
+        let pom = rawPom(group, artifact, version)
+        lineage.add(pom)
+        var p = pom.parent
+        while lineage.size < 30 {
+            let gav = p
+            if gav == null {
+                break
+            }
+            let parentPom = rawPom(gav.group, gav.artifact, gav.version)
+            lineage.insert(0, parentPom)
+            p = parentPom.parent
+        }
+        var model = lineage[0]
+        for i in 1..<lineage.size {
+            let child = lineage[i]
+            let props = model.properties.toMutableMap()
+            for name in child.properties.keys {
+                props[name] = child.properties[name] ?? ""
+            }
+            model = Pom(if child.group == "" { model.group } else { child.group }, child.artifact, if child.version == "" { model.version } else { child.version },
+                child.packaging, child.parent, props, inheritDeps(child.managed, model.managed), inheritDeps(child.deps, model.deps), child.relocation)
+        }
+        // ${...}
+        let values = mutableMapOf<String, String>()
+        let system = properties()
+        for name in system.keys {
+            values[name] = system[name] ?? ""
+        }
+        for name in ["groupId", "artifactId", "version"] {
+            let v = match name {
+                "groupId" -> model.group
+                "artifactId" -> model.artifact
+                _ -> model.version
+            }
+            values[name] = v
+        }
+        for name in model.properties.keys {
+            values[name] = model.properties[name] ?? ""
+        }
+        for prefix in ["project.", "pom."] {
+            values[prefix + "groupId"] = model.group
+            values[prefix + "artifactId"] = model.artifact
+            values[prefix + "version"] = model.version
+            values[prefix + "packaging"] = model.packaging
+            let parent = model.parent
+            if parent != null {
+                values[prefix + "parent.groupId"] = parent.group
+                values[prefix + "parent.artifactId"] = parent.artifact
+                values[prefix + "parent.version"] = parent.version
+            }
+        }
+        let fill = { text: String -> interpolate(text, values) }
+        let fillDep = { d: MavenDep -> MavenDep(fill(d.group), fill(d.artifact), if d.version == null { null } else { fill(d.version ?? "") }, fill(d.type),
+            if d.classifier == null { null } else { fill(d.classifier ?? "") }, if d.scope == null { null } else { fill(d.scope ?? "") }, d.optional, d.exclusions.map({ x -> fill(x) })) }
+        var managed = model.managed.map(fillDep)
+        let deps = model.deps.map(fillDep)
+        // BOMs: their managed dependencies are added (where these don't manage the same one)
+        let imports = managed.filter({ d -> d.scope == "import" && d.type == "pom" })
+        if imports.isNotEmpty() {
+            managed = managed.filter({ d -> !(d.scope == "import" && d.type == "pom") })
+            for bom in imports {
+                let bomVersion = bom.version ?? dependencyError("Couldn't get the dependencies: The BOM {bom.group}:{bom.artifact} in the POM of {pomKey} has no version", currentPos)
+                let imported = effectivePom(bom.group, bom.artifact, bomVersion)
+                let keys = managed.map({ d -> d.key() })
+                managed = managed + imported.managed.filter({ d -> !keys.contains(d.key()) })
+            }
+        }
+        // Dependency management fills in what dependencies leave out
+        let managedByKey = mutableMapOf<String, MavenDep>()
+        for m in managed {
+            if managedByKey[m.key()] == null {
+                managedByKey[m.key()] = m
+            }
+        }
+        let finished = deps.map({ d ->
+            let m = managedByKey[d.key()]
+            let v = d.version ?? m?.version ?? dependencyError("Couldn't get the dependencies: The POM of {pomKey} gives no version for its dependency {d.group}:{d.artifact}", currentPos)
+            MavenDep(d.group, d.artifact, v, d.type, d.classifier, d.scope ?? m?.scope ?? "compile", d.optional,
+                if d.exclusions.isEmpty() { m?.exclusions ?? [] } else { d.exclusions })
+        })
+        let relocation = model.relocation
+        let result = Pom(model.group, model.artifact, model.version, model.packaging, model.parent, model.properties, managed, finished,
+            if relocation == null { null } else { Gav(fill(relocation.group), fill(relocation.artifact), fill(relocation.version)) })
+        effectivePoms[pomKey] = result
+        return result
+    }
+
+    // ---- The dependency tree ----
+
+    // Resolves every Maven dependency of [project], with what they depend on
+    fn resolve(project: Project): Resolution {
+        let roots = mutableListOf<DepNode>()
+        for d in project.dependencies {
+            let c = d.coordinates
+            if c == null {
+                continue
+            }
+            currentPos = d.pos
+            let version = if c.version.endsWith("+") {
+                newestMatching(c, d.pos)
+            } else if isVersionRange(c.version) {
+                versionInRange(c.group, c.artifact, c.version)
+            } else {
+                c.version
+            }
+            let dep = MavenDep(c.group, c.artifact, version, "jar", c.classifier, scopeOf(d.kind), false, [])
+            let node = addNode(null, dep, 1, [], [], d.pos)
+            if node != null {
+                roots.add(node)
+            }
+        }
+        // Each artifact once: the nearest version wins (the first one, of those as near)
+        let all = mutableListOf<DepNode>()
+        for r in roots {
+            preorder(r, all)
+        }
+        let winners = mutableMapOf<String, DepNode>()
+        var depth = 1
+        var more = true
+        while more {
+            more = false
+            for n in all {
+                if n.depth != depth {
+                    continue
+                }
+                more = true
+                let parent = n.parent
+                if parent != null && !parent.alive {
+                    continue
+                }
+                if winners[n.conflictKey()] == null {
+                    winners[n.conflictKey()] = n
+                    n.alive = true
+                }
+            }
+            depth += 1
+        }
+        // Each artifact's scope: a direct dependency's, or else the widest it's used with
+        let candidates = mutableMapOf<String, MutableList<DepNode>>()
+        for n in all {
+            let parent = n.parent
+            if parent == null || parent.alive {
+                let list = candidates[n.conflictKey()] ?? mutableListOf<DepNode>()
+                list.add(n)
+                candidates[n.conflictKey()] = list
+            }
+        }
+        for n in all {
+            if n.alive {
+                n.finalScope = n.scope
+            }
+        }
+        for _ in 0..<8 {
+            for key in winners.keys {
+                let winner = winners[key]
+                if winner == null {
+                    continue
+                }
+                let items = candidates[key] ?? []
+                let direct = items.find({ i -> i.depth == 1 })
+                winner.finalScope = if direct != null { direct.scope } else {
+                    widestScope(items.map({ i -> derivedScope(i.parent?.finalScope ?? "", i.scope) }))
+                }
+            }
+        }
+        // The jars
+        let artifacts = mutableListOf<LockedArtifact>()
+        // Level by level, as Maven Resolver lists them
+        let ordered = roots.filter({ r -> r.alive }).toMutableList()
+        var next = 0
+        while next < ordered.size {
+            ordered.addAll(ordered[next].children.filter({ c -> c.alive }))
+            next += 1
+        }
+        for n in ordered {
+            if n.ext != "jar" || n.finalScope == "system" {
+                continue
+            }
+            currentPos = rootOf(n).pos
+            let base = baseVersionOf(n.version)
+            let existed = fileExists("{localRepository()}/{artifactPath(n.group, n.artifact, base, base, n.classifier, n.ext)}")
+            let file = artifactFile(n.group, n.artifact, base, n.classifier, n.ext) ?? notFound(n.id())
+            let hash = match java.sha256(file) {
+                Ok(h) -> h
+                Err(message) -> dependencyError(message, currentPos)
+            }
+            if !existed {
+                log("  Downloaded {nameOfPath(file)} ({sizeText(hash.size)})")
+            }
+            let fileVersion = if base.endsWith("-SNAPSHOT") { snapshotVersion(n.group, n.artifact, base, n.classifier, n.ext) } else { n.version }
+            n.resolvedVersion = fileVersion
+            let id = "{n.group}:{n.artifact}:{n.ext}" + (if n.classifier != null { ":{n.classifier}" } else { "" }) + ":{fileVersion}"
+            artifacts.add(LockedArtifact(id, if n.finalScope == "" { "compile" } else { n.finalScope }, hash.size, hash.sha256,
+                file.substring(localRepository().length + 1)))
+        }
+        return Resolution(artifacts, roots)
+    }
+
+    // Adds the node for [dep] (and, below it, what it depends on). Null if it's left out
+    fn addNode(parent: DepNode?, dep: MavenDep, depth: Int, exclusions: List<String>, path: List<String>, pos: Pos?): DepNode? {
+        if depth >= 2 && (dep.scope == "test" || dep.scope == "provided" || dep.optional) {
+            return null
+        }
+        if excludedBy(exclusions, dep.group, dep.artifact) {
+            return null
+        }
+        var group = dep.group
+        var artifact = dep.artifact
+        var version = dep.version ?? ""
+        if isVersionRange(version) {
+            version = versionInRange(group, artifact, version)
+        }
+        var pom = effectivePom(group, artifact, version)
+        // A relocated artifact is used under its new name
+        var moves = 0
+        while moves < 5 {
+            let r = pom.relocation
+            if r == null {
+                break
+            }
+            let g = if r.group == "" { group } else { r.group }
+            let a = if r.artifact == "" { artifact } else { r.artifact }
+            let v = if r.version == "" { version } else { r.version }
+            if g == group && a == artifact && v == version {
+                break
+            }
+            group = g
+            artifact = a
+            version = v
+            pom = effectivePom(group, artifact, version)
+            moves += 1
+        }
+        let classifier = dep.classifier ?? classifierOf(dep.type)
+        let node = DepNode(group, artifact, version, extensionOf(dep.type), classifier, dep.scope ?? "compile", depth, parent, pos)
+        if parent != null {
+            parent.children.add(node)
+        }
+        // A cycle: what it depends on is already above it
+        let id = "{group}:{artifact}:{node.ext}:{classifier ?? ""}"
+        if path.contains(id) {
+            return node
+        }
+        for d in pom.deps {
+            addNode(node, d, depth + 1, exclusions + dep.exclusions, path + [id], pos)
+        }
+        return node
+    }
+}
+
+fn preorder(n: DepNode, out: MutableList<DepNode>) {
+    out.add(n)
+    for c in n.children {
+        preorder(c, out)
+    }
+}
+
+fn rootOf(n: DepNode): DepNode {
+    var r = n
+    while true {
+        let p = r.parent
+        if p == null {
+            return r
+        }
+        r = p
+    }
+    return r
+}
+
+fn nameOfPath(path: String): String {
+    let parts = path.split("/")
+    return parts[parts.size - 1]
+}
+
+// [text] with each ${name} replaced by its value (values can name others). Unknown names stay as they are;
+// ${env.NAME} is an environment variable
+fn interpolate(text: String, values: Map<String, String>): String {
+    var result = text
+    var rounds = 0
+    while result.contains("$\{") && rounds < 10 {
+        rounds += 1
+        let sb = StringBuilder()
+        var rest = result
+        var changed = false
+        while true {
+            let start = rest.indexOf("$\{")
+            if start < 0 {
+                sb.append(rest)
+                break
+            }
+            let end = rest.substring(start).indexOf("}")
+            if end < 0 {
+                sb.append(rest)
+                break
+            }
+            let name = rest.substring(start + 2, start + end)
+            let value = if name.startsWith("env.") { env(name.substring(4)) } else { values[name] }
+            sb.append(rest.substring(0, start))
+            if value != null && !value.contains("$\{{name}}") {
+                sb.append(value)
+                changed = true
+            } else {
+                sb.append(rest.substring(start, start + end + 1))
+            }
+            rest = rest.substring(start + end + 1)
+        }
+        result = sb.toString()
+        if !changed {
+            break
+        }
+    }
+    return result
+}
+
+// ---- zyn deps ----
+
+// The dependency tree under [roots], like `gradle dependencies`: one line per library
+fn dependencyTree(roots: List<DepNode>): String {
+    let sb = StringBuilder()
+    for i in 0..<roots.size {
+        treeLines(roots[i], "", i == roots.size - 1, sb)
+    }
+    return sb.toString()
+}
+
+fn treeLines(n: DepNode, prefix: String, last: Bool, sb: StringBuilder) {
+    sb.append(prefix + (if last { "\\--- " } else { "+--- " }) + "{n.group}:{n.artifact}:{if n.resolvedVersion != "" { n.resolvedVersion } else { n.version }}" + (if n.classifier != null { " ({n.classifier})" } else { "" }) + "\n")
+    let children = n.children.filter({ c -> c.alive })
+    for i in 0..<children.size {
+        treeLines(children[i], prefix + if last { "     " } else { "|    " }, i == children.size - 1, sb)
+    }
+}

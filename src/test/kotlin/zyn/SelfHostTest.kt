@@ -748,9 +748,9 @@ class SelfHostTest {
         assertEquals(runCompilerIn(dir, "run", "main.zyn", "a"), runCompilerIn(dir, "main.zyn", "a"))
         assertEquals(0, runCompilerIn(dir, "--help").first)
 
-        // build: an executable next to the file, or where -o says (making the folder)
-        assertEquals(Triple(0, "Built main\n", ""), runCompilerIn(dir, "build", "main.zyn"))
-        assertEquals(Triple(0, "Built out/app\n", ""), runCompilerIn(dir, "build", "-o", "out/app", "main.zyn"))
+        // build --native: an executable next to the file, or where -o says (making the folder)
+        assertEquals(Triple(0, "Built main\n", ""), runCompilerIn(dir, "build", "--native", "main.zyn"))
+        assertEquals(Triple(0, "Built out/app\n", ""), runCompilerIn(dir, "build", "--native", "-o", "out/app", "main.zyn"))
         for (exe in listOf(File(dir, "main"), File(dir, "out/app"))) {
             val process = ProcessBuilder(exe.path, "x").start()
             assertEquals("sum: 5, args: [x]\n", process.inputStream.bufferedReader().readText())
@@ -956,9 +956,9 @@ class SelfHostTest {
             if (name == "nope") assertEquals(expected.third, actual.third)
         }
 
-        // build: the main to build/<name>, another file to build/<file>
-        assertEquals(Triple(0, "Built build/hello-app\n", ""), runCompilerIn(dir, "build"))
-        assertEquals(Triple(0, "Built ${File(dir, "build/text").path}\n", ""), runCompilerIn(src, "build", "util/text.zyn"))
+        // build --native: the main to build/<name>, another file to build/<file>
+        assertEquals(Triple(0, "Built build/hello-app\n", ""), runCompilerIn(dir, "build", "--native"))
+        assertEquals(Triple(0, "Built ${File(dir, "build/text").path}\n", ""), runCompilerIn(src, "build", "--native", "util/text.zyn"))
         val process = ProcessBuilder(File(dir, "build/hello-app").path, "z").start()
         assertEquals("HI! [z]\n", process.inputStream.bufferedReader().readText())
         assertEquals(0, process.waitFor())
