@@ -1,0 +1,357 @@
+// Syntax highlighting for the docs' code blocks, done when the site is built (so pages need no script for it)
+
+import syntax.token.{keywords}
+
+fn highlightCode(language: String, text: String): String {
+    if language == "zyn" {
+        return highlightZyn(text)
+    }
+    if language == "bash" || language == "sh" || language == "shell" {
+        return highlightBash(text)
+    }
+    return escapeHtml(text)
+}
+
+fn highlightZyn(text: String): String {
+    let h = ZynHighlighter(text.toList())
+    h.run()
+    return h.out.toString()
+}
+
+class ZynHighlighter(let s: List<Char>) {
+    let out = StringBuilder()
+    var i = 0
+
+    fn span(cls: String, text: String) {
+        out.append("<span class=\"").append(cls).append("\">").append(escapeHtml(text)).append("</span>")
+    }
+
+    fn run() {
+        while i < s.size {
+            token(false)
+        }
+    }
+
+    fn at(text: String): Bool = startsAt(s, i, text)
+
+    // One token. Inside an interpolation, a `}` at depth 0 ends it (and is left for the caller)
+    fn token(stopAtBrace: Bool): Bool {
+        let c = s[i]
+        if at("//") {
+            var end = i
+            while end < s.size && s[end] != '\n' {
+                end += 1
+            }
+            span("c", slice(s, i, end))
+            i = end
+        } else if at("/*") {
+            var depth = 0
+            let start = i
+            while i < s.size {
+                if at("/*") {
+                    depth += 1
+                    i += 2
+                } else if at("*/") {
+                    depth -= 1
+                    i += 2
+                    if depth == 0 {
+                        break
+                    }
+                } else {
+                    i += 1
+                }
+            }
+            span("c", slice(s, start, i))
+        } else if at("\"\"\"") {
+            string("\"\"\"")
+        } else if c == '"' {
+            string("\"")
+        } else if c == '\'' {
+            let start = i
+            i += 1
+            while i < s.size && s[i] != '\'' && s[i] != '\n' {
+                if s[i] == '\\' {
+                    i += 1
+                }
+                i += 1
+            }
+            if i < s.size && s[i] == '\'' {
+                i += 1
+            }
+            span("s", slice(s, start, minOf(i, s.size)))
+        } else if c.isDigit() {
+            let start = i
+            while i < s.size && (s[i].isDigit() || s[i] == '_') {
+                i += 1
+            }
+            if i + 1 < s.size && s[i] == '.' && s[i + 1].isDigit() {
+                i += 1
+                while i < s.size && (s[i].isDigit() || s[i] == '_') {
+                    i += 1
+                }
+            }
+            if i < s.size && (s[i] == 'e' || s[i] == 'E') && i + 1 < s.size && (s[i + 1].isDigit() || s[i + 1] == '-') {
+                i += 2
+                while i < s.size && s[i].isDigit() {
+                    i += 1
+                }
+            }
+            span("n", slice(s, start, i))
+        } else if c == '@' && i + 1 < s.size && s[i + 1].isLetter() {
+            let start = i
+            i += 1
+            while i < s.size && (s[i].isLetter() || s[i].isDigit() || s[i] == '_' || s[i] == '.') {
+                i += 1
+            }
+            span("a", slice(s, start, i))
+        } else if c.isLetter() || c == '_' {
+            word()
+        } else if stopAtBrace && c == '}' {
+            return false
+        } else if c == '\{' && stopAtBrace {
+            // A block inside an interpolation: keep braces balanced
+            out.append("\{")
+            i += 1
+            while i < s.size && token(true) {
+            }
+            if i < s.size {
+                out.append("}")
+                i += 1
+            }
+        } else {
+            let op = ["|>", "->", "??", "?.", "..<", ".."].find({ o -> at(o) })
+            if op != null {
+                span("o", op)
+                i += op.length
+            } else {
+                out.append(escapeHtml(c.toString()))
+                i += 1
+            }
+        }
+        return true
+    }
+
+    fn word() {
+        let start = i
+        while i < s.size && (s[i].isLetter() || s[i].isDigit() || s[i] == '_') {
+            i += 1
+        }
+        let w = slice(s, start, i)
+        var j = i
+        while j < s.size && s[j] == ' ' {
+            j += 1
+        }
+        let next: Char? = if j < s.size { s[j] } else { null }
+        let cls = if w == "true" || w == "false" || w == "null" {
+            "l"
+        } else if keywords.containsKey(w) || (w == "init" && next == '\{') {
+            "k"
+        } else if isUpper(w[0]) {
+            "t"
+        } else if isFnName(s, start) {
+            "f"
+        } else if next == '(' {
+            "fc"
+        } else {
+            ""
+        }
+        if cls == "" {
+            out.append(escapeHtml(w))
+        } else {
+            span(cls, w)
+        }
+    }
+
+    fn string(quote: String) {
+        let sb = StringBuilder()
+        sb.append(quote)
+        i += quote.length
+        while i < s.size {
+            if at(quote) {
+                sb.append(quote)
+                i += quote.length
+                break
+            }
+            let c = s[i]
+            if quote == "\"" && c == '\n' {
+                break
+            }
+            if c == '\\' && i + 1 < s.size {
+                flush(sb)
+                span("e", slice(s, i, i + 2))
+                i += 2
+                continue
+            }
+            if c == '\{' {
+                flush(sb)
+                span("i", "\{")
+                i += 1
+                out.append("<span class=\"ie\">")
+                while i < s.size && token(true) {
+                }
+                out.append("</span>")
+                if i < s.size {
+                    span("i", "}")
+                    i += 1
+                }
+                continue
+            }
+            sb.append(c)
+            i += 1
+        }
+        flush(sb)
+    }
+
+    fn flush(sb: StringBuilder) {
+        if !sb.isEmpty() {
+            span("s", sb.toString())
+            sb.clear()
+        }
+    }
+}
+
+// In `fn String.shout()`, `shout` is the declared name: the text before [start] ends with `fn ` or `fn Type.`
+fn isFnName(s: List<Char>, start: Int): Bool {
+    let from = maxOf(0, start - 80)
+    let before = s.drop(from).take(start - from)
+    let n = before.size
+    // `fn` and spaces right before
+    if endsWithFn(before, n) {
+        return true
+    }
+    // `fn`, spaces, then a type name and a dot
+    if n == 0 || before[n - 1] != '.' {
+        return false
+    }
+    var p = n - 2
+    while p >= 0 {
+        let c = before[p]
+        if !(isWordChar(c) || c == '<' || c == '>' || c == ',' || c == ' ' || c == '?') {
+            return false
+        }
+        if (isAsciiLetter(c) || c == '_') && endsWithFn(before, p) {
+            return true
+        }
+        p -= 1
+    }
+    return false
+}
+
+// Whether the first [end] characters end with `fn` (a whole word) and at least one space
+fn endsWithFn(s: List<Char>, end: Int): Bool {
+    var e = end
+    while e > 0 && isSpace(s[e - 1]) {
+        e -= 1
+    }
+    if e == end || e < 2 || s[e - 2] != 'f' || s[e - 1] != 'n' {
+        return false
+    }
+    return e == 2 || !isWordChar(s[e - 3])
+}
+
+// Shell commands: comments, and the command at the start of a line
+fn highlightBash(text: String): String = text.lines().map({ line -> bashLine(line) }).joinToString("\n")
+
+fn bashLine(line: String): String {
+    let chars = line.toList()
+    var comment = -1
+    for k in chars.indices {
+        if chars[k] == '#' && (k == 0 || isSpace(chars[k - 1])) {
+            comment = k
+            break
+        }
+    }
+    let code = if comment >= 0 { line.substring(0, comment) } else { line }
+    let rest = if comment >= 0 { "<span class=\"c\">" + escapeHtml(line.substring(comment)) + "</span>" } else { "" }
+    let cs = code.toList()
+    var a = 0
+    while a < cs.size && isSpace(cs[a]) {
+        a += 1
+    }
+    if a == cs.size {
+        return escapeHtml(code) + rest
+    }
+    var b = a
+    while b < cs.size && !isSpace(cs[b]) {
+        b += 1
+    }
+    let body = StringBuilder()
+    body.append(escapeHtml(slice(cs, 0, a))).append("<span class=\"f\">").append(escapeHtml(slice(cs, a, b))).append("</span>")
+    // The arguments: each space on its own, and the words between them
+    var k = b
+    while k < cs.size {
+        if isSpace(cs[k]) {
+            body.append(escapeHtml(cs[k].toString()))
+            k += 1
+        } else {
+            let start = k
+            while k < cs.size && !isSpace(cs[k]) {
+                k += 1
+            }
+            let part = slice(cs, start, k)
+            if part.startsWith("-") {
+                body.append("<span class=\"k\">").append(escapeHtml(part)).append("</span>")
+            } else if part.startsWith("\"") || part.startsWith("'") {
+                body.append("<span class=\"s\">").append(escapeHtml(part)).append("</span>")
+            } else {
+                body.append(escapeHtml(part))
+            }
+        }
+    }
+    return body.toString() + rest
+}
+
+// ---- Text ----
+
+fn escapeHtml(s: String): String {
+    if !s.contains('&') && !s.contains('<') && !s.contains('>') && !s.contains('"') {
+        return s
+    }
+    let sb = StringBuilder()
+    for c in s.toList() {
+        if c == '&' {
+            sb.append("&amp;")
+        } else if c == '<' {
+            sb.append("&lt;")
+        } else if c == '>' {
+            sb.append("&gt;")
+        } else if c == '"' {
+            sb.append("&quot;")
+        } else {
+            sb.append(c)
+        }
+    }
+    return sb.toString()
+}
+
+// The characters from [start] up to [end] as a string
+fn slice(s: List<Char>, start: Int, end: Int): String {
+    let sb = StringBuilder()
+    for k in start..<end {
+        sb.append(s[k])
+    }
+    return sb.toString()
+}
+
+// Whether [text] is in [s] at [i]
+fn startsAt(s: List<Char>, i: Int, text: String): Bool {
+    let t = text.toList()
+    if i + t.size > s.size {
+        return false
+    }
+    for k in t.indices {
+        if s[i + k] != t[k] {
+            return false
+        }
+    }
+    return true
+}
+
+// What regular expressions call \s and \w
+fn isSpace(c: Char): Bool = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c.code == 11 || c.code == 12
+
+fn isWordChar(c: Char): Bool = isAsciiLetter(c) || c >= '0' && c <= '9' || c == '_'
+
+fn isAsciiLetter(c: Char): Bool = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+
+fn isUpper(c: Char): Bool = c.lowercase() != c

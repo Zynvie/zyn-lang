@@ -1,5 +1,6 @@
 # Builds the documentation site (docs/ → build/docs) and publishes it on GitHub Pages.
-# Building runs every example in the docs with Zyn, so a broken example stops the deploy.
+# The generator is compiler/src/docsite.zyn. Building runs every example in the docs, so a broken example stops
+# the deploy.
 # One-time setup on GitHub: Settings → Pages → Build and deployment → Source: "GitHub Actions".
 name: Docs
 
@@ -29,8 +30,22 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig
+        run: pip install ziglang==0.13.0
+
+      - name: Build the compiler from its C
+        run: compiler/bootstrap/build.sh
+
+      # The examples that use Java classes run with the Kotlin-written zyn, until zyn-compiler runs them
+      - name: Build zyn for the JVM
+        run: ./gradlew installDist
+
       - name: Build the docs (and run every example in them)
-        run: ./gradlew docs
+        run: compiler/build/zyn-compiler run compiler/src/docsite.zyn --jvm build/install/zyn/bin/zyn
 
       - uses: actions/upload-pages-artifact@v4
         with:

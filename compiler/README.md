@@ -56,7 +56,7 @@ zyn-compiler build                 # builds build/<project name>
 zyn-compiler fmt                   # formats the project's sources and build.zyn
 ```
 
-The C runtime comes inside it (`src/gen/runtime.zyn`, which `SelfHostTest` writes from
+The C runtime comes inside it (`src/gen/runtime.zyn`, which `src/embed.zyn` writes from
 `runtime/`). Zig is found as `$ZYN_ZIG`, `zig` on the `PATH`, the one Zyn downloaded into
 `~/.zyn/zig`, or `python3 -m ziglang`; unlike `zyn`, it doesn't download Zig itself. `run` keeps each program's
 build in `~/.zyn/run`, so running a program that hasn't changed starts it at once. The program is attached to the
@@ -94,8 +94,11 @@ same C again. `SelfHostTest` writes the file again when the source changes (and 
 
 ## Notes
 
-The built-in signatures and the prelude come from the Kotlin compiler: `src/check/builtins.zyn` is written by
-`SelfHostTest` when they change (the test then fails once, so the new file gets committed).
+The built-in signatures, the prelude and their docs come from `lib/`: `src/embed.zyn` writes
+`src/check/builtins.zyn` from them (`bootstrap/build.sh --update` runs it, and `build.sh` checks it's up to date).
+
+`src/docsite.zyn` is a program of its own beside the compiler: it builds the documentation site from `docs/`,
+running every example with the compiler (see the main README).
 
 Known differences:
 

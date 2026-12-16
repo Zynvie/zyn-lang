@@ -1,0 +1,172 @@
+// What the standard library reference lists: every built-in function (from lib/signatures.txt, the list the type
+// checker uses) and every function of the prelude (lib/prelude.zyn), grouped by what they work on, each with its
+// description from lib/docs.json. The page itself is made in markdown.zyn
+
+import json.{Json, parseJson, get, text, items}
+
+data RefEntry(key: String, group: String, signatures: List<String>, description: String?)
+
+data RefGroup(id: String, title: String, intro: String)
+
+// A built-in property (not a function, so it's not in the signature list)
+data RefProperty(group: String, name: String, signature: String, doc: String)
+
+// What lib/docs.json says
+data StdlibDocs(functions: Map<String, String>, properties: List<RefProperty>, types: Map<String, String>)
+
+let REF_GROUPS = [
+    RefGroup("functions", "Functions", "Called on their own: `println(x)`, `sqrt(2.0)`. Also the constant `PI`."),
+    RefGroup("collections", "Lists and ranges", "`Iterable` means any of `List`, `MutableList` and `Range`. Every one of these also works in a pipe (`list |> filter \{ it > 2 }`) and as a plain call (`filter(list) \{ it > 2 }`)."),
+    RefGroup("mutable-lists", "Mutable lists", "Only for lists made with `mutableListOf()` or `.toMutableList()`. Items are also changed with `list[i] = value`."),
+    RefGroup("maps", "Maps", "Look values up with `map[key]`, which gives `null` for a missing key. Lambdas get the key and the value: `map.filter \{ key, value -> value > 1 }`."),
+    RefGroup("mutable-maps", "Mutable maps", "Only for maps made with `mutableMapOf()` or `.toMutableMap()`. Set values with `map[key] = value`."),
+    RefGroup("strings", "Strings", "Strings never change: these functions return new ones."),
+    RefGroup("chars", "Chars", ""),
+    RefGroup("numbers", "Numbers and conversions", "`Int` is a 64-bit whole number, `Float` a 64-bit floating point number. They don't convert by themselves: use these."),
+    RefGroup("system", "Input, files and other programs", "Paths are relative to the folder the program runs in, and files are read and written as UTF-8. Whatever can fail returns a `Result` whose error is a message saying what went wrong, like `'notes.txt' doesn't exist`. They work the same in every backend."),
+    RefGroup("result", "Result", "`Result<T, E>` is `Ok(value)` or `Err(error)`; it's written in Zyn, in the prelude every program gets. See [Errors](errors.md)."),
+]
+
+let SYSTEM_FUNCTIONS = ["eprint", "eprintln", "exit", "env", "fileExists", "isDirectory", "readFile", "writeFile", "listFiles", "makeDirectory", "deleteFile", "runCommand", "runAttached", "readLine", "readInput"]
+
+let STRING_BUILDER_SIGNATURES = [
+    "class StringBuilder",
+    "fn append(value: Any?): StringBuilder",
+    "fn appendLine(value: Any?): StringBuilder",
+    "var length: Int",
+    "fn isEmpty(): Bool",
+    "fn clear()",
+    "fn toString(): String",
+]
+
+fn readStdlibDocs(lib: String): StdlibDocs {
+    let json = parseJson(readFile("{lib}/docs.json").unwrap()).unwrap()
+    let functions = mutableMapOf<String, String>()
+    let f = json.get("functions")
+    if f != null {
+        match f {
+            JsonObject(fields) -> fields.forEach({ k, v -> functions[k] = v.text() ?? "" })
+            _ -> {}
+        }
+    }
+    let properties = (json.get("properties")?.items() ?? []).map({ p ->
+        RefProperty(p.get("group")?.text() ?? "", p.get("name")?.text() ?? "", p.get("signature")?.text() ?? "", p.get("doc")?.text() ?? "")
+    })
+    let types = mutableMapOf<String, String>()
+    for name in ["StringBuilder", "CommandResult"] {
+        types[name] = json.get("types")?.get(name)?.text() ?? ""
+    }
+    return StdlibDocs(functions, properties, types)
+}
+
+fn groupOf(receiver: String?, name: String): String {
+    if receiver == null {
+        return if SYSTEM_FUNCTIONS.contains(name) { "system" } else { "functions" }
+    }
+    return match receiver {
+        "Iterable" -> "collections"
+        "List" -> "collections"
+        "Range" -> "collections"
+        "MutableList" -> "mutable-lists"
+        "Map" -> "maps"
+        "MutableMap" -> "mutable-maps"
+        "String" -> if name == "toList" || name == "toMutableList" { "collections" } else { "strings" }
+        "Char" -> if name == "toString" { "numbers" } else { "chars" }
+        "Int" -> "numbers"
+        "Float" -> "numbers"
+        "Bool" -> "numbers"
+        "Result" -> "result"
+        _ -> panic("No group for {receiver}.{name}")
+    }
+}
+
+// Every built-in and prelude function, in order, with overloads together
+fn refEntries(lib: String, docs: StdlibDocs): List<RefEntry> {
+    let lines = readFile("{lib}/signatures.txt").unwrap().lines().map({ l -> l.trim() }) +
+        readFile("{lib}/prelude.zyn").unwrap().lines().filter({ l -> l.startsWith("fn ") }).map({ l -> beforeText(beforeText(l, " = "), " \{").trim() })
+    let keys = mutableListOf<String>()
+    let signatures = mutableMapOf<String, MutableList<String>>()
+    let receivers = mutableMapOf<String, String?>()
+    let names = mutableMapOf<String, String>()
+    // Names starting with __ are the prelude's helpers, not for programs
+    for line in lines.filter({ l -> l.startsWith("fn ") && !l.startsWith("fn __") }) {
+        let parsed = readSignature(line) ?? panic("Can't read: {line}")
+        let receiver = parsed[0]
+        let name = parsed[1] ?? ""
+        let key = if receiver == null { name } else { "{receiver}.{name}" }
+        let list = signatures[key]
+        if list == null {
+            keys.add(key)
+            signatures[key] = mutableListOf(line)
+        } else {
+            list.add(line)
+        }
+        receivers[key] = receiver
+        names[key] = name
+    }
+    return keys.map({ key -> RefEntry(key, groupOf(receivers[key] ?? null, names[key] ?? ""), signatures[key] ?? [], docs.functions[key]) })
+}
+
+// A signature's receiver (or null) and name: `fn Iterable<T>.map<T, R>(...)` gives Iterable and map
+fn readSignature(line: String): List<String?>? {
+    let s = line.toList()
+    var i = 2
+    if i >= s.size || !(s[i] == ' ' || s[i] == '\t') {
+        return null
+    }
+    while i < s.size && (s[i] == ' ' || s[i] == '\t') {
+        i += 1
+    }
+    let start = i
+    // A receiver: letters, maybe type arguments, then a dot
+    var j = i
+    while j < s.size && isLetterAscii(s[j]) {
+        j += 1
+    }
+    if j > i {
+        var k = j
+        if k < s.size && s[k] == '<' {
+            var depth = 0
+            while k < s.size {
+                if s[k] == '<' {
+                    depth += 1
+                } else if s[k] == '>' {
+                    depth -= 1
+                    if depth == 0 {
+                        break
+                    }
+                }
+                k += 1
+            }
+            k += 1
+        }
+        if k < s.size && s[k] == '.' {
+            let name = nameAt(s, k + 1)
+            if name != null {
+                return [line.substring(i, j), name]
+            }
+        }
+    }
+    let name = nameAt(s, start)
+    return if name == null { null } else { [null, name] }
+}
+
+// A name (a letter, then letters and digits) at [i]
+fn nameAt(s: List<Char>, i: Int): String? {
+    if i >= s.size || !isLetterAscii(s[i]) {
+        return null
+    }
+    var j = i
+    while j < s.size && (isLetterAscii(s[j]) || s[j] >= '0' && s[j] <= '9') {
+        j += 1
+    }
+    return s.drop(i).take(j - i).joinToString("")
+}
+
+fn isLetterAscii(c: Char): Bool = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+
+// [s] up to [text], or all of it
+fn beforeText(s: String, text: String): String {
+    let at = s.indexOf(text)
+    return if at >= 0 { s.substring(0, at) } else { s }
+}
