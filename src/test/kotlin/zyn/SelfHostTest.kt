@@ -378,7 +378,7 @@ class SelfHostTest {
 
     // ---- The type checker ----
 
-    /** What this compiler's checker gives for a file: (exit code, "", error output) as `zyn run` shows it; null if it uses Java. */
+    /** What this compiler's checker gives for a file: (exit code, "", error output) as `zyn run` shows it. */
     private fun expectedCheck(source: String, path: String): Triple<Int, String, String>? {
         val file = File(path)
         val loader = ModuleLoader(file.parentFile)
@@ -387,7 +387,6 @@ class SelfHostTest {
             val program = Parser(Lexer(source, file = path).tokenize()).parseProgram()
             val checker = Checker(loader)
             val errors = checker.check(program, preludeProgram())
-            if (checker.usesJava) return null
             val err = StringBuilder()
             if (errors.isEmpty() && checker.warnings.isNotEmpty()) {
                 val sorted = checker.warnings.distinctBy { it.pos to it.message }

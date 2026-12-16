@@ -113,6 +113,12 @@ class Repl(let root: String) {
             print(checked.errors.take(5).map({ p -> formatError(p.kind, p.message, p.pos) }).joinToString("\n\n") + "\n")
             return
         }
+        if checker.usesJava {
+            checker.forgetEntry()
+            checker.usesJava = false
+            print("Java classes can't be used in the REPL yet. Put the code in a .zyn file and run it with: zyn run\n")
+            return
+        }
         match interpreter.runEntry(program) {
             Ok(value) -> {
                 let type = checked.type

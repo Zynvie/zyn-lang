@@ -30,6 +30,7 @@ import check.modules.{ModuleLoader}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION}
 import check.symbols.{Problem}
 import syntax.ast.{Stmt}
+import syntax.token.{Pos}
 import gen.native.{NativeCompiler, programFiles}
 import format.{format}
 import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
@@ -758,6 +759,15 @@ fn check(target: Program, showWarnings: Bool): Checked? {
 fn compileToC(target: Program, testMode: Bool): String? {
     let checked = check(target, true)
     if checked == null {
+        return null
+    }
+    if checked.checker.usesJava {
+        let firstImport = checked.program.find({ s -> s is ImportStmt })
+        let at = match firstImport {
+            ImportStmt(_, _, p, _, _, _) -> p
+            _ -> Pos(1, 1, target.name)
+        }
+        eprintln(formatError("Compile error", "Native programs can't use Java classes: build this one for the JVM (zyn build without --native)", at))
         return null
     }
     let files = programFiles(checked.checker, checked.program, checked.prelude, target.name)

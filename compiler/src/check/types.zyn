@@ -127,7 +127,8 @@ fn substitute(t: Type, map: Map<String, Type>): Type {
 // How a type is written in error messages. Unknown types show as `?`
 fn show(t: Type): String = match norm(t) {
     SimpleType(name, args) -> {
-        let shown = if name.contains(".") { name.split(".").last() } else { name }
+        // A Java class: java.util.Map$Entry is shown as Map.Entry
+        let shown = if name.contains(".") { name.split(".").last().replace("$", ".") } else { name }
         if args.isEmpty() { shown } else { shown + "<" + args.joinToString(", ", { a -> show(a) }) + ">" }
     }
     FnType(params, ret) -> "(" + params.joinToString(", ", { p -> show(p) }) + ") -> " + show(ret)
