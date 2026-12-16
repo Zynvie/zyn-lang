@@ -44,3 +44,23 @@ jobs:
         with:
           name: test-report
           path: build/reports/tests/test
+
+  # Builds the compiler from compiler/bootstrap/zyn-compiler.c with only Zig (no Java), and checks that it
+  # compiles its own source to that same C.
+  bootstrap:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig
+        run: pip install ziglang==0.13.0
+
+      - name: Build the compiler from its C
+        run: compiler/bootstrap/build.sh

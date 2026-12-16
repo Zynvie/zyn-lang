@@ -48,6 +48,19 @@ zig cc -O2 -std=gnu11 -w -o stage2 stage2.c ...runtime files... -lm
 cmp stage2.c stage3.c
 ```
 
+## Building it without Java
+
+`bootstrap/zyn-compiler.c` is the C this compiler makes of its own source, kept in the repository so that it can
+be built with nothing but Zig:
+
+```bash
+compiler/bootstrap/build.sh
+```
+
+That builds `compiler/build/zyn-compiler` from it, then checks that the new compiler compiles its source to the
+same C again. `SelfHostTest` writes the file again when the source changes (and fails once, so it gets committed);
+`build.sh --update` does the same without Java. The Tests workflow builds from it on Linux and macOS.
+
 ## Notes
 
 The built-in signatures and the prelude come from the Kotlin compiler: `src/check/builtins.zyn` is written by
