@@ -119,11 +119,11 @@ language server uses the project's libraries too. See the docs' "Projects and de
 
 ### Java libraries
 
-Programs can use Java classes with the same `import` as Zyn files:
+Programs can use Java classes, imported with `jimport`:
 
 ```zyn
-import java.util.{UUID, ArrayList}
-import java.lang.Thread
+jimport java.util.{UUID, ArrayList}
+jimport java.lang.Thread
 
 let names = ArrayList<String>()
 names.add("Ada")

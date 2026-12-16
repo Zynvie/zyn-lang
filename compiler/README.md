@@ -102,7 +102,7 @@ running every example with the compiler (see the main README).
 
 Known differences:
 
-- Native programs can't use Java, so this compiler has no Java interop: `import java.util.UUID` is a missing module
+- Native programs can't use Java, so this compiler has no Java interop: `jimport java.util.UUID` is an error
   and every annotation is unknown. The Kotlin compiler reports those as programs that need the JVM.
 - A syntax error in an imported file stops this compiler at once; the Kotlin one lists it with the type errors.
 - `Char.isLetter()` in native programs only knows Latin, Greek and Cyrillic letters, so identifiers

@@ -116,7 +116,7 @@ class BuiltinSym(val sigs: List<Sig>) : Sym()
 /** `import geometry`: the module itself, used as geometry.distance(...). */
 class ModuleSym(val name: String, val scope: Scope) : Sym()
 
-/** `import java.util.UUID`: a Java class, used to create objects (UUID(...)) and for static members (UUID.randomUUID()). */
+/** `jimport java.util.UUID`: a Java class, used to create objects (UUID(...)) and for static members (UUID.randomUUID()). */
 class JavaClassSym(val c: Class<*>) : Sym()
 
 enum class JavaCallKind { STATIC, INSTANCE, CONSTRUCTOR, SUPER }
@@ -785,7 +785,15 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     /** Checks an imported file (once) and brings the names asked for into the current scope. */
     private fun importModule(stmt: ImportStmt) {
-        if (!loader.exists(stmt.path) && importJava(stmt)) return
+        if (stmt.java) return importJava(stmt)
+        if (!loader.exists(stmt.path)) {
+            val classes = stmt.names?.map { stmt.path + it.first } ?: listOf(stmt.path)
+            if (classes.any { loader.java.find(it.joinToString(".")) != null }) {
+                val what = if (stmt.names == null) "a Java class" else "a Java package"
+                error("'${stmt.path.joinToString(".")}' is $what: use jimport ${importText(stmt)}", stmt.pos)
+                return importJava(stmt)
+            }
+        }
         val module = try {
             loader.load(stmt.path, stmt.pos)
         } catch (e: ZynError) {
@@ -2630,25 +2638,42 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     // ---- Java ------------------------------------------------------------------
 
-    /** `import java.util.UUID` or `import java.util.{UUID, Random}`. Returns false if no such Java class exists. */
-    private fun importJava(stmt: ImportStmt): Boolean {
+    /** The text after `import` in [stmt]: `java.util.UUID` or `java.util.{UUID, Random}`. */
+    private fun importText(stmt: ImportStmt): String =
+        stmt.path.joinToString(".") + (stmt.names?.let { names -> ".{" + names.joinToString(", ") { it.first } + "}" } ?: "")
+
+    /** `jimport java.util.UUID`, `jimport java.util.{UUID, Random}` or `jimport java.util.List as JList`. */
+    private fun importJava(stmt: ImportStmt) {
+        usesJava = true // even when the class isn't there: this file is for the JVM
         val names = stmt.names
         val wanted = if (names == null) listOf(stmt.path.joinToString(".") to stmt.pos)
             else names.map { (n, pos) -> (stmt.path + n).joinToString(".") to pos }
-        val found = wanted.map { (full, pos) -> Triple(full, pos, loader.java.find(full)) }
-        if (found.all { it.third == null }) return false
-        for ((full, pos, c) in found) {
+        for ((full, pos) in wanted) {
+            val c = loader.java.find(full)
             if (c == null) {
-                error("There's no Java class '$full' (or file ${full.replace('.', '/')}.zyn)", pos)
+                val zyn = if (names == null && loader.exists(stmt.path)) ". Zyn files are imported with import (import $full)" else ""
+                errors += ZynError("Import error", loader.tooNewMessage(full) ?: "There's no Java class '$full'$zyn", pos)
                 continue
             }
-            usesJava = true
-            val name = full.substringAfterLast('.')
-            if (scope.types.containsKey(name)) error("The type '$name' is already defined", pos) else scope.types[name] = c
-            defineSymbol(scope, name, JavaClassSym(c), pos)
+            val simple = full.substringAfterLast('.')
+            val (name, namePos) = stmt.aliases[simple] ?: (simple to pos)
+            if (isZynName(name)) {
+                error("'$name' is Zyn's own: give the Java class another name with 'as' (jimport $full as J$simple)", namePos)
+                continue
+            }
+            if (scope.types.containsKey(name)) {
+                val hint = if (stmt.aliases[simple] == null) ": give it another name with 'as' (jimport $full as J$simple)" else ""
+                error("The type '$name' is already defined$hint", namePos)
+            } else {
+                scope.types[name] = c
+            }
+            defineSymbol(scope, name, JavaClassSym(c), namePos)
         }
-        return true
     }
+
+    /** Whether [name] is one of Zyn's built-in types or names, which a Java class can't be imported as. */
+    private fun isZynName(name: String) = name in builtinTypes || name in genericBuiltins || name == "Iterable" ||
+        preludeScope.lookupType(name) != null || preludeScope.lookup(name) != null
 
     /** A Java class used as a type: ArrayList<String>, UUID */
     private fun javaTypeNamed(c: Class<*>, args: List<Type>, ref: NamedType): Type {
@@ -2993,7 +3018,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         for (a in annotations) {
             val c = (scope.lookup(a.name) as? JavaClassSym)?.c ?: loader.java.find(a.name)
             if (c == null) {
-                error("Unknown annotation '@${a.name}'. Import its Java class, like: import org.example.${a.name}", a.pos)
+                error("Unknown annotation '@${a.name}'. Import its Java class, like: jimport org.example.${a.name}", a.pos)
                 continue
             }
             usesJava = true

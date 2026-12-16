@@ -201,8 +201,10 @@ enum Stmt {
     ClassDecl(decl: ClassNode)
     // `init { ... }` in a class body
     InitBlock(body: Block, pos: Pos, id: Int)
-    // `import geometry` or `import geometry.{Point, distance}`. [names] is null for the first form
-    ImportStmt(path: List<String>, names: List<ImportName>?, pos: Pos, id: Int)
+    // `import geometry` or `import geometry.{Point, distance}`. [names] is null for the first form.
+    // With [java], it's `jimport java.util.UUID` or `jimport java.util.{List as JList, UUID}`: Java classes.
+    // [aliases] maps an imported class's name (the last part of [path], or one of [names]) to the name it's used by
+    ImportStmt(path: List<String>, names: List<ImportName>?, pos: Pos, id: Int, java: Bool, aliases: Map<String, ImportName>)
     // `test "name" { ... }`
     TestDecl(name: String, body: Block, pos: Pos, id: Int)
 }
@@ -273,6 +275,6 @@ fn Stmt.pos(): Pos = match this {
     EnumDecl(d) -> d.pos
     ClassDecl(d) -> d.pos
     InitBlock(_, p, _) -> p
-    ImportStmt(_, _, p, _) -> p
+    ImportStmt(_, _, p, _, _, _) -> p
     TestDecl(_, _, p, _) -> p
 }

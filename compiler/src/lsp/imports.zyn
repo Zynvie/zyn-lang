@@ -80,21 +80,43 @@ fn zynDeclarations(module: String, text: String): List<ImportableDecl> {
 data TextChange(startLine: Int, startCol: Int, endLine: Int, endCol: Int, newText: String)
 
 // One import line of a file. [line] from 0
-data ImportLine(line: Int, path: List<String>, names: List<String>?)
+data ImportLine(line: Int, path: List<String>, names: List<String>?, java: Bool, aliases: Map<String, String>)
 
 fn importLines(text: String): List<ImportLine> {
     let result = mutableListOf<ImportLine>()
     for s in parseTolerantly(text, "") {
         match s {
-            ImportStmt(path, names, at, _) -> result.add(ImportLine(at.line - 1, path, if names != null { names.map({ n -> n.name }) } else { null }))
+            ImportStmt(path, names, at, _, java, aliases) -> {
+                let named = mutableMapOf<String, String>()
+                for k in aliases.keys {
+                    let a = aliases[k]
+                    if a != null {
+                        named[k] = a.name
+                    }
+                }
+                result.add(ImportLine(at.line - 1, path, if names != null { names.map({ n -> n.name }) } else { null }, java, named))
+            }
             _ -> {}
         }
     }
     return result
 }
 
-fn renderImport(path: List<String>, names: List<String>?): String =
-    "import " + path.joinToString(".") + (if names != null { ".\{" + names.joinToString(", ") + "\}" } else { "" })
+fn renderImport(path: List<String>, names: List<String>?): String = renderAnyImport(path, names, false, mutableMapOf<String, String>())
+
+// `import util.text.{a, b}`, or with [java], `jimport java.util.{List as JList, UUID}`
+fn renderAnyImport(path: List<String>, names: List<String>?, java: Bool, aliases: Map<String, String>): String {
+    let keyword = if java { "jimport " } else { "import " }
+    if names == null {
+        let a = aliases[path.last()]
+        return keyword + path.joinToString(".") + (if a != null { " as " + a } else { "" })
+    }
+    let parts = names.map({ n ->
+        let a = aliases[n]
+        if a != null { n + " as " + a } else { n }
+    })
+    return keyword + path.joinToString(".") + ".\{" + parts.joinToString(", ") + "\}"
+}
 
 // The change that imports [name] from [module] ("util.text", or a Java package): into an import of the same
 // module that names things, or (for Java) merged with another class of the same package, or as a new import line
@@ -104,18 +126,18 @@ fn addImport(text: String, module: String, name: String, java: Bool): TextChange
     let imports = importLines(text)
     let path = module.split(".")
     let replace = { l: ImportLine, newLine: String -> TextChange(l.line, 0, l.line, utf16Units(lines[l.line]), newLine) }
-    let named = imports.find({ l -> l.path == path && l.names != null })
+    let named = imports.find({ l -> l.path == path && l.names != null && l.java == java })
     if named != null {
-        return replace(named, renderImport(path, ((named.names ?? []) + [name]).distinct().sorted()))
+        return replace(named, renderAnyImport(path, ((named.names ?? []) + [name]).distinct().sorted(), java, named.aliases))
     }
     if java {
-        // import java.util.Random → import java.util.{Random, UUID}
-        let single = imports.find({ l -> l.names == null && l.path.size > 1 && l.path.take(l.path.size - 1) == path && l.path.last()[0].uppercase() == l.path.last()[0] && l.path.last()[0].lowercase() != l.path.last()[0] })
+        // jimport java.util.Random → jimport java.util.{Random, UUID}
+        let single = imports.find({ l -> l.java && l.names == null && l.path.size > 1 && l.path.take(l.path.size - 1) == path })
         if single != null {
-            return replace(single, renderImport(path, [single.path.last(), name].sorted()))
+            return replace(single, renderAnyImport(path, [single.path.last(), name].sorted(), true, single.aliases))
         }
     }
-    let newLine = if java { renderImport(path + [name], null) } else { renderImport(path, [name]) }
+    let newLine = if java { renderAnyImport(path + [name], null, true, mutableMapOf<String, String>()) } else { renderImport(path, [name]) }
     if imports.isEmpty() {
         // Before the first line of code (after a comment at the top, if there is one)
         var first = 0
@@ -211,36 +233,35 @@ fn organizeImports(text: String): TextChange? {
     let zynModules = mutableListOf<List<String>>()
     let javaPaths = mutableListOf<List<String>>()
     let javaByPackage = mutableMapOf<String, MutableList<String>>()
-    let javaRoots = ["java", "javax", "org", "com", "net", "io"]
+    let javaAliases = mutableMapOf<String, MutableMap<String, String>>()
     for l in imports {
         let names = l.names
-        let isJavaClass = names == null && startsUpperCase(l.path.last())
-        if names != null {
-            let javaPackage = names.all({ n -> startsUpperCase(n) }) && javaRoots.contains(l.path.first())
-            let key = l.path.joinToString(".")
-            if javaPackage {
-                if !javaByPackage.containsKey(key) {
-                    javaPaths.add(l.path)
-                    javaByPackage[key] = mutableListOf<String>()
+        if l.java {
+            let p = if names == null { l.path.take(l.path.size - 1) } else { l.path }
+            let key = p.joinToString(".")
+            for n in names ?? [l.path.last()] {
+                let alias = l.aliases[n]
+                if !used(alias ?? n) {
+                    continue
                 }
-                addNew(javaByPackage[key] ?? mutableListOf<String>(), names.filter(used))
-            } else {
-                if !zynNamed.containsKey(key) {
-                    zynNamedPaths.add(l.path)
-                    zynNamed[key] = mutableListOf<String>()
-                }
-                addNew(zynNamed[key] ?? mutableListOf<String>(), names.filter(used))
-            }
-        } else if isJavaClass {
-            if used(l.path.last()) {
-                let p = l.path.take(l.path.size - 1)
-                let key = p.joinToString(".")
                 if !javaByPackage.containsKey(key) {
                     javaPaths.add(p)
                     javaByPackage[key] = mutableListOf<String>()
+                    javaAliases[key] = mutableMapOf<String, String>()
                 }
-                addNew(javaByPackage[key] ?? mutableListOf<String>(), [l.path.last()])
+                addNew(javaByPackage[key] ?? mutableListOf<String>(), [n])
+                let target = javaAliases[key]
+                if alias != null && target != null {
+                    target[n] = alias
+                }
             }
+        } else if names != null {
+            let key = l.path.joinToString(".")
+            if !zynNamed.containsKey(key) {
+                zynNamedPaths.add(l.path)
+                zynNamed[key] = mutableListOf<String>()
+            }
+            addNew(zynNamed[key] ?? mutableListOf<String>(), names.filter(used))
         } else if used(l.path.last()) && !zynModules.contains(l.path) {
             zynModules.add(l.path)
         }
@@ -260,7 +281,8 @@ fn organizeImports(text: String): TextChange? {
         if names.isEmpty() {
             continue
         }
-        rendered.add(if names.size == 1 { renderImport(p + [names[0]], null) } else { renderImport(p, names.sorted()) })
+        let aliases = javaAliases[p.joinToString(".")] ?? mutableMapOf<String, String>()
+        rendered.add(if names.size == 1 { renderAnyImport(p + [names[0]], null, true, aliases) } else { renderAnyImport(p, names.sorted(), true, aliases) })
     }
     let newText = rendered.sorted().distinct().joinToString("\n")
     let oldLines = mutableListOf<String>()

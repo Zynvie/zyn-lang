@@ -76,11 +76,11 @@ my-app/
 
 ## Java classes
 
-The same `import` brings in Java classes, when there's no `.zyn` file at that path:
+`jimport` brings in Java classes:
 
 ```zyn
-import java.util.UUID
-import java.time.LocalDate
+jimport java.util.UUID
+jimport java.time.LocalDate
 
 println(UUID.fromString("123e4567-e89b-12d3-a456-426614174000").version())
 println(LocalDate.of(2026, 1, 31).plusDays(1))

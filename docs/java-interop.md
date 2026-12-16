@@ -4,17 +4,17 @@ Programs compiled for the JVM can use any Java class: the whole JDK, and any lib
 
 ## Using Java classes
 
-Java classes are imported like Zyn files. When there's no `.zyn` file at that path, `import` looks for a Java class:
+Java classes are imported with `jimport` (`import` is for [Zyn files](modules.md)):
 
 ```zyn
-import java.util.{ArrayList, HashMap, Random}
-import java.lang.{Math, StringBuilder}
+jimport java.util.{ArrayList, HashMap, Random}
+jimport java.lang.{Math, StringBuilder as JStringBuilder}
 
 let random = Random(42)
 println(random.nextInt(100) == Random(42).nextInt(100))
 println(Math.max(3, 7))
 
-let sb = StringBuilder()
+let sb = JStringBuilder()
 sb.append("Hello").append(", ").append("Java")
 println(sb.toString())
 
@@ -29,6 +29,8 @@ println(counts.get("apples"))
 ```
 
 Constructors are called like functions (no `new`), and static members through the class: `Math.max(3, 7)`, `Integer.MAX_VALUE`. Everything is type-checked like Zyn code.
+
+`as` gives a class another name in the file. A class whose name Zyn already uses, like `StringBuilder`, `List` or `Map`, needs one, so that `StringBuilder` always means the same thing: `jimport java.util.List as JList`.
 
 Programs that use Java need the JVM: `zyn run` compiles them first, by itself. They can't be [native](native.md), and the REPL can't use Java classes yet.
 
@@ -75,7 +77,7 @@ Zyn's `Int` is 64 bits. Passing one that's too big to an `int` parameter stops t
 As in Kotlin, Java getters can be read like properties: `user.name` calls `getName()`, and `player.isOp` calls `isOp()`.
 
 ```zyn
-import java.time.LocalDate
+jimport java.time.LocalDate
 
 let date = LocalDate.of(2026, 3, 14)
 println(date.dayOfWeek)
@@ -92,7 +94,7 @@ Java doesn't say which results can be `null`, but many libraries mark them with 
 - Where `null` is fine anyway, say so: `let value: Int? = map.get(key)` accepts a `null`.
 
 ```zyn
-import java.util.HashMap
+jimport java.util.HashMap
 
 let m = HashMap<String, Int>()
 m.put("x", 1)
@@ -106,8 +108,8 @@ println("{found} {missing}")
 A lambda can be passed where Java expects an interface with one method (`Runnable`, `Comparator`, `Consumer`, an event listener, ...):
 
 ```zyn
-import java.lang.Thread
-import java.util.ArrayList
+jimport java.lang.Thread
+jimport java.util.ArrayList
 
 let t = Thread { println("hello from a thread") }
 t.start()
@@ -127,8 +129,8 @@ println(words.stream().map { it.uppercase() }.toList())
 Zyn classes can extend Java classes and implement Java interfaces, overriding their methods with `override`:
 
 ```zyn
-import java.lang.Thread
-import java.util.{ArrayList, Comparator}
+jimport java.lang.Thread
+jimport java.util.{ArrayList, Comparator}
 
 class Worker(let job: String) : Thread() {
     override fn run() {
@@ -159,7 +161,7 @@ The type checker makes sure abstract methods are implemented and overrides match
 Classes, methods, functions and properties can have Java annotations, with constant arguments: numbers, strings, booleans, Java enum constants and lists of them.
 
 ```zyn check
-import java.lang.Deprecated
+jimport java.lang.Deprecated
 
 @Deprecated(since = "2.0", forRemoval = true)
 fn oldApi(): Int = 1
@@ -168,8 +170,8 @@ fn oldApi(): Int = 1
 They're real annotations in the class files, so frameworks that look for them find them, like an event handler in a server plugin:
 
 ```zyn ignore
-import org.bukkit.event.{EventHandler, Listener}
-import org.bukkit.event.player.PlayerJoinEvent
+jimport org.bukkit.event.{EventHandler, Listener}
+jimport org.bukkit.event.player.PlayerJoinEvent
 
 class JoinListener : Listener {
     @EventHandler

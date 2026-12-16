@@ -96,7 +96,7 @@ class ZynColorSettingsPage : ColorSettingsPage {
     override fun getHighlighter(): SyntaxHighlighter = ZynSyntaxHighlighter()
     override fun getDemoText() = """
         // A tour of Zyn's colors
-        import java.util.UUID
+        jimport java.util.UUID
 
         data User(name: String, age: Int)
 

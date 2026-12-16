@@ -133,8 +133,8 @@ Usage:
       --target <system>      With --native: build for linux, windows, macos, linux-arm or macos-arm
   zyn --version          Show the version
 
-Outside a project, imports are looked up next to the file you run: 'import utils.text' loads utils/text.zyn, and
-'import java.util.UUID' (when there's no such file) imports a Java class. A resources/ folder next to
+Outside a project, imports are looked up next to the file you run: 'import utils.text' loads utils/text.zyn.
+Java classes are imported with jimport: 'jimport java.util.UUID'. A resources/ folder next to
 the program goes into the jar as it is."""
 
 fun main(args: Array<String>) {

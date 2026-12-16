@@ -781,7 +781,11 @@ class Checker(let loader: ModuleLoader) {
     fn hoist(statements: List<Stmt>) {
         for stmt in statements {
             match stmt {
-                ImportStmt(path, names, at, _) -> importModule(path, names, at)
+                ImportStmt(path, names, at, _, java, aliases) -> if java {
+                    importJava(path, names, at, aliases)
+                } else {
+                    importModule(path, names, at)
+                }
                 _ -> {}
             }
         }
@@ -887,7 +891,7 @@ class Checker(let loader: ModuleLoader) {
     // Annotations name Java classes, which programs compiled to C can't use
     fn checkAnnotations(annotations: List<Annotation>) {
         for a in annotations {
-            error("Unknown annotation '@{a.name}'. Import its Java class, like: import org.example.{a.name}", a.pos)
+            error("Unknown annotation '@{a.name}'. Import its Java class, like: jimport org.example.{a.name}", a.pos)
         }
     }
 
@@ -986,11 +990,39 @@ class Checker(let loader: ModuleLoader) {
     // ---- Modules ----
 
     // Checks an imported file (once) and brings the names asked for into the current scope
+    // `jimport java.util.UUID`: Java classes, which programs this compiler builds can't use. The names are
+    // defined anyway (with no type to check), so the rest of the file has no errors about them
+    fn importJava(path: List<String>, names: List<ImportName>?, at: Pos, aliases: Map<String, ImportName>) {
+        errors.add(Problem("Import error", "Java classes need the JVM, and this compiler only builds native programs so far", at))
+        defineJavaNames(path, names, at, aliases)
+    }
+
+    fn defineJavaNames(path: List<String>, names: List<ImportName>?, at: Pos, aliases: Map<String, ImportName>) {
+        let imported = if names != null { names } else { [ImportName(path.last(), at)] }
+        for n in imported {
+            let a = aliases[n.name]
+            let name = if a != null { a.name } else { n.name }
+            if !scope.symbols.containsKey(name) {
+                let v = VarInfo(ErrorType, false, true)
+                v.used = true
+                scope.symbols[name] = VarSym(v)
+            }
+        }
+    }
+
     fn importModule(path: List<String>, names: List<ImportName>?, at: Pos) {
         let module = match loader.load(path) {
             Ok(m) -> m
             Err(message) -> {
-                errors.add(Problem("Import error", message, at))
+                if path.first() == "java" || path.first() == "javax" {
+                    // The JDK's classes, imported with `import` instead of `jimport`
+                    let text = path.joinToString(".") + (if names != null { ".\{" + names.map({ n -> n.name }).joinToString(", ") + "\}" } else { "" })
+                    let what = if names == null { "a Java class" } else { "a Java package" }
+                    error("'{path.joinToString(".")}' is {what}: use jimport {text}", at)
+                    defineJavaNames(path, names, at, mutableMapOf<String, ImportName>())
+                } else {
+                    errors.add(Problem("Import error", message, at))
+                }
                 return
             }
         }

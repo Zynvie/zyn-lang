@@ -175,24 +175,8 @@ class ExampleRunner(let page: String, let work: String, let compiler: String, le
         return dir
     }
 
-    // Whether [code] imports a module that isn't one of the page's files: a Java class
-    fn usesJava(code: String): Bool {
-        for line in code.lines() {
-            let t = line.trim()
-            if t.startsWith("import ") {
-                var module = t.substring(7).trim()
-                let brace = module.indexOf(".\{")
-                if brace >= 0 {
-                    module = module.substring(0, brace)
-                }
-                let path = module.replace(".", "/")
-                if !files.containsKey("{path}.zyn") && !files.containsKey(parentModule(path) + ".zyn") {
-                    return true
-                }
-            }
-        }
-        return false
-    }
+    // Whether [code] imports Java classes (with jimport)
+    fn usesJava(code: String): Bool = code.lines().any({ line -> line.trim().startsWith("jimport ") })
 }
 
 // Where the last / in [path] is, or -1
@@ -202,11 +186,6 @@ fn lastSlash(path: String): Int {
         k -= 1
     }
     return k
-}
-
-fn parentModule(path: String): String {
-    let slash = lastSlash(path)
-    return if slash > 0 { path.substring(0, slash) } else { path }
 }
 
 // Runs [command] in [dir] with [input], and gives how it ended. Errors end with one line break, as the Kotlin

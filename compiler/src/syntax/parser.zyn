@@ -120,7 +120,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let statements = mutableListOf<Stmt>()
         skipNewlines()
         while !check(EOF) {
-            if check(IMPORT) && statements.any({ s -> !isImport(s) }) {
+            if (check(IMPORT) || check(JIMPORT)) && statements.any({ s -> !isImport(s) }) {
                 problem("Imports must come at the top of the file", peek().pos)
             }
             let stmt = recoveringStatement()
@@ -174,7 +174,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if matches(FN) {
             return FnDecl(function(false, false, false, false))
         }
-        if check(IMPORT) {
+        if check(IMPORT) || check(JIMPORT) {
             return importStatement()
         }
         if check(TEST) {
@@ -544,11 +544,14 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     fn importStatement(): Stmt {
         let keyword = advance()
+        let java = keyword.type == JIMPORT
         if blockDepth > 0 {
             problem("Imports must be at the top level of a file", keyword.pos)
         }
-        let path = mutableListOf(consume(IDENTIFIER, "Expected a module name after 'import'").text)
+        let first = if java { "Expected a Java package after 'jimport'" } else { "Expected a module name after 'import'" }
+        let path = mutableListOf(consume(IDENTIFIER, first).text)
         var names: MutableList<ImportName>? = null
+        let aliases = mutableMapOf<String, ImportName>()
         while matches(DOT) {
             if matches(LBRACE) {
                 let list = mutableListOf<ImportName>()
@@ -558,6 +561,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                     }
                     let name = consume(IDENTIFIER, "Expected a name to import")
                     list.add(ImportName(name.text, name.pos))
+                    let a = alias(java)
+                    if a != null {
+                        aliases[name.text] = a
+                    }
                     if !matches(COMMA) {
                         break
                     }
@@ -569,9 +576,29 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 names = list
                 break
             }
-            path.add(consume(IDENTIFIER, "Expected a module name after '.'").text)
+            let next = if java { "Expected a package or class name after '.'" } else { "Expected a module name after '.'" }
+            path.add(consume(IDENTIFIER, next).text)
         }
-        return ImportStmt(path, names, keyword.pos, nextId())
+        if names == null {
+            let a = alias(java)
+            if a != null {
+                aliases[path.last()] = a
+            }
+        }
+        return ImportStmt(path, names, keyword.pos, nextId(), java, aliases)
+    }
+
+    // `as JList` after a Java class in a `jimport`: the name it's used by
+    fn alias(java: Bool): ImportName? {
+        if !(check(IDENTIFIER) && peek().text == "as") {
+            return null
+        }
+        let token = advance()
+        if !java {
+            syntaxError("Only Java classes can be renamed with 'as' (jimport java.util.List as JList)", token.pos)
+        }
+        let name = consume(IDENTIFIER, "Expected the name to use for the class after 'as'")
+        return ImportName(name.text, name.pos)
     }
 
     fn testDeclaration(): Stmt {
@@ -1491,7 +1518,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 }
 
 fn isImport(s: Stmt): Bool = match s {
-    ImportStmt(_, _, _, _) -> true
+    ImportStmt(_, _, _, _, _, _) -> true
     _ -> false
 }
 

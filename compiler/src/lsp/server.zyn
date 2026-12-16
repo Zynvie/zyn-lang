@@ -1111,7 +1111,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let uses = index.of(key).filter({ o ->
             let lines = linesOf(o.uri)
-            !o.isDeclaration && !(o.line - 1 >= 0 && o.line - 1 < lines.size && trimStart(lines[o.line - 1]).startsWith("import "))
+            !o.isDeclaration && !(o.line - 1 >= 0 && o.line - 1 < lines.size && (trimStart(lines[o.line - 1]).startsWith("import ") || trimStart(lines[o.line - 1]).startsWith("jimport ")))
         })
         let result = mutableListOf<Json>()
         for u, list in uses.groupBy({ o -> o.uri }) {
@@ -1275,7 +1275,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             DataDecl(_) -> false
             EnumDecl(_) -> false
             ClassDecl(_) -> false
-            ImportStmt(_, _, _, _) -> false
+            ImportStmt(_, _, _, _, _, _) -> false
             TestDecl(_, _, _, _) -> false
             _ -> true
         } })
@@ -1875,10 +1875,11 @@ class LanguageServer(let output: (Json) -> Unit) {
             return jarray(items.map({ _, v -> v }))
         }
 
-        // After `import`: modules and folders; inside { }, what the module offers
+        // After `import`: modules and folders; inside { }, what the module offers. (After `jimport`, Java packages
+        // and classes, which this compiler doesn't have)
         let im = importBeingWritten(before)
         if im != null {
-            return importCompletion(uri, im.path, im.inBraces)
+            return if im.java { jarray([]) } else { importCompletion(uri, im.path, im.inBraces) }
         }
 
         // Check the file with a marker name at the cursor, like IntelliJ does: `user.na|` becomes
@@ -2390,7 +2391,7 @@ class ImportChoice(let name: String, let from: String)
 data UnknownName(name: String, receiver: String?)
 
 // `import util.te|`: the path written so far, and whether the cursor is inside `{ }`
-data ImportTyped(path: String, inBraces: Bool)
+data ImportTyped(path: String, inBraces: Bool, java: Bool)
 
 fn overloads(n: Int): String = if n > 1 { "  (+{n - 1} overload{if n > 2 { "s" } else { "" }})" } else { "" }
 
@@ -2527,17 +2528,18 @@ fn withoutMemberAccess(text: String): String {
 
 fn isPathChar(c: Char): Bool = isWordPart(c) || c == '.'
 
-// `import util.te` or `import util.{Na`, the cursor at the end
+// `import util.te`, `import util.{Na` or `jimport java.ut`, the cursor at the end
 fn importBeingWritten(before: String): ImportTyped? {
     let chars = before.toList()
     var i = 0
     while i < chars.size && chars[i].isWhitespace() {
         i += 1
     }
-    if !before.substring(i).startsWith("import") {
+    let java = before.substring(i).startsWith("jimport")
+    if !java && !before.substring(i).startsWith("import") {
         return null
     }
-    i += 6
+    i += if java { 7 } else { 6 }
     let spaceStart = i
     while i < chars.size && chars[i].isWhitespace() {
         i += 1
@@ -2551,11 +2553,11 @@ fn importBeingWritten(before: String): ImportTyped? {
     }
     let path = before.substring(pathStart, i)
     if i == chars.size {
-        return ImportTyped(path, false)
+        return ImportTyped(path, false, java)
     }
     // `.{` and no `}` after it
     if chars[i] == '{' && path.endsWith(".") && !before.substring(i).contains("}") {
-        return ImportTyped(path.substring(0, path.length - 1), true)
+        return ImportTyped(path.substring(0, path.length - 1), true, java)
     }
     return null
 }

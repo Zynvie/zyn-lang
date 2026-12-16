@@ -45,16 +45,16 @@ class JavaTest {
     @Test
     fun `JDK classes`() {
         val out = ok("""
-            import java.util.{Random, ArrayList, HashMap, UUID}
-            import java.lang.{Math, Integer, StringBuilder, Thread}
-            import java.util.function.Function
+            jimport java.util.{Random, ArrayList, HashMap, UUID}
+            jimport java.lang.{Math, Integer, StringBuilder as JStringBuilder, Thread}
+            jimport java.util.function.Function
 
             println(Random(42).nextInt(100) == Random(42).nextInt(100))
             println(Math.max(3, 7))
             println(Math.abs(-2.5))
             println(Integer.MAX_VALUE)
             println(Integer.parseInt("123") + 1)
-            let sb = StringBuilder()
+            let sb = JStringBuilder()
             sb.append("Hello").append(", ").append(42).append('!')
             println(sb.toString())
             println(sb.length())
@@ -80,7 +80,7 @@ class JavaTest {
     }
 
     private val library1 = """
-        import demo.{Greeter, Shape, Event, Handler, Priority, Listen, Bus}
+        jimport demo.{Greeter, Shape, Event, Handler, Priority, Listen, Bus}
 
         class LoudGreeter(prefix: String) : Greeter(prefix) {
             override fn hook(): String = "!"
@@ -153,7 +153,7 @@ class JavaTest {
     @Test
     fun `getters, class-file nullability and lambda overloads`() {
         val out = ok("""
-            import demo.Greeter
+            jimport demo.Greeter
             let g = Greeter("Hi")
             println(g.title)
             println(g.isFriendly)
@@ -163,7 +163,7 @@ class JavaTest {
             println(Greeter.either { s -> println("got {s}") })
         """)
         assertEquals("Hi!\ntrue\ntrue\nnot yet\nran\nrunnable\ngot value\nconsumer\n", out)
-        assertContains(typeError("import demo.Greeter\nprintln(Greeter(\"a\").later().length)"), "which might be null")
+        assertContains(typeError("jimport demo.Greeter\nprintln(Greeter(\"a\").later().length)"), "which might be null")
     }
 
     @Test
@@ -219,10 +219,10 @@ class JavaTest {
 
     @Test
     fun `mistakes with Java are type errors`() {
-        val base = "import demo.{Greeter, Shape, Handler, Listen}\n"
+        val base = "jimport demo.{Greeter, Shape, Handler, Listen}\n"
         assertContains(typeError(base + "class Bad : Shape() {\n  override fn area(): Float = 1.0\n}"), "Bad must implement 'corners()' from Shape")
         assertContains(typeError(base + "class Bad : Handler {\n  override fn handle(x: Int) {}\n}"), "must take the same parameters as in Handler")
-        assertContains(typeError(base + "import demo.Event\nclass Bad : Handler {\n  fn handle(e: Event) {}\n}"), "Mark it 'override' to replace it")
+        assertContains(typeError(base + "jimport demo.Event\nclass Bad : Handler {\n  fn handle(e: Event) {}\n}"), "Mark it 'override' to replace it")
         assertContains(typeError(base + "println(Greeter.nope())"), "Greeter has no static method 'nope'")
         assertContains(typeError(base + "println(Greeter(\"a\").twice(\"x\"))"), "must be Int, but got String")
         assertContains(typeError(base + "println(Greeter(prefix = \"a\"))"), "has no parameter names")
@@ -230,22 +230,25 @@ class JavaTest {
         assertContains(typeError(base + "@Nope fn f() {}"), "Unknown annotation '@Nope'")
         assertContains(typeError(base + "let n = 3\n@Listen(level = n) fn f() {}"), "must be a constant")
         assertContains(typeError(base + "@Listen(levels = 3) fn f() {}"), "@Listen has no element 'levels'. Did you mean 'level'?")
-        assertContains(typeError("import java.util.Nope"), "Can't find the module 'java.util.Nope'")
+        assertContains(typeError("jimport java.util.Nope"), "There's no Java class 'java.util.Nope'")
+        assertContains(typeError("import java.util.UUID\nprintln(UUID.randomUUID())"), "'java.util.UUID' is a Java class: use jimport java.util.UUID")
+        assertContains(typeError("jimport java.util.List"), "'List' is Zyn's own: give the Java class another name with 'as' (jimport java.util.List as JList)")
+        assertContains(typeError("import util.text as t"), "Only Java classes can be renamed with 'as'")
     }
 
     @Test
     fun `values from Java are checked`() {
-        val tooBig = run("import demo.Greeter\nprintln(Greeter(\"a\").twice(3000000000))")
+        val tooBig = run("jimport demo.Greeter\nprintln(Greeter(\"a\").twice(3000000000))")
         assertEquals(70, tooBig.code)
         assertContains(tooBig.err, "3000000000 is too big for a Java int")
-        val nothing = run("import demo.Greeter\nlet s: String = Greeter(\"a\").broken()\nprintln(s.length)")
+        val nothing = run("jimport demo.Greeter\nlet s: String = Greeter(\"a\").broken()\nprintln(s.length)")
         assertEquals(70, nothing.code)
         assertContains(nothing.err, "Greeter.broken() returned null")
     }
 
     @Test
     fun `tests can use Java`() {
-        val r = run("import java.lang.Math\ntest \"max\" {\n  assertEq(Math.max(1, 2), 2)\n}", Mode.TEST)
+        val r = run("jimport java.lang.Math\ntest \"max\" {\n  assertEq(Math.max(1, 2), 2)\n}", Mode.TEST)
         assertEquals(0, r.code, r.err)
         assertContains(r.out, "1 passed, 0 failed")
     }
@@ -253,10 +256,10 @@ class JavaTest {
     @Test
     fun `Java needs the JVM`() {
         val err = StringBuilder()
-        assertEquals(65, runNative("import java.lang.Math\nprintln(Math.max(1, 2))", "app.zyn", {}, { err.append(it) }))
+        assertEquals(65, runNative("jimport java.lang.Math\nprintln(Math.max(1, 2))", "app.zyn", {}, { err.append(it) }))
         assertContains(err.toString(), "Native programs can't use Java classes")
         val out = StringBuilder()
-        Repl({ null }, { out.append(it) }).evaluate("import java.lang.Math")
+        Repl({ null }, { out.append(it) }).evaluate("jimport java.lang.Math")
         assertContains(out.toString(), "Java classes can't be used in the REPL yet")
     }
 

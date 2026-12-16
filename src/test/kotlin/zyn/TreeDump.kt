@@ -175,8 +175,10 @@ class TreeDump {
             }
             is InitBlock -> node(label, "Init ${at(s.pos)}") { block("body", s.body) }
             is ImportStmt -> {
-                val names = s.names?.let { list -> "[" + list.joinToString(", ") { it.first + at(it.second) } + "]" } ?: "none"
-                line(label, "Import ${s.path.joinToString(".")} ${at(s.pos)} names=$names")
+                fun alias(name: String) = s.aliases[name]?.let { " as " + it.first + at(it.second) } ?: ""
+                val names = s.names?.let { list -> "[" + list.joinToString(", ") { it.first + at(it.second) + alias(it.first) } + "]" } ?: "none"
+                val whole = if (s.names == null) alias(s.path.last()) else ""
+                line(label, "${if (s.java) "JavaImport" else "Import"} ${s.path.joinToString(".")}$whole ${at(s.pos)} names=$names")
             }
             is TestDecl -> node(label, "Test ${quote(s.name)} ${at(s.pos)}") { block("body", s.body) }
         }
