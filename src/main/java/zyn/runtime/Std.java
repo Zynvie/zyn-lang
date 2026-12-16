@@ -679,11 +679,7 @@ public final class Std {
         try {
             process = new ProcessBuilder(cmd).redirectInput(ProcessBuilder.Redirect.from(new java.io.File(System.getProperty("os.name").startsWith("Windows") ? "NUL" : "/dev/null"))).start();
         } catch (java.io.IOException e) {
-            // "error=2, No such file..." or "Exec failed, error: 2 (No such file...)", depending on the JDK
-            String m = String.valueOf(e.getMessage());
-            if (java.util.regex.Pattern.compile("error[=:] ?2\\b").matcher(m).find()) return okOr("err", "Can't run '" + name + "': it wasn't found");
-            if (java.util.regex.Pattern.compile("error[=:] ?13\\b").matcher(m).find()) return okOr("err", "Can't run '" + name + "': permission denied");
-            return okOr("err", "Can't run '" + name + "': " + m);
+            return okOr("err", cantStart(name, e));
         }
         byte[][] out = new byte[2][];
         Thread errReader = new Thread(() -> {
@@ -696,6 +692,37 @@ public final class Std {
             int code = process.waitFor();
             return okOr("ok", Integer.toString(code), new String(out[0], java.nio.charset.StandardCharsets.UTF_8), new String(out[1], java.nio.charset.StandardCharsets.UTF_8));
         } catch (Exception e) {
+            process.destroy();
+            return okOr("err", "Can't run '" + name + "': " + reason(e));
+        }
+    }
+
+    /** Why a program couldn't be started, from the JDK's exception. */
+    private static String cantStart(String name, java.io.IOException e) {
+        // "error=2, No such file..." or "Exec failed, error: 2 (No such file...)", depending on the JDK
+        String m = String.valueOf(e.getMessage());
+        if (java.util.regex.Pattern.compile("error[=:] ?2\\b").matcher(m).find()) return "Can't run '" + name + "': it wasn't found";
+        if (java.util.regex.Pattern.compile("error[=:] ?13\\b").matcher(m).find()) return "Can't run '" + name + "': permission denied";
+        return "Can't run '" + name + "': " + m;
+    }
+
+    /** ["ok", exit code] or ["err", message]. The program uses this one's input and outputs. */
+    public static Object fn___runAttached(Object command) {
+        List<String> cmd = new ArrayList<>();
+        for (Object x : (List<?>) command) cmd.add((String) x);
+        if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
+        String name = cmd.get(0);
+        System.out.flush();
+        STDERR.flush();
+        Process process;
+        try {
+            process = new ProcessBuilder(cmd).inheritIO().start();
+        } catch (java.io.IOException e) {
+            return okOr("err", cantStart(name, e));
+        }
+        try {
+            return okOr("ok", Integer.toString(process.waitFor()));
+        } catch (InterruptedException e) {
             process.destroy();
             return okOr("err", "Can't run '" + name + "': " + reason(e));
         }

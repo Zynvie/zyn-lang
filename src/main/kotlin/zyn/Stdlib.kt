@@ -436,6 +436,10 @@ class Stdlib(private val interp: Interpreter) {
             val command = (a[0] as ZynList).items.map { str(it, "runCommand", p) }
             javaCall(p) { zyn.runtime.Std.fn___runCommand(command) }
         }
+        function("__runAttached", 1..1) { a, p ->
+            val command = (a[0] as ZynList).items.map { str(it, "runAttached", p) }
+            javaCall(p) { zyn.runtime.Std.fn___runAttached(command) }
+        }
     }
 
     // ---- Creating collections --------------------------------------------

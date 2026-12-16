@@ -148,6 +148,16 @@ fn runCommand(command: List<String>): Result<CommandResult, String> {
     return Err(r[1])
 }
 
+// Runs a program like runCommand, but attached to this one's input and outputs: what it prints shows up as it
+// prints it, and it can read what's typed. Waits for it to end and returns its exit code.
+fn runAttached(command: List<String>): Result<Int, String> {
+    let r = __runAttached(command)
+    if r[0] == "ok" {
+        return Ok(r[1].toIntOrNull() ?? -1)
+    }
+    return Err(r[1])
+}
+
 // ---- Building long strings ----
 
 // Collects pieces of text and joins them once at the end: quicker than adding strings together in a loop

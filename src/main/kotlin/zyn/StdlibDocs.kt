@@ -47,6 +47,7 @@ val STDLIB_DOCS: Map<String, String> = mapOf(
     "makeDirectory" to "Makes a folder, and the folders it's in if they're missing. Fine if it's already there.",
     "deleteFile" to "Deletes a file, or a folder that's empty.",
     "runCommand" to "Runs a program and waits for it to end: the first item is the program (found on the `PATH`, or a path), the rest its arguments. No shell is involved, so arguments need no quoting. Gives its exit code and what it printed, as a `CommandResult`; an `Err` only if it couldn't be started at all. `runCommand([\"git\", \"status\"])`",
+    "runAttached" to "Runs a program like `runCommand`, but attached to this program's input and outputs: what it prints shows up as it prints it, and it can read what's typed. Waits for it to end and gives its exit code; an `Err` only if it couldn't be started at all. `runAttached([\"git\", \"commit\"])`",
 
     "Iterable.map" to "A list of `transform`'s result for each item.",
     "Iterable.mapIndexed" to "Like `map`, but `transform` also gets each item's index.",

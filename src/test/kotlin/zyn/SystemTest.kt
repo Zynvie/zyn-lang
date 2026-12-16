@@ -137,6 +137,29 @@ class SystemTest {
     }
 
     @Test
+    fun `running other programs attached to this one`() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(java.io.File.separatorChar == '/', "uses sh")
+        val dir = tempDir()
+        // What it prints goes to the real output, not the one the test captures, so it writes a file instead
+        val program = """
+            println(runAttached(listOf("sh", "-c", "printf '%s|' \"$1\" > $dir/out.txt; exit 4", "sh", "a b ü")))
+            println(readFile("$dir/out.txt"))
+            println(deleteFile("$dir/out.txt"))
+            println(runAttached(listOf("no-such-program-zyn")))
+            println(runAttached(listOf()))
+        """
+        val expected = """
+            Ok(4)
+            Ok(a b ü|)
+            Ok(Unit)
+            Err(Can't run 'no-such-program-zyn': it wasn't found)
+            Err(The command is empty: it needs at least the program to run)
+
+        """.trimIndent()
+        assertEquals(expected, run(program).first)
+    }
+
+    @Test
     fun `env gives null for unset variables`() {
         val path = System.getenv("PATH")
         val out = run("""
