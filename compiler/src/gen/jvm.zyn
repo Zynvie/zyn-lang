@@ -1,0 +1,3132 @@
+// The JVM generator, a port of the Kotlin compiler's Compiler.kt: turns a type-checked program into Java source,
+// which javac compiles (in the Java helper, see check/java.zyn) against Zyn's runtime classes (zyn.runtime).
+//
+//   each .zyn file    -> a class, like HelloZyn for hello.zyn: its fns are static methods, its top-level let/vars
+//                        static fields, and zyn$init() runs its top-level code once
+//   each Zyn class    -> a public class of its own, in its file's package
+//   data and enums    -> zyn.runtime.Record values, with a RecordShape for each type and variant
+//   lambdas           -> classes extending zyn.runtime.Fn
+//
+// Java has no expressions that hold statements, but Zyn's if, match and blocks are expressions. So an expression
+// becomes Java statements (written into the method as it goes) and a Java expression for its value. Zyn runs things
+// left to right: when a later part of an expression needs statements, the earlier parts' values are put into
+// temporaries first (see inOrder).
+//
+// javac also checks things Zyn's type checker already did: that code is reachable, that variables are set, that
+// checked exceptions are caught. So returns are written `if (true) return x;` (code after them is fine for Zyn),
+// non-void methods end with a throw, temporaries start with a value, and calls to Java methods that declare checked
+// exceptions are wrapped in a try that rethrows them unchanged.
+//
+// Every line of Java knows the .zyn line it came from: the helper puts those into the class files, so errors
+// point at the .zyn file.
+
+import syntax.token.{Pos, Token, TokenType}
+import syntax.ast.{TypeRef, Param, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, NamedArg, pos, id}
+import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
+import check.symbols.{Sig, SigParam, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
+import check.checker.{Checker, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, ResolvedAnnotation, AnnotationValue, AnnValue}
+import check.java.{JavaClass, JMethod, JConstructor, JField, JParam, isJavaType, javaShortName, lastIndexOf}
+import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
+import gen.freevars.{capturedInside}
+import gen.native.{ProgramFile, MainProblem, mainProblem, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
+
+// How a Zyn value is kept in Java: Int is long, Float double, Bool boolean, Char char, String String, and everything
+// else (lists, records, objects, nullable and generic values, Unit) an Object. TVoid: no value (Unit and Nothing
+// results)
+enum JT {
+    TLong
+    TDouble
+    TBool
+    TChar
+    TStr
+    TObj
+    TVoid
+}
+
+fn javaTypeName(t: JT): String = match t {
+    TLong -> "long"
+    TDouble -> "double"
+    TBool -> "boolean"
+    TChar -> "char"
+    TStr -> "java.lang.String"
+    TObj -> "java.lang.Object"
+    TVoid -> "void"
+}
+
+// What a temporary of type [t] starts as
+fn zeroOf(t: JT): String = match t {
+    TLong -> "0L"
+    TDouble -> "0.0"
+    TBool -> "false"
+    TChar -> "((char) 0)"
+    TStr -> "((java.lang.String) null)"
+    TObj -> "null"
+    TVoid -> ""
+}
+
+// A value in Java: [text] is a Java expression of type [type] ("" for TVoid, whose code was written already).
+// [simple]: a constant or a temporary that never changes, so it can be used later. [call]: a method call or `new`,
+// which Java allows as a statement
+data JCode(text: String, type: JT, simple: Bool, call: Bool)
+
+fn plainCode(text: String, t: JT): JCode = JCode(text, t, false, false)
+
+fn callCode(text: String, t: JT): JCode = JCode(text, t, false, true)
+
+fn simpleCode(text: String, t: JT): JCode = JCode(text, t, true, false)
+
+let voidCode = JCode("", TVoid, true, false)
+
+let unitCode = simpleCode("zyn.runtime.Unit.INSTANCE", TObj)
+
+// A line of Java, and the .zyn line it came from
+data JLine(text: String, line: Int)
+
+// A Java file to compile: [path] in the output folder (with its package's folders), [zynFile] the file it came from
+data JavaFile(path: String, zynFile: String, lines: List<JLine>)
+
+// A variable: [code] is its Java local (a zyn.runtime.Ref when [cell]: a `var` that lambdas share), or a field.
+// [nested] is set for a fn declared inside another one (kept as a function value in a cell)
+data JVar(code: String, type: JT, cell: Bool, nested: FnNode?)
+
+// Where `break` and `continue` go in a loop: breaking out of the loop, or out of the block that is its body
+data JLoop(breakLabel: String, continueLabel: String)
+
+// Something the type checker allows but this compiler can't handle: a gap in Zyn
+fn jvmNotYet(what: String, at: Pos): Nothing =
+    compileError("The compiler can't handle {what} yet. 'zyn run' can run it (please report this as a bug)", at)
+
+// ---- Java text ----
+
+let JAVA_KEYWORDS = ["abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const",
+    "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally", "float", "for", "goto", "if",
+    "implements", "import", "instanceof", "int", "interface", "long", "native", "new", "package", "private",
+    "protected", "public", "return", "short", "static", "strictfp", "super", "switch", "synchronized", "this", "throw",
+    "throws", "transient", "try", "void", "volatile", "while", "true", "false", "null", "var", "yield", "record",
+    "sealed", "permits", "_"]
+
+// Methods every Java object has, which a static method can't be named like, and which can't be overridden
+let OBJECT_METHODS = ["wait", "notify", "notifyAll", "getClass", "finalize", "clone"]
+
+// A Zyn name as a Java field or method name (Java's keywords get a $)
+fn javaIdent(name: String): String = if JAVA_KEYWORDS.contains(name) { name + "$" } else { name }
+
+// A Zyn name as a Java method name: also not one of Object's
+fn javaMethodIdent(name: String, arity: Int): String {
+    if OBJECT_METHODS.contains(name) || (name == "hashCode" && arity == 0) {
+        return name + "$"
+    }
+    return javaIdent(name)
+}
+
+// A Java class name as Java source writes it: java.util.Map$Entry is java.util.Map.Entry, int[] stays
+fn canon(name: String): String = name.replace("$", ".")
+
+let hexDigitChars = "0123456789abcdef".toList()
+
+// A Java string literal
+fn javaString(s: String): String {
+    let sb = StringBuilder()
+    sb.append("\"")
+    for c in s {
+        let code = c.code
+        if c == '"' {
+            sb.append("\\\"")
+        } else if c == '\\' {
+            sb.append("\\\\")
+        } else if c == '\n' {
+            sb.append("\\n")
+        } else if c == '\r' {
+            sb.append("\\r")
+        } else if c == '\t' {
+            sb.append("\\t")
+        } else if code < 32 || code == 127 || (code >= 8232 && code <= 8233) {
+            sb.append("\\u")
+            sb.append(hexDigitChars[code / 4096 % 16])
+            sb.append(hexDigitChars[code / 256 % 16])
+            sb.append(hexDigitChars[code / 16 % 16])
+            sb.append(hexDigitChars[code % 16])
+        } else {
+            sb.append(c)
+        }
+    }
+    sb.append("\"")
+    return sb.toString()
+}
+
+let minLong = -9223372036854775807 - 1
+
+fn longLiteral(v: Int): String = if v == minLong { "java.lang.Long.MIN_VALUE" } else if v < 0 { "({v}L)" } else { "{v}L" }
+
+fn doubleLiteral(d: Float): String {
+    if d != d {
+        return "java.lang.Double.NaN"
+    }
+    if d - d != 0.0 {
+        return if d > 0.0 { "java.lang.Double.POSITIVE_INFINITY" } else { "java.lang.Double.NEGATIVE_INFINITY" }
+    }
+    // Hex floats are exact
+    let text = hexFloat(d)
+    return if text.startsWith("-") { "({text})" } else { text }
+}
+
+fn charLiteral(c: Char): String = "((char) {c.code})"
+
+// The JVM class name for a file: "bench.zyn" → "BenchZyn", "my-tool.zyn" → "MyToolZyn"
+fn classNameFor(file: String): String {
+    var base = file
+    let slash = lastIndexOf(base, '/')
+    if slash >= 0 {
+        base = base.substring(slash + 1)
+    }
+    if base.endsWith(".zyn") {
+        base = base.substring(0, base.length - 4)
+    }
+    let sb = StringBuilder()
+    var startOfPart = true
+    for c in base {
+        if c == '-' || c == '_' || c == '.' {
+            startOfPart = true
+        } else {
+            if (c.isLetter() || c.isDigit()) {
+                sb.append(if startOfPart { c.uppercase() } else { c })
+            }
+            startOfPart = false
+        }
+    }
+    let name = sb.toString()
+    if name.isEmpty() || !name.toList()[0].isLetter() {
+        return "Program{name}Zyn"
+    }
+    return name + "Zyn"
+}
+
+// The package part of a Java class name ("" for none)
+fn packageOf(className: String): String {
+    let dot = lastIndexOf(className, '.')
+    return if dot < 0 { "" } else { className.substring(0, dot) }
+}
+
+fn simpleClassName(className: String): String {
+    let dot = lastIndexOf(className, '.')
+    return if dot < 0 { className } else { className.substring(dot + 1) }
+}
+
+fn isUnitOrNothing(t: Type): Bool = norm(t) == tUnit || norm(t) == tNothing
+
+// Java code in a package can't use classes of the default package, but the JVM can: classes that belong there are
+// written in this package, and the Java helper takes it out of the class files' names
+let DEFAULT_PACKAGE = "zyn_default_"
+
+// A class's name as the JVM has it, after that
+fn jvmClassName(className: String): String =
+    if className.startsWith(DEFAULT_PACKAGE + ".") { className.substring(DEFAULT_PACKAGE.length + 1) } else { className }
+
+// ---- The compiler ----
+
+// Compiles a program: [mainFile] is the main file's name, [basePackage] a project's package ("zynproject.hello",
+// or "" for a single file)
+class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: String) {
+    let files = mutableListOf<JavaFile>()
+    var counter = 0
+
+    // File key → its Java class (full name)
+    let classes = mutableMapOf<String, String>()
+
+    // Top-level fns and lets (by the node's id) → the Java class of the file declaring them
+    let fnOwners = mutableMapOf<Int, String>()
+    let letOwners = mutableMapOf<Int, String>()
+    // Top-level fns and extension functions → their method names
+    let methodNames = mutableMapOf<Int, String>()
+    // Zyn classes (by name) → the class of the file declaring them
+    let classOwners = mutableMapOf<String, String>()
+
+    // Data types and variants → the static field with their shape ("HelloZyn.shape$User"), and their fields
+    let shapes = mutableMapOf<ShapeKey, String>()
+    let recordParams = mutableMapOf<ShapeKey, List<Param>>()
+
+    // Each file's top-level lets and fns by name (for names in the file's own code)
+    let fileLets = mutableMapOf<String, MutableMap<String, LetDecl>>()
+    let fileFns = mutableMapOf<String, MutableMap<String, FnNode>>()
+
+    fn fresh(prefix: String): String {
+        counter += 1
+        return "{prefix}_{counter}"
+    }
+
+    fn fnSig(f: FnNode): Sig = checker.fnSigs[f.id] ?? compileError("'{f.name}' was never type-checked", f.pos)
+
+    fn functionTypeOf(f: FnNode): Type {
+        let sig = fnSig(f)
+        return FnType(sig.params.map({ p -> p.type }), sig.ret)
+    }
+
+    // The Java class for a file: the main file by its name, modules in packages by their folders, all in the
+    // project's package: src/pets/dogs.zyn of the project hello-zyn → zynproject.hello_zyn.pets.DogsZyn
+    fn classFor(fileKey: String): String {
+        let prefix = if basePackage.isEmpty() { "" } else { basePackage + "." }
+        if fileKey == "" {
+            return orDefault(prefix) + classNameFor(mainFile)
+        }
+        if fileKey == PRELUDE_FILE {
+            return orDefault(prefix) + "ZynPrelude"
+        }
+        let slash = lastIndexOf(fileKey, '/')
+        let folder = if slash < 0 { "" } else { fileKey.substring(0, slash).replace("/", ".") + "." }
+        return orDefault(prefix + folder) + classNameFor(fileKey)
+    }
+
+    // Classes without a package are written in DEFAULT_PACKAGE, which the Java helper takes out of the class files
+    fn orDefault(prefix: String): String = if prefix.isEmpty() { DEFAULT_PACKAGE + "." } else { prefix }
+
+    // The Java name of a Zyn class: its own name, in its file's package. Animal in app.zyn → Animal; in
+    // pets/dogs.zyn → pets.Animal
+    fn javaClassName(info: ClassInfo): String {
+        let pkg = packageOf(classOwners[info.name] ?? classFor(""))
+        return if pkg.isEmpty() { info.name } else { "{pkg}.{info.name}" }
+    }
+
+    // Value types
+    fn valueJT(t: Type, at: Pos): JT {
+        let n = norm(t)
+        if n == tInt {
+            return TLong
+        }
+        if n == tFloat {
+            return TDouble
+        }
+        if n == tBool {
+            return TBool
+        }
+        if n == tChar {
+            return TChar
+        }
+        if n == tString {
+            return TStr
+        }
+        return TObj
+    }
+
+    // Result types: Unit and Nothing are void
+    fn returnJT(t: Type, at: Pos): JT = if isUnitOrNothing(t) { TVoid } else { valueJT(t, at) }
+
+    fn shape(key: ShapeKey?, at: Pos): String {
+        if key == null {
+            compileError("This type was never declared", at)
+        }
+        return shapes[key] ?? compileError("This type was never declared", at)
+    }
+
+    fn classOfDecl(c: ClassNode): ClassInfo = match checker.declInfos[c.id] {
+        IsClass(info) -> info
+        _ -> compileError("This type was never declared", c.pos)
+    }
+
+    // Compiles the program's files (the prelude, the imported files in the order they first run, then the main
+    // file) to Java files
+    fn compile(programFiles: List<ProgramFile>): List<JavaFile> {
+        if checker.duplicateTypes.isNotEmpty() {
+            eprintln("Compile error: Two files declare a type named '{checker.duplicateTypes[0]}'. The compilers can't tell them apart yet; rename one of them. 'zyn run' can run it")
+            exit(65)
+        }
+        for f in programFiles {
+            classes[f.key] = classFor(f.key)
+        }
+        for f in programFiles {
+            declare(f)
+        }
+        for f in programFiles {
+            FileGen(this, f).compile()
+        }
+        return files
+    }
+
+    // Registers a file's declarations, so every file can use them
+    fn declare(f: ProgramFile) {
+        let owner = classes[f.key] ?? classFor(f.key)
+        let lets = mutableMapOf<String, LetDecl>()
+        let fns = mutableMapOf<String, FnNode>()
+        fileLets[f.key] = lets
+        fileFns[f.key] = fns
+        var extensions = 0
+        for stmt in f.statements {
+            match stmt {
+                FnDecl(fnNode) -> {
+                    fnOwners[fnNode.id] = owner
+                    if fnNode.receiver != null {
+                        methodNames[fnNode.id] = "ext${fnNode.name}${extensions}"
+                        extensions += 1
+                    } else {
+                        fns[fnNode.name] = fnNode
+                        methodNames[fnNode.id] = fnMethodName(fnNode)
+                    }
+                }
+                LetStmt(d) -> {
+                    letOwners[d.id] = owner
+                    lets[d.name] = d
+                }
+                DataDecl(d) -> {
+                    match checker.declInfos[d.id] {
+                        IsData(info) -> {
+                            shapes[dataKey(info)] = "{owner}.shape${d.name}"
+                            recordParams[dataKey(info)] = d.fields
+                        }
+                        _ -> {}
+                    }
+                }
+                EnumDecl(d) -> {
+                    match checker.declInfos[d.id] {
+                        IsEnum(info) -> {
+                            for i in 0..<minOf(info.variants.size, d.variants.size) {
+                                let v = info.variants[i]
+                                shapes[variantKey(v)] = "{owner}.shape${d.name}${v.name}"
+                                recordParams[variantKey(v)] = d.variants[i].fields ?? []
+                            }
+                        }
+                        _ -> {}
+                    }
+                }
+                ClassDecl(c) -> classOwners[c.name] = owner
+                _ -> {}
+            }
+        }
+    }
+
+    // A top-level fn's method name. With a twin for Java (see typedBridge) that has the same parameters, it gets
+    // a $z, since Java can't have two methods that differ only in their result
+    fn fnMethodName(f: FnNode): String {
+        let sig = fnSig(f)
+        let base = javaMethodIdent(f.name, sig.params.size)
+        let typed = typedBridgeParams(f, sig.params.map({ p -> p.type }), sig.ret)
+        if typed != null && typed == sig.params.map({ p -> javaTypeName(valueJT(p.type, f.pos)) }) {
+            return base + "$z"
+        }
+        return base
+    }
+
+    // ---- Classes ----
+
+    // The topmost declaration of a method: overrides use its Java signature, so they override it
+    fn rootOf(m: MethodInfo): MethodInfo {
+        let owner = m.owner
+        let supers = mutableListOf<Type>()
+        let s = owner.superclass
+        if s != null {
+            supers.add(s)
+        }
+        supers.addAll(owner.interfaces)
+        for t in supers {
+            let inherited = checker.findMethodInfo(t, m.decl().name)
+            if inherited != null && inherited != m {
+                return rootOf(inherited)
+            }
+        }
+        return m
+    }
+
+    // A method's Java parameter and result types: its root's
+    fn methodParams(m: MethodInfo): List<JT> {
+        let sig = checker.methodSigOf(rootOf(m))
+        return sig.params.map({ p -> valueJT(p.type, m.decl().pos) })
+    }
+
+    fn methodReturn(m: MethodInfo): JT = returnJT(checker.methodSigOf(rootOf(m)).ret, m.decl().pos)
+
+    // A method's Java name: its root's name, with a $z when Java has a twin of it with the same parameters
+    fn methodName(m: MethodInfo): String {
+        let root = rootOf(m)
+        let decl = root.decl()
+        let base = javaMethodIdent(decl.name, decl.params.size)
+        let params = methodParams(root).map({ t -> javaTypeName(t) })
+        let jm = checker.javaOverrides[decl.id]
+        if jm != null {
+            if jm.params.map({ p -> canon(p.raw) }) == params && javaDescriptorDiffers(root, jm) {
+                return base + "$z"
+            }
+            return base
+        }
+        let sig = checker.methodSigOf(root)
+        let typed = typedBridgeParams(decl, sig.params.map({ p -> p.type }), sig.ret)
+        if typed != null && typed == params {
+            return base + "$z"
+        }
+        return base
+    }
+
+    // True if the Java method [jm] that [m] overrides has another signature than Zyn's (int instead of long, ...)
+    fn javaDescriptorDiffers(m: MethodInfo, jm: JMethod): Bool {
+        let params = methodParams(m).map({ t -> javaTypeName(t) })
+        let ret = javaTypeName(methodReturn(m))
+        return jm.params.map({ p -> canon(p.raw) }) != params || canon(jm.rawReturns) != ret
+    }
+
+    // Annotated fns with Java-typed parameters get a twin whose parameters have the real Java classes (Java
+    // tools like event systems look for those): its parameter types, or null
+    fn typedBridgeParams(decl: FnNode, params: List<Type>, ret: Type): List<String>? {
+        if decl.annotations.isEmpty() {
+            return null
+        }
+        var anyJava = isJavaType(nonNull(ret))
+        for p in params {
+            if isJavaType(nonNull(p)) {
+                anyJava = true
+            }
+        }
+        if !anyJava {
+            return null
+        }
+        return params.map({ p -> typedName(p, decl.pos) })
+    }
+
+    // A Zyn type as Java's type, with Java classes as themselves (instead of Object)
+    fn typedName(t: Type, at: Pos): String {
+        let n = norm(nonNull(t))
+        if isJavaType(n) {
+            return canon(simpleName(n) ?? "java.lang.Object")
+        }
+        if isUnitOrNothing(t) {
+            return "void"
+        }
+        return javaTypeName(valueJT(t, at))
+    }
+
+    fn superInfo(info: ClassInfo): ClassInfo? {
+        let s = info.superclass
+        if s == null {
+            return null
+        }
+        return checker.classInfo(simpleName(s) ?? "")
+    }
+
+    // True if [info] or a class it extends has a toString() of its own
+    fn hasToString(info: ClassInfo): Bool {
+        let m = info.methods["toString"]
+        if m != null && m.decl().params.isEmpty() {
+            return true
+        }
+        let s = superInfo(info)
+        return s != null && hasToString(s)
+    }
+
+    fn extendsJava(info: ClassInfo): Bool {
+        let s = info.superclass
+        if s == null {
+            return false
+        }
+        if isJavaType(s) {
+            return true
+        }
+        let si = superInfo(info)
+        return si != null && extendsJava(si)
+    }
+
+    // The fields of a class in the order they're set up, the superclass's first, with the class declaring each
+    fn allFields(info: ClassInfo): List<ClassField> {
+        let result = mutableListOf<ClassField>()
+        let s = superInfo(info)
+        if s != null {
+            result.addAll(allFields(s))
+        }
+        for _, p in info.properties {
+            result.add(ClassField(info, p))
+        }
+        return result
+    }
+
+    // ---- Annotations ----
+
+    // The Java text of the annotations the checker resolved for a declaration
+    fn annotations(declId: Int): List<String> {
+        let result = mutableListOf<String>()
+        for a in checker.annotationsOf[declId] ?? [] {
+            if a.values.isEmpty() {
+                result.add("@{canon(a.c.name)}")
+                continue
+            }
+            let values = a.values.map({ v ->
+                var type = ""
+                for e in a.c.elements {
+                    if e.name == v.name {
+                        type = e.type
+                    }
+                }
+                "{v.name} = {annotationValue(v.value, type)}"
+            })
+            result.add("@{canon(a.c.name)}({values.joinToString(", ")})")
+        }
+        return result
+    }
+
+    fn annotationValue(v: AnnValue, type: String): String = match v {
+        AnnInt(n) -> match type {
+            "long" -> longLiteral(n)
+            "short" -> "(short) {n}"
+            "byte" -> "(byte) {n}"
+            _ -> "{n}"
+        }
+        AnnFloat(d) -> if type == "float" { "(float) {doubleLiteral(d)}" } else { doubleLiteral(d) }
+        AnnBool(b) -> "{b}"
+        AnnChar(c) -> charLiteral(c)
+        AnnString(s) -> javaString(s)
+        AnnEnum(className, name) -> "{canon(className)}.{name}"
+        AnnList(items) -> {
+            let item = if type.endsWith("[]") { type.substring(0, type.length - 2) } else { type }
+            "\{" + items.map({ i -> annotationValue(i, item) }).joinToString(", ") + "\}"
+        }
+    }
+}
+
+data ClassField(owner: ClassInfo, prop: PropInfo)
+
+// The text of a Java file being written, with the .zyn line of each line
+class JavaText(let zynFile: String) {
+    let lines = mutableListOf<JLine>()
+
+    fn add(text: String, line: Int) {
+        lines.add(JLine(text, line))
+    }
+
+    fn addAll(more: List<JLine>) {
+        lines.addAll(more)
+    }
+}
+
+// ---- Files ----
+
+// Writes the Java of one .zyn file: its class, and a class for each Zyn class it declares
+class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
+    let className = jc.classes[file.key] ?? jc.classFor(file.key)
+    let shortName = simpleClassName(className)
+    let pkg = packageOf(className)
+    let checker = jc.checker
+    // The members of the file's class
+    let members = JavaText(file.name)
+    // Classes for fns used as values: fn → the class's name; and their code
+    let fnRefs = mutableMapOf<Int, String>()
+    let refs = JavaText(file.name)
+
+    fn javaPath(name: String): String = if pkg.isEmpty() { "{name}.java" } else { pkg.replace(".", "/") + "/{name}.java" }
+
+    fn header(text: JavaText) {
+        let line = "// Generated by Zyn {ZYN_VERSION}. Don't edit; change the .zyn file instead."
+        if pkg.isEmpty() {
+            text.add(line, 1)
+        } else {
+            text.add("package {pkg}; " + line, 1)
+        }
+    }
+
+    fn compile() {
+        let text = JavaText(file.name)
+        header(text)
+        text.add("public final class {shortName} \{", 1)
+        let shapesText = mutableListOf<JLine>()
+        let hasCode = file.key != PRELUDE_FILE
+        for stmt in file.statements {
+            match stmt {
+                FnDecl(f) -> function(f)
+                LetStmt(d) -> {
+                    let t = jc.valueJT(checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos), d.pos)
+                    members.add("    public static {javaTypeName(t)} {javaIdent(d.name)};", d.pos.line)
+                }
+                DataDecl(d) -> {
+                    shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name} = {newShape(d.name, d.name, d.fields, false)};", d.pos.line))
+                }
+                EnumDecl(d) -> {
+                    for v in d.variants {
+                        shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name}${v.name} = {newShape(d.name, v.name, v.fields ?? [], true)};", v.pos.line))
+                    }
+                }
+                ClassDecl(c) -> ClassGen(this, c).compile()
+                _ -> {}
+            }
+        }
+        if hasCode {
+            runFunctions()
+        }
+        if file.key == "" {
+            testFunctions()
+            members.add("    public static void main(java.lang.String[] args) \{", 1)
+            members.add("        zyn.runtime.Zyn.start({shortName}.class, args);", 1)
+            members.add("    \}", 1)
+        }
+        text.addAll(shapesText)
+        text.addAll(members.lines)
+        text.addAll(refs.lines)
+        text.add("\}", 1)
+        jc.files.add(JavaFile(javaPath(shortName), file.name, text.lines))
+    }
+
+    fn newShape(typeName: String, name: String, fields: List<Param>, isVariant: Bool): String {
+        let names = fields.map({ p -> javaString(p.name) }).joinToString(", ")
+        return "new zyn.runtime.RecordShape({javaString(typeName)}, {javaString(name)}, new java.lang.String[]\{{names}\}, {isVariant})"
+    }
+
+    fn newGen(name: String, topLevel: Bool, returnType: JT, cellNames: Map<String, Bool>, indent: String): JavaFnGen {
+        let g = JavaFnGen(jc, this, null, name, topLevel, returnType, cellNames, false, false)
+        g.indent = indent
+        return g
+    }
+
+    // A top-level fn or extension function: a static method
+    fn function(f: FnNode) {
+        let sig = jc.fnSig(f)
+        let ret = jc.returnJT(sig.ret, f.pos)
+        let name = jc.methodNames[f.id] ?? f.name
+        let gen = newGen(f.name, false, ret, capturedInside(f.body.statements), "        ")
+        gen.curLine = f.pos.line
+        let params = mutableListOf<String>()
+        let types = mutableListOf<Type>()
+        let receiver = sig.receiver
+        if receiver != null {
+            // In an extension function, `this` is the receiver
+            let rt = jc.valueJT(receiver, f.pos)
+            let local = jc.fresh("self")
+            params.add("{javaTypeName(rt)} {local}")
+            gen.thisVar = JVar(local, rt, false, null)
+            gen.thisType = receiver
+            types.add(receiver)
+        }
+        for i in 0..<f.params.size {
+            let t = jc.valueJT(sig.params[i].type, f.pos)
+            let local = jc.fresh(f.params[i].name)
+            params.add("{javaTypeName(t)} {local}")
+            gen.bind(f.params[i].name, JVar(local, t, false, null))
+            types.add(sig.params[i].type)
+        }
+        let typed = jc.typedBridgeParams(f, types, sig.ret)
+        if typed != null {
+            typedBridge(f, types, sig.ret, f.name, name, true, "{className}")
+        } else {
+            for a in jc.annotations(f.id) {
+                members.add("    {a}", f.pos.line)
+            }
+        }
+        members.add("    public static {javaTypeName(ret)} {name}({params.joinToString(", ")}) \{", f.pos.line)
+        gen.body(f)
+        members.addAll(gen.out)
+        members.add("    \}", f.pos.line)
+    }
+
+    // The twin of an annotated fn or method that has the Java classes in its signature: it calls the Zyn one
+    fn typedBridge(decl: FnNode, params: List<Type>, ret: Type, javaName: String, zynName: String, isStatic: Bool, target: String) {
+        for a in jc.annotations(decl.id) {
+            members.add("    {a}", decl.pos.line)
+        }
+        let names = mutableListOf<String>()
+        let typedParams = mutableListOf<String>()
+        for i in 0..<params.size {
+            names.add("(({javaTypeName(jc.valueJT(params[i], decl.pos))}) a{i})")
+            typedParams.add("{jc.typedName(params[i], decl.pos)} a{i}")
+        }
+        let retName = jc.typedName(ret, decl.pos)
+        let call = "{target}.{zynName}({names.joinToString(", ")})"
+        members.add("    public {if isStatic { "static " } else { "" }}{retName} {javaName}({typedParams.joinToString(", ")}) \{", decl.pos.line)
+        if retName == "void" {
+            members.add("        {call};", decl.pos.line)
+        } else if retName == javaTypeName(jc.returnJT(ret, decl.pos)) {
+            members.add("        return {call};", decl.pos.line)
+        } else {
+            members.add("        return ({retName}) {call};", decl.pos.line)
+        }
+        members.add("    \}", decl.pos.line)
+    }
+
+    // Calls each imported file's zyn$init(), in order (each runs once)
+    fn initImports(gen: JavaFnGen) {
+        for f in checker.importsOf[file.key] ?? [] {
+            gen.emit("{jc.classes[f] ?? jc.classFor(f)}.zyn$init();")
+        }
+    }
+
+    // zyn$init() runs the file's top-level code once: when the program starts, when another file imports this
+    // one, or when Java first uses one of its classes. The main file's zyn$run() then runs main()
+    fn runFunctions() {
+        members.add("    public static boolean zyn$started;", 1)
+        members.add("    public static void zyn$init() \{", 1)
+        members.add("        if (zyn$started) return;", 1)
+        members.add("        zyn$started = true;", 1)
+        let code = file.statements.filter({ s -> !(s is FnDecl) && !(s is TestDecl) && !(s is ClassDecl) && !(s is ImportStmt) })
+        let gen = newGen("zyn$init", true, TVoid, capturedInside(code), "        ")
+        gen.curLine = 1
+        initImports(gen)
+        gen.statements(code)
+        members.addAll(gen.out)
+        members.add("    \}", 1)
+        // For interfaces, which can't call zyn$init() when they load: they set a field with this
+        members.add("    public static boolean zyn$initialized() \{", 1)
+        members.add("        zyn$init();", 1)
+        members.add("        return true;", 1)
+        members.add("    \}", 1)
+        if file.key != "" {
+            return
+        }
+        members.add("    public static void zyn$run() \{", 1)
+        let run = newGen("zyn$run", true, TVoid, mutableMapOf<String, Bool>(), "        ")
+        run.curLine = 1
+        let problem = mainProblem(file.statements)
+        if problem != null {
+            run.curLine = problem.pos.line
+            run.emit("if (true) throw new zyn.runtime.ZynException({javaString(problem.message)});")
+        }
+        run.emit("zyn$init();")
+        let main = (jc.fileFns[""] ?? mutableMapOf<String, FnNode>())["main"]
+        if main != null {
+            // fn main() or fn main(args: List<String>)
+            let call = "{jc.methodNames[main.id] ?? "main"}({if main.params.size == 1 { "zyn.runtime.Zyn.argsList()" } else { "" }});"
+            run.emit(call)
+        }
+        members.addAll(run.out)
+        members.add("    \}", 1)
+    }
+
+    // For `zyn test`: zyn$testInit() runs the imports and the top-level let/vars (not the loose code, and not
+    // main), zyn$testNames() lists the tests, and test$0(), test$1(), ... run them
+    fn testFunctions() {
+        members.add("    public static void zyn$testInit() \{", 1)
+        // Tests skip the loose top-level code: mark the file as started, so its classes don't run it
+        members.add("        zyn$started = true;", 1)
+        let lets = file.statements.filter({ s -> s is LetStmt })
+        let gen = newGen("zyn$testInit", true, TVoid, capturedInside(lets), "        ")
+        gen.curLine = 1
+        initImports(gen)
+        gen.statements(lets)
+        members.addAll(gen.out)
+        members.add("    \}", 1)
+        let names = mutableListOf<String>()
+        for s in file.statements {
+            match s {
+                TestDecl(name, body, at, _) -> {
+                    members.add("    public static void test${names.size}() \{", at.line)
+                    let tg = newGen("test \"{name}\"", false, TVoid, capturedInside(body.statements), "        ")
+                    tg.curLine = at.line
+                    tg.statements(body.statements)
+                    members.addAll(tg.out)
+                    members.add("    \}", at.line)
+                    names.add(javaString(name))
+                }
+                _ -> {}
+            }
+        }
+        members.add("    public static java.lang.String[] zyn$testNames() \{", 1)
+        members.add("        return new java.lang.String[]\{{names.joinToString(", ")}\};", 1)
+        members.add("    \}", 1)
+    }
+
+    // A class whose objects call a top-level fn: for using the fn as a value, like map(::double)
+    fn fnRef(f: FnNode): String {
+        let existing = fnRefs[f.id]
+        if existing != null {
+            return existing
+        }
+        let sig = jc.fnSig(f)
+        let name = jc.fresh("Ref${f.name}")
+        let full = "{className}.{name}"
+        fnRefs[f.id] = full
+        let arity = sig.params.size
+        let at = f.pos.line
+        refs.add("    public static final class {name} extends zyn.runtime.Fn \{", at)
+        refs.add("        public {name}() \{", at)
+        refs.add("            super({javaString(f.name)});", at)
+        refs.add("        \}", at)
+        let args = mutableListOf<String>()
+        for i in 0..<arity {
+            let t = jc.valueJT(sig.params[i].type, f.pos)
+            let a = if arity <= 3 { "a{i}" } else { "args[{i}]" }
+            args.add(unboxText(a, t))
+        }
+        refs.add("        public java.lang.Object {callMethod(arity)}({callParams(arity, "a")}) \{", at)
+        let ret = jc.returnJT(sig.ret, f.pos)
+        let call = "{jc.fnOwners[f.id] ?? className}.{jc.methodNames[f.id] ?? f.name}({args.joinToString(", ")})"
+        if ret == TVoid {
+            refs.add("            {call};", at)
+            refs.add("            return zyn.runtime.Unit.INSTANCE;", at)
+        } else {
+            refs.add("            return {boxText(call, ret)};", at)
+        }
+        refs.add("        \}", at)
+        refs.add("    \}", at)
+        return full
+    }
+}
+
+// The name of Fn's call method for [arity] arguments, and its parameters
+fn callMethod(arity: Int): String = if arity <= 3 { "call{arity}" } else { "callN" }
+
+fn callParams(arity: Int, prefix: String): String {
+    if arity > 3 {
+        return "java.lang.Object[] args"
+    }
+    let ps = mutableListOf<String>()
+    for i in 0..<arity {
+        ps.add("java.lang.Object {prefix}{i}")
+    }
+    return ps.joinToString(", ")
+}
+
+// An Object's text unboxed to [t] (through Number, so an Int where a Float is wanted still works)
+fn unboxText(text: String, t: JT): String = match t {
+    TLong -> "((java.lang.Number) ({text})).longValue()"
+    TDouble -> "((java.lang.Number) ({text})).doubleValue()"
+    TBool -> "((java.lang.Boolean) ({text})).booleanValue()"
+    TChar -> "((java.lang.Character) ({text})).charValue()"
+    TStr -> "((java.lang.String) ({text}))"
+    _ -> text
+}
+
+// A [t] value's text as an Object
+fn boxText(text: String, t: JT): String = match t {
+    TLong -> "java.lang.Long.valueOf({text})"
+    TDouble -> "java.lang.Double.valueOf({text})"
+    TBool -> "java.lang.Boolean.valueOf({text})"
+    TChar -> "java.lang.Character.valueOf({text})"
+    TStr -> "((java.lang.Object) ({text}))"
+    _ -> text
+}
+
+// ---- Classes ----
+
+// Writes a Zyn class or interface as a Java class of its own
+class ClassGen(let fg: FileGen, let decl: ClassNode) {
+    let jc = fg.jc
+    let checker = fg.checker
+    let info = jc.classOfDecl(decl)
+    let javaName = jc.javaClassName(info)
+    let shortName = decl.name
+    let text = JavaText(fg.file.name)
+
+    fn superJavaName(t: Type): String {
+        let n = simpleName(t) ?? ""
+        if isJavaType(t) {
+            return canon(n)
+        }
+        let si = checker.classInfo(n)
+        if si == null {
+            return canon(n)
+        }
+        return jc.javaClassName(si)
+    }
+
+    fn compile() {
+        let at = decl.pos.line
+        fg.header(text)
+        for a in jc.annotations(decl.id) {
+            text.add(a, at)
+        }
+        let interfaces = info.interfaces.map({ t -> superJavaName(t) })
+        if decl.isInterface {
+            let ext = if interfaces.isEmpty() { "" } else { " extends " + interfaces.joinToString(", ") }
+            text.add("public interface {shortName}{ext} \{", at)
+        } else {
+            let s = info.superclass
+            let ext = if s == null { "" } else { " extends " + superJavaName(s) }
+            let impl = if interfaces.isEmpty() { "" } else { " implements " + interfaces.joinToString(", ") }
+            text.add("public {if decl.isOpen { "" } else { "final " }}class {shortName}{ext}{impl} \{", at)
+        }
+        if fg.file.key != PRELUDE_FILE {
+            // Using the class (from Java too) first sets up its file's top-level values
+            if decl.isInterface {
+                text.add("    boolean zyn$init = {fg.className}.zyn$initialized();", at)
+            } else {
+                text.add("    static \{ {fg.className}.zyn$init(); \}", at)
+            }
+        }
+        if !decl.isInterface {
+            for _, prop in info.properties {
+                let t = jc.valueJT(prop.type ?? tAny, decl.pos)
+                var line = at
+                for m in decl.members {
+                    match m {
+                        LetStmt(d) -> if d.name == prop.name {
+                            line = d.pos.line
+                            for a in jc.annotations(d.id) {
+                                text.add("    {a}", line)
+                            }
+                        }
+                        _ -> {}
+                    }
+                }
+                text.add("    public {javaTypeName(t)} {javaIdent(prop.name)};", line)
+            }
+            constructor()
+        }
+        for _, m in info.methods {
+            method(m)
+        }
+        if !decl.isInterface && !jc.hasToString(info) && !jc.extendsJava(info) {
+            toStringMethod()
+        }
+        text.add("\}", at)
+        let path = if packageOf(javaName).isEmpty() { "{shortName}.java" } else { packageOf(javaName).replace(".", "/") + "/{shortName}.java" }
+        jc.files.add(JavaFile(path, fg.file.name, text.lines))
+    }
+
+    fn newGen(name: String, returnType: JT, cellNames: Map<String, Bool>): JavaFnGen {
+        let g = JavaFnGen(jc, fg, null, name, false, returnType, cellNames, false, false)
+        g.indent = "        "
+        g.thisVar = JVar("this", TObj, false, null)
+        g.thisType = info.type()
+        g.thisClass = shortName
+        g.curLine = decl.pos.line
+        return g
+    }
+
+    // The constructor: the superclass's constructor, then the properties and init blocks in order. Java wants
+    // super(...) first, so when its arguments need statements, they're worked out in a static method first
+    fn constructor() {
+        let at = decl.pos.line
+        let sig = info.ctorSig ?? compileError("This class was never type-checked", decl.pos)
+        let code = mutableListOf<Stmt>()
+        for member in decl.members {
+            match member {
+                LetStmt(d) -> code.add(ExprStmt(d.value, d.pos, 0))
+                InitBlock(body, _, _) -> code.addAll(body.statements)
+                _ -> {}
+            }
+        }
+        let gen = newGen("<init>", TVoid, capturedInside(code))
+        let params = mutableListOf<String>()
+        let names = mutableListOf<String>()
+        let types = mutableListOf<JT>()
+        for i in 0..<decl.params.size {
+            let t = jc.valueJT(sig.params[i].type, decl.pos)
+            let local = jc.fresh(decl.params[i].param.name)
+            params.add("{javaTypeName(t)} {local}")
+            names.add(local)
+            types.add(t)
+            gen.bind(decl.params[i].param.name, JVar(local, t, false, null))
+        }
+        // The superclass's constructor
+        var superRef: SuperRef? = null
+        for s in decl.supers {
+            if superRef == null && s.args != null {
+                superRef = s
+            }
+        }
+        let ref = superRef
+        var superCall = "super();"
+        if ref != null {
+            let superArgs = mutableListOf<JCode>()
+            let javaSuper = checker.javaSuperCtors[decl.id]
+            var javaRaws: List<String>? = null
+            if javaSuper != null {
+                javaRaws = targetParams(javaSuper.target).map({ p -> p.raw })
+                superArgs.addAll(gen.javaArgs(targetParams(javaSuper.target), targetVarargs(javaSuper.target), ref.args ?? []))
+            } else {
+                let sup = jc.superInfo(info)
+                if sup != null {
+                    let supSig = sup.ctorSig ?? compileError("This class was never type-checked", sup.decl.pos)
+                    let types2 = supSig.params.map({ p -> jc.valueJT(p.type, decl.pos) })
+                    superArgs.addAll(gen.callValues([], supSig.params.map({ p -> p.name }), ref.args ?? [], ref.named, sup.decl.params.map({ cp -> cp.param.default }), types2, ref.pos))
+                }
+            }
+            if gen.out.isEmpty() {
+                superCall = "super({superArgs.map({ c -> c.text }).joinToString(", ")});"
+            } else {
+                // super(...) with statements: Dog(a, b) { this(Dog.zyn$super1(a, b), a, b); }, and a private
+                // constructor that takes them
+                let helper = jc.fresh("zyn$super")
+                text.add("    private static java.lang.Object[] {helper}({params.joinToString(", ")}) \{", at)
+                text.addAll(gen.out)
+                text.add("        return new java.lang.Object[]\{{superArgs.map({ c -> boxText(c.text, c.type) }).joinToString(", ")}\};", at)
+                text.add("    \}", at)
+                gen.out.clear()
+                text.add("    public {shortName}({params.joinToString(", ")}) \{", at)
+                text.add("        this({([helper + "(" + names.joinToString(", ") + ")"] + names).joinToString(", ")});", at)
+                text.add("    \}", at)
+                params.insert(0, "java.lang.Object[] zyn$s")
+                let unboxed = mutableListOf<String>()
+                for i in 0..<superArgs.size {
+                    let raws = javaRaws
+                    unboxed.add(if raws != null { javaUnbox("zyn$s[{i}]", raws[i]) } else { unboxText("zyn$s[{i}]", superArgs[i].type) })
+                }
+                superCall = "super({unboxed.joinToString(", ")});"
+                text.add("    private {shortName}({params.joinToString(", ")}) \{", at)
+                emitConstructorBody(gen, superCall, sig)
+                return
+            }
+        }
+        text.add("    public {shortName}({params.joinToString(", ")}) \{", at)
+        emitConstructorBody(gen, superCall, sig)
+    }
+
+    fn emitConstructorBody(gen: JavaFnGen, superCall: String, sig: Sig) {
+        let at = decl.pos.line
+        text.add("        {superCall}", at)
+        for i in 0..<decl.params.size {
+            let cp = decl.params[i]
+            if cp.property {
+                let prop = info.properties[cp.param.name] ?? compileError("No property '{cp.param.name}'", decl.pos)
+                let t = jc.valueJT(prop.type ?? tAny, decl.pos)
+                let v = gen.lookupVar(cp.param.name) ?? compileError("Unknown variable '{cp.param.name}'", decl.pos)
+                gen.emit("this.{javaIdent(cp.param.name)} = {gen.coerce(gen.readVar(v), t).text};")
+            }
+        }
+        for member in decl.members {
+            match member {
+                LetStmt(d) -> {
+                    gen.curLine = d.pos.line
+                    let prop = info.properties[d.name] ?? compileError("No property '{d.name}'", d.pos)
+                    let t = jc.valueJT(prop.type ?? tAny, d.pos)
+                    let v = gen.coerce(gen.expr(d.value), t)
+                    gen.emit("this.{javaIdent(d.name)} = {v.text};")
+                }
+                InitBlock(body, at2, _) -> {
+                    gen.curLine = at2.line
+                    gen.block(body)
+                }
+                _ -> {}
+            }
+        }
+        text.addAll(gen.out)
+        text.add("    \}", at)
+    }
+
+    // A method. Its parameters have the root method's types, and are converted to this one's
+    fn method(m: MethodInfo) {
+        let d = m.decl()
+        let at = d.pos.line
+        let rootParams = jc.methodParams(m)
+        let ret = jc.methodReturn(m)
+        let name = jc.methodName(m)
+        let sig = checker.methodSigOf(m)
+        let jm = checker.javaOverrides[d.id]
+        var bridged = false
+        if jm != null && jc.javaDescriptorDiffers(m, jm) {
+            javaOverrideBridge(m, jm, name, rootParams, ret)
+            bridged = true
+        }
+        let typed = if jm == null { jc.typedBridgeParams(d, sig.params.map({ p -> p.type }), sig.ret) } else { null }
+        if typed != null && !d.isAbstract {
+            typedBridge(d, sig.params.map({ p -> p.type }), sig.ret, d.name, name)
+            bridged = true
+        }
+        if !bridged {
+            for a in jc.annotations(d.id) {
+                text.add("    {a}", at)
+            }
+        }
+        let incoming = mutableListOf<String>()
+        let params = mutableListOf<String>()
+        for i in 0..<rootParams.size {
+            let p = jc.fresh("p")
+            incoming.add(p)
+            params.add("{javaTypeName(rootParams[i])} {p}")
+        }
+        let signature = "{javaTypeName(ret)} {name}({params.joinToString(", ")})"
+        if d.isAbstract {
+            text.add("    {if decl.isInterface { "" } else { "public abstract " }}{signature};", at)
+            return
+        }
+        text.add("    {if decl.isInterface { "default " } else { "public " }}{signature} \{", at)
+        let gen = newGen(d.name, ret, capturedInside(d.body.statements))
+        gen.curLine = at
+        for i in 0..<d.params.size {
+            let t = jc.valueJT(sig.params[i].type, d.pos)
+            let local = jc.fresh(d.params[i].name)
+            gen.emit("{javaTypeName(t)} {local} = {gen.coerce(plainCode(incoming[i], rootParams[i]), t).text};")
+            gen.bind(d.params[i].name, JVar(local, t, false, null))
+        }
+        gen.body(d)
+        text.addAll(gen.out)
+        text.add("    \}", at)
+    }
+
+    // A method overriding a Java method whose signature differs from Zyn's (int instead of long, ...): a method
+    // with Java's signature converts the arguments, calls the Zyn one and converts the result
+    fn javaOverrideBridge(m: MethodInfo, jm: JMethod, zynName: String, zynParams: List<JT>, zynRet: JT) {
+        let d = m.decl()
+        let at = d.pos.line
+        for a in jc.annotations(d.id) {
+            text.add("    {a}", at)
+        }
+        let params = mutableListOf<String>()
+        let args = mutableListOf<String>()
+        for i in 0..<jm.params.size {
+            let raw = jm.params[i].raw
+            params.add("{canon(raw)} a{i}")
+            let gen = newGen(d.name, zynRet, mutableMapOf<String, Bool>())
+            args.add(gen.coerce(gen.fromJava("a{i}", raw, true, ""), zynParams[i]).text)
+        }
+        let rawRet = canon(jm.rawReturns)
+        text.add("    public {rawRet} {javaIdent(jm.name)}({params.joinToString(", ")}) \{", at)
+        let call = "this.{zynName}({args.joinToString(", ")})"
+        if rawRet == "void" {
+            text.add("        {call};", at)
+        } else if zynRet == TVoid {
+            text.add("        {call};", at)
+            text.add("        return {zeroOfJava(rawRet)};", at)
+        } else {
+            let gen = newGen(d.name, zynRet, mutableMapOf<String, Bool>())
+            text.add("        return {gen.toJava(callCode(call, zynRet), jm.rawReturns)};", at)
+        }
+        text.add("    \}", at)
+    }
+
+    fn typedBridge(d: FnNode, params: List<Type>, ret: Type, javaName: String, zynName: String) {
+        let at = d.pos.line
+        for a in jc.annotations(d.id) {
+            text.add("    {a}", at)
+        }
+        let names = mutableListOf<String>()
+        let typedParams = mutableListOf<String>()
+        for i in 0..<params.size {
+            names.add("(({javaTypeName(jc.valueJT(params[i], d.pos))}) a{i})")
+            typedParams.add("{jc.typedName(params[i], d.pos)} a{i}")
+        }
+        let retName = jc.typedName(ret, d.pos)
+        let call = "this.{zynName}({names.joinToString(", ")})"
+        let prefix = if decl.isInterface { "default" } else { "public" }
+        text.add("    {prefix} {retName} {javaIdent(javaName)}({typedParams.joinToString(", ")}) \{", at)
+        if retName == "void" {
+            text.add("        {call};", at)
+        } else if retName == javaTypeName(jc.returnJT(ret, d.pos)) {
+            text.add("        return {call};", at)
+        } else {
+            text.add("        return ({retName}) {call};", at)
+        }
+        text.add("    \}", at)
+    }
+
+    // Dog(name=Rex, energy=10), like the interpreter, for classes without a toString() of their own
+    fn toStringMethod() {
+        let at = decl.pos.line
+        let parts = mutableListOf<String>()
+        let fields = jc.allFields(info)
+        for i in 0..<fields.size {
+            let f = fields[i]
+            let t = jc.valueJT(f.prop.type ?? tAny, decl.pos)
+            let read = "(({jc.javaClassName(f.owner)}) this).{javaIdent(f.prop.name)}"
+            parts.add(javaString((if i > 0 { ", " } else { "" }) + f.prop.name + "="))
+            parts.add("zyn.runtime.Zyn.str({if t == TStr { "(java.lang.Object) " } else { "" }}{read})")
+        }
+        parts.add(javaString(")"))
+        text.add("    public java.lang.String toString() \{", at)
+        text.add("        return {javaString(info.name + "(")} + {parts.joinToString(" + ")};", at)
+        text.add("    \}", at)
+    }
+}
+
+// What a Java method of result type [raw] returns when Zyn's gave nothing
+fn zeroOfJava(raw: String): String = match raw {
+    "boolean" -> "false"
+    "char" -> "(char) 0"
+    "byte" -> "(byte) 0"
+    "short" -> "(short) 0"
+    "int" -> "0"
+    "long" -> "0L"
+    "float" -> "0f"
+    "double" -> "0.0"
+    _ -> "null"
+}
+
+// ---- Function bodies ----
+
+// Writes the Java statements of one body: a fn, the top-level code, a method, a constructor or a lambda. [parent]
+// is the body a lambda is in: its variables are the lambda's too. [cellNames] are names inner lambdas use: `var`s
+// with these names live in cells. [boxedReturn]: a lambda returns an Object ([unitReturn]: it's Unit)
+class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, let fnName: String, let topLevel: Bool, let returnType: JT, let cellNames: Map<String, Bool>, let boxedReturn: Bool, let unitReturn: Bool) {
+    let out = mutableListOf<JLine>()
+    var indent = "        "
+    // The .zyn line of what's being written
+    var curLine = 0
+    let scopes = mutableListOf<MutableMap<String, JVar>>()
+    let loops = mutableListOf<JLoop>()
+    // `this`: the object in a method or constructor (in [thisClass]), the receiver in an extension function
+    var thisVar: JVar? = null
+    var thisType: Type? = null
+    var thisClass = ""
+
+    init {
+        scopes.add(mutableMapOf<String, JVar>())
+    }
+
+    fn checker(): Checker = jc.checker
+
+    fn fresh(prefix: String): String = jc.fresh(prefix)
+
+    fn emit(text: String) {
+        out.add(JLine(indent + text, curLine))
+    }
+
+    fn typeOf(e: Expr): Type = jc.checker.exprTypes[e.id()] ?? compileError("This expression was never type-checked", e.pos())
+
+    fn isNothing(e: Expr): Bool = norm(typeOf(e)) == tNothing
+
+    fn valueJT(t: Type, at: Pos): JT = jc.valueJT(t, at)
+
+    fn returnJT(t: Type, at: Pos): JT = jc.returnJT(t, at)
+
+    // What an expression's value is in Java: TVoid for Unit and Nothing
+    fn wanted(e: Expr): JT = returnJT(typeOf(e), e.pos())
+
+    fn thisCode(at: Pos): JCode {
+        let v = thisVar ?? compileError("'this' isn't available here", at)
+        return JCode(v.code, v.type, true, false)
+    }
+
+    // A body that's a lambda inside this one: the same variables, and `this`
+    fn nested(name: String, cells: Map<String, Bool>, unit: Bool): JavaFnGen {
+        let g = JavaFnGen(jc, fg, this, name, false, TObj, cells, true, unit)
+        g.indent = indent + "        "
+        g.curLine = curLine
+        let tv = thisVar
+        if tv != null {
+            // In a class's method, `this` in the lambda is Dog.this
+            let code = if tv.code == "this" { "{thisClass}.this" } else { tv.code }
+            g.thisVar = JVar(code, tv.type, false, null)
+        }
+        g.thisType = thisType
+        g.thisClass = thisClass
+        return g
+    }
+
+    // ---- Variables ----
+
+    fn bind(name: String, v: JVar) {
+        scopes[scopes.size - 1][name] = v
+    }
+
+    fn lookupVar(name: String): JVar? {
+        var i = scopes.size - 1
+        while i >= 0 {
+            let v = scopes[i][name]
+            if v != null {
+                return v
+            }
+            i -= 1
+        }
+        return parent?.lookupVar(name)
+    }
+
+    fn pushScope() {
+        scopes.add(mutableMapOf<String, JVar>())
+    }
+
+    fn popScope() {
+        scopes.removeAt(scopes.size - 1)
+    }
+
+    fn readVar(v: JVar): JCode = if v.cell { coerce(plainCode("{v.code}.value", TObj), v.type) } else { plainCode(v.code, v.type) }
+
+    // Declares a variable with a value. A `var` that lambdas capture goes into a cell
+    fn declareWithValue(name: String, type: JT, value: JCode, mutable: Bool) {
+        if mutable && cellNames.containsKey(name) {
+            let cell = fresh(name)
+            emit("zyn.runtime.Ref {cell} = new zyn.runtime.Ref({coerce(value, TObj).text});")
+            bind(name, JVar(cell, type, true, null))
+        } else {
+            let local = fresh(name)
+            emit("{javaTypeName(type)} {local} = {value.text};")
+            bind(name, JVar(local, type, false, null))
+        }
+    }
+
+    // A temporary holding a value
+    fn temp(c: JCode): JCode {
+        if c.simple || c.type == TVoid {
+            return c
+        }
+        let t = fresh("t")
+        emit("{javaTypeName(c.type)} {t} = {c.text};")
+        return simpleCode(t, c.type)
+    }
+
+    // ---- Converting ----
+
+    // A value converted to the Java type [to], boxing and unboxing as needed. Converting to TVoid runs it as a
+    // statement
+    fn coerce(c: JCode, to: JT): JCode {
+        let from = c.type
+        if from == to {
+            return c
+        }
+        if to == TVoid {
+            discard(c)
+            return voidCode
+        }
+        if from == TVoid {
+            // After something that never finishes (panic, ...) the value is never used, but Java wants one
+            return if to == TObj { unitCode } else { simpleCode(zeroOf(to), to) }
+        }
+        if from == TLong && to == TDouble {
+            return plainCode("((double) ({c.text}))", TDouble)
+        }
+        if to == TObj {
+            return JCode(boxText(c.text, from), TObj, false, from != TStr)
+        }
+        if from == TObj {
+            return JCode(unboxText(c.text, to), to, false, to != TStr)
+        }
+        compileError("Can't convert {from} to {to} here", Pos(curLine, 0, fg.file.name))
+    }
+
+    // Runs a value as a statement, for its effects
+    fn discard(c: JCode) {
+        if c.type == TVoid || c.simple {
+            return
+        }
+        if c.call {
+            emit("{c.text};")
+        } else {
+            emit("{javaTypeName(c.type)} {fresh("d")} = {c.text};")
+        }
+    }
+
+    // A method call: run now when it gives nothing (void), else a value
+    fn result(text: String, t: JT): JCode {
+        if t == TVoid {
+            emit("{text};")
+            return voidCode
+        }
+        return callCode(text, t)
+    }
+
+    // ---- Order ----
+
+    // Works out [count] values left to right with [each]. When a later one needs statements, the earlier ones go
+    // into temporaries before those, so they still run first
+    fn inOrder(count: Int, each: (Int) -> JCode): List<JCode> {
+        let codes = mutableListOf<JCode>()
+        let ends = mutableListOf<Int>()
+        for i in 0..<count {
+            codes.add(each(i))
+            ends.add(out.size)
+        }
+        let total = out.size
+        var i = count - 2
+        while i >= 0 {
+            let c = codes[i]
+            if ends[i] < total && !c.simple && c.type != TVoid {
+                let t = fresh("t")
+                out.insert(ends[i], JLine("{indent}{javaTypeName(c.type)} {t} = {c.text};", curLine))
+                codes[i] = simpleCode(t, c.type)
+            }
+            i -= 1
+        }
+        return codes
+    }
+
+    // The lines written since [mark], taken out (to put them inside an if)
+    fn takeLines(mark: Int): List<JLine> {
+        let taken = mutableListOf<JLine>()
+        while out.size > mark {
+            taken.insert(0, out.removeAt(out.size - 1))
+        }
+        return taken
+    }
+
+    fn putLines(lines: List<JLine>, extra: String) {
+        for l in lines {
+            out.add(JLine(extra + l.text, l.line))
+        }
+    }
+
+    // [whenNotNull] with the value of [receiver] when it isn't null, else null: obj?.name, xs?.size(). What
+    // [whenNotNull] writes only runs when it isn't
+    fn nullSafe(receiver: JCode, whenNotNull: (JCode) -> JCode): JCode {
+        let r = fresh("r")
+        let t = fresh("t")
+        emit("java.lang.Object {t} = {coerce(receiver, TObj).text};")
+        emit("java.lang.Object {r} = null;")
+        let mark = out.size
+        let value = whenNotNull(simpleCode(t, TObj))
+        let boxed = if value.type == TVoid { unitCode } else { coerce(value, TObj) }
+        let lines = takeLines(mark)
+        emit("if ({t} != null) \{")
+        putLines(lines, "    ")
+        emit("    {r} = {boxed.text};")
+        emit("\}")
+        return simpleCode(r, TObj)
+    }
+
+    // ---- Statements ----
+
+    // A fn's or method's body
+    fn body(f: FnNode) {
+        if f.expressionBody {
+            let e = singleExpr(f.body)
+            curLine = e.pos().line
+            returnValue(expr(e), e)
+        } else {
+            statements(f.body.statements)
+        }
+        if returnType != TVoid {
+            // The type checker makes sure this can't be reached; Java still wants something here
+            emit("throw new zyn.runtime.ZynException({javaString("'{f.name}' reached its end without returning a value")});")
+        }
+    }
+
+    fn singleExpr(b: Block): Expr = match b.statements[0] {
+        ExprStmt(e, _, _) -> e
+        _ -> compileError("An expression body must be one expression", b.pos)
+    }
+
+    fn statements(list: List<Stmt>) {
+        // Nested fns can be called before their line, and can call each other: make all their cells first
+        let nestedFns = mutableListOf<FnNode>()
+        for s in list {
+            match s {
+                FnDecl(f) -> nestedFns.add(f)
+                _ -> {}
+            }
+        }
+        for f in nestedFns {
+            let cell = fresh(f.name)
+            emit("zyn.runtime.Ref {cell} = new zyn.runtime.Ref(null);")
+            bind(f.name, JVar(cell, TObj, true, f))
+        }
+        for f in nestedFns {
+            curLine = f.pos.line
+            let v = lookupVar(f.name) ?? compileError("'{f.name}' was never declared", f.pos)
+            let c = closure(f.name, f.params.map({ p -> p.name }), jc.functionTypeOf(f), f.body, f)
+            emit("{v.code}.value = {c.text};")
+        }
+        for s in list {
+            if !(s is FnDecl) {
+                statement(s)
+            }
+        }
+    }
+
+    fn block(b: Block) {
+        emit("\{")
+        let saved = indent
+        indent = indent + "    "
+        pushScope()
+        statements(b.statements)
+        popScope()
+        indent = saved
+        emit("\}")
+    }
+
+    fn statement(s: Stmt) {
+        curLine = s.pos().line
+        match s {
+            ExprStmt(e, _, _) -> discard(expr(e))
+            LetStmt(d) -> {
+                let type = valueJT(jc.checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos), d.pos)
+                let value = coerce(expr(d.value), type)
+                if topLevel && scopes.size == 1 {
+                    emit("{fg.className}.{javaIdent(d.name)} = {value.text};")
+                } else {
+                    // Declared after the value, so `let x = x + 1` uses the outer x
+                    declareWithValue(d.name, type, value, d.mutable)
+                }
+            }
+            AssignStmt(target, op, value, at, id) -> assign(target, op, value, at, id)
+            ReturnStmt(value, _, _) -> {
+                if value == null {
+                    emit(if boxedReturn { "if (true) return zyn.runtime.Unit.INSTANCE;" } else { "if (true) return;" })
+                } else {
+                    returnValue(expr(value), value)
+                }
+            }
+            WhileStmt(condition, body, _, _) -> {
+                let loop = JLoop(fresh("loop"), fresh("next"))
+                emit("{loop.breakLabel}: while (true) \{")
+                let saved = indent
+                indent = indent + "    "
+                let c = coerce(expr(condition), TBool)
+                emit("if (!({c.text})) break {loop.breakLabel};")
+                loopBody(loop, body)
+                indent = saved
+                emit("\}")
+            }
+            ForStmt(names, iterable, body, at, _) -> forLoop(names, iterable, body, at)
+            BreakStmt(_, _) -> emit("if (true) break {loops[loops.size - 1].breakLabel};")
+            ContinueStmt(_, _) -> emit("if (true) break {loops[loops.size - 1].continueLabel};")
+            FnDecl(_) -> {} // done by statements()
+            TestDecl(_, _, _, _) -> {}
+            DataDecl(_) -> {} // types are set up when the class loads
+            EnumDecl(_) -> {}
+            ClassDecl(_) -> {}
+            ImportStmt(_, _, _, _, _, _) -> {}
+            _ -> jvmNotYet("this statement", s.pos())
+        }
+    }
+
+    // A loop's body, in a block that `continue` breaks out of
+    fn loopBody(loop: JLoop, body: Block) {
+        emit("{loop.continueLabel}: \{")
+        let saved = indent
+        indent = indent + "    "
+        loops.add(loop)
+        pushScope()
+        statements(body.statements)
+        popScope()
+        loops.removeAt(loops.size - 1)
+        indent = saved
+        emit("\}")
+    }
+
+    fn returnValue(c: JCode, value: Expr) {
+        if isNothing(value) {
+            discard(c)
+            return
+        }
+        if boxedReturn {
+            if unitReturn {
+                discard(c)
+                emit("if (true) return zyn.runtime.Unit.INSTANCE;")
+            } else {
+                emit("if (true) return {coerce(c, TObj).text};")
+            }
+            return
+        }
+        if returnType == TVoid {
+            discard(c)
+            emit("if (true) return;")
+            return
+        }
+        emit("if (true) return {coerce(c, returnType).text};")
+    }
+
+    // A block whose last expression is its value: that goes into [resultVar] (when there is one)
+    fn blockInto(b: Block, type: JT, resultVar: String?) {
+        pushScope()
+        let stmts = b.statements
+        let count = stmts.size
+        var lastExpr: Expr? = null
+        if count > 0 {
+            match stmts[count - 1] {
+                ExprStmt(x, _, _) -> lastExpr = x
+                _ -> {}
+            }
+        }
+        let le = lastExpr
+        if type == TVoid || le == null || resultVar == null {
+            statements(stmts)
+        } else {
+            statements(stmts.take(count - 1))
+            curLine = le.pos().line
+            let c = expr(le)
+            if isNothing(le) {
+                discard(c)
+            } else {
+                emit("{resultVar} = {coerce(c, type).text};")
+            }
+        }
+        popScope()
+    }
+
+    fn assignIndex(op: Token, value: Expr, obj: Expr, index: Expr) {
+        let objType = norm(typeOf(obj))
+        let isMap = isMapName(simpleName(objType) ?? "")
+        let elemType = valueJT(elementType(objType), obj.pos())
+        let parts = inOrder(2, { i -> if i == 0 { coerce(expr(obj), TObj) } else if isMap { coerce(expr(index), TObj) } else { coerce(expr(index), TLong) } })
+        if op.type == EQ {
+            let both = inOrder(1, { i -> coerce(expr(value), TObj) })
+            // The object and key were worked out first: they're temporaries if the value needed statements
+            store(isMap, parts[0], parts[1], both[0])
+            return
+        }
+        // items[i] += x: the current value first
+        let o = temp(parts[0])
+        let k = temp(parts[1])
+        let current = if isMap { callCode("zyn.runtime.Zyn.mapGetExisting({o.text}, {k.text})", TObj) } else { callCode("zyn.runtime.Zyn.listGet({o.text}, {k.text})", TObj) }
+        let vs = inOrder(2, { i -> if i == 0 { coerce(current, elemType) } else { expr(value) } })
+        let result = arithmetic(opOf(op.type), vs[0], vs[1], elemType)
+        store(isMap, o, k, coerce(result, TObj))
+    }
+
+    fn store(isMap: Bool, o: JCode, k: JCode, v: JCode) {
+        if isMap {
+            emit("zyn.runtime.Zyn.mapPut({o.text}, {k.text}, {v.text});")
+        } else {
+            emit("zyn.runtime.Zyn.listSet({o.text}, {k.text}, {v.text});")
+        }
+    }
+
+    // obj.prop = value, obj.prop += value, or a bare prop inside a method
+    fn assignProperty(op: Token, value: Expr, objType: Type, name: String, obj: () -> JCode, at: Pos) {
+        let t = norm(nonNull(objType))
+        let owner = jc.checker.propertyOwner(t, name) ?? compileError("No property '{name}'", at)
+        let prop = owner.properties[name] ?? compileError("No property '{name}'", at)
+        let ft = valueJT(prop.type ?? tAny, at)
+        if op.type == EQ {
+            let parts = inOrder(2, { i -> if i == 0 { coerce(obj(), TObj) } else { coerce(expr(value), ft) } })
+            emit("(({jc.javaClassName(owner)}) ({parts[0].text})).{javaIdent(name)} = {parts[1].text};")
+            return
+        }
+        let o = temp(coerce(obj(), TObj))
+        let read = "(({jc.javaClassName(owner)}) ({o.text})).{javaIdent(name)}"
+        let vs = inOrder(2, { i -> if i == 0 { plainCode(read, ft) } else { expr(value) } })
+        var left = vs[0]
+        if ft == TLong && valueJT(typeOf(value), at) == TDouble {
+            left = coerce(left, TDouble)
+        }
+        let result = arithmetic(opOf(op.type), left, vs[1], ft)
+        emit("{read} = {coerce(result, ft).text};")
+    }
+
+    fn assign(target: Expr, op: Token, value: Expr, at: Pos, assignId: Int) {
+        match target {
+            Index(obj, index, _, _) -> return assignIndex(op, value, obj, index)
+            _ -> {}
+        }
+        let f = jc.checker.javaFields[assignId]
+        if f != null {
+            return javaFieldSet(target, op, value, f, assignId, at)
+        }
+        let setter = jc.checker.javaSetters[assignId]
+        if setter != null {
+            return javaSetterCall(target, op, value, setter, assignId, at)
+        }
+        let implicit = jc.checker.implicitThis[assignId]
+        if implicit != null {
+            let name = match target {
+                Variable(n, _, _) -> n
+                _ -> ""
+            }
+            return assignProperty(op, value, implicit, name, { thisCode(at) }, at)
+        }
+        match target {
+            Get(obj, name, _, _, _) -> return assignProperty(op, value, typeOf(obj), name, { expr(obj) }, at)
+            _ -> {}
+        }
+        let targetName = match target {
+            Variable(n, _, _) -> n
+            _ -> jvmNotYet("this assignment", at)
+        }
+        var place = ""
+        var type = TObj
+        var cell = false
+        var topDecl: LetDecl? = null
+        match jc.checker.topRefs[assignId] {
+            TopLet(d) -> topDecl = d
+            _ -> {}
+        }
+        let td = topDecl
+        if td != null {
+            place = "{jc.letOwners[td.id] ?? fg.className}.{javaIdent(td.name)}"
+            type = valueJT(jc.checker.letTypes[td.id] ?? tAny, td.pos)
+        } else {
+            let v = lookupVar(targetName) ?? compileError("Unknown variable '{targetName}'", at)
+            place = if v.cell { "{v.code}.value" } else { v.code }
+            type = v.type
+            cell = v.cell
+        }
+        var newValue = voidCode
+        if op.type == EQ {
+            newValue = coerce(expr(value), type)
+        } else {
+            let current = if cell { coerce(plainCode(place, TObj), type) } else { plainCode(place, type) }
+            let vs = inOrder(2, { i -> if i == 0 { current } else { expr(value) } })
+            newValue = arithmetic(opOf(op.type), vs[0], vs[1], type)
+        }
+        emit("{place} = {coerce(newValue, if cell { TObj } else { type }).text};")
+    }
+
+    // for x in list / string / range, for i, x in list, for key, value in map
+    fn iteratorLoop(names: List<String>, iterable: Expr, body: Block, at: Pos) {
+        let iterType = norm(typeOf(iterable))
+        let isMap = isMapName(simpleName(iterType) ?? "")
+        let types = loopTypes(iterType, names.size).map({ t -> valueJT(t, at) })
+        let it = fresh("it")
+        emit("java.util.Iterator {it} = zyn.runtime.Zyn.iterator({coerce(expr(iterable), TObj).text});")
+        let withIndex = names.size == 2 && !isMap
+        let index = fresh("n")
+        if withIndex {
+            emit("long {index} = 0L;")
+        }
+        let loop = JLoop(fresh("loop"), fresh("next"))
+        emit("{loop.breakLabel}: while ({it}.hasNext()) \{")
+        let saved = indent
+        indent = indent + "    "
+        pushScope()
+        if isMap {
+            let entry = fresh("e")
+            emit("java.util.Map.Entry {entry} = (java.util.Map.Entry) {it}.next();")
+            let k = fresh(names[0])
+            emit("{javaTypeName(types[0])} {k} = {unboxText("{entry}.getKey()", types[0])};")
+            bind(names[0], JVar(k, types[0], false, null))
+            let v = fresh(names[1])
+            emit("{javaTypeName(types[1])} {v} = {unboxText("{entry}.getValue()", types[1])};")
+            bind(names[1], JVar(v, types[1], false, null))
+        } else {
+            let itemType = types[types.size - 1]
+            let item = fresh(names[names.size - 1])
+            emit("{javaTypeName(itemType)} {item} = {unboxText("{it}.next()", itemType)};")
+            if withIndex {
+                let i = fresh(names[0])
+                emit("long {i} = {index};")
+                bind(names[0], JVar(i, TLong, false, null))
+            }
+            bind(names[names.size - 1], JVar(item, itemType, false, null))
+        }
+        loopBody(loop, body)
+        if withIndex {
+            emit("{index}++;")
+        }
+        popScope()
+        indent = saved
+        emit("\}")
+    }
+
+    // for i in a..b / a..<b is a plain counting loop; anything else uses an iterator
+    fn forLoop(names: List<String>, iterable: Expr, body: Block, at: Pos) {
+        match iterable {
+            RangeExpr(start, end, inclusive, _, _) -> {
+                if names.size == 1 {
+                    let counter = fresh("i")
+                    let endName = fresh("end")
+                    let bounds = inOrder(2, { i -> if i == 0 { coerce(expr(start), TLong) } else { coerce(expr(end), TLong) } })
+                    emit("long {counter} = {bounds[0].text};")
+                    let endValue = if inclusive { bounds[1].text } else { "zyn.runtime.Zyn.sub({bounds[1].text}, 1L)" }
+                    emit("long {endName} = {endValue};")
+                    let loop = JLoop(fresh("loop"), fresh("next"))
+                    emit("if ({counter} <= {endName}) {loop.breakLabel}: while (true) \{")
+                    let saved = indent
+                    indent = indent + "    "
+                    pushScope()
+                    let v = fresh(names[0])
+                    emit("long {v} = {counter};")
+                    bind(names[0], JVar(v, TLong, false, null))
+                    loopBody(loop, body)
+                    popScope()
+                    // Stop at the end without adding 1, so a range ending at the largest Int doesn't overflow
+                    emit("if ({counter} >= {endName}) break;")
+                    emit("{counter}++;")
+                    indent = saved
+                    emit("\}")
+                    return
+                }
+            }
+            _ -> {}
+        }
+        iteratorLoop(names, iterable, body, at)
+    }
+
+    // ---- Expressions ----
+
+    // The value of [e], with the Java type of its Zyn type (unboxed after smart casts, for example)
+    fn expr(e: Expr): JCode = coerce(exprRaw(e, true), wanted(e))
+
+    // [e]'s value as it comes. [sam]: a function value where Java wants an interface becomes one
+    fn exprRaw(e: Expr, sam: Bool): JCode {
+        let ch = jc.checker
+        let id = e.id()
+        let v = ch.variantRefs[id]
+        if v != null {
+            return newRecord(variantKey(v), [], e.pos())
+        }
+        if sam {
+            let iface = ch.samConversions[id]
+            if iface != null {
+                return samValue(e, iface)
+            }
+        }
+        let f = ch.javaFields[id]
+        if f != null {
+            return javaFieldGet(e, f)
+        }
+        let getter = ch.javaGetters[id]
+        if getter != null {
+            return javaGetterCall(e, getter)
+        }
+        match e {
+            Variable(name, at, varId) -> {
+                let t = ch.implicitThis[varId]
+                if t != null {
+                    return property(thisCode(at), t, name, at)
+                }
+            }
+            ThisExpr(at, _) -> return thisCode(at)
+            _ -> {}
+        }
+        return exprRaw2(e)
+    }
+
+    fn exprRaw2(e: Expr): JCode {
+        match e {
+            IntLit(value, _, _) -> return simpleCode(longLiteral(value), TLong)
+            FloatLit(value, _, _) -> return simpleCode(doubleLiteral(value), TDouble)
+            BoolLit(value, _, _) -> return simpleCode(if value { "true" } else { "false" }, TBool)
+            CharLit(value, _, _) -> return simpleCode(charLiteral(value), TChar)
+            StringLit(value, _, _) -> return simpleCode(javaString(value), TStr)
+            NullLit(_, _) -> return simpleCode("((java.lang.Object) null)", TObj)
+            Variable(name, at, varId) -> {
+                let top = jc.checker.topRefs[varId]
+                if top != null {
+                    return loadTop(top)
+                }
+                return loadVariable(name, at)
+            }
+            StringTemplate(parts, _, _) -> {
+                let chunks = mutableListOf<Expr>()
+                for part in parts {
+                    match part {
+                        ExprChunk(x) -> chunks.add(x)
+                        TextChunk(_) -> {}
+                    }
+                }
+                let codes = inOrder(chunks.size, { i -> strCode(expr(chunks[i])) })
+                let pieces = mutableListOf<String>()
+                var k = 0
+                for part in parts {
+                    match part {
+                        ExprChunk(_) -> {
+                            pieces.add("({codes[k].text})")
+                            k += 1
+                        }
+                        TextChunk(text) -> pieces.add(javaString(text))
+                    }
+                }
+                if pieces.isEmpty() {
+                    return simpleCode("\"\"", TStr)
+                }
+                if pieces.size == 1 {
+                    pieces.insert(0, "\"\"")
+                }
+                return plainCode("(" + pieces.joinToString(" + ") + ")", TStr)
+            }
+            Unary(op, operand, _, _) -> {
+                let c = expr(operand)
+                if op.type == MINUS {
+                    if c.type == TLong {
+                        return callCode("zyn.runtime.Zyn.neg({c.text})", TLong)
+                    }
+                    return plainCode("(-({c.text}))", TDouble)
+                }
+                return plainCode("(!({c.text}))", TBool)
+            }
+            Binary(left, op, right, at, _) -> return binary(e, left, op.type, right, at)
+            IfExpr(condition, thenBlock, elseBlock, at, _) -> return ifExpr(e, condition, thenBlock, elseBlock, at)
+            Call(c) -> return call(c)
+            ListLit(items, _, _) -> {
+                let codes = inOrder(items.size, { i -> coerce(expr(items[i]), TObj) })
+                return callCode("zyn.runtime.Zyn.list(new java.lang.Object[]\{{codes.map({ c -> c.text }).joinToString(", ")}\})", TObj)
+            }
+            MapLit(entries, _, _) -> {
+                let codes = inOrder(entries.size * 2, { i ->
+                    let entry = entries[i / 2]
+                    coerce(expr(if i % 2 == 0 { entry.key } else { entry.value }), TObj)
+                })
+                return callCode("zyn.runtime.Zyn.map(new java.lang.Object[]\{{codes.map({ c -> c.text }).joinToString(", ")}\})", TObj)
+            }
+            RangeExpr(start, end, inclusive, _, _) -> {
+                let codes = inOrder(2, { i -> coerce(expr(if i == 0 { start } else { end }), TLong) })
+                return callCode("zyn.runtime.Zyn.range({codes[0].text}, {codes[1].text}, {inclusive})", TObj)
+            }
+            Index(obj, index, at, _) -> return indexValue(obj, index, at)
+            Get(obj, name, at, safe, getId) -> return get(obj, name, at, safe, getId)
+            Lambda(params, body, _, _) -> {
+                let type = norm(typeOf(e))
+                let paramTypes = match type {
+                    FnType(ps, _) -> ps
+                    _ -> []
+                }
+                var names: List<String> = []
+                if params != null {
+                    names = params.map({ p -> p.name })
+                } else if paramTypes.size == 1 {
+                    names = ["it"]
+                }
+                return closure("<lambda>", names, type, body, null)
+            }
+            MatchExpr(subject, arms, at, _) -> return matchExpr(e, subject, arms, at)
+            IsExpr(value, _, at, isId) -> return isCheck(value, at, isId)
+            TryExpr(value, at, _) -> return tryValue(value, at)
+            _ -> {}
+        }
+        jvmNotYet("this expression", e.pos())
+    }
+
+    // A value as a String, the way Zyn prints it
+    fn strCode(c: JCode): JCode = match c.type {
+        TStr -> c
+        TVoid -> simpleCode("\"Unit\"", TStr)
+        _ -> callCode("zyn.runtime.Zyn.str({c.text})", TStr)
+    }
+
+    fn binary(e: Expr, left: Expr, op: TokenType, right: Expr, at: Pos): JCode {
+        if op == AND_AND || op == OR_OR {
+            let l = coerce(expr(left), TBool)
+            let mark = out.size
+            let r = coerce(expr(right), TBool)
+            if out.size == mark {
+                return plainCode("(({l.text}) {if op == AND_AND { "&&" } else { "||" }} ({r.text}))", TBool)
+            }
+            // The right side needs statements: they only run when it's needed
+            let lines = takeLines(mark)
+            let t = fresh("t")
+            emit("boolean {t} = {l.text};")
+            emit("if ({if op == AND_AND { "" } else { "!" }}{t}) \{")
+            putLines(lines, "    ")
+            emit("    {t} = {r.text};")
+            emit("\}")
+            return simpleCode(t, TBool)
+        }
+        if op == QUESTION_QUESTION {
+            // left ?? right: the left value unless it's null
+            let l = coerce(expr(left), TObj)
+            let t = fresh("t")
+            emit("java.lang.Object {t} = {l.text};")
+            let mark = out.size
+            let r = coerce(expr(right), TObj)
+            let lines = takeLines(mark)
+            emit("if ({t} == null) \{")
+            putLines(lines, "    ")
+            emit("    {t} = {r.text};")
+            emit("\}")
+            return simpleCode(t, TObj)
+        }
+        if op == PLUS || op == MINUS || op == STAR || op == SLASH || op == PERCENT {
+            let resultType = valueJT(typeOf(e), at)
+            let codes = inOrder(2, { i ->
+                if i == 0 {
+                    let l = expr(left)
+                    if resultType == TDouble { coerce(l, TDouble) } else { l }
+                } else {
+                    expr(right)
+                }
+            })
+            return arithmetic(op, codes[0], codes[1], resultType)
+        }
+        // Comparisons and equality
+        let lt = valueJT(typeOf(left), at)
+        let rt = valueJT(typeOf(right), at)
+        let codes = inOrder(2, { i -> expr(if i == 0 { left } else { right }) })
+        let l = codes[0].text
+        let r = codes[1].text
+        let c = match op {
+            EQ_EQ -> "=="
+            BANG_EQ -> "!="
+            LT -> "<"
+            LT_EQ -> "<="
+            GT -> ">"
+            _ -> ">="
+        }
+        let numeric = (lt == TLong || lt == TDouble) && (rt == TLong || rt == TDouble)
+        if numeric && lt == TLong && rt == TLong {
+            return plainCode("(({l}) {c} ({r}))", TBool)
+        }
+        if numeric {
+            return plainCode("(((double) ({l})) {c} ((double) ({r})))", TBool)
+        }
+        if lt == rt && lt == TChar {
+            return plainCode("(({l}) {c} ({r}))", TBool)
+        }
+        if lt == rt && lt == TBool {
+            if op == EQ_EQ || op == BANG_EQ {
+                return plainCode("(({l}) {c} ({r}))", TBool)
+            }
+            return plainCode("(java.lang.Boolean.compare({l}, {r}) {c} 0)", TBool)
+        }
+        if op == EQ_EQ || op == BANG_EQ {
+            let eq = "zyn.runtime.Zyn.eq({coerce(codes[0], TObj).text}, {coerce(codes[1], TObj).text})"
+            return if op == EQ_EQ { callCode(eq, TBool) } else { plainCode("(!{eq})", TBool) }
+        }
+        if lt == rt && lt == TStr {
+            return plainCode("(({l}).compareTo({r}) {c} 0)", TBool)
+        }
+        return plainCode("(zyn.runtime.Zyn.compare({coerce(codes[0], TObj).text}, {coerce(codes[1], TObj).text}) {c} 0)", TBool)
+    }
+
+    // + - * / % of two values; [result] is the Zyn result's Java type
+    fn arithmetic(op: TokenType, l: JCode, r: JCode, result: JT): JCode {
+        if l.type == TStr && op == PLUS {
+            return callCode("({l.text}).concat({strCode(r).text})", TStr)
+        }
+        if result == TObj {
+            // list + list
+            return callCode("zyn.runtime.Zyn.concat({coerce(l, TObj).text}, {coerce(r, TObj).text})", TObj)
+        }
+        if result == TLong {
+            let f = match op {
+                PLUS -> "add"
+                MINUS -> "sub"
+                STAR -> "mul"
+                SLASH -> "div"
+                _ -> "rem"
+            }
+            return callCode("zyn.runtime.Zyn.{f}({coerce(l, TLong).text}, {coerce(r, TLong).text})", TLong)
+        }
+        let o = match op {
+            PLUS -> "+"
+            MINUS -> "-"
+            STAR -> "*"
+            SLASH -> "/"
+            _ -> "%"
+        }
+        return plainCode("(({coerce(l, TDouble).text}) {o} ({coerce(r, TDouble).text}))", TDouble)
+    }
+
+    fn ifExpr(e: Expr, condition: Expr, thenBlock: Block, elseBlock: Block?, at: Pos): JCode {
+        let t = returnJT(typeOf(e), at) // void when used as a statement
+        let c = coerce(expr(condition), TBool)
+        var r: String? = null
+        if t != TVoid {
+            let name = fresh("r")
+            emit("{javaTypeName(t)} {name} = {zeroOf(t)};")
+            r = name
+        }
+        emit("if ({c.text}) \{")
+        indented({ blockInto(thenBlock, t, r) })
+        if elseBlock != null {
+            emit("\} else \{")
+            indented({ blockInto(elseBlock, t, r) })
+        }
+        emit("\}")
+        let name = r
+        if name == null {
+            return voidCode
+        }
+        return simpleCode(name, t)
+    }
+
+    fn indented(action: () -> Unit) {
+        let saved = indent
+        indent = indent + "    "
+        action()
+        indent = saved
+    }
+
+    // x[i]
+    fn indexValue(obj: Expr, index: Expr, at: Pos): JCode {
+        let name = simpleName(typeOf(obj)) ?? ""
+        let isMap = isMapName(name)
+        let codes = inOrder(2, { i -> if i == 0 { expr(obj) } else if isMap { coerce(expr(index), TObj) } else { coerce(expr(index), TLong) } })
+        let o = codes[0].text
+        let k = codes[1].text
+        if name == "String" {
+            return callCode("zyn.runtime.Zyn.charAt({o}, {k})", TChar)
+        }
+        if isMap {
+            return callCode("zyn.runtime.Zyn.mapGet({o}, {k})", TObj)
+        }
+        return callCode("zyn.runtime.Zyn.listGet({o}, {k})", TObj)
+    }
+
+    // try value: an Err is returned from the fn right away; an Ok gives its value
+    fn tryValue(value: Expr, at: Pos): JCode {
+        let info = jc.checker.enumInfo(simpleName(typeOf(value)) ?? "") ?? compileError("This type was never declared", at)
+        var err: VariantInfo? = null
+        for v in info.variants {
+            if err == null && v.name == "Err" {
+                err = v
+            }
+        }
+        let errVariant = err ?? compileError("This type was never declared", at)
+        let r = temp(coerce(expr(value), TObj))
+        emit("if (zyn.runtime.Zyn.hasShape({r.text}, {jc.shape(variantKey(errVariant), at)})) return {r.text};")
+        return plainCode("((zyn.runtime.Record) {r.text}).values[0]", TObj)
+    }
+
+    // A new Record of a data type or variant, with [values] (objects) in its field order
+    fn newRecord(key: ShapeKey, values: List<JCode>, at: Pos): JCode {
+        let items = values.map({ v -> coerce(v, TObj).text }).joinToString(", ")
+        return callCode("new zyn.runtime.Record({jc.shape(key, at)}, new java.lang.Object[]\{{items}\})", TObj)
+    }
+
+    // obj.name, or obj?.name: null when obj is null
+    fn get(obj: Expr, name: String, at: Pos, safe: Bool, getId: Int): JCode {
+        let top = jc.checker.topRefs[getId]
+        if top != null {
+            return loadTop(top) // geometry.origin
+        }
+        if name == "entries" {
+            match obj {
+                Variable(enumName, _, _) -> {
+                    let info = jc.checker.enumInfo(enumName)
+                    if info != null {
+                        let units = mutableListOf<String>()
+                        for v in info.variants {
+                            if v.fields == null {
+                                units.add(newRecord(variantKey(v), [], at).text)
+                            }
+                        }
+                        return callCode("zyn.runtime.Zyn.list(new java.lang.Object[]\{{units.joinToString(", ")}\})", TObj)
+                    }
+                }
+                _ -> {}
+            }
+        }
+        let objType = nonNull(typeOf(obj))
+        if !safe {
+            return property(expr(obj), objType, name, at)
+        }
+        return nullSafe(expr(obj), { o -> property(coerce(o, valueJT(objType, at)), objType, name, at) })
+    }
+
+    // A property of a value: a data type's field, an object's property, or a built-in one like String.length
+    fn property(o: JCode, objType: Type, name: String, at: Pos): JCode {
+        let t = norm(objType)
+        let typeName = match t {
+            SimpleType(n, _) -> n
+            _ -> jvmNotYet("this member", at)
+        }
+        let info = jc.checker.dataInfo(typeName)
+        if info != null {
+            return plainCode("((zyn.runtime.Record) ({o.text})).values[{info.fields.map({ f -> f.name }).indexOf(name)}]", TObj)
+        }
+        let owner = jc.checker.propertyOwner(t, name)
+        if owner != null {
+            let prop = owner.properties[name] ?? compileError("No property '{name}'", at)
+            let ft = valueJT(prop.type ?? tAny, at)
+            return plainCode("(({jc.javaClassName(owner)}) ({o.text})).{javaIdent(name)}", ft)
+        }
+        return match "{typeName}.{name}" {
+            "String.length" -> plainCode("((long) ({o.text}).length())", TLong)
+            "Char.code" -> plainCode("((long) ({o.text}))", TLong)
+            "String.indices" -> callCode("zyn.runtime.Zyn.indices({o.text})", TObj)
+            "List.indices" -> callCode("zyn.runtime.Zyn.indices({o.text})", TObj)
+            "MutableList.indices" -> callCode("zyn.runtime.Zyn.indices({o.text})", TObj)
+            "List.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
+            "MutableList.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
+            "Map.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
+            "MutableMap.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
+            "Map.keys" -> callCode("zyn.runtime.Zyn.keys({o.text})", TObj)
+            "MutableMap.keys" -> callCode("zyn.runtime.Zyn.keys({o.text})", TObj)
+            "Map.values" -> callCode("zyn.runtime.Zyn.values({o.text})", TObj)
+            "MutableMap.values" -> callCode("zyn.runtime.Zyn.values({o.text})", TObj)
+            _ -> jvmNotYet("the member '{name}' of {show(t)}", at)
+        }
+    }
+
+    // A top-level let/var (a static field) or fn (a function value), from this file or another
+    fn loadTop(decl: TopDecl): JCode = match decl {
+        TopLet(d) -> plainCode("{jc.letOwners[d.id] ?? fg.className}.{javaIdent(d.name)}", valueJT(jc.checker.letTypes[d.id] ?? tAny, d.pos))
+        TopFn(f) -> callCode("new {fg.fnRef(f)}()", TObj)
+    }
+
+    fn loadVariable(name: String, at: Pos): JCode {
+        let v = lookupVar(name)
+        if v != null {
+            return readVar(v)
+        }
+        let d = (jc.fileLets[fg.file.key] ?? mutableMapOf<String, LetDecl>())[name]
+        if d != null {
+            return loadTop(TopLet(d))
+        }
+        let f = (jc.fileFns[fg.file.key] ?? mutableMapOf<String, FnNode>())[name]
+        if f != null {
+            return loadTop(TopFn(f))
+        }
+        if name == "PI" {
+            return simpleCode("java.lang.Math.PI", TDouble)
+        }
+        jvmNotYet("'{name}' here", at)
+    }
+
+    // ---- Lambdas ----
+
+    // A function value: an object of a class extending zyn.runtime.Fn, whose call method runs [body]. It's in a
+    // local: Java's classes inside methods see the method's variables
+    fn closure(name: String, paramNames: List<String>, type: Type, body: Block, decl: FnNode?): JCode {
+        let paramTypes = match type {
+            FnType(ps, _) -> ps
+            _ -> []
+        }
+        let retType = match type {
+            FnType(_, r) -> r
+            _ -> tUnit
+        }
+        let unit = isUnitOrNothing(retType)
+        let g = nested(name, capturedInside(body.statements), unit)
+        let arity = paramNames.size
+        let prefix = fresh("a") + "x"
+        let f = fresh("fn")
+        emit("zyn.runtime.Fn {f} = new zyn.runtime.Fn({javaString(if decl != null { name } else { "<lambda>" })}) \{")
+        emit("    public java.lang.Object {callMethod(arity)}({callParams(arity, prefix)}) \{")
+        for i in 0..<arity {
+            let t = valueJT(paramTypes[i], body.pos)
+            let local = fresh(paramNames[i])
+            let incoming = if arity <= 3 { "{prefix}{i}" } else { "args[{i}]" }
+            g.emit("{javaTypeName(t)} {local} = {unboxText(incoming, t)};")
+            g.bind(paramNames[i], JVar(local, t, false, null))
+        }
+        if decl != null && !decl.expressionBody {
+            // A nested fn with a block body: it returns with `return`
+            g.statements(body.statements)
+            if unit {
+                g.emit("return zyn.runtime.Unit.INSTANCE;")
+            } else {
+                g.emit("throw new zyn.runtime.ZynException({javaString("'{decl.name}' reached its end without returning a value")});")
+            }
+        } else if unit {
+            g.statements(body.statements)
+            g.emit("return zyn.runtime.Unit.INSTANCE;")
+        } else {
+            let r = fresh("r")
+            g.emit("java.lang.Object {r} = null;")
+            g.blockInto(body, TObj, r)
+            g.emit("return {r};")
+        }
+        out.addAll(g.out)
+        emit("    \}")
+        emit("\};")
+        return simpleCode(f, TObj)
+    }
+
+    // Calls a function value with [args] (which run in order); [callType] is the call's result type
+    fn callValue(f: JCode, args: List<Expr>, callType: Type): JCode {
+        let codes = inOrder(1 + args.size, { i -> if i == 0 { coerce(f, TObj) } else { coerce(expr(args[i - 1]), TObj) } })
+        let values = codes.drop(1).map({ c -> c.text })
+        let callee = "((zyn.runtime.Fn) ({codes[0].text}))"
+        let text = if args.size <= 3 { "{callee}.call{args.size}({values.joinToString(", ")})" } else { "{callee}.callN(new java.lang.Object[]\{{values.joinToString(", ")}\})" }
+        let c = callCode(text, TObj)
+        if returnJT(callType, Pos(curLine, 0, fg.file.name)) == TVoid {
+            discard(c)
+            return voidCode
+        }
+        return c
+    }
+
+    // ---- Calls ----
+
+    // The values of a call's parts, in the order they're written: [first] (a receiver), then the arguments for
+    // the parameters [names] as written, then the defaults of the missing ones. Gives [first]'s value (when
+    // there is one) and then each parameter's, as [types]
+    fn callValues(first: List<() -> JCode>, names: List<String>, positional: List<Expr>, named: List<NamedArg>, defaults: List<Expr?>, types: List<JT>, at: Pos): List<JCode> {
+        let tasks = mutableListOf<() -> JCode>()
+        let slots = mutableListOf<Int>()
+        for f in first {
+            tasks.add(f)
+            slots.add(-1)
+        }
+        let given = mutableMapOf<Int, Bool>()
+        for i in 0..<positional.size {
+            let a = positional[i]
+            let t = types[i]
+            tasks.add({ coerce(expr(a), t) })
+            slots.add(i)
+            given[i] = true
+        }
+        for a in named {
+            let i = names.indexOf(a.name)
+            let t = types[i]
+            let value = a.value
+            tasks.add({ coerce(expr(value), t) })
+            slots.add(i)
+            given[i] = true
+        }
+        for i in 0..<names.size {
+            if !given.containsKey(i) {
+                let d = defaults[i] ?? compileError("Missing argument '{names[i]}'", at)
+                let t = types[i]
+                tasks.add({ coerce(expr(d), t) })
+                slots.add(i)
+            }
+        }
+        let worked = inOrder(tasks.size, { k ->
+            let task = tasks[k]
+            task()
+        })
+        // Arguments written in another order than the parameters' (named ones) still run in the order written
+        var reordered = false
+        for k in 1..<slots.size {
+            if slots[k] < slots[k - 1] {
+                reordered = true
+            }
+        }
+        let codes = if reordered { worked.map({ c -> temp(c) }) } else { worked }
+        let result = mutableListOf<JCode>()
+        for k in 0..<first.size {
+            result.add(codes[k])
+        }
+        for i in 0..<names.size {
+            for k in 0..<slots.size {
+                if slots[k] == i {
+                    result.add(codes[k])
+                }
+            }
+        }
+        return result
+    }
+
+    fn texts(codes: List<JCode>): String = codes.map({ c -> c.text }).joinToString(", ")
+
+    fn call(c: CallNode): JCode {
+        let ch = jc.checker
+        let javaCallInfo = ch.javaCalls[c.id]
+        if javaCallInfo != null {
+            return javaCall(c, javaCallInfo)
+        }
+        let target = ch.constructorTargets[c.id]
+        if target != null {
+            match target {
+                ClassTarget(info) -> return newObject(c, info)
+                _ -> return constructorCall(c, targetKey(target))
+            }
+        }
+        let m = ch.methodTargets[c.id]
+        if m != null {
+            return methodCall(c, m)
+        }
+        let sig = ch.callSigs[c.id]
+        if sig != null {
+            let decl = sig.decl
+            if decl != null && decl.receiver != null {
+                return extensionCall(c, decl)
+            }
+            // A top-level fn, maybe from another file: distance(a, b), geometry.distance(a, b)
+            if decl != null && ch.topFile.containsKey(decl.id) {
+                return topCall(c, decl)
+            }
+        }
+        match c.callee {
+            Get(obj, name, _, _, _) -> {
+                if name == "copy" {
+                    match norm(nonNull(typeOf(obj))) {
+                        SimpleType(typeName, _) -> {
+                            let info = ch.dataInfo(typeName)
+                            if info != null {
+                                return copyCall(c, obj, info)
+                            }
+                        }
+                        _ -> {}
+                    }
+                }
+            }
+            _ -> {}
+        }
+        var isPrint = false
+        match c.callee {
+            Variable(name, _, calleeId) -> {
+                isPrint = (name == "print" || name == "println") && lookupVar(name) == null && ch.topRefs[calleeId] == null
+            }
+            _ -> {}
+        }
+        if sig != null && sig.isBuiltin && !isPrint {
+            return builtinCall(c, sig)
+        }
+        let callType = ch.exprTypes[c.id] ?? tUnit
+        match c.callee {
+            Variable(name, _, calleeId) -> {
+                let v = lookupVar(name)
+                if v != null && v.nested != null {
+                    return nestedCall(c, v)
+                }
+                if v != null {
+                    return callValue(readVar(v), c.args, callType)
+                }
+                let top = ch.topRefs[calleeId]
+                if top != null {
+                    match top {
+                        TopLet(_) -> return callValue(exprRaw(c.callee, false), c.args, callType)
+                        _ -> {}
+                    }
+                }
+                // A property of this that holds a function: handler(x) in a method
+                let thisT = ch.implicitThis[c.id]
+                if thisT != null {
+                    return callValue(property(thisCode(c.pos), thisT, name, c.pos), c.args, callType)
+                }
+                if name == "println" || name == "print" {
+                    if c.args.isEmpty() {
+                        emit("zyn.runtime.Zyn.println();")
+                    } else {
+                        emit("zyn.runtime.Zyn.{name}({strCode(expr(c.args[0])).text});")
+                    }
+                    return voidCode
+                }
+                jvmNotYet("the built-in function '{name}'", c.pos)
+            }
+            // A property that holds a function: config.handler(x)
+            Get(obj, name, _, isSafe, _) -> {
+                if isSafe {
+                    jvmNotYet("calling a function in a property with ?.", c.pos)
+                }
+                return callValue(property(expr(obj), typeOf(obj), name, c.pos), c.args, callType)
+            }
+            _ -> {}
+        }
+        // Calling any expression that gives a function: makeAdder(1)(2), { it * 2 }(5)
+        return callValue(expr(c.callee), c.args, callType)
+    }
+
+    // new Dog("Rex")
+    fn newObject(c: CallNode, info: ClassInfo): JCode {
+        let sig = info.ctorSig ?? compileError("This class was never type-checked", c.pos)
+        let types = sig.params.map({ p -> valueJT(p.type, c.pos) })
+        let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, info.decl.params.map({ cp -> cp.param.default }), types, c.pos)
+        return callCode("new {jc.javaClassName(info)}({texts(values)})", TObj)
+    }
+
+    // User("Ada", age = 36), Circle(2.0): arguments run in order, then go into the record in field order
+    fn constructorCall(c: CallNode, key: ShapeKey?): JCode {
+        let sig = jc.checker.callSigs[c.id] ?? compileError("This call was never type-checked", c.pos)
+        let params = (if key != null { jc.recordParams[key] } else { null }) ?? compileError("This type was never declared", c.pos)
+        let types = sig.params.map({ p -> TObj })
+        let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, params.map({ p -> p.default }), types, c.pos)
+        let k = key ?? compileError("This type was never declared", c.pos)
+        return newRecord(k, values, c.pos)
+    }
+
+    // user.copy(age = 37): values not given are taken from the original
+    fn copyCall(c: CallNode, receiver: Expr, info: DataInfo): JCode {
+        let names = info.fields.map({ f -> f.name })
+        let original = temp(coerce(expr(receiver), TObj))
+        let written = mutableListOf<Expr>()
+        let slots = mutableListOf<Int>()
+        for i in 0..<c.args.size {
+            written.add(c.args[i])
+            slots.add(i)
+        }
+        for a in c.named {
+            written.add(a.value)
+            slots.add(names.indexOf(a.name))
+        }
+        let codes = inOrder(written.size, { i -> coerce(expr(written[i]), TObj) })
+        let values = mutableListOf<JCode>()
+        for i in 0..<names.size {
+            var v = plainCode("((zyn.runtime.Record) {original.text}).values[{i}]", TObj)
+            for k in 0..<slots.size {
+                if slots[k] == i {
+                    v = codes[k]
+                }
+            }
+            values.add(v)
+        }
+        return newRecord(dataKey(info), values, c.pos)
+    }
+
+    // obj.method(...), method(...) on this, or super.method(...)
+    fn methodCall(c: CallNode, m: MethodInfo): JCode {
+        let ch = jc.checker
+        let params = jc.methodParams(m)
+        let ret = jc.methodReturn(m)
+        let name = jc.methodName(m)
+        let names = ch.methodSigOf(m).params.map({ p -> p.name })
+        let defaults = m.decl().params.map({ p -> p.default })
+        match c.callee {
+            Get(obj, _, _, safe, _) -> {
+                if obj is SuperExpr {
+                    let values = callValues([], names, c.args, c.named, defaults, params, c.pos)
+                    return result("{superPrefix(m.owner)}.{name}({texts(values)})", ret)
+                }
+                let receiverType = nonNull(typeOf(obj))
+                let receiverInfo = ch.classInfo(simpleName(receiverType) ?? "") ?? m.owner
+                let cls = jc.javaClassName(receiverInfo)
+                if safe {
+                    return nullSafe(expr(obj), { r ->
+                        let values = callValues([], names, c.args, c.named, defaults, params, c.pos)
+                        result("(({cls}) ({r.text})).{name}({texts(values)})", ret)
+                    })
+                }
+                let values = callValues([{ coerce(expr(obj), TObj) }], names, c.args, c.named, defaults, params, c.pos)
+                return result("(({cls}) ({values[0].text})).{name}({texts(values.drop(1))})", ret)
+            }
+            _ -> {
+                // On this: in an extension function, `this` is an Object
+                let receiver = thisCode(c.pos)
+                let thisInfo = ch.classInfo(simpleName(nonNull(ch.implicitThis[c.id] ?? thisType ?? tAny)) ?? "") ?? m.owner
+                let r = if isThisCode(receiver) { receiver.text } else { "(({jc.javaClassName(thisInfo)}) ({receiver.text}))" }
+                let values = callValues([], names, c.args, c.named, defaults, params, c.pos)
+                return result("{r}.{name}({texts(values)})", ret)
+            }
+        }
+    }
+
+    // `super` for calling [owner]'s method: through the superclass, or straight to an interface's
+    fn superPrefix(owner: ClassInfo): String {
+        // Interface.super.m() calls a default method of an interface the class implements itself
+        let current = jc.checker.classInfo(simpleName(thisType ?? tAny) ?? "")
+        if owner.isInterface() && current != null {
+            for t in current.interfaces {
+                if simpleName(t) == owner.name {
+                    return "{jc.javaClassName(owner)}.super"
+                }
+            }
+        }
+        let code = thisVar?.code ?? "this"
+        return if code != "this" { "{thisClass}.super" } else { "super" }
+    }
+
+    // "hey".shout(), shout("hey"), "hey" |> shout, or shout() on this: a static method with the receiver first
+    fn extensionCall(c: CallNode, decl: FnNode): JCode {
+        let sig = jc.fnSig(decl) // the declared types: generic ones are Objects
+        let recvType = sig.receiver ?? compileError("'{decl.name}' has no receiver", c.pos)
+        let recvJT = valueJT(recvType, c.pos)
+        let ret = returnJT(sig.ret, c.pos)
+        let method = "{jc.fnOwners[decl.id] ?? fg.className}.{jc.methodNames[decl.id] ?? decl.name}"
+        let types = sig.params.map({ p -> valueJT(p.type, c.pos) })
+        let names = sig.params.map({ p -> p.name })
+        let defaults = decl.params.map({ p -> p.default })
+        if jc.checker.implicitThis[c.id] != null {
+            let values = callValues([{ coerce(thisCode(c.pos), recvJT) }], names, c.args, c.named, defaults, types, c.pos)
+            return result("{method}({texts(values)})", ret)
+        }
+        match c.callee {
+            Get(obj, _, _, safe, _) -> {
+                if safe {
+                    return nullSafe(expr(obj), { r ->
+                        let values = callValues([{ coerce(r, recvJT) }], names, c.args, c.named, defaults, types, c.pos)
+                        result("{method}({texts(values)})", ret)
+                    })
+                }
+                let values = callValues([{ coerce(expr(obj), recvJT) }], names, c.args, c.named, defaults, types, c.pos)
+                return result("{method}({texts(values)})", ret)
+            }
+            _ -> {
+                let first = c.args[0]
+                let values = callValues([{ coerce(expr(first), recvJT) }], names, c.args.drop(1), c.named, defaults, types, c.pos)
+                return result("{method}({texts(values)})", ret)
+            }
+        }
+    }
+
+    // A call to a top-level fn: arguments run in the order written, then go to their parameters
+    fn topCall(c: CallNode, f: FnNode): JCode {
+        let sig = jc.fnSig(f)
+        let types = sig.params.map({ p -> valueJT(p.type, c.pos) })
+        let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, f.params.map({ p -> p.default }), types, c.pos)
+        return result("{jc.fnOwners[f.id] ?? fg.className}.{jc.methodNames[f.id] ?? f.name}({texts(values)})", returnJT(sig.ret, c.pos))
+    }
+
+    // A call to a fn declared inside another: its value is in a cell
+    fn nestedCall(c: CallNode, v: JVar): JCode {
+        let f = v.nested ?? compileError("Not a nested fn", c.pos)
+        let sig = jc.fnSig(f)
+        let types = sig.params.map({ p -> TObj })
+        let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, f.params.map({ p -> p.default }), types, c.pos)
+        let callee = "((zyn.runtime.Fn) ({v.code}.value))"
+        let text = if values.size <= 3 { "{callee}.call{values.size}({texts(values)})" } else { "{callee}.callN(new java.lang.Object[]\{{texts(values)}\})" }
+        let code = callCode(text, TObj)
+        if returnJT(sig.ret, c.pos) == TVoid {
+            discard(code)
+            return voidCode
+        }
+        return code
+    }
+
+    // A call to a built-in: list.take(2), take(list, 2), sqrt(x), "a".uppercase(), xs?.size() ...
+    fn builtinCall(c: CallNode, sig: Sig): JCode {
+        let implicit = jc.checker.implicitThis[c.id] != null
+        var receiverExpr: Expr? = null
+        var calleeIsGet = false
+        var safe = false
+        match c.callee {
+            Get(obj, _, _, isSafe, _) -> {
+                calleeIsGet = true
+                safe = isSafe
+                if sig.receiver != null && !implicit {
+                    receiverExpr = obj
+                }
+            }
+            _ -> {
+                if sig.receiver != null && !implicit {
+                    receiverExpr = c.args[0]
+                }
+            }
+        }
+        let args = if sig.receiver != null && !calleeIsGet && !implicit { c.args.drop(1) } else { c.args }
+        let ret = returnJT(sig.ret, c.pos)
+        let receiverType = sig.receiver
+        let recvJT = if receiverType != null { valueJT(receiverType, c.pos) } else { TObj }
+        let name = "zyn.runtime.Std.{stdName(sig)}"
+        let re = receiverExpr
+        let first = mutableListOf<() -> JCode>()
+        if receiverType != null && implicit {
+            first.add({ coerce(thisCode(c.pos), recvJT) })
+        } else if re != null && !safe {
+            first.add({ coerce(expr(re), recvJT) })
+        }
+        if safe && re != null {
+            return nullSafe(expr(re), { r -> result("{name}({texts(builtinArgs(sig, [{ coerce(r, recvJT) }], args, c.named, c.pos))})", ret) })
+        }
+        return result("{name}({texts(builtinArgs(sig, first, args, c.named, c.pos))})", ret)
+    }
+
+    // A built-in's arguments in parameter order, after [first] (the receiver); vararg ones go into an array
+    fn builtinArgs(sig: Sig, first: List<() -> JCode>, args: List<Expr>, named: List<NamedArg>, at: Pos): List<JCode> {
+        var varargIndex = -1
+        for i in 0..<sig.params.size {
+            if varargIndex < 0 && sig.params[i].vararg {
+                varargIndex = i
+            }
+        }
+        let types = sig.params.map({ p -> valueJT(p.type, at) })
+        if varargIndex < 0 {
+            return callValues(first, sig.params.map({ p -> p.name }), args, named, sig.params.map({ p -> null }), types, at)
+        }
+        // Only built-ins like listOf have vararg, and they have nothing after it
+        let tasks = mutableListOf<() -> JCode>()
+        tasks.addAll(first)
+        for k in 0..<args.size {
+            let a = args[k]
+            let t = if k < varargIndex { types[k] } else { TObj }
+            tasks.add({ coerce(expr(a), t) })
+        }
+        let codes = inOrder(tasks.size, { i ->
+            let task = tasks[i]
+            task()
+        })
+        let offset = first.size
+        let result = mutableListOf<JCode>()
+        for i in 0..<(offset + varargIndex) {
+            result.add(codes[i])
+        }
+        let rest = codes.drop(offset + varargIndex).map({ c -> c.text })
+        result.add(plainCode("new java.lang.Object[]\{{rest.joinToString(", ")}\}", TObj))
+        return result
+    }
+
+    // ---- match ----
+
+    fn matchExpr(e: Expr, subject: Expr?, arms: List<MatchArm>, at: Pos): JCode {
+        let t = returnJT(typeOf(e), at) // void when used as a statement
+        var r: String? = null
+        if t != TVoid {
+            let name = fresh("r")
+            emit("{javaTypeName(t)} {name} = {zeroOf(t)};")
+            r = name
+        }
+        var subj = voidCode
+        if subject != null {
+            subj = temp(expr(subject))
+        }
+        let done = fresh("match")
+        emit("{done}: \{")
+        let saved = indent
+        indent = indent + "    "
+        for arm in arms {
+            let next = fresh("arm")
+            emit("{next}: \{")
+            let armIndent = indent
+            indent = indent + "    "
+            pushScope()
+            let p = arm.pattern
+            let condition = arm.condition
+            if subject != null && p != null {
+                pattern(p, subj, next)
+            } else if condition != null {
+                curLine = condition.pos().line
+                emit("if (!({coerce(expr(condition), TBool).text})) break {next};")
+            }
+            let guard = arm.guard
+            if guard != null {
+                emit("if (!({coerce(expr(guard), TBool).text})) break {next};")
+            }
+            blockInto(arm.body, t, r)
+            emit("if (true) break {done};")
+            popScope()
+            indent = armIndent
+            emit("\}")
+        }
+        // The type checker makes sure some branch matches; this is just in case
+        emit("if (true) throw new zyn.runtime.ZynException(\"No branch of 'match' matched\");")
+        indent = saved
+        emit("\}")
+        let name = r
+        if name == null {
+            return voidCode
+        }
+        return simpleCode(name, t)
+    }
+
+    fn constant(v: LitValue): String = match v {
+        IntVal(n) -> "java.lang.Long.valueOf({longLiteral(n)})"
+        FloatVal(d) -> "java.lang.Double.valueOf({doubleLiteral(d)})"
+        BoolVal(b) -> "java.lang.Boolean.valueOf({b})"
+        CharVal(ch) -> "java.lang.Character.valueOf({charLiteral(ch)})"
+        StringVal(s) -> javaString(s)
+        NullVal -> "null"
+    }
+
+    // Tests [subj] against [p]: binds names, and breaks out of [fail] when it doesn't match
+    fn pattern(p: Pattern, subj: JCode, fail: String) {
+        let boxed = coerce(subj, TObj).text
+        match p {
+            WildcardPattern(_) -> {}
+            LiteralPattern(value, _) -> {
+                match value {
+                    NullVal -> emit("if ({boxed} != null) break {fail};")
+                    _ -> emit("if (!zyn.runtime.Zyn.eq({boxed}, {constant(value)})) break {fail};")
+                }
+            }
+            RangePattern(start, end, inclusive, _) -> {
+                emit("if (!zyn.runtime.Zyn.inRange({boxed}, {constant(start)}, {constant(end)}, {inclusive})) break {fail};")
+            }
+            NamePattern(name, at, patternId) -> {
+                if !isUpperName(name) {
+                    // Binds the value; after a `null` branch its type may be the non-null one
+                    let t = valueJT(jc.checker.patternTypes[patternId] ?? compileError("This pattern was never type-checked", at), at)
+                    let local = fresh(name)
+                    emit("{javaTypeName(t)} {local} = {coerce(subj, t).text};")
+                    bind(name, JVar(local, t, false, null))
+                } else {
+                    let target = jc.checker.patternTargets[patternId]
+                    match target {
+                        JavaConstantTarget(c, constName) -> {
+                            emit("if ({boxed} != {canon(c.name)}.{constName}) break {fail};")
+                            return
+                        }
+                        _ -> {}
+                    }
+                    let key = targetKey(target)
+                    if key != null {
+                        emit("if (!zyn.runtime.Zyn.hasShape({boxed}, {jc.shape(key, at)})) break {fail};")
+                    } else {
+                        // A constant like PI
+                        emit("if (!zyn.runtime.Zyn.eq({boxed}, {coerce(loadVariable(name, at), TObj).text})) break {fail};")
+                    }
+                }
+            }
+            ConstructorPattern(_, args, at, patternId) -> {
+                let target = jc.checker.patternTargets[patternId]
+                match target {
+                    JavaConstantTarget(c, constName) -> {
+                        // A Java enum's constant: the same object
+                        emit("if ({boxed} != {canon(c.name)}.{constName}) break {fail};")
+                        return
+                    }
+                    _ -> {}
+                }
+                emit("if (!zyn.runtime.Zyn.hasShape({boxed}, {jc.shape(targetKey(target), at)})) break {fail};")
+                if args != null {
+                    for i in 0..<args.size {
+                        let sub = args[i]
+                        if !(sub is WildcardPattern) {
+                            let field = fresh("f")
+                            emit("java.lang.Object {field} = ((zyn.runtime.Record) {boxed}).values[{i}];")
+                            pattern(sub, simpleCode(field, TObj), fail)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // `value is T`
+    fn isCheck(value: Expr, at: Pos, isId: Int): JCode {
+        let v = coerce(expr(value), TObj).text
+        match jc.checker.patternTargets[isId] {
+            DataTarget(dataInfo) -> return callCode("zyn.runtime.Zyn.hasShape({v}, {jc.shape(dataKey(dataInfo), at)})", TBool)
+            VariantTarget(variant) -> return callCode("zyn.runtime.Zyn.hasShape({v}, {jc.shape(variantKey(variant), at)})", TBool)
+            TypeTarget(t) -> {
+                let n = simpleName(nonNull(t)) ?? ""
+                let info = jc.checker.classInfo(n)
+                if info != null {
+                    return plainCode("(({v}) instanceof {jc.javaClassName(info)})", TBool)
+                }
+                if isJavaType(nonNull(t)) {
+                    return plainCode("(({v}) instanceof {canon(n)})", TBool)
+                }
+                return callCode("zyn.runtime.Zyn.isType({v}, {javaString(n)}, {isNullable(t)})", TBool)
+            }
+            _ -> compileError("This type was never declared", at)
+        }
+    }
+
+    // ---- Java ----
+
+    // `this` of a class (no cast: it may use protected members)
+    fn isThisCode(r: JCode): Bool = r.text == "this" || (thisClass != "" && r.text == "{thisClass}.this")
+
+    // The Java class a receiver of type [t] is used as: its Java class, or its Zyn class
+    fn receiverOwner(t: Type, fallback: String): String {
+        let n = norm(nonNull(t))
+        match n {
+            SimpleType(name, _) -> {
+                if isJavaType(n) {
+                    return canon(name)
+                }
+                let info = jc.checker.classInfo(name)
+                if info != null {
+                    return jc.javaClassName(info)
+                }
+            }
+            _ -> {}
+        }
+        return canon(fallback)
+    }
+
+    fn receiverText(r: JCode, t: Type, declaring: String): String {
+        if isThisCode(r) {
+            return r.text
+        }
+        return "(({receiverOwner(t, declaring)}) ({coerce(r, TObj).text}))"
+    }
+
+    // [c] in a temporary when lines were written after [mark] (so it still runs first)
+    fn keepBefore(c: JCode, mark: Int): JCode {
+        if out.size == mark || c.simple || c.type == TVoid {
+            return c
+        }
+        let t = fresh("t")
+        out.insert(mark, JLine("{indent}{javaTypeName(c.type)} {t} = {c.text};", curLine))
+        return simpleCode(t, c.type)
+    }
+
+    // The arguments of a call to Java, converted to its parameters' classes. They run in the order written; vararg
+    // ones go into an array
+    fn javaArgs(params: List<JParam>, varargs: Bool, args: List<Expr>): List<JCode> {
+        let fixed = if varargs { params.size - 1 } else { params.size }
+        let lastRaw = if params.isEmpty() { "" } else { params[params.size - 1].raw }
+        let component = if varargs && lastRaw.endsWith("[]") { lastRaw.substring(0, lastRaw.length - 2) } else { lastRaw }
+        let codes = inOrder(args.size, { i -> coerce(expr(args[i]), rawJT(if i < fixed { params[i].raw } else { component })) })
+        let result = mutableListOf<JCode>()
+        for i in 0..<fixed {
+            result.add(plainCode(toJava(codes[i], params[i].raw), TObj))
+        }
+        if varargs {
+            let items = codes.drop(fixed).map({ c -> toJava(c, component) })
+            result.add(plainCode("new {canon(component)}[]\{{items.joinToString(", ")}\}", TObj))
+        }
+        return result
+    }
+
+    // A Zyn value as Java wants it for the class [raw] ("int", "java.lang.String", "int[]" ...)
+    fn toJava(c: JCode, raw: String): String = match raw {
+        "long" -> coerce(c, TLong).text
+        "int" -> "zyn.runtime.Zyn.javaInt({coerce(c, TLong).text})"
+        "short" -> "zyn.runtime.Zyn.javaShort({coerce(c, TLong).text})"
+        "byte" -> "zyn.runtime.Zyn.javaByte({coerce(c, TLong).text})"
+        "double" -> coerce(c, TDouble).text
+        "float" -> "((float) ({coerce(c, TDouble).text}))"
+        "boolean" -> coerce(c, TBool).text
+        "char" -> coerce(c, TChar).text
+        _ -> {
+            let o = coerce(c, TObj).text
+            let converting = raw.endsWith("[]") || raw == "java.lang.Integer" || raw == "java.lang.Short" || raw == "java.lang.Byte" || raw == "java.lang.Float"
+            let converted = if converting { "zyn.runtime.Zyn.toJava({o}, {canon(raw)}.class)" } else { o }
+            if raw == "java.lang.Object" { converted } else { "(({canon(raw)}) ({converted}))" }
+        }
+    }
+
+    // A Java value of the class [raw] as a Zyn value. [nullable]: Zyn's type allows null (else null is an error
+    // naming [what])
+    fn fromJava(text: String, raw: String, nullable: Bool, what: String): JCode = match raw {
+        "void" -> {
+            emit("{text};")
+            voidCode
+        }
+        "long" -> plainCode(text, TLong)
+        "int" -> plainCode("((long) ({text}))", TLong)
+        "short" -> plainCode("((long) ({text}))", TLong)
+        "byte" -> plainCode("((long) ({text}))", TLong)
+        "double" -> plainCode(text, TDouble)
+        "float" -> plainCode("((double) ({text}))", TDouble)
+        "boolean" -> plainCode(text, TBool)
+        "char" -> plainCode(text, TChar)
+        _ -> {
+            let v = "zyn.runtime.Zyn.fromJava({text})"
+            if nullable { callCode(v, TObj) } else { callCode("zyn.runtime.Zyn.notNull({v}, {javaString(what)})", TObj) }
+        }
+    }
+
+    // Calls Java: [text] gives a value of the class [raw]. When the method declares checked exceptions, javac wants
+    // them caught: they're thrown on unchanged
+    fn invoke(text: String, raw: String, checked: Bool, nullable: Bool, what: String): JCode {
+        if !checked {
+            return fromJava(text, raw, nullable, what)
+        }
+        let e = fresh("e")
+        if raw == "void" {
+            emit("try \{ {text}; \} catch (java.lang.Throwable {e}) \{ throw zyn.runtime.Zyn.sneaky({e}); \}")
+            return voidCode
+        }
+        let t = fresh("j")
+        emit("{canon(raw)} {t} = {zeroOfJava(raw)};")
+        emit("try \{ {t} = {text}; \} catch (java.lang.Throwable {e}) \{ throw zyn.runtime.Zyn.sneaky({e}); \}")
+        return fromJava(t, raw, nullable, what)
+    }
+
+    fn javaStatement(text: String, checked: Bool) {
+        if checked {
+            let e = fresh("e")
+            emit("try \{ {text}; \} catch (java.lang.Throwable {e}) \{ throw zyn.runtime.Zyn.sneaky({e}); \}")
+        } else {
+            emit("{text};")
+        }
+    }
+
+    // A call to Java: a constructor, a static method, a method of an object, or super.method()
+    fn javaCall(c: CallNode, info: JavaCall): JCode {
+        let callType = jc.checker.exprTypes[c.id] ?? tUnit
+        let nullable = isNullable(callType)
+        match info.target {
+            JavaConstructorTarget(k) -> {
+                let args = javaArgs(k.params, k.varargs, c.args)
+                let text = "new {canon(info.owner.name)}({texts(args)})"
+                if !k.checked {
+                    return callCode(text, TObj)
+                }
+                let t = fresh("j")
+                let e = fresh("e")
+                emit("java.lang.Object {t} = null;")
+                emit("try \{ {t} = {text}; \} catch (java.lang.Throwable {e}) \{ throw zyn.runtime.Zyn.sneaky({e}); \}")
+                return simpleCode(t, TObj)
+            }
+            JavaMethodTarget(m) -> {
+                let what = "Java's {javaShortName(m.declaring)}.{m.name}()"
+                match info.kind {
+                    JavaStatic -> {
+                        // Static methods of interfaces aren't inherited
+                        let owner = if m.declaringInterface { m.declaring } else { info.owner.name }
+                        let args = javaArgs(m.params, m.varargs, c.args)
+                        return invoke("{canon(owner)}.{m.name}({texts(args)})", m.rawReturns, m.checked, nullable, what)
+                    }
+                    JavaSuper -> {
+                        let args = javaArgs(m.params, m.varargs, c.args)
+                        let code = thisVar?.code ?? "this"
+                        let prefix = if info.owner.isInterface { "{canon(info.owner.name)}.super" } else if code != "this" { "{thisClass}.super" } else { "super" }
+                        return invoke("{prefix}.{m.name}({texts(args)})", m.rawReturns, m.checked, nullable, what)
+                    }
+                    _ -> {}
+                }
+                let implicit = jc.checker.implicitThis[c.id]
+                if implicit != null {
+                    let r = receiverText(thisCode(c.pos), implicit, m.declaring)
+                    let args = javaArgs(m.params, m.varargs, c.args)
+                    return invoke("{r}.{m.name}({texts(args)})", m.rawReturns, m.checked, nullable, what)
+                }
+                match c.callee {
+                    Get(obj, _, _, safe, _) -> {
+                        let recvType = typeOf(obj)
+                        if safe {
+                            return nullSafe(expr(obj), { r ->
+                                let args = javaArgs(m.params, m.varargs, c.args)
+                                invoke("{receiverText(r, recvType, m.declaring)}.{m.name}({texts(args)})", m.rawReturns, m.checked, true, what)
+                            })
+                        }
+                        let receiver = expr(obj)
+                        let mark = out.size
+                        let args = javaArgs(m.params, m.varargs, c.args)
+                        let r = keepBefore(receiver, mark)
+                        return invoke("{receiverText(r, recvType, m.declaring)}.{m.name}({texts(args)})", m.rawReturns, m.checked, nullable, what)
+                    }
+                    _ -> compileError("This call was never type-checked", c.pos)
+                }
+            }
+        }
+    }
+
+    // The object a Java field, getter or setter is used on: obj.name, or a bare name inside a subclass
+    fn javaReceiver(target: Expr, implicit: Type?, at: Pos): JCode {
+        if implicit != null {
+            return thisCode(at)
+        }
+        return match target {
+            Get(obj, _, _, _, _) -> expr(obj)
+            _ -> thisCode(at)
+        }
+    }
+
+    fn javaReceiverType(target: Expr, implicit: Type?, at: Pos): Type {
+        if implicit != null {
+            return implicit
+        }
+        return match target {
+            Get(obj, _, _, _, _) -> typeOf(obj)
+            _ -> thisType ?? compileError("'this' isn't available here", at)
+        }
+    }
+
+    // Integer.MAX_VALUE, point.x (a Java field), or a field of `this` from a Java superclass
+    fn javaFieldGet(e: Expr, f: JField): JCode {
+        let what = "Java's {javaShortName(f.declaring)}.{f.name}"
+        let nullable = isNullable(typeOf(e))
+        if f.isStatic {
+            return fromJava("{canon(f.declaring)}.{f.name}", f.raw, nullable, what)
+        }
+        let implicit = jc.checker.implicitThis[e.id()]
+        let recvType = javaReceiverType(e, implicit, e.pos())
+        match e {
+            Get(obj, _, _, safe, _) -> {
+                if safe {
+                    return nullSafe(expr(obj), { r -> fromJava("{receiverText(r, recvType, f.declaring)}.{f.name}", f.raw, true, what) })
+                }
+            }
+            _ -> {}
+        }
+        let r = javaReceiver(e, implicit, e.pos())
+        return fromJava("{receiverText(r, recvType, f.declaring)}.{f.name}", f.raw, nullable, what)
+    }
+
+    // event.player: Java's getPlayer(), read like a property (also `player` inside a subclass)
+    fn javaGetterCall(e: Expr, m: JMethod): JCode {
+        let what = "Java's {javaShortName(m.declaring)}.{m.name}()"
+        let nullable = isNullable(typeOf(e))
+        let implicit = jc.checker.implicitThis[e.id()]
+        let recvType = javaReceiverType(e, implicit, e.pos())
+        match e {
+            Get(obj, _, _, safe, _) -> {
+                if safe {
+                    return nullSafe(expr(obj), { r -> invoke("{receiverText(r, recvType, m.declaring)}.{m.name}()", m.rawReturns, m.checked, true, what) })
+                }
+            }
+            _ -> {}
+        }
+        let r = javaReceiver(e, implicit, e.pos())
+        return invoke("{receiverText(r, recvType, m.declaring)}.{m.name}()", m.rawReturns, m.checked, nullable, what)
+    }
+
+    // date.time = 0 → setTime(0); date.time += 1 → setTime(getTime() + 1)
+    fn javaSetterCall(target: Expr, op: Token, value: Expr, s: JavaSetter, assignId: Int, at: Pos) {
+        let setter = s.setter
+        let implicit = jc.checker.implicitThis[assignId]
+        let recvType = javaReceiverType(target, implicit, at)
+        let receiver = javaReceiver(target, implicit, at)
+        let r = if isThisCode(receiver) { receiver } else { temp(coerce(receiver, TObj)) }
+        let raw = setter.params[0].raw
+        let getter = s.getter
+        var v = voidCode
+        if op.type == EQ || getter == null {
+            v = coerce(expr(value), rawJT(raw))
+        }
+        if op.type != EQ && getter != null {
+            let what = "Java's {javaShortName(getter.declaring)}.{getter.name}()"
+            let current = temp(coerce(invoke("{receiverText(r, recvType, getter.declaring)}.{getter.name}()", getter.rawReturns, getter.checked, false, what), rawJT(getter.rawReturns)))
+            v = arithmetic(opOf(op.type), current, expr(value), rawJT(raw))
+        }
+        javaStatement("{receiverText(r, recvType, setter.declaring)}.{setter.name}({toJava(v, raw)})", setter.checked)
+    }
+
+    // point.x = 3, point.x += 1 for Java fields
+    fn javaFieldSet(target: Expr, op: Token, value: Expr, f: JField, assignId: Int, at: Pos) {
+        var place = "{canon(f.declaring)}.{f.name}"
+        if !f.isStatic {
+            let implicit = jc.checker.implicitThis[assignId]
+            let recvType = javaReceiverType(target, implicit, at)
+            let receiver = javaReceiver(target, implicit, at)
+            let r = if isThisCode(receiver) { receiver } else { temp(coerce(receiver, TObj)) }
+            place = "{receiverText(r, recvType, f.declaring)}.{f.name}"
+        }
+        if op.type == EQ {
+            emit("{place} = {toJava(coerce(expr(value), rawJT(f.raw)), f.raw)};")
+            return
+        }
+        let zt = rawJT(f.raw)
+        let current = temp(coerce(fromJava(place, f.raw, false, f.name), zt))
+        let result = arithmetic(opOf(op.type), current, expr(value), zt)
+        emit("{place} = {toJava(result, f.raw)};")
+    }
+
+    // A lambda or function value where Java wants an interface (Runnable, Comparator, ...)
+    fn samValue(e: Expr, iface: JavaClass): JCode {
+        let f = coerce(exprRaw(e, false), TObj)
+        let name = canon(iface.name)
+        return plainCode("(({name}) zyn.runtime.Zyn.sam({name}.class, (zyn.runtime.Fn) ({f.text})))", TObj)
+    }
+}
+
+// How a value of the Java class [raw] is kept in Zyn
+fn rawJT(raw: String): JT = match raw {
+    "long" -> TLong
+    "int" -> TLong
+    "short" -> TLong
+    "byte" -> TLong
+    "double" -> TDouble
+    "float" -> TDouble
+    "boolean" -> TBool
+    "char" -> TChar
+    "java.lang.String" -> TStr
+    _ -> TObj
+}
+
+// An Object holding a value for a Java parameter of class [raw], as that class
+fn javaUnbox(text: String, raw: String): String = match raw {
+    "long" -> "((java.lang.Number) ({text})).longValue()"
+    "int" -> "((java.lang.Number) ({text})).intValue()"
+    "short" -> "((java.lang.Number) ({text})).shortValue()"
+    "byte" -> "((java.lang.Number) ({text})).byteValue()"
+    "double" -> "((java.lang.Number) ({text})).doubleValue()"
+    "float" -> "((java.lang.Number) ({text})).floatValue()"
+    "boolean" -> "((java.lang.Boolean) ({text})).booleanValue()"
+    "char" -> "((java.lang.Character) ({text})).charValue()"
+    _ -> "(({canon(raw)}) ({text}))"
+}

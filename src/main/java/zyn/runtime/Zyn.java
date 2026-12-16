@@ -431,6 +431,41 @@ public final class Zyn {
         return failed == 0 ? 0 : 1;
     }
 
+    /** Runs a compiled program's tests: java zyn.runtime.Zyn --test HelloZyn hello.zyn (zyn-compiler's JVM tests). */
+    public static void main(String[] commandLine) throws InterruptedException {
+        if (commandLine.length != 3 || !commandLine[0].equals("--test")) {
+            System.err.println("Usage: java zyn.runtime.Zyn --test CLASS FILE");
+            System.exit(64);
+        }
+        Class<?> program;
+        try {
+            program = Class.forName(commandLine[1]);
+        } catch (ClassNotFoundException e) {
+            System.err.println("Internal error in Zyn: no class " + commandLine[1]);
+            System.exit(71);
+            return;
+        }
+        int[] exitCode = {0};
+        Thread thread = new Thread(null, () -> exitCode[0] = runTests(program, commandLine[2], System.err), "zyn-main", 1L << 30);
+        thread.start();
+        thread.join();
+        STDOUT.flush();
+        System.exit(exitCode[0]);
+    }
+
+    /**
+     * Throws [e] on unchanged. Generated Java calls Java methods that declare checked exceptions in a try that
+     * does this, since Zyn doesn't make callers catch them: throw zyn.runtime.Zyn.sneaky(e).
+     */
+    public static RuntimeException sneaky(Throwable e) {
+        throw Zyn.<RuntimeException>rethrow(e);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T rethrow(Throwable e) throws T {
+        throw (T) e;
+    }
+
     /** "Runtime error: Division by zero\n  --> bench.zyn:5" using the Zyn line from the stack trace. */
     public static String describe(Throwable e) {
         String message;
