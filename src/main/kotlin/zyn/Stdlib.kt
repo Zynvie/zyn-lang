@@ -456,6 +456,14 @@ class Stdlib(private val interp: Interpreter) {
             val command = (a[0] as ZynList).items.map { str(it, "runAttached", p) }
             javaCall(p) { zyn.runtime.Std.fn___runAttached(command) }
         }
+        function("__startProcess", 1..1) { a, p ->
+            val command = (a[0] as ZynList).items.map { str(it, "startProcess", p) }
+            javaCall(p) { zyn.runtime.Std.fn___startProcess(command) }
+        }
+        function("__processWrite", 2..2) { a, p -> javaCall(p) { zyn.runtime.Std.fn___processWrite(int(a[0], "write", p), str(a[1], "write", p)) } }
+        function("__processReadLine", 1..1) { a, p -> javaCall(p) { zyn.runtime.Std.fn___processReadLine(int(a[0], "readLine", p)) } }
+        function("__processCloseInput", 1..1) { a, p -> javaCall(p) { zyn.runtime.Std.fn___processCloseInput(int(a[0], "closeInput", p)); Unit } }
+        function("__processWait", 1..1) { a, p -> javaCall(p) { zyn.runtime.Std.fn___processWait(int(a[0], "wait", p)) } }
     }
 
     // ---- Creating collections --------------------------------------------

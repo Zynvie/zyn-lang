@@ -151,6 +151,42 @@ fn runAttached(command: List<String>): Result<Int, String> {
     return Err(r[1])
 }
 
+// A program started by startProcess, running alongside this one: write to its input, read its output a line at a
+// time, then wait for it to end. What it prints to its error output shows up as it prints it. [id] is its number
+// in this program.
+class Process(let id: Int) {
+    // Writes [text] to the program's input (UTF-8). Add "\n" to end a line: nothing else is added.
+    fn write(text: String): Result<Unit, String> {
+        let error = __processWrite(id, text)
+        if error != null {
+            return Err(error)
+        }
+        return Ok(__done())
+    }
+
+    // The next line the program printed, without its line break, waiting for it if needed; null once its output
+    // has ended
+    fn readLine(): String? = __processReadLine(id)
+
+    // Closes the program's input, so it reads an end: programs that read until the end of their input then go on
+    fn closeInput() {
+        __processCloseInput(id)
+    }
+
+    // Closes the program's input, skips the rest of its output, waits for it to end and returns its exit code
+    fn wait(): Int = __processWait(id)
+}
+
+// Starts a program (the first item: a name found on the PATH, or a path) with arguments (the rest), without waiting
+// for it: write to it and read from it with the Process. No shell is involved, so arguments need no quoting.
+fn startProcess(command: List<String>): Result<Process, String> {
+    let r = __startProcess(command)
+    if r[0] == "ok" {
+        return Ok(Process(r[1].toIntOrNull() ?? -1))
+    }
+    return Err(r[1])
+}
+
 // ---- Errors ----
 
 // Runs [block] and gives its value, or Err with the message of the runtime error that stopped it (a panic, a failed

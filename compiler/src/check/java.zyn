@@ -1,0 +1,338 @@
+// Java classes as the compiler sees them. zyn-compiler is a native program and can't look inside Java classes, so
+// it asks the Java helper (compiler/java/ZynJava.java, embedded as JAVA_HELPER_SOURCE): it compiles it with javac
+// once (into ~/.zyn/java-helper), starts it with the program's classpath, and asks it about each class it needs,
+// a line at a time. The helper's answers are JSON; here they become JavaClass values.
+//
+// Java class names are binary names, as the JVM has them: java.util.Map$Entry. Zyn's types for Java classes use
+// them too.
+
+import json.{Json, parseJson, get, text, int, bool, items, isNull}
+import check.javahelper.{JAVA_HELPER_SOURCE}
+import gen.zig.{zynHome, hashName, onWindows}
+
+// A Java type in a signature: a class (with its type arguments, if it has any here), a type variable, or an array
+enum JType {
+    // [typeParamCount]: how many type parameters the class has (List has 1), whether given here or not
+    JClass(name: String, typeParamCount: Int, args: List<JType>)
+    JVar(name: String)
+    JArray(item: JType)
+}
+
+// A parameter: its name (if the class file has it), its type, the class it has at run time ("int",
+// "java.lang.String", "java.lang.String[]"), and whether it's marked as never null
+data JParam(name: String?, type: JType, raw: String, notNull: Bool)
+
+data JMethod(
+    name: String,
+    isStatic: Bool,
+    isAbstract: Bool,
+    isFinal: Bool,
+    isPublic: Bool,
+    isProtected: Bool,
+    varargs: Bool,
+    // The class or interface it's declared in
+    declaring: String,
+    declaringInterface: Bool,
+    typeParams: List<String>,
+    params: List<JParam>,
+    returns: JType,
+    rawReturns: String,
+    // Its result may be null
+    nullable: Bool,
+    // Its JVM descriptor, like (Ljava/lang/String;)V
+    descriptor: String,
+)
+
+data JConstructor(isProtected: Bool, varargs: Bool, typeParams: List<String>, params: List<JParam>, descriptor: String)
+
+data JField(name: String, isStatic: Bool, isFinal: Bool, isPublic: Bool, declaring: String, type: JType, raw: String, nullable: Bool)
+
+// An element of an annotation: @Retention(value = ...) has value
+data JAnnotationElement(name: String, type: String, hasDefault: Bool)
+
+data JavaClass(
+    name: String,
+    isInterface: Bool,
+    isEnum: Bool,
+    isAnnotation: Bool,
+    isAbstract: Bool,
+    isFinal: Bool,
+    typeParams: List<String>,
+    // Its superclass (if it has one) and the interfaces it implements, with their type arguments
+    supers: List<JType>,
+    // Every class and interface it is, itself included
+    ancestors: List<String>,
+    // How many classes deep it is: Object is 1
+    depth: Int,
+    // The methods Zyn can call on it, static or not, inherited ones too: the first of each signature counts
+    methods: List<JMethod>,
+    fields: List<JField>,
+    // Public and protected ones
+    constructors: List<JConstructor>,
+    // A functional interface's one abstract method, as name + descriptor
+    sam: String?,
+    enumConstants: List<String>,
+    // Its public methods' and fields' names, for "did you mean"
+    memberNames: List<String>,
+    // An annotation's @Target (null: anywhere) and elements
+    targets: List<String>?,
+    elements: List<JAnnotationElement>,
+    // A class it uses that isn't on the classpath: then nothing else is known about it
+    needs: String?,
+)
+
+// How a Java class name is shown: java.util.Map$Entry → Map.Entry
+fn javaShortName(name: String): String {
+    let dot = lastIndexOf(name, '.')
+    return name.substring(dot + 1).replace("$", ".")
+}
+
+fn lastIndexOf(text: String, c: Char): Int {
+    let chars = text.toList()
+    var i = chars.size - 1
+    while i >= 0 && chars[i] != c {
+        i -= 1
+    }
+    return i
+}
+
+// The Java classes of a program: the JDK's, and those of its classpath (jars and folders)
+class JavaClasses(let classpath: List<String>) {
+    var helper: Process? = null
+    // Why the helper couldn't be started (then every class is missing)
+    var problem: String? = null
+    var started = false
+    let found = mutableMapOf<String, JavaClass?>()
+    // Classes compiled for a newer Java than the one that runs the helper: name → that Java's version
+    let tooNew = mutableMapOf<String, Int>()
+    var names: List<String>? = null
+
+    // The public class with this full name ("java.util.Map.Entry" finds the nested class too), or null
+    fn find(name: String): JavaClass? {
+        if found.containsKey(name) {
+            return found[name] ?? null
+        }
+        let answer = ask("class {name}")
+        if answer == null || answer.get("missing")?.bool() == true {
+            let v = answer?.get("tooNew")?.int()
+            if v != null {
+                tooNew[name] = v
+            }
+            found[name] = null
+            return null
+        }
+        let c = readClass(answer)
+        found[name] = c
+        // Also under its binary name (java.util.Map$Entry for java.util.Map.Entry)
+        found[c.name] = c
+        return c
+    }
+
+    // Every class that can be imported: the JDK's (its public packages) and the classpath's
+    fn allNames(): List<String> {
+        let known = names
+        if known != null {
+            return known
+        }
+        let answer = ask("classes")
+        let result = (answer?.items() ?? []).map({ n -> n.text() ?? "" })
+        names = result
+        return result
+    }
+
+    // Ends the helper, if it was started
+    fn close() {
+        let h = helper
+        if h != null {
+            h.write("exit\n")
+            h.wait()
+            helper = null
+        }
+    }
+
+    fn ask(request: String): Json? {
+        let h = start()
+        if h == null {
+            return null
+        }
+        if h.write(request + "\n").isErr() {
+            return stopped()
+        }
+        let line = h.readLine()
+        if line == null {
+            return stopped()
+        }
+        return match parseJson(line) {
+            Ok(json) -> json
+            Err(_) -> stopped()
+        }
+    }
+
+    // The helper ended without answering
+    fn stopped(): Json? {
+        problem = "The Java helper stopped working"
+        helper = null
+        return null
+    }
+
+    fn start(): Process? {
+        if started {
+            return helper
+        }
+        started = true
+        match startHelper(classpath) {
+            Ok(p) -> helper = p
+            Err(message) -> problem = message
+        }
+        return helper
+    }
+}
+
+// ---- Starting the helper ----
+
+// A JDK program (java, javac): from $JAVA_HOME if it's set, else from the PATH
+fn jdkCommand(name: String): String {
+    let home = env("JAVA_HOME")
+    if home != null && home != "" {
+        let path = "{home}/bin/{name}" + if onWindows() { ".exe" } else { "" }
+        if fileExists(path) {
+            return path
+        }
+    }
+    return name
+}
+
+// The helper's class, compiled with javac the first time: the folder it's in
+fn helperFolder(): Result<String, String> {
+    let dir = "{zynHome()}/java-helper/{hashName(JAVA_HELPER_SOURCE)}"
+    if fileExists("{dir}/ZynJava.class") {
+        return Ok(dir)
+    }
+    match makeDirectory(dir) {
+        Err(e) -> return Err(e)
+        Ok(_) -> {}
+    }
+    writeFile("{dir}/ZynJava.java", JAVA_HELPER_SOURCE)
+    let javac = jdkCommand("javac")
+    return match runCommand([javac, "-nowarn", "-d", dir, "{dir}/ZynJava.java"]) {
+        Ok(r) -> if r.exitCode == 0 && fileExists("{dir}/ZynJava.class") {
+            Ok(dir)
+        } else {
+            Err("javac couldn't compile Zyn's Java helper:\n" + withoutJavaNotes(r.errorOutput + r.output).trim())
+        }
+        Err(_) -> Err("Java classes need a JDK, and javac wasn't found. Install one (version 21 or newer), and put it on the PATH or set JAVA_HOME")
+    }
+}
+
+// Without the lines the JVM prints when $JAVA_TOOL_OPTIONS (or the like) is set
+fn withoutJavaNotes(text: String): String = text.lines().filter({ l -> !l.startsWith("Picked up ") && !l.startsWith("NOTE: Picked up ") }).joinToString("\n")
+
+fn startHelper(classpath: List<String>): Result<Process, String> {
+    let dir = match helperFolder() {
+        Ok(d) -> d
+        Err(e) -> return Err(e)
+    }
+    let separator = if onWindows() { ";" } else { ":" }
+    var command = [jdkCommand("java"), "-Xshare:auto", "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "-cp", dir, "ZynJava", classpath.joinToString(separator)]
+    // The JVM says "Picked up JAVA_TOOL_OPTIONS: ..." on its error output, which is this program's: the helper
+    // goes without them
+    if !onWindows() {
+        for name in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"] {
+            if env(name) != null {
+                command = ["env", "-u", name] + command
+            }
+        }
+    }
+    return match startProcess(command) {
+        Ok(p) -> Ok(p)
+        Err(_) -> Err("Java classes need a JDK, and java wasn't found. Install one (version 21 or newer), and put it on the PATH or set JAVA_HOME")
+    }
+}
+
+// ---- Reading the answers ----
+
+fn readClass(j: Json): JavaClass {
+    let targets = j.get("targets")
+    return JavaClass(
+        j.get("name")?.text() ?? "",
+        flag(j, "interface"),
+        flag(j, "enum"),
+        flag(j, "annotation"),
+        flag(j, "abstract"),
+        flag(j, "final"),
+        strings(j.get("typeParams")),
+        (j.get("supers")?.items() ?? []).map({ t -> readType(t) }),
+        strings(j.get("ancestors")),
+        j.get("depth")?.int() ?? 1,
+        (j.get("methods")?.items() ?? []).map({ m -> readMethod(m) }),
+        (j.get("fields")?.items() ?? []).map({ f -> readField(f) }),
+        (j.get("constructors")?.items() ?? []).map({ c -> readConstructor(c) }),
+        j.get("sam")?.text(),
+        strings(j.get("enumConstants")),
+        strings(j.get("memberNames")),
+        if targets == null { null } else { strings(targets) },
+        (j.get("elements")?.items() ?? []).map({ e -> JAnnotationElement(e.get("name")?.text() ?? "", e.get("type")?.text() ?? "", flag(e, "hasDefault")) }),
+        j.get("needs")?.text(),
+    )
+}
+
+fn readMethod(j: Json): JMethod = JMethod(
+    j.get("name")?.text() ?? "",
+    flag(j, "static"),
+    flag(j, "abstract"),
+    flag(j, "final"),
+    flag(j, "public"),
+    flag(j, "protected"),
+    flag(j, "varargs"),
+    j.get("declaring")?.text() ?? "",
+    flag(j, "declaringInterface"),
+    strings(j.get("typeParams")),
+    readParams(j.get("params")),
+    readType(j.get("returns") ?? JsonNull),
+    j.get("rawReturns")?.text() ?? "",
+    flag(j, "nullable"),
+    j.get("descriptor")?.text() ?? "",
+)
+
+fn readConstructor(j: Json): JConstructor = JConstructor(
+    flag(j, "protected"),
+    flag(j, "varargs"),
+    strings(j.get("typeParams")),
+    readParams(j.get("params")),
+    j.get("descriptor")?.text() ?? "",
+)
+
+fn readField(j: Json): JField = JField(
+    j.get("name")?.text() ?? "",
+    flag(j, "static"),
+    flag(j, "final"),
+    flag(j, "public"),
+    j.get("declaring")?.text() ?? "",
+    readType(j.get("type") ?? JsonNull),
+    j.get("raw")?.text() ?? "",
+    flag(j, "nullable"),
+)
+
+fn readParams(j: Json?): List<JParam> = (j?.items() ?? []).map({ p ->
+    JParam(p.get("name")?.text(), readType(p.get("type") ?? JsonNull), p.get("raw")?.text() ?? "", flag(p, "notNull"))
+})
+
+fn readType(j: Json): JType {
+    let c = j.get("c")?.text()
+    if c != null {
+        return JClass(c, j.get("n")?.int() ?? 0, (j.get("a")?.items() ?? []).map({ a -> readType(a) }))
+    }
+    let v = j.get("v")?.text()
+    if v != null {
+        return JVar(v)
+    }
+    let item = j.get("arr")
+    if item != null {
+        return JArray(readType(item))
+    }
+    return JClass("java.lang.Object", 0, [])
+}
+
+fn flag(j: Json, name: String): Bool = j.get(name)?.bool() ?? false
+
+fn strings(j: Json?): List<String> = (j?.items() ?? []).map({ s -> s.text() ?? "" })

@@ -792,6 +792,127 @@ public final class Std {
         }
     }
 
+    // ---- Processes: programs started with startProcess, running alongside this one ----
+
+    private static final class Proc {
+        final String name;
+        final Process process;
+        final java.io.InputStream out;
+        java.io.OutputStream in;
+        boolean ended;
+        Integer code;
+
+        Proc(String name, Process process) {
+            this.name = name;
+            this.process = process;
+            this.out = new java.io.BufferedInputStream(process.getInputStream());
+            this.in = process.getOutputStream();
+        }
+    }
+
+    // Each one started, by its number (from 1)
+    private static final List<Proc> PROCS = new ArrayList<>();
+
+    private static Proc proc(long id) {
+        if (id < 1 || id > PROCS.size()) throw new ZynException("Runtime error", "There's no process with that number");
+        return PROCS.get((int) (id - 1));
+    }
+
+    /** ["ok", its number] or ["err", message]. Its error output is this one's. */
+    public static Object fn___startProcess(Object command) {
+        List<String> cmd = new ArrayList<>();
+        for (Object x : (List<?>) command) cmd.add((String) x);
+        if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
+        String name = cmd.get(0);
+        System.out.flush();
+        STDERR.flush();
+        Process process;
+        try {
+            process = new ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        } catch (java.io.IOException e) {
+            return okOr("err", cantStart(name, e));
+        }
+        PROCS.add(new Proc(name, process));
+        return okOr("ok", Integer.toString(PROCS.size()));
+    }
+
+    public static Object fn___processWrite(long id, String text) {
+        Proc p = proc(id);
+        if (p.in == null) return "Can't write to '" + p.name + "': its input is closed";
+        try {
+            p.in.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            p.in.flush();
+            return null;
+        } catch (java.io.IOException e) {
+            return "Can't write to '" + p.name + "': " + (stoppedReading(p, e) ? "it has stopped reading its input" : reason(e));
+        }
+    }
+
+    /** A broken pipe, or (as the JDK closes the input of a program that has ended) a closed stream. */
+    private static boolean stoppedReading(Proc p, java.io.IOException e) {
+        String m = String.valueOf(e.getMessage()).toLowerCase();
+        return m.contains("pipe") || m.contains("stream closed") || !p.process.isAlive();
+    }
+
+    /** The next line of its output, without the line break ("\n" or "\r\n"); null at the end. */
+    public static Object fn___processReadLine(long id) {
+        Proc p = proc(id);
+        if (p.ended) return null;
+        System.out.flush();
+        java.io.ByteArrayOutputStream line = new java.io.ByteArrayOutputStream();
+        try {
+            for (;;) {
+                int b = p.out.read();
+                if (b < 0) {
+                    p.ended = true;
+                    if (line.size() == 0) return null;
+                    break;
+                }
+                if (b == '\n') {
+                    byte[] bytes = line.toByteArray();
+                    int n = bytes.length > 0 && bytes[bytes.length - 1] == '\r' ? bytes.length - 1 : bytes.length;
+                    return new String(bytes, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+                }
+                line.write(b);
+            }
+        } catch (java.io.IOException e) {
+            p.ended = true;
+            if (line.size() == 0) return null;
+        }
+        return new String(line.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    public static void fn___processCloseInput(long id) {
+        Proc p = proc(id);
+        if (p.in == null) return;
+        try {
+            p.in.close();
+        } catch (java.io.IOException e) {
+            // closed anyway
+        }
+        p.in = null;
+    }
+
+    /** Closes its input, skips the rest of its output, waits for it to end and gives its exit code. */
+    public static long fn___processWait(long id) {
+        Proc p = proc(id);
+        if (p.code != null) return p.code;
+        fn___processCloseInput(id);
+        try {
+            p.out.transferTo(java.io.OutputStream.nullOutputStream());
+        } catch (java.io.IOException e) {
+            // nothing more to skip
+        }
+        p.ended = true;
+        try {
+            p.code = p.process.waitFor();
+        } catch (InterruptedException e) {
+            p.process.destroy();
+            p.code = -1;
+        }
+        return p.code;
+    }
+
     /** runCatching: null if [action] went well, or the message of the runtime error that stopped it. exit() isn't caught. */
     public static Object fn___catch(Object action) {
         try {
