@@ -1,0 +1,50 @@
+// "Did you mean ...?" for misspelled names, as in the Kotlin compiler's Suggest.kt
+
+// ". Did you mean 'name'?" for the candidate closest to [name], or "" if none is close
+fn didYouMean(name: String, candidates: List<String>): String {
+    var best: String? = null
+    var bestDistance = 0
+    let lower = name.lowercase()
+    for c in candidates {
+        if c == name || c.startsWith("<") {
+            continue
+        }
+        let d = editDistance(lower, c.lowercase())
+        if d > maxOf(1, minOf(name.length, c.length) / 3) {
+            continue
+        }
+        if best == null || d < bestDistance {
+            best = c
+            bestDistance = d
+        }
+    }
+    let found = best
+    if found == null {
+        return ""
+    }
+    return ". Did you mean '{found}'?"
+}
+
+// How many single-letter changes turn [a] into [b]. Swapping two neighbors counts as one ("nmae" -> "name")
+fn editDistance(a: String, b: String): Int {
+    let x = a.toList()
+    let y = b.toList()
+    let width = y.size + 1
+    let d = mutableListOf<Int>()
+    for i in 0..x.size {
+        for j in 0..y.size {
+            d.add(if i == 0 { j } else if j == 0 { i } else { 0 })
+        }
+    }
+    for i in 1..x.size {
+        for j in 1..y.size {
+            let cost = if x[i - 1] == y[j - 1] { 0 } else { 1 }
+            var best = minOf(minOf(d[(i - 1) * width + j] + 1, d[i * width + j - 1] + 1), d[(i - 1) * width + j - 1] + cost)
+            if i > 1 && j > 1 && x[i - 1] == y[j - 2] && x[i - 2] == y[j - 1] {
+                best = minOf(best, d[(i - 2) * width + j - 2] + 1)
+            }
+            d[i * width + j] = best
+        }
+    }
+    return d[x.size * width + y.size]
+}

@@ -1,0 +1,301 @@
+// Types used by the type checker, as in the Kotlin compiler's Types.kt.
+//
+//   SimpleType("Int", []), SimpleType("List", [Int])   named types, built-in or declared
+//   FnType([Int], Bool)                                (Int) -> Bool
+//   NullableType(String)                               String?
+//   ParamType("T")                                     a generic parameter, inside the function that declares it
+//   VarType(id)                                        an unknown that inference fills in, e.g. the T of a call to listOf()
+//   ErrorType                                          the type of something that already has an error; fits anywhere
+
+enum Type {
+    SimpleType(name: String, args: List<Type>)
+    FnType(params: List<Type>, ret: Type)
+    NullableType(inner: Type)
+    ParamType(name: String)
+    VarType(id: Int)
+    ErrorType
+}
+
+let tInt = SimpleType("Int", [])
+let tFloat = SimpleType("Float", [])
+let tBool = SimpleType("Bool", [])
+let tString = SimpleType("String", [])
+let tChar = SimpleType("Char", [])
+let tUnit = SimpleType("Unit", [])
+let tRange = SimpleType("Range", [])
+let tAny = SimpleType("Any", [])
+let tNothing = SimpleType("Nothing", [])
+
+// The type of the `null` literal
+let tNull = NullableType(tNothing)
+
+fn listOfType(t: Type): Type = SimpleType("List", [t])
+fn mapOfType(k: Type, v: Type): Type = SimpleType("Map", [k, v])
+
+// What each VarType is bound to (null while it's unknown), by its id
+let bindings = mutableListOf<Type?>()
+
+// The ids of the VarTypes bound so far, in order, so a failed attempt can be undone
+let trail = mutableListOf<Int>()
+
+fn freshVar(): Type {
+    bindings.add(null)
+    return VarType(bindings.size - 1)
+}
+
+fn boundOf(t: Type): Type? = match t {
+    VarType(id) -> bindings[id]
+    _ -> null
+}
+
+// Binds a VarType without recording it, so it is never undone
+fn settle(v: Type, t: Type) {
+    match v {
+        VarType(id) -> {
+            bindings[id] = t
+        }
+        _ -> {}
+    }
+}
+
+// Follows bound VarTypes, and flattens `T??` to `T?`
+fn norm(type: Type): Type {
+    var t = type
+    var next = boundOf(t)
+    while next != null {
+        t = next ?? t
+        next = boundOf(t)
+    }
+    return match t {
+        NullableType(inner) -> {
+            let i = norm(inner)
+            match i {
+                NullableType(_) -> i
+                ErrorType -> i
+                _ -> NullableType(i)
+            }
+        }
+        _ -> t
+    }
+}
+
+fn nullable(t: Type): Type {
+    let n = norm(t)
+    return match n {
+        NullableType(_) -> n
+        ErrorType -> n
+        _ -> NullableType(n)
+    }
+}
+
+fn nonNull(t: Type): Type {
+    let n = norm(t)
+    return match n {
+        NullableType(inner) -> norm(inner)
+        _ -> n
+    }
+}
+
+fn isNullable(t: Type): Bool = norm(t) is NullableType
+
+// The name of a named type, or null for other types
+fn simpleName(t: Type): String? = match norm(t) {
+    SimpleType(name, _) -> name
+    _ -> null
+}
+
+fn simpleArgs(t: Type): List<Type> = match norm(t) {
+    SimpleType(_, args) -> args
+    _ -> []
+}
+
+fn isVar(t: Type): Bool = norm(t) is VarType
+fn isError(t: Type): Bool = norm(t) is ErrorType
+
+// Replaces generic parameters, e.g. T -> Int
+fn substitute(t: Type, map: Map<String, Type>): Type {
+    let n = norm(t)
+    return match n {
+        ParamType(name) -> map[name] ?? n
+        SimpleType(name, args) -> if args.isEmpty() { n } else { SimpleType(name, args.map({ a -> substitute(a, map) })) }
+        FnType(params, ret) -> FnType(params.map({ p -> substitute(p, map) }), substitute(ret, map))
+        NullableType(inner) -> nullable(substitute(inner, map))
+        _ -> n
+    }
+}
+
+// How a type is written in error messages. Unknown types show as `?`
+fn show(t: Type): String = match norm(t) {
+    SimpleType(name, args) -> {
+        let shown = if name.contains(".") { name.split(".").last() } else { name }
+        if args.isEmpty() { shown } else { shown + "<" + args.joinToString(", ", { a -> show(a) }) + ">" }
+    }
+    FnType(params, ret) -> "(" + params.joinToString(", ", { p -> show(p) }) + ") -> " + show(ret)
+    NullableType(inner) -> {
+        let i = norm(inner)
+        if i == tNothing {
+            "null"
+        } else if i is FnType {
+            "(" + show(i) + ")?"
+        } else {
+            show(i) + "?"
+        }
+    }
+    ParamType(name) -> name
+    _ -> "?"
+}
+
+// ---- Unifying: does one type fit where another is expected? ----
+
+// The checker's way to find a class type's direct supertypes (its superclass and interfaces)
+let supertypeFinders = mutableListOf<(Type) -> List<Type>>()
+
+fn supertypes(t: Type): List<Type> {
+    if supertypeFinders.isEmpty() {
+        return []
+    }
+    let find = supertypeFinders[0]
+    return find(t)
+}
+
+fn markTrail(): Int = trail.size
+
+fn undoTo(mark: Int) {
+    while trail.size > mark {
+        let id = trail.removeAt(trail.size - 1)
+        bindings[id] = null
+    }
+}
+
+// True if [actual] fits where [expected] is wanted, filling in unknowns. Undoes its bindings if not
+fn assignable(actual: Type, expected: Type): Bool {
+    let m = markTrail()
+    let ok = sub(actual, expected)
+    if !ok {
+        undoTo(m)
+    }
+    return ok
+}
+
+// True if the two types are the same (after filling in unknowns)
+fn sameType(a: Type, b: Type): Bool {
+    let m = markTrail()
+    let ok = sub(a, b) && sub(b, a)
+    if !ok {
+        undoTo(m)
+    }
+    return ok
+}
+
+fn bind(id: Int, t: Type): Bool {
+    if occurs(id, t) {
+        return false
+    }
+    bindings[id] = t
+    trail.add(id)
+    return true
+}
+
+fn occurs(id: Int, t: Type): Bool = match norm(t) {
+    VarType(other) -> other == id
+    SimpleType(_, args) -> args.any({ a -> occurs(id, a) })
+    FnType(params, ret) -> params.any({ p -> occurs(id, p) }) || occurs(id, ret)
+    NullableType(inner) -> occurs(id, inner)
+    _ -> false
+}
+
+fn sub(actual: Type, expected: Type): Bool {
+    let a = norm(actual)
+    let b = norm(expected)
+    if a == b {
+        return true
+    }
+    if a is ErrorType || b is ErrorType {
+        return true
+    }
+    // Nothing fits anywhere (and teaches us nothing)
+    if a == tNothing {
+        return true
+    }
+    match a {
+        VarType(id) -> return bind(id, b)
+        _ -> {}
+    }
+    match b {
+        VarType(id) -> return bind(id, a)
+        _ -> {}
+    }
+    match b {
+        NullableType(bInner) -> {
+            return match a {
+                NullableType(aInner) -> aInner == tNothing || sub(aInner, bInner)
+                _ -> sub(a, bInner)
+            }
+        }
+        _ -> {}
+    }
+    if a is NullableType {
+        return false
+    }
+    if b == tAny {
+        return true
+    }
+    match a {
+        SimpleType(aName, aArgs) -> match b {
+            SimpleType(bName, bArgs) -> return simpleSub(a, aName, aArgs, bName, bArgs)
+            _ -> return false
+        }
+        FnType(aParams, aRet) -> match b {
+            // Parameters go the other way
+            FnType(bParams, bRet) -> return aParams.size == bParams.size && allSub(bParams, aParams) && sub(aRet, bRet)
+            _ -> return false
+        }
+        ParamType(aName) -> match b {
+            ParamType(bName) -> return aName == bName
+            _ -> return false
+        }
+        _ -> return false
+    }
+}
+
+// sub() for each pair, in order, stopping at the first that fails
+fn allSub(xs: List<Type>, ys: List<Type>): Bool {
+    for i in 0..<xs.size {
+        if !sub(xs[i], ys[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn invariant(a: Type, b: Type): Bool = sub(a, b) && sub(b, a)
+
+fn simpleSub(a: Type, aName: String, aArgs: List<Type>, bName: String, bArgs: List<Type>): Bool {
+    if aName == bName {
+        if aArgs.size != bArgs.size {
+            return false
+        }
+        return match aName {
+            "MutableList" -> invariant(aArgs[0], bArgs[0])
+            "MutableMap" -> invariant(aArgs[0], bArgs[0]) && invariant(aArgs[1], bArgs[1])
+            "Map" -> invariant(aArgs[0], bArgs[0]) && sub(aArgs[1], bArgs[1])
+            // Read-only lists and records can't be changed, so List<Int> fits List<Int?>, Box<Nothing> fits Box<Int>
+            _ -> allSub(aArgs, bArgs)
+        }
+    }
+    return match bName {
+        "List" -> aName == "MutableList" && sub(aArgs[0], bArgs[0])
+        "Map" -> aName == "MutableMap" && invariant(aArgs[0], bArgs[0]) && sub(aArgs[1], bArgs[1])
+        "Iterable" -> match aName {
+            "List" -> sub(aArgs[0], bArgs[0])
+            "MutableList" -> sub(aArgs[0], bArgs[0])
+            "Range" -> sub(tInt, bArgs[0])
+            _ -> false
+        }
+        // Bounds used by built-in signatures
+        "Number" -> aName == "Int" || aName == "Float"
+        "Comparable" -> aName == "Int" || aName == "Float" || aName == "String" || aName == "Char" || aName == "Bool"
+        // A class fits where its superclass or interfaces are expected
+        _ -> supertypes(a).any({ s -> sub(s, SimpleType(bName, bArgs)) })
+    }
+}

@@ -10,12 +10,17 @@ import kotlin.test.fail
 /**
  * The compiler written in Zyn (compiler/) must work exactly like this one: the same tokens, and the same errors.
  * It's built as a native executable (so these tests need Zig), then run on every Zyn file in the repository,
- * every example in the docs, the prelude and the cases below, and its output is compared with this compiler's.
+ * every example in the docs, the prelude, the programs in the other tests and the cases below, and its output is
+ * compared with this compiler's.
  */
 class SelfHostTest {
     companion object {
         private val root = File(".").canonicalFile
-        private val work by lazy { kotlin.io.path.createTempDirectory("zyn-selfhost").toFile() }
+        private val work by lazy {
+            kotlin.io.path.createTempDirectory("zyn-selfhost").toFile().also { dir ->
+                Runtime.getRuntime().addShutdownHook(Thread { dir.deleteRecursively() })
+            }
+        }
 
         /** The Zyn-written compiler, built once for all tests. */
         private val compiler: File by lazy {
@@ -39,6 +44,40 @@ class SelfHostTest {
                     .mapIndexed { i, m -> "docs/${md.nameWithoutExtension}-${i + 1}.zyn" to m.groupValues[1] }.toList()
             }
             files + docs + listOf("prelude.zyn" to PRELUDE)
+        }
+
+        /**
+         * The programs in this compiler's tests, many of them with mistakes on purpose: each string literal that is
+         * the first argument of a call, like run("...") or typeError("""..."""), in src/test/kotlin.
+         */
+        val testPrograms: List<Pair<String, String>> by lazy {
+            val literal = Regex("""\(\s*(\"\"\"(.*?)\"\"\"|"((?:\\.|[^"\\\n])*)")""", RegexOption.DOT_MATCHES_ALL)
+            val seen = HashSet<String>()
+            File(root, "src/test/kotlin/zyn").listFiles { f -> f.name.endsWith("Test.kt") && f.name != "SelfHostTest.kt" }!!
+                .sortedBy { it.name }.flatMap { file ->
+                    literal.findAll(file.readText()).mapNotNull { m ->
+                        val raw = m.groups[2]?.value
+                        val text = raw?.trimIndent() ?: unescapeKotlin(m.groupValues[3])
+                        text?.takeIf { '$' !in it && it.isNotBlank() && seen.add(it) }
+                    }.mapIndexed { i, text -> "tests/${file.nameWithoutExtension}-${i + 1}.zyn" to text }.toList()
+                }
+        }
+
+        /** The value of a Kotlin string literal's text, or null if it has escapes this doesn't know. */
+        private fun unescapeKotlin(text: String): String? {
+            val sb = StringBuilder()
+            var i = 0
+            while (i < text.length) {
+                val c = text[i++]
+                if (c != '\\') { sb.append(c); continue }
+                if (i >= text.length) return null
+                when (text[i++]) {
+                    'n' -> sb.append('\n'); 't' -> sb.append('\t'); 'r' -> sb.append('\r')
+                    '"' -> sb.append('"'); '\\' -> sb.append('\\'); '\'' -> sb.append('\''); '$' -> sb.append('$')
+                    else -> return null
+                }
+            }
+            return sb.toString()
         }
     }
 
@@ -98,12 +137,12 @@ class SelfHostTest {
     }
 
     /** Writes each (name, source) to a file and compares what both compilers make of it with [command]. */
-    private fun compare(command: String, cases: List<Pair<String, String>>, expected: (String, String) -> Triple<Int, String, String>) {
+    private fun compare(command: String, cases: List<Pair<String, String>>, expected: (String, String) -> Triple<Int, String, String>?) {
         assumeTrue(hasZig(), "Zig is not installed")
         val failures = mutableListOf<String>()
         for ((name, source) in cases) {
             val file = File(work, name).also { it.parentFile.mkdirs(); it.writeText(source) }
-            val want = expected(source, file.path)
+            val want = expected(source, file.path) ?: continue
             val got = runCompiler(command, file.path)
             if (want != got) {
                 val (wantLines, gotLines) = (want.second + want.third).lines() to (got.second + got.third).lines()
@@ -234,4 +273,63 @@ class SelfHostTest {
         )
         compare("ast", cases.mapIndexed { i, s -> "parse-${i + 1}.zyn" to s }, ::expectedTree)
     }
+
+    // ---- The type checker ----
+
+    /** What this compiler's checker gives for a file: (exit code, "", error output) as `zyn run` shows it; null if it uses Java. */
+    private fun expectedCheck(source: String, path: String): Triple<Int, String, String>? {
+        val file = File(path)
+        val loader = ModuleLoader(file.parentFile)
+        val sources = { mapOf(path to source) + loader.sources }
+        return try {
+            val program = Parser(Lexer(source, file = path).tokenize()).parseProgram()
+            val checker = Checker(loader)
+            val errors = checker.check(program, preludeProgram())
+            if (checker.usesJava) return null
+            val err = StringBuilder()
+            if (errors.isEmpty() && checker.warnings.isNotEmpty()) {
+                val sorted = checker.warnings.distinctBy { it.pos to it.message }
+                    .sortedWith(compareBy({ it.pos?.file }, { it.pos?.line }, { it.pos?.col }))
+                err.append(sorted.joinToString("\n\n") { formatError(it, sources(), path) } + "\n\n")
+            }
+            if (errors.isNotEmpty()) {
+                err.append(errors.take(10).joinToString("\n\n") { formatError(it, sources(), path) } + "\n")
+                if (errors.size > 10) err.append("\n... and ${errors.size - 10} more errors\n")
+            }
+            Triple(if (errors.isEmpty()) 0 else 65, "", err.toString())
+        } catch (e: ZynError) {
+            Triple(65, "", formatError(e, sources(), path) + "\n")
+        }
+    }
+
+    @Test
+    fun `the same type errors and warnings for every Zyn file`() {
+        compare("check", corpus, ::expectedCheck)
+    }
+
+    @Test
+    fun `the same type errors and warnings for the programs in the tests`() {
+        compare("check", testPrograms, ::expectedCheck)
+    }
+
+    @Test
+    fun `the built-in signatures and prelude in the Zyn-written compiler are up to date`() {
+        val file = File(root, "compiler/src/check/builtins.zyn")
+        val expected = builtinSources()
+        if (!file.isFile || file.readText() != expected) {
+            file.writeText(expected)
+            fail("${file.path} was out of date, and has been written again. Commit it")
+        }
+    }
+}
+
+/** compiler/src/check/builtins.zyn: the built-in signatures (StdlibTypes.kt) and the prelude (Prelude.kt) as Zyn strings. */
+fun builtinSources(): String {
+    fun escape(line: String) = line.replace("\\", "\\\\").replace("\"", "\\\"").replace("{", "\\{").replace("}", "\\}")
+        .replace("\t", "\\t").replace("\r", "\\r")
+    fun lines(name: String, text: String) =
+        "let $name = [\n" + text.split("\n").joinToString(",\n") { "    \"" + escape(it) + "\"" } + "\n].joinToString(\"\\n\")\n"
+    return "// The built-in signatures and the prelude, from the Kotlin compiler's StdlibTypes.kt and Prelude.kt.\n" +
+        "// SelfHostTest writes this file: don't change it by hand.\n\n" +
+        "let PRELUDE_FILE = \"$PRELUDE_FILE\"\n\n" + lines("STDLIB_SIGNATURES", STDLIB_SIGNATURES) + "\n" + lines("PRELUDE", PRELUDE)
 }

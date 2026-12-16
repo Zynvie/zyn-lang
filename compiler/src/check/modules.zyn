@@ -1,0 +1,45 @@
+// Finds and parses imported files, as the Kotlin compiler's ModuleLoader does. `import utils.text` loads
+// utils/text.zyn from the program's folder, whichever file the import is in. Each file is parsed once.
+
+import syntax.token.{Pos}
+import syntax.ast.{Stmt}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import report.{sources}
+
+// A parsed file that other files can import. [file] is its path from the program's folder, like "utils/text.zyn"
+data Module(name: String, file: String, program: List<Stmt>)
+
+// [baseDir] is the program's folder ("" for the current folder)
+class ModuleLoader(let baseDir: String) {
+    let cache = mutableMapOf<String, Module>()
+
+    fn pathOf(file: String): String = if baseDir.isEmpty() { file } else { baseDir + "/" + file }
+
+    // True if `import` of [path] finds a .zyn file
+    fn exists(path: List<String>): Bool {
+        let file = path.joinToString("/") + ".zyn"
+        return cache.containsKey(file) || (fileExists(pathOf(file)) && !isDirectory(pathOf(file)))
+    }
+
+    // The module, or the message of the import error
+    fn load(path: List<String>): Result<Module, String> {
+        let file = path.joinToString("/") + ".zyn"
+        let cached = cache[file]
+        if cached != null {
+            return Ok(cached)
+        }
+        let dotted = path.joinToString(".")
+        if !exists(path) {
+            return Err("Can't find the module '{dotted}'. Looked for {file}")
+        }
+        let source = match readFile(pathOf(file)) {
+            Ok(text) -> text
+            Err(_) -> return Err("Can't find the module '{dotted}'. Looked for {file}")
+        }
+        sources[file] = source
+        let module = Module(dotted, file, Parser(Lexer(source, file).tokenize()).parseProgram())
+        cache[file] = module
+        return Ok(module)
+    }
+}

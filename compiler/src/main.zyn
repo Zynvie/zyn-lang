@@ -2,13 +2,18 @@
 //
 //     zyn-compiler tokens FILE    prints the file's tokens
 //     zyn-compiler ast FILE       prints the file's syntax tree
+//     zyn-compiler check FILE     prints the program's type errors and warnings
 //
-// (Both are for comparing with the Kotlin compiler.)
+// (These are for comparing with the Kotlin compiler.)
 
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import report.{sources}
+import report.{sources, formatError}
 import debug.{dumpTokens, dumpTree}
+import check.checker.{Checker}
+import check.modules.{ModuleLoader}
+import check.builtins.{PRELUDE, PRELUDE_FILE}
+import check.symbols.{Problem}
 
 fn main(args: List<String>) {
     if args.size != 2 {
@@ -18,12 +23,13 @@ fn main(args: List<String>) {
     match args[0] {
         "tokens" -> print(dumpTokens(read(file), file))
         "ast" -> print(dumpTree(Parser(Lexer(read(file), file).tokenize()).parseProgram()))
+        "check" -> check(file)
         _ -> usage()
     }
 }
 
 fn usage(): Nothing {
-    eprintln("Usage: zyn-compiler tokens|ast FILE")
+    eprintln("Usage: zyn-compiler tokens|ast|check FILE")
     exit(64)
 }
 
@@ -39,4 +45,41 @@ fn read(path: String): String {
             exit(66)
         }
     }
+}
+
+// At most this many errors are shown
+let maxErrors = 10
+
+// Type-checks a program, and shows its errors (or, if there are none, its warnings) like `zyn run` does
+fn check(file: String) {
+    let program = Parser(Lexer(read(file), file).tokenize()).parseProgram()
+    sources[PRELUDE_FILE] = PRELUDE
+    let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
+    let folder = if file.contains("/") { file.substring(0, lastSlash(file)) } else { "" }
+    let checker = Checker(ModuleLoader(folder))
+    let errors = checker.check(program, prelude)
+    if errors.isEmpty() && checker.warnings.isNotEmpty() {
+        let sorted = checker.warnings.distinct().sortedBy({ w -> w.pos.col }).sortedBy({ w -> w.pos.line }).sortedBy({ w -> w.pos.file })
+        eprintln(sorted.joinToString("\n\n", { w -> show(w) }) + "\n")
+    }
+    if errors.isNotEmpty() {
+        eprintln(errors.take(maxErrors).joinToString("\n\n", { e -> show(e) }))
+        if errors.size > maxErrors {
+            eprintln("\n... and {errors.size - maxErrors} more errors")
+        }
+        exit(65)
+    }
+}
+
+fn show(problem: Problem): String = formatError(problem.kind, problem.message, problem.pos)
+
+fn lastSlash(text: String): Int {
+    var at = -1
+    let chars = text.toList()
+    for i in 0..<chars.size {
+        if chars[i] == '/' {
+            at = i
+        }
+    }
+    return at
 }
