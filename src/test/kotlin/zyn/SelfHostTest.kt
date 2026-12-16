@@ -624,6 +624,35 @@ class SelfHostTest {
     }
 
     @Test
+    fun `zyn-compiler downloads Zig when there's none`() {
+        // Downloads 80 MB, so only when asked: ZYN_TEST_ZIG_DOWNLOAD=1
+        if (System.getenv("ZYN_TEST_ZIG_DOWNLOAD") != "1") return
+        val dir = File(work, "zig-download").also { it.deleteRecursively(); it.mkdirs() }
+        // Only the tools the download uses: no Zig, and no Python that has it
+        val bin = File(dir, "bin").also { it.mkdirs() }
+        for (tool in listOf("uname", "curl", "unzip", "sha256sum", "chmod", "mv", "rm")) {
+            val path = System.getenv("PATH").split(File.pathSeparator).map { File(it, tool) }.firstOrNull { it.canExecute() } ?: continue
+            java.nio.file.Files.createSymbolicLink(File(bin, tool).toPath(), path.toPath())
+        }
+        File(dir, "a.zyn").writeText("println(\"native hi\")\n")
+        val run = { home: String ->
+            val builder = ProcessBuilder(compiler.path, "run", "--native", "a.zyn").directory(dir)
+            builder.environment().apply { put("PATH", bin.path); put("ZYN_HOME", File(dir, home).path); remove("ZYN_ZIG") }
+            val process = builder.start()
+            val out = process.inputStream.bufferedReader().readText()
+            val err = process.errorStream.bufferedReader().readText()
+            Triple(process.waitFor(), out, err)
+        }
+        val first = run("home")
+        assertEquals(0 to "native hi\n", first.first to first.second, first.third)
+        assertContains(first.third, "Downloading Zig ${ZigDownload.VERSION}")
+        assertContains(first.third, "Zig ${ZigDownload.VERSION} is ready.")
+        // A second time, it's already there
+        assertEquals(Triple(0, "native hi\n", ""), run("home"))
+        dir.deleteRecursively()
+    }
+
+    @Test
     fun `zyn-compiler's REPL shows what zyn's does`() {
         val dir = File(work, "repl").also { it.mkdirs() }
         File(dir, "shapes.zyn").writeText("data Point(x: Int, y: Int)\nfn Point.sum(): Int = x + y\n")

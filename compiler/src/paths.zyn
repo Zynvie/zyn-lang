@@ -1,9 +1,36 @@
 // Paths of files and folders, as strings with '/' between the parts
 
-// The current folder as an absolute path (from $PWD), or "." if it isn't known
+// The current folder as an absolute path (from $PWD, which shells set, or else from pwd or cmd's cd), or "." if it
+// isn't known
 fn currentFolder(): String {
     let pwd = env("PWD")
-    return if pwd != null && !pwd.isBlank() { normalize(pwd) } else { "." }
+    if pwd != null && !pwd.isBlank() {
+        return normalize(pwd)
+    }
+    let known = askedFolder
+    if known != null {
+        return known
+    }
+    askedFolder = askForFolder()
+    return askedFolder ?? "."
+}
+
+// The current folder, once currentFolder had to ask for it
+var askedFolder: String? = null
+
+// The current folder from pwd or cmd's cd, or "." if neither tells
+fn askForFolder(): String {
+    let command = if env("OS") == "Windows_NT" { ["cmd", "/c", "cd"] } else { ["pwd"] }
+    match runCommand(command) {
+        Ok(r) -> {
+            let shown = r.output.trim()
+            if r.exitCode == 0 && isAbsolute(shown) {
+                return normalize(shown)
+            }
+        }
+        Err(_) -> {}
+    }
+    return "."
 }
 
 fn isAbsolute(path: String): Bool =
