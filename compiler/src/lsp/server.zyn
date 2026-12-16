@@ -6,10 +6,10 @@
 // are JSON-RPC over stdin/stdout, each with a Content-Length header. Unlike the Kotlin one, it checks every change
 // right away (it has no background threads).
 
-import syntax.token.{Pos, Token, TokenType}
+import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader}
-import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, pos, id}
+import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, pos, id}
 import check.checker.{Checker}
 import check.symbols.{Sig, SigKind, Sym, Problem}
 import check.types.{Type, show, norm, nonNull, simpleName}
@@ -23,7 +23,7 @@ import lsp.nodes.{Node, SourceIndex}
 import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains}
 import lsp.uris.{fileOf, uriOf}
 import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, isUpper}
-import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans}
+import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart}
 
 // ---- Messages ----
 
@@ -329,6 +329,10 @@ class LanguageServer(let output: (Json) -> Unit) {
             "textDocument/prepareCallHierarchy" -> return prepareCallHierarchy(params)
             "callHierarchy/incomingCalls" -> return incomingCalls(params)
             "callHierarchy/outgoingCalls" -> return outgoingCalls(params)
+            "textDocument/prepareRename" -> return prepareRename(params)
+            "textDocument/rename" -> return rename(params)
+            "textDocument/typeDefinition" -> return typeDefinition(params)
+            "textDocument/implementation" -> return implementations(params)
             // A code lens clicked in an editor that sends its command here (IntelliJ): nothing to do
             "workspace/executeCommand" -> return JsonNull
             _ -> panic("Unknown method {method}")
@@ -1452,6 +1456,287 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         return jobj(["signatures": jarray(signatures), "activeSignature": jint(active), "activeParameter": jint(activeParam)])
     }
+
+    // ---- Renaming ----
+
+    // The declaration of the name at the cursor, and the occurrence there; a failed request if it isn't a Zyn name
+    fn renamable(uri: String, p: Pos): Occurrence {
+        let key = symbolAt(uri, p)
+        if key == null {
+            requestFailed("There's nothing to rename here: only names declared in Zyn code can be renamed")
+        }
+        let here = current(uri)?.index()?.of(key ?? SymbolKey("", 0, 0, ""))?.find({ o -> o.contains(uri, p.line, p.col) })
+        if here == null {
+            panic("No occurrence at the cursor")
+        }
+        return here ?? panic("unreachable")
+    }
+
+    fn prepareRename(params: Json): Json {
+        let here = renamable(uriOfParams(params), where(params))
+        return jobj(["range": location(here).get("range") ?? JsonNull, "placeholder": jstr(here.name)])
+    }
+
+    // Renames the declaration of the name at the cursor, and every use of it in the project
+    fn rename(params: Json): Json {
+        let uri = uriOfParams(params)
+        let p = where(params)
+        let newName = params.get("newName")?.text()
+        if newName == null {
+            requestFailed("No new name")
+        }
+        let name = newName ?? ""
+        renamable(uri, p)
+        let key = symbolAt(uri, p) ?? SymbolKey("", 0, 0, "")
+        if !isName(name) {
+            requestFailed("'{name}' isn't a name: use letters, digits and _, not starting with a digit")
+        }
+        if keywords.containsKey(name) || name == "init" {
+            requestFailed("'{name}' is a keyword")
+        }
+        let occurrences = projectIndex(uri).of(key)
+        // A top-level declaration can't take the name of another one in the same file
+        let programs = projectPrograms[projectOf(fileOf(uri))?.project?.dir ?? ""] ?? mutableMapOf<String, List<Stmt>>()
+        let topLevel = programs[key.uri] ?? current(key.uri)?.program ?? []
+        if topLevel.any({ s -> s.pos().line == key.line && s.pos().col == key.col }) {
+            let clash = topLevel.find({ s -> match s {
+                FnDecl(d) -> d.name == name && d.receiver == null
+                LetStmt(d) -> d.name == name
+                ClassDecl(d) -> d.name == name
+                DataDecl(d) -> d.name == name
+                EnumDecl(d) -> d.name == name
+                _ -> false
+            } })
+            if clash != null {
+                requestFailed("This file already declares '{name}' (line {clash.pos().line})")
+            }
+        }
+        let changes = mutableMapOf<String, Json>()
+        for u, list in occurrences.groupBy({ o -> o.uri }) {
+            let seen = mutableMapOf<String, Bool>()
+            let edits = mutableListOf<Json>()
+            for o in list {
+                let at = "{o.line}:{o.col}"
+                if !seen.containsKey(at) {
+                    seen[at] = true
+                    edits.add(jobj(["range": location(o).get("range") ?? JsonNull, "newText": jstr(name)]))
+                }
+            }
+            changes[u] = jarray(edits)
+        }
+        return jobj(["changes": jobj(changes)])
+    }
+
+    // ---- Type definitions and implementations ----
+
+    // Where the type of the value at the cursor is declared
+    fn typeDefinition(params: Json): Json {
+        let uri = uriOfParams(params)
+        let a = current(uri)
+        if a == null {
+            return JsonNull
+        }
+        let c = a.checker
+        if c == null {
+            return JsonNull
+        }
+        let node = nodeAt(a, where(params))
+        if node == null {
+            return JsonNull
+        }
+        let type = match node {
+            ExprNode(e) -> c.exprTypes[e.id()]
+            ParamNode(p) -> c.paramTypes[p.pos]
+            StmtNode(s) -> match s {
+                LetStmt(d) -> c.letTypes[d.id]
+                _ -> null
+            }
+            PatternNode(pattern) -> match pattern {
+                NamePattern(_, _, i) -> c.patternTypes[i]
+                _ -> null
+            }
+            _ -> null
+        }
+        if type == null {
+            return JsonNull
+        }
+        let decl = c.typeDeclaration(type)
+        if decl == null {
+            return JsonNull
+        }
+        let name = match norm(nonNull(type)) {
+            SimpleType(n, _) -> n
+            _ -> null
+        }
+        return locationOf(a, decl, name)
+    }
+
+    // A location for [target] (a declaration's position); with [name], at the name rather than the keyword
+    fn locationOf(a: Analysis, target: Pos, name: String?): Json {
+        let uri = targetUri(a, target)
+        if uri == null {
+            return JsonNull
+        }
+        var col = target.col - 1
+        if name != null {
+            let lines = (textOf(uri ?? "") ?? "").lines()
+            let line = if target.line - 1 >= 0 && target.line - 1 < lines.size { lines[target.line - 1] } else { "" }
+            let found = wordAt(line, name ?? "", minOf(maxOf(col, 0), line.length), true)
+            if found >= 0 {
+                col = found
+            }
+        }
+        return jobj(["uri": jstr(uri ?? ""), "range": range(target.line - 1, col, target.line - 1, col)])
+    }
+
+    // For a class or interface: the classes that extend or implement it (also through others). For a method: the
+    // methods that override it in those classes
+    fn implementations(params: Json): Json {
+        let uri = uriOfParams(params)
+        let key = symbolAt(uri, where(params))
+        if key == null {
+            return jarray([])
+        }
+        let k = key ?? SymbolKey("", 0, 0, "")
+        projectIndex(uri)
+        let programs = (projectPrograms[projectOf(fileOf(uri))?.project?.dir ?? ""] ?? mutableMapOf<String, List<Stmt>>()).toMutableMap()
+        let own = current(uri)?.program
+        if own != null {
+            programs[uri] = own
+        }
+        let classes = mutableListOf<FoundClass>()
+        for u, program in programs {
+            for s in program {
+                match s {
+                    ClassDecl(d) -> classes.add(FoundClass(u, d))
+                    _ -> {}
+                }
+            }
+        }
+        let target = classes.find({ f -> f.uri == k.uri && f.decl.pos.line == k.line && f.decl.pos.col == k.col })
+        let places = mutableListOf<FoundPlace>()
+        if target != null {
+            let seen = mutableMapOf<String, Bool>()
+            for f in subclassesOf(classes, target.decl.name, mutableListOf<String>()) {
+                let at = "{f.uri} {f.decl.pos.line}:{f.decl.pos.col}"
+                if !seen.containsKey(at) {
+                    seen[at] = true
+                    places.add(FoundPlace(f.uri, f.decl.pos))
+                }
+            }
+        } else {
+            // A method: find its class, then the overrides in the subclasses
+            let owner = classes.find({ f -> f.uri == k.uri && f.decl.members.any({ m -> match m {
+                FnDecl(d) -> d.pos.line == k.line && d.pos.col == k.col
+                _ -> false
+            } }) })
+            if owner == null {
+                return jarray([])
+            }
+            for sub in subclassesOf(classes, owner.decl.name, mutableListOf<String>()) {
+                for m in sub.decl.members {
+                    match m {
+                        FnDecl(d) -> if d.name == k.name && d.isOverride {
+                            places.add(FoundPlace(sub.uri, d.pos))
+                        }
+                        _ -> {}
+                    }
+                }
+            }
+        }
+        return jarray(places.map({ place ->
+            // Point at the name, not the keyword
+            let lines = (textOf(place.uri) ?? "").lines()
+            let line = if place.pos.line - 1 >= 0 && place.pos.line - 1 < lines.size { lines[place.pos.line - 1] } else { "" }
+            let from = maxOf(place.pos.col - 1, 0)
+            var col = if target == null { wordAt(line, k.name, from, false) } else { -1 }
+            if col < 0 {
+                col = declaredNameAt(line, from)
+            }
+            if col < 0 {
+                col = place.pos.col - 1
+            }
+            jobj(["uri": jstr(place.uri), "range": range(place.pos.line - 1, col, place.pos.line - 1, col)])
+        }))
+    }
+}
+
+// A class of a project's file, for finding implementations
+class FoundClass(let uri: String, let decl: ClassNode)
+
+class FoundPlace(let uri: String, let pos: Pos)
+
+// The classes that extend or implement [name], directly or through others
+fn subclassesOf(classes: List<FoundClass>, name: String, visiting: MutableList<String>): List<FoundClass> {
+    if visiting.contains(name) {
+        return []
+    }
+    visiting.add(name)
+    let direct = classes.filter({ f -> f.decl.supers.any({ s -> match s.type {
+        NamedType(n, _, _, _) -> n == name
+        _ -> false
+    } }) })
+    let result = mutableListOf<FoundClass>()
+    result.addAll(direct)
+    for f in direct {
+        result.addAll(subclassesOf(classes, f.decl.name, visiting))
+    }
+    visiting.remove(name)
+    return result
+}
+
+// True for a name: letters, digits and _, not starting with a digit
+fn isName(text: String): Bool {
+    let chars = text.toList()
+    return chars.isNotEmpty() && isWordStart(chars[0]) && chars.all({ c -> isWordPart(c) })
+}
+
+// Where [word] is first written in [line] at or after [from] as a whole word (with [wholeEnd], also not followed by
+// letters or digits), or -1
+fn wordAt(line: String, word: String, from: Int, wholeEnd: Bool): Int {
+    let chars = line.toList()
+    let w = word.toList()
+    if w.isEmpty() {
+        return -1
+    }
+    var i = from
+    while i + w.size <= chars.size {
+        var same = true
+        var j = 0
+        while same && j < w.size {
+            if chars[i + j] != w[j] {
+                same = false
+            }
+            j += 1
+        }
+        if same && (i == 0 || !isWordPart(chars[i - 1])) && (!wholeEnd || i + w.size == chars.size || !isWordPart(chars[i + w.size])) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Where the name after `class` or `interface` is, at or after [from] in [line], or -1
+fn declaredNameAt(line: String, from: Int): Int {
+    let chars = line.toList()
+    for i in from..<chars.size {
+        for keyword in ["class", "interface"] {
+            if !line.substring(i).startsWith(keyword) {
+                continue
+            }
+            var j = i + keyword.length
+            var spaces = 0
+            while j < chars.size && chars[j].isWhitespace() {
+                j += 1
+                spaces += 1
+            }
+            if spaces > 0 && j < chars.size && isWordStart(chars[j]) {
+                return j
+            }
+        }
+    }
+    return -1
 }
 
 // The requests and notifications the server knows
@@ -1460,7 +1745,8 @@ let KNOWN_METHODS = ["initialize", "shutdown", "exit", "textDocument/didOpen", "
     "textDocument/documentSymbol", "textDocument/documentHighlight", "textDocument/references", "workspace/executeCommand",
     "textDocument/signatureHelp", "textDocument/inlayHint", "textDocument/codeLens", "textDocument/semanticTokens/full",
     "textDocument/foldingRange", "textDocument/formatting", "textDocument/selectionRange", "workspace/symbol",
-    "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls"]
+    "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
+    "textDocument/prepareRename", "textDocument/rename", "textDocument/typeDefinition", "textDocument/implementation"]
 
 // What completion and signature help put at the cursor, to find what's visible there
 let COMPLETION_MARKER = "zynCompletionMarker"
