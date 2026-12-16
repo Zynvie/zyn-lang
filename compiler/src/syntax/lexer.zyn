@@ -1,5 +1,6 @@
-// Turns source text into tokens, exactly as the Kotlin compiler's Lexer.kt does (without its tolerant mode for
-// editors, which a compiler doesn't need).
+// Turns source text into tokens, exactly as the Kotlin compiler's Lexer.kt does. In tolerant mode, for editors,
+// it goes on after errors: each is added to [errors], the bad part is skipped (an unfinished string or character
+// still becomes a token), and the rest of the file is still read.
 //
 // Newlines end statements, so the lexer makes NEWLINE tokens, except where a line clearly continues:
 //  - inside ( ) or [ ], unless a { } inside them starts its own lines
@@ -7,7 +8,7 @@
 //  - before a line starting with `.`, `|>`, `?.`, `??`, `&&` or `||`
 
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, keywords}
-import report.{syntaxError}
+import report.{syntaxError, catchingErrors, StopError}
 
 // A string literal's pieces before escapes are worked out: raw text, or the code of an interpolation
 enum Piece {
@@ -16,7 +17,9 @@ enum Piece {
 }
 
 // [firstLine] and [firstCol] let the code of string interpolations report positions in the file around it
-class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: Int = 1) {
+class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: Int = 1, let tolerant: Bool = false) {
+    // The errors found, when [tolerant]
+    let errors = mutableListOf<StopError>()
     let chars = source.toList()
     let tokens = mutableListOf<Token>()
     var start = 0
@@ -30,12 +33,41 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
     var startPos = Pos(1, 1, file)
     // Open brackets. Newlines are ignored when the innermost one is ( or [
     let brackets = mutableListOf<Char>()
+    // The indentation of the line each open bracket is on
+    let bracketIndents = mutableListOf<Int>()
+
+    fn openBracket(bracket: Char) {
+        brackets.add(bracket)
+        bracketIndents.add(indentAt(lineStart))
+    }
 
     fn tokenize(): List<Token> {
         while !atEnd() {
             start = current
             startPos = here()
-            scanToken()
+            if !tolerant {
+                scanToken()
+                continue
+            }
+            match catchingErrors({ scanToken() }) {
+                Ok(_) -> {}
+                Err(error) -> {
+                    errors.add(error)
+                    // A bad character is just skipped. An unfinished string or character skips the rest of the
+                    // line, and still counts as one, so the code around it keeps its shape
+                    let quote = chars[start]
+                    if quote == '"' || quote == '\'' {
+                        while !atEnd() && peek() != '\n' {
+                            advance()
+                        }
+                        if quote == '"' {
+                            add(STRING, StringValue([]))
+                        } else {
+                            add(CHAR, CharValue(' '))
+                        }
+                    }
+                }
+            }
         }
         startPos = here()
         if tokens.isNotEmpty() && tokens.last().type != NEWLINE {
@@ -55,7 +87,7 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
             '\r' -> {}
             '\n' -> newline()
             '(' -> {
-                brackets.add('(')
+                openBracket('(')
                 add(LPAREN)
             }
             ')' -> {
@@ -63,7 +95,7 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
                 add(RPAREN)
             }
             '[' -> {
-                brackets.add('[')
+                openBracket('[')
                 add(LBRACKET)
             }
             ']' -> {
@@ -71,7 +103,7 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
                 add(RBRACKET)
             }
             '{' -> {
-                brackets.add('{')
+                openBracket('{')
                 add(LBRACE)
             }
             '}' -> {
@@ -153,6 +185,9 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
             return
         }
         while brackets.isNotEmpty() {
+            if bracketIndents.isNotEmpty() {
+                bracketIndents.removeAt(bracketIndents.size - 1)
+            }
             if brackets.removeAt(brackets.size - 1) == bracket {
                 break
             }
@@ -163,23 +198,95 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
 
     fn newline() {
         let pos = startPos
+        let endedLineIndent = indentAt(lineStart)
         line += 1
         lineStart = current
         lineStartUnits = units
-        if brackets.isNotEmpty() {
-            let innermost = brackets.last()
-            if innermost == '(' || innermost == '[' {
+        if innermostIsParen() {
+            if !tolerant || !abandonedBracket() {
                 return
+            }
+            // Unfinished code like `foo(a,` followed by the next statement: the ( ends at the line break
+            while innermostIsParen() {
+                brackets.removeAt(brackets.size - 1)
+                if bracketIndents.isNotEmpty() {
+                    bracketIndents.removeAt(bracketIndents.size - 1)
+                }
             }
         }
         if tokens.isEmpty() {
             return
         }
         let last = tokens.last().type
-        if last == NEWLINE || continuesOnNextLine(last) || nextLineContinues() {
+        if last == NEWLINE {
+            return
+        }
+        if continuesOnNextLine(last) {
+            // In tolerant mode, `let a = user.` followed by the next statement is unfinished code, not one
+            // expression over two lines: a line only continues on a next line that's indented deeper
+            if !tolerant || indentAt(nextLineStart()) > endedLineIndent {
+                return
+            }
+        }
+        if nextLineContinues() {
             return
         }
         tokens.add(Token(NEWLINE, "\n", NoValue, pos))
+    }
+
+    fn innermostIsParen(): Bool = brackets.isNotEmpty() && (brackets.last() == '(' || brackets.last() == '[')
+
+    // How far the line starting at [from] is indented
+    fn indentAt(from: Int): Int {
+        var i = from
+        while i < chars.size && (chars[i] == ' ' || chars[i] == '\t') {
+            i += 1
+        }
+        return i - from
+    }
+
+    // Where the next non-blank line starts (the end of the source if there's none)
+    fn nextLineStart(): Int {
+        var lineBegin = current
+        var i = current
+        while i < chars.size {
+            let c = chars[i]
+            if c == ' ' || c == '\t' || c == '\r' {
+                i += 1
+            } else if c == '\n' {
+                i += 1
+                lineBegin = i
+            } else {
+                return lineBegin
+            }
+        }
+        return chars.size
+    }
+
+    // In tolerant mode: true if the innermost ( or [ looks unfinished, because the next line isn't indented deeper
+    // than the line it opened on (arguments over several lines are indented), and doesn't close it
+    fn abandonedBracket(): Bool {
+        var i = current
+        while true {
+            var indent = 0
+            while i < chars.size && (chars[i] == ' ' || chars[i] == '\t') {
+                i += 1
+                indent += 1
+            }
+            if i >= chars.size {
+                return true
+            }
+            let c = chars[i]
+            if c == '\n' || c == '\r' {
+                i += 1
+            } else {
+                if ")]}.,|?&".contains(c) {
+                    return false
+                }
+                return indent <= (if bracketIndents.isEmpty() { 0 } else { bracketIndents.last() })
+            }
+        }
+        return true
     }
 
     // True if the next non-blank line starts with an operator that continues the previous line

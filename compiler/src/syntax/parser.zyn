@@ -1,5 +1,6 @@
-// Turns tokens into a syntax tree by recursive descent, exactly as the Kotlin compiler's Parser.kt does (without its
-// tolerant mode for editors). The first syntax error ends the compiler, as it does in the Kotlin one.
+// Turns tokens into a syntax tree by recursive descent, exactly as the Kotlin compiler's Parser.kt does. The first
+// syntax error ends the compiler, as it does in the Kotlin one; in tolerant mode, for editors, where code is usually
+// unfinished, syntax errors are collected in [errors] and the parse goes on.
 //
 // Operator precedence, lowest to highest:
 //   |>   ||   &&   == !=   < <= > >=   ??   .. ..<   + -   * / %   unary - !   calls, .member, [index]
@@ -7,11 +8,103 @@
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
 import syntax.lexer.{Lexer}
 import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, nextId, pos}
-import report.{syntaxError}
+import report.{syntaxError, catchingErrors, StopError}
 
 // [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
-class Parser(let tokens: List<Token>, let signatures: Bool = false) {
+class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant: Bool = false) {
     var current = 0
+
+    // Syntax errors found, when [tolerant]
+    let errors = mutableListOf<StopError>()
+
+    // A mistake: stops the parse, or with [tolerant] is noted and the parse goes on
+    fn problem(message: String, pos: Pos) {
+        if !tolerant {
+            syntaxError(message, pos)
+        }
+        note(StopError("Syntax error", message, pos))
+    }
+
+    fn note(error: StopError) {
+        if !errors.any({ e -> e.pos == error.pos }) {
+            errors.add(error)
+        }
+    }
+
+    // Parses a statement that may fail. With [tolerant], a syntax error is noted, the parser's state is put back,
+    // the rest of the statement is skipped, and null is returned
+    fn recoveringStatement(): Stmt? {
+        if !tolerant {
+            return statement()
+        }
+        let start = current
+        let savedLoop = loopDepth
+        let savedBlock = blockDepth
+        let savedFunction = inFunction
+        let savedLambda = inLambda
+        let savedTrailing = allowTrailingLambda
+        match catchingErrors({ statement() }) {
+            Ok(stmt) -> return stmt
+            Err(error) -> {
+                note(error)
+                loopDepth = savedLoop
+                blockDepth = savedBlock
+                inFunction = savedFunction
+                inLambda = savedLambda
+                allowTrailingLambda = savedTrailing
+                if current == start {
+                    advance()
+                }
+                synchronize()
+                return null
+            }
+        }
+    }
+
+    // endOfStatement, which with [tolerant] notes a mistake and skips to the next statement
+    fn recoveringEnd() {
+        if !tolerant {
+            endOfStatement()
+            return
+        }
+        let start = current
+        match catchingErrors({ endOfStatement() }) {
+            Ok(_) -> {}
+            Err(error) -> {
+                note(error)
+                if current == start {
+                    advance()
+                }
+                synchronize()
+            }
+        }
+    }
+
+    // Skips to the start of the next statement: past the next line break, or up to the `}` of this block
+    fn synchronize() {
+        var depth = 0
+        while !check(EOF) {
+            let type = peek().type
+            if type == NEWLINE {
+                if depth == 0 {
+                    advance()
+                    return
+                }
+            } else if type == LBRACE || type == LPAREN || type == LBRACKET {
+                depth += 1
+            } else if type == RBRACE {
+                if depth == 0 {
+                    return
+                }
+                depth -= 1
+            } else if type == RPAREN || type == RBRACKET {
+                if depth > 0 {
+                    depth -= 1
+                }
+            }
+            advance()
+        }
+    }
 
     // What kind of code we're inside, so `break` and `return` can be checked
     var loopDepth = 0
@@ -28,10 +121,13 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
         skipNewlines()
         while !check(EOF) {
             if check(IMPORT) && statements.any({ s -> !isImport(s) }) {
-                syntaxError("Imports must come at the top of the file", peek().pos)
+                problem("Imports must come at the top of the file", peek().pos)
             }
-            statements.add(statement())
-            endOfStatement()
+            let stmt = recoveringStatement()
+            if stmt != null {
+                statements.add(stmt)
+                recoveringEnd()
+            }
             skipNewlines()
         }
         return statements
@@ -87,7 +183,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
         if check(DATA) || check(ENUM) || check(CLASS) || check(INTERFACE) || (check(OPEN) && tokens[current + 1].type == CLASS) {
             let keyword = advance()
             if blockDepth > 0 {
-                syntaxError("'{keyword.text}' types must be declared at the top level of a file", keyword.pos)
+                problem("'{keyword.text}' types must be declared at the top level of a file", keyword.pos)
             }
             return match keyword.type {
                 DATA -> dataDeclaration()
@@ -449,7 +545,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
     fn importStatement(): Stmt {
         let keyword = advance()
         if blockDepth > 0 {
-            syntaxError("Imports must be at the top level of a file", keyword.pos)
+            problem("Imports must be at the top level of a file", keyword.pos)
         }
         let path = mutableListOf(consume(IDENTIFIER, "Expected a module name after 'import'").text)
         var names: MutableList<ImportName>? = null
@@ -481,7 +577,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
     fn testDeclaration(): Stmt {
         let keyword = advance()
         if blockDepth > 0 {
-            syntaxError("Tests must be at the top level of a file", keyword.pos)
+            problem("Tests must be at the top level of a file", keyword.pos)
         }
         let nameToken = consume(STRING, "Expected the test's name as a string, like: test \"adds numbers\" \{ ... \}")
         let name = match stringLiteral(nameToken) {
@@ -497,9 +593,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
     fn returnStatement(): Stmt {
         let keyword = previous()
         if inLambda {
-            syntaxError("'return' can't be used in a lambda. The last expression is the lambda's value", keyword.pos)
+            problem("'return' can't be used in a lambda. The last expression is the lambda's value", keyword.pos)
         } else if !inFunction {
-            syntaxError("'return' can only be used inside a function", keyword.pos)
+            problem("'return' can only be used inside a function", keyword.pos)
         }
         let value = if check(NEWLINE) || check(RBRACE) || check(EOF) { null } else { expression() }
         return ReturnStmt(value, keyword.pos, nextId())
@@ -532,7 +628,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
     fn breakOrContinue(): Stmt {
         let keyword = advance()
         if loopDepth == 0 {
-            syntaxError("'{keyword.text}' can only be used inside a loop", keyword.pos)
+            problem("'{keyword.text}' can only be used inside a loop", keyword.pos)
         }
         return if keyword.type == BREAK { BreakStmt(keyword.pos, nextId()) } else { ContinueStmt(keyword.pos, nextId()) }
     }
@@ -571,6 +667,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
     // ---- Blocks ----
 
     fn block(): Block {
+        if tolerant && !check(LBRACE) {
+            // `if x` with no body yet: an empty one
+            problem("Expected '\{'", peek().pos)
+            return Block([], peek().pos)
+        }
         let openBrace = consume(LBRACE, "Expected '\{'")
         return Block(statementsUntilBrace(openBrace), openBrace.pos)
     }
@@ -584,11 +685,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
         skipNewlines()
         while !check(RBRACE) {
             if check(EOF) {
-                syntaxError("This '\{' is never closed", openBrace.pos)
+                problem("This '\{' is never closed", openBrace.pos)
+                break
             }
-            statements.add(statement())
-            if !check(RBRACE) {
-                endOfStatement()
+            let stmt = recoveringStatement()
+            if stmt != null {
+                statements.add(stmt)
+                if !check(RBRACE) {
+                    recoveringEnd()
+                }
             }
             skipNewlines()
         }
@@ -839,6 +944,12 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
             } else if check(DOT) || check(QUESTION_DOT) {
                 let dot = advance()
                 let safe = dot.type == QUESTION_DOT
+                if tolerant && !check(IDENTIFIER) {
+                    // `user.` with nothing after it yet: a member with an empty name, right after the dot
+                    let at = Pos(dot.pos.line, dot.pos.col + dot.text.length, dot.pos.file)
+                    problem("Expected a name after '{dot.text}'", at)
+                    return Get(expr, "", at, safe, nextId())
+                }
                 let name = consume(IDENTIFIER, "Expected a name after '{if safe { "?." } else { "." }}'")
                 expr = Get(expr, name.text, name.pos, safe, nextId())
             } else if check(LBRACKET) {
@@ -897,18 +1008,21 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
                 if check(RPAREN) {
                     break // trailing comma
                 }
+                if tolerant && (check(NEWLINE) || check(EOF) || check(RBRACE)) {
+                    break // `foo(a,` unfinished: the ) is reported
+                }
                 if check(IDENTIFIER) && tokens[current + 1].type == EQ {
                     // A named argument: copy(age = 37)
                     let name = advance()
                     advance()
                     if named.any({ n -> n.name == name.text }) {
-                        syntaxError("'{name.text}' is given twice", name.pos)
+                        problem("'{name.text}' is given twice", name.pos)
                     }
                     namedPos.add(name.pos)
                     named.add(NamedArg(name.text, expression()))
                 } else {
                     if named.isNotEmpty() {
-                        syntaxError("Unnamed arguments must come before named ones", peek().pos)
+                        problem("Unnamed arguments must come before named ones", peek().pos)
                     }
                     args.add(expression())
                 }
@@ -1052,7 +1166,16 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
                 allowTrailingLambda = outerTrailing
                 expr
             }
-            _ -> syntaxError("Expected an expression, but found {token.describe()}", token.pos)
+            _ -> {
+                let t = token.type
+                if tolerant && (t == NEWLINE || t == RPAREN || t == RBRACKET || t == RBRACE || t == COMMA || t == EOF) {
+                    // `let x = ` with nothing after it yet: an empty name stands for the missing expression
+                    problem("Expected an expression, but found {token.describe()}", token.pos)
+                    Variable("", token.pos, nextId())
+                } else {
+                    syntaxError("Expected an expression, but found {token.describe()}", token.pos)
+                }
+            }
         }
     }
 
@@ -1282,8 +1405,23 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
             match p {
                 TextPart(text) -> chunks.add(TextChunk(text))
                 CodePart(code, pos) -> {
-                    let inner = Parser(Lexer(code, pos.file, pos.line, pos.col).tokenize(), false)
-                    chunks.add(ExprChunk(inner.parseInterpolation()))
+                    if !tolerant {
+                        let inner = Parser(Lexer(code, pos.file, pos.line, pos.col).tokenize(), false)
+                        chunks.add(ExprChunk(inner.parseInterpolation()))
+                    } else {
+                        let lexer = Lexer(code, pos.file, pos.line, pos.col, true)
+                        let inner = Parser(lexer.tokenize(), false, true)
+                        let e = match catchingErrors({ inner.parseInterpolation() }) {
+                            Ok(x) -> x
+                            Err(error) -> {
+                                inner.errors.add(error)
+                                Variable("", pos, nextId())
+                            }
+                        }
+                        errors.addAll(lexer.errors)
+                        errors.addAll(inner.errors)
+                        chunks.add(ExprChunk(e))
+                    }
                 }
             }
         }
@@ -1321,11 +1459,16 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false) {
         syntaxError("{message}, but found {peek().describe()}", peek().pos)
     }
 
-    // A closing `)` or `]`
+    // A closing `)` or `]`: with [tolerant], a missing one is noted and taken as there
     fn close(type: TokenType, message: String) {
-        if !matches(type) {
+        if matches(type) {
+            return
+        }
+        if !tolerant {
             syntaxError("{message}, but found {peek().describe()}", peek().pos)
         }
+        let p = previous()
+        problem(message, Pos(p.pos.line, p.pos.col + maxOf(p.text.length, 1), p.pos.file))
     }
 
     fn skipNewlines() {
