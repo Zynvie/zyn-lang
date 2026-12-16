@@ -52,6 +52,10 @@ tasks.test {
     // A UTF-8 locale, so Java passes non-ASCII command-line arguments to native test programs intact
     // (with a plain "C" locale it turns them into '?', as any Java program would)
     environment("LC_ALL", "C.UTF-8")
+    // SelfHostTest compares the compiler written in Zyn with this one, on these files too
+    inputs.dir("compiler/src")
+    inputs.file("compiler/build.zyn")
+    inputs.dir("docs")
 }
 
 // The documentation site (docs/ → build/docs). Its generator is in src/docs: it runs every example in the

@@ -423,6 +423,7 @@ class Stdlib(private val interp: Interpreter) {
 
     private fun system() {
         function("exit", 1..1) { a, p -> throw ProgramExit(int(a[0], "exit", p).toInt(), p) }
+        function("__eprint", 1..1) { a, p -> zyn.runtime.Std.fn___eprint(str(a[0], "eprint", p)); Unit }
         function("env", 1..1) { a, p -> fromJava(System.getenv(str(a[0], "env", p))) }
         function("fileExists", 1..1) { a, p -> zyn.runtime.Std.fn_fileExists(str(a[0], "fileExists", p)) }
         function("isDirectory", 1..1) { a, p -> zyn.runtime.Std.fn_isDirectory(str(a[0], "isDirectory", p)) }

@@ -32,6 +32,7 @@ fn round<N: Number>(x: N): Int
 fn minOf<T: Comparable>(a: T, b: T): T
 fn maxOf<T: Comparable>(a: T, b: T): T
 fn exit(code: Int): Nothing
+fn __eprint(text: String): Unit
 fn env(name: String): String?
 fn fileExists(path: String): Bool
 fn isDirectory(path: String): Bool

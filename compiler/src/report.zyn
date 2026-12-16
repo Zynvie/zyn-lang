@@ -1,0 +1,31 @@
+// Errors, shown like the Kotlin compiler shows them (ZynError.kt)
+
+import syntax.token.{Pos}
+
+// The text of every file read so far, to show the line an error is on
+let sources = mutableMapOf<String, String>()
+
+// Formats an error like this:
+//
+//     Syntax error: Unexpected character '$'
+//      --> main.zyn:3:9
+//       |
+//     3 | let x = $
+//       |         ^
+fn formatError(kind: String, message: String, pos: Pos): String {
+    let lines = sources.getOrDefault(pos.file, "").lines()
+    let lineText = if pos.line >= 1 && pos.line <= lines.size { lines[pos.line - 1] } else { "" }
+    let gutter = " ".repeat("{pos.line}".length)
+    let caretPad = StringBuilder()
+    let chars = lineText.toList()
+    for i in 0..<minOf(maxOf(pos.col - 1, 0), chars.size) {
+        caretPad.append(if chars[i] == '\t' { '\t' } else { ' ' })
+    }
+    return "{kind}: {message}\n{gutter} --> {pos.file}:{pos.line}:{pos.col}\n{gutter} |\n{pos.line} | {lineText}\n{gutter} | {caretPad}^"
+}
+
+// Reports a syntax error and ends the compiler: like the Kotlin compiler, it stops at the first one
+fn syntaxError(message: String, pos: Pos): Nothing {
+    eprintln(formatError("Syntax error", message, pos))
+    exit(65)
+}

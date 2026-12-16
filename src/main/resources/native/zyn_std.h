@@ -22,6 +22,7 @@ _Noreturn void zs_fn_exit__i(int64_t code, int line);
 ZynVal zs_fn_env__s(ZynString* name, int line);
 bool zs_fn_fileExists__s(ZynString* path, int line);
 bool zs_fn_isDirectory__s(ZynString* path, int line);
+void zs_fn___eprint__s(ZynString* text, int line);
 ZynVal zs_fn___readFile__s(ZynString* path, int line);
 ZynVal zs_fn___writeFile__ss(ZynString* path, ZynString* text, int line);
 ZynVal zs_fn___listFiles__s(ZynString* path, int line);

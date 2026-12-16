@@ -77,6 +77,13 @@ _Noreturn void zs_fn_exit__i(int64_t code, int line) {
     exit((int)code);
 }
 
+void zs_fn___eprint__s(ZynString* text, int line) {
+    (void)line;
+    fflush(stdout); // keeps the order of what was printed
+    fwrite(text->data, 1, (size_t)text->len, stderr);
+    fflush(stderr);
+}
+
 uint32_t zs_int_toChar__(int64_t n, int line) {
     if (n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) {
         char m[80];

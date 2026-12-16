@@ -1,0 +1,546 @@
+// Turns source text into tokens, exactly as the Kotlin compiler's Lexer.kt does (without its tolerant mode for
+// editors, which a compiler doesn't need).
+//
+// Newlines end statements, so the lexer makes NEWLINE tokens, except where a line clearly continues:
+//  - inside ( ) or [ ], unless a { } inside them starts its own lines
+//  - after an operator or comma, e.g. `let x = 1 +` followed by a new line
+//  - before a line starting with `.`, `|>`, `?.`, `??`, `&&` or `||`
+
+import syntax.token.{Pos, Token, TokenType, StringPart, Literal, keywords}
+import report.{syntaxError}
+
+// A string literal's pieces before escapes are worked out: raw text, or the code of an interpolation
+enum Piece {
+    Raw(text: String)
+    Code(source: String, pos: Pos)
+}
+
+// [firstLine] and [firstCol] let the code of string interpolations report positions in the file around it
+class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: Int = 1) {
+    let chars = source.toList()
+    let tokens = mutableListOf<Token>()
+    var start = 0
+    var current = 0
+    // How many UTF-16 code units come before [current]: columns count those, like the Kotlin compiler's
+    var units = 0
+    var line = firstLine
+    // Where the current line starts, in chars and in UTF-16 units
+    var lineStart = 0
+    var lineStartUnits = -(firstCol - 1)
+    var startPos = Pos(1, 1, file)
+    // Open brackets. Newlines are ignored when the innermost one is ( or [
+    let brackets = mutableListOf<Char>()
+
+    fn tokenize(): List<Token> {
+        while !atEnd() {
+            start = current
+            startPos = here()
+            scanToken()
+        }
+        startPos = here()
+        if tokens.isNotEmpty() && tokens.last().type != NEWLINE {
+            tokens.add(Token(NEWLINE, "\n", NoValue, startPos))
+        }
+        tokens.add(Token(EOF, "", NoValue, startPos))
+        return tokens
+    }
+
+    fn here(): Pos = Pos(line, units - lineStartUnits + 1, file)
+
+    fn scanToken() {
+        let c = advance()
+        match c {
+            ' ' -> {}
+            '\t' -> {}
+            '\r' -> {}
+            '\n' -> newline()
+            '(' -> {
+                brackets.add('(')
+                add(LPAREN)
+            }
+            ')' -> {
+                close('(')
+                add(RPAREN)
+            }
+            '[' -> {
+                brackets.add('[')
+                add(LBRACKET)
+            }
+            ']' -> {
+                close('[')
+                add(RBRACKET)
+            }
+            '{' -> {
+                brackets.add('{')
+                add(LBRACE)
+            }
+            '}' -> {
+                close('{')
+                add(RBRACE)
+            }
+            ',' -> add(COMMA)
+            ':' -> add(COLON)
+            '@' -> add(AT)
+            '.' -> {
+                if matches(".<") {
+                    add(DOT_DOT_LT)
+                } else if matches(".") {
+                    add(DOT_DOT)
+                } else {
+                    add(DOT)
+                }
+            }
+            '+' -> add(if matches("=") { PLUS_EQ } else { PLUS })
+            '-' -> add(if matches(">") { ARROW } else if matches("=") { MINUS_EQ } else { MINUS })
+            '*' -> add(if matches("=") { STAR_EQ } else { STAR })
+            '%' -> add(if matches("=") { PERCENT_EQ } else { PERCENT })
+            '/' -> {
+                if matches("/") {
+                    lineComment()
+                } else if matches("*") {
+                    blockComment()
+                } else if matches("=") {
+                    add(SLASH_EQ)
+                } else {
+                    add(SLASH)
+                }
+            }
+            '=' -> add(if matches("=") { EQ_EQ } else { EQ })
+            '!' -> add(if matches("=") { BANG_EQ } else { BANG })
+            '<' -> add(if matches("=") { LT_EQ } else { LT })
+            '>' -> add(if matches("=") { GT_EQ } else { GT })
+            '&' -> {
+                if !matches("&") {
+                    syntaxError("Unexpected '&'. Did you mean '&&'?", startPos)
+                }
+                add(AND_AND)
+            }
+            '|' -> {
+                if matches(">") {
+                    add(PIPE)
+                } else if matches("|") {
+                    add(OR_OR)
+                } else {
+                    syntaxError("Unexpected '|'. Did you mean '||' or '|>'?", startPos)
+                }
+            }
+            '?' -> {
+                if matches(".") {
+                    add(QUESTION_DOT)
+                } else if matches("?") {
+                    add(QUESTION_QUESTION)
+                } else {
+                    add(QUESTION)
+                }
+            }
+            '"' -> string()
+            '\'' -> char()
+            _ -> {
+                if c.isDigit() {
+                    number()
+                } else if c.isLetter() || c == '_' {
+                    identifier()
+                } else {
+                    syntaxError("Unexpected character '{c}'", startPos)
+                }
+            }
+        }
+    }
+
+    // Closes the innermost open bracket, and any unclosed ones inside it: in `foo(a, }` the `}` also ends the `(`
+    fn close(bracket: Char) {
+        if !brackets.contains(bracket) {
+            return
+        }
+        while brackets.isNotEmpty() {
+            if brackets.removeAt(brackets.size - 1) == bracket {
+                break
+            }
+        }
+    }
+
+    // ---- Newlines ----
+
+    fn newline() {
+        let pos = startPos
+        line += 1
+        lineStart = current
+        lineStartUnits = units
+        if brackets.isNotEmpty() {
+            let innermost = brackets.last()
+            if innermost == '(' || innermost == '[' {
+                return
+            }
+        }
+        if tokens.isEmpty() {
+            return
+        }
+        let last = tokens.last().type
+        if last == NEWLINE || continuesOnNextLine(last) || nextLineContinues() {
+            return
+        }
+        tokens.add(Token(NEWLINE, "\n", NoValue, pos))
+    }
+
+    // True if the next non-blank line starts with an operator that continues the previous line
+    fn nextLineContinues(): Bool {
+        var i = current
+        while i < chars.size && (chars[i] == ' ' || chars[i] == '\t' || chars[i] == '\r' || chars[i] == '\n') {
+            i += 1
+        }
+        if i >= chars.size {
+            return false
+        }
+        let first = chars[i]
+        let second = if i + 1 < chars.size { chars[i + 1] } else { '\0' }
+        return match first {
+            '|' -> second == '>' || second == '|'
+            '?' -> second == '.' || second == '?'
+            '&' -> second == '&'
+            '.' -> second != '.'
+            _ -> false
+        }
+    }
+
+    // ---- Comments ----
+
+    fn lineComment() {
+        while !atEnd() && peek() != '\n' {
+            advance()
+        }
+    }
+
+    // Block comments can be nested: /* outer /* inner */ still outer */
+    fn blockComment() {
+        var depth = 1
+        while depth > 0 {
+            if atEnd() {
+                syntaxError("Unterminated block comment", startPos)
+            }
+            if matches("/*") {
+                depth += 1
+            } else if matches("*/") {
+                depth -= 1
+            } else if advance() == '\n' {
+                line += 1
+                lineStart = current
+                lineStartUnits = units
+            }
+        }
+    }
+
+    // ---- Literals ----
+
+    fn number() {
+        while peek().isDigit() || peek() == '_' {
+            advance()
+        }
+        var isFloat = false
+        if peek() == '.' && peekNext().isDigit() {
+            isFloat = true
+            advance()
+            while peek().isDigit() || peek() == '_' {
+                advance()
+            }
+        }
+        let text = source.substring(start, current).replace("_", "")
+        if isFloat {
+            add(FLOAT, FloatValue(text.toFloatOrNull() ?? 0.0))
+        } else {
+            let value = text.toIntOrNull() ?? syntaxError("Number {text} is too large for an Int", startPos)
+            add(INT, IntValue(value))
+        }
+    }
+
+    // Strings can contain interpolations: "Hi {name}". The lexer only finds where each `{ }` starts and ends;
+    // the parser lexes and parses the code inside it.
+    //
+    // Triple-quoted strings can span lines, and their common indentation is removed.
+    fn string() {
+        let triple = matches("\"\"")
+        let pieces = mutableListOf<Piece>()
+        let raw = StringBuilder()
+        while true {
+            if atEnd() {
+                syntaxError("Unterminated string", startPos)
+            }
+            if triple && matches("\"\"\"") {
+                break
+            }
+            let c = peek()
+            if !triple && c == '"' {
+                advance()
+                break
+            }
+            if c == '\n' {
+                if !triple {
+                    syntaxError("Unterminated string. Use \"\"\" for strings that span lines", startPos)
+                }
+                advance()
+                raw.append('\n')
+                line += 1
+                lineStart = current
+                lineStartUnits = units
+            } else if c == '\\' {
+                advance()
+                if atEnd() || peek() == '\n' {
+                    syntaxError("Unterminated string", startPos)
+                }
+                raw.append('\\').append(advance())
+            } else if c == '{' {
+                let bracePos = here()
+                advance()
+                let codePos = here()
+                let codeStart = current
+                skipInterpolation(bracePos)
+                let code = source.substring(codeStart, current)
+                advance() // the closing }
+                if code.isBlank() {
+                    syntaxError("Empty \{\} in a string. Use \\\{ for a literal brace", bracePos)
+                }
+                pieces.add(Raw(raw.toString()))
+                raw.clear()
+                pieces.add(Code(code, codePos))
+            } else {
+                raw.append(advance())
+            }
+        }
+        pieces.add(Raw(raw.toString()))
+
+        let parts = mutableListOf<StringPart>()
+        for piece in if triple { dedent(pieces) } else { pieces } {
+            match piece {
+                Raw(text) -> {
+                    if text.isNotEmpty() {
+                        parts.add(TextPart(unescape(text)))
+                    }
+                }
+                Code(code, pos) -> parts.add(CodePart(code, pos))
+            }
+        }
+        add(STRING, StringValue(parts))
+    }
+
+    // Moves to the `}` that closes an interpolation, skipping nested braces and strings
+    fn skipInterpolation(bracePos: Pos) {
+        var depth = 0
+        while true {
+            if atEnd() {
+                syntaxError("Unclosed '\{' in string", bracePos)
+            }
+            let c = peek()
+            if c == '{' {
+                depth += 1
+            } else if c == '}' {
+                if depth == 0 {
+                    return
+                }
+                depth -= 1
+            } else if c == '"' {
+                advance()
+                skipNestedString(bracePos)
+                continue
+            } else if c == '\n' {
+                line += 1
+                lineStart = current + 1
+                lineStartUnits = units + 1
+            }
+            advance()
+        }
+    }
+
+    fn skipNestedString(bracePos: Pos) {
+        while true {
+            if atEnd() || peek() == '\n' {
+                syntaxError("Unterminated string inside '\{ \}'", bracePos)
+            }
+            let c = advance()
+            if c == '"' {
+                return
+            }
+            if c == '\\' {
+                advance()
+            } else if c == '{' {
+                skipInterpolation(bracePos)
+                advance()
+            }
+        }
+    }
+
+    // Removes the first and last line if they're blank, and the indentation shared by all lines.
+    // Interpolations are swapped for a marker character while measuring, then put back.
+    fn dedent(pieces: List<Piece>): List<Piece> {
+        let marker = 1.toChar().toString()
+        let codes = mutableListOf<Piece>()
+        let joined = StringBuilder()
+        for piece in pieces {
+            match piece {
+                Raw(text) -> joined.append(text)
+                Code(_, _) -> {
+                    joined.append(marker)
+                    codes.add(piece)
+                }
+            }
+        }
+        var lines = joined.toString().split("\n")
+        if lines.size > 1 && lines.first().isBlank() {
+            lines = lines.drop(1)
+        }
+        if lines.size > 1 && lines.last().isBlank() {
+            lines = lines.take(lines.size - 1)
+        }
+        var indent = -1
+        for l in lines {
+            if !l.isBlank() {
+                var n = 0
+                let cs = l.toList()
+                while n < cs.size && (cs[n] == ' ' || cs[n] == '\t') {
+                    n += 1
+                }
+                if indent < 0 || n < indent {
+                    indent = n
+                }
+            }
+        }
+        let shared = maxOf(indent, 0)
+        let text = lines.map { if it.isBlank() { "" } else { it.substring(shared) } }.joinToString("\n")
+
+        let result = mutableListOf<Piece>()
+        let split = text.split(marker)
+        for i in 0..<split.size {
+            result.add(Raw(split[i]))
+            if i < codes.size {
+                result.add(codes[i])
+            }
+        }
+        return result
+    }
+
+    fn unescape(raw: String): String {
+        if !raw.contains('\\') {
+            return raw
+        }
+        let sb = StringBuilder()
+        let cs = raw.toList()
+        var i = 0
+        while i < cs.size {
+            let c = cs[i]
+            i += 1
+            if c != '\\' {
+                sb.append(c)
+                continue
+            }
+            sb.append(escapeChar(cs[i]))
+            i += 1
+        }
+        return sb.toString()
+    }
+
+    fn escapeChar(c: Char): Char = match c {
+        'n' -> '\n'
+        't' -> '\t'
+        'r' -> '\r'
+        '0' -> '\0'
+        '\\' -> c
+        '"' -> c
+        '\'' -> c
+        '{' -> c
+        '}' -> c
+        _ -> syntaxError("Unknown escape sequence '\\{c}'", startPos)
+    }
+
+    fn char() {
+        if atEnd() || peek() == '\n' || peek() == '\'' {
+            syntaxError("Empty character literal", startPos)
+        }
+        let c = advance()
+        let value = if c == '\\' { escape() } else { c }
+        if !matches("'") {
+            syntaxError("A character literal holds exactly one character. Use \"double quotes\" for strings", startPos)
+        }
+        add(CHAR, CharValue(value))
+    }
+
+    fn escape(): Char {
+        if atEnd() || peek() == '\n' {
+            syntaxError("Unterminated character literal", startPos)
+        }
+        return escapeChar(advance())
+    }
+
+    fn identifier() {
+        while peek().isLetter() || peek().isDigit() || peek() == '_' {
+            advance()
+        }
+        let text = source.substring(start, current)
+        add(keywords.getOrDefault(text, IDENTIFIER))
+    }
+
+    // ---- Helpers ----
+
+    fn add(type: TokenType, literal: Literal = NoValue) {
+        tokens.add(Token(type, source.substring(start, current), literal, startPos))
+    }
+
+    fn atEnd(): Bool = current >= chars.size
+
+    fn advance(): Char {
+        let c = chars[current]
+        current += 1
+        units += if c.code > 65535 { 2 } else { 1 }
+        return c
+    }
+
+    fn peek(): Char = if current < chars.size { chars[current] } else { '\0' }
+
+    fn peekNext(): Char = if current + 1 < chars.size { chars[current + 1] } else { '\0' }
+
+    // Moves past [expected] if the source continues with it
+    fn matches(expected: String): Bool {
+        let n = expected.length
+        if current + n > chars.size {
+            return false
+        }
+        for i in 0..<n {
+            if chars[current + i] != expected[i] {
+                return false
+            }
+        }
+        current += n
+        units += n
+        return true
+    }
+}
+
+fn continuesOnNextLine(type: TokenType): Bool = match type {
+    PLUS -> true
+    MINUS -> true
+    STAR -> true
+    SLASH -> true
+    PERCENT -> true
+    EQ -> true
+    PLUS_EQ -> true
+    MINUS_EQ -> true
+    STAR_EQ -> true
+    SLASH_EQ -> true
+    PERCENT_EQ -> true
+    EQ_EQ -> true
+    BANG_EQ -> true
+    LT -> true
+    LT_EQ -> true
+    GT -> true
+    GT_EQ -> true
+    BANG -> true
+    AND_AND -> true
+    OR_OR -> true
+    DOT_DOT -> true
+    DOT_DOT_LT -> true
+    PIPE -> true
+    QUESTION_DOT -> true
+    QUESTION_QUESTION -> true
+    COMMA -> true
+    DOT -> true
+    COLON -> true
+    ARROW -> true
+    _ -> false
+}

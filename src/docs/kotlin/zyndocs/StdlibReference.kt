@@ -31,7 +31,7 @@ object StdlibReference {
 
     private val SIGNATURE = Regex("""^fn\s+(?:([A-Za-z]+)(?:<[^>]*(?:<[^>]*>[^>]*)?>)?\.)?([a-zA-Z]+)""")
 
-    private val SYSTEM = setOf("exit", "env", "fileExists", "isDirectory", "readFile", "writeFile", "listFiles", "makeDirectory", "deleteFile", "runCommand")
+    private val SYSTEM = setOf("eprint", "eprintln", "exit", "env", "fileExists", "isDirectory", "readFile", "writeFile", "listFiles", "makeDirectory", "deleteFile", "runCommand")
 
     private fun groupOf(receiver: String?, name: String): String = when (receiver) {
         null -> if (name in SYSTEM) "system" else "functions"
