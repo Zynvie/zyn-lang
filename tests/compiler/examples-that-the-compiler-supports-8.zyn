@@ -1,0 +1,107 @@
+// Milestone 7: classes, interfaces, inheritance and extension functions.
+// Try it:  zyn run examples/m7-classes.zyn
+
+interface Shape {
+    fn area(): Float
+    fn name(): String
+    // Interfaces can give methods a default body
+    fn describe(): String = "{name()} with area {round(area() * 100) / 100.0}"
+}
+
+class Circle(let radius: Float) : Shape {
+    override fn area(): Float = PI * radius * radius
+    override fn name(): String = "circle"
+}
+
+open class Rectangle(let width: Float, let height: Float) : Shape {
+    override fn area(): Float = width * height
+    override fn name(): String = "rectangle"
+}
+
+class Square(side: Float) : Rectangle(side, side) {
+    override fn name(): String = "square"
+}
+
+// A class with changing state
+class BankAccount(let owner: String, var balance: Float = 0.0) {
+    let history = mutableListOf<String>()
+
+    init {
+        history.add("opened with {balance}")
+    }
+
+    fn deposit(amount: Float) {
+        balance += amount
+        history.add("+{amount}")
+    }
+
+    fn withdraw(amount: Float): Bool {
+        if amount > balance {
+            history.add("refused -{amount}")
+            return false
+        }
+        balance -= amount
+        history.add("-{amount}")
+        return true
+    }
+
+    fn toString(): String = "{owner}'s account: {balance}"
+}
+
+// Inheritance with super
+open class Animal(let name: String) {
+    open fn sound(): String = "..."
+    fn introduce(): String = "I'm {name} and I say {sound()}"
+}
+
+// Dog is open, so Puppy can extend it
+open class Dog(name: String) : Animal(name) {
+    override fn sound(): String = "woof"
+}
+
+class Puppy(name: String) : Dog(name) {
+    override fn sound(): String = super.sound() + " (but squeaky)"
+}
+
+// Extension functions add methods to any type, even built-in ones
+fn String.shout(): String = uppercase() + "!"
+fn Int.isEven(): Bool = this % 2 == 0
+fn List<T>.second<T>(): T = this[1]
+fn Shape.isBig(): Bool = area() > 10
+
+// A generic class
+class Stack<T> {
+    let items = mutableListOf<T>()
+    fn push(item: T) { items.add(item) }
+    fn pop(): T? = if items.isEmpty() { null } else { items.removeAt(items.size - 1) }
+    fn size(): Int = items.size
+}
+
+fn main() {
+    let shapes: List<Shape> = [Circle(1.0), Rectangle(2.0, 3.0), Square(4.0)]
+    for s in shapes {
+        println(s.describe())
+    }
+    println("Big shapes: {shapes.filter { it.isBig() }.map { it.name() }}")
+
+    let account = BankAccount("Ada", 100.0)
+    account.deposit(50.0)
+    let ok = account.withdraw(500.0)
+    account.withdraw(30.0)
+    println(account)
+    println("Big withdrawal allowed? {ok}")
+    println(account.history)
+
+    for a in [Animal("Generic"), Dog("Rex"), Puppy("Bit")] {
+        println(a.introduce())
+    }
+
+    println("hello" |> shout)
+    println([1, 2, 3, 4, 5, 6].filter { it.isEven() })
+    println(["first", "second", "third"].second())
+
+    let stack = Stack<String>()
+    stack.push("a")
+    stack.push("b")
+    println("Popped {stack.pop()}, {stack.size()} left")
+}

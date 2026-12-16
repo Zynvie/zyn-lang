@@ -1,0 +1,267 @@
+// Zyn's test suite: runs every program in tests/ and checks it ends as its .expected file says. Run it from the
+// repository's folder, with the compiler that compiler/bootstrap/build.sh builds:
+//
+//     compiler/build/zyn-compiler run tests/run.zyn             runs each program with the interpreter
+//     compiler/build/zyn-compiler run tests/run.zyn --native    also builds each as a native executable
+//     compiler/build/zyn-compiler run tests/run.zyn class/      only the cases whose path has "class/" in it
+//     compiler/build/zyn-compiler run tests/run.zyn --update    writes what the interpreter does into .expected files
+//
+// A case is a program, tests/<group>/<name>.zyn, or a folder of them, tests/<group>/<name>/ (which runs main.zyn,
+// and can import the other files). Beside it:
+//
+//     <name>.expected        what `zyn run` does: its exit code, its output and its error output
+//     <name>.test.expected   what `zyn test` does
+//     <name>.args            the program's command-line arguments, one per line
+//     <name>.input           what the program reads (readLine, readInput)
+//
+// Native executables must end with the same exit code and print the same output, but their errors aren't compared:
+// they only know an error's line, not its column. They collect garbage very often, to test the collector too.
+//
+// It runs programs with `sh`, so it needs a Unix-like system.
+
+let COMPILER = "compiler/build/zyn-compiler"
+let WORK = "build/tests"
+
+fn main(args: List<String>) {
+    if !fileExists("tests/run.zyn") {
+        eprintln("Run this in the repository's folder: compiler/build/zyn-compiler run tests/run.zyn")
+        exit(64)
+    }
+    let native = args.contains("--native")
+    let update = args.contains("--update")
+    let filters = args.filter({ a -> !a.startsWith("--") })
+    let compiler = absolute(COMPILER)
+    let cases = findCases().filter({ c -> filters.isEmpty() || filters.any({ f -> c.path.contains(f) }) })
+    if cases.isEmpty() {
+        eprintln("No test cases match {filters}")
+        exit(1)
+    }
+    sh("rm -rf {quote(WORK)} && mkdir -p {quote(WORK)}")
+    var runs = 0
+    var failures = 0
+    for c in cases {
+        for mode in ["run", "test"] {
+            let expectedFile = "tests/{c.path}" + if mode == "run" { ".expected" } else { ".test.expected" }
+            if !fileExists(expectedFile) {
+                continue
+            }
+            let expected = parseExpected(readFile(expectedFile).unwrap())
+            let dir = prepare(c)
+            let actual = runCase(c, dir, compiler, [mode])
+            runs += 1
+            if update {
+                if actual != expected {
+                    writeFile(expectedFile, showExpected(actual)).unwrap()
+                    println("Updated {expectedFile}")
+                }
+                continue
+            }
+            var problem = compare("{c.path} ({mode})", expected, actual, true)
+            if problem == null && native && expected.exitCode != 65 {
+                let built = runCase(c, prepare(c), compiler, [mode, "--native"])
+                problem = compare("{c.path} ({mode} --native)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
+                    Ran(built.exitCode, withoutCode(built.output, mode), ""), false)
+            }
+            if problem != null {
+                failures += 1
+                println(problem)
+            }
+        }
+    }
+    if !update {
+        println("{runs - failures} passed, {failures} failed")
+    }
+    if failures > 0 {
+        exit(1)
+    }
+}
+
+// A test case: its path in tests/ without the extension, like "class/extension-functions"
+data Case(path: String, isFolder: Bool)
+
+// How a program ended
+data Ran(exitCode: Int, output: String, errorOutput: String)
+
+// Every case in tests/, in order
+fn findCases(): List<Case> {
+    let cases = mutableListOf<Case>()
+    for group in listFiles("tests").unwrap() {
+        if !isDirectory("tests/{group}") {
+            continue
+        }
+        let names = listFiles("tests/{group}").unwrap()
+        for name in names {
+            let path = "tests/{group}/{name}"
+            if name.endsWith(".zyn") {
+                cases.add(Case("{group}/{name.substring(0, name.length - 4)}", false))
+            } else if isDirectory(path) && (fileExists("{path}.expected") || fileExists("{path}.test.expected")) {
+                cases.add(Case("{group}/{name}", true))
+            }
+        }
+    }
+    return cases
+}
+
+// The program's file, as the case's folder in WORK has it
+fn entryFile(c: Case): String = if c.isFolder { "main.zyn" } else { "{nameOf(c.path)}.zyn" }
+
+// A new folder in WORK with the case's files, so what a program writes doesn't stay. Gives the folder
+fn prepare(c: Case): String {
+    let dir = "{WORK}/{c.path}"
+    sh("rm -rf {quote(dir)} && mkdir -p {quote(dir)}")
+    if c.isFolder {
+        sh("cp -R {quote("tests/" + c.path)}/. {quote(dir)}/")
+    } else {
+        writeFile("{dir}/{entryFile(c)}", readFile("tests/{c.path}.zyn").unwrap()).unwrap()
+    }
+    return dir
+}
+
+// Runs the case with `zyn-compiler [command...] FILE ARGS...` in [dir], with its input
+fn runCase(c: Case, dir: String, compiler: String, command: List<String>): Ran {
+    let input = match readFile("tests/{c.path}.input") {
+        Ok(text) -> text
+        Err(_) -> ""
+    }
+    writeFile("{dir}/.stdin", input).unwrap()
+    let programArgs = match readFile("tests/{c.path}.args") {
+        Ok(text) -> text.lines().filter({ line -> line != "" })
+        Err(_) -> []
+    }
+    let script = "cd \"$1\" && shift && exec env ZYN_GC_THRESHOLD=16384 \"$@\" < .stdin"
+    let full = ["sh", "-c", script, "sh", dir, compiler] + command + [entryFile(c)] + programArgs
+    return match runCommand(full) {
+        Ok(r) -> Ran(r.exitCode, r.output, r.errorOutput)
+        Err(message) -> Ran(-1, "", message)
+    }
+}
+
+// Null if [actual] is as [expected], else what differs
+fn compare(name: String, expected: Ran, actual: Ran, withErrors: Bool): String? {
+    if expected.exitCode != actual.exitCode {
+        return "✗ {name}: exit code {actual.exitCode}, expected {expected.exitCode}\n{indent(actual.errorOutput)}"
+    }
+    if expected.output != actual.output {
+        return "✗ {name}: the output differs\n{difference(expected.output, actual.output)}"
+    }
+    if withErrors && expected.errorOutput != actual.errorOutput {
+        return "✗ {name}: the error output differs\n{difference(expected.errorOutput, actual.errorOutput)}"
+    }
+    return null
+}
+
+// The first line that differs
+fn difference(expected: String, actual: String): String {
+    let a = expected.split("\n")
+    let b = actual.split("\n")
+    var i = 0
+    while i < a.size && i < b.size && a[i] == b[i] {
+        i += 1
+    }
+    let want = if i < a.size { a[i] } else { "(the end)" }
+    let got = if i < b.size { b[i] } else { "(the end)" }
+    return "    line {i + 1}, expected: {want}\n    line {i + 1}, got:      {got}"
+}
+
+fn indent(text: String): String = text.lines().map({ line -> "    " + line }).joinToString("\n")
+
+// Test results show failures with the code where they happened, which native programs don't know
+fn withoutCode(output: String, mode: String): String =
+    if mode != "test" { output } else { output.split("\n").filter({ line -> !line.startsWith("      ") }).joinToString("\n") }
+
+// ---- .expected files ----
+//
+//     exit 0
+//     stdout
+//     | a line of output
+//     |
+//     stderr
+//     \ no newline at end
+//
+// Each line of output is behind "| " ("|" alone for an empty line). If the output doesn't end with a line break,
+// the line after it says so.
+
+fn parseExpected(text: String): Ran {
+    let lines = text.split("\n")
+    let code = lines[0].substring(5, lines[0].length).toInt().unwrap()
+    var i = 2
+    let out = mutableListOf<String>()
+    while i < lines.size && lines[i] != "stderr" {
+        out.add(lines[i])
+        i += 1
+    }
+    let err = if i + 1 < lines.size { lines.drop(i + 1) } else { [] }
+    return Ran(code, readBlock(out), readBlock(err))
+}
+
+fn readBlock(lines: List<String>): String {
+    let parts = mutableListOf<String>()
+    var ends = true
+    for line in lines {
+        if line == "\\ no newline at end" {
+            ends = false
+        } else if line == "|" {
+            parts.add("")
+        } else if line.startsWith("| ") {
+            parts.add(line.substring(2, line.length))
+        }
+    }
+    if parts.isEmpty() {
+        return ""
+    }
+    return parts.joinToString("\n") + if ends { "\n" } else { "" }
+}
+
+fn showExpected(ran: Ran): String {
+    let lines = mutableListOf("exit {ran.exitCode}", "stdout")
+    lines.addAll(showBlock(ran.output))
+    lines.add("stderr")
+    lines.addAll(showBlock(ran.errorOutput))
+    return lines.joinToString("\n") + "\n"
+}
+
+fn showBlock(text: String): List<String> {
+    if text == "" {
+        return []
+    }
+    var lines = text.split("\n")
+    let ends = text.endsWith("\n")
+    if ends {
+        lines = lines.take(lines.size - 1)
+    }
+    let shown = lines.map({ line -> if line == "" { "|" } else { "| " + line } }).toMutableList()
+    if !ends {
+        shown.add("\\ no newline at end")
+    }
+    return shown
+}
+
+// ---- Paths and commands ----
+
+fn nameOf(path: String): String {
+    let parts = path.split("/")
+    return parts[parts.size - 1]
+}
+
+fn absolute(path: String): String {
+    let pwd = env("PWD") ?? "."
+    return if path.startsWith("/") { path } else { "{pwd}/{path}" }
+}
+
+// [text] quoted for sh
+fn quote(text: String): String = "'" + text.replace("'", "'\\''") + "'"
+
+fn sh(script: String) {
+    match runCommand(["sh", "-c", script]) {
+        Ok(r) -> {
+            if r.exitCode != 0 {
+                eprintln("Failed: {script}\n{r.errorOutput}")
+                exit(1)
+            }
+        }
+        Err(message) -> {
+            eprintln(message)
+            exit(1)
+        }
+    }
+}

@@ -46,8 +46,8 @@ jobs:
           path: build/reports/tests/test
           retention-days: 1
 
-  # Builds the compiler from compiler/bootstrap/zyn-compiler.c with only Zig (no Java), and checks that it
-  # compiles its own source to that same C
+  # Builds the compiler from compiler/bootstrap/zyn-compiler.c with only Zig (no Java), checks that it
+  # compiles its own source to that same C, then runs the programs in tests/ with it (interpreted and native)
   # (Linux only: Zig 0.13 can't link programs on the macOS 15+ that GitHub's Mac runners have.)
   bootstrap:
     runs-on: ubuntu-latest
@@ -63,3 +63,6 @@ jobs:
 
       - name: Build the compiler from its C
         run: compiler/bootstrap/build.sh
+
+      - name: Run the programs in tests/
+        run: compiler/build/zyn-compiler run tests/run.zyn --native

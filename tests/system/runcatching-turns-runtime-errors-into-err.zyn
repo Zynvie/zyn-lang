@@ -1,0 +1,19 @@
+fn main() {
+    println(runCatching({ 1 + 2 }))
+    println(runCatching({ panic("boom") }))
+    println(runCatching({ [1, 2][5] }))
+    println(runCatching({ 10 / (2 - 2) }))
+    println(runCatching({ assert(1 == 2, "not equal") }))
+    let outer = runCatching({
+        println("inner: {runCatching({ panic("inner") })}")
+        panic("outer")
+    })
+    println(outer)
+    var n = 0
+    println(runCatching({ n += 1 }))
+    println("n = {n}")
+    println(nested(3))
+    println(runCatching({ exit(4) }))
+}
+
+fn nested(n: Int): String = if n == 0 { "bottom" } else { runCatching({ nested(n - 1) }).getOrElse("?") }
