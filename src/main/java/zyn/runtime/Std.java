@@ -727,4 +727,20 @@ public final class Std {
             return okOr("err", "Can't run '" + name + "': " + reason(e));
         }
     }
+
+    /** runCatching: null if [action] went well, or the message of the runtime error that stopped it. exit() isn't caught. */
+    public static Object fn___catch(Object action) {
+        try {
+            fn(action).call0();
+            return null;
+        } catch (ZynExit e) {
+            throw e;
+        } catch (ZynException e) {
+            return e.getMessage();
+        } catch (StackOverflowError e) {
+            return "Stack overflow. Is there a recursion without an end?";
+        } catch (RuntimeException e) {
+            return String.valueOf(e);
+        }
+    }
 }

@@ -43,6 +43,7 @@ fn __makeDirectory(path: String): String?
 fn __deleteFile(path: String): String?
 fn __runCommand(command: List<String>): List<String>
 fn __runAttached(command: List<String>): List<String>
+fn __catch(action: () -> Unit): String?
 
 fn Iterable<T>.map<T, R>(transform: (T) -> R): List<R>
 fn Iterable<T>.mapIndexed<T, R>(transform: (Int, T) -> R): List<R>

@@ -436,6 +436,17 @@ class Stdlib(private val interp: Interpreter) {
             val command = (a[0] as ZynList).items.map { str(it, "runCommand", p) }
             javaCall(p) { zyn.runtime.Std.fn___runCommand(command) }
         }
+        function("__catch", 1..1) { a, p ->
+            val action = fn(a[0], "runCatching", p)
+            fromJava(try {
+                call(action, p)
+                null
+            } catch (e: ZynError) {
+                e.message
+            } catch (e: StackOverflowError) {
+                "Stack overflow. Is there a recursion without an end?"
+            })
+        }
         function("__runAttached", 1..1) { a, p ->
             val command = (a[0] as ZynList).items.map { str(it, "runAttached", p) }
             javaCall(p) { zyn.runtime.Std.fn___runAttached(command) }

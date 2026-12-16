@@ -35,6 +35,8 @@ extern int64_t zyn_depth;
 #define ZYN_MAX_DEPTH 200000
 
 _Noreturn void zyn_error(const char* kind, const char* message, int line);
+/** An error that fails the running test, which runCatching doesn't catch. */
+_Noreturn void zyn_test_error(const char* message, int line);
 _Noreturn void zyn_overflow(int line);
 _Noreturn void zyn_stack_overflow(int line);
 
