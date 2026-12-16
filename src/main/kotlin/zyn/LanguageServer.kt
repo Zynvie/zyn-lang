@@ -1662,7 +1662,7 @@ class LanguageServer(
         val before = lineText.take((pos.col - 1).coerceIn(0, lineText.length))
         val items = LinkedHashMap<String, Map<String, Any?>>()
         fun item(label: String, kind: Int, detail: String? = null) {
-            if (label.isNotEmpty() && !label.startsWith("$") && COMPLETION_MARKER !in label) {
+            if (label.isNotEmpty() && !label.startsWith("$") && !label.startsWith("__") && COMPLETION_MARKER !in label) {
                 items.putIfAbsent(label, mapOf("label" to label, "kind" to kind, "detail" to detail))
             }
         }

@@ -56,6 +56,8 @@ object Zyn {
                         0
                     }
                 }
+            } catch (e: ProgramExit) {
+                e.code
             } catch (e: ZynError) {
                 errors(formatError(e, sources(), file))
                 if (e.kind == "Runtime error" || e.kind == "Panic" || e.kind == "Assertion failed") 70 else 65

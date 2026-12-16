@@ -70,6 +70,110 @@ fn String.toFloat(): Result<Float, String> {
     }
     return Ok(n)
 }
+
+// ---- Files and folders: paths are relative to the folder the program runs in ----
+
+// Unit, the value of Ok in Result<Unit, String>
+fn __done(): Unit {}
+
+// A file's text (UTF-8)
+fn readFile(path: String): Result<String, String> {
+    let r = __readFile(path)
+    if r[0] == "ok" {
+        return Ok(r[1])
+    }
+    return Err(r[1])
+}
+
+// Writes [text] to a file (UTF-8), replacing what it had
+fn writeFile(path: String, text: String): Result<Unit, String> {
+    let error = __writeFile(path, text)
+    if error != null {
+        return Err(error)
+    }
+    return Ok(__done())
+}
+
+// The names of the files and folders in a folder, sorted
+fn listFiles(path: String): Result<List<String>, String> {
+    let r = __listFiles(path)
+    if r[0] == "ok" {
+        return Ok(r.drop(1))
+    }
+    return Err(r[1])
+}
+
+// Makes a folder, and the folders it's in if they're missing. Fine if it's already there.
+fn makeDirectory(path: String): Result<Unit, String> {
+    let error = __makeDirectory(path)
+    if error != null {
+        return Err(error)
+    }
+    return Ok(__done())
+}
+
+// Deletes a file, or an empty folder
+fn deleteFile(path: String): Result<Unit, String> {
+    let error = __deleteFile(path)
+    if error != null {
+        return Err(error)
+    }
+    return Ok(__done())
+}
+
+// ---- Running other programs ----
+
+// How a program that runCommand ran ended: its exit code, and what it printed
+data CommandResult(exitCode: Int, output: String, errorOutput: String)
+
+// Runs a program (the first item: a name found on the PATH, or a path) with arguments (the rest), waits for it
+// to end, and returns what it printed. No shell is involved, so arguments need no quoting.
+fn runCommand(command: List<String>): Result<CommandResult, String> {
+    let r = __runCommand(command)
+    if r[0] == "ok" {
+        return Ok(CommandResult(r[1].toIntOrNull() ?? -1, r[2], r[3]))
+    }
+    return Err(r[1])
+}
+
+// ---- Building long strings ----
+
+// Collects pieces of text and joins them once at the end: quicker than adding strings together in a loop
+class StringBuilder {
+    var parts = mutableListOf<String>()
+    // The number of characters so far
+    var length = 0
+
+    // Adds a value's text (as "{value}" would show it)
+    fn append(value: Any?): StringBuilder {
+        let text = "{value}"
+        parts.add(text)
+        length += text.length
+        return this
+    }
+
+    // Adds a value's text and a line break
+    fn appendLine(value: Any?): StringBuilder {
+        append(value)
+        return append("\n")
+    }
+
+    fn isEmpty(): Bool = length == 0
+
+    fn clear() {
+        parts.clear()
+        length = 0
+    }
+
+    fn toString(): String {
+        if parts.size > 1 {
+            let whole = parts.joinToString("")
+            parts.clear()
+            parts.add(whole)
+        }
+        return if parts.isEmpty() { "" } else { parts[0] }
+    }
+}
 """
 
 /** The file name the prelude's code has (in error messages, and for the compilers). */

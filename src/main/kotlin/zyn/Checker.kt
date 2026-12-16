@@ -146,6 +146,11 @@ class Scope(val parent: Scope?) {
 
     fun lookup(name: String): Sym? = symbols[name] ?: parent?.lookup(name)
     fun lookupType(name: String): Any? = types[name] ?: parent?.lookupType(name)
+    /**
+     * The Zyn type (data, enum or class) a checked type's name means. Unlike [lookupType], a Java class imported
+     * under the same name doesn't hide it: checked Java types have their full name, like java.lang.StringBuilder.
+     */
+    fun lookupZynType(name: String): Any? = types[name]?.takeIf { it is DataInfo || it is EnumInfo || it is ClassInfo } ?: parent?.lookupZynType(name)
     fun isTypeParam(name: String): Boolean = name in typeParams || parent?.isTypeParam(name) == true
 }
 
@@ -214,7 +219,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         val n = norm(nonNull(t)) as? SimpleType ?: return null
         findMethod(n, name)?.let { return it.first.decl.pos }
         // A data type's field
-        (scope.lookupType(n.name) ?: allTypes[n.name])?.takeIf { it is DataInfo }?.let { info ->
+        (scope.lookupZynType(n.name) ?: allTypes[n.name])?.takeIf { it is DataInfo }?.let { info ->
             (declInfos.entries.firstOrNull { it.value === info }?.key as? DataDecl)?.fields?.firstOrNull { it.name == name }?.let { return it.pos }
         }
         var info = classInfoOf(n)
@@ -291,7 +296,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 (s.symbols[name] as? ExtensionSym)?.functions?.map { sigOf(it) }?.filter { sig -> sig.receiver?.let { receiverFits(n, it, sig) } == true }?.let { sigs += it }
                 s = s.parent
             }
-            (scope.lookupType(n.name) as? DataInfo)?.let { d ->
+            (scope.lookupZynType(n.name) as? DataInfo)?.let { d ->
                 if (name == "copy") sigs += Sig("copy", emptyList(), null, d.fields.map { SigParam(it.first, it.second, true) }, n, SigKind.METHOD)
             }
             MemberInfo(name, null, sigs, javaMethods(n, name))
@@ -301,7 +306,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     /** Where the type of a value of type [t] is declared (for "go to type definition"), if it's a Zyn type. */
     fun typeDeclaration(t: Type): Pos? {
         val n = norm(nonNull(t)) as? SimpleType ?: return null
-        return typeDeclPos(scope.lookupType(n.name) ?: allTypes[n.name])
+        return typeDeclPos(scope.lookupZynType(n.name) ?: allTypes[n.name])
     }
 
     /**
@@ -311,7 +316,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
     fun matchCases(t: Type): List<String>? {
         val n = norm(t) as? SimpleType ?: return null
         if (n.name == "Bool") return listOf("true", "false")
-        val info = (scope.lookupType(n.name) ?: allTypes[n.name]) as? EnumInfo ?: return null
+        val info = (scope.lookupZynType(n.name) ?: allTypes[n.name]) as? EnumInfo ?: return null
         return info.variants.map { v -> if (v.fields == null) v.name else "${v.name}(${v.fields.joinToString(", ") { it.first }})" }
     }
 
@@ -679,7 +684,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         for (d in dataDecls) registerType(d.name, d.pos, DataInfo(d.name, d.typeParams.map { it.name }))?.let { infos += d to it; declInfos[d] = it }
         for (e in enumDecls) registerType(e.name, e.pos, EnumInfo(e.name, e.typeParams.map { it.name }))?.let { infos += e to it; declInfos[e] = it }
         val classes = statements.filterIsInstance<ClassDecl>().mapNotNull { c ->
-            registerType(c.name, c.pos, ClassInfo(c.name, c.typeParams.map { it.name }, c, scope)) as ClassInfo?
+            (registerType(c.name, c.pos, ClassInfo(c.name, c.typeParams.map { it.name }, c, scope)) as ClassInfo?)?.also { declInfos[c] = it }
         }
 
         for (stmt in statements.filterIsInstance<FnDecl>()) {
@@ -764,7 +769,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
             "Char" -> listOf("code")
             else -> emptyList()
         }
-        (scope.lookupType(n.name) as? DataInfo)?.let { d -> names += d.fields.map { it.first }; names += "copy" }
+        (scope.lookupZynType(n.name) as? DataInfo)?.let { d -> names += d.fields.map { it.first }; names += "copy" }
         for ((name, sigs) in methods) if (sigs.any { receiverFits(n, it.receiver!!, it) }) names += name
         var s: Scope? = scope
         while (s != null) {
@@ -1408,7 +1413,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     // ---- Classes -------------------------------------------------------------
 
-    private fun classInfoOf(t: Type): ClassInfo? = (norm(t) as? SimpleType)?.let { (scope.lookupType(it.name) ?: allTypes[it.name]) as? ClassInfo }
+    private fun classInfoOf(t: Type): ClassInfo? = (norm(t) as? SimpleType)?.let { (scope.lookupZynType(it.name) ?: allTypes[it.name]) as? ClassInfo }
 
     private fun argsMap(info: ClassInfo, t: SimpleType): Map<String, Type> = info.typeParams.zip(t.args).toMap()
 
@@ -1529,7 +1534,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                     javaSuper(info, t, ref)
                     continue
                 }
-                val target = scope.lookupType(t.name) as? ClassInfo
+                val target = scope.lookupZynType(t.name) as? ClassInfo
                 when {
                     target == null -> error("Can't extend '${t.name}'. Only open classes and interfaces can be extended", ref.pos)
                     target.isInterface -> {
@@ -2098,7 +2103,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 else -> null
             }
             "Char" -> if (name == "code") Types.INT else null
-            else -> when (val info = scope.lookupType(n.name)) {
+            else -> when (val info = scope.lookupZynType(n.name)) {
                 is DataInfo -> info.fields.firstOrNull { it.first == name }?.let {
                     substitute(it.second, info.typeParams.zip(n.args).toMap())
                 }
@@ -2156,7 +2161,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         return if (expr.safe) nullable(result) else result
     }
 
-    private fun isData(t: Type) = (norm(t) as? SimpleType)?.let { scope.lookupType(it.name) is DataInfo } == true
+    private fun isData(t: Type) = (norm(t) as? SimpleType)?.let { scope.lookupZynType(it.name) is DataInfo } == true
 
     private fun enumMember(info: EnumInfo, name: String, pos: Pos): Type {
         if (name == "entries") return Types.list(SimpleType(info.name, info.typeParams.map { Types.NOTHING }))
@@ -2371,7 +2376,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
                 "${show(receiver)}.${callee.name}", javaMethods.first().declaringClass)
         } else if (callee.name == "copy" && isData(o)) {
             val n = norm(o) as SimpleType
-            val info = scope.lookupType(n.name) as DataInfo
+            val info = scope.lookupZynType(n.name) as DataInfo
             val map = info.typeParams.zip(n.args).toMap()
             val sig = Sig("copy", emptyList(), null, info.fields.map { SigParam(it.first, substitute(it.second, map), true) }, n, SigKind.CONSTRUCTOR)
             callSig(sig, null, call)
@@ -3214,9 +3219,9 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
         }
     }
 
-    fun enumInfo(name: String) = (scope.lookupType(name) ?: allTypes[name]) as? EnumInfo
-    fun dataInfo(name: String) = (scope.lookupType(name) ?: allTypes[name]) as? DataInfo
-    fun classInfo(name: String) = (scope.lookupType(name) ?: allTypes[name]) as? ClassInfo
+    fun enumInfo(name: String) = (scope.lookupZynType(name) ?: allTypes[name]) as? EnumInfo
+    fun dataInfo(name: String) = (scope.lookupZynType(name) ?: allTypes[name]) as? DataInfo
+    fun classInfo(name: String) = (scope.lookupZynType(name) ?: allTypes[name]) as? ClassInfo
 
     /** The class that declares property [name] of class type [t] (which may inherit it). */
     fun propertyOwner(t: SimpleType, name: String): ClassInfo? {
@@ -3233,7 +3238,7 @@ class Checker(private val loader: ModuleLoader = ModuleLoader(null)) {
 
     /** The signature of a method, with its declaring class's type parameters as they are. */
     fun methodSigOf(m: MethodInfo): Sig = sigOf(m.sym)
-    fun isDataName(name: String) = scope.lookupType(name) is DataInfo
+    fun isDataName(name: String) = scope.lookupZynType(name) is DataInfo
 
     /** True if the pattern matches every value: `_`, a binding name, or a data/variant pattern made of those. */
     fun irrefutable(p: Pattern): Boolean = when (p) {

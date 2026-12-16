@@ -564,4 +564,131 @@ public final class Std {
     public static long float_toInt(double x) { return (long) x; }
     public static String float_toString(double x) { return Double.toString(x); }
     public static String bool_toString(boolean b) { return Boolean.toString(b); }
+
+    public static char int_toChar(long n) {
+        if (n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) throw new ZynException(n + " isn't a character code");
+        if (n > 0xFFFF) throw new ZynException(n + " is a character the JVM can't hold in one Char (only up to 65535)");
+        return (char) n;
+    }
+
+    // ---- The system: files, other programs, the environment, exit ----
+    // The interpreter uses these too. Failures are a message, the same on every backend (zyn_system.c natively).
+
+    public static void fn_exit(long code) { throw new ZynExit((int) code); }
+
+    public static Object fn_env(String name) { return System.getenv(name); }
+
+    private static java.nio.file.Path path(String p) { return java.nio.file.Paths.get(p); }
+
+    public static boolean fn_fileExists(String p) { return java.nio.file.Files.exists(path(p)); }
+
+    public static boolean fn_isDirectory(String p) { return java.nio.file.Files.isDirectory(path(p)); }
+
+    private static String reason(Exception e) {
+        if (e instanceof java.nio.file.AccessDeniedException) return "permission denied";
+        String m = e.getMessage();
+        return m == null ? e.getClass().getSimpleName() : m;
+    }
+
+    private static Object okOr(String... items) { return Zyn.list(items); }
+
+    /** ["ok", text] or ["err", message]. */
+    public static Object fn___readFile(String p) {
+        java.nio.file.Path f = path(p);
+        if (!java.nio.file.Files.exists(f)) return okOr("err", "'" + p + "' doesn't exist");
+        if (java.nio.file.Files.isDirectory(f)) return okOr("err", "'" + p + "' is a folder, not a file");
+        try {
+            byte[] bytes = java.nio.file.Files.readAllBytes(f);
+            return okOr("ok", new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return okOr("err", "Can't read '" + p + "': " + reason(e));
+        }
+    }
+
+    /** null, or what went wrong. */
+    public static Object fn___writeFile(String p, String text) {
+        java.nio.file.Path f = path(p);
+        if (java.nio.file.Files.isDirectory(f)) return "'" + p + "' is a folder, not a file";
+        java.nio.file.Path parent = f.toAbsolutePath().getParent();
+        if (parent != null && !java.nio.file.Files.isDirectory(parent)) return "Can't write '" + p + "': the folder it's in doesn't exist";
+        try {
+            java.nio.file.Files.write(f, text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return null;
+        } catch (Exception e) {
+            return "Can't write '" + p + "': " + reason(e);
+        }
+    }
+
+    /** ["ok", names...] (sorted) or ["err", message]. */
+    public static Object fn___listFiles(String p) {
+        java.nio.file.Path d = path(p);
+        if (!java.nio.file.Files.exists(d)) return okOr("err", "'" + p + "' doesn't exist");
+        if (!java.nio.file.Files.isDirectory(d)) return okOr("err", "'" + p + "' isn't a folder");
+        try (java.util.stream.Stream<java.nio.file.Path> s = java.nio.file.Files.list(d)) {
+            List<String> names = new ArrayList<>();
+            s.forEach(x -> names.add(x.getFileName().toString()));
+            // Sorted by their UTF-8 bytes, as natively
+            names.sort((a, b) -> java.util.Arrays.compareUnsigned(a.getBytes(java.nio.charset.StandardCharsets.UTF_8), b.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            names.add(0, "ok");
+            return Zyn.list(names.toArray());
+        } catch (Exception e) {
+            return okOr("err", "Can't list '" + p + "': " + reason(e));
+        }
+    }
+
+    public static Object fn___makeDirectory(String p) {
+        java.nio.file.Path d = path(p);
+        if (java.nio.file.Files.exists(d) && !java.nio.file.Files.isDirectory(d)) return "'" + p + "' is a file, not a folder";
+        try {
+            java.nio.file.Files.createDirectories(d);
+            return null;
+        } catch (Exception e) {
+            return "Can't make the folder '" + p + "': " + reason(e);
+        }
+    }
+
+    public static Object fn___deleteFile(String p) {
+        java.nio.file.Path f = path(p);
+        if (!java.nio.file.Files.exists(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return "'" + p + "' doesn't exist";
+        try {
+            java.nio.file.Files.delete(f);
+            return null;
+        } catch (java.nio.file.DirectoryNotEmptyException e) {
+            return "'" + p + "' is a folder that isn't empty";
+        } catch (Exception e) {
+            return "Can't delete '" + p + "': " + reason(e);
+        }
+    }
+
+    /** ["ok", exit code, output, error output] or ["err", message]. */
+    public static Object fn___runCommand(Object command) {
+        List<String> cmd = new ArrayList<>();
+        for (Object x : (List<?>) command) cmd.add((String) x);
+        if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
+        String name = cmd.get(0);
+        Process process;
+        try {
+            process = new ProcessBuilder(cmd).redirectInput(ProcessBuilder.Redirect.from(new java.io.File(System.getProperty("os.name").startsWith("Windows") ? "NUL" : "/dev/null"))).start();
+        } catch (java.io.IOException e) {
+            // "error=2, No such file..." or "Exec failed, error: 2 (No such file...)", depending on the JDK
+            String m = String.valueOf(e.getMessage());
+            if (java.util.regex.Pattern.compile("error[=:] ?2\\b").matcher(m).find()) return okOr("err", "Can't run '" + name + "': it wasn't found");
+            if (java.util.regex.Pattern.compile("error[=:] ?13\\b").matcher(m).find()) return okOr("err", "Can't run '" + name + "': permission denied");
+            return okOr("err", "Can't run '" + name + "': " + m);
+        }
+        byte[][] out = new byte[2][];
+        Thread errReader = new Thread(() -> {
+            try { out[1] = process.getErrorStream().readAllBytes(); } catch (java.io.IOException e) { out[1] = new byte[0]; }
+        });
+        errReader.start();
+        try {
+            out[0] = process.getInputStream().readAllBytes();
+            errReader.join();
+            int code = process.waitFor();
+            return okOr("ok", Integer.toString(code), new String(out[0], java.nio.charset.StandardCharsets.UTF_8), new String(out[1], java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            process.destroy();
+            return okOr("err", "Can't run '" + name + "': " + reason(e));
+        }
+    }
 }

@@ -181,7 +181,7 @@ class Compiler(private val checker: Checker, private val file: String, private v
                 }
                 is ClassDecl -> {
                     classDecls += stmt
-                    program.owners[checker.classInfo(stmt.name)!!] = className
+                    program.owners[checker.declInfos.getValue(stmt) as ClassInfo] = className
                 }
                 else -> {}
             }
@@ -405,7 +405,7 @@ class Compiler(private val checker: Checker, private val file: String, private v
             info.properties.values.map { info to it }
 
     private fun compileClass(decl: ClassDecl) {
-        val info = checker.classInfo(decl.name)!!
+        val info = checker.declInfos.getValue(decl) as ClassInfo
         val name = jvmName(info)
         val superName = info.superclass?.let { superJvmName(it) } ?: "java/lang/Object"
         val w = newClassWriter()

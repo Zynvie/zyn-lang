@@ -272,6 +272,8 @@ class Interpreter(
                 TestResult(test.name, null)
             } catch (e: ZynError) {
                 TestResult(test.name, e)
+            } catch (e: ProgramExit) {
+                TestResult(test.name, ZynError("Runtime error", "exit(${e.code}) was called in a test", e.pos))
             } catch (e: StackOverflowError) {
                 TestResult(test.name, ZynError("Runtime error", "Stack overflow. Is there a recursion without an end?", test.pos))
             }

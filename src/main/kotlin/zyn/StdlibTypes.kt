@@ -3,6 +3,7 @@ package zyn
 /**
  * The types of Zyn's built-in functions, written in Zyn's own syntax.
  * Each must match an implementation in Stdlib.kt or Interpreter.kt.
+ * Names starting with __ are the prelude's helpers (it gives them a friendlier form), not for programs.
  *
  * Extra syntax used only here:
  *   fn Iterable<T>.map<T, R>(...)   a method on a receiver (Iterable covers List, MutableList and Range)
@@ -30,6 +31,16 @@ fn ceil<N: Number>(x: N): Int
 fn round<N: Number>(x: N): Int
 fn minOf<T: Comparable>(a: T, b: T): T
 fn maxOf<T: Comparable>(a: T, b: T): T
+fn exit(code: Int): Nothing
+fn env(name: String): String?
+fn fileExists(path: String): Bool
+fn isDirectory(path: String): Bool
+fn __readFile(path: String): List<String>
+fn __writeFile(path: String, text: String): String?
+fn __listFiles(path: String): List<String>
+fn __makeDirectory(path: String): String?
+fn __deleteFile(path: String): String?
+fn __runCommand(command: List<String>): List<String>
 
 fn Iterable<T>.map<T, R>(transform: (T) -> R): List<R>
 fn Iterable<T>.mapIndexed<T, R>(transform: (Int, T) -> R): List<R>
@@ -141,6 +152,7 @@ fn Char.lowercase(): Char
 
 fn Int.repeat(action: (Int) -> Unit): Unit
 fn Int.toFloat(): Float
+fn Int.toChar(): Char
 fn Float.toInt(): Int
 fn Int.toString(): String
 fn Float.toString(): String
