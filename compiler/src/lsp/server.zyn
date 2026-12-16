@@ -11,19 +11,20 @@ import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader}
 import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, pos, id}
 import check.checker.{Checker}
-import check.symbols.{Sig, SigKind, Sym, Problem}
-import check.types.{Type, show, norm, nonNull, simpleName}
+import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
+import check.types.{Type, show, norm, nonNull, simpleName, tAny}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
 import json.{Json, parseJson, write, get, text, int, bool, items, isNull}
 import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
-import project.{Project, BUILD_FILE, readProject, findProjectDir, importRoot, sourceFiles}
+import project.{Project, BUILD_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, readProject, findProjectDir, importRoot, sourceFiles}
 import report.{catchingErrors, StopError}
 import lsp.analysis.{Analysis, analyzeText, problemOf}
 import lsp.nodes.{Node, SourceIndex}
 import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains}
 import lsp.uris.{fileOf, uriOf}
 import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, isUpper}
-import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart}
+import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
+import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName}
 
 // ---- Messages ----
 
@@ -330,6 +331,9 @@ class LanguageServer(let output: (Json) -> Unit) {
             "callHierarchy/incomingCalls" -> return incomingCalls(params)
             "callHierarchy/outgoingCalls" -> return outgoingCalls(params)
             "textDocument/prepareRename" -> return prepareRename(params)
+            "textDocument/completion" -> return completion(params)
+            "textDocument/codeAction" -> return codeActions(params)
+            "textDocument/willSaveWaitUntil" -> return willSave(params)
             "textDocument/rename" -> return rename(params)
             "textDocument/typeDefinition" -> return typeDefinition(params)
             "textDocument/implementation" -> return implementations(params)
@@ -1659,6 +1663,1038 @@ class LanguageServer(let output: (Json) -> Unit) {
             jobj(["uri": jstr(place.uri), "range": range(place.pos.line - 1, col, place.pos.line - 1, col)])
         }))
     }
+
+    // ---- Completion ----
+
+    // What other Zyn files offer for import into [uri]: the declarations of a project's files (as open in the
+    // editor), or outside projects, of the .zyn files near it
+    fn importables(uri: String, a: Analysis): List<ImportableDecl> {
+        if a.baseDir.isEmpty() {
+            return []
+        }
+        let root = normalize(absolutePath(a.baseDir))
+        let selfFile = fileOf(uri)
+        let self = if selfFile != null { normalize(absolutePath(selfFile ?? "")) } else { "" }
+        let project = projectOf(selfFile)?.project
+        var files: List<String> = []
+        if project != null {
+            files = project.sourceFiles()
+        } else {
+            let found = mutableListOf<String>()
+            zynFilesIn(root, 1, found)
+            files = found.sortedBy({ f -> f }).take(300)
+        }
+        let out = mutableListOf<ImportableDecl>()
+        for f in files {
+            let abs = normalize(absolutePath(f))
+            if abs == self {
+                continue
+            }
+            let rel = relativeTo(abs, root)
+            if rel == null || (rel ?? "").startsWith("..") {
+                continue
+            }
+            let r = rel ?? ""
+            let module = r.substring(0, r.length - 4).replace("/", ".")
+            if !module.split(".").all({ part -> isModulePart(part) }) {
+                continue
+            }
+            let text = docs[uriOf(abs)] ?? readFile(abs).getOrNull()
+            if text == null {
+                continue
+            }
+            out.addAll(zynDeclarations(module, text ?? ""))
+        }
+        return out
+    }
+
+    // A completion item that also adds an import: shown with where it comes from
+    fn importItem(items: MutableMap<String, Json>, name: String, kind: Int, from: String, change: TextChange, rank: String, key: String) {
+        if items.containsKey(key) {
+            return
+        }
+        items[key] = jobj([
+            "label": jstr(name),
+            "kind": jint(kind),
+            "detail": jstr("import from {from}"),
+            "labelDetails": jobj(["description": jstr(from)]),
+            "sortText": jstr("~{rank}{name}"),
+            "filterText": jstr(name),
+            "additionalTextEdits": jarray([textEdit(change)]),
+        ])
+    }
+
+    // `value.match`: replaced with `match value {` and a branch for each case of value's type: an enum's variants
+    // (with their fields), true and false, null and the rest for a nullable value. Null for other types
+    fn postfixMatch(c: Checker, type: Type, obj: Expr, text: String, cursor: Pos): Json? {
+        let start = startOf(obj)
+        if start.line != cursor.line {
+            return null
+        }
+        let lines = text.lines()
+        let line = lines[cursor.line - 1]
+        let from = charIndex(line, maxOf(start.col - 1, 0))
+        let to = charIndex(line, maxOf(cursor.col - 1, 0))
+        let subject = withoutMemberAccess(if from <= to { line.substring(from, to) } else { "" })
+        let nullable = type is NullableType
+        var cases = c.matchCases(nonNull(type))
+        if cases == null {
+            if !nullable {
+                return null
+            }
+            cases = ["_"]
+        }
+        let indent = leadingIndent(line)
+        let branches = (if nullable { ["null"] } else { [] }) + (cases ?? [])
+        let arms = mutableListOf<String>()
+        for i in 0..<branches.size {
+            arms.add("{indent}    {branches[i]} -> $\{{i + 1}\}")
+        }
+        let body = arms.joinToString("\n")
+        // From the start of the value to the cursor (the `.` and what's typed after it go too)
+        let rest = line.substring(to).toList()
+        var wordEnd = 0
+        while wordEnd < rest.size && (rest[wordEnd].isLetter() || rest[wordEnd].isDigit() || rest[wordEnd] == '_') {
+            wordEnd += 1
+        }
+        let shown = branches.map({ b -> beforeChar(b, '(') }).joinToString(", ")
+        return jobj([
+            "label": jstr("match"), "kind": jint(15), "detail": jstr("match {subject} \{ {shown} \}"),
+            "insertTextFormat": jint(2), "filterText": jstr("match"), "sortText": jstr("!match"),
+            "textEdit": jobj([
+                "range": range(start.line - 1, start.col - 1, cursor.line - 1, cursor.col - 1 + wordEnd),
+                "newText": jstr("match {subject} \{\n{body}\n{indent}\}"),
+            ]),
+        ])
+    }
+
+    // `import util.|`: what can come next; inside `{ }`, what the module offers
+    fn importCompletion(uri: String, path: String, inBraces: Bool): Json {
+        let a = analyses[uri] ?? current(uri)
+        if a == null {
+            return jarray([])
+        }
+        let items = mutableMapOf<String, Json>()
+        let add = { label: String, kind: Int, detail: String ->
+            if !items.containsKey(label) {
+                items[label] = jobj(["label": jstr(label), "kind": jint(kind), "detail": jstr(detail)])
+            }
+        }
+        let zyn = importables(uri, a ?? panic("unreachable"))
+        if inBraces {
+            // import util.text.{|}: the module's declarations
+            for d in zyn {
+                if d.module == path && d.kind != ImportVariant && d.kind != ImportExtension {
+                    add(d.name, 3, d.module)
+                }
+            }
+            return jarray(items.map({ _, v -> v }))
+        }
+        let dot = lastIndexOf(path, ".")
+        let parent = if dot < 0 { "" } else { path.substring(0, dot) }
+        let prefix = if parent.isEmpty() { "" } else { "{parent}." }
+        for d in zyn {
+            if !d.module.startsWith(prefix) && prefix.isNotEmpty() {
+                continue
+            }
+            let next = beforeChar(d.module.substring(prefix.length), '.')
+            let isModule = d.module == prefix + next
+            add(next, if isModule { 17 } else { 19 }, if isModule { "module" } else { "folder" })
+        }
+        return jarray(items.map({ _, v -> v }))
+    }
+
+    // The signature of what [callee] names, when the call's own wasn't worked out (it has an unfinished argument)
+    fn calleeSig(c: Checker, callee: Expr): Sig? = match callee {
+        Variable(name, _, _) -> {
+            let scope = c.probedScope
+            let sym = if scope != null { scope[name] } else { null }
+            if sym == null {
+                null
+            } else {
+                match sym {
+                    FnSym(f) -> c.fnSigs[f.decl.id]
+                    ConstructorSym(sig, _, _, _) -> sig
+                    BuiltinSym(sigs) -> sigs.firstOrNull()
+                    _ -> null
+                }
+            }
+        }
+        Get(obj, name, _, _, _) -> {
+            let t = c.exprTypes[obj.id()]
+            if t == null {
+                null
+            } else {
+                c.memberDetails(t).find({ m -> m.name == name })?.sigs?.firstOrNull()
+            }
+        }
+        _ -> null
+    }
+
+    fn completion(params: Json): Json {
+        let uri = uriOfParams(params)
+        let p = where(params)
+        let source = docs[uri]
+        if source == null {
+            return jarray([])
+        }
+        let lines = (source ?? "").lines()
+        let lineText = if p.line - 1 < lines.size { lines[p.line - 1] } else { "" }
+        let cut = charIndex(lineText, maxOf(p.col - 1, 0))
+        let before = lineText.substring(0, cut)
+        let items = mutableMapOf<String, Json>()
+        let item = { label: String, kind: Int, detail: String? ->
+            if label.isNotEmpty() && !label.startsWith("$") && !label.startsWith("__") && !label.contains(COMPLETION_MARKER) && !items.containsKey(label) {
+                items[label] = jobj(["label": jstr(label), "kind": jint(kind), "detail": jstrOrNull(detail)])
+            }
+        }
+        let path = fileOf(uri)
+        if path != null && nameOf(path ?? "") == BUILD_FILE {
+            // In build.zyn: what the block the cursor is in can have
+            let opened = lines.take(p.line - 1).joinToString("\n") + (if p.line - 1 > 0 { "\n" } else { "" }) + before
+            let block = openBlock(opened)
+            if block == "project" {
+                for name in PROJECT_PROPERTIES {
+                    item(name, 10, null)
+                }
+            } else if block == "repositories" {
+                for name in REPOSITORY_FUNCTIONS {
+                    item(name, 3, null)
+                }
+            } else if block == "dependencies" {
+                for i in 0..<DEPENDENCY_KINDS.size {
+                    item(DEPENDENCY_KINDS[i], 3, DEPENDENCY_DESCRIPTIONS[i])
+                }
+                item("files", 3, "local jars or folders")
+            } else {
+                for name in BLOCKS {
+                    item(name, 14, null)
+                }
+                item("let", 14, null)
+            }
+            return jarray(items.map({ _, v -> v }))
+        }
+
+        // After `import`: modules and folders; inside { }, what the module offers
+        let im = importBeingWritten(before)
+        if im != null {
+            return importCompletion(uri, im.path, im.inBraces)
+        }
+
+        // Check the file with a marker name at the cursor, like IntelliJ does: `user.na|` becomes
+        // `user.na<marker>`, which parses as a member access whose object the checker gives a type
+        let marked = lines.mapIndexed({ i, l ->
+            if i != p.line - 1 {
+                l
+            } else {
+                let at = charIndex(l, maxOf(p.col - 1, 0))
+                l.substring(0, at) + COMPLETION_MARKER + l.substring(at)
+            }
+        }).joinToString("\n")
+        let m = analyzeDocument(uri, marked, docs, COMPLETION_MARKER)
+        let c = m.checker
+        var target: Expr? = null
+        for node in m.nodes().all {
+            if target != null {
+                break
+            }
+            match node {
+                ExprNode(e) -> match e {
+                    Variable(name, _, _) -> if name.contains(COMPLETION_MARKER) {
+                        target = e
+                    }
+                    Get(_, name, _, _, _) -> if name.contains(COMPLETION_MARKER) {
+                        target = e
+                    }
+                    _ -> {}
+                }
+                _ -> {}
+            }
+        }
+        let t = target
+        var typed = ""
+        if t != null {
+            typed = match t {
+                Variable(name, _, _) -> name.substring(0, name.indexOf(COMPLETION_MARKER))
+                Get(_, name, _, _, _) -> name.substring(0, name.indexOf(COMPLETION_MARKER))
+                _ -> ""
+            }
+        }
+        // What other files offer: found once, when it's needed
+        var importable: List<ImportableDecl>? = null
+
+        // After `value.`: the members of value's type; after `Color.` or `geometry.`: its static members
+        if c != null && t != null && t is Get {
+            let obj = match t {
+                Get(o, _, _, _, _) -> o
+                _ -> t
+            }
+            let type = c.exprTypes[obj.id()]
+            var members: List<MemberInfo> = []
+            if type != null {
+                members = c.memberDetails(type)
+            } else {
+                match obj {
+                    Variable(name, _, _) -> members = c.staticMembers(name) ?? []
+                    _ -> {}
+                }
+            }
+            for mem in members {
+                let memType = mem.type
+                if memType != null {
+                    item(mem.name, if isUpper(mem.name[0]) { 20 } else { 10 }, show(memType))
+                } else if mem.sigs.isNotEmpty() {
+                    item(mem.name, 2, signature(mem.name, mem.sigs[0], false) + overloads(mem.sigs.size))
+                } else {
+                    item(mem.name, 2, null)
+                }
+            }
+            if type != null {
+                // `shape.match`: a match on the value with a branch for every case, as Kotlin's postfix templates
+                let postfix = postfixMatch(c, type ?? tAny, obj, source ?? "", p)
+                if postfix != null {
+                    items["match"] = postfix
+                }
+                // Extension functions of other files, for this type: offered with their import, as in Kotlin
+                let typeName = match norm(nonNull(type ?? tAny)) {
+                    SimpleType(n, _) -> n
+                    _ -> null
+                }
+                if typeName != null {
+                    if importable == null {
+                        importable = importables(uri, m)
+                    }
+                    for d in importable ?? [] {
+                        if d.kind != ImportExtension || d.receiver != typeName || items.containsKey(d.name) {
+                            continue
+                        }
+                        importItem(items, d.name, 2, d.module, addImport(source ?? "", d.module, d.name, false), "0", "{d.module}.{d.name}")
+                    }
+                }
+            }
+            let sorted = items.map({ _, v -> v }).sortedBy({ v -> v.get("sortText")?.text() ?? v.get("label")?.text() ?? "" })
+            return jarray(sorted)
+        }
+        // `name.` on a line the marker didn't make sense of: nothing, rather than every name in the file
+        if endsWithMemberAccess(before) {
+            return jarray([])
+        }
+
+        // Inside a call's parentheses: its parameters' names, for named arguments
+        if c != null && t != null && t is Variable {
+            let targetId = t.id()
+            var found: CallNode? = null
+            for _, candidate in m.nodes().callees {
+                if found == null && candidate.args.any({ arg -> arg.id() == targetId }) {
+                    found = candidate
+                }
+            }
+            let call = found
+            if call != null {
+                let sig = c.callSigs[call.id] ?? calleeSig(c, call.callee)
+                for sp in sig?.params ?? [] {
+                    if call.named.any({ n -> n.name == sp.name }) || sp.vararg {
+                        continue
+                    }
+                    let label = "{sp.name} ="
+                    if !items.containsKey(label) {
+                        items[label] = jobj([
+                            "label": jstr(label), "kind": jint(5), "detail": jstr(show(sp.type)),
+                            "insertText": jstr("{sp.name} = "), "filterText": jstr(sp.name), "sortText": jstr("!{sp.name}"),
+                        ])
+                    }
+                }
+            }
+        }
+        let indent = leadingIndent(lineText)
+        for k in completionKeywords() {
+            let snippet = SNIPPETS[k]
+            if snippet == null {
+                item(k, 14, null)
+            } else if !items.containsKey(k) {
+                items[k] = jobj([
+                    "label": jstr(k), "kind": jint(15), "detail": jstr(snippet[0]),
+                    "insertText": jstr(snippet[1].replace("\n", "\n{indent}")), "insertTextFormat": jint(2),
+                ])
+            }
+        }
+        let visible = c?.probedScope
+        if c != null && visible != null {
+            // What's visible at the cursor: locals, parameters, this file's and imported declarations, built-ins
+            for name, sym in visible ?? mutableMapOf<String, Sym>() {
+                match sym {
+                    VarSym(v) -> item(name, if isUpper(name[0]) { 21 } else { 6 }, show(v.type))
+                    FnSym(f) -> {
+                        let sig = c.fnSigs[f.decl.id]
+                        item(name, 3, if sig != null { signature(name, sig, false) } else { null })
+                    }
+                    BuiltinSym(sigs) -> item(name, 3, if sigs.isNotEmpty() { signature(name, sigs[0], false) + overloads(sigs.size) } else { null })
+                    ConstructorSym(sig, _, variant, klass) -> item(name, if klass != null { 7 } else if variant != null { 20 } else { 22 }, signature(name, sig, true))
+                    InterfaceSym(_) -> item(name, 8, null)
+                    EnumTypeSym(_) -> item(name, 13, null)
+                    UnitVariantSym(v) -> item(name, 20, v.owner.name)
+                    ModuleSym(_, _) -> item(name, 9, "module")
+                    _ -> {}
+                }
+            }
+            // Members of `this`, inside a class
+            let thisType = c.probedThis
+            if thisType != null {
+                for mem in c.memberDetails(thisType) {
+                    let memType = mem.type
+                    item(mem.name, if memType != null { 10 } else { 2 }, if memType != null { show(memType) } else { null })
+                }
+            }
+        } else {
+            // The marker wasn't checked (unusual code around it): the names this file declares
+            let a = if m.checker != null { m } else { lastGood[uri] }
+            if a != null {
+                for node in a.nodes().all {
+                    match node {
+                        StmtNode(s) -> match s {
+                            LetStmt(d) -> item(d.name, 6, null)
+                            FnDecl(d) -> if d.receiver == null {
+                                item(d.name, 3, null)
+                            }
+                            ClassDecl(d) -> item(d.name, if d.isInterface { 8 } else { 7 }, null)
+                            DataDecl(d) -> item(d.name, 22, null)
+                            EnumDecl(d) -> item(d.name, 13, null)
+                            _ -> {}
+                        }
+                        _ -> {}
+                    }
+                }
+            }
+        }
+
+        // Auto-import: names declared by other files of the project, with the import they need
+        let taken = mutableMapOf<String, Bool>()
+        for k, _ in items {
+            taken[k] = true
+        }
+        if c != null {
+            for name in c.builtinNames() {
+                taken[name] = true
+            }
+        }
+        if importable == null {
+            importable = importables(uri, m)
+        }
+        for d in importable ?? [] {
+            if d.kind == ImportExtension || taken.containsKey(d.name) {
+                continue
+            }
+            if typed.isNotEmpty() && !d.name.lowercase().startsWith(typed.lowercase()) {
+                continue
+            }
+            let kind = match d.kind {
+                ImportFunction -> 3
+                ImportValue -> 6
+                ImportClass -> 7
+                ImportInterface -> 8
+                ImportData -> 22
+                ImportEnum -> 13
+                _ -> 20
+            }
+            importItem(items, d.name, kind, d.module, addImport(source ?? "", d.module, d.importName(), false), "1", "{d.module}.{d.name}")
+        }
+        return jobj(["isIncomplete": JsonBool(false), "items": jarray(items.map({ _, v -> v }))])
+    }
+
+    // ---- Imports: quick fixes and source actions ----
+
+    // Where [name] could be imported from, best first
+    fn importChoices(name: String, uri: String, a: Analysis): List<ImportChoice> {
+        let c = a.checker
+        if c != null && c.builtinNames().contains(name) {
+            return []
+        }
+        let result = mutableListOf<ImportChoice>()
+        let seen = mutableMapOf<String, Bool>()
+        for d in importables(uri, a) {
+            if d.name != name || d.kind == ImportExtension {
+                continue
+            }
+            let key = "{d.module}.{d.importName()}"
+            if !seen.containsKey(key) {
+                seen[key] = true
+                result.add(ImportChoice(d.importName(), d.module))
+            }
+        }
+        return result
+    }
+
+    fn action(title: String, kind: String, uri: String, edits: List<TextChange>, diagnostic: Json?, preferred: Bool): Json {
+        let changes = mutableMapOf<String, Json>()
+        changes[uri] = jarray(edits.map({ e -> textEdit(e) }))
+        return jobj([
+            "title": jstr(title),
+            "kind": jstr(kind),
+            "diagnostics": jarray(if diagnostic != null { [diagnostic ?? JsonNull] } else { [] }),
+            "isPreferred": JsonBool(preferred),
+            "edit": jobj(["changes": jobj(changes)]),
+        ])
+    }
+
+    fn codeActions(params: Json): Json {
+        let uri = uriOfParams(params)
+        let source = docs[uri]
+        if source == null {
+            return jarray([])
+        }
+        let a = current(uri)
+        if a == null {
+            return jarray([])
+        }
+        let analysis = a ?? panic("unreachable")
+        let context = params.get("context")
+        let onlyJson = context?.get("only")
+        let only = if onlyJson != null && !onlyJson.isNull() { onlyJson.items().map({ o -> o.text() ?? "" }) } else { null }
+        let wanted = { kind: String -> only == null || (only ?? []).any({ o -> kind == o || kind.startsWith("{o}.") }) }
+        let actions = mutableListOf<Json>()
+        if wanted("quickfix") {
+            for d in context?.get("diagnostics")?.items() ?? [] {
+                actions.addAll(fixes(uri, source ?? "", analysis, d))
+                let message = d.get("message")?.text()
+                if message == null {
+                    continue
+                }
+                let unknown = unknownName(message ?? "")
+                if unknown == null {
+                    continue
+                }
+                let receiver = unknown.receiver
+                var choices: List<ImportChoice> = []
+                if receiver != null {
+                    // A missing extension function: the files that declare one for this type
+                    choices = importables(uri, analysis).filter({ decl -> decl.kind == ImportExtension && decl.name == unknown.name && decl.receiver == receiver })
+                        .map({ decl -> ImportChoice(decl.name, decl.module) })
+                } else {
+                    choices = importChoices(unknown.name, uri, analysis)
+                }
+                let shown = choices.take(10)
+                for i in 0..<shown.size {
+                    let ch = shown[i]
+                    actions.add(action("Import '{ch.name}' from {ch.from}", "quickfix", uri, [addImport(source ?? "", ch.from, ch.name, false)], d, i == 0 && choices.size == 1))
+                }
+            }
+        }
+        if wanted("source.addMissingImports") {
+            // Every unknown name with exactly one place to import it from
+            var newText = source ?? ""
+            let names = mutableListOf<String>()
+            for problem in analysis.diagnostics {
+                let unknown = unknownName(problem.message)
+                if unknown != null && unknown.receiver == null && !names.contains(unknown.name) {
+                    names.add(unknown.name)
+                }
+            }
+            var count = 0
+            for n in names {
+                let choices = importChoices(n, uri, analysis)
+                if choices.size != 1 {
+                    continue
+                }
+                newText = applyChange(newText, addImport(newText, choices[0].from, choices[0].name, false))
+                count += 1
+            }
+            if count > 0 {
+                actions.add(action("Import all missing names ({count})", "source.addMissingImports", uri, [wholeText(source ?? "", newText)], null, false))
+            }
+        }
+        if wanted("source.organizeImports") {
+            let change = organizeImports(source ?? "")
+            if change != null {
+                actions.add(action("Organize imports", "source.organizeImports", uri, [change], null, false))
+            }
+        }
+        return jarray(actions)
+    }
+
+    // Quick fixes for one diagnostic (other than imports)
+    fn fixes(uri: String, source: String, a: Analysis, d: Json): List<Json> {
+        let message = d.get("message")?.text()
+        if message == null {
+            return []
+        }
+        let msg = message ?? ""
+        let start = d.get("range")?.get("start")
+        let line0 = start?.get("line")?.int() ?? 0
+        let col16 = start?.get("character")?.int() ?? 0
+        let lines = source.lines()
+        if line0 < 0 || line0 >= lines.size {
+            return []
+        }
+        let line = lines[line0]
+        let chars = line.toList()
+        let col0 = charIndex(line, col16)
+        let out = mutableListOf<Json>()
+        let fix = { title: String, edits: List<TextChange> -> out.add(action(title, "quickfix", uri, edits, d, true)) }
+        let c = a.checker
+        let u16 = { i: Int -> utf16Length(line.substring(0, minOf(i, chars.size))) }
+
+        // "Unknown variable 'cout'. Did you mean 'count'?"
+        let suggested = quotedAfter(msg, "Did you mean '")
+        if suggested != null && msg.contains("Did you mean '{suggested}'?") && isName(suggested ?? "") {
+            if col0 < chars.size && isWordStart(chars[col0]) {
+                var end = col0
+                while end < chars.size && isWordPart(chars[end]) {
+                    end += 1
+                }
+                fix("Change to '{suggested}'", [TextChange(line0, col16, line0, u16(end), suggested ?? "")])
+            }
+        }
+        // "'x' never changes, so it can be 'let' instead of 'var'"
+        if msg.contains("can be 'let' instead of 'var'") && line.substring(col0).startsWith("var") {
+            fix("Change 'var' to 'let'", [TextChange(line0, col16, line0, col16 + 3, "let")])
+        }
+        // Unused names
+        let unused = unusedName(msg)
+        if unused != null {
+            let name = unused ?? ""
+            let at = wordAt(line, name, col0, true)
+            if at >= 0 {
+                if msg.contains("Name it _") || msg.contains("Use _ in the pattern") {
+                    fix("Replace '{name}' with _", [TextChange(line0, u16(at), line0, u16(at + name.length), "_")])
+                } else {
+                    fix("Rename to '_{name}' (unused on purpose)", [TextChange(line0, u16(at), line0, u16(at), "_")])
+                }
+            }
+        }
+        // "'speak' is already in Animal. Mark it 'override' to replace it"
+        if msg.contains("Mark it 'override'") {
+            let openAt = openFnAt(line, col0)
+            if openAt == col0 {
+                fix("Add 'override'", [TextChange(line0, col16, line0, col16 + 4, "override")])
+            } else {
+                let fnAt = wordAt(line, "fn", col0, true)
+                if fnAt >= 0 {
+                    fix("Add 'override'", [TextChange(line0, u16(fnAt), line0, u16(fnAt), "override ")])
+                }
+            }
+        }
+        // "Cannot use '.length' on a String?, which might be null. Use '?.length' ..."
+        if msg.contains("which might be null. Use '?.") {
+            var i = col0 - 1
+            while i >= 0 && chars[i].isWhitespace() {
+                i -= 1
+            }
+            if i >= 0 && chars[i] == '.' && (i == 0 || chars[i - 1] != '?') {
+                fix("Use '?.'", [TextChange(line0, u16(i), line0, u16(i) + 1, "?.")])
+            }
+        }
+        // "'match' doesn't cover every case. Missing: ..."
+        if msg.contains("'match' doesn't cover every case") && c != null {
+            let cases = atCursor(c.missingCases, line0, col16, a.file)
+            let close = if a.tokens != null { closingBrace(a.tokens ?? [], line0 + 1, col16 + 1) } else { null }
+            if cases != null && close != null {
+                let cl = close.line
+                let cc = close.col
+                let closeLine = lines[cl - 1]
+                let closeAt = charIndex(closeLine, cc - 1)
+                let branches = (cases ?? []).map({ b -> "{b} -> panic(\"Not written yet\")" })
+                var edit = TextChange(0, 0, 0, 0, "")
+                if closeLine.substring(0, closeAt).isBlank() {
+                    // The } on its own line: a line for each branch, indented like the others
+                    var firstArm: String? = null
+                    for i in line0 + 1..<lines.size {
+                        if firstArm == null && !lines[i].isBlank() {
+                            firstArm = lines[i]
+                        }
+                    }
+                    let indent = if firstArm != null && cl - 1 > line0 { leadingIndent(firstArm ?? "") } else { leadingIndent(closeLine) + "    " }
+                    edit = TextChange(cl - 1, 0, cl - 1, 0, branches.map({ b -> "{indent}{b}\n" }).joinToString(""))
+                } else {
+                    // A match on one line
+                    let beforeClose = trimEnd(closeLine.substring(0, closeAt))
+                    edit = TextChange(cl - 1, utf16Length(beforeClose), cl - 1, cc - 1, ", " + branches.joinToString(", ") + " ")
+                }
+                fix("Add the missing branches ({(cases ?? []).map({ b -> beforeChar(b, '(') }).joinToString(", ")})", [edit])
+            }
+        }
+        // "Mute must implement 'speak' from Speaker"
+        if msg.contains(" must implement '") && c != null {
+            let stubs = atCursor(c.missingMembers, line0, col16, a.file)
+            let tokens = a.tokens
+            if stubs != null && tokens != null {
+                let indent = leadingIndent(line)
+                let body = bodyBrace(tokens ?? [], line0 + 1, col16 + 1)
+                let s = stubs ?? []
+                var edit = TextChange(0, 0, 0, 0, "")
+                if body == null {
+                    // No body yet: add one
+                    let end = utf16Length(lines[line0])
+                    edit = TextChange(line0, end, line0, end, " \{\n" + s.map({ m -> "{indent}    {m}" }).joinToString("\n") + "\n{indent}\}")
+                } else {
+                    let cl = body.line
+                    let cc = body.col
+                    let closeLine = lines[cl - 1]
+                    if closeLine.substring(0, charIndex(closeLine, cc - 1)).isBlank() {
+                        edit = TextChange(cl - 1, 0, cl - 1, 0, s.map({ m -> "{indent}    {m}\n" }).joinToString(""))
+                    } else {
+                        edit = TextChange(cl - 1, cc - 1, cl - 1, cc - 1, "\n" + s.map({ m -> "{indent}    {m}\n" }).joinToString("") + indent)
+                    }
+                }
+                fix("Implement the missing members ({s.size})", [edit])
+            }
+        }
+        return out
+    }
+
+    // The edits made just before a file is saved: organizing its imports, if that's turned on
+    fn willSave(params: Json): Json {
+        if !organizeImportsOnSave {
+            return jarray([])
+        }
+        let uri = uriOfParams(params)
+        let f = fileOf(uri)
+        if f != null && nameOf(f ?? "") == BUILD_FILE {
+            return jarray([])
+        }
+        let text = docs[uri]
+        if text == null {
+            return jarray([])
+        }
+        let change = organizeImports(text ?? "")
+        return jarray(if change != null { [textEdit(change)] } else { [] })
+    }
+}
+
+// Keywords offered by completion, as full snippets: what's shown, and what's put in (with tab stops)
+let SNIPPETS = [
+    "fn": ["fn name(...) \{ \}", "fn $\{1:name\}($2) \{\n    $0\n\}"],
+    "class": ["class Name(...) \{ \}", "class $\{1:Name\}($2) \{\n    $0\n\}"],
+    "test": ["test \"...\" \{ \}", "test \"$\{1:name\}\" \{\n    $0\n\}"],
+    "for": ["for item in items \{ \}", "for $\{1:item\} in $\{2:items\} \{\n    $0\n\}"],
+    "if": ["if condition \{ \}", "if $\{1:condition\} \{\n    $0\n\}"],
+    "while": ["while condition \{ \}", "while $\{1:condition\} \{\n    $0\n\}"],
+]
+
+// What each kind of dependency in build.zyn means
+let DEPENDENCY_DESCRIPTIONS = ["compiled against, used when running, and bundled in the jar",
+    "compiled against, but not bundled: whatever runs the program provides it", "only for zyn test"]
+
+fn completionKeywords(): List<String> {
+    let result = mutableListOf<String>()
+    for k, _ in keywords {
+        result.add(k)
+    }
+    result.add("init")
+    return result
+}
+
+// Where a name could be imported from
+class ImportChoice(let name: String, let from: String)
+
+// The name an "unknown name" diagnostic is about, and for a missing extension function, the type it's on
+data UnknownName(name: String, receiver: String?)
+
+// `import util.te|`: the path written so far, and whether the cursor is inside `{ }`
+data ImportTyped(path: String, inBraces: Bool)
+
+fn overloads(n: Int): String = if n > 1 { "  (+{n - 1} overload{if n > 2 { "s" } else { "" }})" } else { "" }
+
+fn textEdit(c: TextChange): Json = jobj(["range": range(c.startLine, c.startCol, c.endLine, c.endCol), "newText": jstr(c.newText)])
+
+// A change replacing all of [old] with [new]
+fn wholeText(old: String, new: String): TextChange {
+    let lines = old.lines()
+    return TextChange(0, 0, lines.size - 1, utf16Length(lines.last()), new)
+}
+
+// [text] with [change] made
+fn applyChange(text: String, change: TextChange): String {
+    let lines = text.lines()
+    let offset = { line: Int, col: Int ->
+        if line >= lines.size {
+            text.length
+        } else {
+            var n = 0
+            for i in 0..<line {
+                n += lines[i].length + 1
+            }
+            n + charIndex(lines[line], col)
+        }
+    }
+    return text.substring(0, offset(change.startLine, change.startCol)) + change.newText + text.substring(offset(change.endLine, change.endCol))
+}
+
+// The value of [map] at the place a diagnostic starts (line and column from 0)
+fn atCursor<V>(map: Map<Pos, V>, line0: Int, col0: Int, file: String): V? {
+    for p, v in map {
+        if p.line == line0 + 1 && p.col == col0 + 1 && (p.file.isEmpty() || p.file == file) {
+            return v
+        }
+    }
+    return null
+}
+
+// The spaces and tabs [line] starts with
+fn leadingIndent(line: String): String {
+    let out = StringBuilder()
+    for c in line {
+        if c != ' ' && c != '\t' {
+            break
+        }
+        out.append(c)
+    }
+    return out.toString()
+}
+
+fn trimEnd(s: String): String {
+    let chars = s.toList()
+    var end = chars.size
+    while end > 0 && chars[end - 1].isWhitespace() {
+        end -= 1
+    }
+    return s.substring(0, end)
+}
+
+// [s] up to the first [c] (all of it if there's none)
+fn beforeChar(s: String, c: Char): String {
+    let i = s.indexOf(c.toString())
+    return if i < 0 { s } else { s.substring(0, i) }
+}
+
+fn lastIndexOf(s: String, text: String): Int {
+    var found = -1
+    var i = indexFrom(s, text, 0)
+    while i >= 0 {
+        found = i
+        i = indexFrom(s, text, i + 1)
+    }
+    return found
+}
+
+// True for a part of a module's name: letters, digits and _, not starting with a digit
+fn isModulePart(part: String): Bool {
+    let chars = part.toList()
+    return chars.isNotEmpty() && (chars[0].isLetter() || chars[0] == '_') && chars.all({ ch -> ch.isLetter() || ch.isDigit() || ch == '_' })
+}
+
+// The .zyn files in [dir] and the folders in it, [depth] levels down at most 3 (not build.zyn)
+fn zynFilesIn(dir: String, depth: Int, out: MutableList<String>) {
+    for name in listFiles(dir).getOrElse([]) {
+        let path = "{dir}/{name}"
+        if isDirectory(path) {
+            if depth < 3 {
+                zynFilesIn(path, depth + 1, out)
+            }
+        } else if name.endsWith(".zyn") && name != BUILD_FILE {
+            out.add(path)
+        }
+    }
+}
+
+// The index after the letters, digits and _ that [chars] ends with
+fn wordStartFromEnd(chars: List<Char>, end: Int): Int {
+    var i = end
+    while i > 0 && isWordPart(chars[i - 1]) {
+        i -= 1
+    }
+    return i
+}
+
+// True if [before] ends with `.` and maybe part of a name (`user.`, `user.na`)
+fn endsWithMemberAccess(before: String): Bool {
+    let chars = before.toList()
+    var i = wordStartFromEnd(chars, chars.size)
+    while i > 0 && chars[i - 1].isWhitespace() {
+        i -= 1
+    }
+    return i > 0 && chars[i - 1] == '.'
+}
+
+// [text] without the `.name` or `?.name` it ends with
+fn withoutMemberAccess(text: String): String {
+    let chars = text.toList()
+    var i = wordStartFromEnd(chars, chars.size)
+    while i > 0 && chars[i - 1].isWhitespace() {
+        i -= 1
+    }
+    if i == 0 || chars[i - 1] != '.' {
+        return text
+    }
+    i -= 1
+    if i > 0 && chars[i - 1] == '?' {
+        i -= 1
+    }
+    while i > 0 && chars[i - 1].isWhitespace() {
+        i -= 1
+    }
+    return text.substring(0, i)
+}
+
+fn isPathChar(c: Char): Bool = isWordPart(c) || c == '.'
+
+// `import util.te` or `import util.{Na`, the cursor at the end
+fn importBeingWritten(before: String): ImportTyped? {
+    let chars = before.toList()
+    var i = 0
+    while i < chars.size && chars[i].isWhitespace() {
+        i += 1
+    }
+    if !before.substring(i).startsWith("import") {
+        return null
+    }
+    i += 6
+    let spaceStart = i
+    while i < chars.size && chars[i].isWhitespace() {
+        i += 1
+    }
+    if i == spaceStart {
+        return null
+    }
+    let pathStart = i
+    while i < chars.size && isPathChar(chars[i]) {
+        i += 1
+    }
+    let path = before.substring(pathStart, i)
+    if i == chars.size {
+        return ImportTyped(path, false)
+    }
+    // `.{` and no `}` after it
+    if chars[i] == '{' && path.endsWith(".") && !before.substring(i).contains("}") {
+        return ImportTyped(path.substring(0, path.length - 1), true)
+    }
+    return null
+}
+
+// In build.zyn, the block the end of [text] is in: project, repositories or dependencies (null for none)
+fn openBlock(text: String): String? {
+    let chars = text.toList()
+    for i in 0..<chars.size {
+        for block in ["project", "repositories", "dependencies"] {
+            if !text.substring(i).startsWith(block) {
+                continue
+            }
+            var j = i + block.length
+            while j < chars.size && chars[j].isWhitespace() {
+                j += 1
+            }
+            if j < chars.size && chars[j] == '{' && !text.substring(j).contains("}") {
+                return block
+            }
+        }
+    }
+    return null
+}
+
+// The name at [i] of [chars], or "" if none starts there
+fn nameAt(chars: List<Char>, i: Int): String {
+    if i >= chars.size || !isWordStart(chars[i]) {
+        return ""
+    }
+    let out = StringBuilder()
+    var end = i
+    while end < chars.size && isWordPart(chars[end]) {
+        out.append(chars[end])
+        end += 1
+    }
+    return out.toString()
+}
+
+// The name an "unknown name" diagnostic is about, and whether it's a missing extension function on a type
+fn unknownName(message: String): UnknownName? {
+    // Unknown variable 'x', Unknown function 'f', Unknown type 'T'
+    let chars = message.toList()
+    for i in 0..<chars.size {
+        for what in ["Unknown variable '", "Unknown function '", "Unknown type '"] {
+            if !message.substring(i).startsWith(what) {
+                continue
+            }
+            let name = nameAt(chars, i + what.length)
+            let end = i + what.length + name.length
+            if name.isNotEmpty() && end < chars.size && chars[end] == '\'' {
+                return UnknownName(name, null)
+            }
+        }
+    }
+    // String has no member 'shout' (also String?, List<Int> and with "Type error: " before it)
+    let start = if message.startsWith("Type error: ") { 12 } else { 0 }
+    let typeName = nameAt(chars, start)
+    if typeName.isEmpty() {
+        return null
+    }
+    let rest = start + typeName.length
+    let member = memberMissing(message, chars, rest)
+    if member != null {
+        return UnknownName(member ?? "", typeName)
+    }
+    if rest < chars.size && chars[rest] == '<' {
+        // <.*> : the last > that works
+        var j = chars.size - 1
+        while j > rest {
+            if chars[j] == '>' {
+                let found = memberMissing(message, chars, j + 1)
+                if found != null {
+                    return UnknownName(found ?? "", typeName)
+                }
+            }
+            j -= 1
+        }
+    }
+    return null
+}
+
+// `?? has no member 'name'` at [i] of [message]: the name
+fn memberMissing(message: String, chars: List<Char>, start: Int): String? {
+    var i = start
+    if i < chars.size && chars[i] == '?' {
+        i += 1
+    }
+    let words = " has no member '"
+    if !message.substring(minOf(i, chars.size)).startsWith(words) {
+        return null
+    }
+    let name = nameAt(chars, i + words.length)
+    let end = i + words.length + name.length
+    return if name.isNotEmpty() && end < chars.size && chars[end] == '\'' { name } else { null }
+}
+
+// The name in `<prefix>name'` in [message] (the first time [prefix] appears), or null
+fn quotedAfter(message: String, prefix: String): String? {
+    let i = message.indexOf(prefix)
+    if i < 0 {
+        return null
+    }
+    let name = nameAt(message.toList(), i + prefix.length)
+    return if name.isEmpty() { null } else { name }
+}
+
+// `'x' is never used` or `The loop variable 'x' is never used` at the start of [message]: x
+fn unusedName(message: String): String? {
+    let rest = if message.startsWith("The loop variable ") { message.substring(18) } else { message }
+    if !rest.startsWith("'") {
+        return null
+    }
+    let name = nameAt(rest.toList(), 1)
+    if name.isEmpty() || !rest.substring(1 + name.length).startsWith("' is never used") {
+        return null
+    }
+    return name
+}
+
+// Where `open fn` (any space between) is first written in [line] at or after [from], as whole words, or -1
+fn openFnAt(line: String, from: Int): Int {
+    let chars = line.toList()
+    var i = from
+    while i < chars.size {
+        let at = wordAt(line, "open", i, true)
+        if at < 0 {
+            return -1
+        }
+        var j = at + 4
+        let spaces = j
+        while j < chars.size && chars[j].isWhitespace() {
+            j += 1
+        }
+        if j > spaces && wordAt(line, "fn", j, true) == j {
+            return at
+        }
+        i = at + 1
+    }
+    return -1
 }
 
 // A class of a project's file, for finding implementations
@@ -1746,7 +2782,8 @@ let KNOWN_METHODS = ["initialize", "shutdown", "exit", "textDocument/didOpen", "
     "textDocument/signatureHelp", "textDocument/inlayHint", "textDocument/codeLens", "textDocument/semanticTokens/full",
     "textDocument/foldingRange", "textDocument/formatting", "textDocument/selectionRange", "workspace/symbol",
     "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
-    "textDocument/prepareRename", "textDocument/rename", "textDocument/typeDefinition", "textDocument/implementation"]
+    "textDocument/prepareRename", "textDocument/rename", "textDocument/typeDefinition", "textDocument/implementation",
+    "textDocument/completion", "textDocument/codeAction", "textDocument/willSaveWaitUntil"]
 
 // What completion and signature help put at the cursor, to find what's visible there
 let COMPLETION_MARKER = "zynCompletionMarker"

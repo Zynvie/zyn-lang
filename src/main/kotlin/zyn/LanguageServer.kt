@@ -199,6 +199,8 @@ private const val COMPLETION_MARKER = "zynCompletionMarker"
 class LanguageServer(
     private val checkInBackground: Boolean = false,
     private val debounceMillis: Long = 150,
+    /** Offer Java classes (the JDK's and the classpath's) in completions and imports. */
+    private val javaClasses: Boolean = true,
     private val send: (Map<String, Any?>) -> Unit,
 ) {
     private val docs = LinkedHashMap<String, String>()
@@ -1804,7 +1806,7 @@ class LanguageServer(
             importItem(items, d.name, kind, d.module, ImportEditor.add(text, d.module, d.importName, java = false), "1")
         }
         var incomplete = false
-        if (typed.isNotEmpty()) {
+        if (typed.isNotEmpty() && javaClasses) {
             val classpath = m.loader?.classpath.orEmpty()
             val candidates = JavaClassIndex.startingWith(typed, classpath)
                 .filter { it.substringAfterLast('.') !in taken }
@@ -1833,7 +1835,7 @@ class LanguageServer(
         if (a.checker?.builtinNames()?.contains(name) == true) return emptyList()
         val zyn = importables(uri, a).filter { it.name == name && it.kind != ImportableDecl.Kind.EXTENSION }
             .map { ImportChoice(it.importName, it.module, java = false) }
-        val java = JavaClassIndex.named(name, a.loader?.classpath.orEmpty())
+        val java = (if (javaClasses) JavaClassIndex.named(name, a.loader?.classpath.orEmpty()) else emptyList())
             .sortedWith(compareBy({ JavaClassIndex.rank(it) }, { it }))
             .filter { a.loader?.java?.find(it) != null }
             .map { ImportChoice(name, it.substringBeforeLast('.'), java = true) }
@@ -2044,7 +2046,7 @@ class LanguageServer(
         val root = a.baseDir?.absoluteFile?.normalize() ?: return emptyList()
         val self = fileOf(uri)?.absoluteFile?.normalize()
         val project = synchronized(lock) { projectOf(self) }?.project
-        val files = project?.sourceFiles() ?: root.walkTopDown().maxDepth(3).filter { it.isFile && it.name.endsWith(".zyn") && it.name != Project.BUILD_FILE }.take(300).toList()
+        val files = project?.sourceFiles() ?: root.walkTopDown().maxDepth(3).filter { it.isFile && it.name.endsWith(".zyn") && it.name != Project.BUILD_FILE }.sortedBy { it.path }.take(300).toList()
         val out = mutableListOf<ImportableDecl>()
         for (f in files) {
             val abs = f.absoluteFile.normalize()
@@ -2114,7 +2116,7 @@ class LanguageServer(
         val items = LinkedHashMap<String, Map<String, Any?>>()
         fun add(label: String, kind: Int, detail: String) { items.putIfAbsent(label, mapOf("label" to label, "kind" to kind, "detail" to detail)) }
         val zyn = importables(uri, a)
-        val javaNames = JavaClassIndex.all(a.loader?.classpath.orEmpty())
+        val javaNames = if (javaClasses) JavaClassIndex.all(a.loader?.classpath.orEmpty()) else emptySequence()
         if (inBraces) {
             // import util.text.{|}: the module's declarations; import java.util.{|}: the package's classes
             zyn.filter { it.module == path && it.kind != ImportableDecl.Kind.VARIANT && it.kind != ImportableDecl.Kind.EXTENSION }.forEach { add(it.name, 3, it.module) }

@@ -873,7 +873,7 @@ class SelfHostTest {
      */
     private fun lspSession(
         uri: String, rootUri: String, source: String, requests: List<String>, names: Int = 40,
-        fileRequests: Boolean = false, items: List<Any?> = emptyList(),
+        fileRequests: Boolean = false, items: List<Any?> = emptyList(), diagnostics: List<Any?> = emptyList(),
     ): List<String> {
         var id = 0
         val doc = mapOf("uri" to uri)
@@ -912,6 +912,28 @@ class SelfHostTest {
             out += lspMessage(++id, "callHierarchy/incomingCalls", mapOf("item" to item))
             out += lspMessage(++id, "callHierarchy/outgoingCalls", mapOf("item" to item))
         }
+        if (fileRequests) {
+            // Completion where names end, and after each `.`
+            val ends = tokens.filterIndexed { i, _ -> i % step == 0 }.map { t -> mapOf("line" to t.pos.line - 1, "character" to t.pos.col - 1 + t.text.length) }
+            val dots = all.filter { it.type == TokenType.DOT }.let { d -> d.filterIndexed { i, _ -> i % maxOf(1, d.size / names) == 0 } }
+                .map { t -> mapOf("line" to t.pos.line - 1, "character" to t.pos.col) }
+            for (position in ends + dots) out += lspMessage(++id, "textDocument/completion", mapOf("textDocument" to doc, "position" to position))
+            // Code actions: for each problem, and the source actions for the file
+            for (d in diagnostics) {
+                val range = (d as Map<*, *>)["range"]
+                out += lspMessage(++id, "textDocument/codeAction", mapOf("textDocument" to doc, "range" to range, "context" to mapOf("diagnostics" to listOf(d))))
+            }
+            val start = mapOf("start" to mapOf("line" to 0, "character" to 0), "end" to mapOf("line" to 0, "character" to 0))
+            out += lspMessage(++id, "textDocument/codeAction", mapOf("textDocument" to doc, "range" to start, "context" to mapOf("diagnostics" to emptyList<Any>())))
+            for (only in listOf("source.organizeImports", "source.addMissingImports", "quickfix")) {
+                out += lspMessage(++id, "textDocument/codeAction", mapOf("textDocument" to doc, "range" to start,
+                    "context" to mapOf("diagnostics" to diagnostics, "only" to listOf(only))))
+            }
+            // Organizing imports on save
+            out += lspMessage(++id, "textDocument/willSaveWaitUntil", mapOf("textDocument" to doc, "reason" to 1))
+            out += lspMessage(null, "workspace/didChangeConfiguration", mapOf("settings" to mapOf("zyn" to mapOf("organizeImportsOnSave" to true))))
+            out += lspMessage(++id, "textDocument/willSaveWaitUntil", mapOf("textDocument" to doc, "reason" to 1))
+        }
         out += lspMessage(++id, "bogus/method", emptyMap())
         out += lspMessage(++id, "shutdown", emptyMap())
         out += lspMessage(null, "exit", emptyMap())
@@ -922,7 +944,8 @@ class SelfHostTest {
     @Suppress("UNCHECKED_CAST")
     private fun expectedLsp(messages: List<String>): List<String> {
         val sent = mutableListOf<String>()
-        val server = LanguageServer { sent += Json.write(it) }
+        // Java classes are for the JVM, which zyn-compiler doesn't build for
+        val server = LanguageServer(javaClasses = false) { sent += Json.write(it) }
         for (m in messages) server.handle(Json.parse(m) as Map<String, Any?>)
         return sent
     }
@@ -974,7 +997,11 @@ class SelfHostTest {
                 expectedLsp(lspSession(uri, rootUri, source, listOf("textDocument/prepareCallHierarchy")))
                     .mapNotNull { (Json.parse(it) as Map<*, *>)["result"] as? List<*> }.flatten()
                     .filter { (it as? Map<*, *>)?.containsKey("data") == true }.distinct()
-            val messages = lspSession(uri, rootUri, source, requests, fileRequests = fileRequests, items = items)
+            // Code actions are asked for the problems the server finds
+            val diagnostics = if (!fileRequests) emptyList() else expectedLsp(lspSession(uri, rootUri, source, emptyList()))
+                .map { Json.parse(it) as Map<*, *> }.filter { it["method"] == "textDocument/publishDiagnostics" }
+                .flatMap { ((it["params"] as Map<*, *>)["diagnostics"] as List<*>) }.take(12)
+            val messages = lspSession(uri, rootUri, source, requests, fileRequests = fileRequests, items = items, diagnostics = diagnostics)
             val want = unordered(expectedLsp(messages), messages) + "exit 0"
             val got = unordered(zynLsp(messages), messages)
             if (want != got) {
@@ -1012,9 +1039,25 @@ class SelfHostTest {
         }
     }
 
+    /** Files that import from each other, for auto-imports and organizing imports. */
+    private val importCases: List<Pair<String, String>> by lazy {
+        val dir = "imports"
+        File(work, "lsp/$dir/shapes").mkdirs()
+        File(work, "lsp/$dir/util.zyn").writeText(
+            "// Helpers\nfn greet(name: String): String = \"Hi \" + name\n\nfn String.shout(): String = this.uppercase()\n\n" +
+                "let LIMIT = 10\n\ndata User(name: String, age: Int)\n\nenum Color {\n    Red\n    Green\n}\n\ninterface Named {\n    fn name(): String\n}\n")
+        File(work, "lsp/$dir/shapes/geometry.zyn").writeText("fn area(w: Int, h: Int): Int = w * h\n\nclass Square(let side: Int)\n")
+        listOf(
+            "uses.zyn" to "fn main() {\n    println(greet(\"Ada\"))\n    let u = User(\"Ada\", 3)\n    println(\"hey\".shout())\n    let c = Red\n    println(area(2, 3) + LIMIT)\n    println(gre)\n}\n",
+            "imported.zyn" to "import util.{greet, User}\nimport shapes.geometry\nimport util.{LIMIT}\n\nfn main() {\n    println(greet(\"x\"))\n    println(geometry.area(1, 2))\n    let s: Square = Square(3)\n}\n",
+            "unused.zyn" to "import util.{greet, Color}\nimport shapes.geometry\n\nfn main() {\n    println(\"nothing\")\n}\n",
+            "commented.zyn" to "// A comment at the top\n\nfn main() {\n    let x = area(1, 2)\n    val y = 3\n}\n",
+        ).map { (name, source) -> "$dir/$name" to source }
+    }
+
     @Test
     fun `the language server's other features answer as zyn lsp's do`() {
-        compareLsp(testPrograms + unfinished.filterIndexed { i, _ -> i % 3 == 0 }, listOf("textDocument/prepareCallHierarchy",
+        compareLsp(importCases + testPrograms + unfinished.filterIndexed { i, _ -> i % 3 == 0 }, listOf("textDocument/prepareCallHierarchy",
             "textDocument/prepareRename", "textDocument/rename", "textDocument/typeDefinition", "textDocument/implementation"), fileRequests = true)
     }
 

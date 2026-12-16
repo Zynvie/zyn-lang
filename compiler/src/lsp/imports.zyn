@@ -1,0 +1,278 @@
+// Adding and tidying a file's imports, and what Zyn files declare that others can import, as the Kotlin
+// compiler's Imports.kt does
+
+import syntax.token.{Pos}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import syntax.ast.{Stmt, TypeRef}
+import report.{catchingErrors}
+
+// What kind of declaration an importable name is
+enum ImportKind {
+    ImportFunction
+    ImportValue
+    ImportClass
+    ImportInterface
+    ImportData
+    ImportEnum
+    ImportVariant
+    ImportExtension
+}
+
+// Something a Zyn file declares at its top level, that other files can import. [module] is where to import it
+// from ("util.text" for src/util/text.zyn). [receiver]: for an extension function, its receiver type's name
+// (String for `fn String.shout()`). [enumName]: for an enum variant, the enum to import (which brings its variants)
+data ImportableDecl(name: String, module: String, kind: ImportKind, receiver: String?, enumName: String?)
+
+// The name to put in the import: the enum, for one of its variants
+fn ImportableDecl.importName(): String = enumName ?? name
+
+// What each module's text declares, the last time it was read
+let declarationCache = mutableMapOf<String, String>()
+let declarationsCached = mutableMapOf<String, List<ImportableDecl>>()
+
+// The parsed program of [text], or nothing if it can't be read at all
+fn parseTolerantly(text: String, file: String): List<Stmt> {
+    return match catchingErrors({ Parser(Lexer(text, file, 1, 1, true).tokenize(), false, true).parseProgram() }) {
+        Ok(program) -> program
+        Err(_) -> []
+    }
+}
+
+// What [text], the file [module], declares at its top level
+fn zynDeclarations(module: String, text: String): List<ImportableDecl> {
+    if declarationCache[module] == text {
+        return declarationsCached[module] ?? []
+    }
+    let out = mutableListOf<ImportableDecl>()
+    for s in parseTolerantly(text, module) {
+        match s {
+            FnDecl(d) -> {
+                let receiver = d.receiver
+                let receiverName = match receiver {
+                    NamedType(n, _, _, _) -> n
+                    _ -> null
+                }
+                if receiverName != null {
+                    out.add(ImportableDecl(d.name, module, ImportExtension, receiverName, null))
+                } else {
+                    out.add(ImportableDecl(d.name, module, ImportFunction, null, null))
+                }
+            }
+            LetStmt(d) -> out.add(ImportableDecl(d.name, module, ImportValue, null, null))
+            ClassDecl(d) -> out.add(ImportableDecl(d.name, module, if d.isInterface { ImportInterface } else { ImportClass }, null, null))
+            DataDecl(d) -> out.add(ImportableDecl(d.name, module, ImportData, null, null))
+            EnumDecl(d) -> {
+                out.add(ImportableDecl(d.name, module, ImportEnum, null, null))
+                for v in d.variants {
+                    out.add(ImportableDecl(v.name, module, ImportVariant, null, d.name))
+                }
+            }
+            _ -> {}
+        }
+    }
+    declarationCache[module] = text
+    declarationsCached[module] = out
+    return out
+}
+
+// A change to a document: replace the range (lines and columns from 0, end not included) with [newText]
+data TextChange(startLine: Int, startCol: Int, endLine: Int, endCol: Int, newText: String)
+
+// One import line of a file. [line] from 0
+data ImportLine(line: Int, path: List<String>, names: List<String>?)
+
+fn importLines(text: String): List<ImportLine> {
+    let result = mutableListOf<ImportLine>()
+    for s in parseTolerantly(text, "") {
+        match s {
+            ImportStmt(path, names, at, _) -> result.add(ImportLine(at.line - 1, path, if names != null { names.map({ n -> n.name }) } else { null }))
+            _ -> {}
+        }
+    }
+    return result
+}
+
+fn renderImport(path: List<String>, names: List<String>?): String =
+    "import " + path.joinToString(".") + (if names != null { ".\{" + names.joinToString(", ") + "\}" } else { "" })
+
+// The change that imports [name] from [module] ("util.text", or a Java package): into an import of the same
+// module that names things, or (for Java) merged with another class of the same package, or as a new import line
+// among the others in order
+fn addImport(text: String, module: String, name: String, java: Bool): TextChange {
+    let lines = text.lines()
+    let imports = importLines(text)
+    let path = module.split(".")
+    let replace = { l: ImportLine, newLine: String -> TextChange(l.line, 0, l.line, utf16Units(lines[l.line]), newLine) }
+    let named = imports.find({ l -> l.path == path && l.names != null })
+    if named != null {
+        return replace(named, renderImport(path, ((named.names ?? []) + [name]).distinct().sorted()))
+    }
+    if java {
+        // import java.util.Random → import java.util.{Random, UUID}
+        let single = imports.find({ l -> l.names == null && l.path.size > 1 && l.path.take(l.path.size - 1) == path && l.path.last()[0].uppercase() == l.path.last()[0] && l.path.last()[0].lowercase() != l.path.last()[0] })
+        if single != null {
+            return replace(single, renderImport(path, [single.path.last(), name].sorted()))
+        }
+    }
+    let newLine = if java { renderImport(path + [name], null) } else { renderImport(path, [name]) }
+    if imports.isEmpty() {
+        // Before the first line of code (after a comment at the top, if there is one)
+        var first = 0
+        while first < lines.size && (lines[first].trim().isEmpty() || lines[first].trim().startsWith("//")) {
+            first += 1
+        }
+        let blankAfter = first < lines.size && !lines[first].isBlank()
+        return TextChange(first, 0, first, 0, newLine + "\n" + (if blankAfter { "\n" } else { "" }))
+    }
+    let after = imports.filter({ l -> lines[l.line].trim() < newLine }).lastOrNull()
+    if after == null {
+        return TextChange(imports.first().line, 0, imports.first().line, 0, newLine + "\n")
+    }
+    let end = utf16Units(lines[after.line])
+    return TextChange(after.line, end, after.line, end, "\n" + newLine)
+}
+
+fn utf16Units(text: String): Int {
+    var n = 0
+    for c in text {
+        n += if c.code >= 65536 { 2 } else { 1 }
+    }
+    return n
+}
+
+fn isNamePart(c: Char): Bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+
+// True if [name] is written in [text], not as part of a longer name
+fn usesName(text: String, name: String): Bool {
+    let chars = text.toList()
+    let w = name.toList()
+    if w.isEmpty() {
+        return true
+    }
+    var i = 0
+    while i + w.size <= chars.size {
+        if chars[i] == w[0] && (i == 0 || !isNamePart(chars[i - 1])) && (i + w.size == chars.size || !isNamePart(chars[i + w.size])) {
+            var same = true
+            var j = 1
+            while same && j < w.size {
+                if chars[i + j] != w[j] {
+                    same = false
+                }
+                j += 1
+            }
+            if same {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn startsUpperCase(s: String): Bool = s.isNotEmpty() && s[0].lowercase() != s[0]
+
+// Names added to [set] (kept in order, without repeats)
+fn addNew(set: MutableList<String>, names: List<String>) {
+    for n in names {
+        if !set.contains(n) {
+            set.add(n)
+        }
+    }
+}
+
+// Organize imports: remove what isn't used, sort the rest, and import a Java package's classes on one line. Null
+// if there's nothing to change, or the imports aren't all together at the top (then they're left alone)
+fn organizeImports(text: String): TextChange? {
+    let lines = text.lines()
+    let imports = importLines(text)
+    if imports.isEmpty() {
+        return null
+    }
+    let first = imports.first().line
+    let last = imports.last().line
+    // Comments or code between the imports: leave them as they are
+    for i in first..last {
+        if !lines[i].isBlank() && !imports.any({ l -> l.line == i }) {
+            return null
+        }
+    }
+    let restLines = mutableListOf<String>()
+    for i in 0..<lines.size {
+        if i < first || i > last {
+            restLines.add(lines[i])
+        }
+    }
+    let rest = restLines.joinToString("\n")
+    let used = { name: String -> usesName(rest, name) }
+    // Paths (joined with '.') to the names imported from them, in order
+    let zynNamedPaths = mutableListOf<List<String>>()
+    let zynNamed = mutableMapOf<String, MutableList<String>>()
+    let zynModules = mutableListOf<List<String>>()
+    let javaPaths = mutableListOf<List<String>>()
+    let javaByPackage = mutableMapOf<String, MutableList<String>>()
+    let javaRoots = ["java", "javax", "org", "com", "net", "io"]
+    for l in imports {
+        let names = l.names
+        let isJavaClass = names == null && startsUpperCase(l.path.last())
+        if names != null {
+            let javaPackage = names.all({ n -> startsUpperCase(n) }) && javaRoots.contains(l.path.first())
+            let key = l.path.joinToString(".")
+            if javaPackage {
+                if !javaByPackage.containsKey(key) {
+                    javaPaths.add(l.path)
+                    javaByPackage[key] = mutableListOf<String>()
+                }
+                addNew(javaByPackage[key] ?? mutableListOf<String>(), names.filter(used))
+            } else {
+                if !zynNamed.containsKey(key) {
+                    zynNamedPaths.add(l.path)
+                    zynNamed[key] = mutableListOf<String>()
+                }
+                addNew(zynNamed[key] ?? mutableListOf<String>(), names.filter(used))
+            }
+        } else if isJavaClass {
+            if used(l.path.last()) {
+                let p = l.path.take(l.path.size - 1)
+                let key = p.joinToString(".")
+                if !javaByPackage.containsKey(key) {
+                    javaPaths.add(p)
+                    javaByPackage[key] = mutableListOf<String>()
+                }
+                addNew(javaByPackage[key] ?? mutableListOf<String>(), [l.path.last()])
+            }
+        } else if used(l.path.last()) && !zynModules.contains(l.path) {
+            zynModules.add(l.path)
+        }
+    }
+    let rendered = mutableListOf<String>()
+    for m in zynModules {
+        rendered.add(renderImport(m, null))
+    }
+    for p in zynNamedPaths {
+        let names = zynNamed[p.joinToString(".")] ?? []
+        if names.isNotEmpty() {
+            rendered.add(renderImport(p, names.sorted()))
+        }
+    }
+    for p in javaPaths {
+        let names = javaByPackage[p.joinToString(".")] ?? []
+        if names.isEmpty() {
+            continue
+        }
+        rendered.add(if names.size == 1 { renderImport(p + [names[0]], null) } else { renderImport(p, names.sorted()) })
+    }
+    let newText = rendered.sorted().distinct().joinToString("\n")
+    let oldLines = mutableListOf<String>()
+    for i in first..last {
+        oldLines.add(lines[i])
+    }
+    if newText == oldLines.joinToString("\n") {
+        return null
+    }
+    // No imports left: also drop the blank line after them
+    if newText.isEmpty() && last + 1 < lines.size && lines[last + 1].isBlank() {
+        return TextChange(first, 0, last + 2, 0, "")
+    }
+    return TextChange(first, 0, last, utf16Units(lines[last]), newText)
+}
