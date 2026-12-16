@@ -50,7 +50,7 @@ class SelfHostTest {
                 Regex("```zyn[^\\n]*\\n(.*?)```", RegexOption.DOT_MATCHES_ALL).findAll(md.readText())
                     .mapIndexed { i, m -> "docs/${md.nameWithoutExtension}-${i + 1}.zyn" to m.groupValues[1] }.toList()
             }
-            files + docs + listOf("prelude.zyn" to PRELUDE)
+            files + docs
         }
 
         /**
@@ -1210,14 +1210,12 @@ class SelfHostTest {
         }
     }
 
+    /** compiler/src/check/builtins.zyn and gen/runtime.zyn hold lib/ and runtime/ for the Zyn-written compiler. */
     @Test
-    fun `the built-in signatures and prelude in the Zyn-written compiler are up to date`() {
-        upToDate(File(root, "compiler/src/check/builtins.zyn"), builtinSources())
-    }
-
-    @Test
-    fun `the C runtime in the Zyn-written compiler is up to date`() {
-        upToDate(File(root, "compiler/src/gen/runtime.zyn"), runtimeSources())
+    fun `the built-ins and the C runtime in the Zyn-written compiler are up to date`() {
+        val (code, out, err) = runCompilerIn(File(root, "compiler/src"), "run", "embed.zyn")
+        assertEquals(0, code, err)
+        if (out.isNotEmpty()) fail("Out of date, and written again (commit them):\n$out")
     }
 
     /** compiler/bootstrap/zyn-compiler.c lets the compiler be built with Zig alone, so it must match the source. */
@@ -1229,37 +1227,3 @@ class SelfHostTest {
         upToDate(File(root, "compiler/bootstrap/zyn-compiler.c"), expected)
     }
 }
-
-/** compiler/src/check/builtins.zyn: the built-in signatures (StdlibTypes.kt), the prelude (Prelude.kt) and Zyn's version as Zyn strings. */
-fun builtinSources(): String {
-    return "// The built-in signatures and the prelude, from the Kotlin compiler's StdlibTypes.kt and Prelude.kt.\n" +
-        "// SelfHostTest writes this file: don't change it by hand.\n\n" +
-        "let PRELUDE_FILE = \"$PRELUDE_FILE\"\n\nlet ZYN_VERSION = \"$ZYN_VERSION\"\n\n" + lines("STDLIB_SIGNATURES", STDLIB_SIGNATURES) + "\n" + lines("PRELUDE", PRELUDE) + "\n" +
-        "// What each built-in function does (\"println\", \"String.trim\"), for hovers in editors\n" + docsMap("STDLIB_DOCS", STDLIB_DOCS) + "\n" +
-        "// What each built-in property does (\"String.length\")\n" +
-        docsMap("STDLIB_PROPERTY_DOCS", STDLIB_PROPERTY_DOCS.distinctBy { it.second }.associate { it.second to it.third.second })
-}
-
-/** A map of strings as a Zyn map literal. */
-private fun docsMap(name: String, docs: Map<String, String>) =
-    "let $name = [\n" + docs.entries.joinToString("") { (k, v) -> "    \"${zynEscape(k)}\": \"${zynEscape(v).replace("\n", "\\n")}\",\n" } + "]\n"
-
-/** A line of text as the inside of a Zyn string literal. */
-private fun zynEscape(line: String) = line.replace("\\", "\\\\").replace("\"", "\\\"").replace("{", "\\{").replace("}", "\\}")
-    .replace("\t", "\\t").replace("\r", "\\r")
-
-/** [text] as a Zyn expression: a list of its lines, joined. */
-private fun zynText(text: String, indent: String = "") =
-    "[\n" + text.split("\n").joinToString(",\n") { "$indent    \"" + zynEscape(it) + "\"" } + "\n$indent].joinToString(\"\\n\")"
-
-private fun lines(name: String, text: String) = "let $name = " + zynText(text) + "\n"
-
-/** compiler/src/gen/runtime.zyn: the C runtime (src/main/resources/native), which native builds compile with the program. */
-fun runtimeSources(): String =
-    "// Zyn's C runtime, from src/main/resources/native: native builds compile it with the program's C.\n" +
-        "// SelfHostTest writes this file: don't change it by hand.\n\n" +
-        "data RuntimeFile(name: String, text: String)\n\n" +
-        "let RUNTIME_FILES = [\n" + NativeBuild.RUNTIME_FILES.joinToString(",\n") { name ->
-            val text = NativeBuild::class.java.getResource("/native/$name")!!.readText()
-            "    RuntimeFile(\"$name\", " + zynText(text, "    ") + ")"
-        } + "\n]\n"

@@ -8,7 +8,7 @@ import zyn.TokenType.*
  *
  *   top-level fn      → a C function (plus a small wrapper that counts nested calls)
  *   top-level let/var → a global variable
- *   top-level code    → zyn_run(), started by main() through the runtime (resources/native/zyn.c)
+ *   top-level code    → zyn_run(), started by main() through the runtime (runtime/zyn.c)
  *
  * Expressions that need statements inside them use GNU statement expressions: ({ ...; value; }).
  * Zig's C compiler (clang) supports them.

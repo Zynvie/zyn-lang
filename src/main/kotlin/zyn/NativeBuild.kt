@@ -74,7 +74,7 @@ object NativeBuild {
         return if (process.exitValue() == 0) null else "The C compiler failed (this is a bug in Zyn):\n$text"
     }
 
-    /** The C runtime, in src/main/resources/native. */
+    /** The C runtime, in runtime/ (the jar has it in native/). */
     val RUNTIME_FILES = listOf("zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c", "zyn_gc.c", "zyn_system.c")
 
     /** True if [target] builds Windows programs, which need the .exe ending. */

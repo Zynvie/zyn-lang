@@ -63,6 +63,14 @@ val selfHostList = tasks.register("selfHostList") {
 }
 
 tasks.processResources {
+    // The built-ins' signatures, the prelude, their docs and Zyn's version, which zyn-compiler embeds too
+    from("lib") {
+        into("lib")
+    }
+    // The C runtime that native programs are built with
+    from("runtime") {
+        into("native")
+    }
     from("compiler/src") {
         include("**/*.zyn")
         into("selfhost/src")
