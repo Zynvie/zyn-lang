@@ -15,7 +15,7 @@ import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, Template
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, markTrail, undoTo, assignable, sameType}
-import check.symbols.{SigParam, SigKind, Sig, Field, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem}
+import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem}
 import check.modules.{Module, ModuleLoader}
 import check.suggest.{didYouMean}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
@@ -148,6 +148,239 @@ class Checker(let loader: ModuleLoader) {
     let implicitThis = mutableMapOf<Int, Type>()
     // Class method calls: the method found (the compiler dispatches on it)
     let methodTargets = mutableMapOf<Int, MethodInfo>()
+
+    // ---- For editors (the language server), by the position of the node ----
+
+    // Where each name used is declared: a Variable, Get, call's callee, type annotation or pattern -> the declaration's position
+    let definitions = mutableMapOf<Pos, Pos>()
+    // The name each of those uses (for a pattern like Shape.Circle, the last part)
+    let useNames = mutableMapOf<Pos, String>()
+    // Patterns like Shape.Circle, whose name isn't where they start
+    let qualifiedUses = mutableMapOf<Pos, Bool>()
+    // The type of each fn, lambda and constructor parameter
+    let paramTypes = mutableMapOf<Pos, Type>()
+    // The types of each `for` loop's variables
+    let forTypes = mutableMapOf<Pos, List<Type>>()
+    // For quick fixes: a match's missing cases as patterns ("Circle", "null"), by the match's position
+    let missingCases = mutableMapOf<Pos, List<String>>()
+    // For quick fixes: the methods a class must still implement, as declarations, by the class's position
+    let missingMembers = mutableMapOf<Pos, MutableList<String>>()
+    // For completion: when a variable whose name contains [probe] is checked (the marker at the cursor), what's
+    // visible there is kept in [probedScope] (name -> symbol, the nearest first) and [probedThis] (the type of
+    // `this`, whose members are visible too)
+    var probe: String? = null
+    var probedScope: Map<String, Sym>? = null
+    var probedThis: Type? = null
+
+    // Where a data type, enum or class is declared
+    fn typeDeclPos(info: TypeInfo?): Pos? = match info {
+        IsData(d) -> d.decl?.pos
+        IsEnum(e) -> e.pos
+        IsClass(c) -> c.decl.pos
+        null -> null
+    }
+
+    // Where a symbol is declared, if it's in Zyn code
+    fn declPos(sym: Sym?): Pos? = match sym {
+        VarSym(v) -> v.original().pos
+        FnSym(f) -> f.decl.pos
+        ConstructorSym(_, dataInfo, variant, klass) -> klass?.decl?.pos ?? variant?.pos ?? dataInfo?.decl?.pos
+        InterfaceSym(info) -> info.decl.pos
+        EnumTypeSym(info) -> info.pos
+        UnitVariantSym(variant) -> variant.pos
+        ExtensionSym(functions) -> if functions.size == 1 { functions[0].decl.pos } else { null }
+        _ -> null
+    }
+
+    // Where property or method [name] of class type [t] is declared
+    fn memberPos(t: Type, name: String): Pos? {
+        let typeName = simpleName(nonNull(t))
+        if typeName == null {
+            return null
+        }
+        let found = findMethod(nonNull(t), name)
+        if found != null {
+            return found.method.decl().pos
+        }
+        // A data type's field
+        match zynType(typeName) {
+            IsData(d) -> {
+                let decl = d.decl
+                if decl != null {
+                    let field = decl.fields.find({ f -> f.name == name })
+                    if field != null {
+                        return field.pos
+                    }
+                }
+            }
+            _ -> {}
+        }
+        return classMemberPos(classInfoOf(nonNull(t)), name)
+    }
+
+    // A property of class [info] or its superclasses: a constructor parameter with let/var, or a let/var in the body
+    fn classMemberPos(info: ClassInfo?, name: String): Pos? {
+        if info == null {
+            return null
+        }
+        let param = info.decl.params.find({ p -> p.property && p.param.name == name })
+        if param != null {
+            return param.param.pos
+        }
+        for m in info.decl.members {
+            match m {
+                LetStmt(d) -> if d.name == name {
+                    return d.pos
+                }
+                _ -> {}
+            }
+        }
+        let superclass = info.superclass
+        return if superclass != null { classMemberPos(classInfoOf(superclass), name) } else { null }
+    }
+
+    // The names [builtins] defines (println, List, ...), which auto-import must never hide
+    fn builtinNames(): List<String> {
+        let names = mutableListOf<String>()
+        addAllNew(names, builtins.symbols.keys)
+        addAllNew(names, builtinTypes)
+        addAllNew(names, genericBuiltins.keys)
+        return names
+    }
+
+    // The built-in functions called without a receiver (println, sqrt, listOf, ...), for completion
+    fn builtinFunctions(): List<Sig> {
+        let result = mutableListOf<Sig>()
+        for _, sym in builtins.symbols {
+            match sym {
+                BuiltinSym(sigs) -> result.addAll(sigs.filter({ sig -> sig.receiver == null }))
+                _ -> {}
+            }
+        }
+        return result
+    }
+
+    // The members of a type (properties, methods, extension functions), for completion
+    fn membersOf(t: Type): List<String> = memberNames(t)
+
+    // The type of property [name] of [t], or null if it isn't a property
+    fn propertyOf(t: Type, name: String): Type? = quietProperty(t, name)
+
+    // Everything that can follow `value.` for a value of type [t]: properties and methods
+    fn memberDetails(t: Type): List<MemberInfo> {
+        let n = norm(nonNull(t))
+        let typeName = simpleName(n)
+        if typeName == null {
+            return []
+        }
+        let noise = ["wait", "notify", "notifyAll", "getClass"]
+        return memberNames(n).filter({ name -> !noise.contains(name) && !name.contains("$") }).map({ name -> memberDetail(n, typeName, name) })
+    }
+
+    fn memberDetail(n: Type, typeName: String, name: String): MemberInfo {
+        let property = quietProperty(n, name)
+        if property != null {
+            return MemberInfo(name, property)
+        }
+        let sigs = mutableListOf<Sig>()
+        let found = findMethod(n, name)
+        if found != null {
+            sigs.add(sigOf(found.method.sym))
+        }
+        let builtin = methods[name]
+        if builtin != null {
+            sigs.addAll(builtin.filter({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }))
+        }
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            match current.symbols[name] {
+                ExtensionSym(functions) -> {
+                    for f in functions {
+                        let sig = sigOf(f)
+                        let receiver = sig.receiver
+                        if receiver != null && receiverFits(n, receiver, sig) {
+                            sigs.add(sig)
+                        }
+                    }
+                }
+                _ -> {}
+            }
+            s = current.parent
+        }
+        let d = dataOf(zynType(typeName))
+        if d != null && name == "copy" {
+            sigs.add(Sig("copy", [], null, d.fields.map({ f -> SigParam(f.name, f.type, true, false) }), n, KindMethod))
+        }
+        return MemberInfo(name, null, sigs)
+    }
+
+    // Where the type of a value of type [t] is declared (for "go to type definition"), if it's a Zyn type
+    fn typeDeclaration(t: Type): Pos? {
+        let name = simpleName(nonNull(t))
+        if name == null {
+            return null
+        }
+        return typeDeclPos(zynType(name))
+    }
+
+    // The patterns a `match` on a [t] needs, one per case: an enum's variants (with their fields named, like
+    // `Circle(radius)`), or true and false. Null for types whose values can't all be listed
+    fn matchCases(t: Type): List<String>? {
+        let name = simpleName(t)
+        if name == null {
+            return null
+        }
+        if name == "Bool" {
+            return ["true", "false"]
+        }
+        let info = enumOf(zynType(name))
+        if info == null {
+            return null
+        }
+        return info.variants.map({ v ->
+            let fields = v.fields
+            if fields == null { v.name } else { "{v.name}({fields.map({ f -> f.name }).joinToString(", ")})" }
+        })
+    }
+
+    // What can follow `Name.` when Name is an enum (its variants) or a module (its declarations). Null when
+    // [name] is neither
+    fn staticMembers(name: String): List<MemberInfo>? = match scope.lookup(name) {
+        EnumTypeSym(info) -> {
+            let result = mutableListOf<MemberInfo>()
+            for v in info.variants {
+                if v.fields == null {
+                    result.add(MemberInfo(v.name, info.type()))
+                } else {
+                    result.add(MemberInfo(v.name, null, [variantSig(v)]))
+                }
+            }
+            result.add(MemberInfo("entries", listOfType(info.type())))
+            result
+        }
+        ModuleSym(_, moduleScope) -> {
+            let result = mutableListOf<MemberInfo>()
+            for n, sym in moduleScope.symbols {
+                match sym {
+                    VarSym(v) -> result.add(MemberInfo(n, v.type))
+                    FnSym(f) -> result.add(MemberInfo(n, null, [sigOf(f)]))
+                    ConstructorSym(sig, _, _, _) -> result.add(MemberInfo(n, null, [sig]))
+                    _ -> {}
+                }
+            }
+            result
+        }
+        _ -> null
+    }
+
+    // [at] uses [name], declared at [decl]
+    fn define(at: Pos, decl: Pos?, name: String) {
+        if decl != null {
+            definitions[at] = decl
+            useNames[at] = name
+        }
+    }
 
     // The file being checked: "" for the main file, PRELUDE_FILE, or a module's file like "utils/text.zyn"
     var currentFile = ""
@@ -359,7 +592,9 @@ class Checker(let loader: ModuleLoader) {
             }
             return ParamType(name)
         }
-        let typeParams = match scope.lookupType(name) {
+        let found = scope.lookupType(name)
+        define(at, typeDeclPos(found), name)
+        let typeParams = match found {
             IsData(info) -> info.typeParams
             IsEnum(info) -> info.typeParams
             IsClass(info) -> info.typeParams
@@ -524,6 +759,7 @@ class Checker(let loader: ModuleLoader) {
                 definedData.add(d)
                 dataInfos.add(info)
                 declInfos[d.id] = IsData(info)
+                info.decl = d
             }
         }
         let definedEnums = mutableListOf<EnumNode>()
@@ -534,6 +770,7 @@ class Checker(let loader: ModuleLoader) {
                 definedEnums.add(e)
                 enumInfos.add(info)
                 declInfos[e.id] = IsEnum(info)
+                info.pos = e.pos
             }
         }
         let classes = mutableListOf<ClassInfo>()
@@ -829,7 +1066,7 @@ class Checker(let loader: ModuleLoader) {
         scope = withTypeParams(info.typeParams)
         info.variants = decl.variants.map({ v ->
             let fields = v.fields
-            VariantInfo(info, v.name, if fields != null { fieldsOf(fields) } else { null })
+            VariantInfo(info, v.name, if fields != null { fieldsOf(fields) } else { null }, v.pos)
         })
         defineSymbol(outer, decl.name, EnumTypeSym(info), decl.pos)
         for i in 0..<info.variants.size {
@@ -957,6 +1194,7 @@ class Checker(let loader: ModuleLoader) {
                 match resolved {
                     MemberRef(thisType, _) -> {
                         implicitThis[assignId] = thisType
+                        define(namePos, memberPos(thisType, name), name)
                         let p = quietProperty(thisType, name)
                         if p != null {
                             exprTypes[targetId] = p
@@ -977,6 +1215,7 @@ class Checker(let loader: ModuleLoader) {
                     }
                     VarSym(v) -> {
                         recordRef(assignId, sym)
+                        define(namePos, declPos(sym), name)
                         exprTypes[targetId] = v.type
                         v.markAssigned()
                         // x += 1 reads x
@@ -1123,6 +1362,7 @@ class Checker(let loader: ModuleLoader) {
                 errorTypes
             }
         }
+        forTypes[at] = types
         let loopScope = Scope(scope)
         for i in 0..<minOf(names.size, types.size) {
             loopScope.symbols[names[i]] = VarSym(VarInfo(types[i], false, false, null, UnusedLoop, names[i], at))
@@ -1212,6 +1452,7 @@ class Checker(let loader: ModuleLoader) {
                 }
             }
             scope.symbols[p.name] = VarSym(VarInfo(sp.type, false, true, null, null, p.name, p.pos))
+            paramTypes[p.pos] = sp.type
         }
         fnStack.add(FnContext(decl.name, if inferred { ErrorType } else { sig.ret }, false, inferred))
         var result = tUnit
@@ -1494,6 +1735,7 @@ class Checker(let loader: ModuleLoader) {
         for i in 0..<minOf(sig.params.size, info.decl.params.size) {
             let p = sig.params[i]
             s.symbols[p.name] = VarSym(VarInfo(p.type, false, true, null, null, p.name, info.decl.params[i].param.pos))
+            paramTypes[info.decl.params[i].param.pos] = p.type
         }
         return s
     }
@@ -1779,6 +2021,11 @@ class Checker(let loader: ModuleLoader) {
             let impl = findMethod(self, m.decl().name)
             if impl == null || impl.method.decl().isAbstract {
                 error("{info.name} must implement '{m.decl().name}' from {m.owner.name}", info.decl.pos)
+                let sig = sigOf(m.sym)
+                let params = sig.params.map({ p -> "{p.name}: {show(substitute(p.type, required.map))}" }).joinToString(", ")
+                let list = missingMembers[info.decl.pos] ?? mutableListOf<String>()
+                list.add("override fn {m.decl().name}({params}): {show(substitute(sig.ret, required.map))} = panic(\"Not written yet\")")
+                missingMembers[info.decl.pos] = list
             }
         }
     }
@@ -1808,10 +2055,30 @@ class Checker(let loader: ModuleLoader) {
         if name.isEmpty() {
             return ErrorType
         }
+        let marker = probe
+        if marker != null && name.contains(marker) {
+            let visible = mutableMapOf<String, Sym>()
+            var s: Scope? = scope
+            while s != null {
+                let current = s ?? scope
+                for n, sym in current.symbols {
+                    if !visible.containsKey(n) {
+                        visible[n] = sym
+                    }
+                }
+                if probedThis == null {
+                    probedThis = current.thisType
+                }
+                s = current.parent
+            }
+            probedScope = visible
+            return ErrorType
+        }
         let resolved = resolve(name)
         match resolved {
             MemberRef(thisType, _) -> {
                 implicitThis[varId] = thisType
+                define(at, memberPos(thisType, name), name)
                 let p = memberProperty(thisType, name, at)
                 if p == null {
                     error("'{name}' is a method, so it needs parentheses: {name}()", at)
@@ -1826,6 +2093,7 @@ class Checker(let loader: ModuleLoader) {
             _ -> null
         }
         recordRef(varId, sym)
+        define(at, declPos(sym), name)
         return symbolType(sym, name, at, varId)
     }
 
@@ -2372,9 +2640,24 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn getType(obj: Expr, name: String, at: Pos, safe: Bool, getId: Int): Type {
+        if name.isEmpty() {
+            // `x.` with no name yet (the parser's stand-in, in editors): only the type of x matters, for completion
+            let isStatic = match obj {
+                Variable(objName, _, _) -> match scope.lookup(objName) {
+                    EnumTypeSym(_) -> true
+                    ModuleSym(_, _) -> true
+                    _ -> false
+                }
+                _ -> false
+            }
+            if !isStatic {
+                checkExpr(obj)
+            }
+            return ErrorType
+        }
         // Shape.Circle, Color.entries, geometry.origin
         match obj {
-            Variable(objName, _, _) -> {
+            Variable(objName, objPos, _) -> {
                 let sym = scope.lookup(objName)
                 match sym {
                     EnumTypeSym(info) -> {
@@ -2382,6 +2665,8 @@ class Checker(let loader: ModuleLoader) {
                         if v != null {
                             variantRefs[getId] = v
                         }
+                        define(at, info.variants.find({ v -> v.name == name })?.pos, name)
+                        define(objPos, info.pos, objName)
                         return enumMember(info, name, at)
                     }
                     ModuleSym(moduleName, moduleScope) -> {
@@ -2391,6 +2676,7 @@ class Checker(let loader: ModuleLoader) {
                             return ErrorType
                         }
                         recordRef(getId, member)
+                        define(at, declPos(member), name)
                         return symbolType(member, name, at, -1)
                     }
                     _ -> {}
@@ -2402,6 +2688,7 @@ class Checker(let loader: ModuleLoader) {
         if o == null {
             return ErrorType
         }
+        define(at, memberPos(o, name), name)
         let result = property(o, name, at)
         if result == null {
             let isMethod = methods.containsKey(name) || (name == "copy" && isData(o)) ||
@@ -2539,6 +2826,7 @@ class Checker(let loader: ModuleLoader) {
                             checkArgsLoosely(call)
                             return ErrorType
                         }
+                        define(namePos, declPos(member), name)
                         let result = callSymbol(member, name, namePos, call)
                         if result != null {
                             return result
@@ -2561,9 +2849,11 @@ class Checker(let loader: ModuleLoader) {
                     // A method of `this`, called by name: speak()
                     MemberRef(thisType, _) -> {
                         implicitThis[call.id] = thisType
+                        define(namePos, memberPos(thisType, name), name)
                         return methodCall(ThisExpr(namePos, nextId()), name, false, namePos, call, thisType)
                     }
                     SymRef(sym) -> {
+                        define(namePos, declPos(sym), name)
                         let result = callSymbol(sym, name, namePos, call)
                         if result != null {
                             return result
@@ -2723,6 +3013,7 @@ class Checker(let loader: ModuleLoader) {
         var result = ErrorType
         if classMethod != null {
             methodTargets[call.id] = classMethod.method
+            define(namePos, classMethod.method.decl().pos, name)
             result = callSig(methodSig(classMethod.method, classMethod.map), null, call, false)
         } else if name == "copy" && isData(o) {
             let info = dataOf(zynType(oName ?? "")) ?? panic("Not a data type")
@@ -3068,6 +3359,7 @@ class Checker(let loader: ModuleLoader) {
                     createdTypes.add(type)
                 }
                 lambdaScope.symbols[p.name] = VarSym(VarInfo(type, false, typeAnnotation != null, null, null, p.name, p.pos))
+                this.paramTypes[p.pos] = type
                 paramTypes.add(type)
             }
         }
@@ -3156,9 +3448,19 @@ class Checker(let loader: ModuleLoader) {
                 error("A 'match' without a subject needs a '_ ->' branch for when nothing else is true", at)
             }
         } else {
-            let missing = missingCases(coverage, subjectType)
+            let missing = missingCasesMessage(coverage, subjectType)
             if missing != null {
                 error(missing, at)
+                // For the editor's "add the missing branches": each case as a pattern (a variant's name alone
+                // matches all of its values, and leaves no unused names behind)
+                let start = missing.indexOf("Missing: ")
+                if start >= 0 {
+                    let rest = missing.substring(start + 9)
+                    let end = rest.indexOf(". Add")
+                    if end >= 0 {
+                        missingCases[at] = rest.substring(0, end).split(", ")
+                    }
+                }
             }
         }
 
@@ -3205,7 +3507,7 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // An error message if a case is missing, or null if everything is covered
-    fn missingCases(coverage: Coverage, subject: Type): String? {
+    fn missingCasesMessage(coverage: Coverage, subject: Type): String? {
         if coverage.catchAll {
             return null
         }
@@ -3303,6 +3605,7 @@ class Checker(let loader: ModuleLoader) {
             AmbiguousSym(ambiguousName, owners) -> ambiguous(ambiguousName, owners, at)
             UnitVariantSym(v) -> {
                 patternTargets[patternId] = VariantTarget(v)
+                define(at, declPos(sym), name)
                 checkVariantSubject(v.owner.name, name, subject, at)
             }
             ConstructorSym(_, dataInfo, variant, klass) -> {
@@ -3311,6 +3614,7 @@ class Checker(let loader: ModuleLoader) {
                 } else if variant != null {
                     patternTargets[patternId] = VariantTarget(variant)
                 }
+                define(at, declPos(sym), name)
                 if klass != null {
                     error("Classes can't be used as patterns. Use 'is': match \{ x is {name} -> ... \}", at)
                     return
@@ -3399,6 +3703,10 @@ class Checker(let loader: ModuleLoader) {
             AmbiguousSym(ambiguousName, owners) -> ambiguous(ambiguousName, owners, at)
             UnitVariantSym(v) -> {
                 patternTargets[patternId] = VariantTarget(v)
+                define(at, v.pos, path.last())
+                if path.size > 1 {
+                    qualifiedUses[at] = true
+                }
                 if (args ?? []).isNotEmpty() {
                     error("'{shown}' has no fields to match", at)
                 }
@@ -3409,6 +3717,10 @@ class Checker(let loader: ModuleLoader) {
                     patternTargets[patternId] = DataTarget(dataInfo)
                 } else if variant != null {
                     patternTargets[patternId] = VariantTarget(variant)
+                }
+                define(at, declPos(target), path.last())
+                if path.size > 1 {
+                    qualifiedUses[at] = true
                 }
                 if klass != null {
                     error("Classes can't be used as patterns. Use 'is': match \{ x is {shown} -> ... \}", at)

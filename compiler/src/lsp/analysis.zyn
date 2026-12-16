@@ -1,0 +1,98 @@
+// What the language server knows about a file after checking it, as the Kotlin LanguageServer's analyzeText
+// makes it: the file is read with the tolerant lexer and parser (code being typed is usually unfinished, and the
+// rest of the file should still work), then type-checked, and every problem found becomes a diagnostic.
+
+import syntax.token.{Pos, Token}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import syntax.ast.{Stmt}
+import report.{sources, catchingErrors, StopError}
+import check.checker.{Checker}
+import check.modules.{ModuleLoader}
+import check.builtins.{PRELUDE, PRELUDE_FILE}
+import check.symbols.{Problem}
+import check.types.{show}
+
+// [file] is the document's name ("main.zyn"), [baseDir] the folder its imports are found in ("" for none).
+// [tokens], [program] and [checker] are null if checking stopped before them
+class Analysis(let text: String, let file: String, let baseDir: String, let tokens: List<Token>?, let program: List<Stmt>?, let checker: Checker?, let diagnostics: List<Problem>, let loader: ModuleLoader)
+
+var preludeCache: List<Stmt>? = null
+
+// The prelude, parsed once
+fn preludeProgram(): List<Stmt> {
+    let cached = preludeCache
+    if cached != null {
+        return cached
+    }
+    sources[PRELUDE_FILE] = PRELUDE
+    let parsed = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
+    preludeCache = parsed
+    return parsed
+}
+
+fn problemOf(e: StopError): Problem = Problem(e.kind, e.message, e.pos)
+
+// Checks [text] as the file [file] in [baseDir], with [virtualFiles] (by path from [baseDir]) read instead of
+// what's on disk. With a [probe], completion's marker: what's visible where a name containing it is used is kept
+fn analyzeText(text: String, file: String, baseDir: String, virtualFiles: Map<String, String> = mutableMapOf(), probe: String? = null): Analysis {
+    let loader = ModuleLoader(baseDir, virtualFiles, true)
+    let diagnostics = mutableListOf<Problem>()
+    var tokens: List<Token>? = null
+    var program: List<Stmt>? = null
+    var checker: Checker? = null
+    sources[file] = text
+    let prelude = preludeProgram()
+    let result = catchingErrors({
+        let lexer = Lexer(text, file, 1, 1, true)
+        let lexed = lexer.tokenize()
+        tokens = lexed
+        let parser = Parser(lexed, false, true)
+        let parsed = parser.parseProgram()
+        program = parsed
+        for e in lexer.errors + parser.errors {
+            diagnostics.add(problemOf(e))
+        }
+        let c = Checker(loader)
+        c.probe = probe
+        diagnostics.addAll(c.check(parsed, prelude))
+        diagnostics.addAll(c.warnings)
+        for e in loader.syntaxErrors {
+            diagnostics.add(problemOf(e))
+        }
+        checker = c
+    })
+    match result {
+        Err(e) -> diagnostics.add(problemOf(e))
+        Ok(_) -> {}
+    }
+    return Analysis(text, file, baseDir, tokens, program, checker, diagnostics.distinct(), loader)
+}
+
+// The checker's tables for editors, one line each, sorted: for comparing with the Kotlin checker's
+fn dumpAnalysis(a: Analysis): String {
+    let out = StringBuilder()
+    out.append("diagnostics:\n")
+    for d in a.diagnostics {
+        out.append("{place(d.pos)} {d.kind}: {d.message}\n")
+    }
+    let c = a.checker
+    if c == null {
+        return out.toString()
+    }
+    section(out, "definitions", c.definitions.map({ k, v -> "{place(k)} -> {place(v)}" }))
+    section(out, "params", c.paramTypes.map({ k, v -> "{place(k)} {show(v)}" }))
+    section(out, "for", c.forTypes.map({ k, v -> "{place(k)} {v.map({ t -> show(t) }).joinToString(", ")}" }))
+    section(out, "missing cases", c.missingCases.map({ k, v -> "{place(k)} {v.joinToString(", ")}" }))
+    section(out, "missing members", c.missingMembers.map({ k, v -> "{place(k)} {v.joinToString(" | ")}" }))
+    return out.toString()
+}
+
+fn section(out: StringBuilder, name: String, lines: List<String>) {
+    out.append("{name}:\n")
+    for line in lines.filter({ l -> !l.startsWith(PRELUDE_FILE + ":") }).distinct().sorted() {
+        out.append(line + "\n")
+    }
+}
+
+fn place(p: Pos): String = "{p.file}:{p.line}:{p.col}"

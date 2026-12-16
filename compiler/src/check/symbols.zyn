@@ -1,7 +1,7 @@
 // What the type checker knows about names and declarations, as in the Kotlin compiler's Checker.kt
 
 import syntax.token.{Pos}
-import syntax.ast.{TypeParam, FnNode, ClassNode, Expr, Block, LetDecl, Stmt}
+import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, Expr, Block, LetDecl, Stmt}
 import check.types.{Type}
 
 // ---- Function signatures ----
@@ -22,6 +22,11 @@ class Sig(let name: String, let typeParams: List<TypeParam>, let receiver: Type?
     var decl: FnNode? = null
 }
 
+// A member offered by completion: a property with its [type], or a method with its signatures
+class MemberInfo(let name: String, let type: Type?, let sigs: List<Sig> = []) {
+    fn isProperty(): Bool = type != null
+}
+
 // ---- Declared types ----
 
 data Field(name: String, type: Type)
@@ -30,16 +35,20 @@ fn typeOfDecl(name: String, typeParams: List<String>): Type = SimpleType(name, t
 
 class DataInfo(let name: String, let typeParams: List<String>) {
     var fields: List<Field> = []
+    // Its declaration (for editors); null if another type took its name
+    var decl: DataNode? = null
     fn type(): Type = typeOfDecl(name, typeParams)
 }
 
 class EnumInfo(let name: String, let typeParams: List<String>) {
     var variants: List<VariantInfo> = []
+    // Where it's declared (for editors); null if another type took its name
+    var pos: Pos? = null
     fn type(): Type = typeOfDecl(name, typeParams)
 }
 
 // [fields] is null for a variant without data, like `Red`
-class VariantInfo(let owner: EnumInfo, let name: String, let fields: List<Field>?)
+class VariantInfo(let owner: EnumInfo, let name: String, let fields: List<Field>?, let pos: Pos? = null)
 
 // A class or interface
 class ClassInfo(let name: String, let typeParams: List<String>, let decl: ClassNode, let declScope: Scope) {
