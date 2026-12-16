@@ -9,6 +9,7 @@
 import json.{Json, parseJson, get, text, int, bool, items, isNull}
 import check.javahelper.{JAVA_HELPER_SOURCE}
 import gen.zig.{zynHome, hashName, onWindows}
+import check.types.{Type, tInt, tFloat, tBool, tChar, tUnit, tString, tAny, listOfType, norm, nullable, nonNull}
 
 // A Java type in a signature: a class (with its type arguments, if it has any here), a type variable, or an array
 enum JType {
@@ -81,6 +82,205 @@ data JavaClass(
     needs: String?,
 )
 
+// ---- How Java's types look in Zyn ----
+//
+//   int, long, short, byte, Integer, Long, ...   → Int      (Zyn's Int is 64 bits; smaller ones are checked)
+//   double, float, Double, Float                 → Float
+//   boolean / Boolean, char / Character          → Bool, Char
+//   String                                       → String
+//   Object                                       → Any
+//   java.util.List<E>, java.util.Map<K, V>       → MutableList<E>, MutableMap<K, V>
+//   arrays (T[])                                 → List<T>
+//   void                                         → Unit
+//
+// A Java class's own Zyn type is a SimpleType named by its full name ("java.util.UUID"), so it can't clash with
+// Zyn's type names, which have no dots.
+
+let PRIMITIVES = ["int", "long", "short", "byte", "double", "float", "boolean", "char", "void"]
+
+fn isPrimitiveName(name: String): Bool = PRIMITIVES.contains(name)
+
+// Zyn's type names have no dots, so a dotted name is a Java class
+fn isJavaType(t: Type): Bool = match norm(t) {
+    SimpleType(name, _) -> name.contains(".")
+    _ -> false
+}
+
+// The Zyn type for a Java class used without type arguments ([typeParamCount]: how many it has)
+fn javaClassType(name: String, typeParamCount: Int): Type = match name {
+    "int" -> tInt
+    "long" -> tInt
+    "short" -> tInt
+    "byte" -> tInt
+    "java.lang.Integer" -> tInt
+    "java.lang.Long" -> tInt
+    "java.lang.Short" -> tInt
+    "java.lang.Byte" -> tInt
+    "double" -> tFloat
+    "float" -> tFloat
+    "java.lang.Double" -> tFloat
+    "java.lang.Float" -> tFloat
+    "boolean" -> tBool
+    "java.lang.Boolean" -> tBool
+    "char" -> tChar
+    "java.lang.Character" -> tChar
+    "void" -> tUnit
+    "java.lang.Void" -> tUnit
+    "java.lang.String" -> tString
+    "java.lang.Object" -> tAny
+    "java.util.List" -> SimpleType("MutableList", [tAny])
+    "java.util.Map" -> SimpleType("MutableMap", [tAny, tAny])
+    _ -> SimpleType(name, (0..<typeParamCount).map({ _ -> tAny }))
+}
+
+// True if Zyn has a type of its own for the Java class (String, List, ...), so it doesn't keep its Java name
+fn hasZynType(name: String): Bool = match javaClassType(name, 0) {
+    SimpleType(n, _) -> n != name
+    _ -> true
+}
+
+// The Zyn type for a Java type. [vars] gives the Zyn types of type variables (T → Int)
+fn javaType(t: JType, vars: Map<String, Type>): Type = match t {
+    JClass(name, n, args) -> {
+        if args.isEmpty() {
+            javaClassType(name, n)
+        } else {
+            let zynArgs = args.map({ a -> javaType(a, vars) })
+            match name {
+                "java.util.List" -> SimpleType("MutableList", [zynArgs[0]])
+                "java.util.Map" -> SimpleType("MutableMap", zynArgs)
+                _ -> if hasZynType(name) { javaClassType(name, n) } else { SimpleType(name, zynArgs) }
+            }
+        }
+    }
+    JVar(name) -> vars[name] ?? tAny
+    JArray(item) -> listOfType(javaType(item, vars))
+}
+
+// The type a parameter accepts: object types also accept null, unless marked never null. Java lists and maps
+// accept read-only ones too (if Java changes them, that's an error then)
+fn javaParamType(p: JParam, vars: Map<String, Type>, vararg: Bool): Type {
+    let declared = if vararg {
+        match p.type {
+            JArray(item) -> javaType(item, vars)
+            _ -> javaType(p.type, vars)
+        }
+    } else {
+        javaType(p.type, vars)
+    }
+    let t = match declared {
+        SimpleType(name, args) -> if name == "MutableList" { SimpleType("List", args) } else if name == "MutableMap" { SimpleType("Map", args) } else { declared }
+        _ -> declared
+    }
+    let raw = if vararg && p.raw.endsWith("[]") { p.raw.substring(0, p.raw.length - 2) } else { p.raw }
+    return if isPrimitiveName(raw) || p.notNull { t } else { nullable(t) }
+}
+
+// A method's result type, nullable if Java says it may be null
+fn javaReturnType(m: JMethod, vars: Map<String, Type>): Type {
+    let t = javaType(m.returns, vars)
+    return if m.nullable { nullable(t) } else { t }
+}
+
+fn javaFieldType(f: JField, vars: Map<String, Type>): Type {
+    let t = javaType(f.type, vars)
+    return if f.nullable { nullable(t) } else { t }
+}
+
+// The methods named [name] that Zyn can call on [c] (static or not), inherited ones too
+fn javaMethodsNamed(c: JavaClass, name: String, isStatic: Bool): List<JMethod> = c.methods.filter({ m -> m.name == name && m.isStatic == isStatic })
+
+// Java's getMethods(): the public ones, inherited ones too
+fn javaPublicMethods(c: JavaClass): List<JMethod> = c.methods.filter({ m -> m.isPublic })
+
+fn javaFieldNamed(c: JavaClass, name: String, isStatic: Bool): JField? = c.fields.find({ f -> f.name == name && f.isStatic == isStatic })
+
+// Java's getFields(): the public ones, inherited ones too
+fn javaPublicFields(c: JavaClass): List<JField> = c.fields.filter({ f -> f.isPublic })
+
+// The public constructors, and protected ones for a subclass
+fn javaConstructors(c: JavaClass, forSubclass: Bool): List<JConstructor> = c.constructors.filter({ k -> !k.isProtected || forSubclass })
+
+// The one abstract method of a functional interface (Runnable.run, Comparator.compare, ...), or null
+fn javaSamMethod(c: JavaClass): JMethod? {
+    let sam = c.sam
+    if sam == null {
+        return null
+    }
+    return c.methods.find({ m -> m.name + m.descriptor == sam })
+}
+
+// The type variables of a Java class type: its own (T of ArrayList<T>) → the Zyn type arguments
+fn javaClassVars(c: JavaClass, t: Type): Map<String, Type> {
+    let args = match norm(t) {
+        SimpleType(_, a) -> a
+        _ -> []
+    }
+    let map = mutableMapOf<String, Type>()
+    for i in 0..<minOf(c.typeParams.size, args.size) {
+        map[c.typeParams[i]] = args[i]
+    }
+    return map
+}
+
+// The direct supertypes of a Java class type, with type arguments filled in
+fn javaSupertypes(c: JavaClass, t: Type): List<Type> {
+    let vars = javaClassVars(c, t)
+    let result = mutableListOf<Type>()
+    for s in c.supers {
+        let z = norm(javaType(s, vars))
+        if z is SimpleType && z != tAny {
+            result.add(z)
+        }
+    }
+    return result
+}
+
+// How well a Zyn argument of type [arg] fits a Java parameter of class [param]: lower is better. Picks between
+// overloads like println(long) and println(int)
+fn javaCost(param: String, arg: Type?, classes: JavaClasses): Int {
+    if arg == null {
+        return 5
+    }
+    let a = norm(nonNull(arg))
+    if !(a is SimpleType) {
+        return 5
+    }
+    let name = match a {
+        SimpleType(n, _) -> n
+        _ -> ""
+    }
+    let ranks = match name {
+        "Int" -> ["long", "java.lang.Long", "int", "java.lang.Integer", "short", "java.lang.Short", "byte", "java.lang.Byte"]
+        "Float" -> ["double", "java.lang.Double", "float", "java.lang.Float"]
+        "Bool" -> ["boolean", "java.lang.Boolean"]
+        "Char" -> ["char", "java.lang.Character"]
+        "String" -> ["java.lang.String", "java.lang.CharSequence"]
+        "List" -> ["java.util.List", "java.util.Collection", "java.lang.Iterable"]
+        "MutableList" -> ["java.util.List", "java.util.Collection", "java.lang.Iterable"]
+        _ -> null
+    }
+    if ranks != null {
+        let i = ranks.indexOf(param)
+        return if i >= 0 { i } else { 6 }
+    }
+    let c = if name.contains(".") { classes.find(name) } else { null }
+    if c == null {
+        return if param == "java.lang.Object" { 5 } else { 2 }
+    }
+    if c.name == param {
+        return 0
+    }
+    if c.ancestors.contains(param) {
+        if param == "java.lang.Object" {
+            return 5
+        }
+        let paramDepth = classes.find(param)?.depth ?? 1
+        return 1 + c.depth - minOf(paramDepth, c.depth)
+    }
+    return 6
+}
+
 // How a Java class name is shown: java.util.Map$Entry → Map.Entry
 fn javaShortName(name: String): String {
     let dot = lastIndexOf(name, '.')
@@ -105,6 +305,8 @@ class JavaClasses(let classpath: List<String>) {
     let found = mutableMapOf<String, JavaClass?>()
     // Classes compiled for a newer Java than the one that runs the helper: name → that Java's version
     let tooNew = mutableMapOf<String, Int>()
+    // The version of the Java that runs the helper (known once a class was too new for it)
+    var running = 0
     var names: List<String>? = null
 
     // The public class with this full name ("java.util.Map.Entry" finds the nested class too), or null
@@ -117,6 +319,7 @@ class JavaClasses(let classpath: List<String>) {
             let v = answer?.get("tooNew")?.int()
             if v != null {
                 tooNew[name] = v
+                running = answer?.get("running")?.int() ?? 0
             }
             found[name] = null
             return null
@@ -185,6 +388,16 @@ class JavaClasses(let classpath: List<String>) {
             Err(message) -> problem = message
         }
         return helper
+    }
+
+    // If [name] is a Java class too new for the Java running the helper, says so (instead of "can't find")
+    fn tooNewMessage(name: String): String? {
+        let needed = tooNew[name]
+        if needed == null {
+            return null
+        }
+        return "The Java class {name} needs Java {needed}, but Zyn is running on Java {running}. " +
+            "Run Zyn with Java {needed} or newer (set JAVA_HOME to it), or use a version of the library made for an older Java"
     }
 }
 

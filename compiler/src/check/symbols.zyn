@@ -3,6 +3,7 @@
 import syntax.token.{Pos}
 import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, Expr, Block, LetDecl, Stmt}
 import check.types.{Type}
+import check.java.{JavaClass}
 
 // ---- Function signatures ----
 
@@ -85,6 +86,8 @@ enum TypeInfo {
     IsData(info: DataInfo)
     IsEnum(info: EnumInfo)
     IsClass(info: ClassInfo)
+    // A Java class brought in with jimport
+    IsJavaClass(c: JavaClass)
 }
 
 // What a constructor call makes, or what a pattern or `is` names
@@ -93,6 +96,8 @@ enum Target {
     VariantTarget(variant: VariantInfo)
     ClassTarget(info: ClassInfo)
     TypeTarget(type: Type)
+    // A Java enum's constant, in a pattern: DayOfWeek.MONDAY
+    JavaConstantTarget(c: JavaClass, name: String)
 }
 
 // A top-level declaration that a name refers to
@@ -157,6 +162,8 @@ enum Sym {
     BuiltinSym(sigs: List<Sig>)
     // `import geometry`: the module itself, used as geometry.distance(...)
     ModuleSym(name: String, scope: Scope)
+    // `jimport java.util.UUID`: the class, used as UUID(...), UUID.randomUUID() or a type
+    JavaClassSym(c: JavaClass)
 }
 
 class Scope(let parent: Scope?) {

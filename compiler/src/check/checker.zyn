@@ -1,4 +1,4 @@
-// The type checker, a port of the Kotlin compiler's Checker.kt without its parts for Java and for editors.
+// The type checker, a port of the Kotlin compiler's Checker.kt.
 // It reads the whole program before it's compiled and reports type errors, in the same words and order.
 //
 // - Types are inferred: `let x = 5` is an Int. Unknowns (like the element type of `mutableListOf()`)
@@ -19,6 +19,8 @@ import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumI
 import check.modules.{Module, ModuleLoader}
 import check.suggest.{didYouMean}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
+import check.java.{JavaClass, JMethod, JConstructor, JField, JParam, JavaClasses, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
+import report.{stop}
 
 // A narrowed type for a name, from a check like `x != null`
 data Fact(name: String, type: Type, original: VarInfo?)
@@ -110,6 +112,86 @@ fn varOf(s: Sym?): VarInfo? = match s {
     _ -> null
 }
 
+// ---- Java ----
+
+// What a call to Java calls: a method or a constructor
+enum JavaTarget {
+    JavaMethodTarget(method: JMethod)
+    JavaConstructorTarget(constructor: JConstructor)
+}
+
+enum JavaCallKind {
+    JavaStatic
+    JavaInstance
+    // A constructor: Random(42)
+    JavaNew
+    // The superclass's method or constructor
+    JavaSuper
+}
+
+// A call to Java, for the code generator: what it calls, how, and the Java class it's called on
+data JavaCall(target: JavaTarget, kind: JavaCallKind, owner: JavaClass)
+
+// `date.time = 0` → setTime(0); for `+=`, also the getter
+data JavaSetter(setter: JMethod, getter: JMethod?)
+
+// A Java interface with one abstract method (Runnable, ...) and the function type a lambda for it has
+data JavaSam(c: JavaClass, fnType: Type)
+
+// A Java method a Zyn method may override, and the Java type it's found in
+data JavaOverridable(method: JMethod, through: Type)
+
+// A constant in an annotation
+enum AnnValue {
+    AnnInt(value: Int)
+    AnnFloat(value: Float)
+    AnnBool(value: Bool)
+    AnnChar(value: Char)
+    AnnString(value: String)
+    // A Java enum's constant: its class's name and the constant's
+    AnnEnum(className: String, name: String)
+    AnnList(items: List<AnnValue>)
+}
+
+data AnnotationValue(name: String, value: AnnValue)
+
+// An annotation, checked: its class and the values of its elements
+data ResolvedAnnotation(c: JavaClass, values: List<AnnotationValue>)
+
+fn targetParams(t: JavaTarget): List<JParam> = match t {
+    JavaMethodTarget(m) -> m.params
+    JavaConstructorTarget(k) -> k.params
+}
+
+fn targetVarargs(t: JavaTarget): Bool = match t {
+    JavaMethodTarget(m) -> m.varargs
+    JavaConstructorTarget(k) -> k.varargs
+}
+
+fn targetTypeParams(t: JavaTarget): List<String> = match t {
+    JavaMethodTarget(m) -> m.typeParams
+    JavaConstructorTarget(k) -> k.typeParams
+}
+
+// The class a Java method is declared in ("" for a constructor: its class is the one called)
+fn targetDeclaring(t: JavaTarget): String = match t {
+    JavaMethodTarget(m) -> m.declaring
+    JavaConstructorTarget(_) -> ""
+}
+
+// The class a Java call's result has at run time ("void", "int", "java.lang.String"); null for a constructor
+fn javaCallReturns(call: JavaCall?): String? = match call?.target {
+    JavaMethodTarget(m) -> m.rawReturns
+    _ -> null
+}
+
+// A Java method's name and parameters, like "add(Ljava/lang/Object;)", to tell overloads apart
+fn javaMethodKey(m: JMethod): String = m.name + m.descriptor.substring(0, m.descriptor.indexOf(")") + 1)
+
+fn capitalized(name: String): String = if name.isEmpty() { name } else { name.substring(0, 1).uppercase() + name.substring(1) }
+
+fn isUpperChar(c: Char): Bool = c.isLetter() && c.uppercase() == c
+
 // What checking a REPL entry found: its errors, and the type of the value to show (null to show none)
 data EntryCheck(errors: List<Problem>, type: Type?)
 
@@ -152,6 +234,29 @@ class Checker(let loader: ModuleLoader) {
     // Class method calls: the method found (the compiler dispatches on it)
     let methodTargets = mutableMapOf<Int, MethodInfo>()
 
+    // ---- Java, by node id ----
+
+    // True if the program uses Java classes (then it needs the JVM)
+    var usesJava = false
+    // Where the latest jimport is (for errors about classes missing from the classpath)
+    var javaPos = Pos(0, 0, "")
+    // Calls of Java methods and constructors (by the CallNode's id)
+    let javaCalls = mutableMapOf<Int, JavaCall>()
+    // Java fields read or set: a Get, a Variable (a field of `this`) or an AssignStmt → the field
+    let javaFields = mutableMapOf<Int, JField>()
+    // Java getters read like properties: event.player → getPlayer(), player.isOp → isOp(). Get or Variable → the getter
+    let javaGetters = mutableMapOf<Int, JMethod>()
+    // Java setters set like properties: date.time = 0 → setTime(0). By the AssignStmt's id
+    let javaSetters = mutableMapOf<Int, JavaSetter>()
+    // Lambdas and function values passed where Java wants an interface like Runnable → that interface
+    let samConversions = mutableMapOf<Int, JavaClass>()
+    // Zyn classes extending Java classes (by the ClassNode's id) → the superclass constructor they call
+    let javaSuperCtors = mutableMapOf<Int, JavaCall>()
+    // Methods overriding Java methods (by the FnNode's id) → the Java method (its JVM signature must be kept)
+    let javaOverrides = mutableMapOf<Int, JMethod>()
+    // The annotations of fn, class and let declarations, by their node's id
+    let annotationsOf = mutableMapOf<Int, List<ResolvedAnnotation>>()
+
     // ---- For editors (the language server), by the position of the node ----
 
     // Where each name used is declared: a Variable, Get, call's callee, type annotation or pattern -> the declaration's position
@@ -180,6 +285,7 @@ class Checker(let loader: ModuleLoader) {
         IsData(d) -> d.decl?.pos
         IsEnum(e) -> e.pos
         IsClass(c) -> c.decl.pos
+        IsJavaClass(_) -> null
         null -> null
     }
 
@@ -276,8 +382,32 @@ class Checker(let loader: ModuleLoader) {
         if typeName == null {
             return []
         }
+        let names = mutableListOf<String>()
+        addAllNew(names, memberNames(n))
+        // Java getters read like properties: getServer() is also `server`, isOp() is `isOp`
+        for js in javaSupers(n) {
+            let c = javaClass(simpleName(js) ?? "")
+            if c != null {
+                for m in javaPublicMethods(c) {
+                    if m.params.isNotEmpty() || m.isStatic || m.rawReturns == "void" {
+                        continue
+                    }
+                    let chars = m.name.toList()
+                    let prop = if chars.size > 3 && m.name.startsWith("get") && isUpperChar(chars[3]) {
+                        m.name.substring(3, 4).lowercase() + m.name.substring(4)
+                    } else if chars.size > 2 && m.name.startsWith("is") && isUpperChar(chars[2]) && m.rawReturns == "boolean" {
+                        m.name
+                    } else {
+                        null
+                    }
+                    if prop != null && prop != "class" {
+                        addNew(names, prop)
+                    }
+                }
+            }
+        }
         let noise = ["wait", "notify", "notifyAll", "getClass"]
-        return memberNames(n).filter({ name -> !noise.contains(name) && !name.contains("$") }).map({ name -> memberDetail(n, typeName, name) })
+        return names.filter({ name -> !noise.contains(name) && !name.contains("$") }).map({ name -> memberDetail(n, typeName, name) })
     }
 
     fn memberDetail(n: Type, typeName: String, name: String): MemberInfo {
@@ -310,6 +440,9 @@ class Checker(let loader: ModuleLoader) {
                 _ -> {}
             }
             s = current.parent
+        }
+        for m in javaMethods(n, name) {
+            sigs.add(javaSig(JavaMethodTarget(m), varsFor(n, m.declaring), name, javaMethodOwner(n, m)))
         }
         let d = dataOf(zynType(typeName))
         if d != null && name == "copy" {
@@ -347,8 +480,8 @@ class Checker(let loader: ModuleLoader) {
         })
     }
 
-    // What can follow `Name.` when Name is an enum (its variants) or a module (its declarations). Null when
-    // [name] is neither
+    // What can follow `Name.` when Name is an enum (its variants), a module (its declarations) or a Java class (its
+    // static members). Null when [name] is none of these
     fn staticMembers(name: String): List<MemberInfo>? = match scope.lookup(name) {
         EnumTypeSym(info) -> {
             let result = mutableListOf<MemberInfo>()
@@ -371,6 +504,24 @@ class Checker(let loader: ModuleLoader) {
                     ConstructorSym(sig, _, _, _) -> result.add(MemberInfo(n, null, [sig]))
                     _ -> {}
                 }
+            }
+            result
+        }
+        JavaClassSym(c) -> {
+            let result = mutableListOf<MemberInfo>()
+            for f in javaPublicFields(c) {
+                if f.isStatic {
+                    result.add(MemberInfo(f.name, javaFieldType(f, mutableMapOf<String, Type>())))
+                }
+            }
+            let byName = mutableMapOf<String, MutableList<Sig>>()
+            for m in javaPublicMethods(c) {
+                if m.isStatic {
+                    addSig(byName, m.name, javaSig(JavaMethodTarget(m), mutableMapOf<String, Type>(), m.name, c))
+                }
+            }
+            for n, sigs in byName {
+                result.add(MemberInfo(n, null, sigs))
             }
             result
         }
@@ -454,7 +605,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn startSession(prelude: List<Stmt>) {
         supertypeFinders.clear()
-        supertypeFinders.add({ t -> supertypesOf(t) })
+        supertypeFinders.add({ t -> supertypesOf(t) + builtinJavaSupers(t) })
         loadBuiltins()
         preludeScope = Scope(builtins)
         scope = preludeScope
@@ -504,7 +655,7 @@ class Checker(let loader: ModuleLoader) {
     // Checks a program. Returns the errors found, sorted by position
     fn check(program: List<Stmt>, prelude: List<Stmt>): List<Problem> {
         supertypeFinders.clear()
-        supertypeFinders.add({ t -> supertypesOf(t) })
+        supertypeFinders.add({ t -> supertypesOf(t) + builtinJavaSupers(t) })
         loadBuiltins()
         // The prelude (Result, toInt, ...) gets its own scope between the built-ins and the program
         preludeScope = Scope(builtins)
@@ -652,6 +803,7 @@ class Checker(let loader: ModuleLoader) {
             IsData(info) -> info.typeParams
             IsEnum(info) -> info.typeParams
             IsClass(info) -> info.typeParams
+            IsJavaClass(c) -> return javaTypeNamed(c, args, name, at)
             null -> {
                 error("Unknown type '{name}'{didYouMean(name, typeNames())}", at)
                 return ErrorType
@@ -881,17 +1033,10 @@ class Checker(let loader: ModuleLoader) {
         checkInheritanceCycles(classes)
         for stmt in statements {
             match stmt {
-                FnDecl(f) -> checkAnnotations(f.annotations)
-                LetStmt(l) -> checkAnnotations(l.annotations)
+                FnDecl(f) -> checkAnnotations(f.id, f.annotations, "METHOD")
+                LetStmt(l) -> checkAnnotations(l.id, l.annotations, "FIELD")
                 _ -> {}
             }
-        }
-    }
-
-    // Annotations name Java classes, which programs compiled to C can't use
-    fn checkAnnotations(annotations: List<Annotation>) {
-        for a in annotations {
-            error("Unknown annotation '@{a.name}'. Import its Java class, like: jimport org.example.{a.name}", a.pos)
         }
     }
 
@@ -942,6 +1087,10 @@ class Checker(let loader: ModuleLoader) {
             }
             return names
         }
+        let javaC = javaClassOf(n)
+        if javaC != null {
+            addAllNew(names, javaC.memberNames)
+        }
         match name {
             "String" -> addAllNew(names, ["length", "indices"])
             "List" -> addAllNew(names, ["size", "indices"])
@@ -987,39 +1136,805 @@ class Checker(let loader: ModuleLoader) {
         return receiverFits(n, receiver, sigOf(f))
     }
 
-    // ---- Modules ----
+    // ---- Java ----
 
-    // Checks an imported file (once) and brings the names asked for into the current scope
-    // `jimport java.util.UUID`: Java classes, which programs this compiler builds can't use. The names are
-    // defined anyway (with no type to check), so the rest of the file has no errors about them
+    // `jimport java.util.UUID`, `jimport java.util.{UUID, Random}` or `jimport java.util.List as JList`
     fn importJava(path: List<String>, names: List<ImportName>?, at: Pos, aliases: Map<String, ImportName>) {
-        errors.add(Problem("Import error", "Java classes need the JVM, and this compiler only builds native programs so far", at))
-        defineJavaNames(path, names, at, aliases)
+        // Even when the class isn't there: this file is for the JVM
+        usesJava = true
+        let wanted = if names == null { [ImportName(path.joinToString("."), at)] } else { names.map({ n -> ImportName((path + [n.name]).joinToString("."), n.pos) }) }
+        for w in wanted {
+            let full = w.name
+            javaPos = w.pos
+            let c = javaClass(full)
+            if c == null {
+                let zyn = if names == null && loader.exists(path) { ". Zyn files are imported with import (import {full})" } else { "" }
+                let message = loader.java.problem ?? loader.java.tooNewMessage(full) ?? "There's no Java class '{full}'{zyn}"
+                errors.add(Problem("Import error", message, w.pos))
+                continue
+            }
+            let simple = full.split(".").last()
+            let alias = aliases[simple]
+            let name = alias?.name ?? simple
+            let namePos = alias?.pos ?? w.pos
+            if isZynName(name) {
+                error("'{name}' is Zyn's own: give the Java class another name with 'as' (jimport {full} as J{simple})", namePos)
+                continue
+            }
+            if scope.types.containsKey(name) {
+                let hint = if alias == null { ": give it another name with 'as' (jimport {full} as J{simple})" } else { "" }
+                error("The type '{name}' is already defined{hint}", namePos)
+            } else {
+                scope.types[name] = IsJavaClass(c)
+            }
+            defineSymbol(scope, name, JavaClassSym(c), namePos)
+        }
     }
 
-    fn defineJavaNames(path: List<String>, names: List<ImportName>?, at: Pos, aliases: Map<String, ImportName>) {
-        let imported = if names != null { names } else { [ImportName(path.last(), at)] }
-        for n in imported {
-            let a = aliases[n.name]
-            let name = if a != null { a.name } else { n.name }
-            if !scope.symbols.containsKey(name) {
-                let v = VarInfo(ErrorType, false, true)
-                v.used = true
-                scope.symbols[name] = VarSym(v)
+    // Whether [name] is one of Zyn's built-in types or names, which a Java class can't be imported as
+    fn isZynName(name: String): Bool = builtinTypes.contains(name) || genericBuiltins.containsKey(name) || name == "Iterable" ||
+        preludeScope.lookupType(name) != null || preludeScope.lookup(name) != null
+
+    // The Java class with this name, or null. Stops if it uses a class that isn't on the classpath
+    fn javaClass(name: String): JavaClass? {
+        let c = loader.java.find(name)
+        if c == null {
+            return null
+        }
+        let needs = c.needs
+        if needs != null {
+            stop("Import error", "Java's {javaShortName(c.name)} needs the class {needs}, which isn't on the classpath. Add the jar that has it to --classpath", javaPos)
+        }
+        return c
+    }
+
+    // The Java class [t] is, if it's a Java type
+    fn javaClassOf(t: Type): JavaClass? {
+        if !isJavaType(t) {
+            return null
+        }
+        return javaClass(simpleName(t) ?? "")
+    }
+
+    // A Java class used as a type: ArrayList<String>, UUID
+    fn javaTypeNamed(c: JavaClass, args: List<Type>, name: String, at: Pos): Type {
+        let n = c.typeParams.size
+        let base = javaClassType(c.name, n)
+        if args.isNotEmpty() && args.size != n {
+            error("'{name}' takes {n} type argument{if n == 1 { "" } else { "s" }}, but got {args.size}", at)
+            return ErrorType
+        }
+        match base {
+            SimpleType(baseName, baseArgs) -> {
+                if baseName == c.name {
+                    return SimpleType(c.name, if args.isEmpty() { (0..<n).map({ _ -> tAny }) } else { args })
+                }
+                // A class Zyn has its own type for, like java.util.List → MutableList
+                if args.isNotEmpty() && baseArgs.size == args.size {
+                    return SimpleType(baseName, args)
+                }
+            }
+            _ -> {}
+        }
+        return base
+    }
+
+    // Java types Zyn's own types fit into (String is a CharSequence, a List is a Collection, ...)
+    fn builtinJavaSupers(t: Type): List<Type> {
+        if !usesJava {
+            return []
+        }
+        let n = norm(t)
+        return match simpleName(n) {
+            "String" -> [SimpleType("java.lang.CharSequence", []), SimpleType("java.lang.Comparable", [tString])]
+            "Int" -> [SimpleType("java.lang.Number", []), SimpleType("java.lang.Comparable", [n])]
+            "Float" -> [SimpleType("java.lang.Number", []), SimpleType("java.lang.Comparable", [n])]
+            "List" -> [SimpleType("java.util.Collection", simpleArgs(n)), SimpleType("java.lang.Iterable", simpleArgs(n))]
+            "MutableList" -> [SimpleType("java.util.Collection", simpleArgs(n)), SimpleType("java.lang.Iterable", simpleArgs(n))]
+            _ -> []
+        }
+    }
+
+    // The Java types a type is (itself, or the Java classes and interfaces a Zyn class extends)
+    fn javaSupers(t: Type): List<Type> {
+        if isJavaType(t) {
+            return [norm(t)]
+        }
+        if classInfoOf(t) == null {
+            return []
+        }
+        let result = mutableListOf<Type>()
+        let seen = mutableListOf<String>()
+        for s in supertypesOf(t) {
+            for j in javaSupers(s) {
+                if addNew(seen, simpleName(j) ?? "") {
+                    result.add(j)
+                }
+            }
+        }
+        return result
+    }
+
+    // [t] as its supertype [target] (ArrayList<String> as a List<String>), to know the type arguments
+    fn asSuper(t: Type, target: String): Type? {
+        let seen = mutableListOf<String>()
+        var frontier = [norm(t)]
+        while frontier.isNotEmpty() {
+            let hit = frontier.find({ f -> simpleName(f) == target })
+            if hit != null {
+                return hit
+            }
+            let next = mutableListOf<Type>()
+            for f in frontier {
+                if addNew(seen, simpleName(f) ?? "") {
+                    next.addAll(supertypesOf(f))
+                }
+            }
+            frontier = next
+        }
+        return null
+    }
+
+    // The Zyn types of the type variables of Java class [declaring], as [receiver] has them
+    fn varsFor(receiver: Type, declaring: String): Map<String, Type> {
+        let s = asSuper(receiver, declaring)
+        let c = javaClass(declaring)
+        if s == null || c == null {
+            return mutableMapOf<String, Type>()
+        }
+        return javaClassVars(c, s)
+    }
+
+    // The Java methods named [name] that a value of type [t] has
+    fn javaMethods(t: Type, name: String): List<JMethod> {
+        for js in javaSupers(t) {
+            let c = javaClass(simpleName(js) ?? "")
+            if c != null {
+                let ms = javaMethodsNamed(c, name, false)
+                if ms.isNotEmpty() {
+                    return ms
+                }
+            }
+        }
+        return []
+    }
+
+    // The class a Java method of a [t] is declared in, or if that class isn't public (like StringBuilder's
+    // AbstractStringBuilder), the public one [t] has it from
+    fn javaMethodOwner(t: Type, m: JMethod): JavaClass {
+        let declaring = javaClass(m.declaring)
+        if declaring != null {
+            return declaring
+        }
+        for js in javaSupers(t) {
+            let c = javaClass(simpleName(js) ?? "")
+            if c != null && javaMethodsNamed(c, m.name, m.isStatic).isNotEmpty() {
+                return c
+            }
+        }
+        return panic("A Java method without its class")
+    }
+
+    fn javaFieldOf(t: Type, name: String): JField? {
+        for js in javaSupers(t) {
+            let c = javaClass(simpleName(js) ?? "")
+            if c != null {
+                let f = javaFieldNamed(c, name, false)
+                if f != null {
+                    return f
+                }
+            }
+        }
+        return null
+    }
+
+    // The type of `x.name` for a Java object: its field, or its getter's result
+    fn javaPropertyType(t: Type, name: String): Type? {
+        let f = javaFieldOf(t, name)
+        if f != null {
+            return javaFieldType(f, varsFor(t, f.declaring))
+        }
+        let getter = javaGetterOf(t, name)
+        if getter != null {
+            return javaReturnType(getter, varsFor(t, getter.declaring))
+        }
+        return null
+    }
+
+    // For `x.name`: Java's getName() (or isName() for a Bool), when there's no field called name
+    fn javaGetterOf(t: Type, name: String): JMethod? {
+        if name.isEmpty() {
+            return null
+        }
+        let cap = capitalized(name)
+        let supers = javaSupers(t)
+        for js in supers {
+            let c = javaClass(simpleName(js) ?? "")
+            if c != null {
+                let getter = javaMethodsNamed(c, "get" + cap, false).find({ m -> m.params.isEmpty() && m.rawReturns != "void" })
+                if getter != null {
+                    return getter
+                }
+                let isGetter = javaMethodsNamed(c, "is" + cap, false).find({ m -> m.params.isEmpty() && m.rawReturns == "boolean" })
+                if isGetter != null {
+                    return isGetter
+                }
+            }
+        }
+        // isOp → isOp(), as Kotlin does
+        let chars = name.toList()
+        if chars.size > 2 && name.startsWith("is") && isUpperChar(chars[2]) {
+            for js in supers {
+                let c = javaClass(simpleName(js) ?? "")
+                if c != null {
+                    let m = javaMethodsNamed(c, name, false).find({ m -> m.params.isEmpty() && m.rawReturns == "boolean" })
+                    if m != null {
+                        return m
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    // For `x.name = v`: Java's setName(v), when there's no field called name. With a getter, the setter that takes its type
+    fn javaSetterOf(t: Type, name: String): JMethod? {
+        if name.isEmpty() {
+            return null
+        }
+        let setter = "set" + capitalized(name)
+        let getter = javaGetterOf(t, name)
+        for js in javaSupers(t) {
+            let c = javaClass(simpleName(js) ?? "")
+            if c != null {
+                let ms = javaMethodsNamed(c, setter, false).filter({ m -> m.params.size == 1 })
+                if ms.isNotEmpty() {
+                    if getter != null {
+                        let same = ms.find({ m -> m.params[0].raw == getter.rawReturns })
+                        if same != null {
+                            return same
+                        }
+                    }
+                    return ms[0]
+                }
+            }
+        }
+        return null
+    }
+
+    // Remembers that node [nodeId] reads a Java field or getter (not a Zyn property)
+    fn recordJavaField(nodeId: Int, objType: Type, name: String) {
+        let t = norm(objType)
+        if !(t is SimpleType) {
+            return
+        }
+        if classInfoOf(t) != null && findProperty(t, name) != null {
+            return
+        }
+        let f = javaFieldOf(t, name)
+        if f != null {
+            javaFields[nodeId] = f
+            usesJava = true
+            return
+        }
+        let getter = javaGetterOf(t, name)
+        if getter != null {
+            javaGetters[nodeId] = getter
+            usesJava = true
+        }
+    }
+
+    // UUID.randomUUID()
+    fn javaStaticCall(c: JavaClass, name: String, namePos: Pos, call: CallNode): Type {
+        let ms = javaMethodsNamed(c, name, true)
+        if ms.isEmpty() {
+            let statics = javaPublicMethods(c).filter({ m -> m.isStatic }).map({ m -> m.name })
+            error("{javaShortName(c.name)} has no static method '{name}'{didYouMean(name, statics)}", namePos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        return javaCall(ms.map({ m -> JavaMethodTarget(m) }), { _ -> mutableMapOf<String, Type>() }, call, JavaStatic, "{javaShortName(c.name)}.{name}", c)
+    }
+
+    // Integer.MAX_VALUE, EventPriority.HIGH
+    fn javaStaticField(c: JavaClass, name: String, at: Pos, getId: Int): Type {
+        let f = javaFieldNamed(c, name, true)
+        if f == null {
+            if javaMethodsNamed(c, name, true).isNotEmpty() {
+                error("'{name}' is a method, so it needs parentheses: .{name}()", at)
+            } else {
+                let statics = javaPublicFields(c).filter({ x -> x.isStatic }).map({ x -> x.name })
+                error("{javaShortName(c.name)} has no static field '{name}'{didYouMean(name, statics)}", at)
+            }
+            return ErrorType
+        }
+        usesJava = true
+        javaFields[getId] = f
+        return javaFieldType(f, mutableMapOf<String, Type>())
+    }
+
+    // Random(42), ArrayList<String>()
+    fn javaConstructorCall(c: JavaClass, call: CallNode): Type {
+        let name = javaShortName(c.name)
+        if c.isInterface || c.isAbstract {
+            error("'{name}' is {if c.isInterface { "an interface" } else { "abstract" }} in Java, so it can't be created directly", call.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        let ctors = javaConstructors(c, false)
+        if ctors.isEmpty() {
+            error("'{name}' has no public constructor", call.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        return javaCall(ctors.map({ k -> JavaConstructorTarget(k) }), { _ -> mutableMapOf<String, Type>() }, call, JavaNew, name, c)
+    }
+
+    // A Zyn Sig for a Java method or constructor of [owner], so calls are checked like Zyn calls
+    fn javaSig(target: JavaTarget, vars: Map<String, Type>, name: String, owner: JavaClass): Sig {
+        let classVars = if target is JavaConstructorTarget { owner.typeParams } else { [] }
+        let names = mutableListOf<String>()
+        addAllNew(names, classVars)
+        addAllNew(names, targetTypeParams(target))
+        let all = mutableMapOf<String, Type>()
+        for k, v in vars {
+            all[k] = v
+        }
+        for n in names {
+            all[n] = ParamType(n)
+        }
+        let params = targetParams(target)
+        let sigParams = mutableListOf<SigParam>()
+        for i in 0..<params.size {
+            let vararg = targetVarargs(target) && i == params.size - 1
+            sigParams.add(SigParam(params[i].name ?? "arg{i}", javaParamType(params[i], all, vararg), false, vararg))
+        }
+        let ret = match target {
+            JavaMethodTarget(m) -> javaReturnType(m, all)
+            JavaConstructorTarget(_) -> {
+                let base = javaClassType(owner.name, owner.typeParams.size)
+                if simpleName(base) == owner.name { SimpleType(owner.name, classVars.map({ v -> ParamType(v) })) } else { base }
+            }
+        }
+        let kind = if target is JavaMethodTarget { KindFunction } else { KindConstructor }
+        return Sig(name, names.map({ n -> TypeParam(n, null, Pos(0, 0, "")) }), null, sigParams, ret, kind)
+    }
+
+    // The type of an expression, without reporting errors or keeping inferences (to rank overloads)
+    fn quietType(e: Expr): Type {
+        let saved = errors
+        errors = mutableListOf()
+        let m = markTrail()
+        let t = checkExpr(e)
+        errors = saved
+        undoTo(m)
+        return t
+    }
+
+    // Picks the Java overload that fits the arguments best (println(long) over println(int) for an Int), and checks the call
+    fn javaCall(candidates: List<JavaTarget>, varsOf: (JavaTarget) -> Map<String, Type>, call: CallNode, kind: JavaCallKind, what: String, owner: JavaClass): Type {
+        usesJava = true
+        if call.named.isNotEmpty() {
+            error("Java's {what} has no parameter names: pass the arguments in order", call.named[0].value.pos())
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        let n = call.args.size
+        let fitting = candidates.filter({ e -> if targetVarargs(e) { n >= targetParams(e).size - 1 } else { n == targetParams(e).size } })
+        if fitting.isEmpty() {
+            let counts = candidates.map({ e -> targetParams(e).size }).distinct().sorted().map({ k -> "{k}" }).joinToString(" or ")
+            error("{what} takes {counts} argument{if counts == "1" { "" } else { "s" }}, but got {n}", call.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        let argTypes = mutableListOf<Type?>()
+        for a in call.args {
+            argTypes.add(if isLambda(a) { null } else { quietType(a) })
+        }
+        let ranked = fitting.sortedBy({ e -> javaOverloadCost(e, call, argTypes) })
+        if ranked.size == 1 {
+            return runJavaCall(ranked[0], varsOf, call, kind, what, owner)
+        }
+        for e in ranked {
+            // Tries this overload without reporting its errors, and keeps its inferences if it has none
+            let saved = errors
+            errors = mutableListOf()
+            let mark = markTrail()
+            let result = runJavaCall(e, varsOf, call, kind, what, owner)
+            let ok = errors.isEmpty()
+            errors = saved
+            if ok {
+                return result
+            }
+            undoTo(mark)
+        }
+        // None fits: report the closest one's errors
+        return runJavaCall(ranked[0], varsOf, call, kind, what, owner)
+    }
+
+    fn runJavaCall(target: JavaTarget, varsOf: (JavaTarget) -> Map<String, Type>, call: CallNode, kind: JavaCallKind, what: String, owner: JavaClass): Type {
+        for arg in call.args {
+            samConversions.remove(arg.id())
+        }
+        let t = callSig(javaSig(target, varsOf(target), what, owner), null, call, false)
+        javaCalls[call.id] = JavaCall(target, kind, owner)
+        return t
+    }
+
+    // How well the arguments fit a Java method or constructor: lower is better
+    fn javaOverloadCost(e: JavaTarget, call: CallNode, argTypes: List<Type?>): Int {
+        let params = targetParams(e)
+        let varargs = targetVarargs(e)
+        var total = if varargs { 20 } else { 0 }
+        for i in 0..<params.size {
+            if varargs && i == params.size - 1 {
+                total += 3
+            } else if i < call.args.size && isLambda(call.args[i]) {
+                total += lambdaCost(params[i].raw, call.args[i])
+            } else {
+                total += javaCost(params[i].raw, if i < argTypes.size { argTypes[i] } else { null }, loader.java)
+            }
+        }
+        return total
+    }
+
+    // A lambda fits interfaces whose method takes as many parameters: { ... } a Runnable, { task -> ... } a Consumer
+    fn lambdaCost(paramClass: String, lam: Expr): Int {
+        let c = if isPrimitiveName(paramClass) || paramClass.endsWith("[]") { null } else { javaClass(paramClass) }
+        let sam = if c != null { javaSamMethod(c) } else { null }
+        if sam == null {
+            return 6
+        }
+        let arity = sam.params.size
+        let explicit = match lam {
+            Lambda(params, _, _, _) -> params?.size
+            _ -> null
+        }
+        if explicit != null {
+            return if explicit == arity { 0 } else { 6 }
+        }
+        return if arity == 0 { 0 } else if arity == 1 { 1 } else { 6 }
+    }
+
+    // For a Java interface with one abstract method (Runnable, Comparator<T>, ...): the interface and the function type it stands for
+    fn samFor(expected: Type): JavaSam? {
+        let t = norm(nonNull(expected))
+        let c = javaClassOf(t)
+        if c == null {
+            return null
+        }
+        let m = javaSamMethod(c)
+        if m == null {
+            return null
+        }
+        let vars = varsFor(t, m.declaring)
+        return JavaSam(c, FnType(m.params.map({ p -> javaType(p.type, vars) }), javaType(m.returns, vars)))
+    }
+
+    // `class MyPlugin : JavaPlugin()` or `class Handler : Listener`
+    fn javaSuper(info: ClassInfo, t: Type, ref: SuperRef) {
+        let c = javaClassOf(t)
+        if c == null {
+            return
+        }
+        usesJava = true
+        if c.isInterface {
+            if ref.args != null {
+                error("'{show(t)}' is an interface, so it has no constructor. Remove the ( )", ref.pos)
+            }
+            info.interfaces = info.interfaces + [t]
+        } else if info.decl.isInterface {
+            error("An interface can only extend other interfaces", ref.pos)
+        } else if ref.args == null {
+            error("Call the superclass's constructor: {show(t)}(...)", ref.pos)
+        } else if info.superclass != null {
+            error("A class can only extend one class", ref.pos)
+        } else if c.isFinal {
+            error("'{show(t)}' is final in Java, so it can't be extended", ref.pos)
+        } else {
+            info.superclass = t
+        }
+    }
+
+    fn javaSuperConstructor(info: ClassInfo, superclass: Type, ref: SuperRef) {
+        let c = javaClassOf(superclass)
+        if c == null {
+            return
+        }
+        let ctors = javaConstructors(c, true)
+        if ctors.isEmpty() {
+            error("'{show(superclass)}' has no constructor a subclass can call", ref.pos)
+            return
+        }
+        let call = CallNode(Variable(show(superclass), ref.pos, nextId()), ref.args ?? [], ref.pos, ref.named, [], [], nextId())
+        javaCall(ctors.map({ k -> JavaConstructorTarget(k) }), { _ -> varsFor(superclass, c.name) }, call, JavaSuper, show(superclass), c)
+        let made = javaCalls[call.id]
+        if made != null {
+            javaSuperCtors[info.decl.id] = made
+        }
+    }
+
+    // The Java methods a method could override: same name and number of parameters, in the Java classes and interfaces above
+    fn javaOverridable(info: ClassInfo, name: String, arity: Int): List<JavaOverridable> {
+        let result = mutableListOf<JavaOverridable>()
+        for js in javaSupers(info.type()) {
+            let c = javaClass(simpleName(js) ?? "")
+            if c != null {
+                for jm in javaMethodsNamed(c, name, false) {
+                    if jm.params.size == arity && !jm.isFinal {
+                        result.add(JavaOverridable(jm, js))
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    // Checks a method that overrides a Java method. Returns false if it overrides nothing in Java
+    fn javaOverride(info: ClassInfo, m: MethodInfo): Bool {
+        let decl = m.decl()
+        let candidates = javaOverridable(info, decl.name, decl.params.size)
+        if candidates.isEmpty() {
+            return false
+        }
+        let mine = sigOf(m.sym)
+        let matched = candidates.find({ cand ->
+            let own = varsFor(info.type(), cand.method.declaring)
+            let vars = if own.isEmpty() { varsFor(cand.through, cand.method.declaring) } else { own }
+            var same = true
+            for i in 0..<cand.method.params.size {
+                if same && !sameType(nonNull(mine.params[i].type), nonNull(javaType(cand.method.params[i].type, vars))) {
+                    same = false
+                }
+            }
+            same
+        })
+        if matched == null {
+            let jm = candidates[0].method
+            let shown = "(" + jm.params.map({ p -> show(javaType(p.type, mutableMapOf<String, Type>())) }).joinToString(", ") + ")"
+            error("'{decl.name}' must take the same parameters as in {javaShortName(jm.declaring)}: {shown}", decl.pos)
+            return true
+        }
+        let jm = matched.method
+        usesJava = true
+        javaOverrides[decl.id] = jm
+        if !decl.isOverride {
+            error("'{decl.name}' is already in {javaShortName(jm.declaring)}. Mark it 'override' to replace it", decl.pos)
+        }
+        let javaRet = javaType(jm.returns, varsFor(info.type(), jm.declaring))
+        if !assignable(mine.ret, javaRet) {
+            error("'{decl.name}' must return {show(javaRet)}, like in {javaShortName(jm.declaring)}", decl.pos)
+        }
+        return true
+    }
+
+    // A class must implement the abstract methods of the Java classes and interfaces it extends
+    fn checkJavaAbstract(info: ClassInfo) {
+        let supers = mutableListOf<JavaClass>()
+        for js in javaSupers(info.type()) {
+            let c = javaClass(simpleName(js) ?? "")
+            if c != null {
+                supers.add(c)
+            }
+        }
+        if supers.isEmpty() {
+            return
+        }
+        let implemented = mutableListOf<String>()
+        for m in info.methods.values {
+            let jm = javaOverrides[m.decl().id]
+            if jm != null {
+                addNew(implemented, javaMethodKey(jm))
+            }
+        }
+        // ...and what the Java superclass already implements
+        let javaSuperclass = supers.find({ c -> !c.isInterface })
+        if javaSuperclass != null {
+            for jm in javaPublicMethods(javaSuperclass) {
+                if !jm.isAbstract {
+                    addNew(implemented, javaMethodKey(jm))
+                }
+            }
+        }
+        let objectMethods = (javaClass("java.lang.Object")?.methods ?? []).filter({ jm -> jm.isPublic }).map({ jm -> javaMethodKey(jm) })
+        for c in supers {
+            for jm in javaPublicMethods(c) {
+                if !jm.isAbstract || jm.isStatic || implemented.contains(javaMethodKey(jm)) || objectMethods.contains(javaMethodKey(jm)) {
+                    continue
+                }
+                let params = jm.params.map({ p -> show(javaType(p.type, mutableMapOf<String, Type>())) }).joinToString(", ")
+                error("{info.name} must implement '{jm.name}({params})' from {javaShortName(jm.declaring)}", info.decl.pos)
+                let named = mutableListOf<String>()
+                for i in 0..<jm.params.size {
+                    named.add("{jm.params[i].name ?? "p{i + 1}"}: {show(javaType(jm.params[i].type, mutableMapOf<String, Type>()))}")
+                }
+                let list = missingMembers[info.decl.pos] ?? mutableListOf<String>()
+                list.add("override fn {jm.name}({named.joinToString(", ")}): {show(javaType(jm.returns, mutableMapOf<String, Type>()))} = panic(\"Not written yet\")")
+                missingMembers[info.decl.pos] = list
+                addNew(implemented, javaMethodKey(jm))
             }
         }
     }
 
+    // `DayOfWeek.MONDAY`: a constant of a Java enum
+    fn checkJavaEnumPattern(path: List<String>, args: List<Pattern>?, at: Pos, patternId: Int, c: JavaClass, subject: Type) {
+        let shown = path.joinToString(".")
+        if !c.enumConstants.contains(path[1]) {
+            error("{javaShortName(c.name)} has no constant '{path[1]}'{didYouMean(path[1], c.enumConstants)}", at)
+            return
+        }
+        if args != null {
+            error("'{shown}' has no fields to match", at)
+        }
+        usesJava = true
+        patternTargets[patternId] = JavaConstantTarget(c, path[1])
+        let s = norm(nonNull(subject))
+        if !(s is ErrorType) && !(s is VarType) && simpleName(s) != c.name {
+            error("'{shown}' is a {javaShortName(c.name)}, but the value being matched is a {show(subject)}", at)
+        }
+    }
+
+    // ---- Annotations ----
+
+    // [target] is where they are: "TYPE" (a class), "METHOD" (a method or function) or "FIELD" (a property)
+    fn checkAnnotations(declId: Int, annotations: List<Annotation>, target: String) {
+        if annotations.isEmpty() {
+            return
+        }
+        let resolved = mutableListOf<ResolvedAnnotation>()
+        for a in annotations {
+            let c = match scope.lookup(a.name) {
+                JavaClassSym(jc) -> jc
+                _ -> javaClass(a.name)
+            }
+            if c == null {
+                error("Unknown annotation '@{a.name}'. Import its Java class, like: jimport org.example.{a.name}", a.pos)
+                continue
+            }
+            usesJava = true
+            if !c.isAnnotation {
+                error("'{a.name}' isn't an annotation", a.pos)
+                continue
+            }
+            let allowed = c.targets
+            if allowed != null && !allowed.contains(target) {
+                let where = match target {
+                    "TYPE" -> "classes"
+                    "METHOD" -> "methods and functions"
+                    _ -> "properties"
+                }
+                error("@{a.name} can't be used on {where}", a.pos)
+                continue
+            }
+            let values = mutableListOf<AnnotationValue>()
+            for arg in a.args {
+                let element = c.elements.find({ e -> e.name == arg.name })
+                if element == null {
+                    error("@{a.name} has no element '{arg.name}'{didYouMean(arg.name, c.elements.map({ e -> e.name }))}", arg.value.pos())
+                    continue
+                }
+                let v = annotationValue(arg.value, element.type)
+                if v != null {
+                    values.add(AnnotationValue(arg.name, v))
+                }
+            }
+            for element in c.elements {
+                if !element.hasDefault && a.args.none({ x -> x.name == element.name }) {
+                    error("@{a.name} needs a value for '{element.name}'", a.pos)
+                }
+            }
+            resolved.add(ResolvedAnnotation(c, values))
+        }
+        annotationsOf[declId] = resolved
+    }
+
+    // A constant for an annotation element of Java type [type]: a literal, an enum constant, or a list of them for arrays
+    fn annotationValue(e: Expr, type: String): AnnValue? {
+        if type.endsWith("[]") {
+            let itemType = type.substring(0, type.length - 2)
+            let items = match e {
+                ListLit(listItems, _, _) -> listItems
+                _ -> [e]
+            }
+            let result = mutableListOf<AnnValue>()
+            for item in items {
+                let v = annotationValue(item, itemType)
+                if v == null {
+                    return null
+                }
+                result.add(v)
+            }
+            return AnnList(result)
+        }
+        var negative = false
+        var lit = e
+        match e {
+            Unary(op, operand, _, _) -> if op.type == MINUS {
+                negative = true
+                lit = operand
+            }
+            _ -> {}
+        }
+        let failure = "An annotation value must be a constant (a number, string, true/false, or a Java enum constant)"
+        match type {
+            "java.lang.String" -> match e {
+                StringLit(v, _, _) -> return AnnString(v)
+                _ -> {}
+            }
+            "boolean" -> match e {
+                BoolLit(v, _, _) -> return AnnBool(v)
+                _ -> {}
+            }
+            "char" -> match e {
+                CharLit(v, _, _) -> return AnnChar(v)
+                _ -> {}
+            }
+            "long" -> match lit {
+                IntLit(v, _, _) -> return AnnInt(if negative { -v } else { v })
+                _ -> {}
+            }
+            "int" -> match lit {
+                IntLit(v, _, _) -> return AnnInt(if negative { -v } else { v })
+                _ -> {}
+            }
+            "short" -> match lit {
+                IntLit(v, _, _) -> return AnnInt(if negative { -v } else { v })
+                _ -> {}
+            }
+            "byte" -> match lit {
+                IntLit(v, _, _) -> return AnnInt(if negative { -v } else { v })
+                _ -> {}
+            }
+            "double" -> match lit {
+                FloatLit(v, _, _) -> return AnnFloat(if negative { -v } else { v })
+                IntLit(v, _, _) -> return AnnFloat((if negative { -v } else { v }).toFloat())
+                _ -> {}
+            }
+            "float" -> match lit {
+                FloatLit(v, _, _) -> return AnnFloat(if negative { -v } else { v })
+                IntLit(v, _, _) -> return AnnFloat((if negative { -v } else { v }).toFloat())
+                _ -> {}
+            }
+            _ -> {
+                let ec = if isPrimitiveName(type) { null } else { javaClass(type) }
+                if ec == null || !ec.isEnum {
+                    error("Annotation values of type {javaShortName(type)} aren't supported yet", e.pos())
+                    return null
+                }
+                let name = match e {
+                    Get(Variable(objName, _, _), n, _, _, _) -> match scope.lookup(objName) {
+                        JavaClassSym(k) -> if k.name == ec.name { n } else { null }
+                        _ -> null
+                    }
+                    _ -> null
+                }
+                if name != null {
+                    if !ec.enumConstants.contains(name) {
+                        error("{javaShortName(ec.name)} has no constant '{name}'", e.pos())
+                        return null
+                    }
+                    return AnnEnum(ec.name, name)
+                }
+            }
+        }
+        error(failure, e.pos())
+        return null
+    }
+
+    // ---- Modules ----
+
+    // Checks an imported file (once) and brings the names asked for into the current scope
     fn importModule(path: List<String>, names: List<ImportName>?, at: Pos) {
         let module = match loader.load(path) {
             Ok(m) -> m
             Err(message) -> {
-                if path.first() == "java" || path.first() == "javax" {
-                    // The JDK's classes, imported with `import` instead of `jimport`
+                // Java classes, imported with `import` instead of `jimport`
+                let classes = if names != null { names.map({ n -> (path + [n.name]).joinToString(".") }) } else { [path.joinToString(".")] }
+                if classes.any({ c -> loader.java.find(c) != null }) {
                     let text = path.joinToString(".") + (if names != null { ".\{" + names.map({ n -> n.name }).joinToString(", ") + "\}" } else { "" })
                     let what = if names == null { "a Java class" } else { "a Java package" }
                     error("'{path.joinToString(".")}' is {what}: use jimport {text}", at)
-                    defineJavaNames(path, names, at, mutableMapOf<String, ImportName>())
+                    importJava(path, names, at, mutableMapOf<String, ImportName>())
                 } else {
                     errors.add(Problem("Import error", message, at))
                 }
@@ -1273,7 +2188,7 @@ class Checker(let loader: ModuleLoader) {
         match target {
             Get(obj, name, namePos, _, _) -> {
                 let objType = if obj is SuperExpr { ErrorType } else { checkExpr(obj) }
-                assignProperty(objType, name, op, value, namePos)
+                assignProperty(objType, name, op, value, namePos, assignId)
             }
             Variable(name, namePos, targetId) -> {
                 let resolved = resolve(name)
@@ -1285,7 +2200,7 @@ class Checker(let loader: ModuleLoader) {
                         if p != null {
                             exprTypes[targetId] = p
                         }
-                        assignProperty(thisType, name, op, value, namePos)
+                        assignProperty(thisType, name, op, value, namePos, assignId)
                         return
                     }
                     _ -> {}
@@ -1358,7 +2273,7 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
-    fn assignProperty(objType: Type, name: String, op: Token, value: Expr, at: Pos) {
+    fn assignProperty(objType: Type, name: String, op: Token, value: Expr, at: Pos, assignId: Int) {
         let o = norm(objType)
         if o is ErrorType {
             checkExpr(value)
@@ -1375,6 +2290,40 @@ class Checker(let loader: ModuleLoader) {
             return
         }
         let found = if o is SimpleType { findProperty(o, name) } else { null }
+        if found == null && o is SimpleType {
+            let f = javaFieldOf(o, name)
+            if f != null {
+                javaFields[assignId] = f
+                usesJava = true
+                if f.isFinal {
+                    error("'{name}' is final in Java, so it can't be changed", at)
+                }
+                let type = javaPropertyType(o, name) ?? ErrorType
+                let newType = assignedType(op, value, type)
+                if !assignable(newType, type) {
+                    error("'{name}' has type {show(type)}, so it can't hold {showValue(newType)}", value.pos())
+                }
+                return
+            }
+            let setter = javaSetterOf(o, name)
+            if setter != null {
+                let getter = javaGetterOf(o, name)
+                if op.type != EQ && getter == null {
+                    error("'{name}' can be set (with {setter.name}), but not read, so '{op.text}' can't be used on it", at)
+                    checkExpr(value)
+                    return
+                }
+                javaSetters[assignId] = JavaSetter(setter, getter)
+                usesJava = true
+                let type = javaParamType(setter.params[0], varsFor(o, setter.declaring), false)
+                let current = if getter != null { javaPropertyType(o, name) ?? type } else { type }
+                let newType = assignedType(op, value, current)
+                if !assignable(newType, type) {
+                    error("'{name}' takes {show(type)}, so it can't be set to {showValue(newType)}", value.pos())
+                }
+                return
+            }
+        }
         if found == null {
             error("{show(o)} has no property '{name}'", at)
             checkExpr(value)
@@ -1570,7 +2519,14 @@ class Checker(let loader: ModuleLoader) {
     // inference (lambda parameters, empty lists). [used] is false when the value is thrown away,
     // so `if`/`match` branches may have different types
     fn checkExpr(expr: Expr, expected: Type? = null, used: Bool = true): Type {
-        let t = checkExprInner(expr, expected, used)
+        var t = checkExprInner(expr, expected, used)
+        // A Java object result may be null where null is fine (let x: T? = map.get(k)), or isn't used at all
+        if !used || (expected != null && isNullable(expected)) {
+            let raw = javaCallReturns(javaCalls[expr.id()]) ?? javaGetters[expr.id()]?.rawReturns
+            if raw != null && !isPrimitiveName(raw) {
+                t = nullable(t)
+            }
+        }
         exprTypes[expr.id()] = t
         return t
     }
@@ -1727,6 +2683,10 @@ class Checker(let loader: ModuleLoader) {
 
     // The superclass and interfaces of a class type, with its type arguments filled in
     fn supertypesOf(t: Type): List<Type> {
+        let javaC = javaClassOf(t)
+        if javaC != null {
+            return javaSupertypes(javaC, t)
+        }
         let info = classInfoOf(t)
         if info == null {
             return []
@@ -1834,6 +2794,7 @@ class Checker(let loader: ModuleLoader) {
         }
         if classInfoOf(n) != null {
             return findProperty(n, name) != null || findMethod(n, name) != null ||
+                javaFieldOf(n, name) != null || javaMethods(n, name).isNotEmpty() || javaGetterOf(n, name) != null ||
                 extensionSigs(name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) })
         }
         if quietProperty(n, name) != null {
@@ -1890,6 +2851,10 @@ class Checker(let loader: ModuleLoader) {
             let t = norm(resolveType(ref.type))
             let tName = simpleName(t)
             if tName == null {
+                continue
+            }
+            if isJavaType(t) {
+                javaSuper(info, t, ref)
                 continue
             }
             let target = classOf(zynType(tName))
@@ -2005,7 +2970,9 @@ class Checker(let loader: ModuleLoader) {
         // The superclass's constructor
         let superRef = decl.supers.find({ r -> r.args != null })
         let superclass = info.superclass
-        if superRef != null && superclass != null {
+        if superRef != null && superclass != null && isJavaType(superclass) {
+            javaSuperConstructor(info, superclass, superRef)
+        } else if superRef != null && superclass != null {
             let superSym = scope.lookup(simpleName(superclass) ?? "")
             match superSym {
                 ConstructorSym(superSig, _, _, _) -> {
@@ -2045,11 +3012,11 @@ class Checker(let loader: ModuleLoader) {
             checkFunctionBody(m.sym)
         }
         checkOverrides(info)
-        checkAnnotations(decl.annotations)
+        checkAnnotations(decl.id, decl.annotations, "TYPE")
         for member in decl.members {
             match member {
-                FnDecl(f) -> checkAnnotations(f.annotations)
-                LetStmt(l) -> checkAnnotations(l.annotations)
+                FnDecl(f) -> checkAnnotations(f.id, f.annotations, "METHOD")
+                LetStmt(l) -> checkAnnotations(l.id, l.annotations, "FIELD")
                 _ -> {}
             }
         }
@@ -2068,6 +3035,9 @@ class Checker(let loader: ModuleLoader) {
             }
             let found = inherited
             if found == null {
+                if javaOverride(info, m) {
+                    continue
+                }
                 if decl.isOverride {
                     error("'{decl.name}' doesn't override anything. Remove 'override'", decl.pos)
                 }
@@ -2102,6 +3072,7 @@ class Checker(let loader: ModuleLoader) {
         if info.isInterface() {
             return
         }
+        checkJavaAbstract(info)
         for required in abstractMethods(self) {
             let m = required.method
             let impl = findMethod(self, m.decl().name)
@@ -2165,6 +3136,7 @@ class Checker(let loader: ModuleLoader) {
             MemberRef(thisType, _) -> {
                 implicitThis[varId] = thisType
                 define(at, memberPos(thisType, name), name)
+                recordJavaField(varId, thisType, name)
                 let p = memberProperty(thisType, name, at)
                 if p == null {
                     error("'{name}' is a method, so it needs parentheses: {name}()", at)
@@ -2201,6 +3173,10 @@ class Checker(let loader: ModuleLoader) {
         }
         ModuleSym(_, _) -> {
             error("'{name}' is a module. Use what's in it, like {name}.something", at)
+            ErrorType
+        }
+        JavaClassSym(_) -> {
+            error("'{name}' is a Java class. Create one with {name}(...), or use its static members like {name}.something", at)
             ErrorType
         }
         VarSym(v) -> {
@@ -2681,7 +3657,10 @@ class Checker(let loader: ModuleLoader) {
         }
         let args = simpleArgs(n)
         if classInfoOf(n) != null {
-            return findProperty(n, name)?.type
+            return findProperty(n, name)?.type ?? javaPropertyType(n, name)
+        }
+        if isJavaType(n) {
+            return javaPropertyType(n, name)
         }
         return match typeName {
             "String" -> match name {
@@ -2732,6 +3711,7 @@ class Checker(let loader: ModuleLoader) {
                 Variable(objName, _, _) -> match scope.lookup(objName) {
                     EnumTypeSym(_) -> true
                     ModuleSym(_, _) -> true
+                    JavaClassSym(_) -> true
                     _ -> false
                 }
                 _ -> false
@@ -2765,6 +3745,8 @@ class Checker(let loader: ModuleLoader) {
                         define(at, declPos(member), name)
                         return symbolType(member, name, at, -1)
                     }
+                    // Integer.MAX_VALUE, EventPriority.HIGH
+                    JavaClassSym(c) -> return javaStaticField(c, name, at, getId)
                     _ -> {}
                 }
             }
@@ -2774,11 +3756,13 @@ class Checker(let loader: ModuleLoader) {
         if o == null {
             return ErrorType
         }
+        recordJavaField(getId, o, name)
         define(at, memberPos(o, name), name)
         let result = property(o, name, at)
         if result == null {
             let isMethod = methods.containsKey(name) || (name == "copy" && isData(o)) ||
-                (o is SimpleType && findMethod(o, name) != null) || extensionSigs(name).isNotEmpty()
+                (o is SimpleType && findMethod(o, name) != null) || extensionSigs(name).isNotEmpty() ||
+                (o is SimpleType && javaMethods(o, name).isNotEmpty())
             if isMethod {
                 error("'{name}' is a method, so it needs parentheses: .{name}()", at)
             } else {
@@ -2905,6 +3889,8 @@ class Checker(let loader: ModuleLoader) {
             // geometry.distance(a, b): a function from a module
             Get(Variable(objName, _, _), name, namePos, _, _) -> {
                 match scope.lookup(objName) {
+                    // UUID.randomUUID()
+                    JavaClassSym(c) -> return javaStaticCall(c, name, namePos, call)
                     ModuleSym(moduleName, moduleScope) -> {
                         let member = moduleScope.symbols[name]
                         if member == null {
@@ -3044,6 +4030,7 @@ class Checker(let loader: ModuleLoader) {
             }
             // A variable holding a function: handled by the caller
             VarSym(_) -> return null
+            JavaClassSym(c) -> return javaConstructorCall(c, call)
         }
     }
 
@@ -3079,7 +4066,14 @@ class Checker(let loader: ModuleLoader) {
         // `shape.area()` calls the extension function even if some variant has a field named `area`
         let oName = simpleName(o)
         let enumWithExtension = oName != null && zynType(oName) is IsEnum && extensionSigs(name).isNotEmpty()
-        if !enumWithExtension {
+        // ex.shutdown() on a Java object with isShutdown() too: the call means the method, not the getter's value
+        let javaMethodToo = o is SimpleType && javaMethods(o, name).isNotEmpty()
+        var methodNotProperty = false
+        if javaMethodToo {
+            let quiet = quietProperty(o, name)
+            methodNotProperty = quiet != null && !(norm(quiet) is FnType)
+        }
+        if !enumWithExtension && !methodNotProperty {
             let p = property(o, name, namePos)
             if p != null {
                 let fnType = norm(p)
@@ -3096,11 +4090,15 @@ class Checker(let loader: ModuleLoader) {
         }
 
         let classMethod = if o is SimpleType { findMethod(o, name) } else { null }
+        let javaFound = if classMethod == null && o is SimpleType { javaMethods(o, name) } else { [] }
         var result = ErrorType
         if classMethod != null {
             methodTargets[call.id] = classMethod.method
             define(namePos, classMethod.method.decl().pos, name)
             result = callSig(methodSig(classMethod.method, classMethod.map), null, call, false)
+        } else if javaFound.isNotEmpty() {
+            let owner = javaMethodOwner(o, javaFound[0])
+            result = javaCall(javaFound.map({ m -> JavaMethodTarget(m) }), { e -> varsFor(o, targetDeclaring(e)) }, call, JavaInstance, "{show(o)}.{name}", owner)
         } else if name == "copy" && isData(o) {
             let info = dataOf(zynType(oName ?? "")) ?? panic("Not a data type")
             let map = zipMap(info.typeParams, simpleArgs(o))
@@ -3127,6 +4125,16 @@ class Checker(let loader: ModuleLoader) {
             error(if info == null { "'super' can only be used inside a class" } else { "{info?.name ?? ""} has no superclass" }, superPos)
             checkArgsLoosely(call)
             return ErrorType
+        }
+        if isJavaType(superclass) {
+            let ms = javaMethods(superclass, name).filter({ jm -> !jm.isAbstract })
+            if ms.isEmpty() {
+                error("{show(superclass)} has no method '{name}' with a body", namePos)
+                checkArgsLoosely(call)
+                return ErrorType
+            }
+            let owner = loader.java.find(simpleName(superclass) ?? "") ?? panic("A Java superclass that isn't there")
+            return javaCall(ms.map({ jm -> JavaMethodTarget(jm) }), { e -> varsFor(superclass, targetDeclaring(e)) }, call, JavaSuper, "super.{name}", owner)
         }
         let m = findMethod(superclass, name)
         if m == null {
@@ -3336,7 +4344,22 @@ class Checker(let loader: ModuleLoader) {
         for entry in ordered {
             let param = sig.params[entry.index]
             let expected = substitute(param.type, map)
+            // A lambda or function where Java wants an interface like Runnable or Comparator<T>
+            let sam = samFor(expected)
+            if sam != null && isLambda(entry.arg) {
+                let lambdaType = checkExpr(entry.arg, sam.fnType)
+                if assignable(lambdaType, sam.fnType) {
+                    samConversions[entry.arg.id()] = sam.c
+                } else {
+                    error("Argument '{param.name}' of '{sig.name}' must be a {show(sam.fnType)} (a {show(expected)}), but got {showValue(lambdaType)}", entry.arg.pos())
+                }
+                continue
+            }
             let t = checkExpr(entry.arg, expected)
+            if sam != null && norm(t) is FnType && assignable(t, sam.fnType) {
+                samConversions[entry.arg.id()] = sam.c
+                continue
+            }
             if !assignable(t, expected) {
                 if sig.kind == KindConstructor {
                     error("Field '{param.name}' of '{sig.name}' must be {show(expected)}, but got {showValue(t)}", entry.arg.pos())
@@ -3619,6 +4642,13 @@ class Checker(let loader: ModuleLoader) {
                     missing.add(v.name)
                 }
             }
+        } else if name != null && (javaClassOf(s)?.isEnum ?? false) {
+            let c = javaClassOf(s) ?? panic("Not a Java enum")
+            for k in c.enumConstants {
+                if !coverage.variants.contains(k) {
+                    missing.add(javaShortName(c.name) + "." + k)
+                }
+            }
         } else if name != null && zynType(name) is IsData {
             if !coverage.variants.contains(name) {
                 missing.add(name)
@@ -3769,6 +4799,7 @@ class Checker(let loader: ModuleLoader) {
         } else if path.size == 2 {
             let enumInfo = match scope.lookup(path[0]) {
                 EnumTypeSym(info) -> info
+                JavaClassSym(c) if c.isEnum -> return checkJavaEnumPattern(path, args, at, patternId, c, subject)
                 _ -> {
                     error("'{path[0]}' is not an enum", at)
                     return
