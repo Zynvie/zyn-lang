@@ -669,6 +669,16 @@ class SelfHostTest {
         val expectedTests = zyn("test", "--native", main.path)
         assertEquals(expectedTests.first, tests.first)
         assertEquals(expectedTests.second, tests.second)
+        for (name in listOf("adds", "doesn't")) {
+            val only = zyn("test", "--native", "--only", name, main.path)
+            assertEquals(only.first to only.second, runCompilerIn(dir, "test", "--only", name, "main.zyn").let { it.first to it.second })
+        }
+        assertEquals(Triple(1, "", "Error: main.zyn has no test named \"nope\". Its tests: \"adds\", \"doesn't\"\n"), runCompilerIn(dir, "test", "--only", "nope", "main.zyn"))
+        assertEquals(64, runCompilerIn(dir, "run", "--only", "adds", "main.zyn").first)
+
+        // zyn-compiler main.zyn is zyn-compiler run main.zyn
+        assertEquals(runCompilerIn(dir, "run", "main.zyn", "a"), runCompilerIn(dir, "main.zyn", "a"))
+        assertEquals(0, runCompilerIn(dir, "--help").first)
 
         // build: an executable next to the file, or where -o says (making the folder)
         assertEquals(Triple(0, "Built main\n", ""), runCompilerIn(dir, "build", "main.zyn"))
@@ -843,6 +853,12 @@ class SelfHostTest {
         assertEquals(expectedTests.first, tests.first)
         assertEquals(expectedTests.second, tests.second)
         assertTrue("2 passed, 1 failed (in 2 files)" in tests.second, tests.second)
+        for (name in listOf("shout", "works", "nope")) {
+            val expected = zyn("test", "--native", "--only", name)
+            val actual = runCompilerIn(dir, "test", "--only", name)
+            assertEquals(expected.first to expected.second, actual.first to actual.second, "--only $name")
+            if (name == "nope") assertEquals(expected.third, actual.third)
+        }
 
         // build: the main to build/<name>, another file to build/<file>
         assertEquals(Triple(0, "Built build/hello-app\n", ""), runCompilerIn(dir, "build"))
