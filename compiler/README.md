@@ -29,7 +29,7 @@ build/zyn-compiler check src/main.zyn
 build/zyn-compiler c src/main.zyn > main.c
 ```
 
-The C it prints is built with the runtime in `src/main/resources/native`, as `zyn build --native` does:
+The C it prints is built with the runtime in `runtime/`, as `zyn build --native` does:
 
 ```bash
 zig cc -O2 -std=gnu11 -w -o program main.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c -lm
@@ -57,7 +57,7 @@ zyn-compiler fmt                   # formats the project's sources and build.zyn
 ```
 
 The C runtime comes inside it (`src/gen/runtime.zyn`, which `SelfHostTest` writes from
-`src/main/resources/native`). Zig is found as `$ZYN_ZIG`, `zig` on the `PATH`, the one Zyn downloaded into
+`runtime/`). Zig is found as `$ZYN_ZIG`, `zig` on the `PATH`, the one Zyn downloaded into
 `~/.zyn/zig`, or `python3 -m ziglang`; unlike `zyn`, it doesn't download Zig itself. `run` keeps each program's
 build in `~/.zyn/run`, so running a program that hasn't changed starts it at once. The program is attached to the
 terminal, so it can read what's typed; on the other hand a runtime error shows where it happened, but not the line of

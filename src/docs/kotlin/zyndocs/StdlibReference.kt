@@ -69,7 +69,7 @@ object StdlibReference {
     fun html(md: Markdown): String {
         val entries = entries()
         val missing = entries.filter { it.description == null }.map { it.key }
-        if (missing.isNotEmpty()) throw DocsProblem("stdlib: these built-ins need a description in STDLIB_DOCS (src/main/kotlin/zyn/StdlibDocs.kt): ${missing.joinToString()}")
+        if (missing.isNotEmpty()) throw DocsProblem("stdlib: these built-ins need a description in lib/docs.json: ${missing.joinToString()}")
         val stale = zyn.STDLIB_DOCS.keys - entries.map { it.key }.toSet()
         if (stale.isNotEmpty()) throw DocsProblem("stdlib: descriptions of functions that don't exist (any more): ${stale.joinToString()}")
 

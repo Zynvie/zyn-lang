@@ -6,7 +6,8 @@ import java.io.FileOutputStream
 import java.io.PrintStream
 import kotlin.system.exitProcess
 
-const val ZYN_VERSION = "0.1.0"
+/** Zyn's version, from lib/version.txt. */
+val ZYN_VERSION: String = libText("version.txt").trim()
 private const val MAX_ERRORS = 10
 
 enum class Mode { RUN, TEST }
@@ -104,7 +105,7 @@ object Zyn {
     }
 }
 
-private const val USAGE = """Zyn $ZYN_VERSION
+private val USAGE = """Zyn $ZYN_VERSION
 
 Usage:
   zyn run <file.zyn> [args...]   Run a Zyn program; what comes after the file goes to the program

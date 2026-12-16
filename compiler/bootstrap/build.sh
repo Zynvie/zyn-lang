@@ -10,7 +10,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 compiler=$(dirname "$here")
-runtime="$compiler/../src/main/resources/native"
+runtime="$compiler/../runtime"
 out="$compiler/build"
 zyn_home=${ZYN_HOME:-$HOME/.zyn}
 
@@ -48,6 +48,13 @@ cp "$here/zyn-compiler.c" "$work/program.c"
 echo "Building the compiler from zyn-compiler.c ..."
 (cd "$work" && "$@" cc -O2 -std=gnu11 -w -o "$out/zyn-compiler" \
     program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c -lm)
+
+# compiler/src/check/builtins.zyn and gen/runtime.zyn hold lib/ and runtime/: they must be up to date
+if $update; then
+    (cd "$compiler/src" && "$out/zyn-compiler" run embed.zyn)
+else
+    (cd "$compiler/src" && "$out/zyn-compiler" run embed.zyn --check)
+fi
 
 echo "Checking that it compiles itself to the same C ..."
 (cd "$compiler/src" && "$out/zyn-compiler" c main.zyn > "$work/again.c")

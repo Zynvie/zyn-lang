@@ -1,0 +1,111 @@
+// Writes the files that put lib/ and runtime/ inside the compiler, which has no files of its own when it runs:
+//
+//     check/builtins.zyn   the built-ins' signatures, the prelude, their docs and Zyn's version (from lib/)
+//     gen/runtime.zyn      the C runtime that native programs are built with (from runtime/)
+//
+// Run it in compiler/src: `zyn-compiler run embed.zyn` writes the files that changed, and `--check` only says
+// which did (with exit code 1). compiler/bootstrap/build.sh runs it.
+
+import json.{Json, parseJson, get, text, items}
+
+// The repository's folder, from compiler/src
+let ROOT = "../.."
+
+// The C runtime's files, in the order they're compiled
+let RUNTIME_NAMES = ["zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c", "zyn_gc.c", "zyn_system.c"]
+
+fn main(args: List<String>) {
+    let check = args.contains("--check")
+    var outdated = 0
+    for file in [GeneratedFile("check/builtins.zyn", builtinSources()), GeneratedFile("gen/runtime.zyn", runtimeSources())] {
+        let now = match readFile(file.path) {
+            Ok(text) -> text
+            Err(_) -> ""
+        }
+        if now != file.text {
+            outdated += 1
+            if check {
+                eprintln("compiler/src/{file.path} is out of date: run `zyn-compiler run embed.zyn` in compiler/src")
+            } else {
+                writeFile(file.path, file.text).unwrap()
+                println("Wrote compiler/src/{file.path}")
+            }
+        }
+    }
+    if check && outdated > 0 {
+        exit(1)
+    }
+}
+
+data GeneratedFile(path: String, text: String)
+
+fn lib(name: String): String = readFile("{ROOT}/lib/{name}").unwrap()
+
+// check/builtins.zyn
+fn builtinSources(): String {
+    let docs = parseJson(lib("docs.json")).unwrap()
+    let functions = mutableListOf<DocEntry>()
+    match docs.get("functions") {
+        JsonObject(fields) -> {
+            for name in fields.keys {
+                functions.add(DocEntry(name, fields[name]?.text() ?? ""))
+            }
+        }
+        _ -> {}
+    }
+    let properties = mutableListOf<DocEntry>()
+    let seen = mutableMapOf<String, Bool>()
+    for p in (docs.get("properties")?.items() ?? []) {
+        let name = p.get("name")?.text() ?? ""
+        if !seen.containsKey(name) {
+            seen[name] = true
+            properties.add(DocEntry(name, p.get("doc")?.text() ?? ""))
+        }
+    }
+    return "// The built-in signatures, the prelude, their docs and Zyn's version, from lib/.\n" +
+        "// compiler/src/embed.zyn writes this file: change lib/ instead.\n\n" +
+        "let PRELUDE_FILE = \"<prelude>\"\n\n" +
+        "let ZYN_VERSION = \"{lib("version.txt").trim()}\"\n\n" +
+        textValue("STDLIB_SIGNATURES", lib("signatures.txt")) + "\n" +
+        textValue("PRELUDE", lib("prelude.zyn")) + "\n" +
+        "// What each built-in function does (\"println\", \"String.trim\"), for hovers in editors\n" +
+        docsMap("STDLIB_DOCS", functions) + "\n" +
+        "// What each built-in property does (\"String.length\")\n" +
+        docsMap("STDLIB_PROPERTY_DOCS", properties)
+}
+
+data DocEntry(name: String, doc: String)
+
+// gen/runtime.zyn
+fn runtimeSources(): String {
+    let files = RUNTIME_NAMES.map({ name ->
+        let text = readFile("{ROOT}/runtime/{name}").unwrap()
+        "    RuntimeFile(\"{name}\", " + zynText(text, "    ") + ")"
+    })
+    return "// Zyn's C runtime, from runtime/: native builds compile it with the program's C.\n" +
+        "// compiler/src/embed.zyn writes this file: change runtime/ instead.\n\n" +
+        "data RuntimeFile(name: String, text: String)\n\n" +
+        "let RUNTIME_FILES = [\n" + files.joinToString(",\n") + "\n]\n"
+}
+
+// A map of strings as a Zyn map literal
+fn docsMap(name: String, entries: List<DocEntry>): String {
+    let out = StringBuilder()
+    out.append("let {name} = [\n")
+    for e in entries {
+        out.append("    \"{zynEscape(e.name)}\": \"{zynEscape(e.doc).replace("\n", "\\n")}\",\n")
+    }
+    out.append("]\n")
+    return out.toString()
+}
+
+// A line of text as the inside of a Zyn string literal
+fn zynEscape(line: String): String = line.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{")
+    .replace("\}", "\\\}").replace("\t", "\\t").replace("\r", "\\r")
+
+// [text] as a Zyn expression: a list of its lines, joined
+fn zynText(text: String, indent: String): String =
+    "[\n" + text.split("\n").map({ line -> "{indent}    \"" + zynEscape(line) + "\"" }).joinToString(",\n") +
+        "\n{indent}].joinToString(\"\\n\")"
+
+fn textValue(name: String, text: String): String = "let {name} = " + zynText(text, "") + "\n"

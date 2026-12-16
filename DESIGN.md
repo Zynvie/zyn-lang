@@ -121,7 +121,7 @@
 ### Errors (M8)
 
 46. `Result<T, E>` with `Ok(value)` and `Err(error)` is written in Zyn itself, in the *prelude*: Zyn code
-    every program can use (`src/main/kotlin/zyn/Prelude.kt`). A program may define its own `Result`.
+    every program can use (`lib/prelude.zyn`). A program may define its own `Result`.
 47. `try r` gives the value of an `Ok`. For an `Err`, it returns that `Err` from the current function at once.
     It only works in a `fn` with a declared `Result` return type whose error type fits; not in lambdas or
     at the top level.
@@ -337,7 +337,7 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   builds as published on PyPI (the `ziglang` package), one zip per system, unpacked directly (no Python needed).
   Zyn pins the version and each file's SHA-256, so it only runs the exact files it was built with.
   `ZYN_NO_ZIG_DOWNLOAD=1` turns this off. Systems: Linux and macOS (x86-64 and ARM), Windows x86-64.
-- The runtime is C (`src/main/resources/native/`): strings, printing, Zyn's Int rules, errors with line numbers,
+- The runtime is C (`runtime/`): strings, printing, Zyn's Int rules, errors with line numbers,
   Java-identical number formatting, collections, and the standard library (`zyn_std.c`, mirroring `Std.java`).
   Tests check that both runtimes have every built-in, with matching types.
 - Programs run on a thread with a 512 MB stack, and count nested calls, so deep recursion works and endless

@@ -147,18 +147,17 @@ Run Zyn's own tests with `./gradlew test`. They run every test program on all th
 | `src/main/kotlin/zyn/Ast.kt` | The syntax tree node types |
 | `src/main/kotlin/zyn/Checker.kt` | The type checker: finds type errors before the program runs |
 | `src/main/kotlin/zyn/Types.kt` | Types, and how one type fits another |
-| `src/main/kotlin/zyn/StdlibTypes.kt` | The types of the built-in functions |
+| `lib/` | The built-in functions' types (`signatures.txt`), the prelude (`prelude.zyn`, Zyn code every program can use, like `Result`), their docs (`docs.json`) and Zyn's version |
 | `src/main/kotlin/zyn/Interpreter.kt` | Runs the syntax tree |
 | `src/main/kotlin/zyn/Values.kt` | How Zyn values (lists, maps, null, ...) are stored |
 | `src/main/kotlin/zyn/Stdlib.kt` | Built-in functions like `map`, `filter` and `sqrt` |
-| `src/main/kotlin/zyn/Prelude.kt` | Zyn code every program can use, like `Result` (written in Zyn) |
 | `src/main/kotlin/zyn/Modules.kt` | Finds and loads imported files |
 | `src/main/kotlin/zyn/Compiler.kt` | Compiles Zyn to JVM bytecode |
 | `src/main/kotlin/zyn/Build.kt` | Builds jars, and runs compiled code for tests |
 | `src/main/java/zyn/runtime/` | The runtime JVM programs use (plain Java) |
 | `src/main/kotlin/zyn/NativeCompiler.kt` | Compiles Zyn to C, for native executables |
 | `src/main/kotlin/zyn/NativeBuild.kt` | Runs Zig to turn the C code into an executable |
-| `src/main/resources/native/` | The runtime native programs use (C) |
+| `runtime/` | The runtime native programs use (C) |
 | `src/main/kotlin/zyn/Main.kt` | The `zyn` command-line tool, and the test runner |
 | `src/main/kotlin/zyn/Project.kt` | Projects: reading `build.zyn` |
 | `src/main/kotlin/zyn/Dependencies.kt`, `Maven.kt` | A project's libraries: Maven resolution, `zyn.lock` |
