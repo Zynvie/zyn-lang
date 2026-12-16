@@ -901,8 +901,12 @@ class SelfHostTest {
                 out += lspMessage(++id, "textDocument/signatureHelp", mapOf("textDocument" to doc, "position" to mapOf("line" to t.pos.line - 1, "character" to t.pos.col)))
             }
         }
-        for (position in positions) {
-            for (r in requests) out += lspMessage(++id, r, mapOf("textDocument" to doc, "position" to position, "context" to mapOf("includeDeclaration" to true)))
+        // New names for renames: a good one, one a file is likely to declare already, and one that isn't a name
+        val newNames = listOf("renamed", "main", "9lives", "while")
+        for ((i, position) in positions.withIndex()) {
+            for (r in requests) {
+                out += lspMessage(++id, r, mapOf("textDocument" to doc, "position" to position, "context" to mapOf("includeDeclaration" to true), "newName" to newNames[i % newNames.size]))
+            }
         }
         for (item in items) {
             out += lspMessage(++id, "callHierarchy/incomingCalls", mapOf("item" to item))
@@ -985,13 +989,19 @@ class SelfHostTest {
 
     /**
      * The responses to call hierarchy requests with their lists sorted: which calls are found first depends on
-     * the order of an identity map in the Kotlin server.
+     * the order of an identity map in the Kotlin server. Also the edits of renames, which editors apply by range.
      */
     private fun unordered(responses: List<String>, messages: List<String>): List<String> {
-        val calls = messages.map { Json.parse(it) as Map<*, *> }.filter { (it["method"] as String).startsWith("callHierarchy/") }.map { it["id"] }.toSet()
+        val requests = messages.map { Json.parse(it) as Map<*, *> }
+        val calls = requests.filter { (it["method"] as String).startsWith("callHierarchy/") }.map { it["id"] }.toSet()
+        val renames = requests.filter { it["method"] == "textDocument/rename" }.map { it["id"] }.toSet()
         fun sortedJson(list: List<*>) = list.sortedBy { Json.write(it) }
         return responses.map { r ->
             val m = (try { Json.parse(r) } catch (e: Exception) { null }) as? Map<*, *> ?: return@map r
+            val changes = (m["result"] as? Map<*, *>)?.get("changes") as? Map<*, *>
+            if (m["id"] in renames && changes != null) {
+                return@map Json.write(m + ("result" to mapOf("changes" to changes.mapValues { (_, edits) -> sortedJson(edits as List<*>) })))
+            }
             val result = m["result"] as? List<*>
             if (m["id"] !in calls || result == null) return@map r
             val items = result.map { item ->
@@ -1004,7 +1014,8 @@ class SelfHostTest {
 
     @Test
     fun `the language server's other features answer as zyn lsp's do`() {
-        compareLsp(testPrograms + unfinished.filterIndexed { i, _ -> i % 3 == 0 }, listOf("textDocument/prepareCallHierarchy"), fileRequests = true)
+        compareLsp(testPrograms + unfinished.filterIndexed { i, _ -> i % 3 == 0 }, listOf("textDocument/prepareCallHierarchy",
+            "textDocument/prepareRename", "textDocument/rename", "textDocument/typeDefinition", "textDocument/implementation"), fileRequests = true)
     }
 
     @Test
