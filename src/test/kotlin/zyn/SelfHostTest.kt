@@ -665,13 +665,13 @@ class SelfHostTest {
         assertTrue("Runtime error: Index 5 is out of bounds" in crash.third && "--> main.zyn:7" in crash.third, crash.third)
 
         // test: the same report as zyn test --native (compiled programs know the line of a failure, not the column)
-        val tests = runCompilerIn(dir, "test", "main.zyn")
+        val tests = runCompilerIn(dir, "test", "--native", "main.zyn")
         val expectedTests = zyn("test", "--native", main.path)
         assertEquals(expectedTests.first, tests.first)
         assertEquals(expectedTests.second, tests.second)
         for (name in listOf("adds", "doesn't")) {
             val only = zyn("test", "--native", "--only", name, main.path)
-            assertEquals(only.first to only.second, runCompilerIn(dir, "test", "--only", name, "main.zyn").let { it.first to it.second })
+            assertEquals(only.first to only.second, runCompilerIn(dir, "test", "--native", "--only", name, "main.zyn").let { it.first to it.second })
         }
         assertEquals(Triple(1, "", "Error: main.zyn has no test named \"nope\". Its tests: \"adds\", \"doesn't\"\n"), runCompilerIn(dir, "test", "--only", "nope", "main.zyn"))
         assertEquals(64, runCompilerIn(dir, "run", "--only", "adds", "main.zyn").first)
@@ -697,6 +697,34 @@ class SelfHostTest {
         assertEquals(66, runCompilerIn(dir, "run", "nope.zyn").first)
         assertEquals(64, runCompilerIn(dir, "build").first)
         assertEquals(64, runCompilerIn(dir, "frobnicate", "main.zyn").first)
+    }
+
+    @Test
+    fun `zyn-compiler's interpreter runs and tests programs as zyn's does`() {
+        assumeTrue(hasZig(), "Zig is not installed")
+        // Programs that use Java run on the JVM; what eprintln prints goes past captureCli
+        val cases = (testPrograms + corpus.filter { it.first.startsWith("docs/") || it.first.startsWith("examples/") })
+            .filter { "java." !in it.second && "javax." !in it.second && "org.bukkit" !in it.second }
+        val dir = File(work, "interpret").also { it.mkdirs() }
+        val failures = mutableListOf<String>()
+        for ((name, source) in cases) {
+            val file = File(dir, name.replace('/', '-')).also { it.writeText(source) }
+            for (command in if ("test \"" in source) listOf("run", "test") else listOf("run")) {
+                val want = captureCli { runCli(listOf(command, file.path)) }
+                val got = runCompilerIn(dir, command, file.name)
+                val sameErrors = "eprint" in source || want.third == got.third
+                if (want.first != got.first || want.second != got.second || !sameErrors) {
+                    val (wantLines, gotLines) = (want.second + want.third).lines() to (got.second + got.third).lines()
+                    val at = wantLines.indices.firstOrNull { wantLines[it] != gotLines.getOrNull(it) } ?: wantLines.size
+                    failures += "$name ($command; exit ${want.first} expected, ${got.first} got), first difference at line ${at + 1}:\n" +
+                        "  expected: ${wantLines.getOrNull(at)}\n  got:      ${gotLines.getOrNull(at)}"
+                }
+            }
+        }
+        if (failures.isNotEmpty()) {
+            File(root, "build/interpret-failures.txt").writeText(failures.joinToString("\n\n"))
+            fail("${failures.size} of ${cases.size} programs differ:\n\n" + failures.take(15).joinToString("\n\n"))
+        }
     }
 
     /** A project as `zyn-compiler project` shows it. */
@@ -848,14 +876,14 @@ class SelfHostTest {
         assertEquals(Triple(0, "HI! []\n", ""), runCompilerIn(File(src, "util"), "run", "../main.zyn"))
 
         // test: every source file with tests, and the totals, as zyn test --native shows them
-        val tests = runCompilerIn(dir, "test")
+        val tests = runCompilerIn(dir, "test", "--native")
         val expectedTests = zyn("test", "--native")
         assertEquals(expectedTests.first, tests.first)
         assertEquals(expectedTests.second, tests.second)
         assertTrue("2 passed, 1 failed (in 2 files)" in tests.second, tests.second)
         for (name in listOf("shout", "works", "nope")) {
             val expected = zyn("test", "--native", "--only", name)
-            val actual = runCompilerIn(dir, "test", "--only", name)
+            val actual = runCompilerIn(dir, "test", "--native", "--only", name)
             assertEquals(expected.first to expected.second, actual.first to actual.second, "--only $name")
             if (name == "nope") assertEquals(expected.third, actual.third)
         }
