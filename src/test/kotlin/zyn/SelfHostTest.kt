@@ -570,6 +570,181 @@ class SelfHostTest {
         assertEquals(64, runCompilerIn(dir, "frobnicate", "main.zyn").first)
     }
 
+    /** A project as `zyn-compiler project` shows it. */
+    private fun describe(p: Project): String = buildString {
+        append("name: ${p.name}\nversion: ${p.version}\nmain: ${p.main}\ngroup: ${p.group}\n")
+        for (r in p.repositories) append("repository: ${r.name} ${r.url}\n")
+        for (d in p.dependencies) append("${d.kind.word}: " + (d.coordinates?.toString() ?: "files(${d.files!!.joinToString()})") + "\n")
+    }
+
+    @Test
+    fun `zyn-compiler reads build files as zyn does`() {
+        assumeTrue(hasZig(), "Zig is not installed")
+        val cases = listOf(
+            "",
+            """
+            project {
+                name = "tool"
+                version = "2.4.0"
+            }
+            let gsonVersion = "2.11.0"
+            repositories {
+                maven("https://repo.example.com/maven2")
+            }
+            dependencies {
+                implementation("com.google.code.gson:gson:{gsonVersion}")
+                compileOnly("org.example:api:1.0:sources")
+                testImplementation(files("libs/a.jar", "libs/b/*"))
+            }
+            """,
+            """
+            // Comments, joined strings, and every repository but mavenLocal (which depends on the home folder)
+            let base = "dev"
+            let lists = [1, 2, "x", true]
+            project {
+                name = "my-app.2"
+                main = "app/" + "start.zyn"
+                group = base + ".emir"
+            }
+            repositories {
+                mavenCentral()
+                maven("file:/tmp/repo/")
+                maven("http://example.com/m2/")
+            }
+            dependencies {
+                implementation("org.a:b:{base}-1")
+                implementation(files("x.jar"))
+            }
+            """,
+            "project {\n  nmae = \"x\"\n}",
+            "dependecies {\n}",
+            "dependencies {\n  implemntation(\"a:b:1\")\n}",
+            "dependencies {\n  implementation(\"gson\")\n}",
+            "var v = \"1\"",
+            "let v = 1\nlet v = 2",
+            "println(\"hi\")",
+            "repositories {\n  maven(\"repo.example.com\")\n}",
+            "repositories {\n  maven(3)\n}",
+            "repositories {\n  mavenCentral(1)\n}",
+            "repositories {\n  gradle()\n}",
+            "repositories {\n  \"x\"\n}",
+            "project {\n  name = 3\n}",
+            "project {\n  name = \"a b\"\n}",
+            "project {\n  main = \"main.kt\"\n}",
+            "project {\n  group = \"dev.my-name\"\n}",
+            "project {\n  group = \"dev.class\"\n}",
+            "project {\n  name = \"a\"\n}\nproject {\n}",
+            "project {\n  version = \"1\"\n  version = \"2\"\n}",
+            "project {\n  version = \"1\"\n  oops = \"x\"\n}",
+            "project {\n  println(1)\n}",
+            "project(1)",
+            "project { x -> }",
+            "dependencies {\n  implementation(\"a:b:{nope}\")\n}",
+            "dependencies {\n  implementation()\n}",
+            "dependencies {\n  implementation(files())\n}",
+            "dependencies {\n  implementation(files(1))\n}",
+            "dependencies {\n  implementation(3)\n}",
+            "dependencies {\n  implementation(name = \"a:b:1\")\n}",
+            "let a = true + 1",
+            "let a = 1 - 2",
+            "let a = foo()",
+            "fn f() {}",
+            "project {",
+            "let s = \"never closed",
+            "let x = \$",
+        )
+        val failures = mutableListOf<String>()
+        for ((i, case) in cases.withIndex()) {
+            val text = case.trimIndent()
+            val dir = File(work, "build-files/case$i").also { it.mkdirs() }
+            File(dir, "build.zyn").writeText(text)
+            val expected = try {
+                Triple(0, describe(Project.read(dir, text)), "")
+            } catch (e: ZynError) {
+                Triple(65, "", formatError(e, mapOf("build.zyn" to text), "build.zyn") + "\n")
+            }
+            val actual = runCompilerIn(dir, "project")
+            if (expected != actual) failures += "case $i:\n$text\n  expected: $expected\n  got:      $actual"
+        }
+        if (failures.isNotEmpty()) fail("${failures.size} of ${cases.size} build files differ:\n\n" + failures.joinToString("\n\n"))
+    }
+
+    @Test
+    fun `zyn-compiler runs, tests and builds projects as zyn does`() {
+        assumeTrue(hasZig(), "Zig is not installed")
+        val dir = File(work, "cli-project").also { it.deleteRecursively(); it.mkdirs() }
+        File(dir, "build.zyn").writeText("project {\n    name = \"hello-app\"\n}\n")
+        File(dir, "src/util").mkdirs()
+        File(dir, "src/main.zyn").writeText(
+            """
+            import util.text.{shout}
+
+            fn main(args: List<String>) {
+                println(shout("hi") + " {args}")
+            }
+
+            test "shout" {
+                assertEq(shout("a"), "A!")
+            }
+            """.trimIndent() + "\n"
+        )
+        File(dir, "src/util/text.zyn").writeText(
+            """
+            fn shout(s: String): String = s.uppercase() + "!"
+
+            test "fails" {
+                assertEq(shout("a"), "B!")
+            }
+
+            test "works" {
+                assertEq(shout(""), "!")
+            }
+            """.trimIndent() + "\n"
+        )
+        File(dir, "src/util/none.zyn").writeText("fn nothing() {}\n")
+        val src = File(dir, "src")
+        val saved = currentDir
+        fun zyn(vararg args: String) = try {
+            currentDir = dir
+            captureCli { runCli(args.toList()) }
+        } finally {
+            currentDir = saved
+        }
+
+        // run: the project's main, with the arguments after it (or after --)
+        assertEquals(Triple(0, "HI! [x, --y]\n", ""), runCompilerIn(dir, "run", "x", "--y"))
+        assertEquals(Triple(0, "HI! [--y]\n", ""), runCompilerIn(dir, "run", "--", "--y"))
+        assertEquals(zyn("run", "x").second, runCompilerIn(dir, "run", "x").second)
+        // A file of the project, from a folder inside it, imports from the project's sources
+        assertEquals(Triple(0, "HI! []\n", ""), runCompilerIn(File(src, "util"), "run", "../main.zyn"))
+
+        // test: every source file with tests, and the totals, as zyn test --native shows them
+        val tests = runCompilerIn(dir, "test")
+        val expectedTests = zyn("test", "--native")
+        assertEquals(expectedTests.first, tests.first)
+        assertEquals(expectedTests.second, tests.second)
+        assertTrue("2 passed, 1 failed (in 2 files)" in tests.second, tests.second)
+
+        // build: the main to build/<name>, another file to build/<file>
+        assertEquals(Triple(0, "Built build/hello-app\n", ""), runCompilerIn(dir, "build"))
+        assertEquals(Triple(0, "Built ${File(dir, "build/text").path}\n", ""), runCompilerIn(src, "build", "util/text.zyn"))
+        val process = ProcessBuilder(File(dir, "build/hello-app").path, "z").start()
+        assertEquals("HI! [z]\n", process.inputStream.bufferedReader().readText())
+        assertEquals(0, process.waitFor())
+
+        // Mistakes: in build.zyn (shown from the current folder), a missing main, no project at all
+        File(dir, "build.zyn").writeText("project {\n    nmae = \"x\"\n}\n")
+        val bad = runCompilerIn(src, "run")
+        assertEquals(65, bad.first)
+        assertEquals(zyn("run").third.replace("--> build.zyn:", "--> ${File(dir, "build.zyn").path}:"), bad.third)
+        File(dir, "build.zyn").writeText("project {\n    main = \"src/app.zyn\"\n}\n")
+        assertEquals(Triple(66, "", "Error: file not found: src/app.zyn (the project's main, set in build.zyn)\n"), runCompilerIn(dir, "run"))
+        File(dir, "build.zyn").delete()
+        val none = runCompilerIn(dir, "test")
+        assertEquals(64, none.first)
+        assertTrue("there's no build.zyn here" in none.third, none.third)
+    }
+
     /** Writes [file] again if it doesn't hold [expected], and fails so that the new one gets committed. */
     private fun upToDate(file: File, expected: String) {
         if (!file.isFile || file.readText() != expected) {

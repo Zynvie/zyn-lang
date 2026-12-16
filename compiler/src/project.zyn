@@ -1,0 +1,425 @@
+// A Zyn project: a folder with a build.zyn, which names the project, its entry point and the libraries it uses.
+// This reads build.zyn exactly as the Kotlin compiler's Project.kt does, with the same mistakes found; the
+// libraries are for the JVM, so native builds only check them.
+//
+//     project {
+//         name = "hello"
+//         version = "1.0.0"
+//     }
+
+import syntax.token.{Pos, TokenType}
+import syntax.ast.{Stmt, Expr, CallNode, TemplatePart, pos}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import check.suggest.{didYouMean}
+import report.{stop}
+import paths.{absolutePath, parentOf, nameOf, relativeTo}
+
+let BUILD_FILE = "build.zyn"
+
+data Repository(name: String, url: String)
+
+// `group:artifact:version`, or `group:artifact:version:classifier`
+data Coordinates(group: String, artifact: String, version: String, classifier: String?)
+
+// A library: Maven coordinates, or local jars and folders ([files]). [kind] is implementation, compileOnly or
+// testImplementation
+data Dependency(kind: String, coordinates: Coordinates?, files: List<String>?, pos: Pos)
+
+// [dir] is absolute; [main] is from it
+data Project(dir: String, name: String, version: String, main: String, repositories: List<Repository>, dependencies: List<Dependency>, group: String)
+
+fn Coordinates.text(): String = "{group}:{artifact}:{version}" + if classifier != null { ":{classifier}" } else { "" }
+
+fn Project.buildFile(): String = "{dir}/{BUILD_FILE}"
+
+fn Project.mainFile(): String = "{dir}/{main}"
+
+// Where imports start: the folder of the main file (`src`), so `import util.text` is src/util/text.zyn
+fn Project.sourceDir(): String = parentOf(mainFile()) ?? dir
+
+fn Project.outputDir(): String = "{dir}/build"
+
+// The folder imports of [file] start from: the source folder, if the file is in it
+fn Project.importRoot(file: String): String =
+    if relativeTo(file, sourceDir()) != null { sourceDir() } else { parentOf(absolutePath(file)) ?? "/" }
+
+// Every .zyn file of the project's sources, sorted
+fn Project.sourceFiles(): List<String> {
+    let out = mutableListOf<String>()
+    addFilesIn(sourceDir(), out)
+    return out.sortedBy({ f -> f })
+}
+
+fn addFilesIn(dir: String, out: MutableList<String>) {
+    for name in listFiles(dir).getOrElse([]) {
+        let path = "{dir}/{name}"
+        if isDirectory(path) {
+            addFilesIn(path, out)
+        } else if name.endsWith(".zyn") {
+            out.add(path)
+        }
+    }
+}
+
+// The folder of the project [start] (a file or folder) is in: the nearest one at or above it with a build.zyn
+fn findProjectDir(start: String): String? {
+    let first = absolutePath(start)
+    var dir = if isDirectory(first) { first } else { parentOf(first) ?? "/" }
+    var searching = true
+    while searching {
+        if fileExists("{dir}/{BUILD_FILE}") && !isDirectory("{dir}/{BUILD_FILE}") {
+            return dir
+        }
+        let parent = parentOf(dir)
+        if parent == null || parent == dir {
+            searching = false
+        } else {
+            dir = parent
+        }
+    }
+    return null
+}
+
+// A value in build.zyn
+enum BuildValue {
+    Text(text: String)
+    Number(value: Int)
+    Truth(value: Bool)
+    Items(items: List<BuildValue>)
+    // files("libs/a.jar", ...), only as an argument
+    Paths(paths: List<String>)
+}
+
+// The value as Kotlin's toString shows it, for "{value}" and +
+fn BuildValue.show(): String = match this {
+    Text(t) -> t
+    Number(n) -> "{n}"
+    Truth(b) -> "{b}"
+    Items(items) -> "[" + items.map({ v -> v.show() }).joinToString(", ") + "]"
+    Paths(paths) -> "Files({paths})"
+}
+
+let BLOCKS = ["project", "repositories", "dependencies"]
+let PROJECT_PROPERTIES = ["name", "version", "main", "group"]
+let REPOSITORY_FUNCTIONS = ["mavenCentral", "mavenLocal", "maven"]
+let DEPENDENCY_KINDS = ["implementation", "compileOnly", "testImplementation"]
+let MAVEN_CENTRAL = Repository("mavenCentral", "https://repo1.maven.org/maven2/")
+let DEFAULT_GROUP = "zynproject"
+
+// Words Java doesn't allow as parts of a package name
+let JAVA_KEYWORDS = [
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "default",
+    "do", "double", "else", "enum", "extends", "final", "finally", "float", "for", "goto", "if", "implements", "import",
+    "instanceof", "int", "interface", "long", "native", "new", "package", "private", "protected", "public", "return",
+    "short", "static", "strictfp", "super", "switch", "synchronized", "this", "throw", "throws", "transient", "try",
+    "void", "volatile", "while", "true", "false", "null", "_"
+]
+
+fn buildError(message: String, pos: Pos): Nothing = stop("Build file error", message, pos)
+
+// Reads the build file [text] of the project in [dir]. Mistakes stop it (see report.catchingErrors), with
+// positions in build.zyn
+fn readProject(dir: String, text: String): Project = BuildFileReader(dir).read(text)
+
+// Reads a build.zyn, like a tiny interpreter that only knows the build file's blocks
+class BuildFileReader(let dir: String) {
+    let values = mutableMapOf<String, BuildValue>()
+    let properties = mutableMapOf<String, String>()
+    let propertyPositions = mutableMapOf<String, Pos>()
+    let repositories = mutableListOf<Repository>()
+    var defaultRepositories = true
+    let dependencies = mutableListOf<Dependency>()
+    let seenBlocks = mutableListOf<String>()
+
+    fn read(text: String): Project {
+        let program = Parser(Lexer(text, BUILD_FILE).tokenize()).parseProgram()
+        for stmt in program {
+            match stmt {
+                LetStmt(decl) -> {
+                    if decl.mutable {
+                        buildError("Use 'let' in build.zyn: values here don't change", decl.pos)
+                    }
+                    if values.containsKey(decl.name) {
+                        buildError("'{decl.name}' is already defined", decl.pos)
+                    }
+                    values[decl.name] = value(decl.value)
+                }
+                ExprStmt(expr, at, _) -> {
+                    let call = callOf(expr)
+                    let name = if call != null { variableName(call.callee) } else { null }
+                    if call == null || name == null {
+                        buildError("build.zyn can only have 'let's and the blocks 'project', 'repositories', 'dependencies'", at)
+                    }
+                    if BLOCKS.contains(name) {
+                        block(call, name)
+                    } else {
+                        buildError("Unknown block '{name}'" + hint(name, BLOCKS, "A build file has the blocks"), call.callee.pos())
+                    }
+                }
+                _ -> buildError("build.zyn can only have 'let's and the blocks 'project', 'repositories', 'dependencies'", stmt.pos())
+            }
+        }
+        let folderName = replaceOthers(nameOf(dir), "-")
+        let name = properties["name"] ?? if folderName.isEmpty() { "app" } else { folderName }
+        if name.isEmpty() || replaceOthers(name, "") != name {
+            buildError("A project name can only have letters, digits, '_', '-' and '.'", propertyPositions["name"] ?? Pos(1, 1, BUILD_FILE))
+        }
+        let main = properties["main"] ?? "src/main.zyn"
+        if !main.endsWith(".zyn") {
+            buildError("main must be a .zyn file, like \"src/main.zyn\"", propertyPositions["main"] ?? Pos(1, 1, BUILD_FILE))
+        }
+        let group = properties["group"] ?? DEFAULT_GROUP
+        if !group.split(".").all({ part -> isJavaName(part) && !JAVA_KEYWORDS.contains(part) }) {
+            buildError("group is the start of a Java package name: words of letters, digits and '_', separated by dots, like \"dev.emir\"", propertyPositions["group"] ?? Pos(1, 1, BUILD_FILE))
+        }
+        let repos = mutableListOf<Repository>()
+        let urls = mutableListOf<String>()
+        for r in (if defaultRepositories { [MAVEN_CENTRAL] } else { [] }) + repositories {
+            if !urls.contains(r.url) {
+                urls.add(r.url)
+                repos.add(r)
+            }
+        }
+        return Project(dir, name, properties["version"] ?? "0.1.0", main, repos, dependencies, group)
+    }
+
+    // ". Did you mean 'name'?", or else ". The properties are 'name', 'version', ..."
+    fn hint(name: String, known: List<String>, intro: String): String {
+        let suggestion = didYouMean(name, known)
+        return if suggestion.isEmpty() { ". {intro} " + known.map({ k -> "'{k}'" }).joinToString(", ") } else { suggestion }
+    }
+
+    fn block(call: CallNode, name: String) {
+        let lambda = if call.args.size == 1 { call.args[0] } else { null }
+        var body: List<Stmt>? = null
+        var hasParams = false
+        var lambdaPos = call.pos
+        match lambda {
+            Lambda(params, b, p, _) -> {
+                body = b.statements
+                hasParams = params != null
+                lambdaPos = p
+            }
+            _ -> {}
+        }
+        let statements = body
+        if statements == null || call.named.isNotEmpty() {
+            buildError("Write '{name}' as a block: {name} \{ ... \}", call.callee.pos())
+        }
+        if hasParams {
+            buildError("'{name} \{ \}' takes no parameters", lambdaPos)
+        }
+        if seenBlocks.contains(name) {
+            buildError("There's already a '{name}' block; put everything in one", call.callee.pos())
+        }
+        seenBlocks.add(name)
+        if name == "repositories" {
+            defaultRepositories = false
+        }
+        for stmt in statements {
+            match name {
+                "project" -> projectProperty(stmt)
+                "repositories" -> repository(stmt)
+                _ -> dependency(stmt)
+            }
+        }
+    }
+
+    fn projectProperty(stmt: Stmt) {
+        let wrong = "In 'project \{ \}', set properties like this: name = \"my-app\". Properties: " + PROJECT_PROPERTIES.joinToString(", ")
+        match stmt {
+            AssignStmt(target, op, valueExpr, at, _) -> {
+                let name = variableName(target)
+                if name == null || op.type != EQ {
+                    buildError(wrong, at)
+                }
+                if !PROJECT_PROPERTIES.contains(name) {
+                    buildError("Unknown project property '{name}'" + hint(name, PROJECT_PROPERTIES, "The properties are"), target.pos())
+                }
+                if properties.containsKey(name) {
+                    buildError("'{name}' is already set", at)
+                }
+                match value(valueExpr) {
+                    Text(t) -> {
+                        properties[name] = t
+                        propertyPositions[name] = valueExpr.pos()
+                    }
+                    _ -> buildError("{name} must be a string", valueExpr.pos())
+                }
+            }
+            _ -> buildError(wrong, stmt.pos())
+        }
+    }
+
+    // A call in a block: its name, its arguments' values and positions, and its position
+    fn call(stmt: Stmt, block: String, known: List<String>): BlockCall {
+        let call = match stmt {
+            ExprStmt(expr, _, _) -> callOf(expr)
+            _ -> null
+        }
+        let name = if call != null { variableName(call.callee) } else { null }
+        if call == null || name == null {
+            buildError("'{block} \{ \}' can only have calls like {known[0]}(...)", stmt.pos())
+        }
+        if !known.contains(name) {
+            buildError("Unknown function '{name}' in '{block} \{ \}'" + hint(name, known, "It has"), call.callee.pos())
+        }
+        if call.named.isNotEmpty() {
+            buildError("{name}(...) takes no named arguments", call.pos)
+        }
+        let args = call.args.map({ a ->
+            let inner = callOf(a)
+            let v = if inner != null && variableName(inner.callee) == "files" { filesCall(inner) } else { value(a) }
+            Arg(v, a.pos())
+        })
+        return BlockCall(name, args, call.pos)
+    }
+
+    fn repository(stmt: Stmt) {
+        let c = call(stmt, "repositories", REPOSITORY_FUNCTIONS)
+        if c.name == "mavenCentral" || c.name == "mavenLocal" {
+            if c.args.isNotEmpty() {
+                buildError("{c.name}() takes no arguments", c.pos)
+            }
+            let home = env("HOME") ?? env("USERPROFILE") ?? ""
+            repositories.add(if c.name == "mavenCentral" { MAVEN_CENTRAL } else { Repository("mavenLocal", "file:{home}/.m2/repository/") })
+            return
+        }
+        let url = match (if c.args.size == 1 { c.args[0].value } else { Number(0) }) {
+            Text(t) -> t
+            _ -> buildError("maven(...) takes the repository's URL: maven(\"https://repo.example.com/maven2/\")", c.pos)
+        }
+        if !isRepositoryUrl(url) {
+            buildError("'{url}' isn't a repository URL (http://, https:// or file://)", c.args[0].pos)
+        }
+        let numbered = repositories.count({ r -> r.name.startsWith("maven") && r.name != "mavenCentral" && r.name != "mavenLocal" })
+        var trimmed = url
+        while trimmed.endsWith("/") {
+            trimmed = trimmed.substring(0, trimmed.length - 1)
+        }
+        repositories.add(Repository("maven{numbered + 1}", trimmed + "/"))
+    }
+
+    fn filesCall(call: CallNode): BuildValue {
+        if call.args.isEmpty() {
+            buildError("files(...) takes jars or folders: files(\"libs/thing.jar\") or files(\"libs/*\")", call.pos)
+        }
+        return Paths(call.args.map({ a ->
+            match value(a) {
+                Text(t) -> t
+                _ -> buildError("files(...) takes paths, as strings", a.pos())
+            }
+        }))
+    }
+
+    fn dependency(stmt: Stmt) {
+        let c = call(stmt, "dependencies", DEPENDENCY_KINDS)
+        if c.args.size != 1 {
+            buildError("{c.name}(...) takes one dependency: {c.name}(\"group:artifact:version\") or {c.name}(files(\"libs/x.jar\"))", c.pos)
+        }
+        let arg = c.args[0]
+        match arg.value {
+            Paths(paths) -> dependencies.add(Dependency(c.name, null, paths, arg.pos))
+            Text(t) -> {
+                let coordinates = parseCoordinates(t)
+                if coordinates == null {
+                    buildError("'{t}' isn't a Maven dependency. Write it as \"group:artifact:version\", like \"com.google.code.gson:gson:2.11.0\"", arg.pos)
+                }
+                dependencies.add(Dependency(c.name, coordinates, null, arg.pos))
+            }
+            _ -> buildError("{c.name}(...) takes \"group:artifact:version\" or files(...)", arg.pos)
+        }
+    }
+
+    // A value: a string (with {interpolation} of lets), number, boolean, or list of those
+    fn value(e: Expr): BuildValue = match e {
+        StringLit(v, _, _) -> Text(v)
+        IntLit(v, _, _) -> Number(v)
+        BoolLit(v, _, _) -> Truth(v)
+        StringTemplate(parts, _, _) -> Text(parts.map({ part ->
+            match part {
+                TextChunk(t) -> t
+                ExprChunk(inner) -> value(inner).show()
+            }
+        }).joinToString(""))
+        Variable(name, pos, _) -> values[name] ?? buildError("Unknown value '{name}'{didYouMean(name, values.keys)}", pos)
+        ListLit(items, _, _) -> Items(items.map({ i -> value(i) }))
+        Binary(left, op, right, pos, _) -> {
+            if op.type != PLUS {
+                buildError("build.zyn only has plain values (and + to join strings)", pos)
+            }
+            let l = value(left)
+            let r = value(right)
+            if l is Text || r is Text {
+                return Text(l.show() + r.show())
+            }
+            match l {
+                Number(a) -> match r {
+                    Number(b) -> return Number(a + b)
+                    _ -> {}
+                }
+                _ -> {}
+            }
+            buildError("Can't add these", pos)
+        }
+        _ -> buildError("build.zyn only has plain values: strings, numbers, true/false and lists", e.pos())
+    }
+}
+
+// A call in a build file's block
+data Arg(value: BuildValue, pos: Pos)
+data BlockCall(name: String, args: List<Arg>, pos: Pos)
+
+fn callOf(e: Expr): CallNode? = match e {
+    Call(c) -> c
+    _ -> null
+}
+
+fn variableName(e: Expr): String? = match e {
+    Variable(name, _, _) -> name
+    _ -> null
+}
+
+// [text] with each char other than letters, digits, '_', '.' and '-' replaced by [with]
+fn replaceOthers(text: String, with: String): String {
+    let sb = StringBuilder()
+    for c in text {
+        if isAsciiLetterOrDigit(c) || c == '_' || c == '.' || c == '-' {
+            sb.append(c)
+        } else {
+            sb.append(with)
+        }
+    }
+    return sb.toString()
+}
+
+fn isAsciiLetterOrDigit(c: Char): Bool = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+
+// [A-Za-z_][A-Za-z0-9_]*
+fn isJavaName(word: String): Bool {
+    let chars = word.toList()
+    if chars.isEmpty() || chars[0] >= '0' && chars[0] <= '9' {
+        return false
+    }
+    return chars.all({ c -> isAsciiLetterOrDigit(c) || c == '_' })
+}
+
+// ^(https?://|file:)\S+$
+fn isRepositoryUrl(url: String): Bool {
+    let rest = if url.startsWith("http://") { url.substring(7) } else if url.startsWith("https://") { url.substring(8) } else if url.startsWith("file:") { url.substring(5) } else { "" }
+    return rest.isNotEmpty() && !rest.toList().any({ c -> c.isWhitespace() })
+}
+
+fn parseCoordinates(text: String): Coordinates? {
+    let parts = text.split(":")
+    if parts.size < 3 || parts.size > 4 {
+        return null
+    }
+    for part in parts {
+        if part.isEmpty() || !part.toList().all({ c -> isAsciiLetterOrDigit(c) || "_.-+[](),".contains(c) }) {
+            return null
+        }
+    }
+    return Coordinates(parts[0], parts[1], parts[2], if parts.size == 4 { parts[3] } else { null })
+}
