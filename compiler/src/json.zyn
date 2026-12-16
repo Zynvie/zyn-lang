@@ -1,0 +1,405 @@
+// JSON, read and written as the Kotlin compiler's Json.kt does, for the language server's messages
+
+// A JSON value. Objects keep their keys in order
+enum Json {
+    JsonNull
+    JsonBool(value: Bool)
+    JsonInt(value: Int)
+    JsonFloat(value: Float)
+    JsonString(value: String)
+    JsonArray(items: List<Json>)
+    JsonObject(fields: Map<String, Json>)
+}
+
+// ---- Reading the parts of a value ----
+
+// The value of [key], if this is an object that has it
+fn Json.get(key: String): Json? = match this {
+    JsonObject(fields) -> fields[key]
+    _ -> null
+}
+
+// The text, if this is a string
+fn Json.text(): String? = match this {
+    JsonString(s) -> s
+    _ -> null
+}
+
+// The number, if this is a whole number
+fn Json.int(): Int? = match this {
+    JsonInt(n) -> n
+    _ -> null
+}
+
+// The number, if this is a number
+fn Json.float(): Float? = match this {
+    JsonInt(n) -> n.toFloat()
+    JsonFloat(x) -> x
+    _ -> null
+}
+
+fn Json.bool(): Bool? = match this {
+    JsonBool(b) -> b
+    _ -> null
+}
+
+// The items, if this is an array (else none)
+fn Json.items(): List<Json> = match this {
+    JsonArray(items) -> items
+    _ -> []
+}
+
+fn Json.isNull(): Bool = match this {
+    JsonNull -> true
+    _ -> false
+}
+
+// ---- Writing ----
+
+// The value as JSON text, without spaces
+fn Json.write(): String {
+    let out = StringBuilder()
+    writeJson(this, out)
+    return out.toString()
+}
+
+fn writeJson(value: Json, out: StringBuilder) {
+    match value {
+        JsonNull -> out.append("null")
+        JsonBool(b) -> out.append("{b}")
+        JsonInt(n) -> out.append("{n}")
+        JsonFloat(x) -> out.append(floatText(x))
+        JsonString(s) -> writeJsonString(s, out)
+        JsonArray(items) -> {
+            out.append("[")
+            for i in 0..<items.size {
+                if i > 0 {
+                    out.append(",")
+                }
+                writeJson(items[i], out)
+            }
+            out.append("]")
+        }
+        JsonObject(fields) -> {
+            out.append("\{")
+            var first = true
+            for key in fields.keys {
+                if !first {
+                    out.append(",")
+                }
+                first = false
+                writeJsonString(key, out)
+                out.append(":")
+                writeJson(fields[key] ?? JsonNull, out)
+            }
+            out.append("\}")
+        }
+    }
+}
+
+// Whole numbers without ".0" (below 10^15, as Json.kt writes them); not-a-number and infinities as null
+fn floatText(x: Float): String {
+    if x != x || x - x != 0.0 {
+        return "null"
+    }
+    if x == x.toInt().toFloat() && x < 1000000000000000.0 && x > -1000000000000000.0 {
+        return "{x.toInt()}"
+    }
+    return "{x}"
+}
+
+fn writeJsonString(s: String, out: StringBuilder) {
+    out.append("\"")
+    for c in s.toList() {
+        if c == '"' {
+            out.append("\\\"")
+        } else if c == '\\' {
+            out.append("\\\\")
+        } else if c == '\n' {
+            out.append("\\n")
+        } else if c == '\r' {
+            out.append("\\r")
+        } else if c == '\t' {
+            out.append("\\t")
+        } else if c.code < 32 {
+            out.append("\\u00")
+            out.append(HEX_DIGITS[c.code / 16])
+            out.append(HEX_DIGITS[c.code % 16])
+        } else {
+            out.append(c)
+        }
+    }
+    out.append("\"")
+}
+
+let HEX_DIGITS = "0123456789abcdef".toList()
+
+// UTF-16's halves of characters past 65535 (0xD800, 0xDC00 and 0xE000), and the character for broken ones (0xFFFD)
+let HIGH_HALF = 55296
+let LOW_HALF = 56320
+let HALVES_END = 57344
+let REPLACEMENT = 65533
+
+// ---- Reading ----
+
+// The JSON value in [text], or what's wrong with it
+fn parseJson(text: String): Result<Json, String> {
+    let reader = JsonReader(text.toList())
+    return reader.parse()
+}
+
+class JsonReader(let chars: List<Char>) {
+    var i = 0
+    var problem: String? = null
+
+    fn parse(): Result<Json, String> {
+        let v = value()
+        if problem == null {
+            skipSpace()
+            if i < chars.size {
+                fail("Unexpected '{chars[i]}'")
+            }
+        }
+        let p = problem
+        if p != null {
+            return Err(p)
+        }
+        return Ok(v)
+    }
+
+    // Notes the first mistake; the reading then winds down
+    fn fail(message: String): Json {
+        if problem == null {
+            problem = "Bad JSON at {i}: {message}"
+        }
+        i = chars.size
+        return JsonNull
+    }
+
+    fn at(): Char? = if i < chars.size { chars[i] } else { null }
+
+    fn skipSpace() {
+        while i < chars.size && chars[i].isWhitespace() {
+            i += 1
+        }
+    }
+
+    fn value(): Json {
+        skipSpace()
+        let c = at()
+        if c == null {
+            return fail("Unexpected end")
+        }
+        if c == '\{' {
+            return obj()
+        }
+        if c == '[' {
+            return array()
+        }
+        if c == '"' {
+            let s = str()
+            return if s != null { JsonString(s) } else { JsonNull }
+        }
+        if c == 't' {
+            return word("true", JsonBool(true))
+        }
+        if c == 'f' {
+            return word("false", JsonBool(false))
+        }
+        if c == 'n' {
+            return word("null", JsonNull)
+        }
+        if c == '-' || c.isDigit() {
+            return number()
+        }
+        return fail("Unexpected '{c}'")
+    }
+
+    fn word(w: String, v: Json): Json {
+        let letters = w.toList()
+        for k in 0..<letters.size {
+            if i + k >= chars.size || chars[i + k] != letters[k] {
+                return fail("Expected {w}")
+            }
+        }
+        i += letters.size
+        return v
+    }
+
+    fn obj(): Json {
+        let fields = mutableMapOf<String, Json>()
+        i += 1
+        skipSpace()
+        if at() == '\}' {
+            i += 1
+            return JsonObject(fields)
+        }
+        while problem == null {
+            skipSpace()
+            let k = str()
+            if k == null {
+                return JsonNull
+            }
+            skipSpace()
+            if at() != ':' {
+                return fail("Expected ':'")
+            }
+            i += 1
+            fields[k] = value()
+            skipSpace()
+            let next = at()
+            if next == ',' {
+                i += 1
+            } else if next == '\}' {
+                i += 1
+                return JsonObject(fields)
+            } else {
+                return fail("Expected ',' or '\}'")
+            }
+        }
+        return JsonNull
+    }
+
+    fn array(): Json {
+        let items = mutableListOf<Json>()
+        i += 1
+        skipSpace()
+        if at() == ']' {
+            i += 1
+            return JsonArray(items)
+        }
+        while problem == null {
+            items.add(value())
+            skipSpace()
+            let next = at()
+            if next == ',' {
+                i += 1
+            } else if next == ']' {
+                i += 1
+                return JsonArray(items)
+            } else {
+                return fail("Expected ',' or ']'")
+            }
+        }
+        return JsonNull
+    }
+
+    // A string's text, or null after a mistake
+    fn str(): String? {
+        if at() != '"' {
+            fail("Expected a string")
+            return null
+        }
+        i += 1
+        let out = StringBuilder()
+        while true {
+            let c = at()
+            if c == null {
+                fail("Unterminated string")
+                return null
+            }
+            i += 1
+            if c == '"' {
+                return out.toString()
+            }
+            if c != '\\' {
+                out.append(c)
+                continue
+            }
+            let e = at()
+            if e == null {
+                fail("Unterminated string")
+                return null
+            }
+            i += 1
+            if e == 'n' {
+                out.append('\n')
+            } else if e == 't' {
+                out.append('\t')
+            } else if e == 'r' {
+                out.append('\r')
+            } else if e == 'b' {
+                out.append(8.toChar())
+            } else if e == 'f' {
+                out.append(12.toChar())
+            } else if e == 'u' {
+                let code = hex4()
+                if code == null {
+                    return null
+                }
+                if code >= HIGH_HALF && code < LOW_HALF && at() == '\\' && i + 1 < chars.size && chars[i + 1] == 'u' {
+                    // A pair of UTF-16 halves: one character
+                    let start = i
+                    i += 2
+                    let low = hex4()
+                    if low == null {
+                        return null
+                    }
+                    if low >= LOW_HALF && low < HALVES_END {
+                        out.append((65536 + (code - HIGH_HALF) * 1024 + (low - LOW_HALF)).toChar())
+                    } else {
+                        out.append(REPLACEMENT.toChar())
+                        i = start
+                    }
+                } else if code >= HIGH_HALF && code < HALVES_END {
+                    out.append(REPLACEMENT.toChar())
+                } else {
+                    out.append(code.toChar())
+                }
+            } else {
+                out.append(e)
+            }
+        }
+        return null
+    }
+
+    // The 4 hex digits of a \u escape, or null after a mistake
+    fn hex4(): Int? {
+        var code = 0
+        for _ in 0..<4 {
+            let c = at()
+            let digit = if c == null { -1 } else { hexDigit(c) }
+            if digit < 0 {
+                fail("Bad \\u escape")
+                return null
+            }
+            code = code * 16 + digit
+            i += 1
+        }
+        return code
+    }
+
+    fn number(): Json {
+        let start = i
+        if at() == '-' {
+            i += 1
+        }
+        var isFloat = false
+        while i < chars.size && (chars[i].isDigit() || chars[i] == '.' || chars[i] == 'e' || chars[i] == 'E' || chars[i] == '+' || chars[i] == '-') {
+            if chars[i] == '.' || chars[i] == 'e' || chars[i] == 'E' {
+                isFloat = true
+            }
+            i += 1
+        }
+        let text = chars.drop(start).take(i - start).joinToString("")
+        if isFloat {
+            let x = text.toFloatOrNull()
+            return if x != null { JsonFloat(x) } else { fail("Bad number '{text}'") }
+        }
+        let n = text.toIntOrNull()
+        return if n != null { JsonInt(n) } else { fail("Bad number '{text}'") }
+    }
+}
+
+fn hexDigit(c: Char): Int {
+    if c >= '0' && c <= '9' {
+        return c.code - '0'.code
+    }
+    if c >= 'a' && c <= 'f' {
+        return c.code - 'a'.code + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return c.code - 'A'.code + 10
+    }
+    return -1
+}

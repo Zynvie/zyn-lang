@@ -338,6 +338,7 @@ class Stdlib(private val interp: Interpreter) {
         method("isEmpty", "String") { r, _, _ -> s(r).isEmpty() }
         method("isNotEmpty", "String") { r, _, _ -> s(r).isNotEmpty() }
         method("isBlank", "String") { r, _, _ -> s(r).isBlank() }
+        method("utf8Size", "String") { r, _, _ -> zyn.runtime.Std.string_utf8Size(s(r)) }
         method("contains", "String", arity = 1..1) { r, a, p ->
             when (val x = a[0]) {
                 is Char -> x in s(r)
@@ -425,6 +426,10 @@ class Stdlib(private val interp: Interpreter) {
         function("exit", 1..1) { a, p -> throw ProgramExit(int(a[0], "exit", p).toInt(), p) }
         function("__eprint", 1..1) { a, p -> zyn.runtime.Std.fn___eprint(str(a[0], "eprint", p)); Unit }
         function("env", 1..1) { a, p -> fromJava(System.getenv(str(a[0], "env", p))) }
+        function("readLine", 0..0) { _, p -> javaCall(p) { zyn.runtime.Std.fn_readLine() } }
+        function("readInput", 0..1) { a, p ->
+            javaCall(p) { if (a.isEmpty()) zyn.runtime.Std.fn_readInput() else zyn.runtime.Std.fn_readInput(int(a[0], "readInput", p)) }
+        }
         function("fileExists", 1..1) { a, p -> zyn.runtime.Std.fn_fileExists(str(a[0], "fileExists", p)) }
         function("isDirectory", 1..1) { a, p -> zyn.runtime.Std.fn_isDirectory(str(a[0], "isDirectory", p)) }
         function("__readFile", 1..1) { a, p -> javaCall(p) { zyn.runtime.Std.fn___readFile(str(a[0], "readFile", p)) } }

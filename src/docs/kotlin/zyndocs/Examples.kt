@@ -23,6 +23,7 @@ import zyn.preludeProgram
  *   ```zyn build           a build.zyn: it must be a correct build file (its dependencies aren't fetched)
  *   ```zyn build-error     a build.zyn with a mistake: the error is shown
  *   args="Ada 36"          command-line arguments for the program
+ *   input="Ada\n36"        what the program reads with readLine and readInput (\n for a line break)
  *   no-output              run it, but don't show the output
  */
 class CodeBlock(val info: String, val code: String) {
@@ -34,10 +35,11 @@ class CodeBlock(val info: String, val code: String) {
     val mode: String = (flags - "no-output").firstOrNull() ?: if (options.containsKey("file")) "file" else "run"
     val file: String? = options["file"]
     val args: List<String> = options["args"]?.split(' ')?.filter { it.isNotEmpty() } ?: emptyList()
+    val input: String = options["input"]?.replace("\\n", "\n") ?: ""
     val showOutput = "no-output" !in flags
 
     init {
-        val unknown = flags - setOf("error", "warning", "test", "check", "ignore", "no-output", "build", "build-error") + (options.keys - setOf("file", "args"))
+        val unknown = flags - setOf("error", "warning", "test", "check", "ignore", "no-output", "build", "build-error") + (options.keys - setOf("file", "args", "input"))
         require(language != "zyn" || unknown.isEmpty()) { "Unknown code block option: ${unknown.joinToString()}" }
         require(mode != "file" || file != null)
     }
@@ -80,7 +82,7 @@ class ExampleRunner(private val page: String) {
                 null
             }
             else -> {
-                val o = execute(code, if (block.mode == "test") Mode.TEST else Mode.RUN, block.args)
+                val o = execute(code, if (block.mode == "test") Mode.TEST else Mode.RUN, block.args, block.input)
                 when (block.mode) {
                     "error" -> if (o.code != 65 && o.code != 70) throw DocsProblem("$where: this example should fail, but it ended with exit code ${o.code}:\n${o.output}${o.errors}")
                     "test" -> if (o.code != 0 && o.code != 1) throw DocsProblem("$where: the tests couldn't run (exit code ${o.code}):\n${o.output}${o.errors}")
@@ -94,10 +96,15 @@ class ExampleRunner(private val page: String) {
 
     private fun loader() = ModuleLoader(null, virtualFiles = files)
 
-    fun execute(code: String, mode: Mode, args: List<String>): Outcome {
+    fun execute(code: String, mode: Mode, args: List<String>, input: String = ""): Outcome {
         val out = StringBuilder()
         val err = StringBuilder()
-        val exit = Zyn.run(code, "main.zyn", { out.append(it) }, { err.append(it).append('\n') }, mode, loader(), args)
+        zyn.runtime.Zyn.input = input.byteInputStream(Charsets.UTF_8)
+        val exit = try {
+            Zyn.run(code, "main.zyn", { out.append(it) }, { err.append(it).append('\n') }, mode, loader(), args)
+        } finally {
+            zyn.runtime.Zyn.input = System.`in`
+        }
         return Outcome(exit, out.toString(), err.toString().trimEnd() + if (err.isNotBlank()) "\n" else "")
     }
 

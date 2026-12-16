@@ -20,6 +20,9 @@ public final class Zyn {
         STDOUT.flush();
     };
 
+    /** Where readLine and readInput read. Tests replace it to give a program input. */
+    public static java.io.InputStream input = System.in;
+
     // ---- Printing ----------------------------------------------------------
 
     public static void print(String text) { output.accept(text); }

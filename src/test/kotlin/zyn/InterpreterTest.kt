@@ -86,6 +86,8 @@ class InterpreterTest {
     @Test
     fun `variables keep their type`() {
         assertContains(runError("var x = 1\nx = \"hi\""), "'x' is Int, so it can't hold String")
+        // A nullable type without a written type: null can come and go
+        assertEquals("a\nnull\nb\n", run("fn f(): String? = \"a\"\nvar e = f()\nprintln(e)\ne = null\nprintln(e)\ne = \"b\"\nprintln(e)"))
     }
 
     @Test

@@ -11,8 +11,9 @@
 //     zyn-compiler tokens FILE           prints the file's tokens
 //     zyn-compiler ast FILE              prints the file's syntax tree
 //     zyn-compiler project [FOLDER]      prints the project build.zyn describes
+//     zyn-compiler json FILE             reads a JSON file and writes it again, without spaces
 //
-// (tokens, ast, check and project are for comparing with the Kotlin compiler.)
+// (tokens, ast, check, project and json are for comparing with the Kotlin compiler.)
 
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
@@ -27,6 +28,7 @@ import gen.native.{NativeCompiler, programFiles}
 import format.{format}
 import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
 import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath}
+import json.{parseJson, write}
 import project.{Project, BUILD_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text}
 
 fn main(args: List<String>) {
@@ -74,6 +76,15 @@ fn command(args: List<String>) {
                 "c" -> print(compileToC(target, false) ?? exit(65))
                 "c-test" -> print(compileToC(target, true) ?? exit(65))
                 "format" -> print(format(read(file, file), file))
+                "json" -> {
+                    match parseJson(read(file, file)) {
+                        Ok(value) -> println(value.write())
+                        Err(message) -> {
+                            eprintln(message)
+                            exit(65)
+                        }
+                    }
+                }
                 _ -> usage()
             }
         }
@@ -85,7 +96,7 @@ fn usage(): Nothing {
     eprintln("       zyn-compiler run [FILE] [ARGS...]")
     eprintln("       zyn-compiler test [FILE]")
     eprintln("       zyn-compiler fmt [--check] [FILES OR FOLDERS...]")
-    eprintln("       zyn-compiler check|c|c-test|format|tokens|ast FILE")
+    eprintln("       zyn-compiler check|c|c-test|format|tokens|ast|json FILE")
     eprintln("       zyn-compiler project [FOLDER]")
     eprintln("(In a project, a folder with a build.zyn, FILE can be left out.)")
     exit(64)

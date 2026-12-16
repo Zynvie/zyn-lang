@@ -110,6 +110,8 @@ fun runNative(
     mode: Mode = Mode.RUN,
     environment: Map<String, String> = emptyMap(),
     programArgs: List<String> = emptyList(),
+    /** The program's input; null for this process's (the terminal, say). */
+    input: String? = null,
 ): Int {
     val sources = { mapOf(file to source) + loader.sources }
     val (c, result) = try {
@@ -129,12 +131,32 @@ fun runNative(
             errors(problem)
             return 71
         }
-        val process = ProcessBuilder(listOf(exe.absolutePath) + programArgs).also { it.environment().putAll(environment) }.start()
-        val out = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
-        val err = process.errorStream.bufferedReader(Charsets.UTF_8).readText()
+        val builder = ProcessBuilder(listOf(exe.absolutePath) + programArgs).also { it.environment().putAll(environment) }
+        if (input == null) builder.redirectInput(ProcessBuilder.Redirect.INHERIT)
+        val process = builder.start()
+        if (input != null) {
+            Thread {
+                // (A program that ends without reading all of it closes the pipe: that's fine)
+                try { process.outputStream.use { it.write(input.toByteArray(Charsets.UTF_8)) } } catch (e: java.io.IOException) {}
+            }.start()
+        }
+        val err = StringBuilder()
+        val errThread = Thread { err.append(process.errorStream.bufferedReader(Charsets.UTF_8).readText()) }.also { it.start() }
+        if (mode == Mode.TEST) {
+            output(process.inputStream.bufferedReader(Charsets.UTF_8).readText())
+        } else {
+            // As it comes, so a program's prompts show up before it waits for input
+            val reader = process.inputStream.reader(Charsets.UTF_8)
+            val chunk = CharArray(8192)
+            while (true) {
+                val n = reader.read(chunk)
+                if (n < 0) break
+                output(String(chunk, 0, n))
+            }
+        }
+        errThread.join()
         process.waitFor()
-        output(out)
-        if (err.isNotEmpty()) errors(err)
+        if (err.isNotEmpty()) errors(err.toString())
         return process.exitValue()
     } finally {
         dir.deleteRecursively()

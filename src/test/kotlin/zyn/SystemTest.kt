@@ -9,10 +9,10 @@ import kotlin.test.assertEquals
 
 /** Files, other programs, exit and StringBuilder: the built-ins a compiler written in Zyn needs. */
 class SystemTest {
-    private fun run(source: String, expectedCode: Int = 0): Pair<String, String> {
+    private fun run(source: String, expectedCode: Int = 0, input: String = ""): Pair<String, String> {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Backends.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) })
+        val code = Backends.run(source.trimIndent(), "test.zyn", { out.append(it) }, { err.append(it) }, input = input)
         assertEquals(expectedCode, code, "Unexpected exit code. Output: $out\nErrors: $err")
         return out.toString() to err.toString()
     }
@@ -157,6 +157,30 @@ class SystemTest {
 
         """.trimIndent()
         assertEquals(expected, run(program).first)
+    }
+
+    @Test
+    fun `reading the input`() {
+        val program = """
+            println("Name?")
+            let name = readLine()
+            println("Hi {name}")
+            println(readLine())
+            println(readInput(3))
+            println("[{readInput(0)}]")
+            println(readLine())
+            println(readInput(2))
+            println(readInput())
+            println(readLine())
+            println(readInput(1))
+            println("[{readInput()}]")
+            println(runCatching({ readInput(-1) }))
+            println("é✓😀".utf8Size())
+            println("abc".utf8Size())
+            println("".utf8Size())
+        """
+        val expected = "Name?\nHi Zyn\né ✓\nabc\n[]\ndef\né\nx\ny\nnull\nnull\n[]\nErr(readInput can't read -1 bytes)\n9\n3\n0\n"
+        assertEquals(expected, run(program, input = "Zyn\né ✓\r\nabcdef\néx\ny").first)
     }
 
     @Test

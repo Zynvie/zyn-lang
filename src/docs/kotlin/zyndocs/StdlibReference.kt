@@ -22,16 +22,16 @@ object StdlibReference {
         Group("strings", "Strings", "Strings never change: these functions return new ones."),
         Group("chars", "Chars", ""),
         Group("numbers", "Numbers and conversions", "`Int` is a 64-bit whole number, `Float` a 64-bit floating point number. They don't convert by themselves: use these."),
-        Group("system", "Files and other programs", "Paths are relative to the folder the program runs in, and files are read and written as UTF-8. Whatever can fail returns a `Result` whose error is a message saying what went wrong, like `'notes.txt' doesn't exist`. They work the same in every backend."),
+        Group("system", "Input, files and other programs", "Paths are relative to the folder the program runs in, and files are read and written as UTF-8. Whatever can fail returns a `Result` whose error is a message saying what went wrong, like `'notes.txt' doesn't exist`. They work the same in every backend."),
         Group("result", "Result", "`Result<T, E>` is `Ok(value)` or `Err(error)`; it's written in Zyn, in the prelude every program gets. See [Errors](errors.md)."),
     )
 
     /** Built-in properties (they're not functions, so they're not in the signature list). */
 
 
-    private val SIGNATURE = Regex("""^fn\s+(?:([A-Za-z]+)(?:<[^>]*(?:<[^>]*>[^>]*)?>)?\.)?([a-zA-Z]+)""")
+    private val SIGNATURE = Regex("""^fn\s+(?:([A-Za-z]+)(?:<[^>]*(?:<[^>]*>[^>]*)?>)?\.)?([a-zA-Z][a-zA-Z0-9]*)""")
 
-    private val SYSTEM = setOf("eprint", "eprintln", "exit", "env", "fileExists", "isDirectory", "readFile", "writeFile", "listFiles", "makeDirectory", "deleteFile", "runCommand")
+    private val SYSTEM = setOf("eprint", "eprintln", "exit", "env", "fileExists", "isDirectory", "readFile", "writeFile", "listFiles", "makeDirectory", "deleteFile", "runCommand", "runAttached", "readLine", "readInput")
 
     private fun groupOf(receiver: String?, name: String): String = when (receiver) {
         null -> if (name in SYSTEM) "system" else "functions"

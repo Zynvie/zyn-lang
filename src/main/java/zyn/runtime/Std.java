@@ -492,6 +492,7 @@ public final class Std {
     public static boolean string_isEmpty(String s) { return s.isEmpty(); }
     public static boolean string_isNotEmpty(String s) { return !s.isEmpty(); }
     public static boolean string_isBlank(String s) { return s.isBlank(); }
+    public static long string_utf8Size(String s) { return s.getBytes(java.nio.charset.StandardCharsets.UTF_8).length; }
     public static boolean string_contains(String s, String text) { return s.contains(text); }
     public static boolean string_contains(String s, char c) { return s.indexOf(c) >= 0; }
     public static boolean string_startsWith(String s, String prefix) { return s.startsWith(prefix); }
@@ -586,6 +587,69 @@ public final class Std {
     }
 
     public static Object fn_env(String name) { return System.getenv(name); }
+
+    // ---- Reading the input (zyn_system.c natively) ----
+    // Bytes, decoded as UTF-8, so readInput(n) reads exactly n bytes, as the native runtime does.
+
+    private static java.io.InputStream inputSource;
+    private static java.io.BufferedInputStream inputBuffer;
+
+    /** The input, buffered, after what was printed so far is shown (a prompt, say). */
+    private static java.io.InputStream input() {
+        System.out.flush();
+        if (Zyn.input != inputSource) {
+            inputSource = Zyn.input;
+            inputBuffer = new java.io.BufferedInputStream(inputSource);
+        }
+        return inputBuffer;
+    }
+
+    private static ZynException cantRead(java.io.IOException e) {
+        return new ZynException("Can't read the input: " + reason(e));
+    }
+
+    private static String utf8(byte[] bytes, int length) {
+        return new String(bytes, 0, length, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    public static Object fn_readLine() {
+        try {
+            java.io.InputStream in = input();
+            java.io.ByteArrayOutputStream line = new java.io.ByteArrayOutputStream();
+            int b = in.read();
+            if (b < 0) return null;
+            while (b >= 0 && b != '\n') {
+                line.write(b);
+                b = in.read();
+            }
+            byte[] bytes = line.toByteArray();
+            int n = bytes.length;
+            if (n > 0 && bytes[n - 1] == '\r') n--;
+            return utf8(bytes, n);
+        } catch (java.io.IOException e) {
+            throw cantRead(e);
+        }
+    }
+
+    public static String fn_readInput() {
+        try {
+            byte[] bytes = input().readAllBytes();
+            return utf8(bytes, bytes.length);
+        } catch (java.io.IOException e) {
+            throw cantRead(e);
+        }
+    }
+
+    public static Object fn_readInput(long byteCount) {
+        if (byteCount < 0) throw new ZynException("readInput can't read " + byteCount + " bytes");
+        if (byteCount > Integer.MAX_VALUE - 8) throw new ZynException("readInput can't read " + byteCount + " bytes at once");
+        try {
+            byte[] bytes = input().readNBytes((int) byteCount);
+            return bytes.length < byteCount ? null : utf8(bytes, bytes.length);
+        } catch (java.io.IOException e) {
+            throw cantRead(e);
+        }
+    }
 
     private static java.nio.file.Path path(String p) { return java.nio.file.Paths.get(p); }
 

@@ -15,6 +15,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -92,6 +94,81 @@ void zs_fn___eprint__s(ZynString* text, int line) {
     fflush(stdout); // keeps the order of what was printed
     fwrite(text->data, 1, (size_t)text->len, stderr);
     fflush(stderr);
+}
+
+/* ---- Reading the input ---- */
+
+/* Shows what was printed so far (a prompt, say) before waiting for input. On Windows, the input is read as bytes,
+ * so "\r\n" isn't turned into "\n" and readInput(n) reads exactly n bytes, as everywhere else. */
+static void start_reading(void) {
+    static bool started = false;
+    fflush(stdout);
+    if (!started) {
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+#endif
+        started = true;
+    }
+}
+
+static _Noreturn void cant_read(int line) {
+    char m[300];
+    snprintf(m, sizeof m, "Can't read the input: %s", strerror(errno));
+    zyn_error("Runtime error", m, line);
+}
+
+ZynVal zs_fn_readLine__(int line) {
+    start_reading();
+    int c = getc(stdin);
+    if (c == EOF) {
+        if (ferror(stdin)) cant_read(line);
+        return ZYN_NULLV;
+    }
+    size_t cap = 128, n = 0;
+    char* buf = malloc(cap);
+    while (c != EOF && c != '\n') {
+        if (n == cap) buf = realloc(buf, cap *= 2);
+        buf[n++] = (char)c;
+        c = getc(stdin);
+    }
+    if (c == EOF && ferror(stdin)) {
+        free(buf);
+        cant_read(line);
+    }
+    if (n > 0 && buf[n - 1] == '\r') n--;
+    ZynString* s = zyn_string(buf, (int64_t)n);
+    free(buf);
+    return zyn_v_str(s);
+}
+
+ZynString* zs_fn_readInput__(int line) {
+    start_reading();
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    char chunk[65536];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, stdin)) > 0) zyn_sb_add_bytes(&sb, chunk, (int64_t)n);
+    if (ferror(stdin)) cant_read(line);
+    return zyn_sb_done(&sb);
+}
+
+ZynVal zs_fn_readInput__i(int64_t byteCount, int line) {
+    if (byteCount < 0 || byteCount > ((int64_t)1 << 40)) {
+        char m[100];
+        snprintf(m, sizeof m, "readInput can't read %lld bytes", (long long)byteCount);
+        zyn_error("Runtime error", m, line);
+    }
+    start_reading();
+    char* buf = malloc(byteCount > 0 ? (size_t)byteCount : 1);
+    size_t got = fread(buf, 1, (size_t)byteCount, stdin);
+    if (got < (size_t)byteCount) {
+        free(buf);
+        if (ferror(stdin)) cant_read(line);
+        return ZYN_NULLV;
+    }
+    ZynString* s = zyn_string(buf, byteCount);
+    free(buf);
+    return zyn_v_str(s);
 }
 
 uint32_t zs_int_toChar__(int64_t n, int line) {

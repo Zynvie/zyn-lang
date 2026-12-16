@@ -637,13 +637,13 @@ class Interpreter(
         }
         val newValue = combine(stmt, { binding.value }, evaluate(stmt.value))
 
-        // Variables keep their type. The type checker (M6) will catch this before the program runs.
+        // Variables keep their type (the type checker catches this before the program runs). Without a written
+        // type, null may come and go: `var line = readLine()` is a String? that holds a String for now
         if (binding.type != null) {
             checkType(binding.type, newValue, stmt.value.pos) { "'${target.name}' has type $it, so it can't hold this value" }
-        } else if (kindName(newValue) != kindName(binding.value)) {
-            val hint = if (binding.value == ZynNull) ". To allow other values, give it a type: var ${target.name}: String? = null" else ""
+        } else if (newValue != ZynNull && binding.value != ZynNull && kindName(newValue) != kindName(binding.value)) {
             throw runtimeError(
-                "'${target.name}' is ${typeName(binding.value)}, so it can't hold ${typeName(newValue)}$hint",
+                "'${target.name}' is ${typeName(binding.value)}, so it can't hold ${typeName(newValue)}",
                 stmt.value.pos,
             )
         }

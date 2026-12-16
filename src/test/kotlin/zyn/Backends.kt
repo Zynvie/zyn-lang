@@ -26,10 +26,16 @@ object Backends {
         errors: (String) -> Unit = { System.err.println(it) },
         mode: Mode = Mode.RUN,
         loader: ModuleLoader = ModuleLoader(null),
+        /** What the program reads with readLine and readInput. */
+        input: String = "",
     ): Int {
         val out = StringBuilder()
         val err = StringBuilder()
-        val code = Zyn.run(source, file, { out.append(it) }, { err.append(it) }, mode, loader)
+        fun <T> withInput(run: () -> T): T {
+            zyn.runtime.Zyn.input = input.byteInputStream(Charsets.UTF_8)
+            return try { run() } finally { zyn.runtime.Zyn.input = System.`in` }
+        }
+        val code = withInput { Zyn.run(source, file, { out.append(it) }, { err.append(it) }, mode, loader) }
         output(out.toString())
         if (err.isNotEmpty()) errors(err.toString())
         if (code == 65 || code == 71 || !compilers) return code
@@ -42,9 +48,9 @@ object Backends {
             assertEquals(code, cCode, "Exit codes differ ($backend)$context")
             assertEquals(normalize(out.toString(), mode), normalize(cOut.toString(), mode), "Output differs ($backend)$context")
         }
-        compare("JVM") { o, e -> runCompiled(source, file, o, e, loader, mode) }
+        compare("JVM") { o, e -> withInput { runCompiled(source, file, o, e, loader, mode) } }
         // Native programs collect garbage after every 16 KB here, so anything the collector frees too early shows up
-        if (native) compare("native") { o, e -> runNative(source, file, o, e, loader, mode, mapOf("ZYN_GC_THRESHOLD" to "16384")) }
+        if (native) compare("native") { o, e -> runNative(source, file, o, e, loader, mode, mapOf("ZYN_GC_THRESHOLD" to "16384"), input = input) }
         return code
     }
 
