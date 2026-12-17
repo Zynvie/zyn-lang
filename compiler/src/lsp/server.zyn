@@ -10,7 +10,7 @@ import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader}
 import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, pos, id}
-import check.checker.{Checker}
+import check.checker.{Checker, CATCHING_DOC}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
 import check.types.{Type, show, norm, nonNull, simpleName, tAny}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
@@ -692,6 +692,12 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let call = callOf(a, node)
         if call != null {
+            // catching<IOException> \{ ... \}: Result<String, IOException>
+            let caught = c.catchingTypes[call.id]
+            if caught != null {
+                let t = c.exprTypes[call.id]
+                return "catching<{show(caught)}> \{ ... \}" + if t != null { ": {show(t)}" } else { "" }
+            }
             let sig = c.callSigs[call.id]
             if sig == null {
                 return null
@@ -793,6 +799,9 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
         }
         if call != null {
+            if c.catchingTypes.containsKey(call.id) {
+                return plainLinks(CATCHING_DOC)
+            }
             let sig = c.callSigs[call.id]
             if sig == null {
                 return null
@@ -2037,6 +2046,13 @@ class LanguageServer(let output: (Json) -> Unit) {
                     ModuleSym(_, _) -> item(name, 9, "module")
                     _ -> {}
                 }
+            }
+            // catching<E> \{ ... \}, for Java's exceptions
+            if c.usesJava && !items.containsKey("catching") {
+                items["catching"] = jobj([
+                    "label": jstr("catching"), "kind": jint(3), "detail": jstr("catching<E> \{ ... \}: Result<T, E>"),
+                    "insertText": jstr("catching<$1> \{ $0 \}"), "insertTextFormat": jint(2),
+                ])
             }
             // Members of `this`, inside a class
             let thisType = c.probedThis

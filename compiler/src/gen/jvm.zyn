@@ -2146,6 +2146,28 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         return plainCode("((zyn.runtime.Record) {r.text}).values[0]", TObj)
     }
 
+    // catching<E> \{ ... \}: Ok with the block's value, or Err with the exception, if it's an E. Anything else goes on
+    // (and exit() always does)
+    fn catchingCall(c: CallNode, caught: Type): JCode {
+        let info = jc.checker.enumInfo("Result") ?? compileError("This type was never declared", c.pos)
+        let ok = info.variants.find({ v -> v.name == "Ok" }) ?? compileError("This type was never declared", c.pos)
+        let err = info.variants.find({ v -> v.name == "Err" }) ?? compileError("This type was never declared", c.pos)
+        let n = simpleName(caught) ?? ""
+        let classInfo = jc.checker.classInfo(n)
+        let javaClass = if classInfo != null { jc.javaClassName(classInfo) } else { canon(n) }
+        let block = temp(coerce(expr(c.args[0]), TObj))
+        let r = fresh("r")
+        let e = fresh("e")
+        let value = newRecord(variantKey(ok), [callCode("((zyn.runtime.Fn) ({block.text})).call0()", TObj)], c.pos)
+        let error = newRecord(variantKey(err), [simpleCode(e, TObj)], c.pos)
+        emit("java.lang.Object {r};")
+        emit("try \{ {r} = {value.text}; \} catch (java.lang.Throwable {e}) \{")
+        emit("    if ({e} instanceof zyn.runtime.ZynExit || !({e} instanceof {javaClass})) throw zyn.runtime.Zyn.sneaky({e});")
+        emit("    {r} = {error.text};")
+        emit("\}")
+        return simpleCode(r, TObj)
+    }
+
     // A new Record of a data type or variant, with [values] (objects) in its field order
     fn newRecord(key: ShapeKey, values: List<JCode>, at: Pos): JCode {
         let items = values.map({ v -> coerce(v, TObj).text }).joinToString(", ")
@@ -2386,6 +2408,10 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let m = ch.methodTargets[c.id]
         if m != null {
             return methodCall(c, m)
+        }
+        let caught = ch.catchingTypes[c.id]
+        if caught != null {
+            return catchingCall(c, caught)
         }
         let sig = ch.callSigs[c.id]
         if sig != null {

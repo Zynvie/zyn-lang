@@ -84,7 +84,8 @@ fn main(args: List<String>) {
                 continue
             }
             var problem = compare("{c.path} ({mode})", expected, actual, true)
-            if problem == null && native && expected.exitCode != 65 && c.kind != COMMAND && c.kind != SCRIPT {
+            // Programs that use Java can't be native
+            if problem == null && native && expected.exitCode != 65 && c.kind != COMMAND && c.kind != SCRIPT && !usesJava(c) {
                 let built = runCase(c, prepare(c), compiler, [mode, "--native"])
                 problem = compare("{c.path} ({mode} --native)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
                     Ran(built.exitCode, withoutCode(built.output, mode), ""), false)
@@ -150,6 +151,15 @@ fn findCases(): List<Case> {
         }
     }
     return cases
+}
+
+// True if the case's program imports Java classes
+fn usesJava(c: Case): Bool {
+    let path = if c.kind == FOLDER { "tests/{c.path}/main.zyn" } else { "tests/{c.path}.zyn" }
+    return match readFile(path) {
+        Ok(text) -> text.lines().any({ line -> line.startsWith("jimport ") })
+        Err(_) -> false
+    }
 }
 
 // The program's file, as the case's folder in WORK has it

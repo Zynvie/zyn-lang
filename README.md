@@ -40,13 +40,13 @@ The interpreter is written in Kotlin.
 The documentation site, in the style of the Kotlin docs, is built from the Markdown pages in [docs/](docs):
 
 ```bash
-compiler/build/zyn-compiler run compiler/src/docsite.zyn --jvm build/install/zyn/bin/zyn   # → build/docs/index.html
+compiler/build/zyn-compiler run compiler/src/docsite.zyn   # → build/docs/index.html
 ```
 
 Its generator, [compiler/src/docsite.zyn](compiler/src/docsite.zyn), is written in Zyn. Every example in the
 docs is run while the site is built, and the output shown under it is what it printed; a broken example or link
-fails the build. The examples that use Java classes run with the `zyn` given by `--jvm` (from
-`./gradlew installDist`). The standard library reference is
+fails the build. The examples that use Java classes run on the JVM, so building the docs needs a JDK. The standard
+library reference is
 generated from the type checker's list of built-ins. The [Docs workflow](.github/workflows/docs.yml) publishes
 the site on GitHub Pages on every push to `main`.
 

@@ -1,0 +1,49 @@
+jimport java.lang.Integer
+jimport java.util.Objects
+jimport java.io.IOException
+jimport java.io.FileNotFoundException
+jimport java.io.FileReader
+jimport java.io.BufferedReader
+jimport java.lang.NumberFormatException
+jimport java.lang.RuntimeException
+
+fn firstLine(path: String): Result<String, IOException> = catching<IOException> {
+    let reader = BufferedReader(FileReader(path))
+    let line = reader.readLine() ?? ""
+    reader.close()
+    line
+}
+
+fn parse(text: String): Result<Int, NumberFormatException> = catching<NumberFormatException> { Integer.parseInt(text) }
+
+fn main() {
+    writeFile("hello.txt", "first\nsecond\n").unwrap()
+    println(firstLine("hello.txt"))
+    match firstLine("missing.txt") {
+        Ok(line) -> println("read {line}")
+        Err(e) -> println("couldn't read: {e.message}, a FileNotFoundException: {e is FileNotFoundException}")
+    }
+    println(parse("42"))
+    match parse("4x2") {
+        Ok(n) -> println(n)
+        Err(e) -> println("not a number: {e.message}")
+    }
+    // A subclass is caught as its superclass
+    let r = catching<RuntimeException> { throwIt() }
+    println(r is Err)
+    // Other exceptions go on, and runCatching sees them
+    let outer = runCatching {
+        catching<IOException> { parse("x").unwrap() * 2 }
+    }
+    println(outer)
+    let other = runCatching { catching<IOException> { Integer.parseInt("nope") } }
+    println(other)
+    // Values come through untouched
+    let list = catching<IOException> { [1, 2, 3] }.unwrap()
+    println(list.size)
+}
+
+fn throwIt(): Int {
+    let s: String? = null
+    return Objects.requireNonNull(s).length
+}

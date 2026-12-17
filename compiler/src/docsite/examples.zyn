@@ -13,8 +13,8 @@
 //     input="Ada\n36"        what the program reads with readLine and readInput (\n for a line break)
 //     no-output              run it, but don't show the output
 //
-// Examples run with zyn-compiler, each in a folder of its own. The ones that use Java classes run with the `zyn`
-// given by --jvm, until zyn-compiler can run them itself.
+// Examples run with zyn-compiler, each in a folder of its own (the ones that use Java classes run on the JVM, so
+// they need a JDK).
 
 import docsite.highlight.{isSpace}
 
@@ -91,8 +91,8 @@ fn trimQuotes(s: String): String {
 data Outcome(code: Int, output: String, errors: String)
 
 // Runs a page's examples in order; files declared with `file=` are importable by the ones after them. They run in
-// folders in [work], with [compiler] (zyn-compiler), or [jvm] when they use Java classes
-class ExampleRunner(let page: String, let work: String, let compiler: String, let jvm: String?) {
+// folders in [work], with [compiler] (zyn-compiler)
+class ExampleRunner(let page: String, let work: String, let compiler: String) {
     let files = mutableMapOf<String, String>()
     var count = 0
 
@@ -126,7 +126,7 @@ class ExampleRunner(let page: String, let work: String, let compiler: String, le
             return if error == "" { null } else { Outcome(65, "", error + "\n") }
         }
         let java = usesJava(code)
-        let zyn = if java { jvm ?? panic("{where}: this example uses Java, so it needs a zyn that runs on the JVM: --jvm PATH") } else { compiler }
+        let zyn = compiler
         if mode == "check" {
             let o = execute(code, if java { [zyn, "build", "main.zyn", "-o", "main.jar"] } else { [zyn, "check", "main.zyn"] }, "")
             if o.code != 0 {

@@ -49,6 +49,10 @@ data Binding(args: Map<Int, List<Expr>>, error: String?)
 // One argument with the index of its parameter
 data BoundArg(index: Int, arg: Expr)
 
+// What `catching` does, for editors (it's part of the language rather than a built-in function: it needs the
+// exception's class)
+let CATCHING_DOC = "Runs a block and gives its value as `Ok`, or `Err` with the Java exception that stopped it, if it's of the class between `< >` (or a subclass). Other exceptions go on as if it weren't there. `catching<IOException> \{ readConfig() \}` gives a `Result<Config, IOException>`."
+
 let builtinTypes = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any", "Nothing"]
 let genericBuiltins = ["List": 1, "MutableList": 1, "Map": 2, "MutableMap": 2]
 
@@ -221,6 +225,8 @@ class Checker(let loader: ModuleLoader) {
     let fnSigs = mutableMapOf<Int, Sig>()
     // For each call, the signature it uses (which overload, for built-ins)
     let callSigs = mutableMapOf<Int, Sig>()
+    // The exception type each `catching<E> \{ ... \}` catches (by its call's id)
+    let catchingTypes = mutableMapOf<Int, Type>()
     // What a constructor call makes
     let constructorTargets = mutableMapOf<Int, Target>()
     // Expressions that name a variant without fields, like `Red` or `Color.Red`
@@ -3932,6 +3938,9 @@ class Checker(let loader: ModuleLoader) {
                         }
                     }
                     null -> {
+                        if name == "catching" {
+                            return catchingCall(call, namePos)
+                        }
                         let result = callSymbol(null, name, namePos, call)
                         if result != null {
                             return result
@@ -4038,6 +4047,32 @@ class Checker(let loader: ModuleLoader) {
         Variable(name, _, _) -> name
         Get(_, name, _, _, _) -> name
         _ -> "this function"
+    }
+
+    // catching<IOException> \{ ... \}: the block's value as Ok, or the exception of that Java class (or a subclass)
+    // that stopped it as Err. Other exceptions go on, as if it weren't there
+    fn catchingCall(call: CallNode, namePos: Pos): Type {
+        if call.typeArgs.size != 1 {
+            error("catching needs the class of the Java exceptions to catch, like catching<IOException> \{ ... \} (with jimport java.io.IOException)", namePos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        let caught = resolveType(call.typeArgs[0])
+        let problem = if isError(caught) { null } else if isNullable(caught) {
+            "The class in catching<...> can't be nullable: write catching<{show(nonNull(caught))}>"
+        } else if asSuper(caught, "java.lang.Throwable") == null {
+            "catching catches Java exceptions, and {show(caught)} isn't one (it doesn't extend java.lang.Throwable)"
+        } else { null }
+        if problem != null {
+            error(problem, call.typeArgs[0].pos())
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        catchingTypes[call.id] = caught
+        let t = ParamType("T")
+        let sig = Sig("catching", [TypeParam("T", null, call.pos)], null, [SigParam("block", FnType([], t), false, false)],
+            SimpleType("Result", [t, caught]), KindFunction)
+        return callSig(sig, null, call.copy(typeArgs = []), false)
     }
 
     fn checkArgsLoosely(call: CallNode) {
