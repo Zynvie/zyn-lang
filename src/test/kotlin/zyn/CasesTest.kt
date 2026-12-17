@@ -9,8 +9,9 @@ import kotlin.test.fail
  * must end as their .expected files say, and programs compiled to JVM bytecode with the same exit code and output.
  */
 
-/** Code that uses what only zyn-compiler knows (catching<E> { }), which this compiler is too old to run or compare. */
-internal fun onlyZynCompilerKnows(source: String) = Regex("""(?m)^[^/"\n]*\bcatching<""").containsMatchIn(source)
+/** Code that uses what only zyn-compiler knows (catching<E> { }, Java arrays), which this compiler is too old to run or compare. */
+internal fun onlyZynCompilerKnows(source: String) =
+    Regex("""(?m)^[^/"\n]*(\bcatching<|\b(Array<|(Byte|Short|Int|Long|Float|Double|Char|Bool)Array\b)|\.toArray\(\))""").containsMatchIn(source)
 
 class CasesTest {
     private val root = File(System.getProperty("user.dir"))

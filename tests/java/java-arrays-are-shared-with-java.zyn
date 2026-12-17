@@ -1,0 +1,76 @@
+jimport java.lang.reflect.{InvocationHandler, Method, Proxy}
+jimport java.lang.Runnable
+jimport java.io.{ByteArrayInputStream, File}
+jimport java.util.{Arrays, Base64}
+jimport java.util.regex.Pattern
+jimport java.lang.String as JString
+jimport java.lang.Class as JClass
+
+class Handler : InvocationHandler {
+    override fn invoke(proxy: Any, method: Method, args: Array<Any?>?): Any {
+        println("{method.name} with {args?.size ?? 0} arguments")
+        return "done"
+    }
+}
+
+class ListHandler : InvocationHandler {
+    override fn invoke(proxy: Any, method: Method, args: List<Any?>?): Any {
+        println("list handler: {args}")
+        return "done"
+    }
+}
+
+fn main() {
+    // A buffer Java fills: no copy
+    let input = ByteArrayInputStream(Base64.getDecoder().decode("SGVsbG8="))
+    let buffer = ByteArray(8)
+    let n = input.read(buffer)
+    println("read {n}: {buffer} {buffer.size}")
+    println(buffer[0] + buffer[1])
+    buffer[7] = 127
+    buffer[6] += 1
+    println(buffer)
+    let r = runCatching { buffer[0] = 300 }
+    println(r)
+    println(runCatching { buffer[8] })
+
+    // Java's object arrays
+    let words: Array<String> = Pattern.compile(" ").split("a b c")
+    println("{words} {words.size} {words.indices}")
+    for w in words {
+        print(w)
+    }
+    println()
+    for i, w in words {
+        print("{i}={w} ")
+    }
+    println()
+    words[1] = "B"
+    println(words.toList())
+    Arrays.sort(words)
+    println(words)
+    let fromList = ["z", "y"].toArray()
+    Arrays.sort(fromList)
+    println(fromList)
+    println(Arrays.toString(IntArray(3)))
+    let chars = CharArray(2)
+    chars[0] = 'h'
+    chars[1] = 'i'
+    println(JString(chars))
+    let flags = BoolArray(2)
+    flags[1] = true
+    println(flags)
+    let ds = DoubleArray(2)
+    ds[0] = 1.5
+    println(ds)
+
+    let runnable = JClass.forName("java.lang.Runnable")
+    let p = Proxy.newProxyInstance(runnable.classLoader, [runnable].toArray(), Handler())
+    if p is Runnable {
+        p.run()
+    }
+    let lp = Proxy.newProxyInstance(runnable.classLoader, [runnable].toArray(), ListHandler())
+    if lp is Runnable {
+        lp.run()
+    }
+}

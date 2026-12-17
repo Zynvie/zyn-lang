@@ -19,7 +19,7 @@ import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumI
 import check.modules.{Module, ModuleLoader}
 import check.suggest.{didYouMean}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
-import check.java.{JavaClass, JMethod, JConstructor, JField, JParam, JavaClasses, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
+import check.java.{PRIMITIVE_ARRAYS, isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, JavaClasses, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop}
 
 // A narrowed type for a name, from a check like `x != null`
@@ -53,8 +53,9 @@ data BoundArg(index: Int, arg: Expr)
 // exception's class)
 let CATCHING_DOC = "Runs a block and gives its value as `Ok`, or `Err` with the Java exception that stopped it, if it's of the class between `< >` (or a subclass). Other exceptions go on as if it weren't there. `catching<IOException> \{ readConfig() \}` gives a `Result<Config, IOException>`."
 
-let builtinTypes = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any", "Nothing"]
-let genericBuiltins = ["List": 1, "MutableList": 1, "Map": 2, "MutableMap": 2]
+let builtinTypes = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any", "Nothing", "ByteArray", "ShortArray",
+    "IntArray", "LongArray", "FloatArray", "DoubleArray", "CharArray", "BoolArray"]
+let genericBuiltins = ["List": 1, "MutableList": 1, "Map": 2, "MutableMap": 2, "Array": 1]
 
 // Adds [item] to a list used as a set (keeping the order things were first added in). True if it's new
 fn addNew(set: MutableList<String>, item: String): Bool {
@@ -225,6 +226,8 @@ class Checker(let loader: ModuleLoader) {
     let fnSigs = mutableMapOf<Int, Sig>()
     // For each call, the signature it uses (which overload, for built-ins)
     let callSigs = mutableMapOf<Int, Sig>()
+    // What each call that works on a Java array does: "new" (ByteArray(n)), "toList" or "toArray" (by its call's id)
+    let arrayCalls = mutableMapOf<Int, String>()
     // The exception type each `catching<E> \{ ... \}` catches (by its call's id)
     let catchingTypes = mutableMapOf<Int, Type>()
     // What a constructor call makes
@@ -449,6 +452,13 @@ class Checker(let loader: ModuleLoader) {
         }
         for m in javaMethods(n, name) {
             sigs.add(javaSig(JavaMethodTarget(m), varsFor(n, m.declaring), name, javaMethodOwner(n, m)))
+        }
+        let item = arrayItemType(n)
+        if item != null && name == "toList" {
+            sigs.add(Sig("toList", [], n, [], listOfType(item), KindMethod))
+        }
+        if name == "toArray" && (typeName == "List" || typeName == "MutableList") {
+            sigs.add(Sig("toArray", [], n, [], SimpleType("Array", simpleArgs(n)), KindMethod))
         }
         let d = dataOf(zynType(typeName))
         if d != null && name == "copy" {
@@ -784,6 +794,10 @@ class Checker(let loader: ModuleLoader) {
 
     fn resolveNamed(name: String, argRefs: List<TypeRef>, at: Pos, allowBounds: Bool): Type {
         let args = argRefs.map({ a -> resolveType(a, allowBounds) })
+        if isArrayName(name) {
+            // Arrays are Java's: a program that uses them runs on the JVM
+            usesJava = true
+        }
         if builtinTypes.contains(name) {
             if args.isNotEmpty() {
                 error("'{name}' doesn't take type arguments", at)
@@ -1105,6 +1119,11 @@ class Checker(let loader: ModuleLoader) {
             "MutableMap" -> addAllNew(names, ["size", "keys", "values"])
             "Char" -> addAllNew(names, ["code"])
             _ -> {}
+        }
+        if isArrayName(name) {
+            addAllNew(names, ["size", "indices", "toList"])
+        } else if usesJava && (name == "List" || name == "MutableList") {
+            addNew(names, "toArray")
         }
         let d = dataOf(zynType(name))
         if d != null {
@@ -1676,6 +1695,23 @@ class Checker(let loader: ModuleLoader) {
         return result
     }
 
+    // A parameter of a method that overrides a Java method takes the type Java gives it. For an array, its items
+    // may be nullable or not, and it may also be a List (a copy of the array): args: List<String> for a String[]
+    fn overrideParamFits(mine: Type, java: Type): Bool {
+        let m = norm(nonNull(mine))
+        let j = norm(nonNull(java))
+        if sameType(m, j) {
+            return true
+        }
+        return match j {
+            SimpleType("Array", jArgs) -> match m {
+                SimpleType(name, mArgs) if name == "Array" || name == "List" -> sameType(nonNull(mArgs[0]), nonNull(jArgs[0]))
+                _ -> false
+            }
+            _ -> false
+        }
+    }
+
     // Checks a method that overrides a Java method. Returns false if it overrides nothing in Java
     fn javaOverride(info: ClassInfo, m: MethodInfo): Bool {
         let decl = m.decl()
@@ -1689,7 +1725,7 @@ class Checker(let loader: ModuleLoader) {
             let vars = if own.isEmpty() { varsFor(cand.through, cand.method.declaring) } else { own }
             var same = true
             for i in 0..<cand.method.params.size {
-                if same && !sameType(nonNull(mine.params[i].type), nonNull(javaType(cand.method.params[i].type, vars))) {
+                if same && !overrideParamFits(mine.params[i].type, javaType(cand.method.params[i].type, vars)) {
                     same = false
                 }
             }
@@ -2268,6 +2304,10 @@ class Checker(let loader: ModuleLoader) {
                         error("This {name} is read-only. Create it with {make}", indexPos)
                         checkExpr(index)
                     }
+                    SimpleType(name, _) if isArrayName(name) -> {
+                        requireType(checkExpr(index, tInt), tInt, "Array index", index.pos())
+                        elementType = arrayItemType(o) ?? ErrorType
+                    }
                     _ -> error("Cannot assign to an index of a {show(o)}", indexPos)
                 }
                 let newType = assignedType(op, value, elementType)
@@ -2394,6 +2434,10 @@ class Checker(let loader: ModuleLoader) {
             SimpleType(name, args) if name == "List" || name == "MutableList" -> if two { [tInt, args[0]] } else { [args[0]] }
             SimpleType("Range", _) -> if two { [tInt, tInt] } else { [tInt] }
             SimpleType("String", _) -> if two { [tInt, tChar] } else { [tChar] }
+            SimpleType(name, _) if isArrayName(name) -> {
+                let item = arrayItemType(t) ?? ErrorType
+                if two { [tInt, item] } else { [item] }
+            }
             VarType(_) -> {
                 error("Can't work out what this is, so it can't be looped over. Add a type annotation", iterable.pos())
                 errorTypes
@@ -3613,6 +3657,10 @@ class Checker(let loader: ModuleLoader) {
                 requireType(checkExpr(index, tInt), tInt, "String index", index.pos())
                 return tChar
             }
+            SimpleType(name, _) if isArrayName(name) -> {
+                requireType(checkExpr(index, tInt), tInt, "Array index", index.pos())
+                return arrayItemType(o) ?? ErrorType
+            }
             SimpleType(name, args) if name == "Map" || name == "MutableMap" -> {
                 let k = checkExpr(index, args[0])
                 if !assignable(k, args[0]) {
@@ -3667,6 +3715,13 @@ class Checker(let loader: ModuleLoader) {
         }
         if isJavaType(n) {
             return javaPropertyType(n, name)
+        }
+        if isArrayName(typeName) {
+            return match name {
+                "size" -> tInt
+                "indices" -> tRange
+                _ -> null
+            }
         }
         return match typeName {
             "String" -> match name {
@@ -3941,6 +3996,9 @@ class Checker(let loader: ModuleLoader) {
                         if name == "catching" {
                             return catchingCall(call, namePos)
                         }
+                        if isArrayName(name) {
+                            return newArray(call, name, namePos)
+                        }
                         let result = callSymbol(null, name, namePos, call)
                         if result != null {
                             return result
@@ -4075,6 +4133,57 @@ class Checker(let loader: ModuleLoader) {
         return callSig(sig, null, call.copy(typeArgs = []), false)
     }
 
+    // Why a list doesn't do where Java wants an array, and what does
+    fn arrayHint(actual: Type, expected: Type): String {
+        let a = simpleName(nonNull(actual))
+        let e = simpleName(nonNull(expected))
+        if !(a == "List" || a == "MutableList") || !isArrayName(e) {
+            return ""
+        }
+        let make = if e == "Array" { "items.toArray()" } else { "{e}(size)" }
+        return ". Java changes arrays in place, so a list isn't copied into one: make the array with {make}"
+    }
+
+    // ByteArray(1024): a new primitive array of zeros
+    fn newArray(call: CallNode, name: String, namePos: Pos): Type {
+        usesJava = true
+        if name == "Array" {
+            error("Make an Array from a list: items.toArray()", namePos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        if call.args.size != 1 || call.named.isNotEmpty() || call.typeArgs.isNotEmpty() {
+            error("{name} takes its size: {name}(1024)", call.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        requireType(checkExpr(call.args[0], tInt), tInt, "An array's size", call.args[0].pos())
+        arrayCalls[call.id] = "new"
+        return SimpleType(name, [])
+    }
+
+    // items.toList() on an array, and list.toArray() to make one for Java. Null if the call isn't one of them
+    fn arrayMethod(o: Type, name: String, call: CallNode): Type? {
+        let n = norm(o)
+        let item = arrayItemType(n)
+        let oName = simpleName(n)
+        let isList = oName == "List" || oName == "MutableList"
+        let fits = (item != null && name == "toList") || (isList && name == "toArray")
+        if !fits || extensionSigs(name).isNotEmpty() {
+            return null
+        }
+        if call.args.isNotEmpty() || call.named.isNotEmpty() {
+            error("'{name}' takes no arguments", call.pos)
+            checkArgsLoosely(call)
+        }
+        arrayCalls[call.id] = name
+        if item != null {
+            return listOfType(item)
+        }
+        usesJava = true
+        return SimpleType("Array", simpleArgs(n))
+    }
+
     fn checkArgsLoosely(call: CallNode) {
         for arg in call.args {
             if !isLambda(arg) {
@@ -4095,6 +4204,10 @@ class Checker(let loader: ModuleLoader) {
         if o == null {
             checkArgsLoosely(call)
             return ErrorType
+        }
+        let arrayResult = arrayMethod(o, name, call)
+        if arrayResult != null {
+            return if safe { nullable(arrayResult) } else { arrayResult }
         }
 
         // A field that holds a function: config.handler(x). An enum's fields can't be read like that, so on an enum
@@ -4399,7 +4512,7 @@ class Checker(let loader: ModuleLoader) {
                 if sig.kind == KindConstructor {
                     error("Field '{param.name}' of '{sig.name}' must be {show(expected)}, but got {showValue(t)}", entry.arg.pos())
                 } else {
-                    error("Argument '{param.name}' of '{sig.name}' must be {show(expected)}, but got {showValue(t)}", entry.arg.pos())
+                    error("Argument '{param.name}' of '{sig.name}' must be {show(expected)}, but got {showValue(t)}{arrayHint(t, expected)}", entry.arg.pos())
                 }
             }
         }

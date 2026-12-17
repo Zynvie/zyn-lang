@@ -25,7 +25,7 @@ import syntax.ast.{TypeRef, Param, Expr, CallNode, TemplatePart, MapEntry, Match
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, SigParam, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, ResolvedAnnotation, AnnotationValue, AnnValue}
-import check.java.{JavaClass, JMethod, JConstructor, JField, JParam, isJavaType, javaShortName, lastIndexOf}
+import check.java.{JavaClass, JMethod, JConstructor, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import gen.freevars.{capturedInside}
 import gen.native.{ProgramFile, MainProblem, mainProblem, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
@@ -1174,11 +1174,18 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         }
         let params = mutableListOf<String>()
         let args = mutableListOf<String>()
+        let declared = jc.checker.methodSigOf(m).params
         for i in 0..<jm.params.size {
             let raw = jm.params[i].raw
             params.add("{canon(raw)} a{i}")
             let gen = newGen(d.name, zynRet, mutableMapOf<String, Bool>())
-            args.add(gen.coerce(gen.fromJava("a{i}", raw, true, ""), zynParams[i]).text)
+            let declaredName = if i < declared.size { simpleName(nonNull(declared[i].type)) } else { null }
+            if raw.endsWith("[]") && declaredName == "List" {
+                // args: List<String> for a String[]: a copy of the array
+                args.add("(a{i} == null ? null : zyn.runtime.Zyn.arrayToList(a{i}))")
+            } else {
+                args.add(gen.coerce(gen.fromJava("a{i}", raw, true, ""), zynParams[i]).text)
+            }
         }
         let rawRet = canon(jm.rawReturns)
         text.add("    public {rawRet} {javaIdent(jm.name)}({params.joinToString(", ")}) \{", at)
@@ -1650,16 +1657,25 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         if op.type == EQ {
             let both = inOrder(1, { i -> coerce(expr(value), TObj) })
             // The object and key were worked out first: they're temporaries if the value needed statements
-            store(isMap, parts[0], parts[1], both[0])
+            storeIn(objType, parts[0], parts[1], both[0])
             return
         }
         // items[i] += x: the current value first
         let o = temp(parts[0])
         let k = temp(parts[1])
-        let current = if isMap { callCode("zyn.runtime.Zyn.mapGetExisting({o.text}, {k.text})", TObj) } else { callCode("zyn.runtime.Zyn.listGet({o.text}, {k.text})", TObj) }
+        let isArray = isArrayName(simpleName(objType))
+        let current = if isMap { callCode("zyn.runtime.Zyn.mapGetExisting({o.text}, {k.text})", TObj) } else if isArray { callCode("zyn.runtime.Zyn.arrayGet({o.text}, {k.text}, false)", TObj) } else { callCode("zyn.runtime.Zyn.listGet({o.text}, {k.text})", TObj) }
         let vs = inOrder(2, { i -> if i == 0 { coerce(current, elemType) } else { expr(value) } })
         let result = arithmetic(opOf(op.type), vs[0], vs[1], elemType)
-        store(isMap, o, k, coerce(result, TObj))
+        storeIn(objType, o, k, coerce(result, TObj))
+    }
+
+    fn storeIn(objType: Type, o: JCode, k: JCode, v: JCode) {
+        if isArrayName(simpleName(objType)) {
+            emit("zyn.runtime.Zyn.arraySet({o.text}, {k.text}, {v.text});")
+        } else {
+            store(isMapName(simpleName(objType) ?? ""), o, k, v)
+        }
     }
 
     fn store(isMap: Bool, o: JCode, k: JCode, v: JCode) {
@@ -2125,6 +2141,10 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         if name == "String" {
             return callCode("zyn.runtime.Zyn.charAt({o}, {k})", TChar)
         }
+        if isArrayName(name) {
+            let item = arrayItemType(nonNull(typeOf(obj))) ?? tAny
+            return callCode("zyn.runtime.Zyn.arrayGet({o}, {k}, {isNullable(item)})", TObj)
+        }
         if isMap {
             return callCode("zyn.runtime.Zyn.mapGet({o}, {k})", TObj)
         }
@@ -2144,6 +2164,57 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let r = temp(coerce(expr(value), TObj))
         emit("if (zyn.runtime.Zyn.hasShape({r.text}, {jc.shape(variantKey(errVariant), at)})) return {r.text};")
         return plainCode("((zyn.runtime.Record) {r.text}).values[0]", TObj)
+    }
+
+    // ByteArray(n), array.toList() and list.toArray()
+    fn arrayCallCode(c: CallNode, kind: String): JCode {
+        let callType = jc.checker.exprTypes[c.id] ?? tAny
+        if kind == "new" {
+            let raw = PRIMITIVE_ARRAYS[simpleName(callType) ?? ""] ?? compileError("This call was never type-checked", c.pos)
+            let size = coerce(expr(c.args[0]), TLong)
+            return callCode("zyn.runtime.Zyn.newArray({raw}.class, {size.text})", TObj)
+        }
+        match c.callee {
+            Get(obj, _, _, safe, _) -> {
+                let make = { r: JCode -> if kind == "toList" {
+                    callCode("zyn.runtime.Zyn.arrayToList({r.text})", TObj)
+                } else {
+                    let item = arrayItemType(nonNull(callType)) ?? tAny
+                    callCode("zyn.runtime.Zyn.listToArray({r.text}, {arrayComponent(item)}.class)", TObj)
+                } }
+                if safe {
+                    return nullSafe(expr(obj), make)
+                }
+                return make(coerce(expr(obj), TObj))
+            }
+            _ -> compileError("This call was never type-checked", c.pos)
+        }
+    }
+
+    // The Java class of the items of an Array<T> made by list.toArray()
+    fn arrayComponent(item: Type): String {
+        let t = nonNull(item)
+        let n = simpleName(t) ?? ""
+        let info = jc.checker.classInfo(n)
+        if info != null {
+            return jc.javaClassName(info)
+        }
+        if isJavaType(t) {
+            return canon(n)
+        }
+        let inner = arrayItemType(t)
+        if inner != null {
+            let raw = PRIMITIVE_ARRAYS[n]
+            return if raw != null { "{raw}[]" } else { "{arrayComponent(inner)}[]" }
+        }
+        return match n {
+            "Int" -> "java.lang.Long"
+            "Float" -> "java.lang.Double"
+            "Bool" -> "java.lang.Boolean"
+            "Char" -> "java.lang.Character"
+            "String" -> "java.lang.String"
+            _ -> "java.lang.Object"
+        }
     }
 
     // catching<E> \{ ... \}: Ok with the block's value, or Err with the exception, if it's an E. Anything else goes on
@@ -2223,6 +2294,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         }
         return match "{typeName}.{name}" {
             "String.length" -> plainCode("((long) ({o.text}).length())", TLong)
+            _ if isArrayName(typeName) && name == "size" -> callCode("zyn.runtime.Zyn.arraySize({o.text})", TLong)
+            _ if isArrayName(typeName) && name == "indices" -> callCode("new zyn.runtime.Range(0L, zyn.runtime.Zyn.arraySize({o.text}) - 1L, 1L)", TObj)
             "Char.code" -> plainCode("((long) ({o.text}))", TLong)
             "String.indices" -> callCode("zyn.runtime.Zyn.indices({o.text})", TObj)
             "List.indices" -> callCode("zyn.runtime.Zyn.indices({o.text})", TObj)
@@ -2412,6 +2485,10 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let caught = ch.catchingTypes[c.id]
         if caught != null {
             return catchingCall(c, caught)
+        }
+        let arrayCall = ch.arrayCalls[c.id]
+        if arrayCall != null {
+            return arrayCallCode(c, arrayCall)
         }
         let sig = ch.callSigs[c.id]
         if sig != null {
@@ -2961,7 +3038,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         "boolean" -> plainCode(text, TBool)
         "char" -> plainCode(text, TChar)
         _ -> {
-            let v = "zyn.runtime.Zyn.fromJava({text})"
+            // Arrays stay arrays (Array<T>, ByteArray, ...): Java's changes to them show, and Zyn's to Java
+            let v = if raw.endsWith("[]") { text } else { "zyn.runtime.Zyn.javaValue({text})" }
             if nullable { callCode(v, TObj) } else { callCode("zyn.runtime.Zyn.notNull({v}, {javaString(what)})", TObj) }
         }
     }
@@ -3158,7 +3236,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn samValue(e: Expr, iface: JavaClass): JCode {
         let f = coerce(exprRaw(e, false), TObj)
         let name = canon(iface.name)
-        return plainCode("(({name}) zyn.runtime.Zyn.sam({name}.class, (zyn.runtime.Fn) ({f.text})))", TObj)
+        return plainCode("(({name}) zyn.runtime.Zyn.sam({name}.class, (zyn.runtime.Fn) ({f.text}), true))", TObj)
     }
 }
 

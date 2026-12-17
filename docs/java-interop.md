@@ -67,10 +67,37 @@ Zyn reads a library's classes with the Java it runs on, so a library made for a 
 | `String` | `String` |
 | `Object` | `Any` |
 | `java.util.List<T>`, `java.util.Map<K, V>` | `MutableList<T>`, `MutableMap<K, V>` (Zyn's read-only ones can be passed too) |
-| Arrays | `List` (copied in and out) |
+| `T[]` | `Array<T>` |
+| `byte[]`, `int[]`, `double[]`, ... | `ByteArray`, `IntArray`, `DoubleArray`, ... |
 | `void` | `Unit` |
 
 Zyn's `Int` is 64 bits. Passing one that's too big to an `int` parameter stops the program with an error, instead of silently cutting it.
+
+## Arrays
+
+As in Kotlin, Java's arrays are `Array<T>` in Zyn, and arrays of primitives have their own types: `ByteArray`, `ShortArray`, `IntArray`, `LongArray`, `FloatArray`, `DoubleArray`, `CharArray` and `BoolArray`. They're passed to Java and back as they are, without copying, so Java can fill one you give it:
+
+```zyn
+jimport java.io.ByteArrayInputStream
+jimport java.util.{Arrays, Base64}
+
+let input = ByteArrayInputStream(Base64.getDecoder().decode("SGVsbG8="))
+let buffer = ByteArray(8)
+let n = input.read(buffer)
+println("read {n}: {buffer}")
+
+let words = ["pear", "fig", "apple"].toArray()
+Arrays.sort(words)
+println(words)
+println(words.toList())
+```
+
+- `ByteArray(size)` and the like make a primitive array of zeros (or `false`); `items.toArray()` makes an `Array<T>` from a list, and `array.toList()` makes a list from an array.
+- Arrays have `size` and `indices`, are read and set with `array[i]`, and go in `for` loops like lists.
+- Items are read as Zyn's types: a `ByteArray`'s items are `Int`s, a `FloatArray`'s are `Float`s. Setting one that doesn't fit, like `300` in a `ByteArray`, stops the program with an error.
+- Java doesn't say whether an array's items can be `null`, so items of an `Array<T>` from Java are `T`, and reading a `null` one stops the program with an error. Read it as `T?` where it can be: `let x: Thing? = items[i]`.
+- Lists aren't arrays: a Java method that takes one needs an array. Varargs (`String...`) are the exception and take the items themselves.
+- When you override a Java method that takes an array, the parameter can be the array (`Array<String>`) or a list (`List<String>`), which gets a copy.
 
 ## Getters and setters as properties
 

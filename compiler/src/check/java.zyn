@@ -92,7 +92,9 @@ data JavaClass(
 //   String                                       → String
 //   Object                                       → Any
 //   java.util.List<E>, java.util.Map<K, V>       → MutableList<E>, MutableMap<K, V>
-//   arrays (T[])                                 → List<T>
+//   arrays (T[])                                 → Array<T>, kept as they are (not copied)
+//   byte[], short[], int[], long[]               → ByteArray, ShortArray, IntArray, LongArray (their items are Int)
+//   float[], double[], char[], boolean[]         → FloatArray, DoubleArray, CharArray, BoolArray
 //   void                                         → Unit
 //
 // A Java class's own Zyn type is a SimpleType named by its full name ("java.util.UUID"), so it can't clash with
@@ -101,6 +103,36 @@ data JavaClass(
 let PRIMITIVES = ["int", "long", "short", "byte", "double", "float", "boolean", "char", "void"]
 
 fn isPrimitiveName(name: String): Bool = PRIMITIVES.contains(name)
+
+// Java's primitive arrays as Zyn types: the Java class of their items
+let PRIMITIVE_ARRAYS = ["ByteArray": "byte", "ShortArray": "short", "IntArray": "int", "LongArray": "long", "FloatArray": "float",
+    "DoubleArray": "double", "CharArray": "char", "BoolArray": "boolean"]
+
+// True for Array (Java's T[]) and the primitive arrays (ByteArray, ...)
+fn isArrayName(name: String?): Bool = name == "Array" || PRIMITIVE_ARRAYS.containsKey(name ?? "")
+
+// The Zyn type of a primitive array of the Java class [raw] ("byte" → ByteArray)
+fn primitiveArrayType(raw: String): Type? {
+    for name in PRIMITIVE_ARRAYS.keys {
+        if PRIMITIVE_ARRAYS[name] == raw {
+            return SimpleType(name, [])
+        }
+    }
+    return null
+}
+
+// The Zyn type of an array type's items (Array<String> → String, ByteArray → Int), or null if it isn't an array
+fn arrayItemType(t: Type): Type? = match norm(t) {
+    SimpleType(name, args) -> {
+        if name == "Array" && args.size == 1 {
+            args[0]
+        } else {
+            let raw = PRIMITIVE_ARRAYS[name]
+            if raw != null { javaClassType(raw, 0) } else { null }
+        }
+    }
+    _ -> null
+}
 
 // Zyn's type names have no dots, so a dotted name is a Java class
 fn isJavaType(t: Type): Bool = match norm(t) {
@@ -156,7 +188,13 @@ fn javaType(t: JType, vars: Map<String, Type>): Type = match t {
         }
     }
     JVar(name) -> vars[name] ?? tAny
-    JArray(item) -> listOfType(javaType(item, vars))
+    JArray(item) -> {
+        let primitive = match item {
+            JClass(name, _, _) -> primitiveArrayType(name)
+            _ -> null
+        }
+        primitive ?? SimpleType("Array", [javaType(item, vars)])
+    }
 }
 
 // The type a parameter accepts: object types also accept null, unless marked never null. Java lists and maps

@@ -51,6 +51,16 @@ public final class Zyn {
             }
             return sb.append("]").toString();
         }
+        if (value.getClass().isArray()) {
+            // A Java array (Array<T>, ByteArray, ...): like a list
+            int n = java.lang.reflect.Array.getLength(value);
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < n; i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(str(javaValue(java.lang.reflect.Array.get(value, i))));
+            }
+            return sb.append("]").toString();
+        }
         return value.toString();
     }
     public static String str(long value) { return Long.toString(value); }
@@ -246,6 +256,7 @@ public final class Zyn {
         if (value instanceof Range r) return r.iterator();
         if (value instanceof String s) return s.chars().mapToObj(c -> (Object) (char) c).iterator();
         if (value instanceof java.util.Map<?, ?> m) return new java.util.ArrayList<>(m.entrySet()).iterator();
+        if (value != null && value.getClass().isArray()) return ((java.util.List<?>) arrayToList(value)).iterator();
         throw new ZynException("Cannot loop over a " + typeName(value));
     }
 
@@ -298,6 +309,66 @@ public final class Zyn {
         return value;
     }
 
+    // ---- Java arrays, which programs compiled by zyn-compiler use as they are: Array<T>, ByteArray, ... ----
+
+    /** A Java value as a Zyn value, like fromJava, but arrays stay arrays. */
+    public static Object javaValue(Object value) {
+        if (value instanceof Integer || value instanceof Short || value instanceof Byte) return ((Number) value).longValue();
+        if (value instanceof Float f) return f.doubleValue();
+        return value;
+    }
+
+    public static long arraySize(Object array) {
+        return java.lang.reflect.Array.getLength(array);
+    }
+
+    private static int checkArrayIndex(Object array, long index) {
+        int n = java.lang.reflect.Array.getLength(array);
+        if (index < 0 || index >= n) {
+            throw new ZynException("Index " + index + " is out of bounds for an array of size " + n);
+        }
+        return (int) index;
+    }
+
+    /** array[index]. [nullable]: the item's Zyn type allows null (else a null item is an error). */
+    public static Object arrayGet(Object array, long index, boolean nullable) {
+        Object item = javaValue(java.lang.reflect.Array.get(array, checkArrayIndex(array, index)));
+        if (item == null && !nullable) {
+            throw new ZynException("Item " + index + " of the array is null. If it can be, use it where null is allowed, like: let x: Thing? = items[i]");
+        }
+        return item;
+    }
+
+    /** array[index] = value: an Int is checked to fit a byte[], int[], ... */
+    public static void arraySet(Object array, long index, Object value) {
+        int i = checkArrayIndex(array, index);
+        java.lang.reflect.Array.set(array, i, toJava(value, array.getClass().getComponentType()));
+    }
+
+    /** A new array of [size] zeros (or nulls) of the class [component]. */
+    public static Object newArray(Class<?> component, long size) {
+        if (size < 0 || size > Integer.MAX_VALUE - 8) {
+            throw new ZynException("An array can't have " + size + " items");
+        }
+        return java.lang.reflect.Array.newInstance(component, (int) size);
+    }
+
+    /** array.toList(): a new Zyn list with the array's items. */
+    public static Object arrayToList(Object array) {
+        int n = java.lang.reflect.Array.getLength(array);
+        java.util.ArrayList<Object> list = new java.util.ArrayList<>(n);
+        for (int i = 0; i < n; i++) list.add(javaValue(java.lang.reflect.Array.get(array, i)));
+        return list;
+    }
+
+    /** list.toArray(): a new array of the class [component] with the list's items. */
+    public static Object listToArray(Object list, Class<?> component) {
+        java.util.List<?> l = (java.util.List<?>) list;
+        Object array = java.lang.reflect.Array.newInstance(component, l.size());
+        for (int i = 0; i < l.size(); i++) java.lang.reflect.Array.set(array, i, toJava(l.get(i), component));
+        return array;
+    }
+
     /** Java results aren't null unless Java says so (@Nullable): checked as they arrive. */
     public static Object notNull(Object value, String what) {
         if (value == null) throw new ZynException(what + " returned null. If it can, use it where null is allowed, like: let x: Thing? = ...");
@@ -309,6 +380,11 @@ public final class Zyn {
      * an object of that interface whose method calls the function.
      */
     public static Object sam(Class<?> iface, Fn fn) {
+        return sam(iface, fn, false);
+    }
+
+    /** The same, where [keepArrays] says arrays Java passes stay arrays (for zyn-compiler's programs). */
+    public static Object sam(Class<?> iface, Fn fn, boolean keepArrays) {
         return java.lang.reflect.Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface}, (proxy, method, args) -> {
             if (method.getDeclaringClass() == Object.class) {
                 switch (method.getName()) {
@@ -319,7 +395,7 @@ public final class Zyn {
             }
             if (method.isDefault()) return java.lang.reflect.InvocationHandler.invokeDefault(proxy, method, args);
             Object[] in = args == null ? new Object[0] : args;
-            for (int i = 0; i < in.length; i++) in[i] = fromJava(in[i]);
+            for (int i = 0; i < in.length; i++) in[i] = keepArrays ? javaValue(in[i]) : fromJava(in[i]);
             Object result = switch (in.length) {
                 case 0 -> fn.call0();
                 case 1 -> fn.call1(in[0]);
