@@ -35,7 +35,7 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 
 | Feature | What you get |
 |---|---|
-| Diagnostics | Errors and warnings while typing, also from files the open one imports. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked |
+| Diagnostics | Errors and warnings while typing, also from files the open one imports. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked. Unused names, code that's never reached and redundant `?.` and `??` are grayed out; uses of deprecated Java classes and methods are struck out |
 | Hover | Types of variables and expressions, signatures of functions, and what they're for: the `//` comment above a declaration, a built-in's description, and whether a Java method may return null |
 | Signature help | While typing a call: its parameters, the one you're on highlighted (also for named arguments), and the overloads |
 | Go to definition | Also into other files |
@@ -46,7 +46,8 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Smarter completion | Named arguments inside a call (`User(name = …)`, `copy(age = …)`); after `import`, modules and folders, after `jimport`, Java packages and classes, and inside `{ }` what a module or package offers; snippets for `fn`, `class`, `test`, `for`, `if` and `while`; names of the type wanted at the cursor first (an argument's parameter type, a declared variable's type); functions with their parentheses, the cursor between them; docs for the selected item (the `//` comment above a declaration, or a built-in's description); in a class body, `override fn` and the methods the class could override (its Zyn and Java supertypes'), written out with their parameters |
 | Postfix templates | After `value.`: `match`, which writes a `match` on the value with a branch for each case (an enum's variants with their fields, `true`/`false`, `null`); `if`, `while` and `not` on a `Bool`; `for` on a list, set, map, range or string; `nn` and `null` (`if value != null { }`) on a nullable value; and `let`, `var`, `return` and `println` on anything |
 | Auto-import | Completion offers names you haven't imported yet: Java classes (from the JDK and your libraries, the common packages first), and functions, types and values of your project's other files, including extension functions after a value of their type. Picking one adds the `import` (or `jimport`), into an existing `import x.{...}` line where it fits |
-| Quick fixes | On an unknown name: "Import `UUID` from java.util" (each possible import, when there are several). "Change to `count`" where Zyn suggests a name. `var` that never changes → `let`. An unused name → `_name`, or `_` for loop and pattern variables. A missing `override` → added. `.` on a nullable value → `?.`. A `match` missing cases → the missing branches. A class missing an interface's (or a Java class's) methods → their declarations, to fill in |
+| Quick fixes | On an unknown name: "Import `UUID` from java.util" (each possible import, when there are several). "Change to `count`" where Zyn suggests a name. `var` that never changes → `let`. An unused name → `_name`, or `_` for loop and pattern variables. A missing `override` → added. `.` on a nullable value → `?.`. A `match` missing cases → the missing branches. A class missing an interface's (or a Java class's) methods → their declarations, to fill in. A call to a function or class that doesn't exist → "Create function `combine`" or "Create class `Point`", with parameters named and typed from the arguments. A redundant `?.` → `.`; a redundant `??` → removed; code that's never reached → removed |
+| Intentions | At the cursor, from the light bulb (Alt+Enter in IntelliJ): add or remove a variable's type (`let n: Int = …`), add a function's return type, convert `"a" + x + "b"` to string interpolation, invert an `if` (negating the condition and swapping the branches), replace an `if`/`else if` chain on one value with a `match` and back, and override a method of a supertype from inside a class |
 | Source actions | "Import all missing names" (those with one possible import) and "Organize imports" (remove unused, sort, put a package's classes on one line) |
 | Organize imports on save | Off unless you turn it on: the `organizeImportsOnSave` setting (`zyn.organizeImportsOnSave` in VS Code). Note that it also removes an import you've added but not used yet. Adding an import never needs it: completion and quick fixes already put the new import in order, on its package's line if there is one |
 | References | "3 references" above functions, methods and types, counting uses in the whole project (an `import` of the name counts too); click it to see them. The counts are worked out in the background, so typing isn't slowed down: after an edit, the last counts stay until the new ones are ready. Setting `referencesLens` turns them off |
@@ -87,3 +88,18 @@ println(total([1, 2, 3]))
 ```
 
 Unused variables, `var`s that never change (use `let`), and unused loop variables and pattern names (use `_`) are reported. Names starting with `_` are never warned about.
+
+The checker also points out code that can't do anything:
+
+```zyn warning
+fn label(name: String): String {
+    let shown = name ?? "nobody"
+    if name == null { return "?" }
+    return shown.uppercase()
+    println("done")
+}
+
+println(label("Ada"))
+```
+
+`name` is a `String`, which is never null, so `?? "nobody"` never runs and `name == null` is always false; `?.` on a value that's never null is reported the same way. Statements after a `return`, `break`, `continue`, `throw` or a call to a function that never returns (like `panic`) are never reached. Using a Java class or method marked `@Deprecated` is reported too. The null warnings are left out in a file that uses Java classes, where what may be null isn't always known.

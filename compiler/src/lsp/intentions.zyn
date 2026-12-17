@@ -1,0 +1,856 @@
+// Intentions: small rewrites offered where the cursor is (add or remove a type, string interpolation, invert an
+// `if`, turn a `match` into `if`s and back, override a method), and the quick fix that creates a missing function.
+// Each works on the source text, with the checked program telling it what's where and what types things have.
+
+import syntax.token.{Pos, Token, TokenType}
+import syntax.ast.{Stmt, Expr, Block, Pattern, MatchArm, LetDecl, FnNode, ClassNode, pos, id, stmtId, tokenEnd}
+import check.checker.{Checker}
+import check.symbols.{TypeInfo, UnknownCall}
+import check.types.{Type, show, norm, tUnit, tNothing}
+import lsp.analysis.{Analysis}
+import lsp.imports.{TextChange}
+import lsp.features.{startOf, closingBrace, obvious}
+
+// A rewrite: its title, its LSP kind ("refactor.rewrite", ...) and its edits
+class Intention(let title: String, let kind: String, let edits: List<TextChange>)
+
+// The source of a checked file, by position: its text, tokens and where nodes start and end
+class Source(let a: Analysis) {
+    let lines = a.text.lines()
+    let tokens = a.tokens ?? []
+    let tokenAt = mutableMapOf<String, Int>()
+
+    init {
+        for i in 0..<tokens.size {
+            tokenAt["{tokens[i].pos.line}:{tokens[i].pos.col}"] = i
+        }
+    }
+
+    // The index of the token at [p], or -1
+    fn indexAt(p: Pos): Int = tokenAt["{p.line}:{p.col}"] ?? -1
+
+    // The index of the first token at or after [p] that isn't a line break, or -1
+    fn indexFrom(p: Pos): Int {
+        for i in 0..<tokens.size {
+            let t = tokens[i]
+            if t.type != NEWLINE && (t.pos.line > p.line || (t.pos.line == p.line && t.pos.col >= p.col)) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    // The next token after index [i] that isn't a line break, or -1
+    fn nextAfter(i: Int): Int {
+        var j = i + 1
+        while j < tokens.size && tokens[j].type == NEWLINE {
+            j += 1
+        }
+        return if j < tokens.size { j } else { -1 }
+    }
+
+    fn endOf(e: Expr): Pos? = a.ends[e.id()]
+
+    // The text from [from] up to [to] (lines and UTF-16 columns from 1)
+    fn slice(from: Pos, to: Pos): String {
+        if from.line > to.line || from.line < 1 || to.line > lines.size {
+            return ""
+        }
+        if from.line == to.line {
+            let l = lines[from.line - 1]
+            return l.substring(charIndex(l, from.col - 1), charIndex(l, to.col - 1))
+        }
+        let out = StringBuilder()
+        let first = lines[from.line - 1]
+        out.append(first.substring(charIndex(first, from.col - 1)))
+        for n in from.line + 1..<to.line {
+            out.append("\n").append(lines[n - 1])
+        }
+        let last = lines[to.line - 1]
+        out.append("\n").append(last.substring(0, charIndex(last, to.col - 1)))
+        return out.toString()
+    }
+
+    // The text of [e], or null if where it ends isn't known
+    fn textOf(e: Expr): String? {
+        let end = endOf(e)
+        return if end != null { slice(startOf(e), end) } else { null }
+    }
+
+    // The whole `{ ... }` that starts at the `{` at [open]: its text and where it ends (just after the `}`)
+    fn braces(start: Pos): BraceSpan? {
+        let close = closingBrace(tokens, start.line, start.col)
+        if close == null {
+            return null
+        }
+        let end = Pos(close.line, close.col + 1, start.file)
+        return BraceSpan(start, end, slice(start, end))
+    }
+
+    fn indentOf(line: Int): String = leadingSpaces(if line >= 1 && line <= lines.size { lines[line - 1] } else { "" })
+}
+
+data BraceSpan(start: Pos, end: Pos, text: String)
+
+fn change(from: Pos, to: Pos, text: String): TextChange = TextChange(from.line - 1, from.col - 1, to.line - 1, to.col - 1, text)
+
+fn before(a: Pos, b: Pos): Bool = a.line < b.line || (a.line == b.line && a.col <= b.col)
+
+// Every expression of [program], outer ones before the ones inside them
+fn allExprs(program: List<Stmt>): List<Expr> {
+    let out = mutableListOf<Expr>()
+    for s in program {
+        walkStmt(s, out)
+    }
+    return out
+}
+
+fn walkBlock(b: Block, out: MutableList<Expr>) {
+    for s in b.statements {
+        walkStmt(s, out)
+    }
+}
+
+fn walkStmt(s: Stmt, out: MutableList<Expr>) {
+    match s {
+        ExprStmt(e, _, _) -> walkExpr(e, out)
+        LetStmt(d) -> walkExpr(d.value, out)
+        AssignStmt(target, _, value, _, _) -> {
+            walkExpr(target, out)
+            walkExpr(value, out)
+        }
+        ReturnStmt(value, _, _) -> if value != null {
+            walkExpr(value, out)
+        }
+        WhileStmt(condition, body, _, _) -> {
+            walkExpr(condition, out)
+            walkBlock(body, out)
+        }
+        ForStmt(_, iterable, body, _, _) -> {
+            walkExpr(iterable, out)
+            walkBlock(body, out)
+        }
+        FnDecl(d) -> walkBlock(d.body, out)
+        ClassDecl(d) -> for m in d.members {
+            walkStmt(m, out)
+        }
+        TestDecl(_, body, _, _) -> walkBlock(body, out)
+        InitBlock(body, _, _) -> walkBlock(body, out)
+        _ -> {}
+    }
+}
+
+fn walkExpr(e: Expr, out: MutableList<Expr>) {
+    out.add(e)
+    match e {
+        Get(obj, _, _, _, _) -> walkExpr(obj, out)
+        Call(c) -> {
+            walkExpr(c.callee, out)
+            for arg in c.args {
+                walkExpr(arg, out)
+            }
+            for n in c.named {
+                walkExpr(n.value, out)
+            }
+        }
+        Unary(_, operand, _, _) -> walkExpr(operand, out)
+        Binary(left, _, right, _, _) -> {
+            walkExpr(left, out)
+            walkExpr(right, out)
+        }
+        Index(obj, index, _, _) -> {
+            walkExpr(obj, out)
+            walkExpr(index, out)
+        }
+        RangeExpr(start, end, _, _, _) -> {
+            walkExpr(start, out)
+            walkExpr(end, out)
+        }
+        IfExpr(condition, thenBlock, elseBlock, _, _) -> {
+            walkExpr(condition, out)
+            walkBlock(thenBlock, out)
+            if elseBlock != null {
+                walkBlock(elseBlock, out)
+            }
+        }
+        ListLit(items, _, _) -> for item in items {
+            walkExpr(item, out)
+        }
+        MapLit(entries, _, _) -> for entry in entries {
+            walkExpr(entry.key, out)
+            walkExpr(entry.value, out)
+        }
+        Lambda(_, body, _, _) -> walkBlock(body, out)
+        MatchExpr(subject, arms, _, _) -> {
+            if subject != null {
+                walkExpr(subject, out)
+            }
+            for arm in arms {
+                walkBlock(arm.body, out)
+            }
+        }
+        TryExpr(value, _, _) -> walkExpr(value, out)
+        IsExpr(value, _, _, _) -> walkExpr(value, out)
+        _ -> {}
+    }
+}
+
+// Every let/var and function declaration of [program], with the classes
+fn allDecls(program: List<Stmt>, out: MutableList<Stmt>) {
+    for s in program {
+        match s {
+            LetStmt(_) -> out.add(s)
+            FnDecl(d) -> {
+                out.add(s)
+                allDecls(d.body.statements, out)
+            }
+            ClassDecl(d) -> {
+                out.add(s)
+                allDecls(d.members, out)
+            }
+            TestDecl(_, body, _, _) -> allDecls(body.statements, out)
+            InitBlock(body, _, _) -> allDecls(body.statements, out)
+            _ -> {}
+        }
+    }
+}
+
+// The rewrites offered at [cursor]
+fn intentionsAt(a: Analysis, cursor: Pos): List<Intention> {
+    let c = a.checker
+    let program = a.program
+    if c == null || program == null || a.tokens == null {
+        return []
+    }
+    let checker = c
+    let src = Source(a)
+    let out = mutableListOf<Intention>()
+    let decls = mutableListOf<Stmt>()
+    allDecls(program, decls)
+    for d in decls {
+        match d {
+            LetStmt(l) -> letTypeIntentions(src, checker, l, cursor, out)
+            FnDecl(f) -> returnTypeIntention(src, checker, f, cursor, out)
+            _ -> {}
+        }
+    }
+    let exprs = allExprs(program)
+    interpolationIntention(src, checker, exprs, cursor, out)
+    for e in exprs {
+        match e {
+            IfExpr(_, _, _, at, _) -> if at.line == cursor.line {
+                invertIfIntention(src, e, cursor, out)
+                ifToMatchIntention(src, checker, e, cursor, out)
+            }
+            MatchExpr(_, _, at, _) -> if at.line == cursor.line {
+                matchToIfIntention(src, checker, e, cursor, out)
+            }
+            _ -> {}
+        }
+    }
+    overrideIntentions(src, checker, program, cursor, out)
+    return out
+}
+
+// `let x = 1` -> `let x: Int = 1`, and back where the type is plain from the value
+fn letTypeIntentions(src: Source, c: Checker, d: LetDecl, cursor: Pos, out: MutableList<Intention>) {
+    let valueStart = startOf(d.value)
+    if cursor.line != d.pos.line || (valueStart.line == cursor.line && cursor.col >= valueStart.col) {
+        return
+    }
+    let k = src.indexAt(d.pos)
+    if k < 0 || k + 1 >= src.tokens.size || src.tokens[k + 1].type != IDENTIFIER {
+        return
+    }
+    let nameEnd = tokenEnd(src.tokens[k + 1])
+    let t = c.exprTypes[d.value.id()]
+    if t == null {
+        return
+    }
+    let type = t
+    let written = d.type
+    if written == null {
+        let n = norm(type)
+        if !c.hasUnknowns(type) && n != tUnit && n != tNothing {
+            out.add(Intention("Add the type ': {show(type)}'", "refactor.rewrite", [change(nameEnd, nameEnd, ": {show(type)}")]))
+        }
+        return
+    }
+    // `let x: Int = 1`: the type, from after the name to just before `=`
+    var eq = k + 2
+    while eq < src.tokens.size && src.tokens[eq].type != EQ && src.tokens[eq].type != NEWLINE {
+        eq += 1
+    }
+    if eq >= src.tokens.size || src.tokens[eq].type != EQ || eq - 1 <= k + 2 {
+        return
+    }
+    let typeEnd = tokenEnd(src.tokens[eq - 1])
+    let typeText = src.slice(src.tokens[k + 3].pos, typeEnd)
+    if obvious(d.value, type) && typeText.replace(" ", "") == show(type).replace(" ", "") {
+        out.add(Intention("Remove the type ': {typeText}'", "refactor.rewrite", [change(nameEnd, typeEnd, "")]))
+    }
+}
+
+// `fn twice(x: Int) = x * 2` -> `fn twice(x: Int): Int = x * 2`
+fn returnTypeIntention(src: Source, c: Checker, f: FnNode, cursor: Pos, out: MutableList<Intention>) {
+    if !f.expressionBody || f.returnType != null || cursor.line != f.pos.line {
+        return
+    }
+    let k = src.indexAt(f.pos)
+    if k < 0 {
+        return
+    }
+    // The `)` that closes the parameters
+    var i = k
+    while i < src.tokens.size && src.tokens[i].type != LPAREN && src.tokens[i].type != NEWLINE {
+        i += 1
+    }
+    var depth = 0
+    var close = -1
+    while i < src.tokens.size && close < 0 {
+        let t = src.tokens[i]
+        if t.type == LPAREN {
+            depth += 1
+        } else if t.type == RPAREN {
+            depth -= 1
+            if depth == 0 {
+                close = i
+            }
+        } else if t.type == NEWLINE && depth == 0 {
+            break
+        }
+        i += 1
+    }
+    if close < 0 {
+        return
+    }
+    let eqAt = src.tokens[close + 1].pos
+    if cursor.col > eqAt.col {
+        return
+    }
+    let sig = c.fnSigs[f.id]
+    if sig == null {
+        return
+    }
+    let ret = sig.ret
+    if c.hasUnknowns(ret) || norm(ret) == tUnit || norm(ret) == tNothing {
+        return
+    }
+    let at = tokenEnd(src.tokens[close])
+    out.add(Intention("Add the return type ': {show(ret)}'", "refactor.rewrite", [change(at, at, ": {show(ret)}")]))
+}
+
+// `"Hi " + name + "!"` -> `"Hi {name}!"`
+fn interpolationIntention(src: Source, c: Checker, exprs: List<Expr>, cursor: Pos, out: MutableList<Intention>) {
+    let isConcat = { e: Expr ->
+        match e {
+            Binary(_, op, _, _, id) -> op.type == PLUS && show(c.exprTypes[id] ?? tUnit) == "String"
+            _ -> false
+        }
+    }
+    var outer: Expr? = null
+    for e in exprs {
+        let end = src.endOf(e)
+        if outer == null && isConcat(e) && end != null && before(startOf(e), cursor) && before(cursor, end) {
+            outer = e
+        }
+    }
+    let whole = outer
+    if whole == null {
+        return
+    }
+    let parts = mutableListOf<Expr>()
+    collectConcat(whole, isConcat, parts)
+    let text = StringBuilder()
+    var literals = 0
+    for p in parts {
+        let isText = p is StringLit || p is StringTemplate
+        if isText {
+            let k = src.indexAt(startOf(p))
+            if k < 0 {
+                return
+            }
+            let raw = src.tokens[k].text
+            if !raw.startsWith("\"") || raw.startsWith("\"\"\"") || raw.length < 2 {
+                return
+            }
+            text.append(raw.substring(1, raw.length - 1))
+            literals += 1
+        } else {
+            // `count.toString()` reads as `{count}`
+            let shown = match p {
+                Call(call) -> match call.callee {
+                    Get(obj, "toString", _, false, _) -> if call.args.isEmpty() && call.named.isEmpty() { obj } else { p }
+                    _ -> p
+                }
+                _ -> p
+            }
+            let code = src.textOf(shown)
+            if code == null || code.contains("\"") || code.contains("\{") || code.contains("\}") || code.contains("\n") {
+                return
+            }
+            text.append("\{").append(code).append("\}")
+        }
+    }
+    if literals == 0 || literals == parts.size {
+        return
+    }
+    let end = src.endOf(whole) ?? cursor
+    out.add(Intention("Convert to string interpolation", "refactor.rewrite", [change(startOf(whole), end, "\"{text.toString()}\"")]))
+}
+
+fn collectConcat(e: Expr, isConcat: (Expr) -> Bool, out: MutableList<Expr>) {
+    match e {
+        Binary(left, _, right, _, _) -> if isConcat(e) {
+            collectConcat(left, isConcat, out)
+            collectConcat(right, isConcat, out)
+            return
+        }
+        _ -> {}
+    }
+    out.add(e)
+}
+
+// `if a < b { x } else { y }` -> `if a >= b { y } else { x }`
+fn invertIfIntention(src: Source, e: Expr, cursor: Pos, out: MutableList<Intention>) {
+    let parts = ifParts(src, e)
+    if parts == null || before(parts.thenBlock.start, cursor) {
+        return
+    }
+    let p = parts
+    let elseBlock = p.elseBlock
+    if elseBlock == null || p.elseIf {
+        return
+    }
+    let negated = negation(src, p.condition)
+    if negated == null {
+        return
+    }
+    let other = elseBlock
+    out.add(Intention("Invert the 'if' condition", "refactor.rewrite", [
+        change(startOf(p.condition), p.conditionEnd, negated),
+        change(p.thenBlock.start, p.thenBlock.end, other.text),
+        change(other.start, other.end, p.thenBlock.text),
+    ]))
+}
+
+// An `if`'s condition and blocks, as written. [elseIf] is true for `else if`
+class IfParts(let condition: Expr, let conditionEnd: Pos, let thenBlock: BraceSpan, let elseBlock: BraceSpan?, let elseIf: Bool, let elseIfExpr: Expr?)
+
+fn ifParts(src: Source, e: Expr): IfParts? {
+    match e {
+        IfExpr(condition, _, elseBlock, _, _) -> {
+            let condEnd = src.endOf(condition)
+            if condEnd == null {
+                return null
+            }
+            let brace = src.indexFrom(condEnd)
+            if brace < 0 || src.tokens[brace].type != LBRACE {
+                return null
+            }
+            let thenBlock = src.braces(src.tokens[brace].pos)
+            if thenBlock == null {
+                return null
+            }
+            let then = thenBlock
+            if elseBlock == null {
+                return IfParts(condition, condEnd, then, null, false, null)
+            }
+            let elseKeyword = src.indexFrom(then.end)
+            if elseKeyword < 0 || src.tokens[elseKeyword].type != ELSE {
+                return null
+            }
+            let next = src.nextAfter(elseKeyword)
+            if next < 0 {
+                return null
+            }
+            if src.tokens[next].type == IF {
+                // `else if`: the else block holds the next if
+                let inner = elseBlock.statements.firstOrNull()
+                let innerIf = match inner {
+                    ExprStmt(ie, _, _) -> ie
+                    _ -> null
+                }
+                return IfParts(condition, condEnd, then, null, true, innerIf)
+            }
+            if src.tokens[next].type != LBRACE {
+                return null
+            }
+            return IfParts(condition, condEnd, then, src.braces(src.tokens[next].pos), false, null)
+        }
+        _ -> return null
+    }
+}
+
+// The opposite of a condition, as code: `a == b` -> `a != b`, `!x` -> `x`, `ready` -> `!ready`, others in `!( )`
+fn negation(src: Source, e: Expr): String? {
+    let code = src.textOf(e)
+    if code == null {
+        return null
+    }
+    match e {
+        Binary(left, op, right, _, _) -> {
+            let opposite = match op.type {
+                EQ_EQ -> "!="
+                BANG_EQ -> "=="
+                LT -> ">="
+                LT_EQ -> ">"
+                GT -> "<="
+                GT_EQ -> "<"
+                _ -> ""
+            }
+            let l = src.textOf(left)
+            let r = src.textOf(right)
+            if opposite.isNotEmpty() && l != null && r != null {
+                return "{l} {opposite} {r}"
+            }
+            return "!({code})"
+        }
+        Unary(op, operand, _, _) -> if op.type == BANG {
+            let inner = src.textOf(operand)
+            if inner != null {
+                return inner
+            }
+        }
+        BoolLit(value, _, _) -> return if value { "false" } else { "true" }
+        _ -> {}
+    }
+    return match e {
+        Variable(_, _, _) -> "!{code}"
+        Get(_, _, _, _, _) -> "!{code}"
+        Call(_) -> "!{code}"
+        Index(_, _, _, _) -> "!{code}"
+        _ -> "!({code})"
+    }
+}
+
+// `if x == 1 { a } else if x == 2 { b } else { c }` -> `match x { 1 -> { a } 2 -> { b } _ -> { c } }`
+fn ifToMatchIntention(src: Source, c: Checker, e: Expr, cursor: Pos, out: MutableList<Intention>) {
+    let first = ifParts(src, e)
+    if first == null || before(first.thenBlock.start, cursor) {
+        return
+    }
+    var subject: String? = null
+    let arms = mutableListOf<String>()
+    var parts: IfParts? = first
+    var end = cursor
+    var finished = false
+    while !finished {
+        let p = parts ?? panic("unreachable")
+        let found = equalityTest(src, c, p.condition)
+        if found == null {
+            return
+        }
+        let t = found
+        if subject == null {
+            subject = t.subject
+        } else if subject != t.subject {
+            return
+        }
+        arms.add("{t.pattern} -> {shifted(p.thenBlock.text, "    ")}")
+        let elseBlock = p.elseBlock
+        if p.elseIf {
+            let inner = p.elseIfExpr
+            if inner == null {
+                return
+            }
+            parts = ifParts(src, inner)
+            if parts == null {
+                return
+            }
+        } else if elseBlock != null {
+            arms.add("_ -> {shifted(elseBlock.text, "    ")}")
+            end = elseBlock.end
+            finished = true
+        } else {
+            // No final else: nothing to do when nothing matches
+            return
+        }
+    }
+    let indent = src.indentOf(e.pos().line)
+    let body = arms.map({ arm -> "{indent}    {arm}" }).joinToString("\n")
+    out.add(Intention("Replace 'if' with 'match'", "refactor.rewrite", [change(e.pos(), end, "match {subject ?? ""} \{\n{body}\n{indent}\}")]))
+}
+
+// `x == 1`, `1 == x` or `color == Color.Red`: what's compared and the pattern that matches what it's compared with
+data EqualityTest(subject: String, subjectType: Type?, pattern: String)
+
+fn equalityTest(src: Source, c: Checker, e: Expr): EqualityTest? {
+    match e {
+        Binary(left, op, right, _, _) -> {
+            if op.type != EQ_EQ {
+                return null
+            }
+            for pair in [[left, right], [right, left]] {
+                let value = pair[0]
+                let constant = pair[1]
+                let subjectText = src.textOf(value)
+                let pattern = patternFor(src, c, constant, c.exprTypes[value.id()])
+                if subjectText != null && pattern != null && isSimpleSubject(value) {
+                    return EqualityTest(subjectText, c.exprTypes[value.id()], pattern)
+                }
+            }
+            return null
+        }
+        _ -> return null
+    }
+}
+
+// A name, `this` or a chain of properties: safe to read more than once
+fn isSimpleSubject(e: Expr): Bool = match e {
+    Variable(_, _, _) -> true
+    ThisExpr(_, _) -> true
+    Get(obj, _, _, safe, _) -> !safe && isSimpleSubject(obj)
+    _ -> false
+}
+
+// The pattern for a constant compared with: a literal, or an enum's variant without fields
+fn patternFor(src: Source, c: Checker, e: Expr, subjectType: Type?): String? = match e {
+    IntLit(_, _, _) -> src.textOf(e)
+    StringLit(_, _, _) -> src.textOf(e)
+    CharLit(_, _, _) -> src.textOf(e)
+    BoolLit(_, _, _) -> src.textOf(e)
+    NullLit(_, _) -> "null"
+    Unary(op, operand, _, _) -> if op.type == MINUS && operand is IntLit { src.textOf(e) } else { null }
+    Variable(name, _, _) -> if isVariantOf(c, subjectType, name) { name } else { null }
+    Get(Variable(owner, _, _), name, _, _, _) -> if isVariantOf(c, subjectType, name) { "{owner}.{name}" } else { null }
+    _ -> null
+}
+
+fn isVariantOf(c: Checker, t: Type?, name: String): Bool {
+    if t == null {
+        return false
+    }
+    let cases = c.matchCases(t)
+    return cases != null && cases.contains(name)
+}
+
+// [text]'s lines after the first, indented by [by] more (or less, when [by] is empty and [less] is set)
+fn shifted(text: String, by: String): String {
+    let lines = text.split("\n")
+    return lines.mapIndexed({ i, l -> if i == 0 || l.isEmpty() { l } else { by + l } }).joinToString("\n")
+}
+
+fn unshifted(text: String, by: String): String {
+    let lines = text.split("\n")
+    return lines.mapIndexed({ i, l -> if i > 0 && l.startsWith(by) { l.substring(by.length) } else { l } }).joinToString("\n")
+}
+
+// `match x { 1 -> a  _ -> b }` -> `if x == 1 { a } else { b }`
+fn matchToIfIntention(src: Source, c: Checker, e: Expr, cursor: Pos, out: MutableList<Intention>) {
+    match e {
+        MatchExpr(subject, arms, at, _) -> {
+            if subject == null || arms.isEmpty() || !isSimpleSubject(subject) {
+                return
+            }
+            let s = subject
+            let subjectText = src.textOf(s)
+            let end = src.endOf(e)
+            if subjectText == null || end == null {
+                return
+            }
+            let subjectType = c.exprTypes[s.id()]
+            let indent = src.indentOf(at.line)
+            let out2 = StringBuilder()
+            for i in 0..<arms.size {
+                let arm = arms[i]
+                let p = arm.pattern
+                if p == null || arm.guard != null || arm.condition != null {
+                    return
+                }
+                let pattern = p
+                let last = i == arms.size - 1
+                let wildcard = pattern is WildcardPattern
+                if wildcard != last {
+                    return
+                }
+                let arrow = arrowAfter(src, pattern.pos())
+                if arrow < 0 {
+                    return
+                }
+                let body = armBody(src, arm, arrow, indent)
+                if body == null {
+                    return
+                }
+                if wildcard {
+                    out2.append(" else ").append(body)
+                    continue
+                }
+                let patternText = src.slice(pattern.pos(), src.tokens[arrow].pos).trim()
+                let ok = match pattern {
+                    LiteralPattern(_, _) -> true
+                    NamePattern(name, _, _) -> isVariantOf(c, subjectType, name)
+                    ConstructorPattern(path, args, _, _) -> args == null && isVariantOf(c, subjectType, path[path.size - 1])
+                    _ -> false
+                }
+                if !ok {
+                    return
+                }
+                out2.append(if i == 0 { "if " } else { " else if " }).append("{subjectText} == {patternText} ").append(body)
+            }
+            out.add(Intention("Replace 'match' with 'if'", "refactor.rewrite", [change(at, end, out2.toString())]))
+        }
+        _ -> {}
+    }
+}
+
+// The `->` after a match arm's pattern, by token index, or -1
+fn arrowAfter(src: Source, p: Pos): Int {
+    var i = src.indexAt(p)
+    if i < 0 {
+        return -1
+    }
+    while i < src.tokens.size && src.tokens[i].type != ARROW && src.tokens[i].type != NEWLINE {
+        i += 1
+    }
+    return if i < src.tokens.size && src.tokens[i].type == ARROW { i } else { -1 }
+}
+
+// A match arm's body as an `if` block: `{ ... }` as written (one level less indented), or the expression in braces
+fn armBody(src: Source, arm: MatchArm, arrow: Int, indent: String): String? {
+    let next = src.nextAfter(arrow)
+    if next < 0 {
+        return null
+    }
+    if src.tokens[next].type == LBRACE {
+        let b = src.braces(src.tokens[next].pos)
+        return if b != null { unshifted(b.text, "    ") } else { null }
+    }
+    let statements = arm.body.statements
+    if statements.size != 1 {
+        return null
+    }
+    let end = src.a.ends[stmtId(statements[0])]
+    if end == null {
+        return null
+    }
+    let code = src.slice(src.tokens[next].pos, end)
+    return "\{\n{indent}    {code}\n{indent}\}"
+}
+
+// In a class body: an action for each method the class could override
+fn overrideIntentions(src: Source, c: Checker, program: List<Stmt>, cursor: Pos, out: MutableList<Intention>) {
+    let classes = mutableListOf<Stmt>()
+    allDecls(program, classes)
+    var found: ClassNode? = null
+    var foundEnd = cursor
+    for s in classes {
+        match s {
+            ClassDecl(d) -> {
+                let end = src.a.ends[d.id]
+                if end != null && before(d.pos, cursor) && before(cursor, end) {
+                    // Not inside one of its methods
+                    let inMethod = d.members.any({ m ->
+                        match m {
+                            FnDecl(f) -> before(f.pos, cursor) && before(cursor, src.a.ends[f.id] ?? f.pos)
+                            _ -> false
+                        }
+                    })
+                    if !inMethod {
+                        found = d
+                        foundEnd = end
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+    let klass = found
+    if klass == null {
+        return
+    }
+    let info = match c.declInfos[klass.id] {
+        IsClass(i) -> i
+        _ -> null
+    }
+    if info == null {
+        return
+    }
+    // The class's `}`, on a line of its own
+    let closeLine = foundEnd.line
+    let line = if closeLine >= 1 && closeLine <= src.lines.size { src.lines[closeLine - 1] } else { "" }
+    if line.trim() != "\}" || foundEnd.col < 2 {
+        return
+    }
+    let indent = src.indentOf(klass.pos.line)
+    let stubs = c.overridableStubs(info)
+    for stub in stubs.take(25) {
+        let name = stub.substring("override fn ".length).split("(")[0]
+        let at = Pos(closeLine, 1, "")
+        out.add(Intention("Override '{name}'", "refactor", [change(at, at, "{indent}    {stub}\n")]))
+    }
+}
+
+// The quick fix for a call of a function that doesn't exist: `fn name(...)` (or a class, for a capitalized name),
+// after the declaration the call is in
+fn createFromUsage(a: Analysis, call: UnknownCall, at: Pos): Intention? {
+    let program = a.program
+    if program == null {
+        return null
+    }
+    let lines = a.text.lines()
+    // The top-level declaration the call is in
+    var after: Pos? = null
+    for s in program {
+        let end = a.ends[stmtId(s)]
+        if end != null && before(s.pos(), at) && before(at, end) {
+            after = match s {
+                FnDecl(_) -> end
+                ClassDecl(_) -> end
+                TestDecl(_, _, _, _) -> end
+                _ -> null
+            }
+        }
+    }
+    let isClass = call.name.isNotEmpty() && call.name[0].isLetter() && call.name[0] == call.name.substring(0, 1).uppercase()[0]
+    let decl = if isClass {
+        "class {call.name}({call.params.map({ p -> "let {p}" }).joinToString(", ")})"
+    } else {
+        "fn {call.name}({call.params.joinToString(", ")}){if call.returns != null { ": {call.returns ?? ""}" } else { "" }} \{\n    panic(\"Not written yet\")\n\}"
+    }
+    let title = if isClass { "Create class '{call.name}'" } else { "Create function '{call.name}'" }
+    let place = after
+    if place != null {
+        let p = place
+        return Intention(title, "quickfix", [change(p, p, "\n\n{decl}")])
+    }
+    // At the end of the file
+    let lastLine = lines.size
+    let lastText = if lastLine > 0 { lines[lastLine - 1] } else { "" }
+    let endPos = Pos(maxOf(lastLine, 1), utf16Count(lastText) + 1, "")
+    let gap = if a.text.endsWith("\n") { "\n" } else { "\n\n" }
+    return Intention(title, "quickfix", [change(endPos, endPos, "{gap}{decl}\n")])
+}
+
+fn leadingSpaces(line: String): String {
+    let out = StringBuilder()
+    for ch in line {
+        if ch != ' ' && ch != '\t' {
+            break
+        }
+        out.append(ch)
+    }
+    return out.toString()
+}
+
+fn utf16Count(s: String): Int {
+    var n = 0
+    for ch in s {
+        n += if ch.code >= 65536 { 2 } else { 1 }
+    }
+    return n
+}
+
+// The index in [line] of UTF-16 column [col] (from 0)
+fn charIndex(line: String, col: Int): Int {
+    var units = 0
+    var i = 0
+    for ch in line {
+        if units >= col {
+            return i
+        }
+        units += if ch.code >= 65536 { 2 } else { 1 }
+        i += 1
+    }
+    return i
+}

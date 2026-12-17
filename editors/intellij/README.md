@@ -14,7 +14,10 @@ It gives `.zyn` files:
   comment toggling (Ctrl+/ / Cmd+/) and brace matching
 - ▶ next to `fn main` and each `test`, and a Zyn run configuration
 - from Zyn's language server (`zyn lsp`):
-  - errors and warnings as you type, with quick fixes (Alt+Enter)
+  - errors and warnings as you type, with quick fixes (Alt+Enter); unused and unreachable code grayed out,
+    deprecated Java APIs struck out
+  - intentions (Alt+Enter): add or remove a type, convert to string interpolation, invert an `if`, replace
+    `if` with `match` and back, override a method, create a function or class from a call
   - completion (also after a `.`) that adds the imports it needs, puts what fits first, shows docs, writes
     out methods to override and offers postfix templates like `.if`, `.for` and `.nn`
   - quick documentation (Ctrl+Q / F1 on macOS, or hover) and parameter info (Ctrl+P / Cmd+P)

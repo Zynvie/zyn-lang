@@ -26,6 +26,7 @@ import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains}
 import lsp.uris.{fileOf, uriOf}
 import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, isUpper}
 import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
+import lsp.intentions.{Intention, intentionsAt, createFromUsage}
 import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName}
 
 // ---- Messages ----
@@ -44,7 +45,7 @@ fn runLanguageServer(): Int {
             if line == null {
                 return 1
             }
-            let header = line ?? ""
+            let header = line
             if header.isEmpty() {
                 reading = false
             } else if header.lowercase().startsWith("content-length:") {
@@ -58,7 +59,7 @@ fn runLanguageServer(): Int {
         if body == null {
             return 1
         }
-        match parseJson(body ?? "") {
+        match parseJson(body) {
             Ok(message) -> server.handle(message)
             Err(_) -> {}
         }
@@ -203,17 +204,17 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let id = message.get("id")
         let params = message.get("params") ?? jobj(mutableMapOf<String, Json>())
-        if !KNOWN_METHODS.contains(method ?? "") {
+        if !KNOWN_METHODS.contains(method) {
             if id != null {
                 respondError(id, -32601, "Unknown method {method}")
             }
             return
         }
         requestFailure = null
-        match runCatching({ dispatch(method ?? "", params) }) {
+        match runCatching({ dispatch(method, params) }) {
             Ok(result) -> {
                 if id != null && result != null {
-                    respond(id, result ?? JsonNull)
+                    respond(id, result)
                 }
             }
             Err(error) -> {
@@ -371,11 +372,11 @@ class LanguageServer(let output: (Json) -> Unit) {
                 if text == null || r == null {
                     return jarray([])
                 }
-                let from = r?.get("start")?.get("line")?.int() ?? 0
-                let endLine = r?.get("end")?.get("line")?.int() ?? from
+                let from = r.get("start")?.get("line")?.int() ?? 0
+                let endLine = r.get("end")?.get("line")?.int() ?? from
                 // A range up to the start of a line doesn't take that line in
-                let to = if endLine > from && r?.get("end")?.get("character")?.int() == 0 { endLine - 1 } else { endLine }
-                return rangeFormattingEdits(text ?? "", uri, from, to)
+                let to = if endLine > from && r.get("end")?.get("character")?.int() == 0 { endLine - 1 } else { endLine }
+                return rangeFormattingEdits(text, uri, from, to)
             }
             "textDocument/onTypeFormatting" -> {
                 let uri = uriOfParams(params)
@@ -384,7 +385,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                     return jarray([])
                 }
                 let at = params.get("position")
-                return onTypeFormattingEdits(source ?? "", uri, params.get("ch")?.text() ?? "", at?.get("line")?.int() ?? 0, at?.get("character")?.int() ?? 0)
+                return onTypeFormattingEdits(source, uri, params.get("ch")?.text() ?? "", at?.get("line")?.int() ?? 0, at?.get("character")?.int() ?? 0)
             }
             "textDocument/selectionRange" -> {
                 let uri = uriOfParams(params)
@@ -456,7 +457,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             "documentLinkProvider": jobj(["resolveProvider": JsonBool(false)]),
             "linkedEditingRangeProvider": JsonBool(true),
             "signatureHelpProvider": jobj(["triggerCharacters": jarray([jstr("("), jstr(",")]), "retriggerCharacters": jarray([jstr(",")])]),
-            "codeActionProvider": jobj(["codeActionKinds": jarray([jstr("quickfix"), jstr("source.organizeImports"), jstr("source.addMissingImports")])]),
+            "codeActionProvider": jobj(["codeActionKinds": jarray([jstr("quickfix"), jstr("refactor"), jstr("refactor.rewrite"), jstr("source.organizeImports"), jstr("source.addMissingImports")])]),
         ])
         return jobj(["capabilities": capabilities, "serverInfo": jobj(["name": jstr("zyn"), "version": jstr(ZYN_VERSION)])])
     }
@@ -563,11 +564,11 @@ class LanguageServer(let output: (Json) -> Unit) {
         if dir == null {
             return null
         }
-        let known = projects[dir ?? ""]
+        let known = projects[dir]
         if known != null {
             return known
         }
-        let d = dir ?? ""
+        let d = dir
         let text = readFile("{d}/{BUILD_FILE}").getOrElse("")
         let state = match catchingErrors({ readProject(d, text) }) {
             Ok(p) -> ProjectState(d, p, null)
@@ -617,9 +618,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                 if f == null {
                     continue
                 }
-                let rel = relativeTo(f ?? "", baseDir)
+                let rel = relativeTo(f, baseDir)
                 if rel != null {
-                    virtual[rel ?? ""] = t
+                    virtual[rel] = t
                 }
             }
         }
@@ -662,12 +663,24 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             let warning = d.kind == "Warning"
             let list = byUri[uri] ?? mutableListOf<Json>()
-            list.add(jobj([
-                "range": rangeAt(if uri == a.uri { a } else { null }, p),
-                "severity": jint(if warning { 2 } else { 1 }),
-                "source": jstr("zyn"),
-                "message": jstr(if warning { d.message } else { "{d.kind}: {d.message}" }),
-            ]))
+            let diagnostic = mutableMapOf<String, Json>()
+            diagnostic["range"] = rangeAt(if uri == a.uri { a } else { null }, p)
+            // Code a warning is about that goes further than a name: up to where its last node ends
+            let checker = a.checker
+            let endId = if checker != null { checker.warningEnds[p] } else { null }
+            let end = if endId != null && uri == a.uri { a.ends[endId] } else { null }
+            if warning && end != null {
+                diagnostic["range"] = range(p.line - 1, p.col - 1, end.line - 1, end.col - 1)
+            }
+            diagnostic["severity"] = jint(if warning { 2 } else { 1 })
+            diagnostic["source"] = jstr("zyn")
+            diagnostic["message"] = jstr(if warning { d.message } else { "{d.kind}: {d.message}" })
+            // Editors gray out what isn't needed and strike out what's deprecated
+            let tags = diagnosticTags(d.message)
+            if warning && tags.isNotEmpty() {
+                diagnostic["tags"] = jarray(tags.map({ t -> jint(t) }))
+            }
+            list.add(jobj(diagnostic))
             byUri[uri] = list
         }
         if !byUri.containsKey(a.uri) {
@@ -755,7 +768,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 continue
             }
             let at = node.pos()
-            if at.line == p.line && p.col >= at.col && p.col <= at.col + utf16Length(name ?? "") {
+            if at.line == p.line && p.col >= at.col && p.col <= at.col + utf16Length(name) {
                 return node
             }
         }
@@ -764,7 +777,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             return null
         }
         let tokens = a.tokens ?? []
-        let index = i ?? 0
+        let index = i
         let token = tokens[index]
         let before = if index > 0 { tokens[index - 1] } else { null }
         // A declaration's name comes after its keyword (or after the receiver of an extension: fn String.shout)
@@ -917,7 +930,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                     if owner == null {
                         return null
                     }
-                    let base = match owner ?? "" {
+                    let base = match owner {
                         "MutableList" -> "List"
                         "MutableMap" -> "Map"
                         other -> other
@@ -963,7 +976,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let line = target.line - 1
         let col = target.col - 1
-        return jobj(["uri": jstr(uri ?? ""), "range": range(line, col, line, col)])
+        return jobj(["uri": jstr(uri), "range": range(line, col, line, col)])
     }
 
     // ---- The symbol index ----
@@ -981,7 +994,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         let programs = mutableMapOf<String, List<Stmt>>()
         for u, _ in docs {
             let f = fileOf(u)
-            if f == null || nameOf(f ?? "") == BUILD_FILE || (findProjectDir(f ?? "") ?? "") != key {
+            if f == null || nameOf(f) == BUILD_FILE || (findProjectDir(f) ?? "") != key {
                 continue
             }
             let a = current(u)
@@ -1102,10 +1115,10 @@ class LanguageServer(let output: (Json) -> Unit) {
             return opened
         }
         let f = fileOf(uri)
-        if f == null || !fileExists(f ?? "") || isDirectory(f ?? "") {
+        if f == null || !fileExists(f) || isDirectory(f) {
             return null
         }
-        return readFile(f ?? "").getOrNull()
+        return readFile(f).getOrNull()
     }
 
     // ---- Project symbols ----
@@ -1142,7 +1155,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         let out = mutableListOf<Json>()
         for u in uris {
             let f = fileOf(u)
-            if f != null && nameOf(f ?? "") == BUILD_FILE {
+            if f != null && nameOf(f) == BUILD_FILE {
                 continue
             }
             var program: List<Stmt>? = null
@@ -1151,7 +1164,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             } else {
                 let text = textOf(u)
                 if text != null {
-                    program = analyzeDocument(u, text ?? "", docs, null).program
+                    program = analyzeDocument(u, text, docs, null).program
                 }
             }
             if program == null {
@@ -1184,7 +1197,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if key == null {
             return JsonNull
         }
-        let k = key ?? SymbolKey("", 0, 0, "")
+        let k = key
         let ownKinds = current(uri)?.index()?.kinds
         let kind = projectIndex(uri).kinds[k] ?? (if ownKinds != null { ownKinds[k] } else { null })
         if kind == null || (kind.type != "function" && kind.type != "method") {
@@ -1226,8 +1239,8 @@ class LanguageServer(let output: (Json) -> Unit) {
             if program == null || text == null {
                 continue
             }
-            let lines = (text ?? "").lines()
-            let spans = fnSpans(program ?? [], text ?? "")
+            let lines = text.lines()
+            let spans = fnSpans(program, text)
             // The innermost function holding each use (-1: the top level of the file)
             let groups = list.groupBy({ o ->
                 var best = -1
@@ -1267,7 +1280,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if text == null {
                 return jarray([])
             }
-            a = analyzeDocument(key.uri, text ?? "", docs, null)
+            a = analyzeDocument(key.uri, text, docs, null)
         }
         let analysis = a ?? panic("unreachable")
         let span = fnSpans(analysis.program ?? [], analysis.text).find({ s -> s.decl.name == key.name && s.start.line == key.line })
@@ -1304,7 +1317,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if target == null {
                 continue
             }
-            let t = target ?? key
+            let t = target
             let kind = index.kinds[t] ?? own.kinds[t]
             if kind == null || (kind.type != "function" && kind.type != "method") {
                 continue
@@ -1328,7 +1341,7 @@ class LanguageServer(let output: (Json) -> Unit) {
     fn codeLenses(params: Json): Json {
         let uri = uriOfParams(params)
         let f = fileOf(uri)
-        if f != null && nameOf(f ?? "") == BUILD_FILE {
+        if f != null && nameOf(f) == BUILD_FILE {
             return jarray([])
         }
         let a = current(uri)
@@ -1417,7 +1430,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if text == null {
             return JsonNull
         }
-        let lines = (text ?? "").lines()
+        let lines = text.lines()
         if p.line - 1 >= lines.size {
             return JsonNull
         }
@@ -1534,7 +1547,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let labels = candidates.map({ sig -> signature(name, sig, sig.kind == KindConstructor) })
         let paramTexts = candidates.map({ sig -> sig.params.map({ sp -> (if sp.vararg { "vararg " } else { "" }) + "{sp.name}: {show(sp.type)}" }) })
-        var active = if chosen != null { candidates.indexOf(chosen ?? candidates[0]) } else { -1 }
+        var active = if chosen != null { candidates.indexOf(chosen) } else { -1 }
         if active < 0 {
             active = 0
             var i = paramTexts.size - 1
@@ -1547,7 +1560,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let wanted = named
         let activeParam = if wanted != null {
-            if active < candidates.size { candidates[active].params.map({ sp -> sp.name }).indexOf(wanted ?? "") } else { 0 }
+            if active < candidates.size { candidates[active].params.map({ sp -> sp.name }).indexOf(wanted) } else { 0 }
         } else {
             argIndex
         }
@@ -1575,11 +1588,11 @@ class LanguageServer(let output: (Json) -> Unit) {
         if key == null {
             requestFailed("There's nothing to rename here: only names declared in Zyn code can be renamed")
         }
-        let here = current(uri)?.index()?.of(key ?? SymbolKey("", 0, 0, ""))?.find({ o -> o.contains(uri, p.line, p.col) })
+        let here = current(uri)?.index()?.of(key)?.find({ o -> o.contains(uri, p.line, p.col) })
         if here == null {
             panic("No occurrence at the cursor")
         }
-        return here ?? panic("unreachable")
+        return here
     }
 
     fn prepareRename(params: Json): Json {
@@ -1595,7 +1608,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if newName == null {
             requestFailed("No new name")
         }
-        let name = newName ?? ""
+        let name = newName
         renamable(uri, p)
         let key = symbolAt(uri, p) ?? SymbolKey("", 0, 0, "")
         if !isName(name) {
@@ -1689,14 +1702,14 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         var col = target.col - 1
         if name != null {
-            let lines = (textOf(uri ?? "") ?? "").lines()
+            let lines = (textOf(uri) ?? "").lines()
             let line = if target.line - 1 >= 0 && target.line - 1 < lines.size { lines[target.line - 1] } else { "" }
-            let found = wordAt(line, name ?? "", minOf(maxOf(col, 0), line.length), true)
+            let found = wordAt(line, name, minOf(maxOf(col, 0), line.length), true)
             if found >= 0 {
                 col = found
             }
         }
-        return jobj(["uri": jstr(uri ?? ""), "range": range(target.line - 1, col, target.line - 1, col)])
+        return jobj(["uri": jstr(uri), "range": range(target.line - 1, col, target.line - 1, col)])
     }
 
     // For a class or interface: the classes that extend or implement it (also through others). For a method: the
@@ -1707,7 +1720,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if key == null {
             return jarray([])
         }
-        let k = key ?? SymbolKey("", 0, 0, "")
+        let k = key
         let classes = projectClasses(uri)
         let target = classes.find({ f -> f.uri == k.uri && f.decl.pos.line == k.line && f.decl.pos.col == k.col })
         let places = mutableListOf<FoundPlace>()
@@ -1811,7 +1824,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if key == null {
             return JsonNull
         }
-        let k = key ?? SymbolKey("", 0, 0, "")
+        let k = key
         let found = projectClasses(uri).find({ f -> f.uri == k.uri && f.decl.pos.line == k.line && f.decl.pos.col == k.col })
         return if found == null { JsonNull } else { jarray([typeItem(found)]) }
     }
@@ -1898,10 +1911,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             return JsonNull
         }
         let index = a.index()
-        if index == null {
-            return JsonNull
-        }
-        let k = key ?? SymbolKey("", 0, 0, "")
+        let k = key
         let kind = index.kinds[k]
         if k.uri != uri || kind == null || (kind.type != "variable" && kind.type != "parameter") {
             return JsonNull
@@ -1930,7 +1940,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let root = normalize(absolutePath(a.baseDir))
         let selfFile = fileOf(uri)
-        let self = if selfFile != null { normalize(absolutePath(selfFile ?? "")) } else { "" }
+        let self = if selfFile != null { normalize(absolutePath(selfFile)) } else { "" }
         let project = projectOf(selfFile)?.project
         var files: List<String> = []
         if project != null {
@@ -1947,10 +1957,10 @@ class LanguageServer(let output: (Json) -> Unit) {
                 continue
             }
             let rel = relativeTo(abs, root)
-            if rel == null || (rel ?? "").startsWith("..") {
+            if rel == null || rel.startsWith("..") {
                 continue
             }
-            let r = rel ?? ""
+            let r = rel
             let module = r.substring(0, r.length - 4).replace("/", ".")
             if !module.split(".").all({ part -> isModulePart(part) }) {
                 continue
@@ -1959,7 +1969,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if text == null {
                 continue
             }
-            out.addAll(zynDeclarations(module, text ?? ""))
+            out.addAll(zynDeclarations(module, text))
         }
         return out
     }
@@ -2159,7 +2169,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 StmtNode(s) -> match s {
                     ClassDecl(d) -> {
                         let end = bodyBrace(tokens, d.pos.line, d.pos.col)
-                        let inside = end != null && cursor.line > d.pos.line && (cursor.line < (end?.line ?? 0) || (cursor.line == (end?.line ?? 0) && cursor.col <= (end?.col ?? 0)))
+                        let inside = end != null && cursor.line > d.pos.line && (cursor.line < (end.line) || (cursor.line == (end.line) && cursor.col <= (end.col)))
                         let f = found
                         if inside && (f == null || d.pos.line > f.line || (d.pos.line == f.line && d.pos.col > f.col)) {
                             found = d.pos
@@ -2192,7 +2202,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if pos == null {
             return null
         }
-        let at = pos ?? panic("unreachable")
+        let at = pos
         return jobj(["uri": jstr(uri), "file": jstr(at.file), "line": jint(at.line)])
     }
 
@@ -2210,11 +2220,11 @@ class LanguageServer(let output: (Json) -> Unit) {
         if sig == null {
             return null
         }
-        let decl = sig?.decl
+        let decl = sig.decl
         if decl != null {
             return declData(uri, decl.pos)
         }
-        let receiver = sig?.receiver
+        let receiver = sig.receiver
         let key = if receiver != null { "{simpleName(receiver) ?? ""}.{mem.name}" } else { mem.name }
         return if STDLIB_DOCS.containsKey(key) { jobj(["doc": jstr(key)]) } else { null }
     }
@@ -2226,8 +2236,8 @@ class LanguageServer(let output: (Json) -> Unit) {
             return item
         }
         var doc: String? = null
-        let key = extra?.get("doc")?.text()
-        let property = extra?.get("property")?.text()
+        let key = extra.get("doc")?.text()
+        let property = extra.get("property")?.text()
         if key != null {
             let d = STDLIB_DOCS[key]
             doc = if d != null { plainLinks(d) } else { null }
@@ -2235,10 +2245,10 @@ class LanguageServer(let output: (Json) -> Unit) {
             let d = STDLIB_PROPERTY_DOCS[property]
             doc = if d != null { plainLinks(d) } else { null }
         } else {
-            let uri = extra?.get("uri")?.text() ?? ""
+            let uri = extra.get("uri")?.text() ?? ""
             let a = current(uri) ?? lastGood[uri]
             if a != null {
-                doc = commentAbove(declSource(a, extra?.get("file")?.text() ?? ""), extra?.get("line")?.int() ?? 0)
+                doc = commentAbove(declSource(a, extra.get("file")?.text() ?? ""), extra.get("line")?.int() ?? 0)
             }
         }
         if doc == null {
@@ -2259,7 +2269,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 items[label] = jobj(["label": jstr(label), "kind": jint(kind), "detail": jstr(detail)])
             }
         }
-        let analysis = a ?? panic("unreachable")
+        let analysis = a
         let zyn = if java { [] } else { importables(uri, analysis) }
         let javaNames = if java { analysis.loader.java.allNames() } else { [] }
         if inBraces {
@@ -2336,7 +2346,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if source == null {
             return jarray([])
         }
-        let lines = (source ?? "").lines()
+        let lines = source.lines()
         let lineText = if p.line - 1 < lines.size { lines[p.line - 1] } else { "" }
         let cut = charIndex(lineText, maxOf(p.col - 1, 0))
         let before = lineText.substring(0, cut)
@@ -2347,7 +2357,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
         }
         let path = fileOf(uri)
-        if path != null && nameOf(path ?? "") == BUILD_FILE {
+        if path != null && nameOf(path) == BUILD_FILE {
             // In build.zyn: what the block the cursor is in can have
             let opened = lines.take(p.line - 1).joinToString("\n") + (if p.line - 1 > 0 { "\n" } else { "" }) + before
             let block = openBlock(opened)
@@ -2382,7 +2392,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         // In a class body: the methods it could override
         let overrides = overrideCompletion(uri, lines, p, before, lineText.substring(cut))
         if overrides != null {
-            return overrides ?? JsonNull
+            return overrides
         }
 
         // Check the file with a marker name at the cursor, like IntelliJ does: `user.na|` becomes
@@ -2434,20 +2444,20 @@ class LanguageServer(let output: (Json) -> Unit) {
         let itemData = mutableMapOf<String, Json>()
         let note = { label: String, type: Type?, params: Bool?, extra: Json? ->
             if type != null && !itemTypes.containsKey(label) {
-                itemTypes[label] = type ?? tAny
+                itemTypes[label] = type
             }
             if params != null && !callables.containsKey(label) {
-                callables[label] = params ?? false
+                callables[label] = params
             }
             if extra != null && !itemData.containsKey(label) {
-                itemData[label] = extra ?? JsonNull
+                itemData[label] = extra
             }
         }
         let noteMember = { owner: Type?, mem: MemberInfo ->
             let memType = mem.type
             let sig = mem.sigs.firstOrNull()
             note(mem.name, memType ?? sig?.ret, if memType == null && sig != null { mem.sigs.any({ s -> s.params.isNotEmpty() }) } else { null },
-                if owner != null { memberData(uri, owner ?? tAny, mem) } else { null })
+                if owner != null { memberData(uri, owner, mem) } else { null })
         }
         // Values of the type wanted at the cursor come first. Functions get their parentheses, unless they're there
         // already or a function itself is wanted
@@ -2459,21 +2469,21 @@ class LanguageServer(let output: (Json) -> Unit) {
             afterWord += 1
         }
         let callFollows = after.substring(afterWord).trim().startsWith("(")
-        let wantsFunction = expected != null && (expected ?? tAny) is FnType
+        let wantsFunction = expected != null && (expected) is FnType
         let finish = {
             let out = mutableListOf<Json>()
             for key, value in items {
                 var v = value
                 let extra = itemData[key]
                 if extra != null {
-                    v = withField(v, "data", extra ?? JsonNull)
+                    v = withField(v, "data", extra)
                 }
                 let hasParams = callables[key]
                 if hasParams != null && !callFollows && !wantsFunction && v.get("insertText") == null && v.get("textEdit") == null {
-                    v = withField(withField(v, "insertText", jstr(if hasParams ?? false { "{key}($0)" } else { "{key}()" })), "insertTextFormat", jint(2))
+                    v = withField(withField(v, "insertText", jstr(if hasParams { "{key}($0)" } else { "{key}()" })), "insertTextFormat", jint(2))
                 }
                 let t = itemTypes[key]
-                if expected != null && t != null && v.get("sortText") == null && fitsExpected(t ?? tAny, expected ?? tAny) {
+                if expected != null && t != null && v.get("sortText") == null && fitsExpected(t, expected) {
                     v = withField(v, "sortText", jstr("!~{key}"))
                 }
                 out.add(v)
@@ -2510,19 +2520,19 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             if type != null {
                 // `shape.match`: a match on the value with a branch for every case, as Kotlin's postfix templates
-                let postfix = postfixMatch(c, type ?? tAny, obj, source ?? "", p)
+                let postfix = postfixMatch(c, type, obj, source, p)
                 if postfix != null {
                     items["match"] = postfix
                 }
                 // `flag.if`, `items.for`, `value.let`...
-                for template in postfixTemplates(type ?? tAny, obj, source ?? "", p) {
+                for template in postfixTemplates(type, obj, source, p) {
                     let label = template.get("label")?.text() ?? ""
                     if !items.containsKey(label) {
                         items[label] = template
                     }
                 }
                 // Extension functions of other files, for this type: offered with their import, as in Kotlin
-                let typeName = match norm(nonNull(type ?? tAny)) {
+                let typeName = match norm(nonNull(type)) {
                     SimpleType(n, _) -> n
                     _ -> null
                 }
@@ -2534,7 +2544,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                         if d.kind != ImportExtension || d.receiver != typeName || items.containsKey(d.name) {
                             continue
                         }
-                        importItem(items, d.name, 2, d.module, addImport(source ?? "", d.module, d.name, false), "0", "{d.module}.{d.name}")
+                        importItem(items, d.name, 2, d.module, addImport(source, d.module, d.name, false), "0", "{d.module}.{d.name}")
                     }
                 }
             }
@@ -2587,13 +2597,13 @@ class LanguageServer(let output: (Json) -> Unit) {
         let visible = c?.probedScope
         if c != null && visible != null {
             // What's visible at the cursor: locals, parameters, this file's and imported declarations, built-ins
-            for name, sym in visible ?? mutableMapOf<String, Sym>() {
+            for name, sym in visible {
                 let declared = declData(uri, c.declPos(sym))
                 match sym {
                     VarSym(v) -> note(name, v.type, null, declared)
                     FnSym(f) -> {
                         let sig = c.fnSigs[f.decl.id]
-                        note(name, sig?.ret, if sig != null { sig?.params?.isNotEmpty() } else { null }, declared)
+                        note(name, sig?.ret, if sig != null { sig.params.isNotEmpty() } else { null }, declared)
                     }
                     BuiltinSym(sigs) -> note(name, if sigs.any({ s -> s.receiver == null }) { sigs.firstOrNull()?.ret } else { null }, sigs.any({ s -> s.params.isNotEmpty() }), if STDLIB_DOCS.containsKey(name) { jobj(["doc": jstr(name)]) } else { null })
                     ConstructorSym(sig, _, _, _) -> note(name, sig.ret, sig.params.isNotEmpty(), declared)
@@ -2682,7 +2692,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 ImportEnum -> 13
                 _ -> 20
             }
-            importItem(items, d.name, kind, d.module, addImport(source ?? "", d.module, d.importName(), false), "1", "{d.module}.{d.name}")
+            importItem(items, d.name, kind, d.module, addImport(source, d.module, d.importName(), false), "1", "{d.module}.{d.name}")
         }
         // Java classes whose name starts with what's typed, with their jimport
         var incomplete = false
@@ -2700,7 +2710,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             for full in java.publicOf(sorted.take(60)) {
                 let simple = classSimpleName(full)
                 let pkg = classPackage(full)
-                importItem(items, simple, 7, pkg, addImport(source ?? "", pkg, simple, true), "2{javaImportRank(full)}", full)
+                importItem(items, simple, 7, pkg, addImport(source, pkg, simple, true), "2{javaImportRank(full)}", full)
             }
         }
         note("true", tBool, null, null)
@@ -2747,7 +2757,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         return jobj([
             "title": jstr(title),
             "kind": jstr(kind),
-            "diagnostics": jarray(if diagnostic != null { [diagnostic ?? JsonNull] } else { [] }),
+            "diagnostics": jarray(if diagnostic != null { [diagnostic] } else { [] }),
             "isPreferred": JsonBool(preferred),
             "edit": jobj(["changes": jobj(changes)]),
         ])
@@ -2763,20 +2773,28 @@ class LanguageServer(let output: (Json) -> Unit) {
         if a == null {
             return jarray([])
         }
-        let analysis = a ?? panic("unreachable")
+        let analysis = a
         let context = params.get("context")
         let onlyJson = context?.get("only")
         let only = if onlyJson != null && !onlyJson.isNull() { onlyJson.items().map({ o -> o.text() ?? "" }) } else { null }
-        let wanted = { kind: String -> only == null || (only ?? []).any({ o -> kind == o || kind.startsWith("{o}.") }) }
+        let wanted = { kind: String -> only == null || only.any({ o -> kind == o || kind.startsWith("{o}.") }) }
         let actions = mutableListOf<Json>()
         if wanted("quickfix") {
+            // Creating what's missing comes after importing it
+            let creates = mutableListOf<Json>()
             for d in context?.get("diagnostics")?.items() ?? [] {
-                actions.addAll(fixes(uri, source ?? "", analysis, d))
+                for f in fixes(uri, source, analysis, d) {
+                    if (f.get("title")?.text() ?? "").startsWith("Create ") {
+                        creates.add(f)
+                    } else {
+                        actions.add(f)
+                    }
+                }
                 let message = d.get("message")?.text()
                 if message == null {
                     continue
                 }
-                let unknown = unknownName(message ?? "")
+                let unknown = unknownName(message)
                 if unknown == null {
                     continue
                 }
@@ -2792,13 +2810,24 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let shown = choices.take(10)
                 for i in 0..<shown.size {
                     let ch = shown[i]
-                    actions.add(action("Import '{ch.name}' from {ch.from}", "quickfix", uri, [addImport(source ?? "", ch.from, ch.name, ch.java)], d, i == 0 && choices.size == 1))
+                    actions.add(action("Import '{ch.name}' from {ch.from}", "quickfix", uri, [addImport(source, ch.from, ch.name, ch.java)], d, i == 0 && choices.size == 1))
+                }
+            }
+            actions.addAll(creates)
+        }
+        if wanted("refactor") {
+            // Rewrites where the cursor is: add a type, invert an if, override a method, ...
+            let start = params.get("range")?.get("start")
+            let cursor = Pos((start?.get("line")?.int() ?? 0) + 1, (start?.get("character")?.int() ?? 0) + 1, analysis.file)
+            for i in intentionsAt(analysis, cursor) {
+                if wanted(i.kind) {
+                    actions.add(action(i.title, i.kind, uri, i.edits, null, false))
                 }
             }
         }
         if wanted("source.addMissingImports") {
             // Every unknown name with exactly one place to import it from
-            var newText = source ?? ""
+            var newText = source
             let names = mutableListOf<String>()
             for problem in analysis.diagnostics {
                 let unknown = unknownName(problem.message)
@@ -2816,11 +2845,11 @@ class LanguageServer(let output: (Json) -> Unit) {
                 count += 1
             }
             if count > 0 {
-                actions.add(action("Import all missing names ({count})", "source.addMissingImports", uri, [wholeText(source ?? "", newText)], null, false))
+                actions.add(action("Import all missing names ({count})", "source.addMissingImports", uri, [wholeText(source, newText)], null, false))
             }
         }
         if wanted("source.organizeImports") {
-            let change = organizeImports(source ?? "")
+            let change = organizeImports(source)
             if change != null {
                 actions.add(action("Organize imports", "source.organizeImports", uri, [change], null, false))
             }
@@ -2834,7 +2863,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if message == null {
             return []
         }
-        let msg = message ?? ""
+        let msg = message
         let start = d.get("range")?.get("start")
         let line0 = start?.get("line")?.int() ?? 0
         let col16 = start?.get("character")?.int() ?? 0
@@ -2852,13 +2881,13 @@ class LanguageServer(let output: (Json) -> Unit) {
 
         // "Unknown variable 'cout'. Did you mean 'count'?"
         let suggested = quotedAfter(msg, "Did you mean '")
-        if suggested != null && msg.contains("Did you mean '{suggested}'?") && isName(suggested ?? "") {
+        if suggested != null && msg.contains("Did you mean '{suggested}'?") && isName(suggested) {
             if col0 < chars.size && isWordStart(chars[col0]) {
                 var end = col0
                 while end < chars.size && isWordPart(chars[end]) {
                     end += 1
                 }
-                fix("Change to '{suggested}'", [TextChange(line0, col16, line0, u16(end), suggested ?? "")])
+                fix("Change to '{suggested}'", [TextChange(line0, col16, line0, u16(end), suggested)])
             }
         }
         // "'x' never changes, so it can be 'let' instead of 'var'"
@@ -2868,7 +2897,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         // Unused names
         let unused = unusedName(msg)
         if unused != null {
-            let name = unused ?? ""
+            let name = unused
             let at = wordAt(line, name, col0, true)
             if at >= 0 {
                 if msg.contains("Name it _") || msg.contains("Use _ in the pattern") {
@@ -2909,7 +2938,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let cc = close.col
                 let closeLine = lines[cl - 1]
                 let closeAt = charIndex(closeLine, cc - 1)
-                let branches = (cases ?? []).map({ b -> "{b} -> panic(\"Not written yet\")" })
+                let branches = cases.map({ b -> "{b} -> panic(\"Not written yet\")" })
                 var edit = TextChange(0, 0, 0, 0, "")
                 if closeLine.substring(0, closeAt).isBlank() {
                     // The } on its own line: a line for each branch, indented like the others
@@ -2926,7 +2955,50 @@ class LanguageServer(let output: (Json) -> Unit) {
                     let beforeClose = trimEnd(closeLine.substring(0, closeAt))
                     edit = TextChange(cl - 1, utf16Length(beforeClose), cl - 1, cc - 1, ", " + branches.joinToString(", ") + " ")
                 }
-                fix("Add the missing branches ({(cases ?? []).map({ b -> beforeChar(b, '(') }).joinToString(", ")})", [edit])
+                fix("Add the missing branches ({cases.map({ b -> beforeChar(b, '(') }).joinToString(", ")})", [edit])
+            }
+        }
+        // "Unknown function 'area'": a function (or class) for the call
+        if msg.contains("Unknown function '") && c != null {
+            let call = atCursor(c.unknownCalls, line0, col16, a.file)
+            if call != null {
+                let created = createFromUsage(a, call, Pos(line0 + 1, col16 + 1, a.file))
+                if created != null {
+                    out.add(action(created.title, "quickfix", uri, created.edits, d, false))
+                }
+            }
+        }
+        // "'?.' isn't needed: a String is never null. Use '.'"
+        if msg.startsWith("'?.' isn't needed") {
+            var i = col0 - 1
+            while i >= 0 && chars[i].isWhitespace() {
+                i -= 1
+            }
+            if i >= 1 && chars[i] == '.' && chars[i - 1] == '?' {
+                fix("Use '.'", [TextChange(line0, u16(i - 1), line0, u16(i), "")])
+            }
+        }
+        // "'??' isn't needed: ...": from the end of the left side through the right side
+        if msg.startsWith("'??' isn't needed") && c != null {
+            let endId = atCursor(c.warningEnds, line0, col16, a.file)
+            let end = if endId != null { a.ends[endId] } else { null }
+            if end != null {
+                var from = col0
+                while from > 0 && chars[from - 1] == ' ' {
+                    from -= 1
+                }
+                fix("Remove '??' and what follows it", [TextChange(line0, u16(from), end.line - 1, end.col - 1, "")])
+            }
+        }
+        // "This code is never reached": its lines go, when it starts and ends lines of its own
+        if msg == "This code is never reached" && c != null {
+            let endId = atCursor(c.warningEnds, line0, col16, a.file)
+            let end = if endId != null { a.ends[endId] } else { null }
+            if end != null && line.substring(0, col0).isBlank() {
+                let endLine = lines[end.line - 1]
+                if endLine.substring(charIndex(endLine, end.col - 1)).isBlank() {
+                    fix("Remove the code that's never reached", [TextChange(line0, 0, end.line, 0, "")])
+                }
             }
         }
         // "Mute must implement 'speak' from Speaker"
@@ -2935,8 +3007,8 @@ class LanguageServer(let output: (Json) -> Unit) {
             let tokens = a.tokens
             if stubs != null && tokens != null {
                 let indent = leadingIndent(line)
-                let body = bodyBrace(tokens ?? [], line0 + 1, col16 + 1)
-                let s = stubs ?? []
+                let body = bodyBrace(tokens, line0 + 1, col16 + 1)
+                let s = stubs
                 var edit = TextChange(0, 0, 0, 0, "")
                 if body == null {
                     // No body yet: add one
@@ -2965,14 +3037,14 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let uri = uriOfParams(params)
         let f = fileOf(uri)
-        if f != null && nameOf(f ?? "") == BUILD_FILE {
+        if f != null && nameOf(f) == BUILD_FILE {
             return jarray([])
         }
         let text = docs[uri]
         if text == null {
             return jarray([])
         }
-        let change = organizeImports(text ?? "")
+        let change = organizeImports(text)
         return jarray(if change != null { [textEdit(change)] } else { [] })
     }
 }
@@ -3046,7 +3118,7 @@ fn rankingType(wanted: Type?): Type? {
     if wanted == null {
         return null
     }
-    let n = norm(wanted ?? tAny)
+    let n = norm(wanted)
     if isError(n) || nonNull(n) == tAny || n == tUnit || n is VarType || n is ParamType {
         return null
     }
@@ -3323,7 +3395,7 @@ fn unknownName(message: String): UnknownName? {
     let rest = start + typeName.length
     let member = memberMissing(message, chars, rest)
     if member != null {
-        return UnknownName(member ?? "", typeName)
+        return UnknownName(member, typeName)
     }
     if rest < chars.size && chars[rest] == '<' {
         // <.*> : the last > that works
@@ -3332,7 +3404,7 @@ fn unknownName(message: String): UnknownName? {
             if chars[j] == '>' {
                 let found = memberMissing(message, chars, j + 1)
                 if found != null {
-                    return UnknownName(found ?? "", typeName)
+                    return UnknownName(found, typeName)
                 }
             }
             j -= 1
@@ -3367,6 +3439,17 @@ fn quotedAfter(message: String, prefix: String): String? {
 }
 
 // `'x' is never used` or `The loop variable 'x' is never used` at the start of [message]: x
+// The LSP tags of a warning: 1 (unnecessary: editors gray it out) or 2 (deprecated: struck out)
+fn diagnosticTags(message: String): List<Int> {
+    if unusedName(message) != null || message == "This code is never reached" || message.contains(" isn't needed") {
+        return [1]
+    }
+    if message.endsWith(" is deprecated") {
+        return [2]
+    }
+    return []
+}
+
 fn unusedName(message: String): String? {
     let rest = if message.startsWith("The loop variable ") { message.substring(18) } else { message }
     if !rest.startsWith("'") {

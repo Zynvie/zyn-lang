@@ -3,7 +3,7 @@
 
 import syntax.token.{Pos, Token, TokenType}
 import syntax.lexer.{Lexer}
-import syntax.ast.{Stmt, Expr, FnNode, pos}
+import syntax.ast.{Stmt, Expr, FnNode, pos, exprStart}
 import check.types.{Type, show}
 import json.{Json, get, int}
 import format.{format}
@@ -242,7 +242,7 @@ fn rangeFormattingEdits(text: String, uri: String, fromLine: Int, toLine: Int): 
         return jarray([])
     }
     let old = text.toList()
-    let new = (f ?? "").toList()
+    let new = f.toList()
     let edits = mutableListOf<Json>()
     var i = 0
     var j = 0
@@ -338,7 +338,7 @@ fn foldingRangesOf(text: String, a: Analysis?): Json {
         if end > start && !seen.containsKey(key) {
             seen[key] = true
             if kind != null {
-                ranges.add(jobj(["startLine": jint(start), "endLine": jint(end), "kind": jstr(kind ?? "")]))
+                ranges.add(jobj(["startLine": jint(start), "endLine": jint(end), "kind": jstr(kind)]))
             } else {
                 ranges.add(jobj(["startLine": jint(start), "endLine": jint(end)]))
             }
@@ -482,13 +482,7 @@ fn selectionRangesOf(text: String, tokens: List<Token>, positions: List<Json>): 
 // ---- Inlay hints ----
 
 // Where an expression starts: its leftmost part (`a` in `a.b(c).d`)
-fn startOf(e: Expr): Pos = match e {
-    Get(obj, _, _, _, _) -> startOf(obj)
-    Call(c) -> startOf(c.callee)
-    Index(obj, _, _, _) -> startOf(obj)
-    Binary(left, _, _, _, _) -> startOf(left)
-    _ -> e.pos()
-}
+fn startOf(e: Expr): Pos = exprStart(e)
 
 // True if [value] makes its type [type] obvious: a literal, or a constructor call (User("Ada", 3))
 fn obvious(value: Expr, type: Type): Bool = match value {

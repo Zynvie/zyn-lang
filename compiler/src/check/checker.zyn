@@ -10,11 +10,11 @@
 // in maps keyed by the syntax tree's node ids, for the code generator.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, nextId, pos, id}
+import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, nextId, pos, id, stmtId, stmtStart, isDeclaration}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, markTrail, undoTo, assignable, sameType}
-import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem}
+import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader}
 import check.suggest.{didYouMean}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
@@ -291,6 +291,15 @@ class Checker(let loader: ModuleLoader) {
     var probedExpected: Type? = null
     // While completing: each class's methods it could override, as declarations to fill in, by its position
     let overrideStubs = mutableMapOf<Pos, List<String>>()
+    // Warnings about values that can't be null, given only when no Java is used (Java's values can be null whatever
+    // their types say)
+    let nullWarnings = mutableListOf<Problem>()
+    // How far a warning's code goes, as the node it ends with (by id): editors mark all of it
+    let warningEnds = mutableMapOf<Pos, Int>()
+    // Calls of functions that don't exist, by the name's position: the declaration a function for them would have
+    let unknownCalls = mutableMapOf<Pos, UnknownCall>()
+    // The type wanted for the call being checked
+    var callExpected: Type? = null
 
     // Where a data type, enum or class is declared
     fn typeDeclPos(info: TypeInfo?): Pos? = match info {
@@ -687,6 +696,13 @@ class Checker(let loader: ModuleLoader) {
         scope = programScope
         checkStatements(program, null, false)
         checkMain(program)
+        if !usesJava {
+            for w in nullWarnings {
+                if !warnings.contains(w) {
+                    warnings.add(w)
+                }
+            }
+        }
         return errors.distinct().sortedBy({ e -> e.pos.col }).sortedBy({ e -> e.pos.line })
     }
 
@@ -852,6 +868,7 @@ class Checker(let loader: ModuleLoader) {
         hoist(statements)
         var result = tUnit
         var diverges = false
+        var warnedUnreachable = false
         for i in 0..<statements.size {
             let stmt = statements[i]
             let last = i == statements.size - 1
@@ -870,6 +887,18 @@ class Checker(let loader: ModuleLoader) {
                 }
             } else if checkStatement(stmt) {
                 diverges = true
+            }
+            if diverges && !warnedUnreachable {
+                // What comes after a return, break, continue or panic (declarations aside: they're hoisted)
+                let rest = statements.drop(i + 1).filter({ s -> !isDeclaration(s) })
+                if rest.isNotEmpty() {
+                    warnedUnreachable = true
+                    let at = stmtStart(rest[0])
+                    if at.file != PRELUDE_FILE {
+                        warn("This code is never reached", at)
+                        warningEnds[at] = stmtId(rest[rest.size - 1])
+                    }
+                }
             }
 
             // `if x == null \{ return \}` means x isn't null below
@@ -2244,6 +2273,12 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
+    // "an Int", "a String"
+    fn aType(t: Type): String {
+        let shown = show(t)
+        return if shown.isNotEmpty() && "AEIOU".contains(shown.substring(0, 1)) { "an {shown}" } else { "a {shown}" }
+    }
+
     fn showValue(t: Type): String = if norm(t) == tNull { "null" } else { show(t) }
 
     fn checkAssign(target: Expr, op: Token, value: Expr, at: Pos, assignId: Int) {
@@ -3110,6 +3145,48 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
+    // What a function made for a call of an unknown one would look like: a parameter for each argument (named after
+    // it when it's a name), and the type wanted where it's called, if there is one
+    fn unknownCall(name: String, call: CallNode, wanted: Type?): UnknownCall {
+        let names = mutableListOf<String>()
+        let params = mutableListOf<String>()
+        let add = { base: String, value: Expr ->
+            var n = base
+            var k = 2
+            while names.contains(n) {
+                n = "{base}{k}"
+                k += 1
+            }
+            names.add(n)
+            let t = exprTypes[value.id()]
+            params.add("{n}: {if t != null && !hasUnknowns(t) { show(t) } else { "Any" }}")
+        }
+        for i in 0..<call.args.size {
+            let a = call.args[i]
+            let base = match a {
+                Variable(v, _, _) -> v
+                Get(_, field, _, _, _) -> field
+                _ -> "p{i + 1}"
+            }
+            add(base, a)
+        }
+        for named in call.named {
+            add(named.name, named.value)
+        }
+        let returns = if wanted != null && !hasUnknowns(wanted) && norm(wanted) != tUnit { show(wanted) } else { null }
+        return UnknownCall(name, params, returns)
+    }
+
+    // True if [t] has a part that's not known yet, or wrong
+    fn hasUnknowns(t: Type): Bool = match norm(t) {
+        VarType(_) -> true
+        ErrorType -> true
+        SimpleType(_, args) -> args.any({ a -> hasUnknowns(a) })
+        FnType(params, ret) -> params.any({ p -> hasUnknowns(p) }) || hasUnknowns(ret)
+        NullableType(inner) -> hasUnknowns(inner)
+        _ -> false
+    }
+
     fn checkOverrides(info: ClassInfo) {
         if probe != null {
             overrideStubs[info.decl.pos] = overridableStubs(info)
@@ -3213,7 +3290,7 @@ class Checker(let loader: ModuleLoader) {
             if c == null {
                 continue
             }
-            for jm in javaPublicMethods(c) {
+            for jm in javaPublicMethods(c).sortedBy({ m -> javaMethodKey(m) }) {
                 let key = javaMethodKey(jm)
                 if jm.isStatic || jm.isFinal || own.contains(jm.name) || seen.contains(key) || objectMethods.contains(key) {
                     continue
@@ -3483,6 +3560,9 @@ class Checker(let loader: ModuleLoader) {
         if opType == QUESTION_QUESTION {
             let left = checkExpr(leftExpr, if expected != null { nullable(expected) } else { null })
             let right = checkExpr(rightExpr, expected ?? nonNull(left))
+            if neverNull(left) {
+                nullWarning("'??' isn't needed: the left side is {aType(left)}, which is never null", op.pos, rightExpr.id())
+            }
             let l = nonNull(left)
             guessFrom(l, right)
             let joined = join([l, right])
@@ -3499,6 +3579,10 @@ class Checker(let loader: ModuleLoader) {
             return arithmeticType(opType, left, right, at)
         }
         if opType == EQ_EQ || opType == BANG_EQ {
+            let other = if rightExpr is NullLit { left } else if leftExpr is NullLit { right } else { null }
+            if other != null && neverNull(other) {
+                nullWarning("This is always {opType == BANG_EQ}: {aType(other)} is never null", op.pos, rightExpr.id())
+            }
             guessFrom(left, right)
             let comparable = (isNumber(left) && isNumber(right)) ||
                 assignable(left, right) || assignable(right, left) ||
@@ -3796,7 +3880,34 @@ class Checker(let loader: ModuleLoader) {
             error("Can't work out the type here, so '.{name}' can't be checked. Add a type annotation", at)
             return null
         }
+        if safe && neverNull(n) {
+            nullWarning("'?.' isn't needed: {aType(n)} is never null. Use '.'", at, null)
+        }
         return n
+    }
+
+    // True for a type whose values can't be null (and that's known: not an error, a type parameter or a guess)
+    fn neverNull(t: Type): Bool {
+        let n = norm(t)
+        return !(n is NullableType || n is ErrorType || n is VarType || n is ParamType || n == tNothing || n == tAny)
+    }
+
+    fn nullWarning(message: String, at: Pos, endId: Int?) {
+        if at.file == PRELUDE_FILE {
+            return
+        }
+        nullWarnings.add(Problem("Warning", message, at))
+        if endId != null {
+            warningEnds[at] = endId
+        }
+    }
+
+    // A use of a declaration marked @Deprecated (Java's java.lang.Deprecated)
+    fn deprecatedUse(declId: Int, name: String, at: Pos) {
+        let found = annotationsOf[declId]?.find({ a -> a.c.name == "java.lang.Deprecated" })
+        if found != null && at.file != PRELUDE_FILE {
+            warn("'{name}' is deprecated", at)
+        }
     }
 
     fn property(o: Type, name: String, at: Pos): Type? {
@@ -4044,6 +4155,7 @@ class Checker(let loader: ModuleLoader) {
     // ---- Calls ----
 
     fn callType(call: CallNode, expected: Type?): Type {
+        callExpected = expected
         let callee = call.callee
         match callee {
             // geometry.distance(a, b): a function from a module
@@ -4155,8 +4267,10 @@ class Checker(let loader: ModuleLoader) {
     fn callSymbol(sym: Sym?, name: String, namePos: Pos, call: CallNode): Type? {
         match sym {
             null -> {
+                let wanted = callExpected
                 error("Unknown function '{name}'{didYouMean(name, visibleNames())}", namePos)
                 checkArgsLoosely(call)
+                unknownCalls[namePos] = unknownCall(name, call, wanted)
                 return ErrorType
             }
             InterfaceSym(_) -> {
@@ -4165,8 +4279,14 @@ class Checker(let loader: ModuleLoader) {
                 return ErrorType
             }
             ExtensionSym(_) -> return callOverloads(callableSigs(name), name, null, call)
-            FnSym(f) -> return callSig(sigOf(f), null, call, false)
+            FnSym(f) -> {
+                deprecatedUse(f.decl.id, name, namePos)
+                return callSig(sigOf(f), null, call, false)
+            }
             ConstructorSym(sig, dataInfo, variant, klass) -> {
+                if klass != null {
+                    deprecatedUse(klass.decl.id, name, namePos)
+                }
                 if dataInfo != null {
                     constructorTargets[call.id] = DataTarget(dataInfo)
                 } else if variant != null {
@@ -4342,6 +4462,7 @@ class Checker(let loader: ModuleLoader) {
         if classMethod != null {
             methodTargets[call.id] = classMethod.method
             define(namePos, classMethod.method.decl().pos, name)
+            deprecatedUse(classMethod.method.decl().id, name, namePos)
             result = callSig(methodSig(classMethod.method, classMethod.map), null, call, false)
         } else if javaFound.isNotEmpty() {
             let owner = javaMethodOwner(o, javaFound[0])
@@ -4369,7 +4490,7 @@ class Checker(let loader: ModuleLoader) {
         let info = currentClass()
         let superclass = info?.superclass
         if info == null || superclass == null {
-            error(if info == null { "'super' can only be used inside a class" } else { "{info?.name ?? ""} has no superclass" }, superPos)
+            error(if info == null { "'super' can only be used inside a class" } else { "{info.name} has no superclass" }, superPos)
             checkArgsLoosely(call)
             return ErrorType
         }
@@ -4916,7 +5037,7 @@ class Checker(let loader: ModuleLoader) {
         ConstructorPattern(path, args, _, _) -> {
             let sym = if path.size == 1 { scope.lookup(path[0]) } else { null }
             match sym {
-                ConstructorSym(_, dataInfo, _, _) -> dataInfo != null && (args == null || (args ?? []).all({ a -> irrefutable(a) }))
+                ConstructorSym(_, dataInfo, _, _) -> dataInfo != null && (args == null || args.all({ a -> irrefutable(a) }))
                 _ -> false
             }
         }
@@ -4930,7 +5051,7 @@ class Checker(let loader: ModuleLoader) {
             ConstructorSym(_, dataInfo, variant, _) -> variant?.name ?? dataInfo?.name
             _ -> null
         }
-        ConstructorPattern(path, args, _, _) -> if args == null || (args ?? []).all({ a -> irrefutable(a) }) { path.last() } else { null }
+        ConstructorPattern(path, args, _, _) -> if args == null || args.all({ a -> irrefutable(a) }) { path.last() } else { null }
         _ -> null
     }
 

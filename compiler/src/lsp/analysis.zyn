@@ -4,7 +4,7 @@
 import syntax.token.{Pos, Token}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import syntax.ast.{Stmt}
+import syntax.ast.{Stmt, noteEnds, nodeEnds}
 import report.{sources, catchingErrors, StopError}
 import check.checker.{Checker}
 import check.modules.{ModuleLoader}
@@ -18,6 +18,8 @@ import lsp.index.{SymbolIndex, IndexBuilder}
 // ("" for none). [tokens], [program] and [checker] are null if checking stopped before them
 class Analysis(let uri: String, let text: String, let file: String, let baseDir: String, let tokens: List<Token>?, let program: List<Stmt>?, let checker: Checker?, let diagnostics: List<Problem>, let loader: ModuleLoader) {
     var nodesMade: SourceIndex? = null
+    // Where each node ends, by its id
+    var ends: Map<Int, Pos> = mutableMapOf()
     var indexMade: SymbolIndex? = null
 
     // Declarations and names in the program, found by position
@@ -81,6 +83,7 @@ fn analyzeText(uri: String, text: String, file: String, baseDir: String, virtual
     var tokens: List<Token>? = null
     var program: List<Stmt>? = null
     var checker: Checker? = null
+    var ends = mutableMapOf<Int, Pos>()
     sources[file] = text
     let prelude = preludeProgram()
     let result = catchingErrors({
@@ -88,7 +91,10 @@ fn analyzeText(uri: String, text: String, file: String, baseDir: String, virtual
         let lexed = lexer.tokenize()
         tokens = lexed
         let parser = Parser(lexed, false, true)
+        noteEnds(true)
         let parsed = parser.parseProgram()
+        noteEnds(false)
+        ends = nodeEnds.toMutableMap()
         program = parsed
         for e in lexer.errors + parser.errors {
             diagnostics.add(problemOf(e))
@@ -106,7 +112,10 @@ fn analyzeText(uri: String, text: String, file: String, baseDir: String, virtual
         Err(e) -> diagnostics.add(problemOf(e))
         Ok(_) -> {}
     }
-    return Analysis(uri, text, file, baseDir, tokens, program, checker, diagnostics.distinct(), loader)
+    noteEnds(false)
+    let a = Analysis(uri, text, file, baseDir, tokens, program, checker, diagnostics.distinct(), loader)
+    a.ends = ends
+    return a
 }
 
 // The checker's tables for editors, one line each, sorted: for tests

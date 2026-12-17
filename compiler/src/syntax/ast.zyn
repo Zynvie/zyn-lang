@@ -7,10 +7,51 @@ import syntax.token.{Pos, Token}
 
 var lastId = 0
 
+// Where nodes end (just after their last token), noted while a parser is asked to, for editors
+let nodeEnds = mutableMapOf<Int, Pos>()
+var notingEnds = false
+var lastTokenEnd = Pos(0, 0, "")
+
 // A new node id
 fn nextId(): Int {
     lastId += 1
+    if notingEnds {
+        nodeEnds[lastId] = lastTokenEnd
+    }
     return lastId
+}
+
+// Starts or stops noting where nodes end; starting forgets what was noted before
+fn noteEnds(on: Bool) {
+    if on {
+        nodeEnds.clear()
+    }
+    notingEnds = on
+}
+
+fn isNotingEnds(): Bool = notingEnds
+
+// What the parser just read ends at [end]
+fn tokenRead(end: Pos) {
+    lastTokenEnd = end
+}
+
+// Just after [t]: its text can span lines (a multi-line string)
+fn tokenEnd(t: Token): Pos {
+    let lines = t.text.split("\n")
+    if lines.size == 1 {
+        return Pos(t.pos.line, t.pos.col + utf16Size(t.text), t.pos.file)
+    }
+    return Pos(t.pos.line + lines.size - 1, utf16Size(lines[lines.size - 1]) + 1, t.pos.file)
+}
+
+// How many UTF-16 units [s] takes, as editors count columns
+fn utf16Size(s: String): Int {
+    var n = 0
+    for c in s {
+        n += if c.code > 65535 { 2 } else { 1 }
+    }
+    return n
 }
 
 // A type written in source code
@@ -277,4 +318,53 @@ fn Stmt.pos(): Pos = match this {
     InitBlock(_, p, _) -> p
     ImportStmt(_, _, p, _, _, _) -> p
     TestDecl(_, _, p, _) -> p
+}
+
+// A statement's node id
+fn stmtId(s: Stmt): Int = match s {
+    LetStmt(d) -> d.id
+    AssignStmt(_, _, _, _, i) -> i
+    ExprStmt(_, _, i) -> i
+    WhileStmt(_, _, _, i) -> i
+    ForStmt(_, _, _, _, i) -> i
+    BreakStmt(_, i) -> i
+    ContinueStmt(_, i) -> i
+    FnDecl(d) -> d.id
+    ReturnStmt(_, _, i) -> i
+    DataDecl(d) -> d.id
+    EnumDecl(d) -> d.id
+    ClassDecl(d) -> d.id
+    InitBlock(_, _, i) -> i
+    ImportStmt(_, _, _, i, _, _) -> i
+    TestDecl(_, _, _, i) -> i
+}
+
+// True for a declaration: it's hoisted, so where it's written doesn't matter
+fn isDeclaration(s: Stmt): Bool = match s {
+    FnDecl(_) -> true
+    DataDecl(_) -> true
+    EnumDecl(_) -> true
+    ClassDecl(_) -> true
+    ImportStmt(_, _, _, _, _, _) -> true
+    TestDecl(_, _, _, _) -> true
+    _ -> false
+}
+
+// Where an expression's code starts: `a.b(c)` starts at `a`, `x + y` at `x` (their own positions are the name, the
+// parenthesis or the operator)
+fn exprStart(e: Expr): Pos = match e {
+    Get(obj, _, _, _, _) -> exprStart(obj)
+    Call(c) -> exprStart(c.callee)
+    Index(obj, _, _, _) -> exprStart(obj)
+    Binary(left, _, _, _, _) -> exprStart(left)
+    RangeExpr(start, _, _, _, _) -> exprStart(start)
+    IsExpr(value, _, _, _) -> exprStart(value)
+    _ -> e.pos()
+}
+
+// Where a statement's code starts
+fn stmtStart(s: Stmt): Pos = match s {
+    ExprStmt(e, _, _) -> exprStart(e)
+    AssignStmt(target, _, _, _, _) -> exprStart(target)
+    _ -> s.pos()
 }
