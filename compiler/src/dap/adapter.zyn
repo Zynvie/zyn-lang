@@ -1,0 +1,863 @@
+// The debug adapter (`zyn dap`): editors debug Zyn programs through it, speaking the Debug Adapter Protocol on stdin
+// and stdout. The program runs in the interpreter, in this process, which stops it at breakpoints and steps through
+// it: the interpreter tells it about each statement, loop, error and output (see DebugHooks). While the program
+// runs, the adapter looks at its input every so often (inputReady), so it can pause it, or change its breakpoints.
+//
+// The program's output goes to the editor's debug console; its input reads as ended, as stdin is the editor's.
+
+import syntax.token.{Pos}
+import syntax.ast.{Stmt}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import check.modules.{ModuleLoader}
+import check.builtins.{PRELUDE, PRELUDE_FILE}
+import json.{Json, parseJson, write, get, text, int, bool, items}
+import lsp.protocol.{jstr, jint, jarray, jobj}
+import paths.{absolutePath, normalize, nameOf}
+import report.{catchingErrors, StopError}
+import interp.interpreter.{Interpreter, DebugHooks, Frame, setDebugHooks}
+import interp.values.{Env, Slot, Record, ZObject, ZRange, Fn, FnKind, ZClass, EnumType, ZModule, ExtGroup, Ambiguous, typeName}
+import interp.run.{interpret}
+
+// A checked program to debug: what a launch request comes to. [name] is its file's name in positions, [root] the
+// folder its imports are found in
+data DebugTarget(loader: ModuleLoader, program: List<Stmt>, prelude: List<Stmt>, name: String, path: String, root: String, testMode: Bool, args: List<String>)
+
+// What a launch request asks for: [program], a .zyn file (or a project's folder), run with [args]; with [tests], its
+// tests are run instead (only [testName], if it's given)
+data Launch(program: String?, args: List<String>, tests: Bool, testName: String?)
+
+// A line to stop at. [condition]: only when it's true; [hitCondition]: only on some of the times it's reached
+// ("3": the third, ">= 3", "% 3": every third); [logMessage]: print this (with {expressions}) instead of stopping
+class Breakpoint(let id: Int, let line: Int, let condition: String?, let hitCondition: String?, let logMessage: String?) {
+    var hits = 0
+}
+
+// Something with variables in it, for the editor to open: a scope's, or a value's (a list's items, ...)
+enum Handle {
+    ScopeHandle(items: List<Variable>)
+    ValueHandle(value: Any?)
+}
+
+data Variable(name: String, value: Any?)
+
+// Why the program stopped with an error
+data ErrorStop(kind: String, message: String, caught: Bool)
+
+// How the program goes on after a stop
+let RUN = 0
+let STEP_IN = 1
+let STEP_OVER = 2
+let STEP_OUT = 3
+
+// The source of the prelude (the built-in functions written in Zyn), which has no file
+let PRELUDE_REFERENCE = 1
+
+// How many statements run between looks at the editor's messages
+let POLL_EVERY = 100
+
+// Runs the adapter until the editor disconnects. [prepare] checks the program a launch request names, saying its
+// errors and warnings with the function it's given
+fn runDebugAdapter(prepare: (Launch, (String) -> Unit) -> Result<DebugTarget, String>): Int {
+    let adapter = DebugAdapter(prepare)
+    while true {
+        let message = adapter.next()
+        if message == null {
+            return 0
+        }
+        adapter.handle(message)
+    }
+    return 0
+}
+
+class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<DebugTarget, String>) : DebugHooks() {
+    var seq = 1
+    // Messages that came while the program ran, to be handled when it stops
+    let pending = mutableListOf<Json>()
+    // The editor closed the adapter's input
+    var inputEnded = false
+    var target: DebugTarget? = null
+    var interpreter: Interpreter? = null
+    var configured = false
+    var started = false
+    var ended = false
+    var noDebug = false
+    var stopOnEntry = false
+    // By file (see fileKey)
+    let breakpoints = mutableMapOf<String, List<Breakpoint>>()
+    var nextBreakpointId = 1
+    var breakOnUncaught = true
+    var breakOnCaught = false
+    // How it goes on: RUN, or a step, which stops at a statement [stepDepth] frames deep (or less)
+    var mode = RUN
+    var stepDepth = 0
+    var pauseRequested = false
+    var statements = 0
+    // Code the editor asked to evaluate is running: no stops in it
+    var evaluating = false
+    var stopped = false
+    var resume = false
+    // variablesReference n is handles[n - 1]. Forgotten when the program goes on
+    let handles = mutableListOf<Handle>()
+    var lastError: ErrorStop? = null
+
+    // ---- Messages ----
+
+    fn send(message: Map<String, Json>) {
+        let fields = mutableMapOf<String, Json>()
+        fields["seq"] = jint(seq)
+        seq += 1
+        for k, v in message {
+            fields[k] = v
+        }
+        let body = jobj(fields).write()
+        print("Content-Length: {body.utf8Size()}\r\n\r\n{body}")
+        // Shows what was printed now (it shows stdout first), as the editor waits for it
+        __eprint("")
+    }
+
+    fn respond(request: Json, body: Json) {
+        send([
+            "type": jstr("response"),
+            "request_seq": jint(request.get("seq")?.int() ?? 0),
+            "success": JsonBool(true),
+            "command": jstr(request.get("command")?.text() ?? ""),
+            "body": body,
+        ])
+    }
+
+    fn refuse(request: Json, message: String) {
+        send([
+            "type": jstr("response"),
+            "request_seq": jint(request.get("seq")?.int() ?? 0),
+            "success": JsonBool(false),
+            "command": jstr(request.get("command")?.text() ?? ""),
+            "message": jstr(message),
+            "body": jobj(["error": jobj(["id": jint(1), "format": jstr(message), "showUser": JsonBool(true)])]),
+        ])
+    }
+
+    fn event(name: String, body: Json) {
+        send(["type": jstr("event"), "event": jstr(name), "body": body])
+    }
+
+    // The next message: one that came while the program ran, or the next on the input (waiting for it). Null once
+    // the input has ended
+    fn next(): Json? {
+        if pending.isNotEmpty() {
+            return pending.removeAt(0)
+        }
+        if inputEnded {
+            return null
+        }
+        let m = readMessage()
+        if m == null {
+            inputEnded = true
+        }
+        return m
+    }
+
+    fn readMessage(): Json? {
+        while true {
+            var length = -1
+            while true {
+                let line = readLine()
+                if line == null {
+                    return null
+                }
+                if line.isEmpty() {
+                    break
+                }
+                if line.lowercase().startsWith("content-length:") {
+                    length = line.substring(15).trim().toIntOrNull() ?? -1
+                }
+            }
+            if length < 0 {
+                continue
+            }
+            let body = readInput(length)
+            if body == null {
+                return null
+            }
+            match parseJson(body) {
+                Ok(message) -> return message
+                Err(_) -> {}
+            }
+        }
+        return null
+    }
+
+    // While the program runs: the messages that have come. Some are handled now (pause, breakpoints, ...), the
+    // rest when the program stops
+    fn takeMessages() {
+        while !inputEnded && inputReady() {
+            let m = readMessage()
+            if m == null {
+                inputEnded = true
+                return
+            }
+            let command = m.get("command")?.text() ?? ""
+            if ["pause", "setBreakpoints", "setExceptionBreakpoints", "threads", "disconnect", "terminate"].contains(command) {
+                handle(m)
+                if command == "pause" {
+                    // What comes after a pause is for the paused program, so it waits until then
+                    return
+                }
+            } else {
+                pending.add(m)
+            }
+        }
+    }
+
+    fn handle(m: Json) {
+        if m.get("type")?.text() != "request" {
+            return
+        }
+        let args = m.get("arguments") ?? jobj(mutableMapOf<String, Json>())
+        match m.get("command")?.text() ?? "" {
+            "initialize" -> initialize(m)
+            "launch" -> launch(m, args)
+            "setBreakpoints" -> setBreakpoints(m, args)
+            "setExceptionBreakpoints" -> {
+                let filters = args.get("filters")?.items()?.map({ f -> f.text() ?? "" }) ?? []
+                breakOnUncaught = filters.contains("uncaught")
+                breakOnCaught = filters.contains("caught")
+                respond(m, jobj(mutableMapOf<String, Json>()))
+            }
+            "configurationDone" -> {
+                respond(m, jobj(mutableMapOf<String, Json>()))
+                configured = true
+                start()
+            }
+            "threads" -> respond(m, jobj(["threads": jarray([jobj(["id": jint(1), "name": jstr("main")])])]))
+            "stackTrace" -> stackTrace(m, args)
+            "scopes" -> scopes(m, args)
+            "variables" -> variables(m, args)
+            "evaluate" -> evaluate(m, args)
+            "source" -> {
+                if args.get("sourceReference")?.int() == PRELUDE_REFERENCE {
+                    respond(m, jobj(["content": jstr(PRELUDE), "mimeType": jstr("text/x-zyn")]))
+                } else {
+                    refuse(m, "There's no such source")
+                }
+            }
+            "exceptionInfo" -> {
+                let e = lastError
+                if e == null {
+                    refuse(m, "The program didn't stop for an error")
+                } else {
+                    respond(m, jobj([
+                        "exceptionId": jstr(e.kind),
+                        "description": jstr(e.message),
+                        "breakMode": jstr(if e.caught { "always" } else { "unhandled" }),
+                    ]))
+                }
+            }
+            "continue" -> goOn(m, RUN, jobj(["allThreadsContinued": JsonBool(true)]))
+            "next" -> goOn(m, STEP_OVER, jobj(mutableMapOf<String, Json>()))
+            "stepIn" -> goOn(m, STEP_IN, jobj(mutableMapOf<String, Json>()))
+            "stepOut" -> goOn(m, STEP_OUT, jobj(mutableMapOf<String, Json>()))
+            "pause" -> {
+                if started && !ended && !stopped {
+                    pauseRequested = true
+                }
+                respond(m, jobj(mutableMapOf<String, Json>()))
+            }
+            "terminate" -> {
+                respond(m, jobj(mutableMapOf<String, Json>()))
+                if !ended {
+                    ended = true
+                    event("terminated", jobj(mutableMapOf<String, Json>()))
+                }
+                // Only the disconnect is left: the program doesn't go on
+                while true {
+                    let next = next()
+                    if next == null {
+                        exit(0)
+                    }
+                    handle(next)
+                }
+            }
+            "disconnect" -> {
+                respond(m, jobj(mutableMapOf<String, Json>()))
+                exit(0)
+            }
+            _ -> refuse(m, "Zyn's debugger can't do '{m.get("command")?.text() ?? ""}'")
+        }
+    }
+
+    fn initialize(m: Json) {
+        respond(m, jobj([
+            "supportsConfigurationDoneRequest": JsonBool(true),
+            "supportsEvaluateForHovers": JsonBool(true),
+            "supportsConditionalBreakpoints": JsonBool(true),
+            "supportsHitConditionalBreakpoints": JsonBool(true),
+            "supportsLogPoints": JsonBool(true),
+            "supportsExceptionInfoRequest": JsonBool(true),
+            "supportsTerminateRequest": JsonBool(true),
+            "exceptionBreakpointFilters": jarray([
+                jobj([
+                    "filter": jstr("uncaught"),
+                    "label": jstr("Uncaught errors"),
+                    "description": jstr("Stop when an error is about to end the program (or fail a test)"),
+                    "default": JsonBool(true),
+                ]),
+                jobj([
+                    "filter": jstr("caught"),
+                    "label": jstr("Caught errors"),
+                    "description": jstr("Stop when runCatching is about to catch an error"),
+                    "default": JsonBool(false),
+                ]),
+            ]),
+        ]))
+        event("initialized", jobj(mutableMapOf<String, Json>()))
+    }
+
+    fn launch(m: Json, args: Json) {
+        stopOnEntry = args.get("stopOnEntry")?.bool() == true
+        noDebug = args.get("noDebug")?.bool() == true
+        let launch = Launch(
+            args.get("program")?.text(),
+            (args.get("args")?.items() ?? []).map({ a -> a.text() ?? "" }),
+            args.get("test")?.bool() == true,
+            nonBlank(args.get("testName")?.text()),
+        )
+        match prepare(launch, { text -> output(text, true) }) {
+            Ok(t) -> {
+                target = t
+                respond(m, jobj(mutableMapOf<String, Json>()))
+                start()
+            }
+            Err(message) -> {
+                refuse(m, message)
+                ended = true
+                event("terminated", jobj(mutableMapOf<String, Json>()))
+            }
+        }
+    }
+
+    fn setBreakpoints(m: Json, args: Json) {
+        let path = args.get("source")?.get("path")?.text()
+        let wanted = args.get("breakpoints")?.items() ?? []
+        let list = mutableListOf<Breakpoint>()
+        let result = mutableListOf<Json>()
+        for b in wanted {
+            let line = b.get("line")?.int() ?? 0
+            let breakpoint = Breakpoint(nextBreakpointId, line, nonBlank(b.get("condition")?.text()), nonBlank(b.get("hitCondition")?.text()), nonBlank(b.get("logMessage")?.text()))
+            nextBreakpointId += 1
+            list.add(breakpoint)
+            result.add(jobj(["id": jint(breakpoint.id), "verified": JsonBool(path != null), "line": jint(line)]))
+        }
+        if path != null {
+            breakpoints[pathKey(path)] = list
+        }
+        respond(m, jobj(["breakpoints": jarray(result)]))
+    }
+
+    // ---- Running ----
+
+    // Runs the program once it's launched and the editor has set its breakpoints, until it ends
+    fn start() {
+        let t = target
+        if t == null || !configured || started {
+            return
+        }
+        started = true
+        mode = if stopOnEntry && !noDebug { STEP_IN } else { RUN }
+        let ran = interpret(t.loader, t.program, t.prelude, t.name, t.testMode, t.args, false, { i -> attach(i, t) })
+        setDebugHooks(null)
+        finished(ran.exitCode)
+    }
+
+    fn attach(i: Interpreter, t: DebugTarget) {
+        interpreter = i
+        i.debugger = this
+        setDebugHooks(this)
+        i.frames.add(Frame(t.name, i.globals, Pos(1, 1, t.name)))
+    }
+
+    fn finished(code: Int) {
+        if ended {
+            return
+        }
+        ended = true
+        event("exited", jobj(["exitCode": jint(code)]))
+        event("terminated", jobj(mutableMapOf<String, Json>()))
+    }
+
+    override fn output(text: String, error: Bool) {
+        event("output", jobj(["category": jstr(if error { "stderr" } else { "stdout" }), "output": jstr(text)]))
+    }
+
+    override fn exiting(code: Int) {
+        finished(code)
+        // The program ends here: the editor disconnects
+        while true {
+            let m = next()
+            if m == null {
+                exit(code)
+            }
+            handle(m)
+        }
+    }
+
+    override fn loop() {
+        let i = interpreter
+        if i != null && i.frames.isNotEmpty() {
+            // Each round, its first line counts as a new one (to stop at it again)
+            i.frames[i.frames.size - 1].line = -1
+        }
+    }
+
+    override fn statement(pos: Pos) {
+        if evaluating {
+            return
+        }
+        statements += 1
+        if statements % POLL_EVERY == 0 {
+            takeMessages()
+        }
+        let i = interpreter
+        if i == null || i.frames.isEmpty() || noDebug {
+            return
+        }
+        let frame = i.frames[i.frames.size - 1]
+        let newLine = frame.line != pos.line || frame.file != pos.file
+        frame.line = pos.line
+        frame.file = pos.file
+        frame.pos = pos
+        frame.scope = i.here
+        // The prelude's code isn't stepped through
+        if pos.file == PRELUDE_FILE {
+            return
+        }
+        let depth = i.frames.size
+        var reason: String? = null
+        if pauseRequested {
+            reason = "pause"
+        } else if mode == STEP_IN && newLine {
+            reason = if stopOnEntry { "entry" } else { "step" }
+        } else if mode == STEP_OVER && newLine && depth <= stepDepth {
+            reason = "step"
+        } else if mode == STEP_OUT && depth < stepDepth {
+            reason = "step"
+        }
+        let hit = mutableListOf<Json>()
+        if newLine {
+            for b in breakpoints[pathKey(fileOf(pos.file))] ?? [] {
+                if b.line == pos.line && reached(b, frame) {
+                    hit.add(jint(b.id))
+                }
+            }
+        }
+        if reason == null && hit.isNotEmpty() {
+            reason = "breakpoint"
+        }
+        let why = reason
+        if why != null {
+            stopOnEntry = false
+            pause(why, null, hit)
+        }
+    }
+
+    // True if the program stops at [b], reached now: its condition holds and it's the right time. A logpoint prints
+    // instead
+    fn reached(b: Breakpoint, frame: Frame): Bool {
+        let condition = b.condition
+        if condition != null {
+            match valueOf(condition, frame) {
+                Ok(v) -> {
+                    if v != true {
+                        return false
+                    }
+                }
+                Err(message) -> {
+                    output("Couldn't check the breakpoint's condition '{condition}': {message}\n", true)
+                }
+            }
+        }
+        b.hits += 1
+        let hits = b.hitCondition
+        if hits != null && !hitFits(hits, b.hits) {
+            return false
+        }
+        let log = b.logMessage
+        if log != null {
+            // A string template: "x is {x}"
+            let template = "\"" + log.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+            let line = match valueOf(template, frame) {
+                Ok(v) -> if v is String { v } else { log }
+                Err(message) -> "{log} ({message})"
+            }
+            event("output", jobj(["category": jstr("console"), "output": jstr(line + "\n")]))
+            return false
+        }
+        return true
+    }
+
+    override fn error(kind: String, message: String, pos: Pos) {
+        let i = interpreter
+        if evaluating || noDebug || i == null || i.frames.isEmpty() {
+            return
+        }
+        let caught = i.catching > 0
+        if !(if caught { breakOnCaught } else { breakOnUncaught }) {
+            return
+        }
+        let frame = i.frames[i.frames.size - 1]
+        frame.pos = pos
+        frame.line = pos.line
+        frame.file = pos.file
+        lastError = ErrorStop(kind, message, caught)
+        pause("exception", "{kind}: {message}", [])
+        lastError = null
+    }
+
+    // Stops the program, answering the editor's requests until it says to go on
+    fn pause(reason: String, description: String?, hit: List<Json>) {
+        stopped = true
+        resume = false
+        pauseRequested = false
+        mode = RUN
+        handles.clear()
+        let body = mutableMapOf<String, Json>()
+        body["reason"] = jstr(reason)
+        body["threadId"] = jint(1)
+        body["allThreadsStopped"] = JsonBool(true)
+        if description != null {
+            body["description"] = jstr(description)
+            body["text"] = jstr(description)
+        }
+        if hit.isNotEmpty() {
+            body["hitBreakpointIds"] = jarray(hit)
+        }
+        event("stopped", jobj(body))
+        while !resume {
+            let m = next()
+            if m == null {
+                // The editor is gone
+                exit(0)
+            }
+            handle(m)
+        }
+        stopped = false
+        handles.clear()
+    }
+
+    fn goOn(m: Json, how: Int, body: Json) {
+        let i = interpreter
+        if !stopped || i == null {
+            refuse(m, "The program isn't paused")
+            return
+        }
+        mode = how
+        stepDepth = i.frames.size
+        resume = true
+        respond(m, body)
+    }
+
+    // ---- Looking at the paused program ----
+
+    // The frame with the editor's [id] (1 is the innermost), or null
+    fn frameOf(id: Int?): Frame? {
+        let i = interpreter
+        if i == null || !stopped || i.frames.isEmpty() {
+            return null
+        }
+        let n = id ?? 1
+        if n < 1 || n > i.frames.size {
+            return null
+        }
+        return i.frames[i.frames.size - n]
+    }
+
+    fn stackTrace(m: Json, args: Json) {
+        let i = interpreter
+        if i == null || !stopped {
+            refuse(m, "The program isn't paused")
+            return
+        }
+        let first = args.get("startFrame")?.int() ?? 0
+        let levels = args.get("levels")?.int() ?? 0
+        let result = mutableListOf<Json>()
+        var k = first
+        while k < i.frames.size && (levels <= 0 || k < first + levels) {
+            let f = i.frames[i.frames.size - 1 - k]
+            let fields = mutableMapOf<String, Json>()
+            fields["id"] = jint(k + 1)
+            fields["name"] = jstr(if f.name == "<lambda>" { "lambda" } else { f.name })
+            fields["source"] = sourceOf(f.pos.file)
+            fields["line"] = jint(f.pos.line)
+            fields["column"] = jint(f.pos.col)
+            if f.pos.file == PRELUDE_FILE {
+                fields["presentationHint"] = jstr("subtle")
+            }
+            result.add(jobj(fields))
+            k += 1
+        }
+        respond(m, jobj(["stackFrames": jarray(result), "totalFrames": jint(i.frames.size)]))
+    }
+
+    fn sourceOf(file: String): Json {
+        if file == PRELUDE_FILE {
+            return jobj(["name": jstr("prelude.zyn"), "sourceReference": jint(PRELUDE_REFERENCE), "presentationHint": jstr("deemphasize")])
+        }
+        let path = fileOf(file)
+        return jobj(["name": jstr(nameOf(path)), "path": jstr(path)])
+    }
+
+    fn scopes(m: Json, args: Json) {
+        let i = interpreter
+        let frame = frameOf(args.get("frameId")?.int())
+        if i == null || frame == null {
+            refuse(m, "The program isn't paused")
+            return
+        }
+        // Blocks and calls, out to the file's own scope
+        let chain = mutableListOf<Env>()
+        var env: Env? = frame.scope
+        var top: Env? = null
+        while true {
+            let e = env
+            if e == null {
+                break
+            }
+            if isFileScope(i, e) {
+                top = e
+                break
+            }
+            chain.add(e)
+            env = e.parent
+        }
+        let locals = mutableListOf<Variable>()
+        for e in chain {
+            if e.hasThis && !locals.any({ v -> v.name == "this" }) {
+                locals.add(Variable("this", e.thisValue))
+            }
+        }
+        for e in chain.reversed() {
+            for name, slot in e.values {
+                if !shown(slot.value) {
+                    continue
+                }
+                var at = -1
+                for k in 0..<locals.size {
+                    if locals[k].name == name {
+                        at = k
+                    }
+                }
+                if at >= 0 {
+                    locals[at] = Variable(name, slot.value)
+                } else {
+                    locals.add(Variable(name, slot.value))
+                }
+            }
+        }
+        let result = mutableListOf<Json>()
+        result.add(jobj(["name": jstr("Locals"), "presentationHint": jstr("locals"), "variablesReference": jint(remember(ScopeHandle(locals))), "expensive": JsonBool(false)]))
+        let file = top
+        if file != null && file != i.prelude && file != i.builtins {
+            let globals = mutableListOf<Variable>()
+            for name, slot in file.values {
+                if shown(slot.value) {
+                    globals.add(Variable(name, slot.value))
+                }
+            }
+            if globals.isNotEmpty() {
+                result.add(jobj(["name": jstr("Globals"), "variablesReference": jint(remember(ScopeHandle(globals))), "expensive": JsonBool(false)]))
+            }
+        }
+        respond(m, jobj(["scopes": jarray(result)]))
+    }
+
+    // A file's own scope: the program's, a module's, or the prelude's
+    fn isFileScope(i: Interpreter, e: Env): Bool {
+        if e == i.globals || e == i.prelude || e == i.builtins {
+            return true
+        }
+        for moduleEnv in i.moduleEnvs.values {
+            if moduleEnv == e {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Values worth showing as variables: not functions, types or modules (what the file declares)
+    fn shown(value: Any?): Bool {
+        if value is ZClass || value is EnumType || value is ZModule || value is ExtGroup || value is Ambiguous {
+            return false
+        }
+        if value is Fn {
+            return match value.kind {
+                UserFn(name, _, _, _, _, _, _) -> name == "<lambda>"
+                _ -> false
+            }
+        }
+        return true
+    }
+
+    fn remember(h: Handle): Int {
+        handles.add(h)
+        return handles.size
+    }
+
+    fn variables(m: Json, args: Json) {
+        let ref = args.get("variablesReference")?.int() ?? 0
+        if !stopped || ref < 1 || ref > handles.size {
+            refuse(m, "Those variables are gone (the program went on)")
+            return
+        }
+        let items = match handles[ref - 1] {
+            ScopeHandle(list) -> list
+            ValueHandle(value) -> childrenOf(value)
+        }
+        respond(m, jobj(["variables": jarray(items.map({ v -> variableJson(v) }))]))
+    }
+
+    fn variableJson(v: Variable): Json {
+        let fields = mutableMapOf<String, Json>()
+        fields["name"] = jstr(v.name)
+        fields["value"] = jstr(preview(v.value))
+        fields["type"] = jstr(typeName(v.value))
+        fields["variablesReference"] = jint(if hasChildren(v.value) { remember(ValueHandle(v.value)) } else { 0 })
+        return jobj(fields)
+    }
+
+    // A value as the editor shows it: strings in quotes, long ones cut short
+    fn preview(value: Any?): String {
+        let i = interpreter
+        if i == null {
+            return ""
+        }
+        let text = i.show(value).replace("\n", "\\n")
+        return if text.length > 300 { text.substring(0, 300) + "…" } else { text }
+    }
+
+    fn hasChildren(value: Any?): Bool {
+        if value is MutableList<Any?> {
+            return value.isNotEmpty()
+        }
+        if value is MutableMap<Any?, Any?> {
+            return value.isNotEmpty()
+        }
+        if value is Record {
+            return value.values.isNotEmpty()
+        }
+        return value is ZObject || value is ZRange
+    }
+
+    // A value's parts: a list's items, a map's entries, a record's or object's fields
+    fn childrenOf(value: Any?): List<Variable> {
+        let result = mutableListOf<Variable>()
+        if value is MutableList<Any?> {
+            for k in 0..<minOf(value.size, 1000) {
+                result.add(Variable("[{k}]", value[k]))
+            }
+        } else if value is MutableMap<Any?, Any?> {
+            for k, v in value {
+                result.add(Variable(preview(k), v))
+            }
+        } else if value is Record {
+            let names = value.shape.fieldNames
+            for k in 0..<value.values.size {
+                result.add(Variable(if k < names.size { names[k] } else { "{k}" }, value.values[k]))
+            }
+        } else if value is ZObject {
+            for name, slot in value.fields {
+                result.add(Variable(name, slot.value))
+            }
+        } else if value is ZRange {
+            result.add(Variable("first", value.first))
+            result.add(Variable("last", value.last))
+            result.add(Variable("step", value.step))
+        }
+        return result
+    }
+
+    fn evaluate(m: Json, args: Json) {
+        let code = args.get("expression")?.text() ?? ""
+        let frame = frameOf(args.get("frameId")?.int())
+        if frame == null {
+            refuse(m, "The program isn't paused")
+            return
+        }
+        match valueOf(code, frame) {
+            Ok(value) -> {
+                let fields = mutableMapOf<String, Json>()
+                fields["result"] = jstr(if value is Unit { "" } else { preview(value) })
+                fields["type"] = jstr(typeName(value))
+                fields["variablesReference"] = jint(if hasChildren(value) { remember(ValueHandle(value)) } else { 0 })
+                respond(m, jobj(fields))
+            }
+            Err(message) -> refuse(m, message)
+        }
+    }
+
+    // What [code] (an expression, or statements) gives in [frame]'s scope
+    fn valueOf(code: String, frame: Frame): Result<Any?, String> {
+        let i = interpreter
+        if i == null {
+            return Err("The program isn't running")
+        }
+        let parsed = catchingErrors({ Parser(Lexer(code, "<debug console>").tokenize()).parseProgram() })
+        let statements = match parsed {
+            Ok(s) -> s
+            Err(e) -> return Err(e.message)
+        }
+        evaluating = true
+        let result = i.runWhilePaused(frame.scope, statements)
+        evaluating = false
+        return match result {
+            Ok(v) -> Ok(v)
+            Err(e) -> Err(e.message)
+        }
+    }
+
+    // ---- Files ----
+
+    // The path of a file in positions ("main.zyn", or a module's "utils/text.zyn")
+    fn fileOf(file: String): String {
+        let t = target
+        if t == null {
+            return file
+        }
+        return if file == t.name { t.path } else { normalize("{t.root}/{file}") }
+    }
+}
+
+// A path as breakpoints are kept by: absolute, and on Windows with the drive letter in lowercase
+fn pathKey(path: String): String {
+    let p = normalize(absolutePath(path))
+    if p.length >= 2 && p[1] == ':' {
+        return p.substring(0, 1).lowercase() + p.substring(1)
+    }
+    return p
+}
+
+fn nonBlank(text: String?): String? = if text == null || text.isBlank() { null } else { text }
+
+// Whether a breakpoint's hit condition holds on its [hits]th time: "3" (from the third time on), "== 3", "> 3",
+// ">= 3", "% 3" (every third time)
+fn hitFits(condition: String, hits: Int): Bool {
+    let c = condition.trim()
+    for op in [">=", "<=", "==", ">", "<", "%", "="] {
+        if c.startsWith(op) {
+            let n = c.substring(op.length).trim().toIntOrNull()
+            if n == null {
+                return true
+            }
+            return match op {
+                ">=" -> hits >= n
+                "<=" -> hits <= n
+                "==" -> hits == n
+                "=" -> hits == n
+                ">" -> hits > n
+                "<" -> hits < n
+                _ -> n > 0 && hits % n == 0
+            }
+        }
+    }
+    let n = c.toIntOrNull()
+    return n == null || hits >= n
+}

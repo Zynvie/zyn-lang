@@ -20,6 +20,7 @@ ZynVal zs_fn_minOf__vv(ZynVal a, ZynVal b, int line);
 ZynVal zs_fn_maxOf__vv(ZynVal a, ZynVal b, int line);
 _Noreturn void zs_fn_exit__i(int64_t code, int line);
 ZynVal zs_fn_env__s(ZynString* name, int line);
+bool zs_fn_inputReady__(int line);
 bool zs_fn_fileExists__s(ZynString* path, int line);
 bool zs_fn_isDirectory__s(ZynString* path, int line);
 void zs_fn___eprint__s(ZynString* text, int line);

@@ -18,6 +18,7 @@
 //     zyn tokens FILE           prints the file's tokens
 //     zyn ast FILE              prints the file's syntax tree
 //     zyn lsp                   runs the language server (for editors), on stdin and stdout
+//     zyn dap                   runs the debug adapter (for editors), on stdin and stdout
 //     zyn project [FOLDER]      prints the project build.zyn describes
 //     zyn json FILE             reads a JSON file and writes it again, without spaces
 //     zyn tolerant FILE         parses a file as editors do: its tree, and every syntax error
@@ -47,13 +48,14 @@ import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText}
 import check.java.{jdkCommand}
 import format.{format}
 import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
-import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath}
+import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize}
 import json.{parseJson, write}
 import lsp.analysis.{analyzeText, dumpAnalysis}
 import lsp.server.{runLanguageServer}
 import init.{initProject}
 import interp.run.{interpret, Ran}
 import interp.repl.{Repl}
+import dap.adapter.{runDebugAdapter, DebugTarget, Launch}
 import project.{Project, BUILD_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir}
 
 fn main(args: List<String>) {
@@ -84,6 +86,7 @@ fn command(args: List<String>) {
         "-h" -> help()
         "help" -> help()
         "lsp" -> exit(runLanguageServer())
+        "dap" -> exit(runDebugAdapter({ launch, say -> debugTarget(launch, say) }))
         "repl" -> {
             if args.size != 1 {
                 usage()
@@ -181,6 +184,7 @@ let USAGE = [
     "       zyn init [NAME]",
     "       zyn check|c|c-test|java|format|tokens|ast|tolerant|analyze|json FILE",
     "       zyn lsp",
+    "       zyn dap",
     "       zyn project [FOLDER]",
     "(In a project, a folder with a build.zyn, FILE can be left out.)",
 ].joinToString("\n")
@@ -587,6 +591,36 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
     }
 }
 
+// zyn dap: the program a launch request names, checked. Its errors and warnings are said with [say]
+fn debugTarget(launch: Launch, say: (String) -> Unit): Result<DebugTarget, String> {
+    let given = launch.program
+    if given == null || given.isBlank() {
+        return Err("Say which .zyn file to debug, with \"program\" in the launch configuration")
+    }
+    var path = absolutePath(given)
+    if !fileExists(path) {
+        return Err("There's no file {path}")
+    }
+    let ws = workspaceAt(path, false)
+    if isDirectory(path) {
+        let project = ws.project
+        if project == null {
+            return Err("{path} is a folder without a build.zyn: name a .zyn file to debug")
+        }
+        path = project.mainFile()
+    }
+    let testMode = launch.tests
+    let program = programIn(ws, path, false, [], testMode, launch.testName)
+    let checked = check(program, true, { text -> say(text + "\n") })
+    if checked == null {
+        return Err("{program.name} has errors: see the debug console")
+    }
+    if checked.checker.usesJava {
+        return Err("{program.name} uses Java classes, so it runs on the JVM, and Zyn's debugger can only debug programs that don't (yet)")
+    }
+    return Ok(DebugTarget(checked.checker.loader, checked.program, checked.prelude, program.name, normalize(path), program.root, testMode, launch.args))
+}
+
 // zyn run and test: with the interpreter (or compiled for the JVM, when the program uses Java
 // classes or with --jvm, or to an executable with --native, built into a folder of its own in ~/.zyn/run unless it's
 // the same as the last time). Ends with the program's exit code. In a project, without a file: runs its main, or
@@ -921,13 +955,13 @@ let maxErrors = 10
 data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
 
 // Type-checks a program, and shows its errors (or, if there are none and [showWarnings], its warnings) like `zyn run`
-// does. Null if it has errors
-fn check(target: Program, showWarnings: Bool): Checked? {
+// does ([say] shows them: by default on stderr). Null if it has errors
+fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> eprintln(text) }): Checked? {
     let parsed = catchingErrors({ Parser(Lexer(read(target.path, target.name), target.name).tokenize()).parseProgram() })
     let program = match parsed {
         Ok(p) -> p.filter({ s -> keepTest(s, target.only) })
         Err(error) -> {
-            eprintln(error.formatted())
+            say(error.formatted())
             return null
         }
     }
@@ -939,18 +973,18 @@ fn check(target: Program, showWarnings: Bool): Checked? {
         Ok(e) -> e
         Err(error) -> {
             // A syntax error in an imported file
-            eprintln(error.formatted())
+            say(error.formatted())
             return null
         }
     }
     if showWarnings && errors.isEmpty() && checker.warnings.isNotEmpty() {
         let sorted = checker.warnings.distinct().sortedBy({ w -> w.pos.col }).sortedBy({ w -> w.pos.line }).sortedBy({ w -> w.pos.file })
-        eprintln(sorted.joinToString("\n\n", { w -> show(w) }) + "\n")
+        say(sorted.joinToString("\n\n", { w -> show(w) }) + "\n")
     }
     if errors.isNotEmpty() {
-        eprintln(errors.take(maxErrors).joinToString("\n\n", { e -> show(e) }))
+        say(errors.take(maxErrors).joinToString("\n\n", { e -> show(e) }))
         if errors.size > maxErrors {
-            eprintln("\n... and {errors.size - maxErrors} more errors")
+            say("\n... and {errors.size - maxErrors} more errors")
         }
         return null
     }

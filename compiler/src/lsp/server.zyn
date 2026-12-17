@@ -186,6 +186,7 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // Settings
     var runCommands = false
+    var debugCommands = false
     var organizeImportsOnSave = false
     var referencesLens = true
     var typeHints = true
@@ -436,6 +437,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if options != null {
             configure(options)
             runCommands = options.get("runCommands")?.bool() == true
+            debugCommands = options.get("debugCommands")?.bool() == true
         }
         let capabilities = jobj([
             "textDocumentSync": jobj(["openClose": JsonBool(true), "change": jint(2), "save": JsonBool(true), "willSaveWaitUntil": JsonBool(true)]),
@@ -1683,6 +1685,9 @@ class LanguageServer(let output: (Json) -> Unit) {
         let runAt = if main != null { main } else if script != null { program.find({ s -> !(s is ImportStmt) }) } else { null }
         if runAt != null {
             lens(runAt.pos().line, "▶ Run", "zyn.run", [jstr(uri)])
+            if debugCommands {
+                lens(runAt.pos().line, "Debug", "zyn.debug", [jstr(uri)])
+            }
         }
         let tests = mutableListOf<Stmt>()
         for s in program {
@@ -1692,10 +1697,18 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         if tests.size > 1 {
             lens(tests.first().pos().line, "▶ Run all tests", "zyn.runTests", [jstr(uri)])
+            if debugCommands {
+                lens(tests.first().pos().line, "Debug all tests", "zyn.debugTests", [jstr(uri)])
+            }
         }
         for t in tests {
             match t {
-                TestDecl(name, _, at, _) -> lens(at.line, "▶ Run test", "zyn.runTest", [jstr(uri), jstr(name)])
+                TestDecl(name, _, at, _) -> {
+                    lens(at.line, "▶ Run test", "zyn.runTest", [jstr(uri), jstr(name)])
+                    if debugCommands {
+                        lens(at.line, "Debug test", "zyn.debugTest", [jstr(uri), jstr(name)])
+                    }
+                }
                 _ -> {}
             }
         }

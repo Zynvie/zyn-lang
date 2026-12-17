@@ -63,12 +63,42 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Linked editing | Renaming a local variable or parameter as you type edits its other uses in the function too. In VS Code it's off unless `"editor.linkedEditing": true` |
 | Inlay hints | Inferred types after `let x`, lambda parameters and loop variables (not where the value makes them obvious), and parameter names before literal arguments: `greet("Ada", times: 3)`. Settings `inlayHints.types` and `inlayHints.parameterNames` turn them off |
 | Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, and `let` values as read-only |
-| Run and Run test | In VS Code, "▶ Run" above `fn main` (or a script's first line) and "▶ Run test" above each `test` block, run in a terminal; in IntelliJ, ▶ in the gutter next to them, with a Zyn run configuration |
+| Run and Run test | In VS Code, "▶ Run" above `fn main` (or a script's first line) and "▶ Run test" above each `test` block, run in a terminal, with "Debug" next to them (see [Debugging](#debugging)); in IntelliJ, ▶ in the gutter next to them, with a Zyn run configuration |
 | Formatting | "Format document" in `zyn fmt`'s style (see [Formatting](command-line.md#formatting)), or only the selected lines. In VS Code, `"editor.formatOnSave": true` formats on every save |
 | Formatting as you type | Off unless you turn it on (`"editor.formatOnType": true` in VS Code, a checkbox in IntelliJ's Zyn settings): after `}`, the block it closes is formatted, and after Enter, the line it ended. A file with a syntax error is left as it is |
 | Folding, expand selection | Fold blocks, multi-line argument lists, comment runs and imports; expand the selection from a word through the brackets around it, its line and its blocks |
 
 Checking happens in the background once you pause typing, and only for the files an edit affects (the edited one, and the open files that import it), so typing stays smooth in big projects. Editors send only the part of a file that changed, and say when files change outside the editor (a `git checkout`, another program), so the open files importing them are checked again.
+
+## Debugging
+
+`zyn dap` is a debugger for editors that speak the Debug Adapter Protocol, like VS Code. It runs the program in Zyn's interpreter, so it needs nothing else installed. You can:
+
+- stop at breakpoints, also with a condition (`total > 100`), a hit count (`5` or `>= 5` stops from the fifth time on, `% 3` every third time), or as a logpoint that prints a message instead (`sum is {sum}`, with Zyn's string templates)
+- step over, into and out of functions, and pause a program that's running (in a loop that never ends, say)
+- see the call stack, each frame's local variables and the module's top-level values, and look inside lists, maps, data values and objects
+- evaluate Zyn in the debug console, and hover over a name to see its value. The console can also change a variable: `count = 0`
+- stop when an error is about to end the program (on by default), or when `runCatching` is about to catch one
+- debug a file's tests, or one test
+
+In VS Code, "Debug" next to "▶ Run" (and "Debug test" next to "▶ Run test") starts it; so does F5 in a `.zyn` file. A `launch.json` configuration can say more:
+
+```json
+{
+    "type": "zyn",
+    "request": "launch",
+    "name": "Debug the server",
+    "program": "${workspaceFolder}/server.zyn",
+    "args": ["--port", "8080"],
+    "stopOnEntry": false
+}
+```
+
+`program` can also be a project's folder, to debug its main file. `"test": true` runs the file's tests, and `"testName"` only the one with that name. `cwd` is the folder the program runs in (the workspace folder if not given).
+
+While debugging, the program's output goes to the debug console, and its input reads as already ended. Programs that use Java classes can't be debugged yet: they run on the JVM, not in the interpreter.
+
+Other editors start `zyn dap` and talk to it over stdin and stdout; the launch arguments are the ones above. The IntelliJ plugin doesn't debug yet; with the LSP4IJ plugin installed, its "Debug Adapter Protocol" run configuration can start `zyn dap`.
 
 ## Projects
 

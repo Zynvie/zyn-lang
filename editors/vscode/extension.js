@@ -6,6 +6,9 @@
 //
 // It also runs programs and tests: the server shows "Run" and "Run test" above main and test blocks (because this
 // extension tells it it can run them), and the commands below run `zyn` in a terminal.
+//
+// Debugging starts `zyn dap`, the debug adapter, for launch configurations of type "zyn". F5 with no launch.json
+// debugs the open file.
 const vscode = require('vscode');
 const { LanguageClient } = require('vscode-languageclient/node');
 
@@ -39,6 +42,52 @@ async function runZyn(uri, args) {
   terminal.sendText(`${command} ${args.map(quote).join(' ')} ${quote(target.fsPath)}`);
 }
 
+/** Debugs [uri] (or the open file); with [test], its tests, or only the test named [testName]. */
+async function debugZyn(uri, test, testName) {
+  const target = uri ? vscode.Uri.parse(uri) : vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.uri;
+  if (!target || target.scheme !== 'file') {
+    vscode.window.showWarningMessage('Zyn: save the file first, so it can be debugged.');
+    return;
+  }
+  const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === target.toString());
+  if (doc && doc.isDirty) await doc.save();
+  const folder = vscode.workspace.getWorkspaceFolder(target);
+  const name = testName ? `Debug test ${testName}` : test ? 'Debug tests' : 'Debug file';
+  const config = { type: 'zyn', request: 'launch', name, program: target.fsPath };
+  if (test) config.test = true;
+  if (testName) config.testName = testName;
+  await vscode.debug.startDebugging(folder, config);
+}
+
+/** Starts `zyn dap` for each debug session, in the configuration's cwd. */
+class AdapterFactory {
+  createDebugAdapterDescriptor(session) {
+    const config = session.configuration;
+    const folder = session.workspaceFolder && session.workspaceFolder.uri.fsPath;
+    const cwd = config.cwd || folder || undefined;
+    return new vscode.DebugAdapterExecutable(zynCommand(), ['dap'], { cwd, shell: process.platform === 'win32' });
+  }
+}
+
+/** Fills in a configuration: F5 with no launch.json debugs the open file. */
+class ConfigurationProvider {
+  resolveDebugConfiguration(folder, config) {
+    if (!config.type && !config.request && !config.name) {
+      const editor = vscode.window.activeTextEditor;
+      if (editor && editor.document.languageId === 'zyn') {
+        config.type = 'zyn';
+        config.request = 'launch';
+        config.name = 'Debug file';
+        config.program = '${file}';
+      }
+    }
+    if (!config.program) {
+      return vscode.window.showInformationMessage('Zyn: open a .zyn file to debug, or set "program".').then(() => undefined);
+    }
+    return config;
+  }
+}
+
 function activate(context) {
   const config = vscode.workspace.getConfiguration('zyn');
   const command = zynCommand();
@@ -60,6 +109,8 @@ function activate(context) {
       referencesLens: config.get('referencesLens'),
       // This extension has the zyn.run commands, so the server can offer "Run" and "Run test"
       runCommands: true,
+      // and "Debug" next to them, for the zyn.debug commands
+      debugCommands: true,
     },
     synchronize: { configurationSection: 'zyn' },
   };
@@ -67,6 +118,11 @@ function activate(context) {
     vscode.commands.registerCommand('zyn.run', (uri) => runZyn(uri, ['run'])),
     vscode.commands.registerCommand('zyn.runTests', (uri) => runZyn(uri, ['test'])),
     vscode.commands.registerCommand('zyn.runTest', (uri, name) => runZyn(uri, ['test', '--only', name])),
+    vscode.commands.registerCommand('zyn.debug', (uri) => debugZyn(uri, false)),
+    vscode.commands.registerCommand('zyn.debugTests', (uri) => debugZyn(uri, true)),
+    vscode.commands.registerCommand('zyn.debugTest', (uri, name) => debugZyn(uri, true, name)),
+    vscode.debug.registerDebugAdapterDescriptorFactory('zyn', new AdapterFactory()),
+    vscode.debug.registerDebugConfigurationProvider('zyn', new ConfigurationProvider()),
     // The "N references" lens: VS Code's references view for the declaration at this place
     vscode.commands.registerCommand('zyn.showReferences', async (uri, line, character) => {
       const target = vscode.Uri.parse(uri);

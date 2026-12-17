@@ -612,6 +612,15 @@ public final class Std {
         return new String(bytes, 0, length, java.nio.charset.StandardCharsets.UTF_8);
     }
 
+    /** True if reading the input won't wait: some of it is there (or it has ended, as far as Java can tell). */
+    public static boolean fn_inputReady() {
+        try {
+            return input().available() > 0;
+        } catch (java.io.IOException e) {
+            return true;
+        }
+    }
+
     public static Object fn_readLine() {
         try {
             java.io.InputStream in = input();

@@ -15,6 +15,10 @@ Support for [Zyn](../../README.md) (`.zyn` files):
   The [docs' editor page](../../docs/editors.md) lists everything.
 - **Run and Run test** above `fn main` (or a script's first line) and each `test` block, and the commands
   *Zyn: Run file* and *Zyn: Run the file's tests*: they run `zyn run` and `zyn test --only "..."` in a terminal
+- **A debugger** (`zyn dap`): "Debug" and "Debug test" next to them, F5 in a `.zyn` file, or a `launch.json`
+  configuration of type `zyn`. Breakpoints (with conditions, hit counts and logpoints), stepping, pausing, the
+  call stack and variables, the debug console, and stopping on errors. See the
+  [docs' debugging section](../../docs/editors.md#debugging)
 - **Format Document** and **Format Selection** in `zyn fmt`'s style; add
   `"[zyn]": { "editor.formatOnSave": true }` to your settings to format on every save, and
   `"editor.formatOnType": true` to format after `}` and Enter (both off unless you turn them on)
@@ -35,10 +39,10 @@ cd editors/vscode && npm install
 ```
 
 ```bash
-cp -r editors/vscode ~/.vscode/extensions/zyn-language-0.3.0
+cp -r editors/vscode ~/.vscode/extensions/zyn-language-0.5.0
 ```
 
-(on Windows: `%USERPROFILE%\.vscode\extensions\zyn-language-0.3.0`). Restart VS Code.
+(on Windows: `%USERPROFILE%\.vscode\extensions\zyn-language-0.5.0`). Restart VS Code.
 
 If `zyn` isn't on your PATH, set **Zyn: Path** (`zyn.path`) in the settings to it, for example
 `/path/to/zyn-lang/compiler/build/zyn`. Programs that import Java classes from jars need

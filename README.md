@@ -68,8 +68,8 @@ need a JDK 17 or newer.
 
 `zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
 right away. What comes after the file goes to the program: `zyn run app.zyn a b` → `fn main(args: List<String>)`
-gets `[a, b]`, and so does the built-in `args()`. `zyn lsp` is a language server for editors (errors as you type, hover, go to definition, completion);
-[editors/vscode](editors/vscode) uses it in VS Code, along with syntax highlighting, and
+gets `[a, b]`, and so does the built-in `args()`. `zyn lsp` is a language server for editors (errors as you type, hover, go to definition, completion), and `zyn dap` a debugger for them;
+[editors/vscode](editors/vscode) uses both in VS Code, along with syntax highlighting, and
 [editors/intellij](editors/intellij) has an IntelliJ plugin that uses it through IntelliJ's built-in LSP support. Imports are found next to the file you run.
 
 ### Compiling
@@ -156,7 +156,7 @@ compiler/build/zyn run tests/run.zyn --jvm
 ```
 
 New tests of how programs behave go there. So do tests of the commands: a `.command` file gives the command to
-run (like `repl`, or `lsp` with a `.messages` file of what the editor sends), and a `.sh` script can run several,
+run (like `repl`, or `lsp` and `dap` with a `.messages` file of what the editor sends), and a `.sh` script can run several,
 like making a project and running it. `tests/run.zyn` explains the files a case can have. It also checks that
 formatting any Zyn file in the repository, or any example in the docs, keeps its tokens and is done in one go.
 
@@ -164,7 +164,7 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 
 | File | What it does |
 |---|---|
-| `compiler/src/main.zyn` | The `zyn` command: `run`, `test`, `build`, `repl`, `fmt`, `init`, `deps`, `lsp`, ... |
+| `compiler/src/main.zyn` | The `zyn` command: `run`, `test`, `build`, `repl`, `fmt`, `init`, `deps`, `lsp`, `dap`, ... |
 | `compiler/src/syntax/` | The lexer (source text to tokens), the parser (tokens to a syntax tree) and the tree's node types |
 | `compiler/src/check/` | The type checker, its types, imported files (`modules.zyn`), and Java classes (`java.zyn`) |
 | `lib/` | The built-in functions' types (`signatures.txt`), the prelude (`prelude.zyn`, Zyn code every program can use, like `Result`), their docs (`docs.json`) and Zyn's version |
@@ -176,10 +176,11 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 | `compiler/java/ZynJava.java` | The Java helper: tells the compiler about Java classes, runs javac, writes jars, downloads |
 | `compiler/src/project.zyn`, `deps.zyn`, `maven.zyn` | Projects: reading `build.zyn`, and their libraries (Maven resolution, `zyn.lock`) |
 | `compiler/src/lsp/` | `zyn lsp`, the language server for editors |
+| `compiler/src/dap/` | `zyn dap`, the debugger for editors (Debug Adapter Protocol), running programs in the interpreter |
 | `compiler/src/format.zyn` | `zyn fmt`, Zyn's code style |
 | `compiler/src/embed.zyn` | Puts `lib/`, `runtime/` and the Java helper inside the compiler (it has no files of its own when it runs) |
 | `compiler/bootstrap/` | `zyn.c`, the C the compiler makes of its own source, and `build.sh`, which builds `zyn` from it with Zig |
-| `editors/vscode/` | The VS Code extension: highlighting, and the language server (see its README to install it) |
+| `editors/vscode/` | The VS Code extension: highlighting, the language server and the debugger (see its README to install it) |
 | `editors/intellij/` | The IntelliJ plugin (highlighting, and the language server through IntelliJ's LSP support), and an LSP4IJ setup for other editions |
 | `tests/` | Test programs and what they must print, with their runner (`run.zyn`) |
 | `docs/` | The documentation site's pages (Markdown), its table of contents and assets |

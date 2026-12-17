@@ -20,7 +20,41 @@ let KNOWN_TYPES = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "A
 // How many arguments a built-in method takes (besides its receiver). [max] -1: no limit
 data Arity(min: Int, max: Int)
 
-fn err(message: String, pos: Pos): Nothing = stop("Runtime error", message, pos)
+fn err(message: String, pos: Pos): Nothing = fail("Runtime error", message, pos)
+
+// What a debugger is told while it runs a program. These do nothing: a debugger overrides them
+open class DebugHooks {
+    // Before each statement runs, at [pos]
+    open fn statement(pos: Pos) {}
+    // Before each round of a loop
+    open fn loop() {}
+    // What the program prints ([error]: to stderr), instead of printing it. The program's input then reads as ended
+    open fn output(text: String, error: Bool) {}
+    // The program called exit()
+    open fn exiting(code: Int) {}
+    // An error the program made, before it stops the program (or runCatching catches it)
+    open fn error(kind: String, message: String, pos: Pos) {}
+}
+
+// The debugger running the program, if there is one
+var debugHooks: DebugHooks? = null
+
+fn setDebugHooks(hooks: DebugHooks?) {
+    debugHooks = hooks
+}
+
+// Stops the program with an error (telling the debugger first)
+fn fail(kind: String, message: String, pos: Pos): Nothing {
+    debugHooks?.error(kind, message, pos)
+    stop(kind, message, pos)
+}
+
+// A function running, for a debugger's call stack. [pos] is where it is: the statement it's running, or the call
+// it's in. [line] and [file]: the line of the last statement, to tell when it gets to a new one (-1: none yet)
+class Frame(let name: String, var scope: Env, var pos: Pos) {
+    var line = -1
+    var file = ""
+}
 
 // The result of one test block. [error] is the failure, or null if it passed
 data TestResult(name: String, error: StopError?)
@@ -65,6 +99,15 @@ class Interpreter(let loader: ModuleLoader) {
     // method name -> receiver kind -> arity
     let methods = mutableMapOf<String, MutableMap<String, Arity>>()
     let functionArity = mutableMapOf<String, Arity>()
+
+    // ---- For a debugger ----
+
+    // The debugger running the program, if there is one (see DebugHooks)
+    var debugger: DebugHooks? = null
+    // The functions running, outermost first (only kept for a debugger)
+    let frames = mutableListOf<Frame>()
+    // How many runCatching calls the code running is in
+    var catching = 0
 
     init {
         installBuiltins()
@@ -130,10 +173,17 @@ class Interpreter(let loader: ModuleLoader) {
         let results = mutableListOf<TestResult>()
         for s in program {
             match s {
-                TestDecl(name, body, _, _) -> {
+                TestDecl(name, body, at, _) -> {
                     here = globals
                     exitedInTest = false
-                    match catchingErrors({ executeBlock(body, newEnv(globals)) }) {
+                    let scope = newEnv(globals)
+                    let depth = frames.size
+                    if debugger != null {
+                        frames.add(Frame("test \"{name}\"", scope, at))
+                    }
+                    let ran = catchingErrors({ executeBlock(body, scope) })
+                    dropFrames(depth)
+                    match ran {
                         Ok(_) -> results.add(TestResult(name, null))
                         Err(e) -> {
                             recover()
@@ -152,6 +202,26 @@ class Interpreter(let loader: ModuleLoader) {
         here = globals
         callDepth = 0
         flow = 0
+        dropFrames(minOf(frames.size, 1))
+    }
+
+    // Runs [statements] in a new scope inside [scope], for a debugger (to evaluate an expression while the program
+    // is paused), leaving the paused code as it was. The last expression's value
+    fn runWhilePaused(scope: Env, statements: List<Stmt>): Result<Any?, StopError> {
+        let savedHere = here
+        let savedFlow = flow
+        let savedReturn = returnValue
+        let savedDepth = callDepth
+        let savedFrames = frames.size
+        here = newEnv(scope)
+        flow = 0
+        let result = catchingErrors({ executeStatements(statements) })
+        here = savedHere
+        flow = savedFlow
+        returnValue = savedReturn
+        callDepth = savedDepth
+        dropFrames(savedFrames)
+        return result
     }
 
     // ---- REPL sessions ----
@@ -215,8 +285,20 @@ class Interpreter(let loader: ModuleLoader) {
             }
         }
         var last: Any? = UNIT
+        let hook = debugger
         for s in statements {
             let skipped = testMode && here == globals
+            if hook != null && !skipped {
+                match s {
+                    FnDecl(_) -> {}
+                    DataDecl(_) -> {}
+                    EnumDecl(_) -> {}
+                    ClassDecl(_) -> {}
+                    ImportStmt(_, _, _, _, _, _) -> {}
+                    TestDecl(_, _, _, _) -> {}
+                    _ -> hook.statement(s.pos())
+                }
+            }
             last = match s {
                 FnDecl(_) -> UNIT
                 DataDecl(_) -> UNIT
@@ -282,6 +364,7 @@ class Interpreter(let loader: ModuleLoader) {
                     if !requireBool(c, "while", condition.pos()) {
                         return
                     }
+                    debugger?.loop()
                     executeBlock(body, newEnv(here))
                     if flow == FLOW_BREAK {
                         flow = 0
@@ -825,6 +908,7 @@ class Interpreter(let loader: ModuleLoader) {
         for i in 0..<minOf(names.size, row.size) {
             define(scope, names[i], row[i], false, pos, null)
         }
+        debugger?.loop()
         executeBlock(body, scope)
         if flow == FLOW_BREAK {
             flow = 0
@@ -973,7 +1057,15 @@ class Interpreter(let loader: ModuleLoader) {
             err("Stack overflow: more than {MAX_CALL_DEPTH} nested calls. Is there a recursion without an end?", pos)
         }
         callDepth += 1
+        let depth = frames.size
+        if debugger != null {
+            if depth > 0 {
+                frames[depth - 1].pos = pos
+            }
+            frames.add(Frame(name, scope, pos))
+        }
         let value = executeBlock(body, scope)
+        dropFrames(depth)
         var result: Any? = value
         if flow == FLOW_RETURN {
             result = returnValue
@@ -991,6 +1083,13 @@ class Interpreter(let loader: ModuleLoader) {
             checkType(returnType, result, pos, "'{name}' must return ", closure)
         }
         return result
+    }
+
+    // Back to [depth] frames (after a call, or an error that left some)
+    fn dropFrames(depth: Int) {
+        while frames.size > depth {
+            frames.removeAt(frames.size - 1)
+        }
     }
 
     fn isUnit(t: TypeRef): Bool = match t {
@@ -2159,6 +2258,7 @@ class Interpreter(let loader: ModuleLoader) {
         function("__eprint", 1, 1)
         function("env", 1, 1)
         function("readLine", 0, 0)
+        function("inputReady", 0, 0)
         function("readInput", 0, 1)
         function("fileExists", 1, 1)
         function("isDirectory", 1, 1)
@@ -3002,15 +3102,21 @@ class Interpreter(let loader: ModuleLoader) {
                     exitedInTest = true
                     err("exit({code}) was called in a test", p)
                 }
+                debugger?.exiting(code)
                 exit(code)
             }
             "__eprint" -> {
-                __eprint(strArg(a[0], "eprint", p))
+                errorOutput(strArg(a[0], "eprint", p))
                 return UNIT
             }
             "env" -> return env(strArg(a[0], "env", p))
-            "readLine" -> return readLine()
+            // A debugger's messages come on the input, so the program sees it as ended
+            "readLine" -> return if debugger != null { null } else { readLine() }
+            "inputReady" -> return debugger == null && inputReady()
             "readInput" -> {
+                if debugger != null {
+                    return if a.isEmpty() { "" } else { null }
+                }
                 if a.isEmpty() {
                     return readInput()
                 }
@@ -3047,7 +3153,11 @@ class Interpreter(let loader: ModuleLoader) {
                 let action = fnArg(a[0], "runCatching", p)
                 let savedEnv = here
                 let savedDepth = callDepth
-                match catchingErrors({ callValue(action, [], p, []) }) {
+                let savedFrames = frames.size
+                catching += 1
+                let caught = catchingErrors({ callValue(action, [], p, []) })
+                catching -= 1
+                match caught {
                     Ok(_) -> return null
                     Err(e) -> {
                         if exitedInTest {
@@ -3055,21 +3165,22 @@ class Interpreter(let loader: ModuleLoader) {
                         }
                         here = savedEnv
                         callDepth = savedDepth
+                        dropFrames(savedFrames)
                         flow = 0
                         return e.message
                     }
                 }
             }
-            "panic" -> stop("Panic", stringify(a[0]), p)
+            "panic" -> fail("Panic", stringify(a[0]), p)
             "assert" -> {
                 if a[0] != true {
-                    stop("Assertion failed", if a.size > 1 { stringify(a[1]) } else { "the condition was false" }, p)
+                    fail("Assertion failed", if a.size > 1 { stringify(a[1]) } else { "the condition was false" }, p)
                 }
                 return UNIT
             }
             "assertEq" -> {
                 if a[0] != a[1] {
-                    stop("Assertion failed", "expected {show(a[1])}, but got {show(a[0])}", p)
+                    fail("Assertion failed", "expected {show(a[1])}, but got {show(a[0])}", p)
                 }
                 return UNIT
             }
@@ -3082,10 +3193,23 @@ class Interpreter(let loader: ModuleLoader) {
 
     fn output(text: String) {
         let c = captured
+        let hook = debugger
         if c != null {
             c.append(text)
+        } else if hook != null {
+            hook.output(text, false)
         } else {
             print(text)
+        }
+    }
+
+    // What goes to stderr
+    fn errorOutput(text: String) {
+        let hook = debugger
+        if hook != null {
+            hook.output(text, true)
+        } else {
+            __eprint(text)
         }
     }
 

@@ -1,8 +1,8 @@
 {
   "name": "zyn-language",
   "displayName": "Zyn",
-  "description": "Zyn language support: highlighting, errors as you type, completion with auto-imports, hover, navigation, rename, quick fixes, inlay hints, and running programs and tests, from the Zyn language server",
-  "version": "0.4.0",
+  "description": "Zyn language support: highlighting, errors as you type, completion with auto-imports, hover, navigation, rename, quick fixes, inlay hints, running programs and tests, and a debugger, from the Zyn language server",
+  "version": "0.5.0",
   "publisher": "zyn-lang",
   "engines": {
     "vscode": "^1.82.0"
@@ -84,6 +84,14 @@
       {
         "command": "zyn.runTests",
         "title": "Zyn: Run the file's tests"
+      },
+      {
+        "command": "zyn.debug",
+        "title": "Zyn: Debug file"
+      },
+      {
+        "command": "zyn.debugTests",
+        "title": "Zyn: Debug the file's tests"
       }
     ],
     "menus": {
@@ -95,13 +103,109 @@
         {
           "command": "zyn.runTests",
           "when": "editorLangId == zyn"
+        },
+        {
+          "command": "zyn.debug",
+          "when": "editorLangId == zyn"
+        },
+        {
+          "command": "zyn.debugTests",
+          "when": "editorLangId == zyn"
         }
       ]
-    }
+    },
+    "breakpoints": [
+      {
+        "language": "zyn"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "zyn",
+        "label": "Zyn",
+        "languages": [
+          "zyn"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .zyn file to debug, or a project folder (its main file runs).",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Arguments for the program.",
+                "default": []
+              },
+              "test": {
+                "type": "boolean",
+                "description": "Run the file's tests instead of the program.",
+                "default": false
+              },
+              "testName": {
+                "type": "string",
+                "description": "With test: run only the test with this name."
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop at the program's first line.",
+                "default": false
+              },
+              "cwd": {
+                "type": "string",
+                "description": "The folder the program runs in.",
+                "default": "${workspaceFolder}"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "zyn",
+            "request": "launch",
+            "name": "Debug file",
+            "program": "${file}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Zyn: Debug file",
+            "description": "Debug the open .zyn file",
+            "body": {
+              "type": "zyn",
+              "request": "launch",
+              "name": "Debug file",
+              "program": "^\"\\${file}\""
+            }
+          },
+          {
+            "label": "Zyn: Debug tests",
+            "description": "Debug the open file's tests",
+            "body": {
+              "type": "zyn",
+              "request": "launch",
+              "name": "Debug tests",
+              "program": "^\"\\${file}\"",
+              "test": true
+            }
+          }
+        ]
+      }
+    ]
   },
   "main": "./extension.js",
   "activationEvents": [
-    "onLanguage:zyn"
+    "onLanguage:zyn",
+    "onDebugResolve:zyn",
+    "onDebugDynamicConfigurations:zyn"
   ],
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
