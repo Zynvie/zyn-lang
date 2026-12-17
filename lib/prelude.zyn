@@ -132,9 +132,10 @@ fn eprintln(value: Any?): Unit {
 data CommandResult(exitCode: Int, output: String, errorOutput: String)
 
 // Runs a program (the first item: a name found on the PATH, or a path) with arguments (the rest), waits for it
-// to end, and returns what it printed. No shell is involved, so arguments need no quoting.
-fn runCommand(command: List<String>): Result<CommandResult, String> {
-    let r = __runCommand(command)
+// to end, and returns what it printed. No shell is involved, so arguments need no quoting. It runs in [folder],
+// or in this program's folder.
+fn runCommand(command: List<String>, folder: String? = null): Result<CommandResult, String> {
+    let r = __runCommand(command, folder ?? "")
     if r[0] == "ok" {
         return Ok(CommandResult(r[1].toIntOrNull() ?? -1, r[2], r[3]))
     }
@@ -143,8 +144,8 @@ fn runCommand(command: List<String>): Result<CommandResult, String> {
 
 // Runs a program like runCommand, but attached to this one's input and outputs: what it prints shows up as it
 // prints it, and it can read what's typed. Waits for it to end and returns its exit code.
-fn runAttached(command: List<String>): Result<Int, String> {
-    let r = __runAttached(command)
+fn runAttached(command: List<String>, folder: String? = null): Result<Int, String> {
+    let r = __runAttached(command, folder ?? "")
     if r[0] == "ok" {
         return Ok(r[1].toIntOrNull() ?? -1)
     }
@@ -178,9 +179,10 @@ class Process(let id: Int) {
 }
 
 // Starts a program (the first item: a name found on the PATH, or a path) with arguments (the rest), without waiting
-// for it: write to it and read from it with the Process. No shell is involved, so arguments need no quoting.
-fn startProcess(command: List<String>): Result<Process, String> {
-    let r = __startProcess(command)
+// for it: write to it and read from it with the Process. No shell is involved, so arguments need no quoting. It
+// runs in [folder], or in this program's folder.
+fn startProcess(command: List<String>, folder: String? = null): Result<Process, String> {
+    let r = __startProcess(command, folder ?? "")
     if r[0] == "ok" {
         return Ok(Process(r[1].toIntOrNull() ?? -1))
     }

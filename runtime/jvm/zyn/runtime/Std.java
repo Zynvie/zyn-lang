@@ -742,15 +742,23 @@ public final class Std {
         }
     }
 
+    /** A program to start, in [folder] ("" for this one's). */
+    private static ProcessBuilder builder(List<String> cmd, String folder) {
+        ProcessBuilder b = new ProcessBuilder(forWindows(cmd));
+        if (!folder.isEmpty()) b.directory(new java.io.File(folder));
+        return b;
+    }
+
     /** ["ok", exit code, output, error output] or ["err", message]. */
-    public static Object fn___runCommand(Object command) {
+    public static Object fn___runCommand(Object command, String folder) {
         List<String> cmd = new ArrayList<>();
         for (Object x : (List<?>) command) cmd.add((String) x);
         if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
         String name = cmd.get(0);
+        if (!folder.isEmpty() && !new java.io.File(folder).isDirectory()) return okOr("err", "Can't run '" + name + "': there's no folder '" + folder + "'");
         Process process;
         try {
-            process = new ProcessBuilder(forWindows(cmd)).redirectInput(ProcessBuilder.Redirect.from(new java.io.File(WINDOWS ? "NUL" : "/dev/null"))).start();
+            process = builder(cmd, folder).redirectInput(ProcessBuilder.Redirect.from(new java.io.File(WINDOWS ? "NUL" : "/dev/null"))).start();
         } catch (java.io.IOException e) {
             return okOr("err", cantStart(name, e));
         }
@@ -814,16 +822,17 @@ public final class Std {
     }
 
     /** ["ok", exit code] or ["err", message]. The program uses this one's input and outputs. */
-    public static Object fn___runAttached(Object command) {
+    public static Object fn___runAttached(Object command, String folder) {
         List<String> cmd = new ArrayList<>();
         for (Object x : (List<?>) command) cmd.add((String) x);
         if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
         String name = cmd.get(0);
+        if (!folder.isEmpty() && !new java.io.File(folder).isDirectory()) return okOr("err", "Can't run '" + name + "': there's no folder '" + folder + "'");
         System.out.flush();
         STDERR.flush();
         Process process;
         try {
-            process = new ProcessBuilder(forWindows(cmd)).inheritIO().start();
+            process = builder(cmd, folder).inheritIO().start();
         } catch (java.io.IOException e) {
             return okOr("err", cantStart(name, e));
         }
@@ -862,16 +871,17 @@ public final class Std {
     }
 
     /** ["ok", its number] or ["err", message]. Its error output is this one's. */
-    public static Object fn___startProcess(Object command) {
+    public static Object fn___startProcess(Object command, String folder) {
         List<String> cmd = new ArrayList<>();
         for (Object x : (List<?>) command) cmd.add((String) x);
         if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
         String name = cmd.get(0);
+        if (!folder.isEmpty() && !new java.io.File(folder).isDirectory()) return okOr("err", "Can't run '" + name + "': there's no folder '" + folder + "'");
         System.out.flush();
         STDERR.flush();
         Process process;
         try {
-            process = new ProcessBuilder(forWindows(cmd)).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            process = builder(cmd, folder).redirectError(ProcessBuilder.Redirect.INHERIT).start();
         } catch (java.io.IOException e) {
             return okOr("err", cantStart(name, e));
         }

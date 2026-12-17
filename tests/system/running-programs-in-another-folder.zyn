@@ -1,0 +1,24 @@
+// runCommand, runAttached and startProcess run a program in this program's folder, or in the one given
+makeDirectory("folder-for-programs/inner")
+writeFile("folder-for-programs/inner/note.txt", "hi from the folder")
+
+match runCommand(["sh", "-c", "ls; cat inner/note.txt"], folder = "folder-for-programs") {
+    Ok(r) -> print(r.output)
+    Err(e) -> println(e)
+}
+println(runAttached(["sh", "-c", "cat note.txt; echo"], "folder-for-programs/inner"))
+match startProcess(["sh", "-c", "cat inner/note.txt"], folder = "folder-for-programs") {
+    Ok(p) -> {
+        println(p.readLine())
+        println(p.wait())
+    }
+    Err(e) -> println(e)
+}
+println(runCommand(["sh", "-c", "ls folder-for-programs"]).map({ r -> r.output.trim() }))
+println(runCommand(["sh"], folder = "no-such-folder"))
+println(runAttached(["sh"], "no-such-folder"))
+println(startProcess(["sh"], "no-such-folder").isErr())
+
+deleteFile("folder-for-programs/inner/note.txt")
+deleteFile("folder-for-programs/inner")
+deleteFile("folder-for-programs")

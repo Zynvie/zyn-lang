@@ -277,6 +277,13 @@ static const char* win_reason(DWORD e) {
 
 static DWORD attributes(ZynString* path) { return GetFileAttributesW(wide(path->data)); }
 
+/* True for "" (this program's folder) or a folder */
+static bool is_folder(ZynString* folder) {
+    if (folder->len == 0) return true;
+    DWORD a = attributes(folder);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 ZynVal zs_fn_env__s(ZynString* name, int line) {
     (void)line;
     wchar_t* w = wide(name->data);
@@ -414,11 +421,12 @@ static DWORD WINAPI read_all(LPVOID p) {
     return 0;
 }
 
-ZynVal zs_fn___runCommand__v(ZynVal command, int line) {
+ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     (void)line;
     ZynList* items = command.p;
     if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
     ZynString* name = zyn_as_str(items->items[0]);
+    if (!is_folder(folder)) return err_list(message("Can't run '", name->data, "': there's no folder '", folder->data, "'", NULL));
     ZynBuilder sb;
     zyn_sb_init(&sb);
     for (int64_t i = 0; i < items->len; i++) {
@@ -444,7 +452,7 @@ ZynVal zs_fn___runCommand__v(ZynVal command, int line) {
     si.hStdError = errWrite;
     PROCESS_INFORMATION pi;
     fflush(stdout);
-    BOOL started = CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    BOOL started = CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, folder->len > 0 ? wide(folder->data) : NULL, &si, &pi);
     DWORD startError = GetLastError();
     CloseHandle(outWrite);
     CloseHandle(errWrite);
@@ -480,11 +488,12 @@ ZynVal zs_fn___runCommand__v(ZynVal command, int line) {
     return zyn_v_list(l);
 }
 
-ZynVal zs_fn___runAttached__v(ZynVal command, int line) {
+ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
     (void)line;
     ZynList* items = command.p;
     if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
     ZynString* name = zyn_as_str(items->items[0]);
+    if (!is_folder(folder)) return err_list(message("Can't run '", name->data, "': there's no folder '", folder->data, "'", NULL));
     ZynBuilder sb;
     zyn_sb_init(&sb);
     for (int64_t i = 0; i < items->len; i++) {
@@ -499,7 +508,7 @@ ZynVal zs_fn___runAttached__v(ZynVal command, int line) {
     PROCESS_INFORMATION pi;
     fflush(stdout);
     fflush(stderr);
-    if (!CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    if (!CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, folder->len > 0 ? wide(folder->data) : NULL, &si, &pi)) {
         DWORD startError = GetLastError();
         if (startError == ERROR_FILE_NOT_FOUND || startError == ERROR_PATH_NOT_FOUND) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
         return err_list(message("Can't run '", name->data, "': ", win_reason(startError), NULL));
@@ -526,7 +535,7 @@ typedef struct {
     long code;
 } Proc;
 
-static ZynString* start_proc(ZynList* items, Proc* proc) {
+static ZynString* start_proc(ZynList* items, ZynString* folder, Proc* proc) {
     ZynString* name = zyn_as_str(items->items[0]);
     ZynBuilder sb;
     zyn_sb_init(&sb);
@@ -553,7 +562,7 @@ static ZynString* start_proc(ZynList* items, Proc* proc) {
     PROCESS_INFORMATION pi;
     fflush(stdout);
     fflush(stderr);
-    BOOL started = CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    BOOL started = CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, folder->len > 0 ? wide(folder->data) : NULL, &si, &pi);
     DWORD startError = GetLastError();
     CloseHandle(inRead);
     CloseHandle(outWrite);
@@ -697,6 +706,32 @@ ZynVal zs_fn___deleteFile__s(ZynString* path, int line) {
 
 /* ---- POSIX: running programs ---- */
 
+/* posix_spawnp, in [folder] ("" for this program's): the folder is changed around it, as nothing else runs meanwhile */
+static int spawn_in(ZynString* folder, pid_t* pid, const char* name, posix_spawn_file_actions_t* actions, char** argv) {
+    char* here = NULL;
+    if (folder->len > 0) {
+        here = getcwd(NULL, 0);
+        if (here == NULL) return errno;
+        if (chdir(folder->data) != 0) {
+            int e = errno;
+            free(here);
+            return e;
+        }
+    }
+    int started = posix_spawnp(pid, name, actions, NULL, argv, environ);
+    if (here != NULL) {
+        if (chdir(here) != 0) {}
+        free(here);
+    }
+    return started;
+}
+
+/* True for "" (this program's folder) or a folder */
+static bool is_folder(ZynString* folder) {
+    struct stat st;
+    return folder->len == 0 || (stat(folder->data, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
 typedef struct { char* data; size_t len; size_t cap; } Buffer;
 
 static void buffer_add(Buffer* b, const char* data, size_t n) {
@@ -708,11 +743,12 @@ static void buffer_add(Buffer* b, const char* data, size_t n) {
     b->len += n;
 }
 
-ZynVal zs_fn___runCommand__v(ZynVal command, int line) {
+ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     (void)line;
     ZynList* items = command.p;
     if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
     ZynString* name = zyn_as_str(items->items[0]);
+    if (!is_folder(folder)) return err_list(message("Can't run '", name->data, "': there's no folder '", folder->data, "'", NULL));
     char** argv = malloc(sizeof(char*) * (size_t)(items->len + 1));
     for (int64_t i = 0; i < items->len; i++) argv[i] = zyn_as_str(items->items[i])->data;
     argv[items->len] = NULL;
@@ -733,7 +769,7 @@ ZynVal zs_fn___runCommand__v(ZynVal command, int line) {
     posix_spawn_file_actions_addclose(&actions, err[1]);
     fflush(stdout);
     pid_t pid;
-    int started = posix_spawnp(&pid, name->data, &actions, NULL, argv, environ);
+    int started = spawn_in(folder, &pid, name->data, &actions, argv);
     posix_spawn_file_actions_destroy(&actions);
     free(argv);
     close(out[1]);
@@ -783,18 +819,19 @@ ZynVal zs_fn___runCommand__v(ZynVal command, int line) {
     return zyn_v_list(l);
 }
 
-ZynVal zs_fn___runAttached__v(ZynVal command, int line) {
+ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
     (void)line;
     ZynList* items = command.p;
     if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
     ZynString* name = zyn_as_str(items->items[0]);
+    if (!is_folder(folder)) return err_list(message("Can't run '", name->data, "': there's no folder '", folder->data, "'", NULL));
     char** argv = malloc(sizeof(char*) * (size_t)(items->len + 1));
     for (int64_t i = 0; i < items->len; i++) argv[i] = zyn_as_str(items->items[i])->data;
     argv[items->len] = NULL;
     fflush(stdout);
     fflush(stderr);
     pid_t pid;
-    int started = posix_spawnp(&pid, name->data, NULL, NULL, argv, environ);
+    int started = spawn_in(folder, &pid, name->data, NULL, argv);
     free(argv);
     if (started == ENOENT) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
     if (started != 0) return err_list(message("Can't run '", name->data, "': ", reason(started), NULL));
@@ -825,7 +862,7 @@ static int private_pipe(int fds[2]) {
     return 0;
 }
 
-static ZynString* start_proc(ZynList* items, Proc* proc) {
+static ZynString* start_proc(ZynList* items, ZynString* folder, Proc* proc) {
     ZynString* name = zyn_as_str(items->items[0]);
     /* Writing to a program that has ended is an error to report, not a reason to end this one */
     signal(SIGPIPE, SIG_IGN);
@@ -847,7 +884,7 @@ static ZynString* start_proc(ZynList* items, Proc* proc) {
     fflush(stdout);
     fflush(stderr);
     pid_t pid;
-    int started = posix_spawnp(&pid, name->data, &actions, NULL, argv, environ);
+    int started = spawn_in(folder, &pid, name->data, &actions, argv);
     posix_spawn_file_actions_destroy(&actions);
     free(argv);
     close(in[0]);
@@ -918,12 +955,13 @@ static Proc* proc_of(int64_t id, int line) {
     return procs[id - 1];
 }
 
-ZynVal zs_fn___startProcess__v(ZynVal command, int line) {
+ZynVal zs_fn___startProcess__vs(ZynVal command, ZynString* folder, int line) {
     (void)line;
     ZynList* items = command.p;
     if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
+    if (!is_folder(folder)) return err_list(message("Can't run '", zyn_as_str(items->items[0])->data, "': there's no folder '", folder->data, "'", NULL));
     Proc* p = calloc(1, sizeof(Proc));
-    ZynString* error = start_proc(items, p);
+    ZynString* error = start_proc(items, folder, p);
     if (error != NULL) {
         free(p);
         return err_list(error);
