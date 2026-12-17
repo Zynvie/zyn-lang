@@ -1,8 +1,7 @@
 # Runs all the tests on every push and pull request. Zyn is built from compiler/bootstrap/zyn.c, the C its compiler
 # made of its own source, with nothing but Zig (from pip); the build checks that it compiles its source to that same
 # C. Then it runs the programs and commands in tests/ (see tests/run.zyn), built natively in one job and compiled for
-# the JVM in the other.
-# (Linux only: Zig 0.13 can't link programs on the macOS 15+ that GitHub's Mac runners have.)
+# the JVM in the other. Both run on Linux, macOS and Windows (in Git Bash).
 name: Tests
 
 on:
@@ -20,7 +19,14 @@ concurrency:
 
 jobs:
   native:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
 
@@ -35,7 +41,9 @@ jobs:
           python-version: "3.13"
 
       - name: Install Zig
-        run: pip install ziglang==0.13.0
+        run: |
+          pip install ziglang==0.17.1
+          python -c "import ziglang, os; print(os.path.dirname(ziglang.__file__))" >> "$GITHUB_PATH"
 
       - name: Build Zyn from its C
         run: compiler/bootstrap/build.sh
@@ -44,7 +52,14 @@ jobs:
         run: compiler/build/zyn run tests/run.zyn --native
 
   jvm:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
 
@@ -58,7 +73,9 @@ jobs:
           python-version: "3.13"
 
       - name: Install Zig
-        run: pip install ziglang==0.13.0
+        run: |
+          pip install ziglang==0.17.1
+          python -c "import ziglang, os; print(os.path.dirname(ziglang.__file__))" >> "$GITHUB_PATH"
 
       - name: Build Zyn from its C
         run: compiler/bootstrap/build.sh

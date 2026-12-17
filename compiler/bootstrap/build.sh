@@ -22,8 +22,10 @@ if [ -n "${ZYN_ZIG:-}" ]; then
     set -- "$@" -- "$ZYN_ZIG"
 elif command -v zig >/dev/null 2>&1; then
     set -- "$@" -- zig
-elif [ -x "$zyn_home/zig/0.13.0/ziglang/zig" ]; then
-    set -- "$@" -- "$zyn_home/zig/0.13.0/ziglang/zig"
+elif [ -x "$zyn_home/zig/0.17.1/ziglang/zig" ]; then
+    set -- "$@" -- "$zyn_home/zig/0.17.1/ziglang/zig"
+elif [ -x "$zyn_home/zig/0.17.1/ziglang/zig.exe" ]; then
+    set -- "$@" -- "$zyn_home/zig/0.17.1/ziglang/zig.exe"
 elif python3 -m ziglang version >/dev/null 2>&1; then
     set -- "$@" -- python3 -m ziglang
 else

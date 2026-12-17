@@ -343,7 +343,7 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   can be inspected), and Zig gives the same behavior on every system and builds for other systems:
   `zyn build --native --target windows` makes a Windows `.exe` on Linux.
 - Zig is found through `$ZYN_ZIG`, `zig` on the PATH, Zyn's own copy, or `python3 -m ziglang`. If there's none,
-  **Zyn downloads it** once into `~/.zyn/zig/0.13.0` (`$ZYN_HOME` changes where): the Zig project's official
+  **Zyn downloads it** once into `~/.zyn/zig/0.17.1` (`$ZYN_HOME` changes where): the Zig project's official
   builds as published on PyPI (the `ziglang` package), one zip per system, unpacked directly (no Python needed).
   Zyn pins the version and each file's SHA-256, so it only runs the exact files it was built with.
   `ZYN_NO_ZIG_DOWNLOAD=1` turns this off. Systems: Linux and macOS (x86-64 and ARM), Windows x86-64.

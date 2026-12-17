@@ -7,6 +7,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #else
 #include <pthread.h>
 #endif
@@ -289,6 +291,9 @@ int zyn_start(void (*run)(void)) {
 #ifdef _WIN32
     /* Windows prints UTF-8 correctly only when asked */
     SetConsoleOutputCP(CP_UTF8);
+    /* "\n" is written as it is, not as "\r\n": output is the same on every system (and the compiler's C too) */
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
     HANDLE thread = CreateThread(NULL, stack, run_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (thread == NULL) {
         zyn_gc_set_stack_base(__builtin_frame_address(0));
