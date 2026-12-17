@@ -1798,7 +1798,8 @@ public class ZynDebug {
                 e.getValue().write(bytes, start, bytes.length - start);
             }
         }
-        for (String[] l : lines) output(l[1], l[0]);
+        // (Line breaks as \n: Java's println() ends lines with \r\n on Windows)
+        for (String[] l : lines) output(l[1].replace("\r\n", "\n"), l[0]);
     }
 
     // ---- JSON helpers ----
