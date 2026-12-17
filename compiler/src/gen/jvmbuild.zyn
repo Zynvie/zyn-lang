@@ -6,10 +6,11 @@ import gen.jvmruntime.{JVM_RUNTIME_FILES}
 import gen.zig.{zynHome, hashName, onWindows}
 import check.java.{JavaClasses, jdkCommand, withoutJavaNotes}
 
-// The folder with Zyn's runtime classes (zyn/runtime/*.class), compiled the first time they're needed
-fn jvmRuntimeFolder(): Result<String, String> {
+// The folder with Zyn's runtime classes (zyn/runtime/*.class), compiled the first time they're needed. With a
+// [release], they're compiled for that Java (javac --release)
+fn jvmRuntimeFolder(release: Int?): Result<String, String> {
     let all = JVM_RUNTIME_FILES.map({ f -> f.name + "\n" + f.text }).joinToString("\n")
-    let dir = "{zynHome()}/jvm-runtime/{hashName(all)}"
+    let dir = "{zynHome()}/jvm-runtime/{hashName(all)}" + if release != null { "-java{release}" } else { "" }
     let classes = "{dir}/classes"
     if fileExists("{classes}/zyn/runtime/Zyn.class") {
         return Ok(classes)
@@ -28,7 +29,7 @@ fn jvmRuntimeFolder(): Result<String, String> {
         }
         paths.add(path)
     }
-    let command = [jdkCommand("javac"), "-nowarn", "-encoding", "UTF-8", "-d", classes] + paths
+    let command = [jdkCommand("javac"), "-nowarn", "-encoding", "UTF-8", "-d", classes] + (if release != null { ["--release", "{release}"] } else { [] }) + paths
     return match runCommand(command) {
         Ok(r) -> if r.exitCode == 0 && fileExists("{classes}/zyn/runtime/Zyn.class") {
             Ok(classes)
@@ -40,8 +41,9 @@ fn jvmRuntimeFolder(): Result<String, String> {
 }
 
 // Writes [files] into [out]/src, each with the .zyn lines of its Java lines (in a .lines file next to it), and
-// compiles them into [out]/classes. Ok: the classes folder; Err: what went wrong (javac's errors)
-fn compileJava(java: JavaClasses, files: List<JavaFile>, out: String, classpath: List<String>): Result<String, String> {
+// compiles them into [out]/classes (for the Java [release], if given). Ok: the classes folder; Err: what went wrong
+// (javac's errors)
+fn compileJava(java: JavaClasses, files: List<JavaFile>, out: String, classpath: List<String>, release: Int?): Result<String, String> {
     let classes = "{out}/classes"
     let paths = mutableListOf<String>()
     for f in files {
@@ -74,7 +76,7 @@ fn compileJava(java: JavaClasses, files: List<JavaFile>, out: String, classpath:
         Err(e) -> return Err(e)
         Ok(_) -> {}
     }
-    return match java.compile(classes, classpath, paths) {
+    return match java.compile(classes, classpath, paths, release) {
         Ok(_) -> Ok(classes)
         Err(e) -> Err(withJavaLines(e))
     }

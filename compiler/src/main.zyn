@@ -8,6 +8,7 @@
 //     zyn build [FILE] [-o OUT]       builds a jar that `java -jar` runs (in a project: with its libraries)
 //     zyn build --native [FILE] [-o OUT] [--target SYSTEM]   builds an executable (SYSTEM: linux, windows, ...)
 //     zyn deps [--update]       shows the project's dependencies (--update: resolves them again)
+//     zyn clean                 deletes the project's build/ folder
 //     zyn fmt [--check] [FILES OR FOLDERS...]   formats files
 //     zyn init [NAME]           makes a project (in a new folder NAME, or here)
 //     zyn repl                  runs Zyn code as it's typed
@@ -25,7 +26,8 @@
 //     zyn analyze FILE          checks a file as editors do: its problems, and what the checker found for editors
 //
 // run, test and build also take --classpath JARS (Java libraries, separated by ':', or ';' on Windows) and --offline
-// (download nothing); build takes --no-runtime (leave Zyn's runtime out of the jar).
+// (download nothing); build takes --no-runtime (leave Zyn's runtime out of the jar). run, test, build and deps take
+// -Pkey=value: a property for build.zyn's property("key").
 //
 // (tokens, ast, tolerant, analyze, project and json are for tests and for looking into the compiler.)
 
@@ -37,7 +39,7 @@ import maven.{resolveAgain, dependencyTree, scopeOf, DepNode}
 import debug.{dumpTokens, dumpTree, dumpJavaClass}
 import check.java.{JavaClasses}
 import check.checker.{Checker}
-import check.modules.{ModuleLoader}
+import check.modules.{ModuleLoader, javaClassesFor}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION}
 import check.symbols.{Problem}
 import syntax.ast.{Stmt}
@@ -56,7 +58,7 @@ import init.{initProject}
 import interp.run.{interpret, Ran}
 import interp.repl.{Repl}
 import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
-import project.{Project, BUILD_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir}
+import project.{Project, BUILD_FILE, BUILD_INFO_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral}
 
 fn main(args: List<String>) {
     if args.isEmpty() {
@@ -80,6 +82,7 @@ fn command(args: List<String>) {
         "fmt" -> formatFiles(args.drop(1))
         "init" -> initProject(args.drop(1))
         "deps" -> showDependencies(args.drop(1))
+        "clean" -> clean(args.drop(1))
         "--version" -> println("zyn {ZYN_VERSION}")
         "-v" -> println("zyn {ZYN_VERSION}")
         "--help" -> help()
@@ -94,10 +97,11 @@ fn command(args: List<String>) {
             Repl("").run()
         }
         "project" -> {
-            if args.size > 2 {
+            let rest = args.drop(1).filter({ a -> !commandLineProperty(a) })
+            if rest.size > 1 {
                 usage()
             }
-            showProject(if args.size == 2 { args[1] } else { currentFolder() })
+            showProject(if rest.size == 1 { rest[0] } else { currentFolder() })
         }
         _ -> {
             if args[0].endsWith(".zyn") {
@@ -110,7 +114,7 @@ fn command(args: List<String>) {
             }
             // As given, with imports from the file's folder
             let file = args[1]
-            let target = Program(file, file, if file.contains("/") { file.substring(0, lastSlash(file)) } else { "" }, null, [], [], "")
+            let target = Program(file, file, if file.contains("/") { file.substring(0, lastSlash(file)) } else { "" }, null, [], [], "", null)
             match args[0] {
                 "java-class" -> {
                     // The Java helper's view of a class (to test it): java-class java.util.HashMap
@@ -174,18 +178,19 @@ fn command(args: List<String>) {
 }
 
 let USAGE = [
-    "Usage: zyn [run] [--jvm|--native] [--offline] [--classpath JARS] [FILE] [ARGS...]",
-    "       zyn test [--jvm|--native] [--offline] [--classpath JARS] [--only NAME] [FILE]",
-    "       zyn build [FILE] [-o OUT] [--offline] [--classpath JARS] [--no-runtime]",
+    "Usage: zyn [run] [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [FILE] [ARGS...]",
+    "       zyn test [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [--only NAME] [FILE]",
+    "       zyn build [FILE] [-o OUT] [--offline] [--classpath JARS] [-Pkey=value] [--no-runtime]",
     "       zyn build --native [FILE] [-o OUT] [--target SYSTEM]",
-    "       zyn deps [--update] [--offline]",
+    "       zyn deps [--update] [--offline] [-Pkey=value]",
+    "       zyn clean",
     "       zyn repl",
     "       zyn fmt [--check] [FILES OR FOLDERS...]",
     "       zyn init [NAME]",
     "       zyn check|c|c-test|java|format|tokens|ast|tolerant|analyze|json FILE",
     "       zyn lsp",
     "       zyn dap",
-    "       zyn project [FOLDER]",
+    "       zyn project [FOLDER] [-Pkey=value]",
     "(In a project, a folder with a build.zyn, FILE can be left out.)",
 ].joinToString("\n")
 
@@ -239,8 +244,8 @@ fn noProject(command: String): Nothing {
 fn showDependencies(args: List<String>) {
     let update = args.contains("--update")
     let offline = args.contains("--offline")
-    if args.any({ a -> a != "--update" && a != "--offline" }) {
-        eprintln("Usage: zyn deps [--update] [--offline]")
+    if args.any({ a -> a != "--update" && a != "--offline" && !commandLineProperty(a) }) {
+        eprintln("Usage: zyn deps [--update] [--offline] [-Pkey=value]")
         exit(64)
     }
     if findProjectDir(currentFolder()) == null {
@@ -283,6 +288,54 @@ fn showDependencies(args: List<String>) {
     }
 }
 
+// -Pkey=value: a property for build.zyn (true), or false if [arg] isn't one
+fn commandLineProperty(arg: String): Bool {
+    if !arg.startsWith("-P") {
+        return false
+    }
+    let eq = arg.indexOf("=")
+    let key = if eq > 2 { arg.substring(2, eq) } else { "" }
+    if !isPropertyKey(key) {
+        usageError("Give a property as -Pkey=value, like -PpaperVersion=1.21")
+    }
+    commandLineProperties[key] = arg.substring(eq + 1)
+    return true
+}
+
+// zyn clean: deletes the project's build/ folder
+fn clean(args: List<String>) {
+    if args.isNotEmpty() {
+        eprintln("Usage: zyn clean")
+        exit(64)
+    }
+    let dir = findProjectDir(currentFolder()) ?? noProject("clean")
+    let build = "{dir}/build"
+    if !fileExists(build) {
+        println("Nothing to clean")
+        return
+    }
+    match deleteAll(build) {
+        Ok(_) -> println("Deleted {shortPath(build)}")
+        Err(message) -> {
+            eprintln("Error: {message}")
+            exit(74)
+        }
+    }
+}
+
+// Deletes a file, or a folder and everything in it
+fn deleteAll(path: String): Result<Unit, String> {
+    if isDirectory(path) {
+        for name in listFiles(path).getOrElse([]) {
+            match deleteAll("{path}/{name}") {
+                Err(e) -> return Err(e)
+                Ok(_) -> {}
+            }
+        }
+    }
+    return deleteFile(path)
+}
+
 // zyn project: the project, as build.zyn describes it
 fn showProject(start: String) {
     let project = projectAt(start) ?? noProject("show")
@@ -302,14 +355,36 @@ fn showProject(start: String) {
             println("{d.kind}: files({files.joinToString(", ")})")
         }
     }
+    let javaVersion = project.javaVersion
+    if javaVersion != null {
+        println("java: {javaVersion}")
+    }
+    if !project.expandResources {
+        println("placeholders: off")
+    }
+    for p in project.placeholders {
+        println("placeholder: {p.key}={p.value}")
+    }
+    for f in project.buildInfo {
+        println("buildInfo: {f.name} = {zynLiteral(f.value)}")
+    }
+    for x in project.jar.excludes {
+        println("jar exclude: {x}")
+    }
+    for m in project.jar.manifest {
+        println("jar manifest: {m.key}: {m.value}")
+    }
+    if project.jar.sourcesJar {
+        println("sources jar: yes")
+    }
 }
 
 // A program to compile: the file to read, the name its errors show, and the folder its imports start from ("" for
 // the current folder)
 // [only]: the one test to keep, of the file's tests (zyn test --only NAME)
 // [classpath]: the Java libraries it's compiled against, [runtime] those it runs with; [basePackage]: the Java package
-// of its classes ("" outside a project)
-data Program(path: String, name: String, root: String, only: String?, classpath: List<String>, runtime: List<String>, basePackage: String)
+// of its classes ("" outside a project); [project]: the project it's in
+data Program(path: String, name: String, root: String, only: String?, classpath: List<String>, runtime: List<String>, basePackage: String, project: Project?)
 
 // Where a command runs: in a project (with its dependencies' jars) or not
 data Workspace(project: Project?, classpaths: Classpaths?)
@@ -352,7 +427,7 @@ fn programIn(ws: Workspace, path: String, fromBuildFile: Bool, extra: List<Strin
     let cp = ws.classpaths
     let compile = extra + (if cp == null { [] } else if forTests { cp.tests } else { cp.compile })
     let runtime = extra + (if cp == null { [] } else if forTests { cp.tests } else { cp.runtime })
-    return Program(path, nameOf(path), root, only, compile.distinct(), runtime.distinct(), if project != null { project.jvmPackage() } else { "" })
+    return Program(path, nameOf(path), root, only, compile.distinct(), runtime.distinct(), if project != null { project.jvmPackage() } else { "" }, project)
 }
 
 // --classpath: the jars and folders of [text]. One that isn't there ends the command
@@ -502,6 +577,8 @@ fn build(args: List<String>) {
         } else if a == "--no-runtime" {
             includeRuntime = false
             i += 1
+        } else if commandLineProperty(a) {
+            i += 1
         } else if file == null && a.endsWith(".zyn") {
             file = a
             i += 1
@@ -526,7 +603,11 @@ fn build(args: List<String>) {
         "{project.outputDir()}/{baseNameOf(path)}"
     }
     if !native {
-        buildJar(program, ws, output ?? "{base}.jar", includeRuntime, extra)
+        let jar = output ?? "{base}.jar"
+        buildJar(program, ws, jar, includeRuntime, extra)
+        if project != null && input == null && project.jar.sourcesJar {
+            buildSourcesJar(project, if jar.endsWith(".jar") { jar.substring(0, jar.length - 4) + "-sources.jar" } else { jar + "-sources.jar" })
+        }
         return
     }
     let c = compileToC(program, false) ?? exit(65)
@@ -564,8 +645,11 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
     let resources = if project != null { project.resourcesDir() } else { (parentOf(absolutePath(program.path)) ?? ".") + "/resources" }
     // A project's implementation libraries go inside the jar; --classpath and compileOnly ones don't
     let bundled = ws.classpaths?.runtime ?? []
+    // A project's resources get its placeholders filled in
+    let filled = project != null && project.expandResources
     let sources = (if includeRuntime { ["D:{built.runtime}"] } else { [] }) + ["D:{built.classes}"] +
-        (if isDirectory(resources) { ["D:{resources}"] } else { [] }) + bundled.map({ b -> "L:{b}" })
+        (if isDirectory(resources) { [(if filled { "R:" } else { "D:" }) + resources] } else { [] }) + bundled.map({ b -> "L:{b}" }) +
+        (if project != null { jarOptions(project) } else { [] })
     let duplicates = match java.jar(jar, built.mainClass, "Zyn {ZYN_VERSION}", sources) {
         Ok(d) -> d
         Err(message) -> {
@@ -589,6 +673,28 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
     } else {
         println("The --classpath libraries aren't inside it. Run it with: java -cp {shortPath(jar)}{pathSeparator()}<the same classpath> {built.mainClass}")
     }
+}
+
+// What build.zyn says about the jar, for the Java helper's jar: placeholders (P:), paths to leave out (X:) and
+// manifest entries (M:)
+fn jarOptions(project: Project): List<String> {
+    let placeholders = [["name", project.name], ["version", project.version], ["group", project.group]] +
+        project.placeholders.map({ p -> [p.key, p.value] })
+    return placeholders.map({ p -> "P:{p[0]}={p[1]}" }) + project.jar.excludes.map({ x -> "X:{x}" }) +
+        project.jar.manifest.map({ m -> "M:{m.key}={m.value}" })
+}
+
+// The project's sources (src/), in [jar]
+fn buildSourcesJar(project: Project, jar: String) {
+    let java = javaClassesFor([])
+    match java.jar(jar, "", "Zyn {ZYN_VERSION}", ["D:{project.sourceDir()}"]) {
+        Ok(_) -> println("Built {shortPath(jar)}")
+        Err(message) -> {
+            eprintln("Error: {message}")
+            exit(73)
+        }
+    }
+    java.close()
 }
 
 // zyn dap: the program a launch request names, checked. Its errors and warnings are said with [say]
@@ -654,6 +760,8 @@ fn run(args: List<String>, testMode: Bool) {
             i += 1
         } else if a == "--offline" {
             offline = true
+            i += 1
+        } else if commandLineProperty(a) {
             i += 1
         } else if a == "--classpath" || a == "-cp" {
             if i + 1 >= args.size {
@@ -980,7 +1088,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     }
     sources[PRELUDE_FILE] = PRELUDE
     let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
-    let checker = Checker(ModuleLoader(target.root, mutableMapOf<String, String>(), false, target.classpath))
+    let checker = Checker(ModuleLoader(target.root, generatedModules(target.project, target.root), false, target.classpath))
     let checking = catchingErrors({ checker.check(program, prelude) })
     let errors = match checking {
         Ok(e) -> e
@@ -994,6 +1102,11 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         let sorted = checker.warnings.distinct().sortedBy({ w -> w.pos.col }).sortedBy({ w -> w.pos.line }).sortedBy({ w -> w.pos.file })
         say(sorted.joinToString("\n\n", { w -> show(w) }) + "\n")
     }
+    // Java classes too new for the JDK: the project's Java version says it best
+    let javaVersion = target.project?.javaVersion
+    if errors.isNotEmpty() && javaVersion != null && checker.usesJava {
+        requireJava(checker.loader.java, javaVersion)
+    }
     if errors.isNotEmpty() {
         say(errors.take(maxErrors).joinToString("\n\n", { e -> show(e) }))
         if errors.size > maxErrors {
@@ -1002,6 +1115,15 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         return null
     }
     return Checked(checker, program, prelude)
+}
+
+// The modules zyn makes for a program in [project]: buildinfo (unless the project has its own buildinfo.zyn in [root])
+fn generatedModules(project: Project?, root: String): Map<String, String> {
+    let modules = mutableMapOf<String, String>()
+    if project != null && !fileExists(if root == "" { BUILD_INFO_FILE } else { "{root}/{BUILD_INFO_FILE}" }) {
+        modules[BUILD_INFO_FILE] = project.buildInfoSource()
+    }
+    return modules
 }
 
 // A program compiled for the JVM: the folder of Zyn's runtime classes, that of the program's classes, and its main
@@ -1015,7 +1137,11 @@ fn compileForJvm(target: Program, checked: Checked): JvmBuild {
     let compiler = JvmCompiler(checked.checker, target.name, target.basePackage)
     let javaFiles = compiler.compile(files)
     let mainClass = jvmClassName(compiler.classFor(""))
-    let runtime = match jvmRuntimeFolder() {
+    let release = target.project?.javaVersion
+    if release != null {
+        requireJava(checked.checker.loader.java, release)
+    }
+    let runtime = match jvmRuntimeFolder(release) {
         Ok(dir) -> dir
         Err(message) -> {
             eprintln("Error: {message}")
@@ -1024,6 +1150,7 @@ fn compileForJvm(target: Program, checked: Checked): JvmBuild {
     }
     let all = StringBuilder()
     all.append(classpathText([runtime] + target.classpath))
+    all.append("\n--release {release}")
     for f in javaFiles {
         all.append("\n// ")
         all.append(f.path)
@@ -1036,7 +1163,7 @@ fn compileForJvm(target: Program, checked: Checked): JvmBuild {
     let out = "{zynHome()}/jvm-run/{hashName(all.toString())}"
     let classes = "{out}/classes"
     if !fileExists("{out}/done") {
-        match compileJava(checked.checker.loader.java, javaFiles, out, [runtime] + target.classpath) {
+        match compileJava(checked.checker.loader.java, javaFiles, out, [runtime] + target.classpath, release) {
             Ok(_) -> writeFile("{out}/done", "").unwrap()
             Err(message) -> {
                 eprintln("Error: javac couldn't compile the generated Java (a bug in the compiler):\n{message}")
@@ -1045,6 +1172,21 @@ fn compileForJvm(target: Program, checked: Checked): JvmBuild {
         }
     }
     return JvmBuild(runtime, classes, mainClass)
+}
+
+// Ends the command unless the Java zyn uses (JAVA_HOME's, or else the PATH's) is at least the [version] the project
+// needs
+fn requireJava(java: JavaClasses, version: Int) {
+    let found = java.systemProperties()["java.specification.version"] ?? ""
+    // "1.8" for Java 8, "21" for 21
+    let running = (if found.startsWith("1.") { found.substring(2) } else { found }).toIntOrNull() ?? 0
+    if running >= version {
+        return
+    }
+    let home = env("JAVA_HOME")
+    let which = if running == 0 { "no Java was found" } else if home != null && home != "" { "JAVA_HOME has Java {running} ({home})" } else { "the Java on the PATH is Java {running}" }
+    eprintln("Error: this project requires Java {version}+ (build.zyn's java \{ version = {version} \}), but {which}. Install Java {version} or newer, and set JAVA_HOME to it")
+    exit(69)
 }
 
 // Runs a type-checked program (or, with [testMode], its tests) on the JVM. Attached to the terminal (then the result

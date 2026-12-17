@@ -5,14 +5,18 @@
 //         name = "hello"
 //         version = "1.0.0"
 //     }
+//
+// Values can come from properties (property("key")): -Pkey=value, the environment variable ZYN_PROP_KEY, the
+// project's zyn.properties, then ~/.zyn/zyn.properties, the first that has it
 
 import syntax.token.{Pos, TokenType}
 import syntax.ast.{Stmt, Expr, CallNode, TemplatePart, pos}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.suggest.{didYouMean}
-import report.{stop}
+import report.{stop, sources}
 import paths.{absolutePath, parentOf, nameOf, relativeTo}
+import gen.zig.{zynHome}
 
 let BUILD_FILE = "build.zyn"
 let LOCK_FILE = "zyn.lock"
@@ -26,8 +30,19 @@ data Coordinates(group: String, artifact: String, version: String, classifier: S
 // testImplementation
 data Dependency(kind: String, coordinates: Coordinates?, files: List<String>?, pos: Pos)
 
-// [dir] is absolute; [main] is from it
-data Project(dir: String, name: String, version: String, main: String, repositories: List<Repository>, dependencies: List<Dependency>, group: String)
+data KeyValue(key: String, value: String)
+
+// What `zyn build` puts in the jar besides what it always does: [excludes] are globs of paths to leave out, [manifest]
+// entries for META-INF/MANIFEST.MF, and with [sourcesJar] a <name>-<version>-sources.jar of src/ too
+data JarOptions(excludes: List<String>, manifest: List<KeyValue>, sourcesJar: Bool)
+
+// A `let` of the buildInfo block: a value the program can import from the module buildinfo
+data BuildInfoField(name: String, value: BuildValue, pos: Pos)
+
+// [dir] is absolute; [main] is from it. [javaVersion]: the Java the project needs (and compiles for), if it says.
+// [placeholders]: what ${key} becomes in the text files of resources/ (nothing at all without [expandResources])
+data Project(dir: String, name: String, version: String, main: String, repositories: List<Repository>, dependencies: List<Dependency>, group: String,
+    javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions)
 
 fn Coordinates.text(): String = "{group}:{artifact}:{version}" + if classifier != null { ":{classifier}" } else { "" }
 
@@ -124,8 +139,20 @@ fn BuildValue.show(): String = match this {
     Paths(paths) -> "Files({paths})"
 }
 
-let BLOCKS = ["project", "repositories", "dependencies"]
+let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar"]
 let PROJECT_PROPERTIES = ["name", "version", "main", "group"]
+let JAVA_PROPERTIES = ["version"]
+let RESOURCES_PROPERTIES = ["placeholders"]
+let RESOURCES_FUNCTIONS = ["placeholder"]
+let JAR_PROPERTIES = ["sourcesJar"]
+let JAR_FUNCTIONS = ["exclude", "manifest"]
+// What a build file's values can call
+let VALUE_FUNCTIONS = ["property"]
+// What the module buildinfo always has
+let BUILD_INFO_NAMES = ["NAME", "VERSION", "GROUP", "COMMIT"]
+// The oldest Java Zyn's runtime compiles for
+let OLDEST_JAVA = 17
+let PROPERTIES_FILE = "zyn.properties"
 let REPOSITORY_FUNCTIONS = ["mavenCentral", "mavenLocal", "maven"]
 let DEPENDENCY_KINDS = ["implementation", "compileOnly", "testImplementation"]
 let MAVEN_CENTRAL = Repository("mavenCentral", "https://repo1.maven.org/maven2/")
@@ -142,6 +169,53 @@ let JAVA_KEYWORDS = [
 
 fn buildError(message: String, pos: Pos): Nothing = stop("Build file error", message, pos)
 
+// Properties given on the command line (-Pkey=value): they come before any other
+let commandLineProperties = mutableMapOf<String, String>()
+
+// The environment variable of the property [key]: ZYN_PROP_ and the key in capitals, with '_' for '.' and '-'
+fn propertyVariable(key: String): String {
+    let sb = StringBuilder()
+    sb.append("ZYN_PROP_")
+    for c in key.uppercase() {
+        sb.append(if isAsciiLetterOrDigit(c) { "{c}" } else { "_" })
+    }
+    return sb.toString()
+}
+
+// The properties file everyone's projects share
+fn userPropertiesFile(): String = "{zynHome()}/{PROPERTIES_FILE}"
+
+// A properties file's key=value lines (# or ! starts a comment line). No file: none. [shown] is the file's name in errors
+fn readPropertiesFile(path: String, shown: String): Map<String, String> {
+    let result = mutableMapOf<String, String>()
+    if !fileExists(path) || isDirectory(path) {
+        return result
+    }
+    let text = readFile(path).getOrElse("")
+    sources[shown] = text
+    var number = 0
+    for raw in text.lines() {
+        number += 1
+        let line = raw.trim()
+        if line.isEmpty() || line.startsWith("#") || line.startsWith("!") {
+            continue
+        }
+        let eq = line.indexOf("=")
+        if eq <= 0 {
+            stop("Properties error", "Write properties as key=value", Pos(number, 1, shown))
+        }
+        let key = line.substring(0, eq).trim()
+        if !isPropertyKey(key) {
+            stop("Properties error", "A property's name can only have letters, digits, '_', '-' and '.'", Pos(number, 1, shown))
+        }
+        result[key] = line.substring(eq + 1).trim()
+    }
+    return result
+}
+
+// [A-Za-z0-9_.-]+
+fn isPropertyKey(key: String): Bool = key.isNotEmpty() && replaceOthers(key, "") == key
+
 // Reads the build file [text] of the project in [dir]. Mistakes stop it (see report.catchingErrors), with
 // positions in build.zyn
 fn readProject(dir: String, text: String): Project = BuildFileReader(dir).read(text)
@@ -155,6 +229,35 @@ class BuildFileReader(let dir: String) {
     var defaultRepositories = true
     let dependencies = mutableListOf<Dependency>()
     let seenBlocks = mutableListOf<String>()
+    var javaVersion: Int? = null
+    let placeholders = mutableListOf<KeyValue>()
+    var expandResources = true
+    let buildInfo = mutableListOf<BuildInfoField>()
+    let excludes = mutableListOf<String>()
+    let manifest = mutableListOf<KeyValue>()
+    var sourcesJar = false
+    // The properties files, read when a property is first wanted
+    var ownProperties: Map<String, String>? = null
+    var userProperties: Map<String, String>? = null
+
+    // The property [key]: from the command line, the environment, zyn.properties, or ~/.zyn/zyn.properties
+    fn lookupProperty(key: String): String? {
+        let given = commandLineProperties[key] ?? env(propertyVariable(key))
+        if given != null {
+            return given
+        }
+        let own = ownProperties ?? readPropertiesFile("{dir}/{PROPERTIES_FILE}", PROPERTIES_FILE)
+        ownProperties = own
+        let fromOwn = own[key]
+        if fromOwn != null {
+            return fromOwn
+        }
+        let user = userProperties ?? readPropertiesFile(userPropertiesFile(), userPropertiesFile())
+        userProperties = user
+        return user[key]
+    }
+
+    fn blocksText(): String = "build.zyn can only have 'let's and the blocks " + BLOCKS.map({ b -> "'{b}'" }).joinToString(", ")
 
     fn read(text: String): Project {
         let program = Parser(Lexer(text, BUILD_FILE).tokenize()).parseProgram()
@@ -173,7 +276,7 @@ class BuildFileReader(let dir: String) {
                     let call = callOf(expr)
                     let name = if call != null { variableName(call.callee) } else { null }
                     if call == null || name == null {
-                        buildError("build.zyn can only have 'let's and the blocks 'project', 'repositories', 'dependencies'", at)
+                        buildError(blocksText(), at)
                     }
                     if BLOCKS.contains(name) {
                         block(call, name)
@@ -181,7 +284,7 @@ class BuildFileReader(let dir: String) {
                         buildError("Unknown block '{name}'" + hint(name, BLOCKS, "A build file has the blocks"), call.callee.pos())
                     }
                 }
-                _ -> buildError("build.zyn can only have 'let's and the blocks 'project', 'repositories', 'dependencies'", stmt.pos())
+                _ -> buildError(blocksText(), stmt.pos())
             }
         }
         let folderName = replaceOthers(nameOf(dir), "-")
@@ -205,7 +308,8 @@ class BuildFileReader(let dir: String) {
                 repos.add(r)
             }
         }
-        return Project(dir, name, properties["version"] ?? "0.1.0", main, repos, dependencies, group)
+        return Project(dir, name, properties["version"] ?? "0.1.0", main, repos, dependencies, group, javaVersion, placeholders,
+            expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar))
     }
 
     // ". Did you mean 'name'?", or else ". The properties are 'name', 'version', ..."
@@ -245,9 +349,172 @@ class BuildFileReader(let dir: String) {
             match name {
                 "project" -> projectProperty(stmt)
                 "repositories" -> repository(stmt)
-                _ -> dependency(stmt)
+                "dependencies" -> dependency(stmt)
+                "java" -> javaSetting(stmt)
+                "resources" -> resourcesSetting(stmt)
+                "buildInfo" -> buildInfoField(stmt)
+                _ -> jarSetting(stmt)
             }
         }
+    }
+
+    // `name = value` in a block that only has [known] properties, or null if [stmt] isn't an assignment
+    fn assignment(stmt: Stmt, block: String, known: List<String>): Arg? {
+        match stmt {
+            AssignStmt(target, op, valueExpr, at, _) -> {
+                let name = variableName(target)
+                if name == null || op.type != EQ {
+                    buildError("In '{block} \{ \}', set properties like this: {known[0]} = ...", at)
+                }
+                if !known.contains(name) {
+                    buildError("Unknown property '{name}' in '{block} \{ \}'" + hint(name, known, "It has"), target.pos())
+                }
+                let key = "{block}.{name}"
+                if properties.containsKey(key) {
+                    buildError("'{name}' is already set", at)
+                }
+                properties[key] = ""
+                return Arg(value(valueExpr), valueExpr.pos())
+            }
+            _ -> return null
+        }
+    }
+
+    fn javaSetting(stmt: Stmt) {
+        let set = assignment(stmt, "java", JAVA_PROPERTIES) ?? buildError("In 'java \{ \}', set the Java version like this: version = 21", stmt.pos())
+        match set.value {
+            Number(n) -> {
+                if n < OLDEST_JAVA {
+                    buildError("Zyn needs Java {OLDEST_JAVA} or newer", set.pos)
+                }
+                javaVersion = n
+            }
+            _ -> buildError("version is a number, like 21", set.pos)
+        }
+    }
+
+    fn resourcesSetting(stmt: Stmt) {
+        let set = assignment(stmt, "resources", RESOURCES_PROPERTIES)
+        if set != null {
+            match set.value {
+                Truth(b) -> expandResources = b
+                _ -> buildError("placeholders is true or false", set.pos)
+            }
+            return
+        }
+        let c = call(stmt, "resources", RESOURCES_FUNCTIONS)
+        let pair = textPair(c, "placeholder(\"key\", \"value\"): $\{key\} becomes value in the text files of resources/")
+        if !isPropertyKey(pair.key) {
+            buildError("A placeholder's key can only have letters, digits, '_', '-' and '.'", c.args[0].pos)
+        }
+        if placeholders.any({ p -> p.key == pair.key }) || ["name", "version", "group"].contains(pair.key) {
+            buildError("There's already a placeholder '{pair.key}'" + if ["name", "version", "group"].contains(pair.key) { " (the project's)" } else { "" }, c.args[0].pos)
+        }
+        placeholders.add(pair)
+    }
+
+    fn buildInfoField(stmt: Stmt) {
+        match stmt {
+            LetStmt(decl) -> {
+                if decl.mutable {
+                    buildError("Use 'let' in build.zyn: values here don't change", decl.pos)
+                }
+                if BUILD_INFO_NAMES.contains(decl.name) || buildInfo.any({ f -> f.name == decl.name }) {
+                    buildError("buildinfo already has '{decl.name}'", decl.pos)
+                }
+                let v = value(decl.value)
+                match v {
+                    Items(_) -> buildError("buildInfo's values are strings, numbers or true/false", decl.value.pos())
+                    Paths(_) -> buildError("buildInfo's values are strings, numbers or true/false", decl.value.pos())
+                    _ -> {}
+                }
+                buildInfo.add(BuildInfoField(decl.name, v, decl.pos))
+            }
+            _ -> buildError("'buildInfo \{ \}' has 'let's, which the program can import from buildinfo: let API_URL = \"https://...\"", stmt.pos())
+        }
+    }
+
+    fn jarSetting(stmt: Stmt) {
+        let set = assignment(stmt, "jar", JAR_PROPERTIES)
+        if set != null {
+            match set.value {
+                Truth(b) -> sourcesJar = b
+                _ -> buildError("sourcesJar is true or false", set.pos)
+            }
+            return
+        }
+        let c = call(stmt, "jar", JAR_FUNCTIONS)
+        if c.name == "manifest" {
+            let pair = textPair(c, "manifest(\"Name\", \"value\") adds an entry to the jar's META-INF/MANIFEST.MF")
+            if pair.key.isEmpty() || pair.key.length > 70 || !pair.key.toList().all({ ch -> isAsciiLetterOrDigit(ch) || ch == '_' || ch == '-' }) {
+                buildError("A manifest entry's name has letters, digits, '_' and '-', like \"Implementation-Title\"", c.args[0].pos)
+            }
+            if ["Manifest-Version", "Main-Class", "Created-By"].any({ k -> k.lowercase() == pair.key.lowercase() }) {
+                buildError("zyn writes {pair.key} itself", c.args[0].pos)
+            }
+            if pair.value.contains("\n") || pair.value.contains("\r") || pair.value.contains("\t") {
+                buildError("A manifest value is one line", c.args[1].pos)
+            }
+            manifest.add(pair)
+            return
+        }
+        if c.args.isEmpty() {
+            buildError("exclude(...) takes paths in the jar to leave out, like exclude(\"**/*.md\", \"assets/raw/**\")", c.pos)
+        }
+        for a in c.args {
+            match a.value {
+                Text(t) -> {
+                    if t.isEmpty() || t.startsWith("/") || t.contains("\t") || t.contains("\n") {
+                        buildError("'{t}' isn't a path in the jar, like \"assets/raw/**\"", a.pos)
+                    }
+                    excludes.add(t)
+                }
+                _ -> buildError("exclude(...) takes paths, as strings", a.pos)
+            }
+        }
+    }
+
+    // The two strings of f("key", "value")
+    fn textPair(c: BlockCall, usage: String): KeyValue {
+        if c.args.size != 2 {
+            buildError(usage, c.pos)
+        }
+        let key = match c.args[0].value {
+            Text(t) -> t
+            _ -> buildError(usage, c.args[0].pos)
+        }
+        let v = match c.args[1].value {
+            Text(t) -> t
+            Number(n) -> "{n}"
+            Truth(b) -> "{b}"
+            _ -> buildError(usage, c.args[1].pos)
+        }
+        if v.contains("\t") {
+            buildError("The value can't have tabs", c.args[1].pos)
+        }
+        return KeyValue(key, v)
+    }
+
+    // property("key") or property("key", default)
+    fn propertyCall(c: CallNode): BuildValue {
+        if c.named.isNotEmpty() || c.args.isEmpty() || c.args.size > 2 {
+            buildError("property(...) takes a property's name, and maybe a default: property(\"paperVersion\") or property(\"paperVersion\", \"1.21\")", c.pos)
+        }
+        let key = match value(c.args[0]) {
+            Text(t) -> t
+            _ -> buildError("A property's name is a string", c.args[0].pos())
+        }
+        if !isPropertyKey(key) {
+            buildError("A property's name can only have letters, digits, '_', '-' and '.'", c.args[0].pos())
+        }
+        let found = lookupProperty(key)
+        if found != null {
+            return Text(found)
+        }
+        if c.args.size == 2 {
+            return value(c.args[1])
+        }
+        buildError("The property '{key}' isn't set. Set it in {PROPERTIES_FILE} (the project's, or {userPropertiesFile()}), with -P{key}=..., or with the environment variable {propertyVariable(key)}", c.pos)
     }
 
     fn projectProperty(stmt: Stmt) {
@@ -369,6 +636,13 @@ class BuildFileReader(let dir: String) {
         }).joinToString(""))
         Variable(name, pos, _) -> values[name] ?? buildError("Unknown value '{name}'{didYouMean(name, values.keys)}", pos)
         ListLit(items, _, _) -> Items(items.map({ i -> value(i) }))
+        Call(c) -> {
+            let fname = variableName(c.callee)
+            if fname == "property" {
+                return propertyCall(c)
+            }
+            buildError("build.zyn's values can only call " + VALUE_FUNCTIONS.map({ f -> "{f}(...)" }).joinToString(", "), c.pos)
+        }
         Binary(left, op, right, pos, _) -> {
             if op.type != PLUS {
                 buildError("build.zyn only has plain values (and + to join strings)", pos)
@@ -446,4 +720,61 @@ fn parseCoordinates(text: String): Coordinates? {
         }
     }
     return Coordinates(parts[0], parts[1], parts[2], if parts.size == 4 { parts[3] } else { null })
+}
+
+// The file name of the module `import buildinfo` finds in a project (when the project has no such file itself)
+let BUILD_INFO_FILE = "buildinfo.zyn"
+
+// The module buildinfo: the project's name, version and group, the git commit it's built from (null outside a git
+// repository, or without git), and the lets of build.zyn's buildInfo block
+fn Project.buildInfoSource(): String {
+    let sb = StringBuilder()
+    sb.append("// Made by zyn from build.zyn\n\n")
+    sb.append("let NAME = {zynLiteral(Text(name))}\n")
+    sb.append("let VERSION = {zynLiteral(Text(version))}\n")
+    sb.append("let GROUP = {zynLiteral(Text(group))}\n")
+    let commit = gitCommit(dir)
+    sb.append("let COMMIT: String? = " + (if commit != null { zynLiteral(Text(commit)) } else { "null" }) + "\n")
+    for f in buildInfo {
+        sb.append("let {f.name} = {zynLiteral(f.value)}\n")
+    }
+    return sb.toString()
+}
+
+// The commit checked out in the git repository [dir] is in, or null
+fn gitCommit(dir: String): String? {
+    return match runCommand(["git", "-C", dir, "rev-parse", "HEAD"]) {
+        Ok(r) -> {
+            let hash = r.output.trim()
+            if r.exitCode == 0 && hash.length == 40 { hash } else { null }
+        }
+        Err(_) -> null
+    }
+}
+
+// A value as Zyn code
+fn zynLiteral(v: BuildValue): String = match v {
+    Text(t) -> {
+        let sb = StringBuilder()
+        sb.append("\"")
+        for c in t {
+            if c == '\\' || c == '"' || c == '{' || c == '}' {
+                sb.append("\\{c}")
+            } else if c == '\n' {
+                sb.append("\\n")
+            } else if c == '\r' {
+                sb.append("\\r")
+            } else if c == '\t' {
+                sb.append("\\t")
+            } else {
+                sb.append(c)
+            }
+        }
+        sb.append("\"")
+        sb.toString()
+    }
+    Number(n) -> "{n}"
+    Truth(b) -> "{b}"
+    Items(items) -> "[" + items.map({ i -> zynLiteral(i) }).joinToString(", ") + "]"
+    Paths(_) -> "[]"
 }

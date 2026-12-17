@@ -16,7 +16,7 @@ import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, u
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
 import json.{Json, parseJson, write, get, text, int, bool, items, isNull}
 import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
-import project.{Project, BUILD_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, readProject, findProjectDir, importRoot, sourceFiles, addFilesIn}
+import project.{Project, BUILD_FILE, BUILD_INFO_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, JAVA_PROPERTIES, RESOURCES_PROPERTIES, RESOURCES_FUNCTIONS, JAR_PROPERTIES, VALUE_FUNCTIONS, readProject, findProjectDir, importRoot, sourceFiles, addFilesIn, buildInfoSource}
 import report.{catchingErrors, StopError}
 import deps.{expandClasspath, projectClasspaths}
 import maven.{localRepository}
@@ -157,6 +157,22 @@ class ProjectState(let dir: String, let project: Project?, let error: StopError?
     // The jars of its libraries (what its tests use, which is all of them), and why they couldn't be had
     var classpath: List<String> = []
     var dependencyError: StopError? = null
+    // The module buildinfo, made the first time it's wanted
+    var buildInfo: String? = null
+
+    fn buildInfoModule(): String? {
+        let known = buildInfo
+        if known != null {
+            return known
+        }
+        let p = project
+        if p == null {
+            return null
+        }
+        let made = p.buildInfoSource()
+        buildInfo = made
+        return made
+    }
 }
 
 // ---- The server ----
@@ -636,6 +652,13 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let rel = relativeTo(f, baseDir)
                 if rel != null {
                     virtual[rel] = t
+                }
+            }
+            // A project's programs can import buildinfo (made from build.zyn), unless it has a buildinfo.zyn
+            if !virtual.containsKey(BUILD_INFO_FILE) && !fileExists("{baseDir}/{BUILD_INFO_FILE}") {
+                let generated = state?.buildInfoModule()
+                if generated != null {
+                    virtual[BUILD_INFO_FILE] = generated
                 }
             }
         }
@@ -2660,6 +2683,25 @@ class LanguageServer(let output: (Json) -> Unit) {
                 for name in PROJECT_PROPERTIES {
                     item(name, 10, null)
                 }
+            } else if block == "java" {
+                for name in JAVA_PROPERTIES {
+                    item(name, 10, "the Java the project needs and compiles for, like 21")
+                }
+            } else if block == "resources" {
+                for name in RESOURCES_PROPERTIES {
+                    item(name, 10, "false: leave $\{...\} in resources/ as it is")
+                }
+                for name in RESOURCES_FUNCTIONS {
+                    item(name, 3, "placeholder(\"key\", \"value\"): $\{key\} becomes value in resources/")
+                }
+            } else if block == "jar" {
+                for name in JAR_PROPERTIES {
+                    item(name, 10, "true: also build <name>-<version>-sources.jar")
+                }
+                item("exclude", 3, "paths in the jar to leave out, like \"**/*.md\"")
+                item("manifest", 3, "an entry of the jar's META-INF/MANIFEST.MF")
+            } else if block == "buildInfo" {
+                item("let", 14, "a value the program imports from buildinfo")
             } else if block == "repositories" {
                 for name in REPOSITORY_FUNCTIONS {
                     item(name, 3, null)
@@ -2669,6 +2711,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                     item(DEPENDENCY_KINDS[i], 3, DEPENDENCY_DESCRIPTIONS[i])
                 }
                 item("files", 3, "local jars or folders")
+                for name in VALUE_FUNCTIONS {
+                    item(name, 3, "a property: from -Pkey=value, ZYN_PROP_KEY, or zyn.properties")
+                }
             } else {
                 for name in BLOCKS {
                     item(name, 14, null)
@@ -3651,7 +3696,7 @@ fn importBeingWritten(before: String): ImportTyped? {
 fn openBlock(text: String): String? {
     let chars = text.toList()
     for i in 0..<chars.size {
-        for block in ["project", "repositories", "dependencies"] {
+        for block in BLOCKS {
             if !text.substring(i).startsWith(block) {
                 continue
             }

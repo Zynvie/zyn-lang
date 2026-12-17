@@ -1,0 +1,63 @@
+exit 0
+stdout
+| == a property that isn't set
+| exit 65
+| Build file error: The property 'greeting' isn't set. Set it in zyn.properties (the project's, or ZYN_HOME/zyn.properties), with -Pgreeting=..., or with the environment variable ZYN_PROP_GREETING
+|    --> build.zyn:11:37
+|    |
+| 11 |     placeholder("greeting", property("greeting"))
+|    |                                     ^
+| == from zyn.properties, the environment, and -P
+| placeholder: greeting=hi from the file
+| placeholder: greeting=hi from the environment
+| placeholder: greeting=hi
+| == the user's own properties come last
+| placeholder: greeting=hi from the file
+| buildInfo: API_URL = "https://us.example.com"
+| buildInfo: RETRIES = 3
+| == a mistake in zyn.properties
+| Properties error: Write properties as key=value
+|   --> zyn.properties:3:1
+|   |
+| 3 | oops
+|   | ^
+| exit 65
+| == buildinfo
+| settings 0.0.1 zynproject https://us.example.com 3 commit: false
+| settings 2.0 zynproject https://us.example.com 3 commit: false
+| settings 0.0.1 zynproject https://us.example.com 3 commit: true
+| == the jar
+| Built build/settings-0.0.1.jar
+| Run it with: java -jar build/settings-0.0.1.jar
+| Built build/settings-0.0.1-sources.jar
+| META-INF/
+| META-INF/MANIFEST.MF
+| data.bin
+| plugin.yml
+| name: settings
+| version: 0.0.1
+| greeting: hi
+| left: ${unknown} $notone ${
+| Manifest-Version: 1.0
+| Main-Class: zynproject.settings.MainZyn
+| Created-By: Zyn 0.1.0
+| Implementation-Title: Settings
+| binary0${version}
+| META-INF/
+| META-INF/MANIFEST.MF
+| main.zyn
+| settings 0.0.1 zynproject https://us.example.com 3 commit: true
+| == the same code makes the same jar
+| same
+| == placeholders = false
+| name: ${name}
+| == a newer Java than there is
+| Error: this project requires Java 999+
+| exit 0
+| settings 0.0.1 zynproject https://us.example.com 3 commit: true
+| interpreted: 0
+| == zyn clean
+| Deleted build
+| No such file or directory
+| Nothing to clean
+stderr

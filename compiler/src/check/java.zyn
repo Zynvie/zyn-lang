@@ -449,11 +449,11 @@ class JavaClasses(let classpath: List<String>) {
         return names.filter({ n -> publicClasses[n] == true })
     }
 
-    // Compiles Java files into the folder [out] with javac, in the helper (see ZynJava.java's compile). Err has
-    // javac's messages
-    fn compile(out: String, classpath: List<String>, files: List<String>): Result<Bool, String> {
+    // Compiles Java files into the folder [out] with javac, in the helper (see ZynJava.java's compile), for the Java
+    // [release] if given. Err has javac's messages
+    fn compile(out: String, classpath: List<String>, files: List<String>, release: Int?): Result<Bool, String> {
         let separator = if onWindows() { ";" } else { ":" }
-        let answer = ask("compile " + ([out, classpath.joinToString(separator)] + files).joinToString("\t"))
+        let answer = ask("compile " + ([out, classpath.joinToString(separator), if release != null { "{release}" } else { "" }] + files).joinToString("\t"))
         if answer == null {
             return Err(problem ?? "The Java helper stopped working")
         }
@@ -463,8 +463,10 @@ class JavaClasses(let classpath: List<String>) {
         return Err(answer.get("errors")?.text() ?? answer.get("error")?.text() ?? "javac failed")
     }
 
-    // Writes a runnable jar [out] (see ZynJava.java's Jar): [sources] are "D:<folder>" (files as they are) or
-    // "L:<jar or folder>" (a library). Ok: the classes that were given more than once
+    // Writes a jar [out] (see ZynJava.java's Jar), runnable unless [mainClass] is "": [sources] are "D:<folder>"
+    // (files as they are), "R:<folder>" (with placeholders filled in) or "L:<jar or folder>" (a library), and options:
+    // "P:<key>=<value>" (a placeholder), "X:<glob>" (paths to leave out) and "M:<name>=<value>" (a manifest entry).
+    // Ok: the classes that were given more than once
     fn jar(out: String, mainClass: String, createdBy: String, sources: List<String>): Result<List<String>, String> {
         let answer = ask("jar " + ([out, mainClass, createdBy] + sources).joinToString("\t"))
         if answer == null {

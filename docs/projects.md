@@ -29,6 +29,7 @@ Inside a project, the commands need no file name:
 | `zyn build` | Builds `build/<name>-<version>.jar`, with the libraries inside |
 | `zyn build --native` | Builds `build/<name>`, an executable (if the project uses no Java libraries) |
 | `zyn deps` | Shows the dependencies as a tree |
+| `zyn clean` | Deletes `build/` |
 
 They work from any folder inside the project. Naming a file still works too: `zyn run src/tool.zyn` runs another program of the project with the project's libraries, and `zyn build src/tool.zyn` builds `build/tool.jar`. Outside a project, Zyn works on single files as always.
 
@@ -54,7 +55,9 @@ dependencies {
 }
 ```
 
-A build file only *describes* the project: it can set properties, list repositories and dependencies, and use `let`s of plain values (strings, numbers, booleans and lists, with `{interpolation}`). It can't run code, so building a project never runs anything you didn't write in `src/`.
+A build file only *describes* the project: it can set properties, list repositories and dependencies, and use `let`s of plain values (strings, numbers, booleans and lists, with `{interpolation}`) and [properties](#properties). It can't run code, so building a project never runs anything you didn't write in `src/`.
+
+Besides `project`, `repositories` and `dependencies`, a build file can have the blocks [`java`](#java), [`resources`](#resources), [`buildInfo`](#buildinfo) and [`jar`](#jar). Each block is optional.
 
 Mistakes are found like in any Zyn file:
 
@@ -128,6 +131,107 @@ implementation: compiled against, used when running, and bundled in the jar
 
 Libraries are downloaded once, into `~/.zyn/maven` (or `$ZYN_HOME/maven`), and shared by all projects.
 
+### java
+
+The Java the project needs:
+
+```zyn build
+java {
+    version = 21
+}
+```
+
+When the program runs on the JVM, or is built into a jar, Zyn checks the JDK it uses (`JAVA_HOME`'s, or else the one on the `PATH`). An older JDK stops it with an error that names the version needed; Zyn never downloads a JDK itself. The program and Zyn's runtime are compiled for that version (`javac --release`), so the jar runs on Java 21 even when it's built with Java 25. The oldest version is 17.
+
+Without a `java` block, the jar is compiled for the JDK that builds it.
+
+### resources
+
+The files in `resources/` go into the jar as they are, except that `${key}` in a text file is replaced by the key's value. The keys are `name`, `version` and `group` (the project's), and the ones `placeholder` adds:
+
+```zyn build
+resources {
+    placeholder("apiVersion", "1.21")
+}
+```
+
+With that, a `resources/plugin.yml` of
+
+```yaml
+name: ${name}
+version: ${version}
+api-version: '${apiVersion}'
+```
+
+goes into the jar of version 1.0.0 as `version: 1.0.0`, and so on. Only these keys are replaced: any other `${...}` stays as it is, and so do binary files. `placeholders = false` in the block turns this off.
+
+### buildInfo
+
+A project's program can import the module `buildinfo`, which Zyn makes from the build file:
+
+```zyn ignore
+import buildinfo.{NAME, VERSION, GROUP, COMMIT}
+
+fn main() {
+    println("{NAME} {VERSION}, built from {COMMIT ?? "no commit"}")
+}
+```
+
+| Name | What it is |
+|---|---|
+| `NAME`, `VERSION`, `GROUP` | The project's, from the `project` block |
+| `COMMIT` | The git commit checked out when the program was built, or `null` outside a git repository |
+
+The `buildInfo` block adds values of your own (strings, numbers or booleans):
+
+```zyn build
+buildInfo {
+    let API_URL = "https://api.example.com"
+    let MAX_RETRIES = 3
+}
+```
+
+`buildinfo` doesn't include the time the program was built, so building the same code twice makes the same jar. A project that has a `buildinfo.zyn` of its own in `src/` imports that file instead.
+
+### jar
+
+```zyn build
+jar {
+    exclude("**/*.md", "assets/raw/**")
+    manifest("Implementation-Title", "Weather")
+    sourcesJar = true
+}
+```
+
+| Setting | What it does |
+|---|---|
+| `exclude(...)` | Leaves paths out of the jar: `*` is any part of a name, `**` any number of folders, `?` one character. They apply to everything in the jar, libraries included |
+| `manifest(name, value)` | Adds an entry to the jar's `META-INF/MANIFEST.MF` |
+| `sourcesJar = true` | Also builds `build/<name>-<version>-sources.jar`, with the files of `src/` |
+
+## Properties
+
+`property("key")` is a value that comes from outside the build file: a version you change often, a setting that differs between computers, or a token that must never be in the repository. `property("key", "default")` gives a default for when it isn't set:
+
+```zyn build
+let paperVersion = property("paperVersion", "1.21.11-R0.1-SNAPSHOT")
+
+dependencies {
+    compileOnly("io.papermc.paper:paper-api:{paperVersion}")
+}
+```
+
+A property is looked for in these places, and the first that has it wins:
+
+| Where | Example |
+|---|---|
+| The command line | `zyn build -PpaperVersion=1.21.10-R0.1-SNAPSHOT` |
+| An environment variable: `ZYN_PROP_` and the key in capitals, with `_` for `.` and `-` | `ZYN_PROP_PAPERVERSION=...` |
+| `zyn.properties` in the project's folder | `paperVersion=1.21.10-R0.1-SNAPSHOT` |
+| `~/.zyn/zyn.properties` (or `$ZYN_HOME/zyn.properties`), for all your projects | `paperVersion=...` |
+
+A `zyn.properties` file has one `key=value` per line, and lines starting with `#` are comments. Commit the project's `zyn.properties` with the code; secrets go in the one in your home folder. A property without a default that isn't set anywhere is an error, which says where it can be set.
+
 ## Class names on the JVM
 
 A project's classes are in a package of their own, `zynproject.<project name>`, followed by the folders under `src/`. A class keeps its name:
@@ -179,7 +283,7 @@ While `zyn.lock` matches `build.zyn`, nothing is resolved again: the program sta
 
 ## Building the jar
 
-`zyn build` makes one jar with everything the program needs: your code, Zyn's runtime, the `resources/` folder, and every `implementation` library unpacked inside it. It runs anywhere with Java 17 or newer:
+`zyn build` makes one jar with everything the program needs: your code, Zyn's runtime, the `resources/` folder, and every `implementation` library unpacked inside it. It runs with the Java it was compiled for (see [java](#java)) or any newer one:
 
 ```bash
 zyn build
@@ -187,6 +291,10 @@ java -jar build/weather-1.0.0.jar
 ```
 
 Libraries' service files (`META-INF/services`) are merged, and their signature files left out, since a signature only fits its original jar. `compileOnly` libraries stay out: the program's host provides them.
+
+The jar is *reproducible*: building the same code again makes exactly the same bytes, on any computer. Its files are always in the same order and all have the same date (February 1, 1980, as in Gradle's and Paper's jars), so a jar shows as changed only when something in it changed, and anyone can check that a released jar was built from its source.
+
+`zyn clean` deletes `build/`.
 
 ## An example: a server plugin
 
