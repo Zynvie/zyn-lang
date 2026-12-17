@@ -5,7 +5,8 @@ Support for [Zyn](../../README.md) (`.zyn` files):
 - **Syntax highlighting**: keywords, strings with `{interpolation}`, escapes, nested comments, numbers,
   annotations, types, function names, and operators like `|>`, `??` and `?.`
 - **The Zyn language server** (`zyn lsp`): errors and warnings as you type (also from imported files),
-  completion with auto-imports, hover with docs, signature help, go to definition, type definition and
+  completion with auto-imports (what fits first, docs, `override fn`, postfix templates like `.if` and `.for`),
+  hover with docs, signature help, go to definition, type definition and
   implementations, find references, rename, quick fixes (imports, missing `match` branches, missing methods,
   ...), inlay hints, semantic highlighting, call and type hierarchies, links from imports to their files,
   folding, and an outline of the file.

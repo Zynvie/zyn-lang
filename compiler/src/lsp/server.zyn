@@ -12,7 +12,7 @@ import check.modules.{ModuleLoader}
 import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, pos, id}
 import check.checker.{Checker, CATCHING_DOC}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
-import check.types.{Type, show, norm, nonNull, simpleName, tAny}
+import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tUnit, tNothing}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
 import json.{Json, parseJson, write, get, text, int, bool, items, isNull}
 import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
@@ -400,6 +400,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             "callHierarchy/outgoingCalls" -> return outgoingCalls(params)
             "textDocument/prepareRename" -> return prepareRename(params)
             "textDocument/completion" -> return completion(params)
+            "completionItem/resolve" -> return resolveCompletion(params)
             "textDocument/codeAction" -> return codeActions(params)
             "textDocument/willSaveWaitUntil" -> return willSave(params)
             "textDocument/rename" -> return rename(params)
@@ -431,7 +432,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             "textDocumentSync": jobj(["openClose": JsonBool(true), "change": jint(2), "save": JsonBool(true), "willSaveWaitUntil": JsonBool(true)]),
             "hoverProvider": JsonBool(true),
             "definitionProvider": JsonBool(true),
-            "completionProvider": jobj(["triggerCharacters": jarray([jstr(".")])]),
+            "completionProvider": jobj(["triggerCharacters": jarray([jstr(".")]), "resolveProvider": JsonBool(true)]),
             "documentSymbolProvider": JsonBool(true),
             "documentHighlightProvider": JsonBool(true),
             "referencesProvider": JsonBool(true),
@@ -889,14 +890,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             _ -> c.definitions[node.pos()]
         }
         if decl != null {
-            let source = if decl.file.isEmpty() || decl.file == a.file {
-                a.text
-            } else if decl.file == PRELUDE_FILE {
-                PRELUDE
-            } else {
-                a.loader.loadedSources[decl.file]
-            }
-            let comment = commentAbove(source, decl.line)
+            let comment = commentAbove(declSource(a, decl.file), decl.line)
             if comment != null {
                 return comment
             }
@@ -2022,12 +2016,235 @@ class LanguageServer(let output: (Json) -> Unit) {
         let shown = branches.map({ b -> beforeChar(b, '(') }).joinToString(", ")
         return jobj([
             "label": jstr("match"), "kind": jint(15), "detail": jstr("match {subject} \{ {shown} \}"),
-            "insertTextFormat": jint(2), "filterText": jstr("match"), "sortText": jstr("!match"),
+            "insertTextFormat": jint(2), "filterText": jstr(postfixFilter(line, from, to, "match")), "sortText": jstr("!match"),
             "textEdit": jobj([
                 "range": range(start.line - 1, start.col - 1, cursor.line - 1, cursor.col - 1 + wordEnd),
                 "newText": jstr("match {subject} \{\n{body}\n{indent}\}"),
             ]),
         ])
+    }
+
+    // `flag.if`, `items.for`, `value.let` and the like: templates that wrap the value before the dot, as Kotlin's
+    // postfix completion. Those that make a statement are offered only where the value starts one
+    fn postfixTemplates(type: Type, obj: Expr, text: String, cursor: Pos): List<Json> {
+        let start = startOf(obj)
+        let lines = text.lines()
+        if start.line != cursor.line || cursor.line - 1 >= lines.size {
+            return []
+        }
+        let line = lines[cursor.line - 1]
+        let from = charIndex(line, maxOf(start.col - 1, 0))
+        let to = charIndex(line, maxOf(cursor.col - 1, 0))
+        if from > to {
+            return []
+        }
+        let subject = withoutMemberAccess(line.substring(from, to))
+        let s = snippetText(subject)
+        let rest = line.substring(to).toList()
+        var wordEnd = 0
+        while wordEnd < rest.size && isWordPart(rest[wordEnd]) {
+            wordEnd += 1
+        }
+        let statement = line.substring(0, from).trim().isEmpty()
+        let indent = leadingIndent(line)
+        let block = { head: String -> "{head} \{\n{indent}    $0\n{indent}\}" }
+        let n = norm(type)
+        let nullable = n is NullableType
+        let inner = nonNull(n)
+        // Each is its name, what it shows and what it writes
+        let templates = mutableListOf<List<String>>()
+        if inner == tBool && !nullable {
+            let simple = subject.toList().all({ ch -> isWordPart(ch) || ch == '.' || ch == '(' || ch == ')' })
+            templates.add(["not", "!{subject}", if simple { "!{s}" } else { "!({s})" }])
+            if statement {
+                templates.add(["if", "if {subject} \{ \}", block("if {s}")])
+                templates.add(["while", "while {subject} \{ \}", block("while {s}")])
+            }
+        }
+        if statement && !nullable {
+            let typeName = simpleName(inner) ?? ""
+            if typeName == "Map" || typeName == "MutableMap" {
+                templates.add(["for", "for (key, value) in {subject} \{ \}", block("for $\{1:key\}, $\{2:value\} in {s}")])
+            } else if ["List", "MutableList", "Set", "MutableSet", "Range", "String", "Array"].contains(typeName) {
+                templates.add(["for", "for item in {subject} \{ \}", block("for $\{1:item\} in {s}")])
+            }
+        }
+        if statement && nullable {
+            templates.add(["nn", "if {subject} != null \{ \}", block("if {s} != null")])
+            templates.add(["null", "if {subject} == null \{ \}", block("if {s} == null")])
+        }
+        if statement {
+            templates.add(["let", "let name = {subject}", "let $\{1:name\} = {s}"])
+            templates.add(["var", "var name = {subject}", "var $\{1:name\} = {s}"])
+            templates.add(["return", "return {subject}", "return {s}"])
+            templates.add(["println", "println({subject})", "println({s})"])
+        }
+        return templates.map({ t ->
+            jobj([
+                "label": jstr(t[0]), "kind": jint(15), "detail": jstr(t[1]), "insertTextFormat": jint(2),
+                "filterText": jstr(postfixFilter(line, from, to, t[0])), "sortText": jstr("~~{t[0]}"),
+                "textEdit": jobj([
+                    "range": range(start.line - 1, start.col - 1, cursor.line - 1, cursor.col - 1 + wordEnd),
+                    "newText": jstr(t[2]),
+                ]),
+            ])
+        })
+    }
+
+    // In a class body, outside its functions, on a line with only `override fn` and part of a name: the methods the
+    // class could override, each written out with its parameters. Null anywhere else
+    fn overrideCompletion(uri: String, lines: List<String>, cursor: Pos, before: String, after: String): Json? {
+        let parts = before.trim().split(" ").filter({ w -> w.isNotEmpty() })
+        if parts.isEmpty() || parts.size > 3 {
+            return null
+        }
+        for i in 0..<parts.size - 1 {
+            if parts[i] != "override" && parts[i] != "fn" {
+                return null
+            }
+        }
+        if !parts[parts.size - 1].toList().all({ ch -> isWordPart(ch) }) {
+            return null
+        }
+        let rest = after.toList()
+        var wordEnd = 0
+        while wordEnd < rest.size && isWordPart(rest[wordEnd]) {
+            wordEnd += 1
+        }
+        if after.substring(wordEnd).trim().isNotEmpty() {
+            return null
+        }
+        // A quick look at the tokens first: completion inside functions is the usual case
+        if !inClassBody(lines.joinToString("\n"), cursor) {
+            return null
+        }
+        // The file without what's typed on the line, which on its own isn't valid in a class body
+        let indent = leadingIndent(lines[cursor.line - 1])
+        let text = lines.mapIndexed({ i, l -> if i == cursor.line - 1 { indent } else { l } }).joinToString("\n")
+        let a = analyzeDocument(uri, text, docs, COMPLETION_MARKER)
+        let c = a.checker
+        let classPos = classBodyAt(a.program ?? [], text, cursor)
+        if c == null || classPos == null {
+            return null
+        }
+        let items = mutableListOf<Json>()
+        for stub in c.overrideStubs[classPos] ?? [] {
+            let eq = lastIndexOf(stub, " = ")
+            let head = stub.substring(0, eq)
+            let body = stub.substring(eq + 3)
+            let name = beforeChar(head.substring("override fn ".length), '(')
+            items.add(jobj([
+                "label": jstr(head), "kind": jint(2), "detail": jstr("override"),
+                "filterText": jstr("override fn {name}"), "sortText": jstr("!{name}"), "insertTextFormat": jint(2),
+                "textEdit": jobj([
+                    "range": range(cursor.line - 1, utf16Length(indent), cursor.line - 1, cursor.col - 1 + wordEnd),
+                    "newText": jstr("{snippetText(head)} = $\{0:{snippetText(body)}\}"),
+                ]),
+            ]))
+        }
+        for k in ["fn", "let", "var", "override", "open", "init", "class", "data", "enum"] {
+            if completionKeywords().contains(k) {
+                items.add(jobj(["label": jstr(k), "kind": jint(14)]))
+            }
+        }
+        return jarray(items)
+    }
+
+    // Where the class is whose body (outside its functions) holds [cursor], the innermost if they're nested
+    fn classBodyAt(program: List<Stmt>, text: String, cursor: Pos): Pos? {
+        let tokens = Lexer(text, "", 1, 1, true).tokenize()
+        var found: Pos? = null
+        for node in SourceIndex(program).all {
+            match node {
+                StmtNode(s) -> match s {
+                    ClassDecl(d) -> {
+                        let end = bodyBrace(tokens, d.pos.line, d.pos.col)
+                        let inside = end != null && cursor.line > d.pos.line && (cursor.line < (end?.line ?? 0) || (cursor.line == (end?.line ?? 0) && cursor.col <= (end?.col ?? 0)))
+                        let f = found
+                        if inside && (f == null || d.pos.line > f.line || (d.pos.line == f.line && d.pos.col > f.col)) {
+                            found = d.pos
+                        }
+                    }
+                    _ -> {}
+                }
+                _ -> {}
+            }
+        }
+        let classPos = found
+        if classPos == null {
+            return null
+        }
+        for span in fnSpans(program, text) {
+            if span.holds(cursor.line, cursor.col) && (span.start.line > classPos.line || (span.start.line == classPos.line && span.start.col > classPos.col)) {
+                return null
+            }
+        }
+        return classPos
+    }
+
+    // The source a declaration at [file] is in, as [a] sees it: the document itself, the prelude or a loaded file
+    fn declSource(a: Analysis, file: String): String? =
+        if file.isEmpty() || file == a.file { a.text } else if file == PRELUDE_FILE { PRELUDE } else { a.loader.loadedSources[file] }
+
+    // What completionItem/resolve needs to find a completion's docs later: where its declaration is, or a built-in's
+    // key in STDLIB_DOCS ("doc") or STDLIB_PROPERTY_DOCS ("property")
+    fn declData(uri: String, pos: Pos?): Json? {
+        if pos == null {
+            return null
+        }
+        let at = pos ?? panic("unreachable")
+        return jobj(["uri": jstr(uri), "file": jstr(at.file), "line": jint(at.line)])
+    }
+
+    fn memberData(uri: String, owner: Type, mem: MemberInfo): Json? {
+        let ownerName = simpleName(nonNull(norm(owner)))
+        if mem.type != null {
+            let base = match ownerName ?? "" {
+                "MutableList" -> "List"
+                "MutableMap" -> "Map"
+                other -> other
+            }
+            return if STDLIB_PROPERTY_DOCS.containsKey("{base}.{mem.name}") { jobj(["property": jstr("{base}.{mem.name}")]) } else { null }
+        }
+        let sig = mem.sigs.firstOrNull()
+        if sig == null {
+            return null
+        }
+        let decl = sig?.decl
+        if decl != null {
+            return declData(uri, decl.pos)
+        }
+        let receiver = sig?.receiver
+        let key = if receiver != null { "{simpleName(receiver) ?? ""}.{mem.name}" } else { mem.name }
+        return if STDLIB_DOCS.containsKey(key) { jobj(["doc": jstr(key)]) } else { null }
+    }
+
+    // A completion item with its docs: the comment above its declaration, or a built-in's description
+    fn resolveCompletion(item: Json): Json {
+        let extra = item.get("data")
+        if extra == null {
+            return item
+        }
+        var doc: String? = null
+        let key = extra?.get("doc")?.text()
+        let property = extra?.get("property")?.text()
+        if key != null {
+            let d = STDLIB_DOCS[key]
+            doc = if d != null { plainLinks(d) } else { null }
+        } else if property != null {
+            let d = STDLIB_PROPERTY_DOCS[property]
+            doc = if d != null { plainLinks(d) } else { null }
+        } else {
+            let uri = extra?.get("uri")?.text() ?? ""
+            let a = current(uri) ?? lastGood[uri]
+            if a != null {
+                doc = commentAbove(declSource(a, extra?.get("file")?.text() ?? ""), extra?.get("line")?.int() ?? 0)
+            }
+        }
+        if doc == null {
+            return item
+        }
+        return withField(item, "documentation", jobj(["kind": jstr("markdown"), "value": jstr(doc ?? "")]))
     }
 
     // `import util.|`: what can come next; inside `{ }`, what the module offers
@@ -2162,6 +2379,11 @@ class LanguageServer(let output: (Json) -> Unit) {
         if im != null {
             return importCompletion(uri, im.path, im.inBraces, im.java)
         }
+        // In a class body: the methods it could override
+        let overrides = overrideCompletion(uri, lines, p, before, lineText.substring(cut))
+        if overrides != null {
+            return overrides ?? JsonNull
+        }
 
         // Check the file with a marker name at the cursor, like IntelliJ does: `user.na|` becomes
         // `user.na<marker>`, which parses as a member access whose object the checker gives a type
@@ -2205,6 +2427,60 @@ class LanguageServer(let output: (Json) -> Unit) {
         // What other files offer: found once, when it's needed
         var importable: List<ImportableDecl>? = null
 
+        // For each item (by label): the type of value it gives, whether it's called with arguments (if it's a function)
+        // and where its docs are
+        let itemTypes = mutableMapOf<String, Type>()
+        let callables = mutableMapOf<String, Bool>()
+        let itemData = mutableMapOf<String, Json>()
+        let note = { label: String, type: Type?, params: Bool?, extra: Json? ->
+            if type != null && !itemTypes.containsKey(label) {
+                itemTypes[label] = type ?? tAny
+            }
+            if params != null && !callables.containsKey(label) {
+                callables[label] = params ?? false
+            }
+            if extra != null && !itemData.containsKey(label) {
+                itemData[label] = extra ?? JsonNull
+            }
+        }
+        let noteMember = { owner: Type?, mem: MemberInfo ->
+            let memType = mem.type
+            let sig = mem.sigs.firstOrNull()
+            note(mem.name, memType ?? sig?.ret, if memType == null && sig != null { mem.sigs.any({ s -> s.params.isNotEmpty() }) } else { null },
+                if owner != null { memberData(uri, owner ?? tAny, mem) } else { null })
+        }
+        // Values of the type wanted at the cursor come first. Functions get their parentheses, unless they're there
+        // already or a function itself is wanted
+        let expected = rankingType(c?.probedExpected)
+        let after = lineText.substring(cut)
+        let afterChars = after.toList()
+        var afterWord = 0
+        while afterWord < afterChars.size && isWordPart(afterChars[afterWord]) {
+            afterWord += 1
+        }
+        let callFollows = after.substring(afterWord).trim().startsWith("(")
+        let wantsFunction = expected != null && (expected ?? tAny) is FnType
+        let finish = {
+            let out = mutableListOf<Json>()
+            for key, value in items {
+                var v = value
+                let extra = itemData[key]
+                if extra != null {
+                    v = withField(v, "data", extra ?? JsonNull)
+                }
+                let hasParams = callables[key]
+                if hasParams != null && !callFollows && !wantsFunction && v.get("insertText") == null && v.get("textEdit") == null {
+                    v = withField(withField(v, "insertText", jstr(if hasParams ?? false { "{key}($0)" } else { "{key}()" })), "insertTextFormat", jint(2))
+                }
+                let t = itemTypes[key]
+                if expected != null && t != null && v.get("sortText") == null && fitsExpected(t ?? tAny, expected ?? tAny) {
+                    v = withField(v, "sortText", jstr("!~{key}"))
+                }
+                out.add(v)
+            }
+            out
+        }
+
         // After `value.`: the members of value's type; after `Color.` or `geometry.`: its static members
         if c != null && t != null && t is Get {
             let obj = match t {
@@ -2222,6 +2498,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
             }
             for mem in members {
+                noteMember(type, mem)
                 let memType = mem.type
                 if memType != null {
                     item(mem.name, if isUpper(mem.name[0]) { 20 } else { 10 }, show(memType))
@@ -2236,6 +2513,13 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let postfix = postfixMatch(c, type ?? tAny, obj, source ?? "", p)
                 if postfix != null {
                     items["match"] = postfix
+                }
+                // `flag.if`, `items.for`, `value.let`...
+                for template in postfixTemplates(type ?? tAny, obj, source ?? "", p) {
+                    let label = template.get("label")?.text() ?? ""
+                    if !items.containsKey(label) {
+                        items[label] = template
+                    }
                 }
                 // Extension functions of other files, for this type: offered with their import, as in Kotlin
                 let typeName = match norm(nonNull(type ?? tAny)) {
@@ -2254,7 +2538,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                     }
                 }
             }
-            let sorted = items.map({ _, v -> v }).sortedBy({ v -> v.get("sortText")?.text() ?? v.get("label")?.text() ?? "" })
+            let sorted = finish().sortedBy({ v -> v.get("sortText")?.text() ?? v.get("label")?.text() ?? "" })
             return jarray(sorted)
         }
         // `name.` on a line the marker didn't make sense of: nothing, rather than every name in the file
@@ -2304,6 +2588,18 @@ class LanguageServer(let output: (Json) -> Unit) {
         if c != null && visible != null {
             // What's visible at the cursor: locals, parameters, this file's and imported declarations, built-ins
             for name, sym in visible ?? mutableMapOf<String, Sym>() {
+                let declared = declData(uri, c.declPos(sym))
+                match sym {
+                    VarSym(v) -> note(name, v.type, null, declared)
+                    FnSym(f) -> {
+                        let sig = c.fnSigs[f.decl.id]
+                        note(name, sig?.ret, if sig != null { sig?.params?.isNotEmpty() } else { null }, declared)
+                    }
+                    BuiltinSym(sigs) -> note(name, if sigs.any({ s -> s.receiver == null }) { sigs.firstOrNull()?.ret } else { null }, sigs.any({ s -> s.params.isNotEmpty() }), if STDLIB_DOCS.containsKey(name) { jobj(["doc": jstr(name)]) } else { null })
+                    ConstructorSym(sig, _, _, _) -> note(name, sig.ret, sig.params.isNotEmpty(), declared)
+                    UnitVariantSym(v) -> note(name, v.owner.type(), null, declared)
+                    _ -> note(name, null, null, declared)
+                }
                 match sym {
                     VarSym(v) -> item(name, if isUpper(name[0]) { 21 } else { 6 }, show(v.type))
                     FnSym(f) -> {
@@ -2330,6 +2626,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             let thisType = c.probedThis
             if thisType != null {
                 for mem in c.memberDetails(thisType) {
+                    noteMember(thisType, mem)
                     let memType = mem.type
                     item(mem.name, if memType != null { 10 } else { 2 }, if memType != null { show(memType) } else { null })
                 }
@@ -2406,7 +2703,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                 importItem(items, simple, 7, pkg, addImport(source ?? "", pkg, simple, true), "2{javaImportRank(full)}", full)
             }
         }
-        return jobj(["isIncomplete": JsonBool(incomplete), "items": jarray(items.map({ _, v -> v }))])
+        note("true", tBool, null, null)
+        note("false", tBool, null, null)
+        return jobj(["isIncomplete": JsonBool(incomplete), "items": jarray(finish())])
     }
 
     // ---- Imports: quick fixes and source actions ----
@@ -2725,6 +3024,76 @@ data UnknownName(name: String, receiver: String?)
 
 // `import util.te|`: the path written so far, and whether the cursor is inside `{ }`
 data ImportTyped(path: String, inBraces: Bool, java: Bool)
+
+// [item] with [key] set to [value]
+fn withField(item: Json, key: String, value: Json): Json = match item {
+    JsonObject(fields) -> {
+        let copy = mutableMapOf<String, Json>()
+        for k, v in fields {
+            copy[k] = v
+        }
+        copy[key] = value
+        JsonObject(copy)
+    }
+    _ -> item
+}
+
+// [text] as it's written in a snippet, where $, } and \ mean something
+fn snippetText(text: String): String = text.replace("\\", "\\\\").replace("$", "\\$").replace("\}", "\\\}")
+
+// The type completion ranks first: what's wanted at the cursor, unless anything fits there
+fn rankingType(wanted: Type?): Type? {
+    if wanted == null {
+        return null
+    }
+    let n = norm(wanted ?? tAny)
+    if isError(n) || nonNull(n) == tAny || n == tUnit || n is VarType || n is ParamType {
+        return null
+    }
+    return n
+}
+
+// True if a value of type [t] fits where [expected] is wanted, without filling in any unknowns
+fn fitsExpected(t: Type, expected: Type): Bool {
+    let n = norm(t)
+    if isError(n) || n == tNothing || n is VarType {
+        return false
+    }
+    let mark = markTrail()
+    let ok = sub(n, expected)
+    undoTo(mark)
+    return ok
+}
+
+// What editors match a postfix template against: the text from the value to the cursor, with the template's name in
+// place of the part of a name typed after the dot
+fn postfixFilter(line: String, from: Int, to: Int, label: String): String {
+    let chars = line.substring(from, to).toList()
+    return line.substring(from, from + wordStartFromEnd(chars, chars.size)) + label
+}
+
+// True if the innermost `{ }` around [cursor] is a class's or an interface's body, going by the tokens alone (the
+// code may not parse)
+fn inClassBody(text: String, cursor: Pos): Bool {
+    let braces = mutableListOf<Bool>()
+    var afterClass = false
+    for t in Lexer(text, "", 1, 1, true).tokenize() {
+        if t.pos.line > cursor.line || (t.pos.line == cursor.line && t.pos.col >= cursor.col) {
+            break
+        }
+        if t.type == CLASS || t.type == INTERFACE {
+            afterClass = true
+        } else if t.type == FN {
+            afterClass = false
+        } else if t.type == LBRACE {
+            braces.add(afterClass)
+            afterClass = false
+        } else if t.type == RBRACE && braces.isNotEmpty() {
+            braces.removeAt(braces.size - 1)
+        }
+    }
+    return braces.isNotEmpty() && braces[braces.size - 1]
+}
 
 fn overloads(n: Int): String = if n > 1 { "  (+{n - 1} overload{if n > 2 { "s" } else { "" }})" } else { "" }
 
@@ -3119,7 +3488,8 @@ let KNOWN_METHODS = ["initialize", "initialized", "workspace/didChangeWatchedFil
     "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
     "textDocument/prepareRename", "textDocument/rename", "textDocument/typeDefinition", "textDocument/implementation",
     "textDocument/completion", "textDocument/codeAction", "textDocument/willSaveWaitUntil", "textDocument/prepareTypeHierarchy",
-    "typeHierarchy/supertypes", "typeHierarchy/subtypes", "textDocument/documentLink", "textDocument/linkedEditingRange"]
+    "typeHierarchy/supertypes", "typeHierarchy/subtypes", "textDocument/documentLink", "textDocument/linkedEditingRange",
+    "completionItem/resolve"]
 
 // What completion and signature help put at the cursor, to find what's visible there
 let COMPLETION_MARKER = "zynCompletionMarker"

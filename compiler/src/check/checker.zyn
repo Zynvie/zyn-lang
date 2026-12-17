@@ -287,6 +287,10 @@ class Checker(let loader: ModuleLoader) {
     var probe: String? = null
     var probedScope: Map<String, Sym>? = null
     var probedThis: Type? = null
+    // ...and the type wanted where the marker is (an argument's parameter type, a declared variable's type), if any
+    var probedExpected: Type? = null
+    // While completing: each class's methods it could override, as declarations to fill in, by its position
+    let overrideStubs = mutableMapOf<Pos, List<String>>()
 
     // Where a data type, enum or class is declared
     fn typeDeclPos(info: TypeInfo?): Pos? = match info {
@@ -2585,6 +2589,17 @@ class Checker(let loader: ModuleLoader) {
     // inference (lambda parameters, empty lists). [used] is false when the value is thrown away,
     // so `if`/`match` branches may have different types
     fn checkExpr(expr: Expr, expected: Type? = null, used: Bool = true): Type {
+        let marker = probe
+        if marker != null {
+            let probed = match expr {
+                Variable(name, _, _) -> name.contains(marker)
+                Get(_, name, _, _, _) -> name.contains(marker)
+                _ -> false
+            }
+            if probed {
+                probedExpected = expected
+            }
+        }
         var t = checkExprInner(expr, expected, used)
         // A Java object result may be null where null is fine (let x: T? = map.get(k)), or isn't used at all
         if !used || (expected != null && isNullable(expected)) {
@@ -3096,6 +3111,9 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn checkOverrides(info: ClassInfo) {
+        if probe != null {
+            overrideStubs[info.decl.pos] = overridableStubs(info)
+        }
         let self = info.type()
         let supers = supertypesOf(self)
         for m in info.methods.values {
@@ -3158,6 +3176,61 @@ class Checker(let loader: ModuleLoader) {
                 missingMembers[info.decl.pos] = list
             }
         }
+    }
+
+    // The methods of a class's supertypes (Zyn's and Java's) that it could override and doesn't yet, as declarations:
+    // an abstract one panics, the others call the inherited version
+    fn overridableStubs(info: ClassInfo): List<String> {
+        let own = info.methods.values.map({ m -> m.decl().name })
+        let seen = mutableListOf<String>()
+        let out = mutableListOf<String>()
+        let returns = { t: Type -> if t == tUnit { "" } else { ": {show(t)}" } }
+        let pending = supertypesOf(info.type()).toMutableList()
+        while pending.isNotEmpty() {
+            let t = pending.removeAt(0)
+            let s = classInfoOf(t)
+            if s != null {
+                let map = argsMap(s, t)
+                for m in s.methods.values {
+                    let d = m.decl()
+                    if own.contains(d.name) || seen.contains(d.name) || !(s.isInterface() || d.isOpen || d.isOverride || d.isAbstract) {
+                        continue
+                    }
+                    seen.add(d.name)
+                    let sig = sigOf(m.sym)
+                    let params = sig.params.map({ p -> "{p.name}: {show(substitute(p.type, map))}" }).joinToString(", ")
+                    // super reaches the superclass's methods, not an interface's
+                    let body = if d.isAbstract || s.isInterface() { "panic(\"Not written yet\")" } else { "super.{d.name}({sig.params.map({ p -> p.name }).joinToString(", ")})" }
+                    out.add("override fn {d.name}({params}){returns(substitute(sig.ret, map))} = {body}")
+                }
+                pending.addAll(supertypesOf(t))
+            }
+        }
+        // Java's: public methods that aren't static or final (not Object's)
+        let objectMethods = (javaClass("java.lang.Object")?.methods ?? []).map({ jm -> javaMethodKey(jm) })
+        for js in javaSupers(info.type()) {
+            let c = javaClass(simpleName(js) ?? "")
+            if c == null {
+                continue
+            }
+            for jm in javaPublicMethods(c) {
+                let key = javaMethodKey(jm)
+                if jm.isStatic || jm.isFinal || own.contains(jm.name) || seen.contains(key) || objectMethods.contains(key) {
+                    continue
+                }
+                seen.add(key)
+                let named = mutableListOf<String>()
+                let names = mutableListOf<String>()
+                for i in 0..<jm.params.size {
+                    let name = jm.params[i].name ?? "p{i + 1}"
+                    names.add(name)
+                    named.add("{name}: {show(javaType(jm.params[i].type, mutableMapOf<String, Type>()))}")
+                }
+                let body = if jm.isAbstract || c.isInterface { "panic(\"Not written yet\")" } else { "super.{jm.name}({names.joinToString(", ")})" }
+                out.add("override fn {jm.name}({named.joinToString(", ")}){returns(javaType(jm.returns, mutableMapOf<String, Type>()))} = {body}")
+            }
+        }
+        return out
     }
 
     // Interface methods without a body, from all interfaces a type has

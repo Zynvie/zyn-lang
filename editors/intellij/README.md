@@ -15,7 +15,8 @@ It gives `.zyn` files:
 - ▶ next to `fn main` and each `test`, and a Zyn run configuration
 - from Zyn's language server (`zyn lsp`):
   - errors and warnings as you type, with quick fixes (Alt+Enter)
-  - completion (also after a `.`) that adds the imports it needs
+  - completion (also after a `.`) that adds the imports it needs, puts what fits first, shows docs, writes
+    out methods to override and offers postfix templates like `.if`, `.for` and `.nn`
   - quick documentation (Ctrl+Q / F1 on macOS, or hover) and parameter info (Ctrl+P / Cmd+P)
   - go to declaration (Ctrl+B / Cmd+B), type declaration and implementation, and gutter icons for overrides
   - find usages (Alt+F7), with the "N references" lenses above declarations opening them
