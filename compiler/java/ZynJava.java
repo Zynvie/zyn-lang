@@ -779,7 +779,7 @@ public class ZynJava {
                     return f;
                 }
             };
-            List<String> options = new ArrayList<>(List.of("-d", out, "-encoding", "UTF-8", "-nowarn", "-Xlint:none", "-proc:none", "-g:source,lines"));
+            List<String> options = new ArrayList<>(List.of("-d", out, "-encoding", "UTF-8", "-nowarn", "-Xlint:none", "-proc:none", "-g"));
             if (!cp.isEmpty()) {
                 options.add("-cp");
                 options.add(cp);

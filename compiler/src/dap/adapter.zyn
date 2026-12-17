@@ -4,6 +4,10 @@
 // runs, the adapter looks at its input every so often (inputReady), so it can pause it, or change its breakpoints.
 //
 // The program's output goes to the editor's debug console; its input reads as ended, as stdin is the editor's.
+//
+// A program that uses Java classes runs on the JVM instead: zyn compiles it, and hands the editor over to Zyn's
+// debugger for the JVM (compiler/java/ZynDebug.java), which runs it with Java's debugging agent. So does attaching to
+// a JVM that's already running (a server with a Zyn plugin).
 
 import syntax.token.{Pos}
 import syntax.ast.{Stmt}
@@ -18,14 +22,27 @@ import report.{catchingErrors, StopError}
 import interp.interpreter.{Interpreter, DebugHooks, Frame, setDebugHooks}
 import interp.values.{Env, Slot, Record, ZObject, ZRange, Fn, FnKind, ZClass, EnumType, ZModule, ExtGroup, Ambiguous, typeName}
 import interp.run.{interpret}
+import check.java.{debuggerFolder, jdkCommand}
+import gen.zig.{zynHome, hashName}
 
 // A checked program to debug: what a launch request comes to. [name] is its file's name in positions, [root] the
 // folder its imports are found in
 data DebugTarget(loader: ModuleLoader, program: List<Stmt>, prelude: List<Stmt>, name: String, path: String, root: String, testMode: Bool, args: List<String>)
 
+// A program to debug on the JVM: [java] is the command that runs it (empty when attaching), and the debugging
+// agent's option goes at [agentAt] in it. [name] is its main file's name in the class files, [root] the folder the
+// other files' names are relative to
+data JvmTarget(java: List<String>, agentAt: Int, name: String, path: String, root: String)
+
+enum Prepared {
+    Interpreted(target: DebugTarget)
+    OnJvm(target: JvmTarget)
+}
+
 // What a launch request asks for: [program], a .zyn file (or a project's folder), run with [args]; with [tests], its
-// tests are run instead (only [testName], if it's given)
-data Launch(program: String?, args: List<String>, tests: Bool, testName: String?)
+// tests are run instead (only [testName], if it's given). With [jvm], it runs on the JVM even if it doesn't use Java.
+// An attach request ([attach]) only says where the program's files are
+data Launch(program: String?, args: List<String>, tests: Bool, testName: String?, jvm: Bool, attach: Bool)
 
 // A line to stop at. [condition]: only when it's true; [hitCondition]: only on some of the times it's reached
 // ("3": the third, ">= 3", "% 3": every third); [logMessage]: print this (with {expressions}) instead of stopping
@@ -58,7 +75,7 @@ let POLL_EVERY = 100
 
 // Runs the adapter until the editor disconnects. [prepare] checks the program a launch request names, saying its
 // errors and warnings with the function it's given
-fn runDebugAdapter(prepare: (Launch, (String) -> Unit) -> Result<DebugTarget, String>): Int {
+fn runDebugAdapter(prepare: (Launch, (String) -> Unit) -> Result<Prepared, String>): Int {
     let adapter = DebugAdapter(prepare)
     while true {
         let message = adapter.next()
@@ -70,7 +87,7 @@ fn runDebugAdapter(prepare: (Launch, (String) -> Unit) -> Result<DebugTarget, St
     return 0
 }
 
-class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<DebugTarget, String>) : DebugHooks() {
+class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, String>) : DebugHooks() {
     var seq = 1
     // Messages that came while the program ran, to be handled when it stops
     let pending = mutableListOf<Json>()
@@ -217,6 +234,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<DebugTarget
         match m.get("command")?.text() ?? "" {
             "initialize" -> initialize(m)
             "launch" -> launch(m, args)
+            "attach" -> attachTo(m, args)
             "setBreakpoints" -> setBreakpoints(m, args)
             "setExceptionBreakpoints" -> {
                 let filters = args.get("filters")?.items()?.map({ f -> f.text() ?? "" }) ?? []
@@ -321,17 +339,104 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<DebugTarget
             (args.get("args")?.items() ?? []).map({ a -> a.text() ?? "" }),
             args.get("test")?.bool() == true,
             nonBlank(args.get("testName")?.text()),
+            args.get("jvm")?.bool() == true,
+            false,
         )
+        prepared(m, args, launch)
+    }
+
+    // Attaching to a JVM that runs Zyn code, started with Java's debugging agent listening on a port
+    fn attachTo(m: Json, args: Json) {
+        prepared(m, args, Launch(args.get("program")?.text(), [], false, null, true, true))
+    }
+
+    fn prepared(m: Json, args: Json, launch: Launch) {
         match prepare(launch, { text -> output(text, true) }) {
-            Ok(t) -> {
-                target = t
-                respond(m, jobj(mutableMapOf<String, Json>()))
-                start()
+            Ok(p) -> match p {
+                Interpreted(t) -> {
+                    target = t
+                    respond(m, jobj(mutableMapOf<String, Json>()))
+                    start()
+                }
+                OnJvm(t) -> handOff(m, args, t, launch.attach)
             }
             Err(message) -> {
                 refuse(m, message)
                 ended = true
                 event("terminated", jobj(mutableMapOf<String, Json>()))
+            }
+        }
+    }
+
+    // Zyn's debugger for the JVM takes over: it gets what this knows (the breakpoints, the messages it read but
+    // didn't handle), answers [m], and reads the editor's messages itself, until the session ends
+    fn handOff(m: Json, args: Json, t: JvmTarget, attach: Bool) {
+        let folder = match debuggerFolder() {
+            Ok(dir) -> dir
+            Err(message) -> {
+                refuse(m, message)
+                ended = true
+                event("terminated", jobj(mutableMapOf<String, Json>()))
+                return
+            }
+        }
+        // What the editor has sent that's read into this process (the rest stays in the input, for the debugger)
+        while !inputEnded && inputReady() {
+            let more = readMessage()
+            if more == null {
+                inputEnded = true
+            } else {
+                pending.add(more)
+            }
+        }
+        let files = mutableListOf<Json>()
+        for path, list in breakpoints {
+            files.add(jobj([
+                "path": jstr(path),
+                "items": jarray(list.map({ b -> jobj([
+                    "id": jint(b.id),
+                    "line": jint(b.line),
+                    "condition": jstr(b.condition ?? ""),
+                    "hitCondition": jstr(b.hitCondition ?? ""),
+                    "logMessage": jstr(b.logMessage ?? ""),
+                ]) })),
+            ]))
+        }
+        let session = jobj([
+            "seq": jint(seq),
+            "request": m,
+            "mode": jstr(if attach { "attach" } else { "launch" }),
+            "java": jarray(t.java.map({ c -> jstr(c) })),
+            "agentAt": jint(t.agentAt),
+            "cwd": jstr(absolutePath(".")),
+            "host": jstr(args.get("hostName")?.text() ?? "localhost"),
+            "port": jint(args.get("port")?.int() ?? 5005),
+            "root": jstr(t.root),
+            "mainName": jstr(t.name),
+            "mainPath": jstr(t.path),
+            "preludeName": jstr(PRELUDE_FILE),
+            "prelude": jstr(PRELUDE),
+            "stopOnEntry": JsonBool(stopOnEntry),
+            "noDebug": JsonBool(noDebug),
+            "configured": JsonBool(configured),
+            "breakOnUncaught": JsonBool(breakOnUncaught),
+            "breakOnCaught": JsonBool(breakOnCaught),
+            "breakpoints": jarray(files),
+            "nextBreakpointId": jint(nextBreakpointId),
+            "pending": jarray(pending),
+        ]).write()
+        let file = "{zynHome()}/debug/{hashName(session)}.json"
+        makeDirectory("{zynHome()}/debug")
+        writeFile(file, session)
+        let ran = runAttached([jdkCommand("java"), "-cp", folder, "ZynDebug", file])
+        __deleteFile(file)
+        match ran {
+            Ok(code) -> exit(code)
+            Err(message) -> {
+                // It didn't start, so the editor's request is still to be answered
+                refuse(m, "Couldn't start Zyn's debugger for the JVM: {message}")
+                event("terminated", jobj(mutableMapOf<String, Json>()))
+                exit(70)
             }
         }
     }

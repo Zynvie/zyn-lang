@@ -7,7 +7,7 @@
 // them too.
 
 import json.{Json, parseJson, get, text, int, bool, items, isNull}
-import check.javahelper.{JAVA_HELPER_SOURCE}
+import check.javahelper.{JAVA_HELPER_SOURCE, JAVA_DEBUGGER_SOURCE}
 import gen.zig.{zynHome, hashName, onWindows}
 import check.types.{Type, tInt, tFloat, tBool, tChar, tUnit, tString, tAny, listOfType, norm, nullable, nonNull}
 
@@ -618,22 +618,28 @@ fn jdkCommand(name: String): String {
 }
 
 // The helper's class, compiled with javac the first time: the folder it's in
-fn helperFolder(): Result<String, String> {
-    let dir = "{zynHome()}/java-helper/{hashName(JAVA_HELPER_SOURCE)}"
-    if fileExists("{dir}/ZynJava.class") {
+fn helperFolder(): Result<String, String> = compiledJava("java-helper", "ZynJava", JAVA_HELPER_SOURCE, "Zyn's Java helper")
+
+// The debugger for programs on the JVM (see dap/adapter.zyn), compiled the same way
+fn debuggerFolder(): Result<String, String> = compiledJava("java-debugger", "ZynDebug", JAVA_DEBUGGER_SOURCE, "Zyn's debugger for the JVM")
+
+// A Java class Zyn comes with, compiled with javac into ~/.zyn/[folder]/<hash of its source> the first time
+fn compiledJava(folder: String, className: String, source: String, what: String): Result<String, String> {
+    let dir = "{zynHome()}/{folder}/{hashName(source)}"
+    if fileExists("{dir}/{className}.class") {
         return Ok(dir)
     }
     match makeDirectory(dir) {
         Err(e) -> return Err(e)
         Ok(_) -> {}
     }
-    writeFile("{dir}/ZynJava.java", JAVA_HELPER_SOURCE)
+    writeFile("{dir}/{className}.java", source)
     let javac = jdkCommand("javac")
-    return match runCommand([javac, "-nowarn", "-d", dir, "{dir}/ZynJava.java"]) {
-        Ok(r) -> if r.exitCode == 0 && fileExists("{dir}/ZynJava.class") {
+    return match runCommand([javac, "-nowarn", "-d", dir, "{dir}/{className}.java"]) {
+        Ok(r) -> if r.exitCode == 0 && fileExists("{dir}/{className}.class") {
             Ok(dir)
         } else {
-            Err("javac couldn't compile Zyn's Java helper:\n" + withoutJavaNotes(r.errorOutput + r.output).trim())
+            Err("javac couldn't compile {what}:\n" + withoutJavaNotes(r.errorOutput + r.output).trim())
         }
         Err(_) -> Err("Java classes need a JDK, and javac wasn't found. Install one (version 21 or newer), and put it on the PATH or set JAVA_HOME")
     }

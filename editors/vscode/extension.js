@@ -81,7 +81,7 @@ class ConfigurationProvider {
         config.program = '${file}';
       }
     }
-    if (!config.program) {
+    if (!config.program && config.request !== 'attach') {
       return vscode.window.showInformationMessage('Zyn: open a .zyn file to debug, or set "program".').then(() => undefined);
     }
     return config;

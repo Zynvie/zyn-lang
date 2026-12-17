@@ -17,7 +17,8 @@ Support for [Zyn](../../README.md) (`.zyn` files):
   *Zyn: Run file* and *Zyn: Run the file's tests*: they run `zyn run` and `zyn test --only "..."` in a terminal
 - **A debugger** (`zyn dap`): "Debug" and "Debug test" next to them, F5 in a `.zyn` file, or a `launch.json`
   configuration of type `zyn`. Breakpoints (with conditions, hit counts and logpoints), stepping, pausing, the
-  call stack and variables, the debug console, and stopping on errors. See the
+  call stack and variables, the debug console, and stopping on errors. Programs that use Java are debugged on
+  the JVM, and an `attach` configuration debugs a JVM that's already running (a server with a Zyn plugin). See the
   [docs' debugging section](../../docs/editors.md#debugging)
 - **Format Document** and **Format Selection** in `zyn fmt`'s style; add
   `"[zyn]": { "editor.formatOnSave": true }` to your settings to format on every save, and

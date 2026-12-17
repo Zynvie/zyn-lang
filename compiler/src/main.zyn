@@ -55,7 +55,7 @@ import lsp.server.{runLanguageServer}
 import init.{initProject}
 import interp.run.{interpret, Ran}
 import interp.repl.{Repl}
-import dap.adapter.{runDebugAdapter, DebugTarget, Launch}
+import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
 import project.{Project, BUILD_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir}
 
 fn main(args: List<String>) {
@@ -592,9 +592,11 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
 }
 
 // zyn dap: the program a launch request names, checked. Its errors and warnings are said with [say]
-fn debugTarget(launch: Launch, say: (String) -> Unit): Result<DebugTarget, String> {
-    let given = launch.program
-    if given == null || given.isBlank() {
+fn debugTarget(launch: Launch, say: (String) -> Unit): Result<Prepared, String> {
+    // Attaching, the program is already running: "program" only says where its files are (the project's folder, by
+    // default the one the editor started zyn in)
+    let given = launch.program ?? if launch.attach { "." } else { "" }
+    if given.isBlank() {
         return Err("Say which .zyn file to debug, with \"program\" in the launch configuration")
     }
     var path = absolutePath(given)
@@ -605,20 +607,31 @@ fn debugTarget(launch: Launch, say: (String) -> Unit): Result<DebugTarget, Strin
     if isDirectory(path) {
         let project = ws.project
         if project == null {
+            if launch.attach {
+                return Ok(OnJvm(JvmTarget([], 0, "", "", normalize(path))))
+            }
             return Err("{path} is a folder without a build.zyn: name a .zyn file to debug")
         }
         path = project.mainFile()
     }
     let testMode = launch.tests
     let program = programIn(ws, path, false, [], testMode, launch.testName)
+    let root = normalize(absolutePath(if program.root == "" { "." } else { program.root }))
+    if launch.attach {
+        return Ok(OnJvm(JvmTarget([], 0, program.name, normalize(path), root)))
+    }
     let checked = check(program, true, { text -> say(text + "\n") })
     if checked == null {
         return Err("{program.name} has errors: see the debug console")
     }
-    if checked.checker.usesJava {
-        return Err("{program.name} uses Java classes, so it runs on the JVM, and Zyn's debugger can only debug programs that don't (yet)")
+    if checked.checker.usesJava || launch.jvm {
+        // On the JVM, as zyn run runs it: Zyn's debugger for the JVM takes over
+        let built = compileForJvm(program, checked)
+        checked.checker.loader.java.close()
+        let command = jvmCommand(program, built, testMode, launch.args)
+        return Ok(OnJvm(JvmTarget(command, command.indexOf(jdkCommand("java")) + 1, program.name, normalize(path), root)))
     }
-    return Ok(DebugTarget(checked.checker.loader, checked.program, checked.prelude, program.name, normalize(path), program.root, testMode, launch.args))
+    return Ok(Interpreted(DebugTarget(checked.checker.loader, checked.program, checked.prelude, program.name, normalize(path), program.root, testMode, launch.args)))
 }
 
 // zyn run and test: with the interpreter (or compiled for the JVM, when the program uses Java
@@ -1039,18 +1052,7 @@ fn compileForJvm(target: Program, checked: Checked): JvmBuild {
 fn runOnJvm(target: Program, checked: Checked, testMode: Bool, programArgs: List<String>, captured: Bool): CommandResult {
     let built = compileForJvm(target, checked)
     checked.checker.loader.java.close()
-    let cp = classpathText([built.runtime, built.classes] + target.runtime)
-    // Java reads the command line in the system's encoding: UTF-8 unless a locale says otherwise
-    let locale = env("LC_ALL") ?? env("LC_CTYPE") ?? env("LANG") ?? ""
-    let utf8 = onWindows() || locale.lowercase().contains("utf-8") || locale.lowercase().contains("utf8")
-    // Where the sources are, so errors can show their line of code
-    let sourcesAt = ["-Dzyn.sources={absolutePath(if target.root == "" { "." } else { target.root })}", "-Dzyn.mainName={target.name}", "-Dzyn.mainPath={absolutePath(target.path)}"]
-    let start = (if utf8 { [] } else { ["env", "LC_ALL=C.UTF-8"] }) + [jdkCommand("java")] + sourcesAt + ["-cp", cp]
-    let command = if testMode {
-        start + ["zyn.runtime.Zyn", "--test", built.mainClass, target.name]
-    } else {
-        start + [built.mainClass] + programArgs
-    }
+    let command = jvmCommand(target, built, testMode, programArgs)
     if captured {
         return match runCommand(command) {
             Ok(r) -> r
@@ -1063,6 +1065,22 @@ fn runOnJvm(target: Program, checked: Checked, testMode: Bool, programArgs: List
             eprintln("Error: {message}")
             CommandResult(70, "", "")
         }
+    }
+}
+
+// The command that runs a program compiled for the JVM (or, with [testMode], its tests)
+fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: List<String>): List<String> {
+    let cp = classpathText([built.runtime, built.classes] + target.runtime)
+    // Java reads the command line in the system's encoding: UTF-8 unless a locale says otherwise
+    let locale = env("LC_ALL") ?? env("LC_CTYPE") ?? env("LANG") ?? ""
+    let utf8 = onWindows() || locale.lowercase().contains("utf-8") || locale.lowercase().contains("utf8")
+    // Where the sources are, so errors can show their line of code
+    let sourcesAt = ["-Dzyn.sources={absolutePath(if target.root == "" { "." } else { target.root })}", "-Dzyn.mainName={target.name}", "-Dzyn.mainPath={absolutePath(target.path)}"]
+    let start = (if utf8 { [] } else { ["env", "LC_ALL=C.UTF-8"] }) + [jdkCommand("java")] + sourcesAt + ["-cp", cp]
+    return if testMode {
+        start + ["zyn.runtime.Zyn", "--test", built.mainClass, target.name]
+    } else {
+        start + [built.mainClass] + programArgs
     }
 }
 

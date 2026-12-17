@@ -72,7 +72,7 @@ Checking happens in the background once you pause typing, and only for the files
 
 ## Debugging
 
-`zyn dap` is a debugger for editors that speak the Debug Adapter Protocol, like VS Code. It runs the program in Zyn's interpreter, so it needs nothing else installed. You can:
+`zyn dap` is a debugger for editors that speak the Debug Adapter Protocol, like VS Code. It runs the program in Zyn's interpreter, so it needs nothing else installed; programs that use Java classes run on the JVM instead (see below). You can:
 
 - stop at breakpoints, also with a condition (`total > 100`), a hit count (`5` or `>= 5` stops from the fifth time on, `% 3` every third time), or as a logpoint that prints a message instead (`sum is {sum}`, with Zyn's string templates)
 - step over, into and out of functions, and pause a program that's running (in a loop that never ends, say)
@@ -80,6 +80,7 @@ Checking happens in the background once you pause typing, and only for the files
 - evaluate Zyn in the debug console, and hover over a name to see its value. The console can also change a variable: `count = 0`
 - stop when an error is about to end the program (on by default), or when `runCatching` is about to catch one
 - debug a file's tests, or one test
+- attach to a JVM that's already running, such as a server with a Zyn plugin
 
 In VS Code, "Debug" next to "▶ Run" (and "Debug test" next to "▶ Run test") starts it; so does F5 in a `.zyn` file. A `launch.json` configuration can say more:
 
@@ -96,9 +97,34 @@ In VS Code, "Debug" next to "▶ Run" (and "Debug test" next to "▶ Run test") 
 
 `program` can also be a project's folder, to debug its main file. `"test": true` runs the file's tests, and `"testName"` only the one with that name. `cwd` is the folder the program runs in (the workspace folder if not given).
 
-While debugging, the program's output goes to the debug console, and its input reads as already ended. Programs that use Java classes can't be debugged yet: they run on the JVM, not in the interpreter.
+While debugging, the program's output goes to the debug console, and its input reads as already ended.
 
-Other editors start `zyn dap` and talk to it over stdin and stdout; the launch arguments are the ones above. The IntelliJ plugin doesn't debug yet; with the LSP4IJ plugin installed, its "Debug Adapter Protocol" run configuration can start `zyn dap`.
+### On the JVM
+
+A program that uses Java classes (with `jimport`, or a project with Maven dependencies) is debugged on the JVM, the way `zyn run` runs it; `"jvm": true` does that for any program. Everything above works there too, with Java objects shown by their `toString()`. The debug console understands less than in the interpreter: names, fields, Java getters and methods without arguments (`queue.size()`), indexing, arithmetic, comparisons, `&&`, `||`, `!` and `name = value`. Conditions and logpoints use the same. After a pause (rather than a breakpoint or a step), Java methods can't be called, so step once to see a Java object's `toString()`.
+
+To debug a program that's already running, start its JVM with a debug port:
+
+```
+java -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5005 -jar server.jar
+```
+
+Then attach to it, with `program` set to the project (or file) the jar was built from:
+
+```json
+{
+    "type": "zyn",
+    "request": "attach",
+    "name": "Attach to the server",
+    "program": "${workspaceFolder}",
+    "hostName": "localhost",
+    "port": 5005
+}
+```
+
+Breakpoints in the project's files work as soon as their classes load. Stopping the debugger detaches and leaves the JVM running.
+
+Other editors start `zyn dap` and talk to it over stdin and stdout; the launch and attach arguments are the ones above. The IntelliJ plugin doesn't debug yet; with the LSP4IJ plugin installed, its "Debug Adapter Protocol" run configuration can start `zyn dap`.
 
 ## Projects
 

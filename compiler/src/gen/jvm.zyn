@@ -254,6 +254,13 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         return "{prefix}_{counter}"
     }
 
+    // The Java local of a Zyn variable, parameter or pattern name: total$3. The debugger shows it as total (the
+    // compiler's own locals, like t_5, have no $)
+    fn local(name: String): String {
+        counter += 1
+        return "{name}${counter}"
+    }
+
     fn fnSig(f: FnNode): Sig = checker.fnSigs[f.id] ?? compileError("'{f.name}' was never type-checked", f.pos)
 
     fn functionTypeOf(f: FnNode): Type {
@@ -688,9 +695,9 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         }
         if file.key == "" {
             testFunctions()
-            members.add("    public static void main(java.lang.String[] args) \{", 1)
-            members.add("        zyn.runtime.Zyn.start({shortName}.class, args);", 1)
-            members.add("    \}", 1)
+            members.add("    public static void main(java.lang.String[] args) \{", 0)
+            members.add("        zyn.runtime.Zyn.start({shortName}.class, args);", 0)
+            members.add("    \}", 0)
         }
         text.addAll(shapesText)
         text.addAll(members.lines)
@@ -731,7 +738,7 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         }
         for i in 0..<f.params.size {
             let t = jc.valueJT(sig.params[i].type, f.pos)
-            let local = jc.fresh(f.params[i].name)
+            let local = jc.local(f.params[i].name)
             params.add("{javaTypeName(t)} {local}")
             gen.bind(f.params[i].name, JVar(local, t, false, null))
             types.add(sig.params[i].type)
@@ -782,19 +789,20 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
     }
 
     // zyn$init() runs the file's top-level code once: when the program starts, when another file imports this
-    // one, or when Java first uses one of its classes. The main file's zyn$run() then runs main()
+    // one, or when Java first uses one of its classes. The main file's zyn$run() then runs main(). Code that isn't
+    // the program's gets line 0, which debuggers take as no line (so a breakpoint on line 1 doesn't stop in it)
     fn runFunctions() {
-        members.add("    public static boolean zyn$started;", 1)
-        members.add("    public static void zyn$init() \{", 1)
-        members.add("        if (zyn$started) return;", 1)
-        members.add("        zyn$started = true;", 1)
+        members.add("    public static boolean zyn$started;", 0)
+        members.add("    public static void zyn$init() \{", 0)
+        members.add("        if (zyn$started) return;", 0)
+        members.add("        zyn$started = true;", 0)
         let code = file.statements.filter({ s -> !(s is FnDecl) && !(s is TestDecl) && !(s is ClassDecl) && !(s is ImportStmt) })
         let gen = newGen("zyn$init", true, TVoid, capturedInside(code), "        ")
-        gen.curLine = 1
+        gen.curLine = 0
         initImports(gen)
         gen.statements(code)
         members.addAll(gen.out)
-        members.add("    \}", 1)
+        members.add("    \}", 0)
         // For interfaces, which can't call zyn$init() when they load: they set a field with this
         members.add("    public static boolean zyn$initialized() \{", 1)
         members.add("        zyn$init();", 1)
@@ -803,13 +811,14 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         if file.key != "" {
             return
         }
-        members.add("    public static void zyn$run() \{", 1)
+        members.add("    public static void zyn$run() \{", 0)
         let run = newGen("zyn$run", true, TVoid, mutableMapOf<String, Bool>(), "        ")
-        run.curLine = 1
+        run.curLine = 0
         let problem = mainProblem(file.statements)
         if problem != null {
             run.curLine = problem.pos.line
             run.emit("if (true) throw new zyn.runtime.ZynException({javaString(problem.message)});")
+            run.curLine = 0
         }
         run.emit("zyn$init();")
         let main = (jc.fileFns[""] ?? mutableMapOf<String, FnNode>())["main"]
@@ -819,22 +828,22 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
             run.emit(call)
         }
         members.addAll(run.out)
-        members.add("    \}", 1)
+        members.add("    \}", 0)
     }
 
     // For `zyn test`: zyn$testInit() runs the imports and the top-level let/vars (not the loose code, and not
     // main), zyn$testNames() lists the tests, and test$0(), test$1(), ... run them
     fn testFunctions() {
-        members.add("    public static void zyn$testInit() \{", 1)
+        members.add("    public static void zyn$testInit() \{", 0)
         // Tests skip the loose top-level code: mark the file as started, so its classes don't run it
-        members.add("        zyn$started = true;", 1)
+        members.add("        zyn$started = true;", 0)
         let lets = file.statements.filter({ s -> s is LetStmt })
         let gen = newGen("zyn$testInit", true, TVoid, capturedInside(lets), "        ")
-        gen.curLine = 1
+        gen.curLine = 0
         initImports(gen)
         gen.statements(lets)
         members.addAll(gen.out)
-        members.add("    \}", 1)
+        members.add("    \}", 0)
         let names = mutableListOf<String>()
         for s in file.statements {
             match s {
@@ -850,9 +859,11 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
                 _ -> {}
             }
         }
-        members.add("    public static java.lang.String[] zyn$testNames() \{", 1)
-        members.add("        return new java.lang.String[]\{{names.joinToString(", ")}\};", 1)
-        members.add("    \}", 1)
+        // (In a field too, for the debugger: it names test$N frames from it)
+        members.add("    public static final java.lang.String[] zyn$tests = \{{names.joinToString(", ")}\};", 0)
+        members.add("    public static java.lang.String[] zyn$testNames() \{", 0)
+        members.add("        return zyn$tests.clone();", 0)
+        members.add("    \}", 0)
     }
 
     // A class whose objects call a top-level fn: for using the fn as a value, like map(::double)
@@ -1032,7 +1043,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         let types = mutableListOf<JT>()
         for i in 0..<decl.params.size {
             let t = jc.valueJT(sig.params[i].type, decl.pos)
-            let local = jc.fresh(decl.params[i].param.name)
+            let local = jc.local(decl.params[i].param.name)
             params.add("{javaTypeName(t)} {local}")
             names.add(local)
             types.add(t)
@@ -1165,7 +1176,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         gen.curLine = at
         for i in 0..<d.params.size {
             let t = jc.valueJT(sig.params[i].type, d.pos)
-            let local = jc.fresh(d.params[i].name)
+            let local = jc.local(d.params[i].name)
             gen.emit("{javaTypeName(t)} {local} = {gen.coerce(plainCode(incoming[i], rootParams[i]), t).text};")
             gen.bind(d.params[i].name, JVar(local, t, false, null))
         }
@@ -1294,6 +1305,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
 
     fn fresh(prefix: String): String = jc.fresh(prefix)
 
+    fn javaLocal(name: String): String = jc.local(name)
+
     fn emit(text: String) {
         out.add(JLine(indent + text, curLine))
     }
@@ -1361,11 +1374,11 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     // Declares a variable with a value. A `var` that lambdas capture goes into a cell
     fn declareWithValue(name: String, type: JT, value: JCode, mutable: Bool) {
         if mutable && cellNames.containsKey(name) {
-            let cell = fresh(name)
+            let cell = javaLocal(name)
             emit("zyn.runtime.Ref {cell} = new zyn.runtime.Ref({coerce(value, TObj).text});")
             bind(name, JVar(cell, type, true, null))
         } else {
-            let local = fresh(name)
+            let local = javaLocal(name)
             emit("{javaTypeName(type)} {local} = {value.text};")
             bind(name, JVar(local, type, false, null))
         }
@@ -1521,7 +1534,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
         }
         for f in nestedFns {
-            let cell = fresh(f.name)
+            let cell = javaLocal(f.name)
             emit("zyn.runtime.Ref {cell} = new zyn.runtime.Ref(null);")
             bind(f.name, JVar(cell, TObj, true, f))
         }
@@ -1796,18 +1809,18 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         if isMap {
             let entry = fresh("e")
             emit("java.util.Map.Entry {entry} = (java.util.Map.Entry) {it}.next();")
-            let k = fresh(names[0])
+            let k = javaLocal(names[0])
             emit("{javaTypeName(types[0])} {k} = {unboxText("{entry}.getKey()", types[0])};")
             bind(names[0], JVar(k, types[0], false, null))
-            let v = fresh(names[1])
+            let v = javaLocal(names[1])
             emit("{javaTypeName(types[1])} {v} = {unboxText("{entry}.getValue()", types[1])};")
             bind(names[1], JVar(v, types[1], false, null))
         } else {
             let itemType = types[types.size - 1]
-            let item = fresh(names[names.size - 1])
+            let item = javaLocal(names[names.size - 1])
             emit("{javaTypeName(itemType)} {item} = {unboxText("{it}.next()", itemType)};")
             if withIndex {
-                let i = fresh(names[0])
+                let i = javaLocal(names[0])
                 emit("long {i} = {index};")
                 bind(names[0], JVar(i, TLong, false, null))
             }
@@ -1838,7 +1851,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     let saved = indent
                     indent = indent + "    "
                     pushScope()
-                    let v = fresh(names[0])
+                    let v = javaLocal(names[0])
                     emit("long {v} = {counter};")
                     bind(names[0], JVar(v, TLong, false, null))
                     loopBody(loop, body)
@@ -2369,7 +2382,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         emit("    public java.lang.Object {callMethod(arity)}({callParams(arity, prefix)}) \{")
         for i in 0..<arity {
             let t = valueJT(paramTypes[i], body.pos)
-            let local = fresh(paramNames[i])
+            let local = javaLocal(paramNames[i])
             let incoming = if arity <= 3 { "{prefix}{i}" } else { "args[{i}]" }
             g.emit("{javaTypeName(t)} {local} = {unboxText(incoming, t)};")
             g.bind(paramNames[i], JVar(local, t, false, null))
@@ -2889,7 +2902,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 if !isUpperName(name) {
                     // Binds the value; after a `null` branch its type may be the non-null one
                     let t = valueJT(jc.checker.patternTypes[patternId] ?? compileError("This pattern was never type-checked", at), at)
-                    let local = fresh(name)
+                    let local = javaLocal(name)
                     emit("{javaTypeName(t)} {local} = {coerce(subj, t).text};")
                     bind(name, JVar(local, t, false, null))
                 } else {

@@ -174,11 +174,12 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 | `compiler/src/gen/jvm.zyn`, `jvmbuild.zyn` | Compiles Zyn to Java source for javac, and builds jars |
 | `runtime/jvm/zyn/runtime/` | The runtime JVM programs use (plain Java) |
 | `compiler/java/ZynJava.java` | The Java helper: tells the compiler about Java classes, runs javac, writes jars, downloads |
+| `compiler/java/ZynDebug.java` | The debugger for programs on the JVM (with Java's debugging interface), which `zyn dap` hands over to |
 | `compiler/src/project.zyn`, `deps.zyn`, `maven.zyn` | Projects: reading `build.zyn`, and their libraries (Maven resolution, `zyn.lock`) |
 | `compiler/src/lsp/` | `zyn lsp`, the language server for editors |
-| `compiler/src/dap/` | `zyn dap`, the debugger for editors (Debug Adapter Protocol), running programs in the interpreter |
+| `compiler/src/dap/` | `zyn dap`, the debugger for editors (Debug Adapter Protocol), running programs in the interpreter (or on the JVM, with `ZynDebug.java`) |
 | `compiler/src/format.zyn` | `zyn fmt`, Zyn's code style |
-| `compiler/src/embed.zyn` | Puts `lib/`, `runtime/` and the Java helper inside the compiler (it has no files of its own when it runs) |
+| `compiler/src/embed.zyn` | Puts `lib/`, `runtime/`, the Java helper and the JVM debugger inside the compiler (it has no files of its own when it runs) |
 | `compiler/bootstrap/` | `zyn.c`, the C the compiler makes of its own source, and `build.sh`, which builds `zyn` from it with Zig |
 | `editors/vscode/` | The VS Code extension: highlighting, the language server and the debugger (see its README to install it) |
 | `editors/intellij/` | The IntelliJ plugin (highlighting, and the language server through IntelliJ's LSP support), and an LSP4IJ setup for other editions |
