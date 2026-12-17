@@ -27,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -40,7 +41,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /*
- * zyn-compiler's view of Java classes. zyn-compiler is a native program, so it can't look inside Java classes
+ * Zyn's view of Java classes. Zyn's compiler is a native program, so it can't look inside Java classes
  * itself: it compiles this (with javac, once) and runs it, with the program's classpath, to ask about them.
  *
  *     java -cp <this folder> ZynJava <classpath, separated by File.pathSeparator>
@@ -52,7 +53,7 @@ import java.util.zip.ZipFile;
  *     exit                      ends it (as the end of its input does)
  *     classes                   every class that can be imported: the JDK's exported packages, and the classpath's
  *     compile <out>\t<classpath>\t<file.java>...
- *                               compiles Java files (zyn-compiler's JVM backend writes them) into the folder <out>,
+ *                               compiles Java files (Zyn's JVM backend writes them) into the folder <out>,
  *                               with javac, here in this JVM. A file's <file.java>.lines says where its code came
  *                               from: the .zyn file on the first line, then the .zyn line of each line of the Java
  *                               file. The class files then say that instead, so errors point at the .zyn file.
@@ -94,6 +95,7 @@ public class ZynJava {
             try {
                 if (line.startsWith("class ")) answer = describe(line.substring(6).trim());
                 else if (line.equals("classes")) answer = classes();
+                else if (line.startsWith("public ")) answer = publicClasses(line.substring(7));
                 else if (line.startsWith("compile ")) answer = Compile.run(line.substring(8));
                 else if (line.startsWith("jar ")) answer = Jar.run(line.substring(4));
                 else if (line.startsWith("fetch ")) answer = Fetch.run(line.substring(6));
@@ -724,6 +726,23 @@ public class ZynJava {
                 int dot = name.lastIndexOf('.');
                 if (dot < 0 || hidden(name.substring(0, dot))) continue;
                 out.add(str(name));
+            }
+        }
+        // Sorted, so editors list packages and classes the same way every time
+        Collections.sort(out);
+        return list(out);
+    }
+
+    // Which of these classes (full names, tab-separated) are public: the ones editors offer
+    static String publicClasses(String names) {
+        List<String> out = new ArrayList<>();
+        for (String name : names.split("\t")) {
+            if (name.isEmpty()) continue;
+            try {
+                Class<?> c = Class.forName(name, false, loader);
+                if (java.lang.reflect.Modifier.isPublic(c.getModifiers())) out.add(str(name));
+            } catch (Throwable e) {
+                // Not loadable here (missing dependencies, a newer Java): not offered
             }
         }
         return list(out);

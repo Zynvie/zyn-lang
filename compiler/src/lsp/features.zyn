@@ -1,4 +1,4 @@
-// What the language server works out from one file's check, as the Kotlin LanguageServer does: semantic tokens,
+// What the language server works out from one file's check: semantic tokens,
 // formatting, folding and selection ranges, inlay hints, and where functions start and end.
 
 import syntax.token.{Pos, Token, TokenType}
@@ -98,12 +98,16 @@ fn semanticTokensOf(a: Analysis, uri: String): Json {
                         continue
                     }
                     let length = utf16Length(name)
-                    if nodes.callees.containsKey(getId) {
-                        put(at.line, at.col, length, "method", ["defaultLibrary"])
-                    } else if isUpper(name[0]) {
+                    let callee = nodes.callees[getId]
+                    // Java's methods and properties aren't Zyn's standard library
+                    let java = (callee != null && c.javaCalls.containsKey(callee.id)) || c.javaGetters.containsKey(getId) || c.javaFields.containsKey(getId)
+                    let mods = if java { [] } else { ["defaultLibrary"] }
+                    if callee != null {
+                        put(at.line, at.col, length, "method", mods)
+                    } else if isUpper(name[0]) && !java {
                         put(at.line, at.col, length, "enumMember", ["readonly"])
                     } else {
-                        put(at.line, at.col, length, "property", ["defaultLibrary"])
+                        put(at.line, at.col, length, "property", mods)
                     }
                 }
                 _ -> {}

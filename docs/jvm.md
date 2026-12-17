@@ -1,6 +1,6 @@
 # The JVM
 
-`zyn build` compiles a program to JVM bytecode, in a jar that runs anywhere Java 17 or newer does. Compiled programs are much faster than interpreted ones, about as fast as the same program in Java or Kotlin, and they can use any [Java library](java-interop.md).
+`zyn build` compiles a program to JVM bytecode, in a jar that runs anywhere Java 17 or newer does. Compiled programs are much faster than interpreted ones, about as fast as the same program in Java or Kotlin, and they can use any [Java library](java-interop.md). Zyn writes the program as Java source and compiles it with the JDK's `javac`, so building needs a JDK 17 or newer (running the jar only needs Java).
 
 ## Building a jar
 

@@ -1,4 +1,4 @@
-# zyn-compiler learns about Java classes from its Java helper: what it says about a few classes of a jar's
+# zyn learns about Java classes from its Java helper: what it says about a few classes of a jar's
 # (methods sorted, as Java lists them in no particular order)
 mkdir -p src/demo/ann src/dep classes
 cat > src/demo/ann/Nullable.java <<'JAVA'

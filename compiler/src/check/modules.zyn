@@ -1,4 +1,4 @@
-// Finds and parses imported files, as the Kotlin compiler's ModuleLoader does. `import utils.text` loads
+// Finds and parses imported files. `import utils.text` loads
 // utils/text.zyn from the program's folder, whichever file the import is in. Each file is parsed once.
 
 import syntax.token.{Pos}
@@ -7,6 +7,21 @@ import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, StopError}
 import check.java.{JavaClasses}
+
+// One Java helper for each classpath, shared by every loader: editors and the REPL check code again and again,
+// and starting Java each time would be slow
+let javaHelpers = mutableMapOf<String, JavaClasses>()
+
+fn javaClassesFor(classpath: List<String>): JavaClasses {
+    let key = classpath.joinToString("\n")
+    let known = javaHelpers[key]
+    if known != null {
+        return known
+    }
+    let made = JavaClasses(classpath)
+    javaHelpers[key] = made
+    return made
+}
 
 // A parsed file that other files can import. [file] is its path from the program's folder, like "utils/text.zyn"
 data Module(name: String, file: String, program: List<Stmt>)
@@ -17,7 +32,7 @@ data Module(name: String, file: String, program: List<Stmt>)
 // of the Java classes that `jimport` can use (besides the JDK's)
 class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = mutableMapOf(), let tolerant: Bool = false, let classpath: List<String> = []) {
     // Java classes, for `jimport java.util.UUID`. Java is only started when one is needed
-    let java = JavaClasses(classpath)
+    let java = javaClassesFor(classpath)
     let cache = mutableMapOf<String, Module>()
     let syntaxErrors = mutableListOf<StopError>()
     // The text of each file read, by its name (like "utils/text.zyn")

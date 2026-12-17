@@ -21,8 +21,8 @@ Support for [Zyn](../../README.md) (`.zyn` files):
 
 ## Installing
 
-The extension starts the language server with the `zyn` command, so build Zyn first (`./gradlew installDist`
-in the Zyn folder). Then, in this folder, get the one library the extension uses and copy it into VS Code's
+The extension starts the language server with the `zyn` command, so build Zyn first
+(`compiler/bootstrap/build.sh` in the Zyn folder, which makes `compiler/build/zyn`; see the main README). Then, in this folder, get the one library the extension uses and copy it into VS Code's
 extensions folder:
 
 ```bash
@@ -36,7 +36,7 @@ cp -r editors/vscode ~/.vscode/extensions/zyn-language-0.3.0
 (on Windows: `%USERPROFILE%\.vscode\extensions\zyn-language-0.3.0`). Restart VS Code.
 
 If `zyn` isn't on your PATH, set **Zyn: Path** (`zyn.path`) in the settings to it, for example
-`/path/to/zyn-lang/build/install/zyn/bin/zyn`. Programs that import Java classes from jars need
+`/path/to/zyn-lang/compiler/build/zyn`. Programs that import Java classes from jars need
 **Zyn: Classpath** (`zyn.classpath`), like zyn's `--classpath` (for example `libs/*`).
 
 To share the extension as a single file, package it with VS Code's `vsce` tool

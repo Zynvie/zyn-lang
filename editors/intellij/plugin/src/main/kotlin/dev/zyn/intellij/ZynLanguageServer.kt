@@ -42,6 +42,6 @@ fun isZyn(file: VirtualFile) = file.extension == "zyn"
 fun zynCommand(): String {
     val configured = ZynSettings.getInstance().state.zynPath
     if (!configured.isNullOrBlank()) return configured
-    val name = if (SystemInfo.isWindows) "zyn.bat" else "zyn"
+    val name = if (SystemInfo.isWindows) "zyn.exe" else "zyn"
     return PathEnvironmentVariableUtil.findInPath(name)?.path ?: name
 }

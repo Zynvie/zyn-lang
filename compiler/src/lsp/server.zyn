@@ -1,10 +1,10 @@
-// The Zyn language server (`zyn-compiler lsp`), as the Kotlin compiler's LanguageServer.kt: gives editors that
+// The Zyn language server (`zyn lsp`): gives editors that
 // speak the Language Server Protocol (VS Code, Neovim, IntelliJ, Helix, ...) live errors, types on hover, go to
 // definition, completion and an outline.
 //
 // It runs the real parser and type checker on every change, so editors see exactly what `zyn run` would. Messages
-// are JSON-RPC over stdin/stdout, each with a Content-Length header. Unlike the Kotlin one, it checks every change
-// right away (it has no background threads).
+// are JSON-RPC over stdin/stdout, each with a Content-Length header. It checks every change right
+// away (it has no background threads).
 
 import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
@@ -18,6 +18,8 @@ import json.{Json, parseJson, write, get, text, int, bool, items, isNull}
 import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
 import project.{Project, BUILD_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, readProject, findProjectDir, importRoot, sourceFiles}
 import report.{catchingErrors, StopError}
+import deps.{expandClasspath, projectClasspaths}
+import check.java.{javaImportRank}
 import lsp.analysis.{Analysis, analyzeText, problemOf}
 import lsp.nodes.{Node, SourceIndex}
 import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains}
@@ -147,7 +149,11 @@ fn signature(name: String, sig: Sig, constructor: Bool = false): String {
 }
 
 // A project (a folder with a build.zyn) of open files: its build file, or the error in it
-class ProjectState(let dir: String, let project: Project?, let error: StopError?)
+class ProjectState(let dir: String, let project: Project?, let error: StopError?) {
+    // The jars of its libraries (what its tests use, which is all of them), and why they couldn't be had
+    var classpath: List<String> = []
+    var dependencyError: StopError? = null
+}
 
 // ---- The server ----
 
@@ -176,6 +182,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     var referencesLens = true
     var typeHints = true
     var parameterHints = true
+    // Jars for Java classes, from the "classpath" setting
+    var classpath: List<String> = []
 
     fn respond(id: Json, result: Json) {
         send(jobj(["jsonrpc": jstr("2.0"), "id": id, "result": result]))
@@ -381,9 +389,14 @@ class LanguageServer(let output: (Json) -> Unit) {
         return jobj(["capabilities": capabilities, "serverInfo": jobj(["name": jstr("zyn"), "version": jstr(ZYN_VERSION)])])
     }
 
-    // Settings: "inlayHints": { "types": true, "parameterNames": true }, "organizeImportsOnSave" (false unless set)
-    // and "referencesLens" (true unless set). ("classpath" is for Java classes, which this compiler doesn't have.)
+    // Settings: "classpath" (jars for Java classes, like zyn's --classpath, relative to the workspace), "inlayHints":
+    // { "types": true, "parameterNames": true }, "organizeImportsOnSave" (false unless set) and "referencesLens"
+    // (true unless set)
     fn configure(settings: Json) {
+        let cp = settings.get("classpath")?.text()
+        if cp != null {
+            classpath = expandClasspath(cp, root ?? "").files
+        }
         let organize = settings.get("organizeImportsOnSave")?.bool()
         if organize != null {
             organizeImportsOnSave = organize
@@ -489,6 +502,19 @@ class LanguageServer(let output: (Json) -> Unit) {
             Err(e) -> ProjectState(d, null, e)
         }
         projects[d] = state
+        let project = state.project
+        if project != null {
+            // Quick when zyn.lock is up to date and its jars are downloaded. Otherwise they're resolved and
+            // downloaded now, once
+            var found = catchingErrors({ projectClasspaths(project, true, false, { line -> eprintln(line) }) })
+            if found is Err {
+                found = catchingErrors({ projectClasspaths(project, false, false, { line -> eprintln(line) }) })
+            }
+            match found {
+                Ok(paths) -> state.classpath = paths.tests
+                Err(e) -> state.dependencyError = e
+            }
+        }
         return state
     }
 
@@ -525,7 +551,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
             }
         }
-        return analyzeText(uri, text, file, baseDir, virtual, probe)
+        return analyzeText(uri, text, file, baseDir, virtual, probe, (classpath + (state?.classpath ?? [])).distinct())
     }
 
     // build.zyn: checked by reading it as a build file (it isn't a program)
@@ -539,7 +565,13 @@ class LanguageServer(let output: (Json) -> Unit) {
         })
         match result {
             Err(e) -> diagnostics.add(problemOf(e))
-            Ok(_) -> {}
+            Ok(_) -> {
+                // Problems with the dependencies, as of the last save
+                let problem = projectOf(path)?.dependencyError
+                if problem != null && readFile(path).getOrElse("") == text {
+                    diagnostics.add(problemOf(problem))
+                }
+            }
         }
         return Analysis(uri, text, BUILD_FILE, dir, tokens, null, null, diagnostics, ModuleLoader(dir))
     }
@@ -1778,7 +1810,7 @@ class LanguageServer(let output: (Json) -> Unit) {
     }
 
     // `import util.|`: what can come next; inside `{ }`, what the module offers
-    fn importCompletion(uri: String, path: String, inBraces: Bool): Json {
+    fn importCompletion(uri: String, path: String, inBraces: Bool, java: Bool): Json {
         let a = analyses[uri] ?? current(uri)
         if a == null {
             return jarray([])
@@ -1789,12 +1821,19 @@ class LanguageServer(let output: (Json) -> Unit) {
                 items[label] = jobj(["label": jstr(label), "kind": jint(kind), "detail": jstr(detail)])
             }
         }
-        let zyn = importables(uri, a ?? panic("unreachable"))
+        let analysis = a ?? panic("unreachable")
+        let zyn = if java { [] } else { importables(uri, analysis) }
+        let javaNames = if java { analysis.loader.java.allNames() } else { [] }
         if inBraces {
-            // import util.text.{|}: the module's declarations
+            // import util.text.{|}: the module's declarations; jimport java.util.{|}: the package's classes
             for d in zyn {
                 if d.module == path && d.kind != ImportVariant && d.kind != ImportExtension {
                     add(d.name, 3, d.module)
+                }
+            }
+            for name in javaNames {
+                if classPackage(name) == path {
+                    add(classSimpleName(name), 7, path)
                 }
             }
             return jarray(items.map({ _, v -> v }))
@@ -1809,6 +1848,18 @@ class LanguageServer(let output: (Json) -> Unit) {
             let next = beforeChar(d.module.substring(prefix.length), '.')
             let isModule = d.module == prefix + next
             add(next, if isModule { 17 } else { 19 }, if isModule { "module" } else { "folder" })
+        }
+        for name in javaNames {
+            if prefix.isNotEmpty() && !name.startsWith(prefix) {
+                continue
+            }
+            let rest = name.substring(prefix.length)
+            let next = beforeChar(rest, '.')
+            if rest.contains(".") {
+                add(next, 19, "package")
+            } else {
+                add(next, 7, name)
+            }
         }
         return jarray(items.map({ _, v -> v }))
     }
@@ -1884,11 +1935,11 @@ class LanguageServer(let output: (Json) -> Unit) {
             return jarray(items.map({ _, v -> v }))
         }
 
-        // After `import`: modules and folders; inside { }, what the module offers. (After `jimport`, Java packages
-        // and classes, which this compiler doesn't have)
+        // After `import`: modules and folders; inside { }, what the module offers. After `jimport`, Java packages
+        // and classes
         let im = importBeingWritten(before)
         if im != null {
-            return if im.java { jarray([]) } else { importCompletion(uri, im.path, im.inBraces) }
+            return importCompletion(uri, im.path, im.inBraces, im.java)
         }
 
         // Check the file with a marker name at the cursor, like IntelliJ does: `user.na|` becomes
@@ -2115,7 +2166,26 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             importItem(items, d.name, kind, d.module, addImport(source ?? "", d.module, d.importName(), false), "1", "{d.module}.{d.name}")
         }
-        return jobj(["isIncomplete": JsonBool(false), "items": jarray(items.map({ _, v -> v }))])
+        // Java classes whose name starts with what's typed, with their jimport
+        var incomplete = false
+        if typed.isNotEmpty() {
+            let java = m.loader.java
+            let lower = typed.lowercase()
+            let candidates = mutableListOf<String>()
+            for short, fulls in java.bySimpleName() {
+                if short.lowercase().startsWith(lower) && !taken.containsKey(short) {
+                    candidates.addAll(fulls)
+                }
+            }
+            let sorted = candidates.distinct().sortedBy({ f -> classSortKey(f) })
+            incomplete = sorted.size > 60
+            for full in java.publicOf(sorted.take(60)) {
+                let simple = classSimpleName(full)
+                let pkg = classPackage(full)
+                importItem(items, simple, 7, pkg, addImport(source ?? "", pkg, simple, true), "2{javaImportRank(full)}", full)
+            }
+        }
+        return jobj(["isIncomplete": JsonBool(incomplete), "items": jarray(items.map({ _, v -> v }))])
     }
 
     // ---- Imports: quick fixes and source actions ----
@@ -2135,7 +2205,17 @@ class LanguageServer(let output: (Json) -> Unit) {
             let key = "{d.module}.{d.importName()}"
             if !seen.containsKey(key) {
                 seen[key] = true
-                result.add(ImportChoice(d.importName(), d.module))
+                result.add(ImportChoice(d.importName(), d.module, false))
+            }
+        }
+        // Java classes of that name, the likeliest first
+        let java = a.loader.java
+        let classes = (java.bySimpleName()[name] ?? []).sortedBy({ f -> classSortKey(f) })
+        for full in java.publicOf(classes) {
+            let pkg = classPackage(full)
+            if !seen.containsKey(full) {
+                seen[full] = true
+                result.add(ImportChoice(name, pkg, true))
             }
         }
         return result
@@ -2185,14 +2265,14 @@ class LanguageServer(let output: (Json) -> Unit) {
                 if receiver != null {
                     // A missing extension function: the files that declare one for this type
                     choices = importables(uri, analysis).filter({ decl -> decl.kind == ImportExtension && decl.name == unknown.name && decl.receiver == receiver })
-                        .map({ decl -> ImportChoice(decl.name, decl.module) })
+                        .map({ decl -> ImportChoice(decl.name, decl.module, false) })
                 } else {
                     choices = importChoices(unknown.name, uri, analysis)
                 }
                 let shown = choices.take(10)
                 for i in 0..<shown.size {
                     let ch = shown[i]
-                    actions.add(action("Import '{ch.name}' from {ch.from}", "quickfix", uri, [addImport(source ?? "", ch.from, ch.name, false)], d, i == 0 && choices.size == 1))
+                    actions.add(action("Import '{ch.name}' from {ch.from}", "quickfix", uri, [addImport(source ?? "", ch.from, ch.name, ch.java)], d, i == 0 && choices.size == 1))
                 }
             }
         }
@@ -2212,7 +2292,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 if choices.size != 1 {
                     continue
                 }
-                newText = applyChange(newText, addImport(newText, choices[0].from, choices[0].name, false))
+                newText = applyChange(newText, addImport(newText, choices[0].from, choices[0].name, choices[0].java))
                 count += 1
             }
             if count > 0 {
@@ -2401,7 +2481,23 @@ fn completionKeywords(): List<String> {
 }
 
 // Where a name could be imported from
-class ImportChoice(let name: String, let from: String)
+class ImportChoice(let name: String, let from: String, let java: Bool)
+
+// java.util.Map → java.util
+fn classPackage(full: String): String {
+    let dot = lastIndexOf(full, ".")
+    return if dot < 0 { "" } else { full.substring(0, dot) }
+}
+
+// java.util.Map → Map
+fn classSimpleName(full: String): String = full.substring(lastIndexOf(full, ".") + 1)
+
+// Java classes offered in this order: by javaImportRank, then shorter names, then by name
+fn classSortKey(full: String): String {
+    let length = classSimpleName(full).length
+    let padded = if length < 10 { "00{length}" } else if length < 100 { "0{length}" } else { "{length}" }
+    return "{javaImportRank(full)}{padded}{full}"
+}
 
 // The name an "unknown name" diagnostic is about, and for a missing extension function, the type it's on
 data UnknownName(name: String, receiver: String?)

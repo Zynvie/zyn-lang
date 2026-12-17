@@ -1,4 +1,4 @@
-// The C generator, a port of the Kotlin compiler's NativeCompiler.kt: turns a type-checked program into the text of
+// The C generator: turns a type-checked program into the text of
 // one C file, which Zig's C compiler builds together with the runtime (runtime/).
 //
 //   top-level fn      -> a C function (plus a small wrapper that counts nested calls)
@@ -6,9 +6,6 @@
 //   top-level code    -> zyn_run(), started by main() through the runtime
 //
 // Expressions that need statements inside them use GNU statement expressions: ({ ...; value; }).
-//
-// It must give exactly the same C text as the Kotlin one (SelfHostTest compares them), so it makes its names in the
-// same order: each fresh() call happens at the same point as there.
 
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
@@ -276,7 +273,7 @@ fn adapt(code: String, from: String, to: String): String {
 
 fn isUnitType(t: Type): Bool = norm(t) == tUnit || norm(t) == tNothing
 
-// How built-in functions are named in the runtime: fn_listOf, seq_take, list_add, string_uppercase, ... (StdNames.kt)
+// How built-in functions are named in the runtime: fn_listOf, seq_take, list_add, string_uppercase, ...
 fn stdPrefix(receiver: Type?): String {
     if receiver == null {
         return "fn"

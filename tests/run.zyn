@@ -1,11 +1,11 @@
 // Zyn's test suite: runs every program in tests/ and checks it ends as its .expected file says. Run it from the
 // repository's folder, with the compiler that compiler/bootstrap/build.sh builds:
 //
-//     compiler/build/zyn-compiler run tests/run.zyn             runs each program with the interpreter
-//     compiler/build/zyn-compiler run tests/run.zyn --native    also builds each as a native executable
-//     compiler/build/zyn-compiler run tests/run.zyn --jvm       also compiles each for the JVM (with javac)
-//     compiler/build/zyn-compiler run tests/run.zyn class/      only the cases whose path has "class/" in it
-//     compiler/build/zyn-compiler run tests/run.zyn --update    writes what the interpreter does into .expected files
+//     compiler/build/zyn run tests/run.zyn             runs each program with the interpreter
+//     compiler/build/zyn run tests/run.zyn --native    also builds each as a native executable
+//     compiler/build/zyn run tests/run.zyn --jvm       also compiles each for the JVM (with javac)
+//     compiler/build/zyn run tests/run.zyn class/      only the cases whose path has "class/" in it
+//     compiler/build/zyn run tests/run.zyn --update    writes what the interpreter does into .expected files
 //
 // A case is a program, tests/<group>/<name>.zyn, or a folder of them, tests/<group>/<name>/ (which runs main.zyn,
 // and can import the other files). Beside it:
@@ -15,13 +15,13 @@
 //     <name>.args            the program's command-line arguments, one per line
 //     <name>.input           what the program reads (readLine, readInput)
 //
-// A case can also be a command: tests/<group>/<name>.command has zyn-compiler's arguments, one per line (like
+// A case can also be a command: tests/<group>/<name>.command has zyn's arguments, one per line (like
 // `repl`, or `fmt` and a file), and it runs in a copy of the folder tests/<group>/<name>/, if there is one. Its
 // <name>.expected says what the command does, and <name>.input is what it reads.
 //
 // A case can also be a shell script, tests/<group>/<name>.sh, for what takes more than one command, like making a
 // project and running it. It runs with sh in a copy of the folder tests/<group>/<name>/, if there is one, and $ZYN
-// in it is zyn-compiler. Its <name>.expected says what the script does.
+// in it is zyn. Its <name>.expected says what the script does.
 //
 // For the language server (the `lsp` command), <name>.messages has the messages an editor sends, one JSON per line.
 // They're sent with the protocol's Content-Length headers, and what it answers is compared one JSON per line. $DIR
@@ -37,12 +37,12 @@
 //
 // It runs programs with `sh`, so it needs a Unix-like system.
 
-let COMPILER = "compiler/build/zyn-compiler"
+let COMPILER = "compiler/build/zyn"
 let WORK = "build/tests"
 
 fn main(args: List<String>) {
     if !fileExists("tests/run.zyn") {
-        eprintln("Run this in the repository's folder: compiler/build/zyn-compiler run tests/run.zyn")
+        eprintln("Run this in the repository's folder: compiler/build/zyn run tests/run.zyn")
         exit(64)
     }
     let native = args.contains("--native")
@@ -179,7 +179,7 @@ fn prepare(c: Case): String {
     return dir
 }
 
-// Runs the case in [dir] with its input: `zyn-compiler [command...] FILE ARGS...`, or a command case's command
+// Runs the case in [dir] with its input: `zyn [command...] FILE ARGS...`, or a command case's command
 fn runCase(c: Case, dir: String, compiler: String, command: List<String>): Ran {
     var input = match readFile("tests/{c.path}.input") {
         Ok(text) -> text

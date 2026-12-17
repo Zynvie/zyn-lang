@@ -1,4 +1,4 @@
-/* The standard library for native programs. It mirrors Std.java and Stdlib.kt: same results, same errors. */
+/* The standard library for native programs. It mirrors Std.java and the interpreter: same results, same errors. */
 #include "zyn.h"
 
 #include <stdio.h>

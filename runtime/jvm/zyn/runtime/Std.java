@@ -8,7 +8,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * The standard library for compiled programs. It mirrors Stdlib.kt (the interpreter's version), and
+ * The standard library for compiled programs. It mirrors the interpreter (compiler/src/interp/), and
  * must give the same results and error messages.
  *
  * Names follow a pattern the compiler works out from each built-in signature:

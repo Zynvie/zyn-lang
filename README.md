@@ -33,14 +33,15 @@ type checker with inference, null safety, generics and exhaustive `match`, class
 interfaces and extension functions, errors as values with `Result` and `try`, modules (`import`) and
 `test` blocks. [examples/tour.zyn](examples/tour.zyn), the sample program written before any code
 existed, now runs (with three small changes made along the way, noted in DESIGN.md).
-The interpreter is written in Kotlin.
+Zyn is written in Zyn: the `zyn` command (interpreter, compilers, language server, formatter and all) is the
+program in [compiler/](compiler), and it compiles itself.
 
 ## Documentation
 
 The documentation site, in the style of the Kotlin docs, is built from the Markdown pages in [docs/](docs):
 
 ```bash
-compiler/build/zyn-compiler run compiler/src/docsite.zyn   # → build/docs/index.html
+compiler/build/zyn run compiler/src/docsite.zyn   # → build/docs/index.html
 ```
 
 Its generator, [compiler/src/docsite.zyn](compiler/src/docsite.zyn), is written in Zyn. Every example in the
@@ -52,13 +53,18 @@ the site on GitHub Pages on every push to `main`.
 
 ## Build and run
 
-You need Java 17 or newer.
+Building Zyn takes only [Zig](https://ziglang.org) (`pip install ziglang`, or a download from Zig's site):
+[compiler/bootstrap/zyn.c](compiler/bootstrap) is the C the compiler made of its own source, and the script builds
+it, then checks that the new `zyn` compiles its source to that same C.
 
 ```bash
-./gradlew installDist
-build/install/zyn/bin/zyn run examples/tour.zyn
-build/install/zyn/bin/zyn test examples/tour.zyn
+compiler/bootstrap/build.sh        # makes compiler/build/zyn
+compiler/build/zyn run examples/tour.zyn
+compiler/build/zyn test examples/tour.zyn
 ```
+
+Put `compiler/build` on your `PATH` to type just `zyn`. Programs that use Java classes, and jars (`zyn build`),
+need a JDK 17 or newer.
 
 `zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
 right away. What comes after the file goes to the program: `zyn run app.zyn a b` → `fn main(args: List<String>)`
@@ -68,17 +74,18 @@ gets `[a, b]`, and so does the built-in `args()`. `zyn lsp` is a language server
 
 ### Compiling
 
-`zyn build` compiles a program to a jar that runs on any Java 17+ JVM, much faster than `zyn run`.
+`zyn build` compiles a program to a jar that runs on any Java 17+ JVM, much faster than `zyn run` (it writes Java
+source, which the JDK's javac compiles).
 `zyn build --native` compiles it to an executable that needs no Java at all:
 
 ```bash
-build/install/zyn/bin/zyn build examples/m1-calculator.zyn
+zyn build examples/m1-calculator.zyn
 java -jar examples/m1-calculator.jar
 
-build/install/zyn/bin/zyn build --native examples/m1-calculator.zyn
+zyn build --native examples/m1-calculator.zyn
 examples/m1-calculator
 
-build/install/zyn/bin/zyn build --native --target windows examples/m1-calculator.zyn   # makes a .exe
+zyn build --native --target windows examples/m1-calculator.zyn   # makes a .exe
 ```
 
 Native builds use [Zig](https://ziglang.org) to compile the generated C code. If it isn't installed, Zyn
@@ -112,7 +119,7 @@ dependencies {
 }
 ```
 
-Dependencies are resolved like Maven does (with Apache Maven Resolver) and downloaded into `~/.zyn/maven`.
+Dependencies are resolved with Maven's rules (by Zyn's own resolver, `compiler/src/maven.zyn`) and downloaded into `~/.zyn/maven`.
 `zyn.lock` pins the exact versions with their checksums; `zyn deps` shows the tree. `zyn build` makes
 `build/my-app-1.0.0.jar` with the `implementation` libraries inside, so `java -jar` runs it as it is. The
 language server uses the project's libraries too. See the docs' "Projects and dependencies" page.
@@ -137,15 +144,15 @@ Programs that use Java need the JVM: `zyn run` compiles them first, and native b
 Files in a `resources/` folder next to the program go into the jar.
 [examples/minecraft-plugin](examples/minecraft-plugin) is a Minecraft (Paper) plugin written in Zyn.
 
-Run Zyn's own tests with `./gradlew test`. They run every test program on all three backends;
-`ZYN_TEST_NATIVE=0` skips the native one, `ZYN_TEST_COMPILERS=0` skips both compilers.
+### Zyn's own tests
 
-The test programs in [`tests/`](tests) need no Java: each `.zyn` file there has an `.expected` file with its exit
-code and everything it prints. `tests/run.zyn` runs them with the Zyn-written compiler (`--native` builds them
-too, and `--update` writes new `.expected` files after a change on purpose):
+Each `.zyn` file in [`tests/`](tests) has an `.expected` file with its exit code and everything it prints.
+`tests/run.zyn` runs them with the interpreter; `--native` also builds each one natively and `--jvm` compiles each
+for the JVM, and both must print the same. `--update` writes new `.expected` files after a change on purpose:
 
 ```bash
-compiler/build/zyn-compiler run tests/run.zyn --native
+compiler/build/zyn run tests/run.zyn --native
+compiler/build/zyn run tests/run.zyn --jvm
 ```
 
 New tests of how programs behave go there. So do tests of the commands: a `.command` file gives the command to
@@ -157,27 +164,21 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 
 | File | What it does |
 |---|---|
-| `src/main/kotlin/zyn/Lexer.kt` | Turns source text into tokens |
-| `src/main/kotlin/zyn/Parser.kt` | Turns tokens into a syntax tree (AST) |
-| `src/main/kotlin/zyn/Ast.kt` | The syntax tree node types |
-| `src/main/kotlin/zyn/Checker.kt` | The type checker: finds type errors before the program runs |
-| `src/main/kotlin/zyn/Types.kt` | Types, and how one type fits another |
+| `compiler/src/main.zyn` | The `zyn` command: `run`, `test`, `build`, `repl`, `fmt`, `init`, `deps`, `lsp`, ... |
+| `compiler/src/syntax/` | The lexer (source text to tokens), the parser (tokens to a syntax tree) and the tree's node types |
+| `compiler/src/check/` | The type checker, its types, imported files (`modules.zyn`), and Java classes (`java.zyn`) |
 | `lib/` | The built-in functions' types (`signatures.txt`), the prelude (`prelude.zyn`, Zyn code every program can use, like `Result`), their docs (`docs.json`) and Zyn's version |
-| `src/main/kotlin/zyn/Interpreter.kt` | Runs the syntax tree |
-| `src/main/kotlin/zyn/Values.kt` | How Zyn values (lists, maps, null, ...) are stored |
-| `src/main/kotlin/zyn/Stdlib.kt` | Built-in functions like `map`, `filter` and `sqrt` |
-| `src/main/kotlin/zyn/Modules.kt` | Finds and loads imported files |
-| `src/main/kotlin/zyn/Compiler.kt` | Compiles Zyn to JVM bytecode |
-| `src/main/kotlin/zyn/Build.kt` | Builds jars, and runs compiled code for tests |
-| `src/main/java/zyn/runtime/` | The runtime JVM programs use (plain Java) |
-| `src/main/kotlin/zyn/NativeCompiler.kt` | Compiles Zyn to C, for native executables |
-| `src/main/kotlin/zyn/NativeBuild.kt` | Runs Zig to turn the C code into an executable |
+| `compiler/src/interp/` | The interpreter and the REPL |
+| `compiler/src/gen/native.zyn`, `zig.zyn` | Compiles Zyn to C, and runs Zig to turn it into an executable |
 | `runtime/` | The runtime native programs use (C) |
-| `src/main/kotlin/zyn/Main.kt` | The `zyn` command-line tool, and the test runner |
-| `src/main/kotlin/zyn/Project.kt` | Projects: reading `build.zyn` |
-| `src/main/kotlin/zyn/Dependencies.kt`, `Maven.kt` | A project's libraries: Maven resolution, `zyn.lock` |
-| `src/main/kotlin/zyn/ProjectCommands.kt` | `zyn init`, `zyn deps`, and `run`/`test`/`build` in projects |
-| `src/main/kotlin/zyn/LanguageServer.kt` | `zyn lsp`, the language server for editors |
+| `compiler/src/gen/jvm.zyn`, `jvmbuild.zyn` | Compiles Zyn to Java source for javac, and builds jars |
+| `runtime/jvm/zyn/runtime/` | The runtime JVM programs use (plain Java) |
+| `compiler/java/ZynJava.java` | The Java helper: tells the compiler about Java classes, runs javac, writes jars, downloads |
+| `compiler/src/project.zyn`, `deps.zyn`, `maven.zyn` | Projects: reading `build.zyn`, and their libraries (Maven resolution, `zyn.lock`) |
+| `compiler/src/lsp/` | `zyn lsp`, the language server for editors |
+| `compiler/src/format.zyn` | `zyn fmt`, Zyn's code style |
+| `compiler/src/embed.zyn` | Puts `lib/`, `runtime/` and the Java helper inside the compiler (it has no files of its own when it runs) |
+| `compiler/bootstrap/` | `zyn.c`, the C the compiler makes of its own source, and `build.sh`, which builds `zyn` from it with Zig |
 | `editors/vscode/` | The VS Code extension: highlighting, and the language server (see its README to install it) |
 | `editors/intellij/` | The IntelliJ plugin (highlighting, and the language server through IntelliJ's LSP support), and an LSP4IJ setup for other editions |
 | `tests/` | Test programs and what they must print, with their runner (`run.zyn`) |

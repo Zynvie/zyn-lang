@@ -2,31 +2,31 @@
 // source and javac, or to C built with Zig), builds them into jars or native executables, and resolves projects' Maven
 // dependencies, like zyn does. In a project (a folder with a build.zyn, here or above), the file can be left out.
 //
-//     zyn-compiler run [FILE] [ARGS...]  runs the program (also: zyn-compiler FILE.zyn [ARGS...]): interpreted, or on
+//     zyn run [FILE] [ARGS...]  runs the program (also: zyn FILE.zyn [ARGS...]): interpreted, or on
 //                                        the JVM with --jvm (or when it uses Java), or built natively with --native
-//     zyn-compiler test [--only NAME] [FILE]   runs the file's tests (in a project: every source file's), the same ways
-//     zyn-compiler build [FILE] [-o OUT]       builds a jar that `java -jar` runs (in a project: with its libraries)
-//     zyn-compiler build --native [FILE] [-o OUT] [--target SYSTEM]   builds an executable (SYSTEM: linux, windows, ...)
-//     zyn-compiler deps [--update]       shows the project's dependencies (--update: resolves them again)
-//     zyn-compiler fmt [--check] [FILES OR FOLDERS...]   formats files, like zyn fmt
-//     zyn-compiler init [NAME]           makes a project (in a new folder NAME, or here), like zyn init
-//     zyn-compiler repl                  runs Zyn code as it's typed
-//     zyn-compiler check FILE            prints the program's type errors and warnings
-//     zyn-compiler c FILE                prints the program as C (to build with the runtime, like `zyn build --native`)
-//     zyn-compiler c-test FILE           the same, for a program that runs the file's tests
-//     zyn-compiler java FILE             prints the program as Java source (what --jvm compiles with javac)
-//     zyn-compiler tokens FILE           prints the file's tokens
-//     zyn-compiler ast FILE              prints the file's syntax tree
-//     zyn-compiler lsp                   runs the language server (for editors), on stdin and stdout
-//     zyn-compiler project [FOLDER]      prints the project build.zyn describes
-//     zyn-compiler json FILE             reads a JSON file and writes it again, without spaces
-//     zyn-compiler tolerant FILE         parses a file as editors do: its tree, and every syntax error
-//     zyn-compiler analyze FILE          checks a file as editors do: its problems, and what the checker found for editors
+//     zyn test [--only NAME] [FILE]   runs the file's tests (in a project: every source file's), the same ways
+//     zyn build [FILE] [-o OUT]       builds a jar that `java -jar` runs (in a project: with its libraries)
+//     zyn build --native [FILE] [-o OUT] [--target SYSTEM]   builds an executable (SYSTEM: linux, windows, ...)
+//     zyn deps [--update]       shows the project's dependencies (--update: resolves them again)
+//     zyn fmt [--check] [FILES OR FOLDERS...]   formats files
+//     zyn init [NAME]           makes a project (in a new folder NAME, or here)
+//     zyn repl                  runs Zyn code as it's typed
+//     zyn check FILE            prints the program's type errors and warnings
+//     zyn c FILE                prints the program as C (to build with the runtime, like `zyn build --native`)
+//     zyn c-test FILE           the same, for a program that runs the file's tests
+//     zyn java FILE             prints the program as Java source (what --jvm compiles with javac)
+//     zyn tokens FILE           prints the file's tokens
+//     zyn ast FILE              prints the file's syntax tree
+//     zyn lsp                   runs the language server (for editors), on stdin and stdout
+//     zyn project [FOLDER]      prints the project build.zyn describes
+//     zyn json FILE             reads a JSON file and writes it again, without spaces
+//     zyn tolerant FILE         parses a file as editors do: its tree, and every syntax error
+//     zyn analyze FILE          checks a file as editors do: its problems, and what the checker found for editors
 //
 // run, test and build also take --classpath JARS (Java libraries, separated by ':', or ';' on Windows) and --offline
 // (download nothing); build takes --no-runtime (leave Zyn's runtime out of the jar).
 //
-// (tokens, ast, check, tolerant, analyze, project and json are for comparing with the Kotlin compiler.)
+// (tokens, ast, tolerant, analyze, project and json are for tests and for looking into the compiler.)
 
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
@@ -78,8 +78,8 @@ fn command(args: List<String>) {
         "fmt" -> formatFiles(args.drop(1))
         "init" -> initProject(args.drop(1))
         "deps" -> showDependencies(args.drop(1))
-        "--version" -> println("zyn-compiler {ZYN_VERSION}")
-        "-v" -> println("zyn-compiler {ZYN_VERSION}")
+        "--version" -> println("zyn {ZYN_VERSION}")
+        "-v" -> println("zyn {ZYN_VERSION}")
         "--help" -> help()
         "-h" -> help()
         "help" -> help()
@@ -98,7 +98,7 @@ fn command(args: List<String>) {
         }
         _ -> {
             if args[0].endsWith(".zyn") {
-                // zyn-compiler app.zyn: the same as zyn-compiler run app.zyn
+                // zyn app.zyn: the same as zyn run app.zyn
                 run(args, false)
                 return
             }
@@ -171,17 +171,17 @@ fn command(args: List<String>) {
 }
 
 let USAGE = [
-    "Usage: zyn-compiler [run] [--jvm|--native] [--offline] [--classpath JARS] [FILE] [ARGS...]",
-    "       zyn-compiler test [--jvm|--native] [--offline] [--classpath JARS] [--only NAME] [FILE]",
-    "       zyn-compiler build [FILE] [-o OUT] [--offline] [--classpath JARS] [--no-runtime]",
-    "       zyn-compiler build --native [FILE] [-o OUT] [--target SYSTEM]",
-    "       zyn-compiler deps [--update] [--offline]",
-    "       zyn-compiler repl",
-    "       zyn-compiler fmt [--check] [FILES OR FOLDERS...]",
-    "       zyn-compiler init [NAME]",
-    "       zyn-compiler check|c|c-test|java|format|tokens|ast|tolerant|analyze|json FILE",
-    "       zyn-compiler lsp",
-    "       zyn-compiler project [FOLDER]",
+    "Usage: zyn [run] [--jvm|--native] [--offline] [--classpath JARS] [FILE] [ARGS...]",
+    "       zyn test [--jvm|--native] [--offline] [--classpath JARS] [--only NAME] [FILE]",
+    "       zyn build [FILE] [-o OUT] [--offline] [--classpath JARS] [--no-runtime]",
+    "       zyn build --native [FILE] [-o OUT] [--target SYSTEM]",
+    "       zyn deps [--update] [--offline]",
+    "       zyn repl",
+    "       zyn fmt [--check] [FILES OR FOLDERS...]",
+    "       zyn init [NAME]",
+    "       zyn check|c|c-test|java|format|tokens|ast|tolerant|analyze|json FILE",
+    "       zyn lsp",
+    "       zyn project [FOLDER]",
     "(In a project, a folder with a build.zyn, FILE can be left out.)",
 ].joinToString("\n")
 
@@ -224,14 +224,14 @@ fn projectAt(start: String): Project? {
     }
 }
 
-// zyn-compiler run, test or build without a file, outside a project
+// zyn run, test or build without a file, outside a project
 fn noProject(command: String): Nothing {
     eprintln("Error: there's no build.zyn here or in the folders above, so there's no project to {command}.")
     eprintln("Name a file (zyn {command} app.zyn), or make a project with: zyn init")
     exit(64)
 }
 
-// zyn-compiler deps: resolves the project's dependencies (rewriting zyn.lock) and shows them as trees
+// zyn deps: resolves the project's dependencies (rewriting zyn.lock) and shows them as trees
 fn showDependencies(args: List<String>) {
     let update = args.contains("--update")
     let offline = args.contains("--offline")
@@ -279,7 +279,7 @@ fn showDependencies(args: List<String>) {
     }
 }
 
-// zyn-compiler project: the project, as `zyn` reads it (to compare)
+// zyn project: the project, as build.zyn describes it
 fn showProject(start: String) {
     let project = projectAt(start) ?? noProject("show")
     println("name: {project.name}")
@@ -302,7 +302,7 @@ fn showProject(start: String) {
 
 // A program to compile: the file to read, the name its errors show, and the folder its imports start from ("" for
 // the current folder)
-// [only]: the one test to keep, of the file's tests (zyn-compiler test --only NAME)
+// [only]: the one test to keep, of the file's tests (zyn test --only NAME)
 // [classpath]: the Java libraries it's compiled against, [runtime] those it runs with; [basePackage]: the Java package
 // of its classes ("" outside a project)
 data Program(path: String, name: String, root: String, only: String?, classpath: List<String>, runtime: List<String>, basePackage: String)
@@ -361,14 +361,14 @@ fn parseClasspath(text: String): List<String> {
     return entries.files
 }
 
-// zyn-compiler fmt: formats files (or all the .zyn files in folders; without any, the project's sources and
+// zyn fmt: formats files (or all the .zyn files in folders; without any, the project's sources and
 // build.zyn, or outside a project the current folder), like zyn fmt. With --check, only lists the files that
 // aren't formatted.
 fn formatFiles(args: List<String>) {
     let check = args.contains("--check")
     let targets = args.filter({ a -> a != "--check" })
     if targets.any({ a -> a.startsWith("-") }) {
-        eprintln("Usage: zyn-compiler fmt [--check] [files or folders...]")
+        eprintln("Usage: zyn fmt [--check] [files or folders...]")
         exit(64)
     }
     let files = mutableListOf<String>()
@@ -464,7 +464,7 @@ fn addZynFiles(dir: String, out: MutableList<String>) {
     }
 }
 
-// zyn-compiler build: a jar that `java -jar` runs (or, with --native, an executable) next to the file, or where -o
+// zyn build: a jar that `java -jar` runs (or, with --native, an executable) next to the file, or where -o
 // says. In a project, it goes to build/: the main file's is named like the project
 fn build(args: List<String>) {
     var file: String? = null
@@ -587,7 +587,7 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
     }
 }
 
-// zyn-compiler run and test: with the interpreter, as zyn does (or compiled for the JVM, when the program uses Java
+// zyn run and test: with the interpreter (or compiled for the JVM, when the program uses Java
 // classes or with --jvm, or to an executable with --native, built into a folder of its own in ~/.zyn/run unless it's
 // the same as the last time). Ends with the program's exit code. In a project, without a file: runs its main, or
 // tests every source file
@@ -731,7 +731,7 @@ fn printErrors(text: String) {
     }
 }
 
-// zyn-compiler test in a project: the tests of every source file, each as with `zyn-compiler test FILE`, then the
+// zyn test in a project: the tests of every source file, each as with `zyn test FILE`, then the
 // totals
 fn testProject(ws: Workspace, extra: List<String>, only: String?, backend: String): Nothing {
     let project = ws.project ?? noProject("test")

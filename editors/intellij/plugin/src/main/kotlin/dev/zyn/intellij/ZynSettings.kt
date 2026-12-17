@@ -47,7 +47,7 @@ class ZynConfigurable : Configurable {
         fun hint(text: String) = JBLabel(text, UIUtil.ComponentStyle.SMALL, UIUtil.FontColor.BRIGHTER)
         return FormBuilder.createFormBuilder()
             .addLabeledComponent("Zyn command:", path)
-            .addComponentToRightColumn(hint("Empty: zyn from the PATH. For example /path/to/zyn-lang/build/install/zyn/bin/zyn"))
+            .addComponentToRightColumn(hint("Empty: zyn from the PATH. For example /path/to/zyn-lang/compiler/build/zyn"))
             .addLabeledComponent("Java classpath:", classpath)
             .addComponentToRightColumn(hint("Jars with Java classes your programs import, like zyn's --classpath (for example libs/*)"))
             .addComponentFillVertically(JPanel(), 0)

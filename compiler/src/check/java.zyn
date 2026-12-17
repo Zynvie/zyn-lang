@@ -1,4 +1,4 @@
-// Java classes as the compiler sees them. zyn-compiler is a native program and can't look inside Java classes, so
+// Java classes as the compiler sees them. Zyn's compiler is a native program and can't look inside Java classes, so
 // it asks the Java helper (compiler/java/ZynJava.java, embedded as JAVA_HELPER_SOURCE): it compiles it with javac
 // once (into ~/.zyn/java-helper), starts it with the program's classpath, and asks it about each class it needs,
 // a line at a time. The helper's answers are JSON; here they become JavaClass values.
@@ -321,6 +321,32 @@ fn javaCost(param: String, arg: Type?, classes: JavaClasses): Int {
     return 6
 }
 
+// The packages most programs use, offered first when a class name is in several
+let COMMON_PACKAGES = [
+    "java.util", "java.io", "java.time", "java.nio.file", "java.math", "java.net", "java.util.function",
+    "java.util.concurrent", "java.util.regex", "java.text", "java.nio.charset", "java.lang",
+]
+
+// How good a suggestion to import [fullName] is: lower is better. The common JDK packages first, then the rest of
+// the JDK's java.*, then libraries, then javax.*; packages that look internal or shaded last
+fn javaImportRank(fullName: String): Int {
+    let dot = lastIndexOf(fullName, '.')
+    let pkg = if dot < 0 { "" } else { fullName.substring(0, dot) }
+    if pkg.contains("internal") || pkg.contains("shaded") || pkg.contains("impl") {
+        return 9
+    }
+    if COMMON_PACKAGES.contains(pkg) {
+        return 1
+    }
+    if pkg.startsWith("java.") {
+        return 2
+    }
+    if pkg.startsWith("javax.") {
+        return 4
+    }
+    return 3
+}
+
 // How a Java class name is shown: java.util.Map$Entry → Map.Entry
 fn javaShortName(name: String): String {
     let dot = lastIndexOf(name, '.')
@@ -351,6 +377,8 @@ class JavaClasses(let classpath: List<String>) {
     // The version of the Java that runs the helper (known once a class was too new for it)
     var running = 0
     var names: List<String>? = null
+    var simpleNames: Map<String, List<String>>? = null
+    let publicClasses = mutableMapOf<String, Bool>()
 
     // The public class with this full name ("java.util.Map.Entry" finds the nested class too), or null
     fn find(name: String): JavaClass? {
@@ -384,6 +412,38 @@ class JavaClasses(let classpath: List<String>) {
         let result = (answer?.items() ?? []).map({ n -> n.text() ?? "" })
         names = result
         return result
+    }
+
+    // Every class that can be imported, by its simple name: "UUID" → ["java.util.UUID"]
+    fn bySimpleName(): Map<String, List<String>> {
+        let known = simpleNames
+        if known != null {
+            return known
+        }
+        let result = mutableMapOf<String, MutableList<String>>()
+        for full in allNames() {
+            let short = full.substring(lastIndexOf(full, '.') + 1)
+            let list = result[short] ?? mutableListOf<String>()
+            list.add(full)
+            result[short] = list
+        }
+        simpleNames = result
+        return result
+    }
+
+    // Which of [names] are public classes: editors offer only those
+    fn publicOf(names: List<String>): List<String> {
+        let unknown = names.filter({ n -> !publicClasses.containsKey(n) })
+        if unknown.isNotEmpty() {
+            let answer = ask("public " + unknown.joinToString("\t"))
+            if answer != null {
+                let yes = (answer?.items() ?? []).map({ n -> n.text() ?? "" })
+                for n in unknown {
+                    publicClasses[n] = yes.contains(n)
+                }
+            }
+        }
+        return names.filter({ n -> publicClasses[n] == true })
     }
 
     // Compiles Java files into the folder [out] with javac, in the helper (see ZynJava.java's compile). Err has
@@ -472,6 +532,8 @@ class JavaClasses(let classpath: List<String>) {
             h.wait()
             helper = null
         }
+        // Asked again, it starts again
+        started = false
     }
 
     fn ask(request: String): Json? {
@@ -496,6 +558,8 @@ class JavaClasses(let classpath: List<String>) {
     fn stopped(): Json? {
         problem = "The Java helper stopped working"
         helper = null
+        // Editors keep the helper: the next question starts it again
+        started = false
         return null
     }
 
@@ -505,7 +569,10 @@ class JavaClasses(let classpath: List<String>) {
         }
         started = true
         match startHelper(classpath) {
-            Ok(p) -> helper = p
+            Ok(p) -> {
+                helper = p
+                problem = null
+            }
             Err(message) -> problem = message
         }
         return helper

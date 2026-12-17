@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds Zyn's compiler from zyn-compiler.c, the C it made of its own source, with nothing but Zig: no Java, no Kotlin.
+# Builds zyn, Zyn's compiler, from zyn.c: the C it made of its own source. It takes nothing but Zig.
 # Then it checks the new compiler: it must turn its own source into that very same C.
 #
-#     compiler/bootstrap/build.sh            builds compiler/build/zyn-compiler
-#     compiler/bootstrap/build.sh --update   also writes zyn-compiler.c again from the source, if it changed
+#     compiler/bootstrap/build.sh            builds compiler/build/zyn (zyn.exe on Windows, in Git Bash)
+#     compiler/bootstrap/build.sh --update   also writes zyn.c again from the source, if it changed
 #
 # Zig is found as $ZYN_ZIG, `zig` on the PATH, the one Zyn downloaded (~/.zyn/zig) or `python3 -m ziglang`.
 set -eu
@@ -13,6 +13,10 @@ compiler=$(dirname "$here")
 runtime="$compiler/../runtime"
 out="$compiler/build"
 zyn_home=${ZYN_HOME:-$HOME/.zyn}
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) zyn="$out/zyn.exe" ;;
+    *) zyn="$out/zyn" ;;
+esac
 
 if [ -n "${ZYN_ZIG:-}" ]; then
     set -- "$@" -- "$ZYN_ZIG"
@@ -43,28 +47,28 @@ mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$runtime"/zyn.h "$runtime"/zyn_std.h "$runtime"/*.c "$work"/
-cp "$here/zyn-compiler.c" "$work/program.c"
+cp "$here/zyn.c" "$work/program.c"
 
-echo "Building the compiler from zyn-compiler.c ..."
-(cd "$work" && "$@" cc -O2 -std=gnu11 -w -o "$out/zyn-compiler" \
+echo "Building zyn from zyn.c ..."
+(cd "$work" && "$@" cc -O2 -std=gnu11 -w -o "$zyn" \
     program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c -lm)
 
 # compiler/src/check/builtins.zyn and gen/runtime.zyn hold lib/ and runtime/: they must be up to date
 if $update; then
-    (cd "$compiler/src" && "$out/zyn-compiler" run embed.zyn)
+    (cd "$compiler/src" && "$zyn" run embed.zyn)
 else
-    (cd "$compiler/src" && "$out/zyn-compiler" run embed.zyn --check)
+    (cd "$compiler/src" && "$zyn" run embed.zyn --check)
 fi
 
 echo "Checking that it compiles itself to the same C ..."
-(cd "$compiler/src" && "$out/zyn-compiler" c main.zyn > "$work/again.c")
-if cmp -s "$here/zyn-compiler.c" "$work/again.c"; then
-    echo "Done: $out/zyn-compiler"
+(cd "$compiler/src" && "$zyn" c main.zyn > "$work/again.c")
+if cmp -s "$here/zyn.c" "$work/again.c"; then
+    echo "Done: $zyn"
 elif $update; then
-    cp "$work/again.c" "$here/zyn-compiler.c"
-    echo "The source has changed since zyn-compiler.c was made: it's written again. Run this once more to build from it."
+    cp "$work/again.c" "$here/zyn.c"
+    echo "The source has changed since zyn.c was made: it's written again. Run this once more to build from it."
 else
-    echo "The compiler's source has changed since zyn-compiler.c was made, so this compiler is the older one." >&2
-    echo "Run with --update to write zyn-compiler.c again from the source." >&2
+    echo "The compiler's source has changed since zyn.c was made, so this compiler is the older one." >&2
+    echo "Run with --update to write zyn.c again from the source." >&2
     exit 1
 fi

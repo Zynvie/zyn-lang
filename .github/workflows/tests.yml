@@ -1,5 +1,8 @@
-# Runs all the tests on every push and pull request. Zig (from pip) builds the native programs, including the
-# Zyn-written compiler in compiler/, which SelfHostTest compares with the Kotlin one and bootstraps.
+# Runs all the tests on every push and pull request. Zyn is built from compiler/bootstrap/zyn.c, the C its compiler
+# made of its own source, with nothing but Zig (from pip); the build checks that it compiles its source to that same
+# C. Then it runs the programs and commands in tests/ (see tests/run.zyn), built natively in one job and compiled for
+# the JVM in the other.
+# (Linux only: Zig 0.13 can't link programs on the macOS 15+ that GitHub's Mac runners have.)
 name: Tests
 
 on:
@@ -16,7 +19,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # The programs that use Java classes run on the JVM, in both jobs
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig
+        run: pip install ziglang==0.13.0
+
+      - name: Build Zyn from its C
+        run: compiler/bootstrap/build.sh
+
+      - name: Run the programs in tests/, interpreted and built natively
+        run: compiler/build/zyn run tests/run.zyn --native
+
+  jvm:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -33,36 +60,8 @@ jobs:
       - name: Install Zig
         run: pip install ziglang==0.13.0
 
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: Run the tests
-        run: ./gradlew test
-
-      - name: Keep the test report
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-report
-          path: build/reports/tests/test
-          retention-days: 1
-
-  # Builds the compiler from compiler/bootstrap/zyn-compiler.c with only Zig (no Java), checks that it
-  # compiles its own source to that same C, then runs the programs in tests/ with it (interpreted and native)
-  # (Linux only: Zig 0.13 can't link programs on the macOS 15+ that GitHub's Mac runners have.)
-  bootstrap:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-
-      - name: Install Zig
-        run: pip install ziglang==0.13.0
-
-      - name: Build the compiler from its C
+      - name: Build Zyn from its C
         run: compiler/bootstrap/build.sh
 
-      - name: Run the programs in tests/
-        run: compiler/build/zyn-compiler run tests/run.zyn --native
+      - name: Run the programs in tests/, interpreted and compiled for the JVM
+        run: compiler/build/zyn run tests/run.zyn --jvm

@@ -4,25 +4,30 @@ This page installs Zyn, runs a first program and shows the three ways of running
 
 ## Install Zyn
 
-Zyn needs **Java 17 or newer** (any JDK, 25 included). Get the code and build the `zyn` command:
+Zyn is written in Zyn. Its repository has the C its compiler makes of itself, so building the `zyn` command takes
+only [Zig](https://ziglang.org)'s C compiler, which `pip install ziglang` installs (or download it from Zig's site):
 
 ```bash
 git clone https://github.com/Zynvie/zyn-lang.git
 cd zyn-lang
-./gradlew installDist
+pip install ziglang
+compiler/bootstrap/build.sh
 ```
 
-This puts the `zyn` command in `build/install/zyn/bin`. Add that folder to your `PATH` so you can type `zyn` anywhere:
+This makes the `zyn` command in `compiler/build`. Add that folder to your `PATH` so you can type `zyn` anywhere:
 
 ```bash
-export PATH="$PWD/build/install/zyn/bin:$PATH"   # in ~/.bashrc or ~/.zshrc to keep it
+export PATH="$PWD/compiler/build:$PATH"   # in ~/.bashrc or ~/.zshrc to keep it
 zyn --version
 ```
 
-On Windows, use `gradlew.bat installDist` and add `build\install\zyn\bin` to your `Path`; it holds a `zyn.bat`.
+On Windows, run `compiler/bootstrap/build.sh` in Git Bash, and add `compiler\build` to your `Path`; it holds a `zyn.exe`.
+
+Running programs and building native executables needs nothing more. Programs that use Java classes, and
+`zyn build` (which makes jars), need a **JDK 17 or newer** (any JDK, 25 included).
 
 > [!TIP]
-> After pulling a newer version of Zyn, run `./gradlew installDist` again to update the `zyn` command.
+> After pulling a newer version of Zyn, run `compiler/bootstrap/build.sh` again to update the `zyn` command.
 
 ## Your first program
 

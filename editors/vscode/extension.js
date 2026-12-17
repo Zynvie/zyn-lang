@@ -45,7 +45,7 @@ function activate(context) {
   const serverOptions = {
     command,
     args: ['lsp'],
-    // zyn is a .bat script on Windows, which needs a shell to run
+    // On Windows, through a shell, so a zyn.cmd or zyn.bat that starts it works too
     options: { shell: process.platform === 'win32' },
   };
   const clientOptions = {
@@ -79,7 +79,7 @@ function activate(context) {
   client.start().catch((err) => {
     vscode.window.showWarningMessage(
       `Zyn: couldn't start the language server with "${command} lsp". ` +
-        'Set "zyn.path" in the settings to the zyn command (for example build/install/zyn/bin/zyn). ' +
+        'Set "zyn.path" in the settings to the zyn command (for example /path/to/zyn-lang/compiler/build/zyn). ' +
         err.message,
     );
   });

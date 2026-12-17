@@ -18,7 +18,7 @@ It gives `.zyn` files:
 
 ### Installing it
 
-1. Build Zyn (`./gradlew installDist` in the Zyn folder).
+1. Build Zyn (`compiler/bootstrap/build.sh` in the Zyn folder, which makes `compiler/build/zyn`).
 2. Build the plugin:
 
    ```bash
@@ -26,10 +26,10 @@ It gives `.zyn` files:
    ```
 
    This downloads IntelliJ to compile against the first time (about 1 GB), and makes
-   `build/distributions/zyn-intellij-0.1.0.zip`.
+   `build/distributions/zyn-intellij-0.2.0.zip`.
 3. In IntelliJ: *Settings → Plugins → ⚙ → Install Plugin from Disk…*, choose that zip, and restart.
 4. If `zyn` isn't on your PATH: *Settings → Languages & Frameworks → Zyn*, and set the **Zyn command** to it,
-   for example `/path/to/zyn-lang/build/install/zyn/bin/zyn` (on Windows, `zyn.bat`). Programs that import
+   for example `/path/to/zyn-lang/compiler/build/zyn` (on Windows, `zyn.exe`). Programs that import
    Java classes from jars also need the **Java classpath** there, like zyn's `--classpath`.
 
 If you set up the LSP4IJ way below before, remove the Zyn language server from LSP4IJ, and the TextMate bundle.
@@ -43,7 +43,7 @@ This works in every IntelliJ edition, including the free Community one.
    search for `LSP4IJ`.
 3. **Add the language server**: *Settings → Languages & Frameworks → Language Servers → +*, click
    **Import template…** and choose the `editors/intellij/lsp4ij-template` folder. If `zyn` isn't on your PATH,
-   change the **Command** to its full path, for example `/path/to/zyn-lang/build/install/zyn/bin/zyn lsp`.
+   change the **Command** to its full path, for example `/path/to/zyn-lang/compiler/build/zyn lsp`.
 
 Programs that import Java classes from jars: in the language server's *Configuration* tab, set the
 **Initialization Options** to `{ "classpath": "libs/*" }`.

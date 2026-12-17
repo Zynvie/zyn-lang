@@ -309,7 +309,7 @@ public final class Zyn {
         return value;
     }
 
-    // ---- Java arrays, which programs compiled by zyn-compiler use as they are: Array<T>, ByteArray, ... ----
+    // ---- Java arrays, which compiled programs use as they are: Array<T>, ByteArray, ... ----
 
     /** A Java value as a Zyn value, like fromJava, but arrays stay arrays. */
     public static Object javaValue(Object value) {
@@ -383,7 +383,7 @@ public final class Zyn {
         return sam(iface, fn, false);
     }
 
-    /** The same, where [keepArrays] says arrays Java passes stay arrays (for zyn-compiler's programs). */
+    /** The same, where [keepArrays] says arrays Java passes stay arrays (for compiled programs). */
     public static Object sam(Class<?> iface, Fn fn, boolean keepArrays) {
         return java.lang.reflect.Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface}, (proxy, method, args) -> {
             if (method.getDeclaringClass() == Object.class) {
@@ -507,7 +507,7 @@ public final class Zyn {
         return failed == 0 ? 0 : 1;
     }
 
-    /** Runs a compiled program's tests: java zyn.runtime.Zyn --test HelloZyn hello.zyn (zyn-compiler's JVM tests). */
+    /** Runs a compiled program's tests: java zyn.runtime.Zyn --test HelloZyn hello.zyn (zyn test --jvm). */
     public static void main(String[] commandLine) throws InterruptedException {
         if (commandLine.length != 3 || !commandLine[0].equals("--test")) {
             System.err.println("Usage: java zyn.runtime.Zyn --test CLASS FILE");

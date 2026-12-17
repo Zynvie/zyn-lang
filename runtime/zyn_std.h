@@ -1,4 +1,4 @@
-/* The standard library's prototypes. They must match what NativeCompiler.kt generates (a test checks). */
+/* The standard library's prototypes. They must match what the C generator (compiler/src/gen/native.zyn) calls. */
 #ifndef ZYN_STD_H
 #define ZYN_STD_H
 

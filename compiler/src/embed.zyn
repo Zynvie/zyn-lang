@@ -3,9 +3,9 @@
 //     check/builtins.zyn   the built-ins' signatures, the prelude, their docs and Zyn's version (from lib/)
 //     gen/runtime.zyn      the C runtime that native programs are built with (from runtime/)
 //     check/javahelper.zyn the Java helper that tells the compiler about Java classes (from compiler/java/)
-//     gen/jvmruntime.zyn   the Java runtime that JVM programs are compiled against (from src/main/java/zyn/runtime/)
+//     gen/jvmruntime.zyn   the Java runtime that JVM programs are compiled against (from runtime/jvm/zyn/runtime/)
 //
-// Run it in compiler/src: `zyn-compiler run embed.zyn` writes the files that changed, and `--check` only says
+// Run it in compiler/src: `zyn run embed.zyn` writes the files that changed, and `--check` only says
 // which did (with exit code 1). compiler/bootstrap/build.sh runs it.
 
 import json.{Json, parseJson, get, text, items}
@@ -36,7 +36,7 @@ fn main(args: List<String>) {
         if now != file.text {
             outdated += 1
             if check {
-                eprintln("compiler/src/{file.path} is out of date: run `zyn-compiler run embed.zyn` in compiler/src")
+                eprintln("compiler/src/{file.path} is out of date: run `zyn run embed.zyn` in compiler/src")
             } else {
                 writeFile(file.path, file.text).unwrap()
                 println("Wrote compiler/src/{file.path}")
@@ -102,10 +102,10 @@ fn runtimeSources(): String {
 // gen/jvmruntime.zyn
 fn jvmRuntimeSources(): String {
     let files = JVM_RUNTIME_NAMES.map({ name ->
-        let text = readFile("{ROOT}/src/main/java/zyn/runtime/{name}").unwrap()
+        let text = readFile("{ROOT}/runtime/jvm/zyn/runtime/{name}").unwrap()
         "    JvmRuntimeFile(\"{name}\", " + zynText(text, "    ") + ")"
     })
-    return "// Zyn's Java runtime (the package zyn.runtime), from src/main/java/zyn/runtime/: JVM programs are compiled\n" +
+    return "// Zyn's Java runtime (the package zyn.runtime), from runtime/jvm/zyn/runtime/: JVM programs are compiled\n" +
         "// against it. compiler/src/embed.zyn writes this file: change those files instead.\n\n" +
         "data JvmRuntimeFile(name: String, text: String)\n\n" +
         "let JVM_RUNTIME_FILES = [\n" + files.joinToString(",\n") + "\n]\n"

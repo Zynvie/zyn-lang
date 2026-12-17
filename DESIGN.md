@@ -169,7 +169,8 @@
 
 ## 5. Implementation plan (decided)
 
-- **Host language:** Kotlin (JVM), built with Gradle. *(decided)*
+- **Host language:** Kotlin (JVM), built with Gradle, at first. Zyn itself since it could compile itself (see
+  "Compiling itself"); the Kotlin compiler is gone. *(decided)*
 - **Pipeline:** source → Lexer (tokens) → Parser (AST) → Resolver → Type checker → Interpreter
 - **CLI:** `zyn run file.zyn`, `zyn test file.zyn`, `zyn repl`
 
@@ -216,14 +217,15 @@ Speed (`fib(27)` plus a 3-million-step loop): interpreter 1.37 s, JVM 0.08 s, na
 ```
 .zyn → Lexer → Parser → Type checker ──→ Interpreter      (zyn run, zyn repl: quick, no build step)
                               │
-                              └──→ Compiler → .class files → .jar   (zyn build: fast, uses Java libraries)
+                              └──→ Compiler → Java source → javac → .jar   (zyn build: fast, uses Java libraries)
                                      │
                                      └── uses the Zyn runtime (zyn.runtime: printing, errors, the standard library)
 ```
 
 - The type checker records the type of every expression, which the compiler needs.
-- The compiler writes JVM bytecode with **ASM**, the standard library for this (Kotlin's compiler uses it too).
-- The runtime is written in plain Java, so compiled programs don't need Kotlin's libraries.
+- The compiler writes Java source, which the JDK's javac compiles (in the Java helper, `compiler/java/ZynJava.java`).
+  The first compiler, in Kotlin, wrote bytecode with ASM; Zyn has no bytecode library, and javac checks what it gets.
+- The runtime is written in plain Java (`runtime/jvm/`), so compiled programs need nothing else.
 - The interpreter stays: it powers `zyn repl` and quick runs, and it's the reference the compiler is tested
   against: programs must print the same thing on both.
 
@@ -269,11 +271,11 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   Setters too: `date.time = 0` calls `setTime(0)`. A call with parentheses always means a method, so `ex.shutdown()`
   isn't the value of `isShutdown()`.
 - The JDK's results that are `null` for "nothing" (`Map.get`, `Queue.poll`, `readLine()`, `System.getenv`, ...) are
-  nullable, from a list in JavaInterop.kt, since the JDK doesn't annotate them.
+  nullable, from a list in the Java helper (compiler/java/ZynJava.java), since the JDK doesn't annotate them.
 - Java enums' constants are patterns (`DayOfWeek.MONDAY ->`), and a `match` on one must name every constant or have `_`.
   Inside a class extending a Java class, `server` means `getServer()`.
 - Nullability: results annotated `@Nullable` (any annotation with that name, also ones only kept in the class file,
-  like JetBrains' annotations that Paper uses; those are read with ASM) are nullable. Other object results
+  like JetBrains' annotations that Paper uses; those are read from the class files) are nullable. Other object results
   are treated as not null and checked when they arrive, except where null is allowed anyway (`let x: T? = map.get(k)`,
   or a result that isn't used). Parameters of object types accept null unless annotated `@NotNull`.
 - Lambdas and function values can be passed where Java wants an interface with one abstract method
@@ -314,8 +316,9 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   tests) and `zyn build` (`build/<name>-<version>.jar`) take no file; a file given inside a project uses its
   libraries (`zyn build src/tool.zyn` → `build/tool.jar`). Outside projects, single files work as before.
   Imports start from the main file's folder (`src/`). `zyn init` makes a project, `zyn deps` shows the tree.
-- Maven dependencies are resolved with **Apache Maven Resolver** (what Maven uses): transitive dependencies,
-  parent POMs, managed versions, BOMs, nearest-wins conflicts, scopes and snapshots work as in Maven. Kinds map to
+- Maven dependencies are resolved with Maven's rules, by Zyn's own resolver (`compiler/src/maven.zyn`; the first
+  compiler used Apache Maven Resolver): transitive dependencies, parent POMs, managed versions, BOMs, nearest-wins
+  conflicts, scopes and snapshots work as in Maven. Kinds map to
   Maven scopes: implementation → compile, compileOnly → provided, testImplementation → test. Compiling uses
   compile + provided, running compile + runtime, tests everything; the jar bundles what running uses.
 - Only build.zyn's repositories are used: repositories declared in POMs (and Central from Maven's super POM) are
@@ -327,8 +330,8 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   merged, signatures and module-info dropped, the first copy of a duplicate wins (with a warning for classes).
   No relocation (shading) yet.
 - The language server finds each file's project and uses its libraries; build.zyn is checked as a build file,
-  with completion per block. Dependencies resolve in the background when zyn.lock isn't up to date, and again
-  when build.zyn is saved.
+  with completion per block. Dependencies are resolved when the project's first file is checked (at once while
+  zyn.lock is up to date), and again when build.zyn is saved.
 
 ## The native compiler
 
@@ -378,30 +381,24 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 
 ### Compiling itself
 
-`compiler/` is the same compiler written in Zyn (lexer, parser, type checker, C generator), and `zyn build
---native` uses it (`SelfHosted.kt`). Its source is packaged in Zyn's jar; the first native build builds it with the
-Kotlin code generator and Zig into `~/.zyn/compiler/<hash of its source>/`, then runs `zyn-compiler c FILE` in the
-program's folder and gives the C to Zig. If it can't be built, or a program's imports live elsewhere than its
-folder, the Kotlin generator is used; `ZYN_NATIVE_CODEGEN=kotlin` always uses it.
+`compiler/` is Zyn written in Zyn: lexer, parser, type checker, interpreter, C and JVM generators, the language
+server, the formatter, projects and Maven. It was written step by step beside the first compiler (in Kotlin), and
+each step had to give the same tokens, syntax trees, type errors and warnings, and byte-for-byte the same C, for
+every Zyn file in the repository, every docs example and every program in the tests. The Kotlin compiler built it
+(stage 1); the C it then made of itself (stage 2) had to be what the Kotlin compiler made, and the compiler built
+from that C had to make the same C again (stage 3). Then the Kotlin compiler was removed.
 
-`SelfHostTest` builds it and requires the same tokens, syntax trees, type errors and warnings, and byte-for-byte
-the same C as the Kotlin compiler for every Zyn file in the repository, every docs example and every program in the
-tests. It also bootstraps it: the C it makes for itself (stage 2) must be what the Kotlin compiler makes, and the
-compiler built from that C must make the same C again (stage 3).
-
-`compiler/bootstrap/zyn-compiler.c` is that C, committed, so the compiler can be built with only Zig
-(`compiler/bootstrap/build.sh`, which also checks stage 3); `SelfHostTest` keeps it up to date. With the C runtime
-inside it (`gen/runtime.zyn`), it also builds, runs, tests and formats programs and projects itself
-(`zyn-compiler build|run|test|fmt`, reading build.zyn with `project.zyn`, a port of `Project.kt`), the first part of a
-`zyn` that needs no Java. Its errors that stop the work (syntax errors, mistakes in build.zyn) are panics that
-`report.catchingErrors` catches with `runCatching`, so a command can go on with its other files.
+`compiler/bootstrap/zyn.c` is that C, committed, so `zyn` is built with only Zig (`compiler/bootstrap/build.sh`,
+which also checks stage 3; `--update` writes it again after the source changes). With the C runtime, the Java
+runtime and the Java helper inside it (`gen/runtime.zyn`, `gen/jvmruntime.zyn`, `check/javahelper.zyn`), it needs
+no files of its own when it runs. Its errors that stop the work (syntax errors, mistakes in build.zyn) are panics
+that `report.catchingErrors` catches with `runCatching`, so a command can go on with its other files.
 
 ### Testing the compilers
 
-Every test that runs a program (in `src/test/kotlin`) runs it with the interpreter, the JVM compiler and
-the native compiler, and checks they print the same and end with the same exit code (`Backends.kt`).
-Error messages aren't compared, since compiled programs know an error's line but not its column; the
-CLI shows that line of code under the error.
+Every program in `tests/` runs with the interpreter, and with `--native` and `--jvm` also built natively and
+compiled for the JVM (`tests/run.zyn`); all must print what its `.expected` file says and end with its exit code.
+Compiled programs' error messages aren't compared: they know an error's line, not its column.
 
 Known gap: two files declaring types with the same name (other than a program's own `Result`, which hides
 the prelude's) can't be compiled yet, since types are told apart by name. The compilers say so.
