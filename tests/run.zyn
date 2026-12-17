@@ -187,12 +187,14 @@ fn runCase(c: Case, dir: String, compiler: String, command: List<String>): Ran {
     }
     let messages = readFile("tests/{c.path}.messages")
     let place = absolute(dir)
+    // In a file: URI, a Windows path like D:/dir gets a slash before it: file:///D:/dir
+    let uriPlace = if place.startsWith("/") { place } else { "/" + place }
     let isLsp = messages.isOk()
     if isLsp {
         let framed = StringBuilder()
         for line in messages.unwrap().lines() {
             if line != "" {
-                let message = line.replace("$DIR", place)
+                let message = line.replace("file://$DIR", "file://" + uriPlace).replace("$DIR", place)
                 framed.append("Content-Length: {utf8Size(message)}\r\n\r\n{message}")
             }
         }
@@ -217,7 +219,8 @@ fn runCase(c: Case, dir: String, compiler: String, command: List<String>): Ran {
             if c.kind == FILE || c.kind == FOLDER {
                 Ran(r.exitCode, r.output, r.errorOutput)
             } else {
-                Ran(r.exitCode, (if isLsp { unframe(r.output) } else { r.output }).replace(place, "$DIR"), r.errorOutput.replace(place, "$DIR"))
+                let output = if isLsp { unframe(r.output).replace("file://" + uriPlace, "file://$DIR") } else { r.output }
+                Ran(r.exitCode, output.replace(place, "$DIR"), r.errorOutput.replace(place, "$DIR"))
             }
         }
         Err(message) -> Ran(-1, "", message)
@@ -454,7 +457,9 @@ fn nameOf(path: String): String {
 
 fn absolute(path: String): String {
     let pwd = env("PWD") ?? "."
-    return if path.startsWith("/") { path } else { "{pwd}/{path}" }
+    // C:/dir on Windows is absolute too
+    let fromRoot = path.startsWith("/") || (path.length > 1 && path[1] == ':')
+    return if fromRoot { path } else { "{pwd}/{path}" }
 }
 
 // [text] quoted for sh

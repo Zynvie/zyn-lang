@@ -260,7 +260,9 @@ fn collapseSpaces(text: String): String {
 
 fn absolute(path: String): String {
     let pwd = env("PWD") ?? "."
-    return if path.startsWith("/") { path } else { "{pwd}/{path}" }
+    // C:/dir on Windows is absolute too
+    let fromRoot = path.startsWith("/") || (path.length > 1 && path[1] == ':')
+    return if fromRoot { path } else { "{pwd}/{path}" }
 }
 
 fn main(args: List<String>) {

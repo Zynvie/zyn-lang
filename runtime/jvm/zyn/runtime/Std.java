@@ -741,7 +741,7 @@ public final class Std {
         String name = cmd.get(0);
         Process process;
         try {
-            process = new ProcessBuilder(cmd).redirectInput(ProcessBuilder.Redirect.from(new java.io.File(System.getProperty("os.name").startsWith("Windows") ? "NUL" : "/dev/null"))).start();
+            process = new ProcessBuilder(forWindows(cmd)).redirectInput(ProcessBuilder.Redirect.from(new java.io.File(WINDOWS ? "NUL" : "/dev/null"))).start();
         } catch (java.io.IOException e) {
             return okOr("err", cantStart(name, e));
         }
@@ -759,6 +759,40 @@ public final class Std {
             process.destroy();
             return okOr("err", "Can't run '" + name + "': " + reason(e));
         }
+    }
+
+    private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
+
+    /**
+     * The command with its arguments quoted as Windows programs split their command line. Java's ProcessBuilder only
+     * puts quotes around an argument with a space, so one with a quote in it comes apart; an argument that already
+     * has quotes around it is passed as it is. Elsewhere, the command as it is.
+     */
+    private static List<String> forWindows(List<String> cmd) {
+        if (!WINDOWS) return cmd;
+        List<String> out = new ArrayList<>();
+        out.add(cmd.get(0));
+        for (String arg : cmd.subList(1, cmd.size())) {
+            if (!arg.isEmpty() && arg.chars().noneMatch(c -> c == ' ' || c == '\t' || c == '"')) {
+                out.add(arg);
+                continue;
+            }
+            StringBuilder sb = new StringBuilder("\"");
+            int slashes = 0;
+            for (char c : arg.toCharArray()) {
+                if (c == '\\') {
+                    slashes++;
+                    continue;
+                }
+                // Backslashes before a quote are doubled, and the quote escaped
+                sb.append("\\".repeat(c == '"' ? slashes * 2 + 1 : slashes));
+                slashes = 0;
+                sb.append(c);
+            }
+            sb.append("\\".repeat(slashes * 2)).append('"');
+            out.add(sb.toString());
+        }
+        return out;
     }
 
     /** Why a program couldn't be started, from the JDK's exception. */
@@ -780,7 +814,7 @@ public final class Std {
         STDERR.flush();
         Process process;
         try {
-            process = new ProcessBuilder(cmd).inheritIO().start();
+            process = new ProcessBuilder(forWindows(cmd)).inheritIO().start();
         } catch (java.io.IOException e) {
             return okOr("err", cantStart(name, e));
         }
@@ -828,7 +862,7 @@ public final class Std {
         STDERR.flush();
         Process process;
         try {
-            process = new ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            process = new ProcessBuilder(forWindows(cmd)).redirectError(ProcessBuilder.Redirect.INHERIT).start();
         } catch (java.io.IOException e) {
             return okOr("err", cantStart(name, e));
         }

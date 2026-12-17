@@ -38,7 +38,9 @@ dep() {
     echo "$x</dependency>"
 }
 # The libraries in a jar list, by their marker files
-markers() { for j in "$@"; do unzip -l "$j" | grep -o 'markers/[^ ]*' | sed 's/markers\///; s/\.txt$//'; done | sort | tr '\n' ' '; echo; }
+# A jar's files, with the JDK's jar (Windows' Git Bash has no unzip)
+files() { jar tf "$1" | tr -d '\r'; }
+markers() { for j in "$@"; do files "$j" | grep -o 'markers/[^ ]*' | sed 's/markers\///; s/\.txt$//'; done | sort | tr '\n' ' '; echo; }
 
 publish org.demo:b:1.0
 publish org.demo:b:2.0
@@ -89,8 +91,8 @@ grep -v '^inputs\|^#' zyn.lock | cut -d' ' -f1,2,5
 echo "== build: the implementation libraries go into the jar"
 $ZYN build 2>&1 | quiet
 markers build/app-0.1.0.jar
-unzip -p build/app-0.1.0.jar META-INF/services/demo.Plugin
-unzip -l build/app-0.1.0.jar | grep -c 'LIB.SF'
+(mkdir -p unpacked && cd unpacked && jar xf ../build/app-0.1.0.jar META-INF/services/demo.Plugin && tr -d '\r' < META-INF/services/demo.Plugin)
+files build/app-0.1.0.jar | grep -c 'LIB.SF'
 java -jar build/app-0.1.0.jar 2>&1 | quiet
 
 echo "== the lock keeps the versions, and works without the repository"
