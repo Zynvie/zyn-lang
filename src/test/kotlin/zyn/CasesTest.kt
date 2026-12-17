@@ -8,6 +8,10 @@ import kotlin.test.fail
  * The programs in tests/ (see tests/run.zyn, which runs them with the Zyn-written compiler): zyn's interpreter
  * must end as their .expected files say, and programs compiled to JVM bytecode with the same exit code and output.
  */
+
+/** Code that uses what only zyn-compiler knows (catching<E> { }), which this compiler is too old to run or compare. */
+internal fun onlyZynCompilerKnows(source: String) = Regex("""(?m)^[^/"\n]*\bcatching<""").containsMatchIn(source)
+
 class CasesTest {
     private val root = File(System.getProperty("user.dir"))
     private val work = File(root, "build/cases").also { it.deleteRecursively(); it.mkdirs() }
@@ -21,6 +25,7 @@ class CasesTest {
     private fun cases(): List<Case> = File(root, "tests").listFiles()!!.filter { it.isDirectory }.sortedBy { it.name }.flatMap { group ->
         group.listFiles()!!.sortedBy { it.name }.mapNotNull { f ->
             when {
+                f.name.endsWith(".zyn") && onlyZynCompilerKnows(f.readText()) -> null
                 f.name.endsWith(".zyn") -> Case("${group.name}/${f.name.removeSuffix(".zyn")}", false)
                 f.isDirectory && !File("${f.path}.command").exists() && !File("${f.path}.sh").exists() && (File("${f.path}.expected").exists() || File("${f.path}.test.expected").exists()) -> Case("${group.name}/${f.name}", true)
                 else -> null

@@ -3,10 +3,9 @@
 // link between pages is checked; if anything is wrong, nothing is written and the problems are listed. Run it in
 // the repository's folder, with the compiler that compiler/bootstrap/build.sh builds:
 //
-//     compiler/build/zyn-compiler run compiler/src/docsite.zyn [DOCS] [OUT] [--compiler PATH] [--jvm PATH]
+//     compiler/build/zyn-compiler run compiler/src/docsite.zyn [DOCS] [OUT] [--compiler PATH]
 //
-// Examples run with --compiler (compiler/build/zyn-compiler by default). The ones that use Java classes run with
-// --jvm, a `zyn` that runs programs on the JVM.
+// Examples run with --compiler (compiler/build/zyn-compiler by default); the ones that use Java classes need a JDK.
 
 import json.{Json, write}
 import docsite.highlight.{escapeHtml, isSpace}
@@ -25,13 +24,13 @@ class Page(let slug: String, let section: String, let source: String, let label:
     fn name(): String = label ?? markdown.title
 }
 
-class Site(let docs: String, let work: String, let compiler: String, let jvm: String?) {
+class Site(let docs: String, let work: String, let compiler: String) {
     let problems = mutableListOf<String>()
     let lib = "{docs}/../lib"
     let version = readFile("{docs}/../lib/version.txt").unwrap().trim()
 
     fn markdown(slug: String, reference: ReferenceData?): Markdown =
-        Markdown(slug, ExampleRunner("docs/{slug}.md", "{work}/{slug}", compiler, jvm), reference)
+        Markdown(slug, ExampleRunner("docs/{slug}.md", "{work}/{slug}", compiler), reference)
 
     // docs/toc.txt: section titles, each followed by its pages (indented)
     fn pages(): List<Page> {
@@ -267,14 +266,10 @@ fn absolute(path: String): String {
 fn main(args: List<String>) {
     let plain = mutableListOf<String>()
     var compiler = "compiler/build/zyn-compiler"
-    var jvm: String? = null
     var i = 0
     while i < args.size {
         if args[i] == "--compiler" && i + 1 < args.size {
             compiler = args[i + 1]
-            i += 2
-        } else if args[i] == "--jvm" && i + 1 < args.size {
-            jvm = absolute(args[i + 1])
             i += 2
         } else {
             plain.add(args[i])
@@ -283,7 +278,7 @@ fn main(args: List<String>) {
     }
     let docs = if plain.size > 0 { plain[0] } else { "docs" }
     let out = if plain.size > 1 { plain[1] } else { "build/docs" }
-    let site = Site(docs, out + "-examples", absolute(compiler), jvm)
+    let site = Site(docs, out + "-examples", absolute(compiler))
     let pages = site.build(out)
     if site.problems.isNotEmpty() {
         let n = site.problems.size

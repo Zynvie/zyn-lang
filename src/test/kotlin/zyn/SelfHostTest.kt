@@ -50,7 +50,7 @@ class SelfHostTest {
                 Regex("```zyn[^\\n]*\\n(.*?)```", RegexOption.DOT_MATCHES_ALL).findAll(md.readText())
                     .mapIndexed { i, m -> "docs/${md.nameWithoutExtension}-${i + 1}.zyn" to m.groupValues[1] }.toList()
             }
-            files + docs
+            (files + docs).filterNot { onlyZynCompilerKnows(it.second) }
         }
 
         /**

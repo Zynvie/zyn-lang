@@ -1170,7 +1170,9 @@ class Interpreter(let loader: ModuleLoader) {
         FunctionType(_, _, _) -> isCallable(value)
         NamedType(name, _, nullable, _) -> {
             if value == null {
-                nullable
+                // A type parameter can stand for a nullable type: Ok(null) is fine for a Result<String?, E>
+                nullable || !(name == "Any" || name == "List" || name == "MutableList" || name == "Map" || name == "MutableMap" ||
+                    userTypes.containsKey(name) || KNOWN_TYPES.contains(name))
             } else if name == "Any" {
                 true
             } else if name == "List" || name == "MutableList" {

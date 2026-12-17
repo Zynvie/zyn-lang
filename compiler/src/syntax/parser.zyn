@@ -967,7 +967,13 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 if typeArgs == null {
                     return expr
                 }
-                expr = Call(finishCall(expr, typeArgs))
+                if check(LBRACE) {
+                    // `catching<IOException> \{ ... \}`: type arguments, then only a lambda
+                    let pos = peek().pos
+                    expr = Call(CallNode(expr, listOf(lambda()), pos, listOf(), typeArgs, listOf(), nextId()))
+                } else {
+                    expr = Call(finishCall(expr, typeArgs))
+                }
             } else if check(DOT) || check(QUESTION_DOT) {
                 let dot = advance()
                 let safe = dot.type == QUESTION_DOT
@@ -998,8 +1004,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return expr
     }
 
-    // Type arguments in a call like `mutableListOf<String>()`. If what follows `<` isn't `Types>(`, it's a
-    // comparison like `a < b`: rewind and return null
+    // Type arguments in a call like `mutableListOf<String>()` or `catching<IOException> \{ ... \}`. If what follows
+    // `<` isn't `Types>(` (or `Types> \{` where a lambda can follow), it's a comparison like `a < b`: rewind and
+    // return null
     fn typeArguments(): List<TypeRef>? {
         let start = current
         advance()
@@ -1016,7 +1023,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 break
             }
         }
-        if ok && matches(GT) && check(LPAREN) {
+        if ok && matches(GT) && (check(LPAREN) || (check(LBRACE) && allowTrailingLambda)) {
             return args
         }
         current = start

@@ -126,6 +126,35 @@ fn kind(day: DayOfWeek): String = match day {
 println(kind(LocalDate.of(2026, 3, 14).dayOfWeek))
 ```
 
+## Exceptions
+
+Java methods report problems with exceptions. One that nothing catches stops the program with an error, like a `panic`. `catching<E> { ... }` runs a block and catches the exceptions of class `E` (and its subclasses), giving a [`Result`](errors.md):
+
+```zyn
+jimport java.io.{BufferedReader, FileReader, IOException}
+jimport java.lang.{Integer, NumberFormatException}
+
+fn firstLine(path: String): Result<String, IOException> = catching<IOException> {
+    let reader = BufferedReader(FileReader(path))
+    let line = reader.readLine() ?? ""
+    reader.close()
+    line
+}
+
+writeFile("notes.txt", "Buy milk\nCall Ada\n").unwrap()
+println(firstLine("notes.txt"))
+
+match firstLine("missing.txt") {
+    Ok(line) -> println(line)
+    Err(e) -> println("Couldn't read it: {e.message}")
+}
+
+let n = catching<NumberFormatException> { Integer.parseInt("4x2") }
+println(n.getOrElse(0))
+```
+
+The `Err` holds the exception itself, so its class and its methods are all there (`e.message`, `e.cause`, `e is FileNotFoundException`). Other exceptions aren't caught: they go on as if `catching` weren't there. To catch every error, Zyn's own included, use `runCatching`, which gives the error's message as a `String`.
+
 ## Lambdas for Java interfaces
 
 A lambda can be passed where Java expects an interface with one method (`Runnable`, `Comparator`, `Consumer`, an event listener, ...):

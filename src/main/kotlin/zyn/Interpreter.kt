@@ -811,7 +811,9 @@ class Interpreter(
     private fun matchesType(type: TypeRef, value: Any): Boolean = when (type) {
         is FunctionType -> value is ZynCallable
         is NamedType -> when {
-            value == ZynNull -> type.nullable
+            // A type parameter can stand for a nullable type: Ok(null) is fine for a Result<String?, E>
+            value == ZynNull -> type.nullable || !(type.name == "Any" || type.name == "List" || type.name == "Map" ||
+                type.name in userTypes || type.name in knownTypes)
             type.name == "Any" -> true
             type.name == "List" -> value is ZynList
             type.name == "Map" -> value is ZynMap
