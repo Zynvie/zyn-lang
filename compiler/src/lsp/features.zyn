@@ -221,6 +221,108 @@ fn formattingEdits(text: String, uri: String): Json {
     return jarray([edit])
 }
 
+// The formatted text of [text], with its line ends, or null for code with a syntax error
+fn formatted(text: String, uri: String): String? {
+    let crlf = text.contains("\r\n")
+    let parts = uri.split("/")
+    return match catchingErrors({ format(if crlf { text.replace("\r\n", "\n") } else { text }, parts.last()) }) {
+        Ok(f) -> if crlf { f.replace("\n", "\r\n") } else { f }
+        Err(_) -> null
+    }
+}
+
+// Format selection: the edits that format lines [fromLine] to [toLine] (from 0, both included) and leave the
+// rest as it is. The formatter changes only spacing, so the text and its formatted version have the same other
+// characters, in the same order: the spaces between them in the formatted text replace those in the text. A gap
+// is changed if it ends on one of the lines (the line breaks and indentation before a line belong to it, and
+// spaces at the end of the last line to the line after it)
+fn rangeFormattingEdits(text: String, uri: String, fromLine: Int, toLine: Int): Json {
+    let f = formatted(text, uri)
+    if f == null {
+        return jarray([])
+    }
+    let old = text.toList()
+    let new = (f ?? "").toList()
+    let edits = mutableListOf<Json>()
+    var i = 0
+    var j = 0
+    var line = 0
+    var col = 0
+    while true {
+        let startLine = line
+        let startCol = col
+        let oldGap = StringBuilder()
+        while i < old.size && old[i].isWhitespace() {
+            oldGap.append(old[i])
+            if old[i] == '\n' {
+                line += 1
+                col = 0
+            } else {
+                col += if old[i].code >= 65536 { 2 } else { 1 }
+            }
+            i += 1
+        }
+        let newGap = StringBuilder()
+        while j < new.size && new[j].isWhitespace() {
+            newGap.append(new[j])
+            j += 1
+        }
+        let replacement = newGap.toString()
+        if oldGap.toString() != replacement && line >= fromLine && line <= toLine {
+            edits.add(jobj(["range": range(startLine, startCol, line, col), "newText": jstr(replacement)]))
+        }
+        if i >= old.size || j >= new.size {
+            // Both end together, unless something other than spacing changed (then nothing is safe to change)
+            return if i >= old.size && j >= new.size { jarray(edits) } else { jarray([]) }
+        }
+        if old[i] != new[j] {
+            return jarray([])
+        }
+        col += if old[i].code >= 65536 { 2 } else { 1 }
+        i += 1
+        j += 1
+    }
+    return jarray(edits)
+}
+
+// Formatting as you type: after a `}`, the block it closes; after a line break, the line it ended (not the new
+// line, so the indentation the editor put there for the cursor stays). [line] and [col] are where the cursor is,
+// after the typed character
+fn onTypeFormattingEdits(text: String, uri: String, typed: String, line: Int, col: Int): Json {
+    if typed == "\n" {
+        return if line > 0 { rangeFormattingEdits(text, uri, line - 1, line - 1) } else { jarray([]) }
+    }
+    if typed != "}" {
+        return jarray([])
+    }
+    // The `{` of the `}` before the cursor
+    let tokens = Lexer(text, "", 1, 1, true).tokenize()
+    var close = -1
+    for k in 0..<tokens.size {
+        let t = tokens[k]
+        if t.type == RBRACE && t.pos.line - 1 == line && t.pos.col - 1 < col {
+            close = k
+        }
+    }
+    if close < 0 {
+        return jarray([])
+    }
+    var depth = 0
+    var k = close
+    while k >= 0 {
+        if isClosing(tokens[k]) {
+            depth += 1
+        } else if isOpening(tokens[k]) {
+            depth -= 1
+            if depth == 0 {
+                return rangeFormattingEdits(text, uri, tokens[k].pos.line - 1, line)
+            }
+        }
+        k -= 1
+    }
+    return jarray([])
+}
+
 // ---- Folding and selection ----
 
 fn isOpening(t: Token): Bool = t.type == LBRACE || t.type == LPAREN || t.type == LBRACKET

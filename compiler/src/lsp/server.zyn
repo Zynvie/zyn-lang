@@ -25,7 +25,7 @@ import lsp.nodes.{Node, SourceIndex}
 import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains}
 import lsp.uris.{fileOf, uriOf}
 import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, isUpper}
-import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
+import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
 import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName}
 
 // ---- Messages ----
@@ -182,6 +182,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     var referencesLens = true
     var typeHints = true
     var parameterHints = true
+    // True if the editor can tell of files changed on disk (it says so when starting)
+    var watchFiles = false
     // Jars for Java classes, from the "classpath" setting
     var classpath: List<String> = []
 
@@ -248,13 +250,20 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             "textDocument/didChange" -> {
                 let uri = params.get("textDocument")?.get("uri")?.text() ?? ""
-                let changes = params.get("contentChanges")?.items() ?? []
-                if changes.isNotEmpty() {
-                    let text = changes.last().get("text")?.text()
-                    if text != null {
-                        docs[uri] = text
+                // Each change replaces a range of the text, or with no range, all of it
+                var content = docs[uri] ?? ""
+                for change in params.get("contentChanges")?.items() ?? [] {
+                    let newText = change.get("text")?.text() ?? ""
+                    let r = change.get("range")
+                    if r == null {
+                        content = newText
+                    } else {
+                        let start = offsetAt(content, r.get("start"))
+                        let end = maxOf(offsetAt(content, r.get("end")), start)
+                        content = content.substring(0, start) + newText + content.substring(end)
                     }
                 }
+                docs[uri] = content
                 changed([uri])
                 return null
             }
@@ -278,6 +287,35 @@ class LanguageServer(let output: (Json) -> Unit) {
                     projects.remove(parentOf(absolutePath(file)) ?? "/")
                     changed(docs.keys)
                 }
+                return null
+            }
+            "initialized" -> {
+                // Ask to hear of .zyn files changed outside the editor (by git, or another program)
+                if watchFiles {
+                    let watchers = jarray([jobj(["globPattern": jstr("**/*.zyn")])])
+                    let registration = jobj(["id": jstr("zyn-files"), "method": jstr("workspace/didChangeWatchedFiles"),
+                        "registerOptions": jobj(["watchers": watchers])])
+                    send(jobj(["jsonrpc": jstr("2.0"), "id": jstr("register-zyn-files"), "method": jstr("client/registerCapability"),
+                        "params": jobj(["registrations": jarray([registration])])]))
+                }
+                return null
+            }
+            "workspace/didChangeWatchedFiles" -> {
+                let uris = mutableListOf<String>()
+                var buildChanged = false
+                for change in params.get("changes")?.items() ?? [] {
+                    let u = change.get("uri")?.text() ?? ""
+                    let file = fileOf(u)
+                    if file != null && nameOf(file) == BUILD_FILE {
+                        projects.remove(parentOf(absolutePath(file)) ?? "/")
+                        buildChanged = true
+                    }
+                    // Open documents are what the editor has, not what's on disk
+                    if !docs.containsKey(u) {
+                        uris.add(u)
+                    }
+                }
+                changed(if buildChanged { docs.keys } else { uris })
                 return null
             }
             "workspace/didChangeConfiguration" -> {
@@ -326,6 +364,28 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
                 return formattingEdits(text, uri)
             }
+            "textDocument/rangeFormatting" -> {
+                let uri = uriOfParams(params)
+                let text = docs[uri]
+                let r = params.get("range")
+                if text == null || r == null {
+                    return jarray([])
+                }
+                let from = r?.get("start")?.get("line")?.int() ?? 0
+                let endLine = r?.get("end")?.get("line")?.int() ?? from
+                // A range up to the start of a line doesn't take that line in
+                let to = if endLine > from && r?.get("end")?.get("character")?.int() == 0 { endLine - 1 } else { endLine }
+                return rangeFormattingEdits(text ?? "", uri, from, to)
+            }
+            "textDocument/onTypeFormatting" -> {
+                let uri = uriOfParams(params)
+                let source = docs[uri]
+                if source == null {
+                    return jarray([])
+                }
+                let at = params.get("position")
+                return onTypeFormattingEdits(source ?? "", uri, params.get("ch")?.text() ?? "", at?.get("line")?.int() ?? 0, at?.get("character")?.int() ?? 0)
+            }
             "textDocument/selectionRange" -> {
                 let uri = uriOfParams(params)
                 let text = docs[uri]
@@ -345,6 +405,11 @@ class LanguageServer(let output: (Json) -> Unit) {
             "textDocument/rename" -> return rename(params)
             "textDocument/typeDefinition" -> return typeDefinition(params)
             "textDocument/implementation" -> return implementations(params)
+            "textDocument/prepareTypeHierarchy" -> return prepareTypeHierarchy(params)
+            "typeHierarchy/supertypes" -> return supertypes(params)
+            "typeHierarchy/subtypes" -> return subtypes(params)
+            "textDocument/documentLink" -> return documentLinks(params)
+            "textDocument/linkedEditingRange" -> return linkedEditing(params)
             // A code lens clicked in an editor that sends its command here (IntelliJ): nothing to do
             "workspace/executeCommand" -> return JsonNull
             _ -> panic("Unknown method {method}")
@@ -356,13 +421,14 @@ class LanguageServer(let output: (Json) -> Unit) {
         if rootUri != null {
             root = fileOf(rootUri)
         }
+        watchFiles = params.get("capabilities")?.get("workspace")?.get("didChangeWatchedFiles")?.get("dynamicRegistration")?.bool() == true
         let options = params.get("initializationOptions")
         if options != null {
             configure(options)
             runCommands = options.get("runCommands")?.bool() == true
         }
         let capabilities = jobj([
-            "textDocumentSync": jobj(["openClose": JsonBool(true), "change": jint(1), "save": JsonBool(true), "willSaveWaitUntil": JsonBool(true)]),
+            "textDocumentSync": jobj(["openClose": JsonBool(true), "change": jint(2), "save": JsonBool(true), "willSaveWaitUntil": JsonBool(true)]),
             "hoverProvider": JsonBool(true),
             "definitionProvider": JsonBool(true),
             "completionProvider": jobj(["triggerCharacters": jarray([jstr(".")])]),
@@ -377,12 +443,17 @@ class LanguageServer(let output: (Json) -> Unit) {
             ]),
             "foldingRangeProvider": JsonBool(true),
             "documentFormattingProvider": JsonBool(true),
+            "documentRangeFormattingProvider": JsonBool(true),
+            "documentOnTypeFormattingProvider": jobj(["firstTriggerCharacter": jstr("}"), "moreTriggerCharacter": jarray([jstr("\n")])]),
             "selectionRangeProvider": JsonBool(true),
             "workspaceSymbolProvider": JsonBool(true),
             "callHierarchyProvider": JsonBool(true),
             "renameProvider": jobj(["prepareProvider": JsonBool(true)]),
             "typeDefinitionProvider": JsonBool(true),
             "implementationProvider": JsonBool(true),
+            "typeHierarchyProvider": JsonBool(true),
+            "documentLinkProvider": jobj(["resolveProvider": JsonBool(false)]),
+            "linkedEditingRangeProvider": JsonBool(true),
             "signatureHelpProvider": jobj(["triggerCharacters": jarray([jstr("("), jstr(",")]), "retriggerCharacters": jarray([jstr(",")])]),
             "codeActionProvider": jobj(["codeActionKinds": jarray([jstr("quickfix"), jstr("source.organizeImports"), jstr("source.addMissingImports")])]),
         ])
@@ -1643,21 +1714,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             return jarray([])
         }
         let k = key ?? SymbolKey("", 0, 0, "")
-        projectIndex(uri)
-        let programs = (projectPrograms[projectOf(fileOf(uri))?.project?.dir ?? ""] ?? mutableMapOf<String, List<Stmt>>()).toMutableMap()
-        let own = current(uri)?.program
-        if own != null {
-            programs[uri] = own
-        }
-        let classes = mutableListOf<FoundClass>()
-        for u, program in programs {
-            for s in program {
-                match s {
-                    ClassDecl(d) -> classes.add(FoundClass(u, d))
-                    _ -> {}
-                }
-            }
-        }
+        let classes = projectClasses(uri)
         let target = classes.find({ f -> f.uri == k.uri && f.decl.pos.line == k.line && f.decl.pos.col == k.col })
         let places = mutableListOf<FoundPlace>()
         if target != null {
@@ -1703,6 +1760,170 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             jobj(["uri": jstr(place.uri), "range": range(place.pos.line - 1, col, place.pos.line - 1, col)])
         }))
+    }
+
+    // The classes and interfaces of [uri]'s project (or the files near it), with [uri] as the editor has it
+    fn projectClasses(uri: String): List<FoundClass> {
+        projectIndex(uri)
+        let programs = (projectPrograms[projectOf(fileOf(uri))?.project?.dir ?? ""] ?? mutableMapOf<String, List<Stmt>>()).toMutableMap()
+        let own = current(uri)?.program
+        if own != null {
+            programs[uri] = own
+        }
+        // And the files the open documents import (outside projects, nothing else knows of them)
+        for _, a in analyses {
+            for file, m in a.loader.cache {
+                let u = uriOf(normalize(absolutePath(a.loader.pathOf(file))))
+                if !programs.containsKey(u) {
+                    programs[u] = m.program
+                }
+            }
+        }
+        let classes = mutableListOf<FoundClass>()
+        for u, program in programs {
+            for s in program {
+                match s {
+                    ClassDecl(d) -> classes.add(FoundClass(u, d))
+                    _ -> {}
+                }
+            }
+        }
+        return classes
+    }
+
+    // ---- Type hierarchy ----
+
+    // A class or interface, for the type hierarchy
+    fn typeItem(f: FoundClass): Json {
+        let lines = (textOf(f.uri) ?? "").lines()
+        let line = f.decl.pos.line - 1
+        let text = if line >= 0 && line < lines.size { lines[line] } else { "" }
+        var col = declaredNameAt(text, maxOf(f.decl.pos.col - 1, 0))
+        if col < 0 {
+            col = f.decl.pos.col - 1
+        }
+        let name = range(line, col, line, col + utf16Length(f.decl.name))
+        return jobj([
+            "name": jstr(f.decl.name), "kind": jint(if f.decl.isInterface { 11 } else { 5 }), "uri": jstr(f.uri),
+            "range": name, "selectionRange": name,
+            "data": jobj(["uri": jstr(f.uri), "line": jint(f.decl.pos.line), "col": jint(f.decl.pos.col), "name": jstr(f.decl.name)]),
+        ])
+    }
+
+    // The class or interface at the cursor (its declaration or a use of it), as the starting point of a type hierarchy
+    fn prepareTypeHierarchy(params: Json): Json {
+        let uri = uriOfParams(params)
+        let key = symbolAt(uri, where(params))
+        if key == null {
+            return JsonNull
+        }
+        let k = key ?? SymbolKey("", 0, 0, "")
+        let found = projectClasses(uri).find({ f -> f.uri == k.uri && f.decl.pos.line == k.line && f.decl.pos.col == k.col })
+        return if found == null { JsonNull } else { jarray([typeItem(found)]) }
+    }
+
+    // The classes and interfaces the item's class extends or implements (the ones declared in Zyn files)
+    fn supertypes(params: Json): Json {
+        let k = keyOf(params.get("item"))
+        let classes = projectClasses(k.uri)
+        let found = classes.find({ f -> f.uri == k.uri && f.decl.pos.line == k.line && f.decl.pos.col == k.col })
+        if found == null {
+            return jarray([])
+        }
+        let result = mutableListOf<Json>()
+        for s in found.decl.supers {
+            match s.type {
+                NamedType(n, _, _, _) -> {
+                    // A class of that name, from the same file first
+                    let matching = classes.filter({ f -> f.decl.name == n })
+                    let same = matching.find({ f -> f.uri == k.uri })
+                    let parent = if same != null { same } else { matching.firstOrNull() }
+                    if parent != null {
+                        result.add(typeItem(parent))
+                    }
+                }
+                _ -> {}
+            }
+        }
+        return jarray(result)
+    }
+
+    // The classes and interfaces that extend or implement the item's class directly
+    fn subtypes(params: Json): Json {
+        let k = keyOf(params.get("item"))
+        let classes = projectClasses(k.uri)
+        let direct = classes.filter({ f -> f.decl.supers.any({ s -> match s.type {
+            NamedType(n, _, _, _) -> n == k.name
+            _ -> false
+        } }) })
+        return jarray(direct.map({ f -> typeItem(f) }))
+    }
+
+    // ---- Document links ----
+
+    // The module names of import lines, linking to their files
+    fn documentLinks(params: Json): Json {
+        let uri = uriOfParams(params)
+        let a = current(uri)
+        if a == null || a.program == null || a.baseDir.isEmpty() {
+            return jarray([])
+        }
+        let lines = a.text.lines()
+        let links = mutableListOf<Json>()
+        for stmt in a.program ?? [] {
+            match stmt {
+                ImportStmt(path, _, p, _, java, _) -> {
+                    let file = normalize(absolutePath(a.baseDir + "/" + path.joinToString("/") + ".zyn"))
+                    if java || !fileExists(file) || p.line - 1 >= lines.size {
+                        continue
+                    }
+                    let line = lines[p.line - 1]
+                    let module = path.joinToString(".")
+                    let at = indexFrom(line, module, charIndex(line, p.col - 1))
+                    if at < 0 {
+                        continue
+                    }
+                    let col = utf16Length(line.substring(0, at))
+                    links.add(jobj(["range": range(p.line - 1, col, p.line - 1, col + utf16Length(module)), "target": jstr(uriOf(file))]))
+                }
+                _ -> {}
+            }
+        }
+        return jarray(links)
+    }
+
+    // ---- Linked editing ----
+
+    // A local variable's or parameter's name and its other uses in its function, edited together as you type
+    // (only those: a name visible elsewhere may be used in other files)
+    fn linkedEditing(params: Json): Json {
+        let uri = uriOfParams(params)
+        let a = current(uri)
+        let key = symbolAt(uri, where(params))
+        if a == null || key == null || a.program == null {
+            return JsonNull
+        }
+        let index = a.index()
+        if index == null {
+            return JsonNull
+        }
+        let k = key ?? SymbolKey("", 0, 0, "")
+        let kind = index.kinds[k]
+        if k.uri != uri || kind == null || (kind.type != "variable" && kind.type != "parameter") {
+            return JsonNull
+        }
+        // Declared inside a function
+        if !fnSpans(a.program ?? [], a.text).any({ span -> span.holds(k.line, k.col) }) {
+            return JsonNull
+        }
+        let uses = index.of(k)
+        if uses.any({ o -> o.uri != uri }) {
+            return JsonNull
+        }
+        return jobj([
+            "ranges": jarray(uses.map({ o -> location(o).get("range") ?? JsonNull })),
+            "wordPattern": jstr("[A-Za-z_][A-Za-z0-9_]*"),
+        ])
     }
 
     // ---- Completion ----
@@ -2890,20 +3111,43 @@ fn declaredNameAt(line: String, from: Int): Int {
 }
 
 // The requests and notifications the server knows
-let KNOWN_METHODS = ["initialize", "shutdown", "exit", "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
+let KNOWN_METHODS = ["initialize", "initialized", "workspace/didChangeWatchedFiles", "shutdown", "exit", "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
     "textDocument/didSave", "workspace/didChangeConfiguration", "textDocument/hover", "textDocument/definition",
     "textDocument/documentSymbol", "textDocument/documentHighlight", "textDocument/references", "workspace/executeCommand",
     "textDocument/signatureHelp", "textDocument/inlayHint", "textDocument/codeLens", "textDocument/semanticTokens/full",
-    "textDocument/foldingRange", "textDocument/formatting", "textDocument/selectionRange", "workspace/symbol",
+    "textDocument/foldingRange", "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting", "textDocument/selectionRange", "workspace/symbol",
     "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
     "textDocument/prepareRename", "textDocument/rename", "textDocument/typeDefinition", "textDocument/implementation",
-    "textDocument/completion", "textDocument/codeAction", "textDocument/willSaveWaitUntil"]
+    "textDocument/completion", "textDocument/codeAction", "textDocument/willSaveWaitUntil", "textDocument/prepareTypeHierarchy",
+    "typeHierarchy/supertypes", "typeHierarchy/subtypes", "textDocument/documentLink", "textDocument/linkedEditingRange"]
 
 // What completion and signature help put at the cursor, to find what's visible there
 let COMPLETION_MARKER = "zynCompletionMarker"
 
 // Declarations that get an "N references" lens: functions, methods and types (not main, variables or fields)
 let LENS_KINDS = ["function", "method", "class", "interface", "struct", "enum"]
+
+// The index in [text] of a position, {"line": ..., "character": ...} (from 0, characters in UTF-16 units), as
+// the editor sends: the end of the line for a character past it, and the end of the text for a line past it
+fn offsetAt(text: String, position: Json?): Int {
+    let line = position?.get("line")?.int() ?? 0
+    let col = position?.get("character")?.int() ?? 0
+    var l = 0
+    var units = 0
+    var i = 0
+    for c in text {
+        if l == line && (units >= col || c == '\n') {
+            return i
+        }
+        if c == '\n' {
+            l += 1
+        } else if l == line {
+            units += if c.code >= 65536 { 2 } else { 1 }
+        }
+        i += 1
+    }
+    return i
+}
 
 // The index of the character at UTF-16 column [col] (from 0) of [line]
 fn charIndex(line: String, col: Int): Int {

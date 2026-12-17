@@ -7,12 +7,14 @@ Support for [Zyn](../../README.md) (`.zyn` files):
 - **The Zyn language server** (`zyn lsp`): errors and warnings as you type (also from imported files),
   completion with auto-imports, hover with docs, signature help, go to definition, type definition and
   implementations, find references, rename, quick fixes (imports, missing `match` branches, missing methods,
-  ...), inlay hints, semantic highlighting, call hierarchy, folding, and an outline of the file.
+  ...), inlay hints, semantic highlighting, call and type hierarchies, links from imports to their files,
+  folding, and an outline of the file.
   The [docs' editor page](../../docs/editors.md) lists everything.
 - **Run and Run test** above `fn main` (or a script's first line) and each `test` block, and the commands
   *Zyn: Run file* and *Zyn: Run the file's tests*: they run `zyn run` and `zyn test --only "..."` in a terminal
-- **Format Document** in `zyn fmt`'s style; add `"[zyn]": { "editor.formatOnSave": true }` to your settings to
-  format on every save
+- **Format Document** and **Format Selection** in `zyn fmt`'s style; add
+  `"[zyn]": { "editor.formatOnSave": true }` to your settings to format on every save, and
+  `"editor.formatOnType": true` to format after `}` and Enter (both off unless you turn them on)
 - **"N references"** above functions, methods and types; click it to see them
 - Settings: `zyn.path` (the zyn command), `zyn.classpath` (jars for Java classes, outside projects),
   `zyn.inlayHints` (`types`, `parameterNames`), `zyn.referencesLens` (on unless turned off) and

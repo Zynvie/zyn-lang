@@ -16,24 +16,18 @@ The extension starts the `zyn` it finds on your `PATH`; the `zyn.path` setting c
 
 ## IntelliJ IDEA
 
-The plugin in `editors/intellij/plugin` uses IntelliJ's built-in LSP support (IntelliJ IDEA Ultimate and other paid IDEs, 2025.2 or newer) and adds highlighting of its own. Build it and install it from disk:
+The plugin in `editors/intellij/plugin` uses IntelliJ's built-in LSP support (IntelliJ IDEA 2026.1.4 or newer, any edition, and the other JetBrains IDEs) and adds highlighting of its own. Build it (with a JDK 25) and install it from disk:
 
 ```bash
 cd editors/intellij/plugin
 ./gradlew buildPlugin
 ```
 
-Then *Settings → Plugins → ⚙ → Install Plugin from Disk…* and pick the zip in `build/distributions`. For IntelliJ Community, `editors/intellij/lsp4ij-template` sets Zyn up with the free LSP4IJ plugin. See `editors/intellij/README.md`.
+Then *Settings → Plugins → ⚙ → Install Plugin from Disk…* and pick the zip in `build/distributions`. See `editors/intellij/README.md`.
 
 ### What IntelliJ shows
 
-IntelliJ uses the language server through its own LSP support, which grows with each version. IntelliJ 2025.2 uses
-errors, completion (with auto-imports), quick documentation, go to declaration and type declaration, find usages,
-quick fixes, folding, inlay hints, semantic highlighting and Reformat Code. 2026.3 also uses rename, signature help (parameter info),
-go to implementation, the structure view, call hierarchy, highlighting of a name's uses, expand selection and
-"Go to Symbol", and shows the "N references" counts (clicking them doesn't open anything yet). In 2026.3, *Settings →
-Tools → Actions on Save → Optimize imports* organizes imports on save. Running programs and tests is the plugin's own: ▶ next to `fn main` and each `test`, and Run on a
-`.zyn` file's context menu.
+IntelliJ uses the language server for errors, completion (with auto-imports), quick documentation, parameter info, go to declaration, type declaration and implementation (with gutter icons for overrides), find usages, rename, quick fixes, optimize imports, folding, inlay hints, semantic highlighting, the structure view, call and type hierarchies, highlighting of a name's uses, extend selection, "Go to Symbol", and Reformat Code for a file or a selection. The "N references" counts open IntelliJ's usages popup. Formatting as you type is off unless you turn it on in *Settings → Languages & Frameworks → Zyn*. *Settings → Tools → Actions on Save → Optimize imports* organizes imports on save. Running programs and tests is the plugin's own: ▶ next to `fn main` and each `test`, and Run on a `.zyn` file's context menu.
 
 ## Other editors
 
@@ -60,13 +54,17 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Document symbols | An outline of the file's functions, types and members |
 | Project symbols | "Go to symbol in workspace": every declaration of the project, by name (letters in order: `hlpr` finds `helper`) |
 | Call hierarchy | Who calls a function (grouped by the function they're in), and what it calls |
+| Type hierarchy | The classes and interfaces a class extends or implements, and the ones that extend or implement it, across the project |
+| Document links | The module of an `import` line links to its file |
+| Linked editing | Renaming a local variable or parameter as you type edits its other uses in the function too. In VS Code it's off unless `"editor.linkedEditing": true` |
 | Inlay hints | Inferred types after `let x`, lambda parameters and loop variables (not where the value makes them obvious), and parameter names before literal arguments: `greet("Ada", times: 3)`. Settings `inlayHints.types` and `inlayHints.parameterNames` turn them off |
 | Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, and `let` values as read-only |
 | Run and Run test | In VS Code, "▶ Run" above `fn main` (or a script's first line) and "▶ Run test" above each `test` block, run in a terminal; in IntelliJ, ▶ in the gutter next to them, with a Zyn run configuration |
-| Formatting | "Format document" in `zyn fmt`'s style (see [Formatting](command-line.md#formatting)). In VS Code, `"editor.formatOnSave": true` formats on every save. A file with a syntax error is left as it is |
+| Formatting | "Format document" in `zyn fmt`'s style (see [Formatting](command-line.md#formatting)), or only the selected lines. In VS Code, `"editor.formatOnSave": true` formats on every save |
+| Formatting as you type | Off unless you turn it on (`"editor.formatOnType": true` in VS Code, a checkbox in IntelliJ's Zyn settings): after `}`, the block it closes is formatted, and after Enter, the line it ended. A file with a syntax error is left as it is |
 | Folding, expand selection | Fold blocks, multi-line argument lists, comment runs and imports; expand the selection from a word through the brackets around it, its line and its blocks |
 
-Checking happens in the background once you pause typing, and only for the files an edit affects (the edited one, and the open files that import it), so typing stays smooth in big projects.
+Checking happens in the background once you pause typing, and only for the files an edit affects (the edited one, and the open files that import it), so typing stays smooth in big projects. Editors send only the part of a file that changed, and say when files change outside the editor (a `git checkout`, another program), so the open files importing them are checked again.
 
 ## Projects
 
