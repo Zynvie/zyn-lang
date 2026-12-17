@@ -38,7 +38,7 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Diagnostics | Errors and warnings while typing, also from files the open one imports. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked. Unused names, code that's never reached and redundant `?.` and `??` are grayed out; uses of deprecated Java classes and methods are struck out |
 | Hover | Types of variables and expressions, signatures of functions, and what they're for: the `//` comment above a declaration, a built-in's description, and whether a Java method may return null |
 | Signature help | While typing a call: its parameters, the one you're on highlighted (also for named arguments), and the overloads |
-| Go to definition | Also into other files |
+| Go to definition | Also into other files, and into Java: on a Java class, method, constructor or field it opens the Java source, from the JDK's sources or a library's `-sources.jar` (downloaded from the project's repositories the first time). A class with no sources opens as its signatures |
 | Go to type definition | From a value to the declaration of its type |
 | Go to implementations | From an interface or open class to the classes that implement or extend it; from a method to its overrides |
 | Rename | A name and every use of it in the project: other files, imports, named arguments (`User(age = 3)`, `copy(age = 4)`). It refuses keywords, built-ins and Java names, and a name the file already declares |

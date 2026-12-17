@@ -10,7 +10,7 @@ import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader}
 import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, pos, id}
-import check.checker.{Checker, CATCHING_DOC}
+import check.checker.{Checker, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
 import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tUnit, tNothing}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
@@ -19,6 +19,8 @@ import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
 import project.{Project, BUILD_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, readProject, findProjectDir, importRoot, sourceFiles, addFilesIn}
 import report.{catchingErrors, StopError}
 import deps.{expandClasspath, projectClasspaths}
+import maven.{localRepository}
+import gen.zig.{zynHome}
 import check.java.{javaImportRank}
 import lsp.analysis.{Analysis, analyzeText, problemOf}
 import lsp.nodes.{Node, SourceIndex}
@@ -176,6 +178,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     let projects = mutableMapOf<String, ProjectState>()
     // The index of each project, by its folder ("" for files outside projects), kept until a document changes
     let projectIndexes = mutableMapOf<String, SymbolIndex>()
+    // Sources jars already asked for (each is downloaded once at most)
+    let triedSources = mutableMapOf<String, Bool>()
     let projectPrograms = mutableMapOf<String, Map<String, List<Stmt>>>()
     // The analyses of the project's files that aren't open, made with its index
     let projectAnalyses = mutableMapOf<String, Map<String, Analysis>>()
@@ -971,13 +975,10 @@ class LanguageServer(let output: (Json) -> Unit) {
             return JsonNull
         }
         let node = nodeAt(a, where(params))
-        if node == null {
-            return JsonNull
-        }
         let c = a.checker
-        let target = if c != null { c.definitions[node.pos()] } else { null }
+        let target = if c != null && node != null { c.definitions[node.pos()] } else { null }
         if target == null {
-            return JsonNull
+            return javaDefinition(a, node, where(params)) ?? JsonNull
         }
         let uri = targetUri(a, target)
         if uri == null {
@@ -986,6 +987,135 @@ class LanguageServer(let output: (Json) -> Unit) {
         let line = target.line - 1
         let col = target.col - 1
         return jobj(["uri": jstr(uri), "range": range(line, col, line, col)])
+    }
+
+    // ---- Java sources ----
+
+    // Where the Java class, method, constructor or field at the cursor is declared: in the JDK's sources, a library's
+    // -sources.jar (downloaded from the project's repositories when it isn't there yet), or a stub of its signatures
+    fn javaDefinition(a: Analysis, node: Node?, p: Pos): Json? {
+        let c = a.checker
+        if c == null {
+            return null
+        }
+        let wanted = javaTargetAt(a, node, p)
+        if wanted == null {
+            return null
+        }
+        let java = a.loader.java
+        let cache = "{zynHome()}/java-sources"
+        let first = java.source(wanted.className, wanted.kind, wanted.member, wanted.descriptor, cache)
+        let jar = first?.jar
+        let found = if jar != null && fetchSources(a, jar) { java.source(wanted.className, wanted.kind, wanted.member, wanted.descriptor, cache) } else { first }
+        if found == null {
+            return null
+        }
+        let line = found.line - 1
+        let col = found.col - 1
+        return jobj(["uri": jstr(uriOf(found.file)), "range": range(line, col, line, col)])
+    }
+
+    // The Java thing at the cursor, as the Java helper's `source` request wants it
+    fn javaTargetAt(a: Analysis, node: Node?, p: Pos): JavaTargetRef? {
+        let c = a.checker
+        if c == null {
+            return null
+        }
+        if node != null {
+            let call = callOf(a, node)
+            let javaCall = if call != null { c.javaCalls[call.id] } else { null }
+            if javaCall != null {
+                return match javaCall.target {
+                    JavaMethodTarget(m) -> JavaTargetRef(m.declaring, "method", m.name, m.descriptor)
+                    JavaConstructorTarget(k) -> JavaTargetRef(javaCall.owner.name, "constructor", "", k.descriptor)
+                }
+            }
+            let e = match node {
+                ExprNode(e) -> e
+                _ -> null
+            }
+            if e != null {
+                let field = c.javaFields[e.id()]
+                if field != null {
+                    return JavaTargetRef(field.declaring, "field", field.name, "")
+                }
+                let getter = c.javaGetters[e.id()]
+                if getter != null {
+                    return JavaTargetRef(getter.declaring, "method", getter.name, getter.descriptor)
+                }
+            }
+        }
+        let i = tokenAt(a, p)
+        if i == null {
+            return null
+        }
+        let tokens = a.tokens ?? []
+        let t = tokens[i]
+        for at, name in c.javaClassUses {
+            if at.line == t.pos.line && at.col == t.pos.col && (at.file.isEmpty() || at.file == a.file) {
+                return JavaTargetRef(name, "class", "", "")
+            }
+        }
+        let imported = jimportedAt(tokens, i)
+        return if imported != null { JavaTargetRef(imported, "class", "", "") } else { null }
+    }
+
+    // In `jimport java.util.UUID`, `jimport java.util.{UUID, Random}` or `jimport java.util.List as JList`: the
+    // class named by the token at [i]
+    fn jimportedAt(tokens: List<Token>, i: Int): String? {
+        var start = i
+        while start > 0 && (tokens[start - 1].type == IDENTIFIER || tokens[start - 1].type == DOT ||
+            tokens[start - 1].type == LBRACE || tokens[start - 1].type == COMMA || tokens[start - 1].type == NEWLINE) {
+            start -= 1
+        }
+        if start == 0 || tokens[start - 1].type != JIMPORT {
+            return null
+        }
+        // The alias after `as`: the class before it
+        var at = i
+        if at >= 2 && tokens[at - 1].type == IDENTIFIER && tokens[at - 1].text == "as" && tokens[at - 2].type == IDENTIFIER {
+            at -= 2
+        }
+        let path = mutableListOf<String>()
+        var k = start
+        while k < tokens.size && (tokens[k].type == IDENTIFIER || tokens[k].type == DOT) {
+            if tokens[k].type == IDENTIFIER && !(tokens[k].text == "as" && k > start && tokens[k - 1].type == IDENTIFIER) {
+                path.add(tokens[k].text)
+            }
+            if k == at {
+                return path.joinToString(".")
+            }
+            k += 1
+        }
+        if k < tokens.size && tokens[k].type == LBRACE && at > k {
+            return (path + [tokens[at].text]).joinToString(".")
+        }
+        return null
+    }
+
+    // Downloads the sources jar of a library [jar] from the local Maven repository, from the repositories of the
+    // project the file is in. True if it's there now
+    fn fetchSources(a: Analysis, jar: String): Bool {
+        let repository = normalize(localRepository())
+        let path = normalize(jar)
+        if !path.startsWith(repository + "/") || !path.endsWith(".jar") {
+            return false
+        }
+        let remote = path.substring(repository.length + 1, path.length - 4) + "-sources.jar"
+        let local = "{repository}/{remote}"
+        if fileExists(local) || triedSources.containsKey(local) {
+            return false
+        }
+        triedSources[local] = true
+        let repositories = projectOf(fileOf(a.uri))?.project?.repositories ?? []
+        for repo in repositories {
+            let url = if repo.url.endsWith("/") { repo.url + remote } else { repo.url + "/" + remote }
+            match a.loader.java.fetch(url, local, "Zyn/{ZYN_VERSION}") {
+                Ok(true) -> return true
+                _ -> {}
+            }
+        }
+        return false
     }
 
     // ---- The symbol index ----
@@ -3257,6 +3387,9 @@ fn classSortKey(full: String): String {
 }
 
 // The name an "unknown name" diagnostic is about, and for a missing extension function, the type it's on
+// A Java class ([kind] "class") or member, as the Java helper's `source` request names it
+data JavaTargetRef(className: String, kind: String, member: String, descriptor: String)
+
 data UnknownName(name: String, receiver: String?)
 
 // `import util.te|`: the path written so far, and whether the cursor is inside `{ }`

@@ -21,6 +21,9 @@ enum JType {
 
 // A parameter: its name (if the class file has it), its type, the class it has at run time ("int",
 // "java.lang.String", "java.lang.String[]"), and whether it's marked as never null
+// Where something Java is declared: [stub] when it's only its signatures, as [jar] (if any) had no sources jar
+data JavaSource(file: String, line: Int, col: Int, stub: Bool, jar: String?)
+
 data JParam(name: String?, type: JType, raw: String, notNull: Bool)
 
 data JMethod(
@@ -486,6 +489,17 @@ class JavaClasses(let classpath: List<String>) {
             return Ok(false)
         }
         return Err(answer.get("error")?.text() ?? "Couldn't download {url}")
+    }
+
+    // Where a class ([kind] "class"), or its "method", "constructor" or "field" [member] is declared in Java source,
+    // extracted into [cache]: a stub of its signatures when there are no sources. [descriptor] picks the overload
+    fn source(className: String, kind: String, member: String, descriptor: String, cache: String): JavaSource? {
+        let answer = ask("source {className}\t{kind}\t{member}\t{descriptor}\t{cache}")
+        let file = answer?.get("file")?.text()
+        if answer == null || file == null {
+            return null
+        }
+        return JavaSource(file, answer.get("line")?.int() ?? 1, answer.get("col")?.int() ?? 1, answer.get("stub")?.bool() == true, answer.get("jar")?.text())
     }
 
     // The SHA-256 of a file, in hex, and its size

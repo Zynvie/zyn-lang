@@ -23,7 +23,8 @@ It gives `.zyn` files:
   - completion (also after a `.`) that adds the imports it needs, puts what fits first, shows docs, writes
     out methods to override and offers postfix templates like `.if`, `.for` and `.nn`
   - quick documentation (Ctrl+Q / F1 on macOS, or hover) and parameter info (Ctrl+P / Cmd+P)
-  - go to declaration (Ctrl+B / Cmd+B), type declaration and implementation, and gutter icons for overrides
+  - go to declaration (Ctrl+B / Cmd+B), also into Java sources, type declaration and implementation, and
+    gutter icons for overrides
   - find usages (Alt+F7), with the "N references" lenses above declarations opening them
   - rename (Shift+F6) across the project, and optimize imports (Ctrl+Alt+O)
   - the structure view (Alt+7 / Cmd+7), breadcrumbs and sticky lines

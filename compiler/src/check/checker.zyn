@@ -256,6 +256,8 @@ class Checker(let loader: ModuleLoader) {
     let javaGetters = mutableMapOf<Int, JMethod>()
     // Java setters set like properties: date.time = 0 → setTime(0). By the AssignStmt's id
     let javaSetters = mutableMapOf<Int, JavaSetter>()
+    // Where a Java class is named (as a type or a value) -> its full name
+    let javaClassUses = mutableMapOf<Pos, String>()
     // Lambdas and function values passed where Java wants an interface like Runnable → that interface
     let samConversions = mutableMapOf<Int, JavaClass>()
     // Zyn classes extending Java classes (by the ClassNode's id) → the superclass constructor they call
@@ -556,6 +558,14 @@ class Checker(let loader: ModuleLoader) {
         _ -> null
     }
 
+    // [at] names a Java class, if [sym] is one
+    fn noteJavaClass(at: Pos, sym: Sym?) {
+        match sym {
+            JavaClassSym(c) -> javaClassUses[at] = c.name
+            _ -> {}
+        }
+    }
+
     // [at] uses [name], declared at [decl]
     fn define(at: Pos, decl: Pos?, name: String) {
         if decl != null {
@@ -838,6 +848,10 @@ class Checker(let loader: ModuleLoader) {
         }
         let found = scope.lookupType(name)
         define(at, typeDeclPos(found), name)
+        match found {
+            IsJavaClass(c) -> javaClassUses[at] = c.name
+            _ -> {}
+        }
         if found == null {
             error("Unknown type '{name}'{didYouMean(name, typeNames())}", at)
             return ErrorType
@@ -3375,6 +3389,7 @@ class Checker(let loader: ModuleLoader) {
         }
         recordRef(varId, sym)
         define(at, declPos(sym), name)
+        noteJavaClass(at, sym)
         return symbolType(sym, name, at, varId)
     }
 
@@ -3993,6 +4008,7 @@ class Checker(let loader: ModuleLoader) {
         match obj {
             Variable(objName, objPos, _) -> {
                 let sym = scope.lookup(objName)
+                noteJavaClass(objPos, sym)
                 match sym {
                     EnumTypeSym(info) -> {
                         if name == "entries" {
@@ -4159,8 +4175,10 @@ class Checker(let loader: ModuleLoader) {
         let callee = call.callee
         match callee {
             // geometry.distance(a, b): a function from a module
-            Get(Variable(objName, _, _), name, namePos, _, _) -> {
-                match scope.lookup(objName) {
+            Get(Variable(objName, objPos, _), name, namePos, _, _) -> {
+                let objSym = scope.lookup(objName)
+                noteJavaClass(objPos, objSym)
+                match objSym {
                     // UUID.randomUUID()
                     JavaClassSym(c) -> return javaStaticCall(c, name, namePos, call)
                     ModuleSym(moduleName, moduleScope) -> {
@@ -4198,6 +4216,7 @@ class Checker(let loader: ModuleLoader) {
                     }
                     SymRef(sym) -> {
                         define(namePos, declPos(sym), name)
+                        noteJavaClass(namePos, sym)
                         let result = callSymbol(sym, name, namePos, call)
                         if result != null {
                             return result

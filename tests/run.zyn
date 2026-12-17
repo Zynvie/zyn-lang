@@ -219,7 +219,8 @@ fn runCase(c: Case, dir: String, compiler: String, command: List<String>): Ran {
             if c.kind == FILE || c.kind == FOLDER {
                 Ran(r.exitCode, r.output, r.errorOutput)
             } else {
-                let output = if isLsp { unframe(r.output).replace("file://" + uriPlace, "file://$DIR") } else { r.output }
+                // Java sources are extracted into Zyn's own folder
+                let output = if isLsp { unframe(r.output).replace("file://" + uriPlace, "file://$DIR").replace("file://" + zynHomeUri(), "file://$ZYN_HOME") } else { r.output }
                 Ran(r.exitCode, output.replace(place, "$DIR"), r.errorOutput.replace(place, "$DIR"))
             }
         }
@@ -463,6 +464,14 @@ fn absolute(path: String): String {
 }
 
 // [text] quoted for sh
+// Zyn's own folder ($ZYN_HOME, or .zyn in the home folder), as it's written in a file: URI
+fn zynHomeUri(): String {
+    let given = env("ZYN_HOME")
+    let home = if given != null && !given.isBlank() { given } else { "{env("HOME") ?? env("USERPROFILE") ?? "."}/.zyn" }
+    let path = home.replace("\\", "/")
+    return if path.startsWith("/") { path } else { "/" + path }
+}
+
 fn quote(text: String): String = "'" + text.replace("'", "'\\''") + "'"
 
 fn sh(script: String) {

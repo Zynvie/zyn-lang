@@ -6,7 +6,7 @@ Support for [Zyn](../../README.md) (`.zyn` files):
   annotations, types, function names, and operators like `|>`, `??` and `?.`
 - **The Zyn language server** (`zyn lsp`): errors and warnings as you type (also from imported files),
   completion with auto-imports (what fits first, docs, `override fn`, postfix templates like `.if` and `.for`),
-  hover with docs, signature help, go to definition, type definition and
+  hover with docs, signature help, go to definition (also into Java sources), type definition and
   implementations, find references, rename, quick fixes (imports, missing `match` branches, missing methods,
   creating a function or class from a call, ...), intentions (add or remove a type, string interpolation,
   invert `if`, `if` ↔ `match`, override a method), refactorings (extract a variable or function, inline,

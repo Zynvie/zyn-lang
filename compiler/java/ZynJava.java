@@ -62,6 +62,12 @@ import java.util.zip.ZipFile;
  *                               they are, or L:<jar or folder>, a library's (without what only fits that library)
  *     fetch <url>\t<file>       downloads a file (http, https or file URLs): {"ok": true, "size": n}, or
  *                               {"missing": true} when the server doesn't have it
+ *     source <class>\t<kind>\t<member>\t<descriptor>\t<cache folder>
+ *                               where a class (kind "class"), or its "method", "constructor" or "field", is
+ *                               declared in Java source: {"file": ..., "line": n, "col": n}, from the JDK's src.zip
+ *                               or the -sources.jar next to the library's jar, extracted into the cache folder. Without
+ *                               sources it's a stub of the class's signatures ("stub": true), and "jar" says which
+ *                               jar's sources were missing
  *     sha256 <file>             the file's SHA-256, in hex, and its size
  *     copy <from>\t<to>          copies a file
  *     properties                the JVM's system properties (java.version, os.name, ...)
@@ -99,6 +105,7 @@ public class ZynJava {
                 else if (line.startsWith("compile ")) answer = Compile.run(line.substring(8));
                 else if (line.startsWith("jar ")) answer = Jar.run(line.substring(4));
                 else if (line.startsWith("fetch ")) answer = Fetch.run(line.substring(6));
+                else if (line.startsWith("source ")) answer = Sources.run(line.substring(7));
                 else if (line.startsWith("sha256 ")) {
                     File f = new File(line.substring(7));
                     answer = "{\"ok\":true,\"sha256\":" + str(Fetch.sha256(f)) + ",\"size\":" + f.length() + "}";
@@ -1143,6 +1150,466 @@ public class ZynJava {
             StringBuilder hex = new StringBuilder();
             for (byte b : md.digest()) hex.append(String.format("%02x", b));
             return hex.toString();
+        }
+    }
+
+    // ---- Finding Java sources (for the language server's "go to definition") ----
+
+    static class Sources {
+        static String run(String request) throws Exception {
+            String[] p = request.split("\t", -1);
+            Class<?> c = load(p[0]);
+            if (c == null) return "{\"missing\":true}";
+            String kind = p[1], member = p[2], descriptor = p[3];
+            Path cache = Path.of(p[4]);
+            Executable target = kind.equals("method") || kind.equals("constructor") ? executable(c, kind, member, descriptor) : null;
+            Class<?> top = c;
+            while (top.getEnclosingClass() != null) top = top.getEnclosingClass();
+            String relative = top.getName().replace('.', '/') + ".java";
+            String missingJar = null;
+            Path file = null;
+            // Stubs are kept by where the class came from, as versions differ
+            String key = "classes";
+            URL origin = top.getClassLoader() == null ? ClassLoader.getSystemResource(top.getName().replace('.', '/') + ".class")
+                : top.getClassLoader().getResource(top.getName().replace('.', '/') + ".class");
+            if (origin == null) origin = loader.getResource(top.getName().replace('.', '/') + ".class");
+            String where = origin == null ? "" : origin.toString();
+            if (where.startsWith("jrt:/")) {
+                // jrt:/java.base/java/util/UUID.class: in the JDK's lib/src.zip as java.base/java/util/UUID.java
+                String module = where.substring(5, where.indexOf('/', 5));
+                key = "jdk-" + System.getProperty("java.version");
+                Path zip = Path.of(System.getProperty("java.home"), "lib", "src.zip");
+                file = extract(zip, new String[] { module + "/" + relative, relative },
+                    cache.resolve("jdk-" + System.getProperty("java.version")).resolve(relative));
+            } else if (where.startsWith("jar:file:")) {
+                String jar = new File(new URI(where.substring(4, where.indexOf("!/"))).getPath()).getPath();
+                if (jar.endsWith(".jar")) {
+                    Path sources = Path.of(jar.substring(0, jar.length() - 4) + "-sources.jar");
+                    String name = sources.getFileName().toString();
+                    key = new File(jar).getName();
+                    // Kept by what's in it, as different jars can have the same name
+                    if (Files.exists(sources)) {
+                        String folder = name.substring(0, name.length() - 4) + "-" + hash(sources.toFile());
+                        file = extract(sources, new String[] { relative }, cache.resolve(folder).resolve(relative));
+                    }
+                    if (file == null && !Files.exists(sources)) missingJar = jar;
+                }
+            }
+            boolean stub = file == null;
+            if (stub) {
+                file = cache.resolve("stubs").resolve(key).resolve(relative);
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, Stub.of(top));
+            }
+            int[] at = Locate.find(Files.readString(file), c, top, kind, member, target);
+            return "{\"file\":" + str(file.toString().replace('\\', '/')) + ",\"line\":" + at[0] + ",\"col\":" + at[1] + ",\"stub\":" + stub +
+                (missingJar != null ? ",\"jar\":" + str(missingJar) : "") + "}";
+        }
+
+        static Map<String, String> hashes = new HashMap<>();
+
+        // The start of a file's SHA-256
+        static String hash(File f) throws Exception {
+            String key = f.getPath() + "\t" + f.length() + "\t" + f.lastModified();
+            String known = hashes.get(key);
+            if (known == null) {
+                known = Fetch.sha256(f).substring(0, 12);
+                hashes.put(key, known);
+            }
+            return known;
+        }
+
+        static Class<?> load(String name) {
+            try {
+                return Class.forName(name, false, loader);
+            } catch (ClassNotFoundException | LinkageError e) {
+                return find(name);
+            }
+        }
+
+        // The method or constructor with this JVM descriptor
+        static Executable executable(Class<?> c, String kind, String name, String descriptor) {
+            try {
+                if (kind.equals("constructor")) {
+                    for (Constructor<?> k : c.getDeclaredConstructors()) {
+                        if ((descriptorParams(k.getParameterTypes()) + "V").equals(descriptor)) return k;
+                    }
+                    return null;
+                }
+                for (Method m : c.getDeclaredMethods()) {
+                    if (m.getName().equals(name) && descriptor(m).equals(descriptor)) return m;
+                }
+                for (Method m : c.getMethods()) {
+                    if (m.getName().equals(name) && descriptor(m).equals(descriptor)) return m;
+                }
+            } catch (LinkageError | TypeNotPresentException e) {
+                // only the name, then
+            }
+            return null;
+        }
+
+        // Copies [entry] (the first of them that's there) out of the zip into [to], unless it's there already
+        static Path extract(Path zip, String[] entries, Path to) throws Exception {
+            if (Files.exists(to)) return to;
+            if (!Files.exists(zip)) return null;
+            try (ZipFile z = new ZipFile(zip.toFile())) {
+                for (String e : entries) {
+                    ZipEntry entry = z.getEntry(e);
+                    if (entry == null) continue;
+                    Files.createDirectories(to.getParent());
+                    Path temporary = to.resolveSibling(to.getFileName() + ".part");
+                    try (InputStream in = z.getInputStream(entry)) {
+                        Files.copy(in, temporary, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    Files.move(temporary, to, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    to.toFile().setReadOnly();
+                    return to;
+                }
+            }
+            return null;
+        }
+    }
+
+    // Finds a class's or member's declaration in Java source: its line and column (1-based)
+    static class Locate {
+        static int[] find(String source, Class<?> c, Class<?> top, String kind, String member, Executable target) {
+            String code = blank(source);
+            int[] depth = depths(code);
+            // The class, inside the classes it's nested in
+            int from = 0, to = code.length(), at = -1;
+            List<Class<?>> chain = new ArrayList<>();
+            for (Class<?> k = c; k != null; k = k.getEnclosingClass()) chain.add(0, k);
+            int bodyDepth = 0;
+            for (Class<?> k : chain) {
+                int found = declaration(code, depth, from, to, bodyDepth, k.getSimpleName());
+                if (found < 0) break;
+                at = found;
+                int open = code.indexOf('{', found);
+                if (open < 0) break;
+                bodyDepth = depth[open] + 1;
+                from = open + 1;
+                to = close(code, depth, open);
+            }
+            if (at < 0) return position(source, 0);
+            if (kind.equals("class") || chain.isEmpty()) return position(source, at);
+            int index = -1;
+            if (kind.equals("field")) index = field(code, depth, from, to, bodyDepth, member);
+            else {
+                String name = kind.equals("constructor") ? c.getSimpleName() : member;
+                index = executable(code, depth, from, to, bodyDepth, name, target);
+            }
+            return position(source, index >= 0 ? index : at);
+        }
+
+        // The source with comments, strings and chars made spaces (lines kept)
+        static String blank(String s) {
+            StringBuilder b = new StringBuilder(s);
+            int i = 0, n = s.length();
+            while (i < n) {
+                char ch = s.charAt(i);
+                if (ch == '/' && i + 1 < n && s.charAt(i + 1) == '/') {
+                    while (i < n && s.charAt(i) != '\n') b.setCharAt(i++, ' ');
+                } else if (ch == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
+                    int end = s.indexOf("*/", i + 2);
+                    end = end < 0 ? n : end + 2;
+                    for (; i < end; i++) if (s.charAt(i) != '\n') b.setCharAt(i, ' ');
+                } else if (ch == '"' && s.startsWith("\"\"\"", i)) {
+                    int end = s.indexOf("\"\"\"", i + 3);
+                    end = end < 0 ? n : end + 3;
+                    for (; i < end; i++) if (s.charAt(i) != '\n') b.setCharAt(i, ' ');
+                } else if (ch == '"' || ch == '\'') {
+                    b.setCharAt(i++, ' ');
+                    while (i < n && s.charAt(i) != ch && s.charAt(i) != '\n') {
+                        if (s.charAt(i) == '\\' && i + 1 < n) b.setCharAt(i++, ' ');
+                        b.setCharAt(i++, ' ');
+                    }
+                    if (i < n && s.charAt(i) == ch) b.setCharAt(i++, ' ');
+                } else i++;
+            }
+            return b.toString();
+        }
+
+        // How many braces are open at each character
+        static int[] depths(String code) {
+            int[] d = new int[code.length() + 1];
+            int depth = 0;
+            for (int i = 0; i < code.length(); i++) {
+                char ch = code.charAt(i);
+                if (ch == '}') depth--;
+                d[i] = depth;
+                if (ch == '{') depth++;
+            }
+            d[code.length()] = depth;
+            return d;
+        }
+
+        static int close(String code, int[] depth, int open) {
+            for (int i = open + 1; i < code.length(); i++) {
+                if (code.charAt(i) == '}' && depth[i] == depth[open]) return i;
+            }
+            return code.length();
+        }
+
+        static boolean word(char ch) {
+            return Character.isJavaIdentifierPart(ch);
+        }
+
+        // Where the word [name] is, as a whole word at [d] braces deep, from [i] on: or -1
+        static int next(String code, int[] depth, int i, int to, int d, String name) {
+            while (true) {
+                i = code.indexOf(name, i);
+                if (i < 0 || i >= to) return -1;
+                boolean whole = (i == 0 || !word(code.charAt(i - 1))) && (i + name.length() >= code.length() || !word(code.charAt(i + name.length())));
+                if (whole && depth[i] == d) return i;
+                i += name.length();
+            }
+        }
+
+        static char before(String code, int i) {
+            i--;
+            while (i >= 0 && Character.isWhitespace(code.charAt(i))) i--;
+            return i < 0 ? '\n' : code.charAt(i);
+        }
+
+        static String wordBefore(String code, int i) {
+            i--;
+            while (i >= 0 && Character.isWhitespace(code.charAt(i))) i--;
+            int end = i + 1;
+            while (i >= 0 && word(code.charAt(i))) i--;
+            return code.substring(i + 1, end);
+        }
+
+        static int after(String code, int i) {
+            while (i < code.length() && Character.isWhitespace(code.charAt(i))) i++;
+            return i;
+        }
+
+        static int declaration(String code, int[] depth, int from, int to, int d, String name) {
+            for (int i = next(code, depth, from, to, d, name); i >= 0; i = next(code, depth, i + 1, to, d, name)) {
+                String w = wordBefore(code, i);
+                if (w.equals("class") || w.equals("interface") || w.equals("enum") || w.equals("record")) return i;
+            }
+            return -1;
+        }
+
+        static int field(String code, int[] depth, int from, int to, int d, String name) {
+            for (int i = next(code, depth, from, to, d, name); i >= 0; i = next(code, depth, i + 1, to, d, name)) {
+                char b = before(code, i);
+                int a = after(code, i + name.length());
+                char n = a < code.length() ? code.charAt(a) : ';';
+                // A field: String name = ...; or an enum's constant: { RED, GREEN(...), ... }
+                if ((word(b) || b == '>' || b == ']') && (n == '=' || n == ';' || n == ',') && !wordBefore(code, i).equals("return")) return i;
+                if ((b == '{' || b == ',' || b == ')' || b == ';') && (n == '(' || n == ',' || n == ';' || n == '{' || n == '}')) return i;
+            }
+            return -1;
+        }
+
+        // A method or constructor: the one whose parameters fit [target] best
+        static int executable(String code, int[] depth, int from, int to, int d, String name, Executable target) {
+            int best = -1, bestScore = -1;
+            for (int i = next(code, depth, from, to, d, name); i >= 0; i = next(code, depth, i + 1, to, d, name)) {
+                int open = after(code, i + name.length());
+                if (open >= code.length() || code.charAt(open) != '(') continue;
+                char b = before(code, i);
+                String w = wordBefore(code, i);
+                if (b == '.' || b == '=' || b == '(' || b == ',' || b == '?' || b == ':' || b == '!' || b == '+' || b == '-' ||
+                    b == '*' || b == '/' || b == '&' || b == '|' || w.equals("new") || w.equals("return") || w.equals("throw")) continue;
+                int end = open + 1, parens = 1;
+                while (end < code.length() && parens > 0) {
+                    char ch = code.charAt(end++);
+                    if (ch == '(') parens++;
+                    else if (ch == ')') parens--;
+                }
+                int score = 0;
+                if (target != null) {
+                    List<String> types = paramTypes(code.substring(open + 1, Math.max(open + 1, end - 1)));
+                    Class<?>[] wanted = target.getParameterTypes();
+                    if (types.size() != wanted.length) score = 0;
+                    else {
+                        score = 1;
+                        for (int k = 0; k < wanted.length; k++) if (types.get(k).equals(simple(wanted[k]))) score++;
+                    }
+                }
+                if (score > bestScore) {
+                    best = i;
+                    bestScore = score;
+                }
+            }
+            return best;
+        }
+
+        static String simple(Class<?> c) {
+            return c.isArray() ? simple(c.getComponentType()) + "[]" : c.getSimpleName();
+        }
+
+        // The simple names of a parameter list's types: (final Map<K, V> m, String... names) → [Map, String[]]
+        static List<String> paramTypes(String list) {
+            List<String> result = new ArrayList<>();
+            if (list.isBlank()) return result;
+            int angles = 0, start = 0;
+            List<String> params = new ArrayList<>();
+            for (int i = 0; i <= list.length(); i++) {
+                char ch = i < list.length() ? list.charAt(i) : ',';
+                if (ch == '<' || ch == '(') angles++;
+                else if (ch == '>' || ch == ')') angles--;
+                else if (ch == ',' && angles == 0) {
+                    params.add(list.substring(start, i));
+                    start = i + 1;
+                }
+            }
+            for (String p : params) {
+                String t = p.replaceAll("@[\\w.]+(\\([^)]*\\))?", " ").replaceAll("\\bfinal\\b", " ");
+                StringBuilder b = new StringBuilder();
+                int depth = 0;
+                for (char ch : t.toCharArray()) {
+                    if (ch == '<') depth++;
+                    else if (ch == '>') depth--;
+                    else if (depth == 0) b.append(ch);
+                }
+                t = b.toString().trim().replace("...", "[]").replaceAll("\\s*\\[\\s*]", "[]");
+                // the type is what's before the name
+                int space = t.lastIndexOf(' ');
+                if (space >= 0) t = t.substring(0, space).trim();
+                int dot = t.lastIndexOf('.');
+                result.add((dot >= 0 ? t.substring(dot + 1) : t).replace(" ", ""));
+            }
+            return result;
+        }
+
+        static int[] position(String source, int index) {
+            int line = 1, col = 1;
+            for (int i = 0; i < index && i < source.length(); i++) {
+                if (source.charAt(i) == '\n') {
+                    line++;
+                    col = 1;
+                } else col++;
+            }
+            return new int[] { line, col };
+        }
+    }
+
+    // A class's signatures as Java source, for classes without sources: like an IDE's decompiled view
+    static class Stub {
+        static String of(Class<?> c) {
+            StringBuilder b = new StringBuilder();
+            b.append("// Zyn couldn't find the source of ").append(c.getName()).append(", so these are its signatures\n\n");
+            if (c.getPackageName().length() > 0) b.append("package ").append(c.getPackageName()).append(";\n\n");
+            write(b, c, "");
+            return b.toString();
+        }
+
+        static void write(StringBuilder b, Class<?> c, String indent) {
+            String kind = c.isAnnotation() ? "@interface" : c.isInterface() ? "interface" : c.isEnum() ? "enum" : c.isRecord() ? "record" : "class";
+            int mods = c.getModifiers() & (c.isInterface() ? ~(Modifier.ABSTRACT | Modifier.INTERFACE) : ~0);
+            if (c.isEnum()) mods &= ~Modifier.FINAL;
+            b.append(indent).append(modifiers(mods)).append(kind).append(' ').append(c.getSimpleName()).append(typeParams(c.getTypeParameters()));
+            try {
+                Type sup = c.getGenericSuperclass();
+                if (sup != null && sup != Object.class && !c.isEnum() && !c.isRecord()) b.append(" extends ").append(name(sup));
+                Type[] ifaces = c.getGenericInterfaces();
+                if (ifaces.length > 0 && !c.isAnnotation()) {
+                    b.append(c.isInterface() ? " extends " : " implements ");
+                    for (int i = 0; i < ifaces.length; i++) b.append(i > 0 ? ", " : "").append(name(ifaces[i]));
+                }
+            } catch (LinkageError | TypeNotPresentException e) {
+                // without its supertypes
+            }
+            b.append(" {\n");
+            String in = indent + "    ";
+            try {
+                if (c.isEnum()) {
+                    Object[] constants = c.getEnumConstants();
+                    StringBuilder list = new StringBuilder();
+                    for (Object o : constants == null ? new Object[0] : constants) list.append(list.length() > 0 ? ", " : "").append(((Enum<?>) o).name());
+                    b.append(in).append(list).append(";\n\n");
+                }
+                for (Field f : c.getDeclaredFields()) {
+                    if (!shown(f.getModifiers()) || f.isEnumConstant() || f.isSynthetic()) continue;
+                    b.append(in).append(modifiers(f.getModifiers())).append(name(f.getGenericType())).append(' ').append(f.getName()).append(";\n");
+                }
+                // Reflection's order isn't the source's (or always the same): by name, then parameters
+                List<Constructor<?>> constructors = new ArrayList<>(List.of(c.getDeclaredConstructors()));
+                constructors.sort((x, y) -> descriptorParams(x.getParameterTypes()).compareTo(descriptorParams(y.getParameterTypes())));
+                List<Method> methods = new ArrayList<>(List.of(c.getDeclaredMethods()));
+                methods.sort((x, y) -> x.getName().equals(y.getName()) ? descriptor(x).compareTo(descriptor(y)) : x.getName().compareTo(y.getName()));
+                for (Constructor<?> k : constructors) {
+                    if (!shown(k.getModifiers()) || k.isSynthetic() || c.isEnum()) continue;
+                    b.append('\n').append(in).append(modifiers(k.getModifiers())).append(typeParams(k.getTypeParameters()));
+                    b.append(c.getSimpleName()).append(params(k)).append(" { /* compiled code */ }\n");
+                }
+                for (Method m : methods) {
+                    if (!shown(m.getModifiers()) || m.isSynthetic() || m.isBridge()) continue;
+                    int mm = m.getModifiers() & (c.isInterface() ? ~Modifier.ABSTRACT : ~0);
+                    b.append('\n').append(in).append(modifiers(mm & ~Modifier.TRANSIENT)).append(m.isDefault() ? "default " : "");
+                    String tp = typeParams(m.getTypeParameters());
+                    b.append(tp.isEmpty() ? "" : tp + " ").append(name(m.getGenericReturnType())).append(' ').append(m.getName()).append(params(m));
+                    b.append(Modifier.isAbstract(m.getModifiers()) || Modifier.isNative(m.getModifiers()) ? ";\n" : " { /* compiled code */ }\n");
+                }
+                List<Class<?>> nestedClasses = new ArrayList<>(List.of(c.getDeclaredClasses()));
+                nestedClasses.sort((x, y) -> x.getName().compareTo(y.getName()));
+                for (Class<?> nested : nestedClasses) {
+                    if (!shown(nested.getModifiers())) continue;
+                    b.append('\n');
+                    write(b, nested, in);
+                }
+            } catch (LinkageError | TypeNotPresentException e) {
+                b.append(in).append("// (some of it uses classes that aren't on the classpath)\n");
+            }
+            b.append(indent).append("}\n");
+        }
+
+        static boolean shown(int mods) {
+            return Modifier.isPublic(mods) || Modifier.isProtected(mods);
+        }
+
+        static String modifiers(int mods) {
+            String s = Modifier.toString(mods & ~Modifier.SYNCHRONIZED & ~Modifier.VOLATILE & ~Modifier.TRANSIENT & ~Modifier.NATIVE & ~Modifier.STRICT);
+            return s.isEmpty() ? "" : s + " ";
+        }
+
+        static String typeParams(TypeVariable<?>[] vars) {
+            if (vars.length == 0) return "";
+            StringBuilder b = new StringBuilder("<");
+            for (int i = 0; i < vars.length; i++) {
+                b.append(i > 0 ? ", " : "").append(vars[i].getName());
+                Type[] bounds = vars[i].getBounds();
+                if (bounds.length > 0 && bounds[0] != Object.class) {
+                    b.append(" extends ");
+                    for (int k = 0; k < bounds.length; k++) b.append(k > 0 ? " & " : "").append(name(bounds[k]));
+                }
+            }
+            return b.append("> ").toString();
+        }
+
+        static String params(Executable e) {
+            Type[] types = e.getGenericParameterTypes();
+            java.lang.reflect.Parameter[] ps = e.getParameters();
+            // An inner class's constructor also takes its outer object first
+            int skip = ps.length - types.length;
+            StringBuilder b = new StringBuilder("(");
+            for (int i = 0; i < types.length; i++) {
+                String t = name(types[i]);
+                if (e.isVarArgs() && i == types.length - 1 && t.endsWith("[]")) t = t.substring(0, t.length() - 2) + "...";
+                b.append(i > 0 ? ", " : "").append(t).append(' ').append(ps[i + skip].getName());
+            }
+            return b.append(')').toString();
+        }
+
+        static String name(Type t) {
+            if (t instanceof Class<?> k) return k.isArray() ? name(k.getComponentType()) + "[]" : k.getName().replace('$', '.').replaceFirst("^java\\.lang\\.(?=[A-Z][^.]*$)", "");
+            if (t instanceof ParameterizedType p) {
+                StringBuilder b = new StringBuilder(name(p.getRawType())).append('<');
+                Type[] args = p.getActualTypeArguments();
+                for (int i = 0; i < args.length; i++) b.append(i > 0 ? ", " : "").append(name(args[i]));
+                return b.append('>').toString();
+            }
+            if (t instanceof GenericArrayType g) return name(g.getGenericComponentType()) + "[]";
+            if (t instanceof WildcardType w) {
+                if (w.getLowerBounds().length > 0) return "? super " + name(w.getLowerBounds()[0]);
+                Type[] upper = w.getUpperBounds();
+                return upper.length == 0 || upper[0] == Object.class ? "?" : "? extends " + name(upper[0]);
+            }
+            return t.getTypeName();
         }
     }
 
