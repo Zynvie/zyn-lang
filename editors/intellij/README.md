@@ -4,17 +4,28 @@ There are two ways to get Zyn support in IntelliJ. Use one, not both, or you'll 
 
 ## The Zyn plugin (recommended)
 
-[`plugin`](plugin) is an IntelliJ plugin for Zyn. It needs **IntelliJ IDEA 2025.2.1 or newer** (or another
-commercial JetBrains IDE such as WebStorm or PyCharm), because it uses IntelliJ's built-in language server support.
-It's checked against 2025.2.6.5 and 2026.3.
+[`plugin`](plugin) is an IntelliJ plugin for Zyn. It needs **IntelliJ IDEA 2026.1.4 or newer** (any edition, or
+another JetBrains IDE such as WebStorm or PyCharm), because it uses IntelliJ's built-in language server support.
+It's checked against 2026.3.
 
 It gives `.zyn` files:
 
 - their own file type and icon, highlighting (colors adjustable in *Settings → Editor → Color Scheme → Zyn*),
   comment toggling (Ctrl+/ / Cmd+/) and brace matching
-- from Zyn's language server (`zyn lsp`): errors and warnings as you type, types and signatures in quick
-  documentation (Ctrl+Q / F1 on macOS, or hover), go to declaration (Ctrl+B / Cmd+B), completion
-  (also after a `.`), and the structure view (Alt+7 / Cmd+7)
+- ▶ next to `fn main` and each `test`, and a Zyn run configuration
+- from Zyn's language server (`zyn lsp`):
+  - errors and warnings as you type, with quick fixes (Alt+Enter)
+  - completion (also after a `.`) that adds the imports it needs
+  - quick documentation (Ctrl+Q / F1 on macOS, or hover) and parameter info (Ctrl+P / Cmd+P)
+  - go to declaration (Ctrl+B / Cmd+B), type declaration and implementation, and gutter icons for overrides
+  - find usages (Alt+F7), with the "N references" lenses above declarations opening them
+  - rename (Shift+F6) across the project, and optimize imports (Ctrl+Alt+O)
+  - the structure view (Alt+7 / Cmd+7), breadcrumbs and sticky lines
+  - call hierarchy (Ctrl+Alt+H) and type hierarchy (Ctrl+H)
+  - inlay hints for types and parameter names, extend selection (Ctrl+W / Alt+↑), and folding
+  - Reformat Code (Ctrl+Alt+L / Cmd+Opt+L), for the whole file or a selection
+
+  Formatting as you type (after `}` and Enter) is off: turn it on in *Settings → Languages & Frameworks → Zyn*.
 
 ### Installing it
 
@@ -25,8 +36,8 @@ It gives `.zyn` files:
    cd editors/intellij/plugin && ./gradlew buildPlugin
    ```
 
-   This downloads IntelliJ to compile against the first time (about 1 GB), and makes
-   `build/distributions/zyn-intellij-0.2.0.zip`.
+   It needs a JDK 25 (what IntelliJ 2026.3 is built with). It downloads IntelliJ to compile against the first
+   time (about 1.5 GB), and makes `build/distributions/zyn-intellij-0.3.0.zip`.
 3. In IntelliJ: *Settings → Plugins → ⚙ → Install Plugin from Disk…*, choose that zip, and restart.
 4. If `zyn` isn't on your PATH: *Settings → Languages & Frameworks → Zyn*, and set the **Zyn command** to it,
    for example `/path/to/zyn-lang/compiler/build/zyn` (on Windows, `zyn.exe`). Programs that import

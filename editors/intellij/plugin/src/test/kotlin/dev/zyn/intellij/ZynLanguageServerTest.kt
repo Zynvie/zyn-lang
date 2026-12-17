@@ -1,7 +1,7 @@
 package dev.zyn.intellij
 
 import com.intellij.codeInsight.daemon.impl.HighlightInfo
-import com.intellij.platform.lsp.api.LspServerManager
+import com.intellij.platform.lsp.api.LspClientManager
 import com.intellij.platform.lsp.api.LspServerState
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.PsiTestUtil
@@ -26,18 +26,16 @@ class ZynLanguageServerTest : BasePlatformTestCase() {
             PsiTestUtil.addContentRoot(module, myFixture.tempDirFixture.getFile("")!!)
             myFixture.configureByText("app.zyn", "let count = 3\nprintln(cout)\n")
             // Test editors don't send IntelliJ's "file opened" event, so start the server the way it would
-            @Suppress("DEPRECATION")
-            val manager = LspServerManager.getInstance(project)
-            @Suppress("DEPRECATION")
-            manager.ensureServerStarted(ZynLspServerSupportProvider::class.java, ZynLspServerDescriptor(project))
+            val manager = LspClientManager.getInstance(project)
+            manager.ensureClientStarted(ZynLspIntegrationProvider::class.java, ZynLspClientDescriptor(project))
             val started = System.currentTimeMillis() + 60_000
             while (System.currentTimeMillis() < started) {
-                val state = manager.getServersForProvider(ZynLspServerSupportProvider::class.java).firstOrNull()?.state
+                val state = manager.getClients(ZynLspIntegrationProvider::class.java).firstOrNull()?.state
                 if (state != null && state != LspServerState.Initializing) break
                 PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
                 Thread.sleep(100)
             }
-            val server = manager.getServersForProvider(ZynLspServerSupportProvider::class.java).single()
+            val server = manager.getClients(ZynLspIntegrationProvider::class.java).single()
             assertEquals(LspServerState.Running, server.state)
             assertEquals("zyn", server.initializeResult?.serverInfo?.name)
             assertTrue(server.initializeResult!!.capabilities.hoverProvider.left)

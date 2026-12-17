@@ -11,7 +11,8 @@ import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
-import com.intellij.platform.lsp.api.LspServerManager
+import com.intellij.platform.lsp.api.LspClientManager
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.FormBuilder
@@ -19,13 +20,14 @@ import com.intellij.util.ui.UIUtil
 import javax.swing.JComponent
 import javax.swing.JPanel
 
-/** Settings → Languages & Frameworks → Zyn: where zyn is, and the classpath for Java classes. */
+/** Settings → Languages & Frameworks → Zyn: where zyn is, the classpath for Java classes, and formatting as you type. */
 @Service(Service.Level.APP)
 @State(name = "ZynSettings", storages = [Storage("zyn.xml")])
 class ZynSettings : SimplePersistentStateComponent<ZynSettings.Options>(Options()) {
     class Options : BaseState() {
         var zynPath by string("")
         var classpath by string("")
+        var formatOnType by property(false)
     }
 
     companion object {
@@ -36,6 +38,7 @@ class ZynSettings : SimplePersistentStateComponent<ZynSettings.Options>(Options(
 class ZynConfigurable : Configurable {
     private val path = TextFieldWithBrowseButton()
     private val classpath = JBTextField()
+    private val formatOnType = JBCheckBox("Format code as you type")
 
     override fun getDisplayName() = "Zyn"
 
@@ -50,23 +53,25 @@ class ZynConfigurable : Configurable {
             .addComponentToRightColumn(hint("Empty: zyn from the PATH. For example /path/to/zyn-lang/compiler/build/zyn"))
             .addLabeledComponent("Java classpath:", classpath)
             .addComponentToRightColumn(hint("Jars with Java classes your programs import, like zyn's --classpath (for example libs/*)"))
+            .addComponent(formatOnType)
+            .addComponent(hint("Lines are formatted when you type } or press Enter. Off by default: Code → Reformat Code still formats on request"))
             .addComponentFillVertically(JPanel(), 0)
             .panel
     }
 
     override fun isModified(): Boolean {
         val s = ZynSettings.getInstance().state
-        return path.text != (s.zynPath ?: "") || classpath.text != (s.classpath ?: "")
+        return path.text != (s.zynPath ?: "") || classpath.text != (s.classpath ?: "") || formatOnType.isSelected != s.formatOnType
     }
 
     override fun apply() {
         val s = ZynSettings.getInstance().state
         s.zynPath = path.text.trim()
         s.classpath = classpath.text.trim()
+        s.formatOnType = formatOnType.isSelected
         // Start the language servers again with the new settings
         for (project in ProjectManager.getInstance().openProjects) {
-            @Suppress("DEPRECATION")
-            LspServerManager.getInstance(project).stopAndRestartIfNeeded(ZynLspServerSupportProvider::class.java)
+            LspClientManager.getInstance(project).stopAndRestartClientsIfNeeded(ZynLspIntegrationProvider::class.java)
         }
     }
 
@@ -74,5 +79,6 @@ class ZynConfigurable : Configurable {
         val s = ZynSettings.getInstance().state
         path.text = s.zynPath ?: ""
         classpath.text = s.classpath ?: ""
+        formatOnType.isSelected = s.formatOnType
     }
 }

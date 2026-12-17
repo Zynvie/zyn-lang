@@ -1,6 +1,8 @@
 package dev.zyn.intellij
 
 import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.platform.lsp.api.customization.LspOnTypeFormattingDisabled
+import com.intellij.platform.lsp.api.customization.LspOnTypeFormattingSupport
 import com.intellij.psi.TokenType
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 
@@ -70,12 +72,25 @@ class ZynPluginTest : BasePlatformTestCase() {
         settings.zynPath = "/opt/zyn/bin/zyn"
         settings.classpath = "libs/*"
         try {
-            val descriptor = ZynLspServerDescriptor(project)
+            val descriptor = ZynLspClientDescriptor(project)
             assertEquals("/opt/zyn/bin/zyn lsp", descriptor.createCommandLine().commandLineString)
             assertEquals(mapOf("classpath" to "libs/*"), descriptor.createInitializationOptions())
         } finally {
             settings.zynPath = ""
             settings.classpath = ""
+        }
+    }
+
+    fun testFormattingAsYouTypeIsOffUnlessTurnedOn() {
+        val settings = ZynSettings.getInstance().state
+        val customization = ZynLspClientDescriptor(project).lspCustomization
+        assertFalse(settings.formatOnType)
+        assertSame(LspOnTypeFormattingDisabled, customization.onTypeFormattingCustomizer)
+        settings.formatOnType = true
+        try {
+            assertTrue(customization.onTypeFormattingCustomizer is LspOnTypeFormattingSupport)
+        } finally {
+            settings.formatOnType = false
         }
     }
 }

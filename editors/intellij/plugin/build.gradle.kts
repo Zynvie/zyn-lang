@@ -8,9 +8,9 @@ plugins {
 }
 
 group = "dev.zyn"
-version = "0.2.0"
+version = "0.3.0"
 
-// Java 21 bytecode (what IntelliJ 2025.2 runs on), built by whichever JDK you have: 21 or newer
+// Java 21 bytecode (what IntelliJ 2026.1 runs on), built by whichever JDK you have: 21 or newer
 java {
     sourceCompatibility = JavaVersion.VERSION_21
     targetCompatibility = JavaVersion.VERSION_21
@@ -21,12 +21,18 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 kotlin {
-    // A new compiler (it reads newer IDEs' libraries), producing code for the Kotlin that IntelliJ 2025.2 bundles
+    // A new compiler (it reads newer IDEs' libraries), producing code that the Kotlin IntelliJ 2026.1 bundles can run
     compilerOptions {
         jvmTarget = JvmTarget.JVM_21
         languageVersion = KotlinVersion.KOTLIN_2_2
         apiVersion = KotlinVersion.KOTLIN_2_2
     }
+}
+
+// The IntelliJ plugin sets the Kotlin tasks' target to the platform's Java (25 for 2026.3): back to 21, like the
+// Java tasks, so the plugin also runs in 2026.1
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    compilerOptions.jvmTarget = JvmTarget.JVM_21
 }
 
 repositories {
@@ -38,7 +44,7 @@ repositories {
 
 dependencies {
     intellijPlatform {
-        intellijIdeaUltimate(providers.gradleProperty("platformVersion"))
+        intellijIdea(providers.gradleProperty("platformVersion"))
         testFramework(TestFrameworkType.Platform)
     }
     testImplementation("junit:junit:4.13.2")
@@ -59,6 +65,6 @@ intellijPlatform {
 
 tasks.test {
     // The real zyn, for the test that talks to its language server (it's skipped if zyn isn't built)
-    val zyn = rootDir.resolve("../../../build/install/zyn/bin/zyn").canonicalFile
+    val zyn = rootDir.resolve("../../../compiler/build/zyn").canonicalFile
     if (zyn.exists()) systemProperty("zyn.command", zyn.path)
 }
