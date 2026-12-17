@@ -1,0 +1,237 @@
+// The prepare blocks and tasks of build.zyn.
+//
+// A prepare block makes files the build uses, once: its steps run in its own folder of ~/.zyn/prepared, named
+// after its steps, so changing them prepares it again. A file marks a folder whose steps all worked; a folder
+// without it is from steps that stopped, and is made again. The files prepare blocks download are kept in
+// zyn.lock by their SHA-256, so a download that changes is an error.
+//
+// A task is steps that `zyn task <name>` runs in the project's folder, after the tasks it depends on.
+
+import project.{Project, Prepare, Task, Step, lockFile, commandLineProperties}
+import report.{stop, catchingErrors}
+import syntax.token.{Pos}
+import paths.{isAbsolute, nameOf, parentOf}
+import check.java.{JavaClasses, jdkCommand}
+import check.builtins.{ZYN_VERSION}
+import maven.{Lock, LockedDownload, readLock, writeLock}
+
+// The file that marks a prepared folder
+let PREPARED_MARKER = ".zyn-prepared"
+
+fn isPrepared(p: Prepare): Bool = fileExists("{p.dir}/{PREPARED_MARKER}")
+
+fn prepareError(message: String, pos: Pos): Nothing = stop("Prepare error", message, pos)
+
+fn taskError(message: String, pos: Pos): Nothing = stop("Task error", message, pos)
+
+// Runs the prepare blocks that haven't run yet (with [again], all of them). The downloads of zyn.lock that no
+// prepare block has any more are taken out of it
+fn runPrepares(project: Project, again: Bool, log: (String) -> Unit) {
+    let todo = project.prepares.filter({ p -> again || !isPrepared(p) })
+    let lock = readLock(project.lockFile())
+    let urls = project.prepares.flatMap({ p -> p.steps.filter({ s -> s.kind == "download" }).map({ s -> s.args[0] }) })
+    let downloads = mutableMapOf<String, LockedDownload>()
+    for d in lock?.downloads ?? [] {
+        if urls.contains(d.url) {
+            downloads[d.url] = d
+        }
+    }
+    if todo.isNotEmpty() {
+        let java = JavaClasses([])
+        for p in todo {
+            log("Preparing {p.name}...")
+            deleteAll(p.dir)
+            makeDirectory(p.dir)
+            match catchingErrors({ prepareSteps(p, java, downloads, log) }) {
+                Ok(_) -> {}
+                Err(e) -> {
+                    java.close()
+                    deleteAll(p.dir)
+                    stop(e.kind, e.message, e.pos)
+                }
+            }
+            writeFile("{p.dir}/{PREPARED_MARKER}", "")
+        }
+        java.close()
+    }
+    let kept = mutableListOf<LockedDownload>()
+    for u in urls.distinct() {
+        let d = downloads[u]
+        if d != null {
+            kept.add(d)
+        }
+    }
+    if lock != null || kept.isNotEmpty() {
+        let updated = Lock(lock?.key ?? "none", lock?.artifacts ?? [], kept)
+        if updated.key == "none" && kept.isEmpty() {
+            deleteFile(project.lockFile())
+        } else {
+            writeLock(updated, project.lockFile())
+        }
+    }
+}
+
+// The prepare blocks the dependencies use that haven't run yet
+fn unprepared(project: Project): List<Prepare> =
+    project.prepares.filter({ p -> !isPrepared(p) && project.dependencies.any({ d -> (d.files ?? []).any({ f -> f.startsWith(p.dir + "/") }) }) })
+
+fn prepareSteps(p: Prepare, java: JavaClasses, downloads: MutableMap<String, LockedDownload>, log: (String) -> Unit) {
+    for s in p.steps {
+        let a = s.args
+        match s.kind {
+            "download" -> {
+                let url = a[0]
+                let file = "{p.dir}/{a[1]}"
+                log("Downloading {url}...")
+                match java.fetch(url, file, "Zyn/{ZYN_VERSION}") {
+                    Ok(found) -> if !found { prepareError("There's nothing at {url}", s.pos) }
+                    Err(message) -> prepareError(message, s.pos)
+                }
+                let hash = match java.sha256(file) {
+                    Ok(h) -> h
+                    Err(message) -> prepareError(message, s.pos)
+                }
+                let locked = downloads[url]
+                if locked != null && locked.sha256 != hash.sha256 {
+                    prepareError("The file at {url} isn't what zyn.lock says it should be (its SHA-256 differs). " +
+                        "If it really changed, take its line out of zyn.lock.", s.pos)
+                }
+                downloads[url] = LockedDownload(url, hash.size, hash.sha256)
+            }
+            "unzip" -> {
+                let into = if a.size > 1 { "{p.dir}/{a[1]}" } else { p.dir }
+                makeDirectory(into)
+                match java.unzip("{p.dir}/{a[0]}", into) {
+                    Ok(_) -> {}
+                    Err(message) -> prepareError(message, s.pos)
+                }
+            }
+            _ -> runProgram(a, p.dir, s.pos, { m, pos -> prepareError(m, pos) })
+        }
+    }
+}
+
+// Runs a program, attached to this one, in [folder]: "java", "javac" and "jar" are the JDK's
+fn runProgram(args: List<String>, folder: String, pos: Pos, error: (String, Pos) -> Nothing) {
+    let program = if ["java", "javac", "jar"].contains(args[0]) { jdkCommand(args[0]) } else { args[0] }
+    match runAttached([program] + args.drop(1), folder) {
+        Ok(0) -> {}
+        Ok(code) -> error("'{args.joinToString(" ")}' ended with exit code {code}", pos)
+        Err(message) -> error(message, pos)
+    }
+}
+
+// Runs the task [name], after the tasks it depends on (each once). The prepare blocks whose files their steps use
+// are run first, if they haven't run
+fn runTask(project: Project, name: String, log: (String) -> Unit) {
+    let order = mutableListOf<Task>()
+    taskOrder(project, name, order, [], null)
+    let args = order.flatMap({ t -> t.steps.flatMap({ s -> s.args }) })
+    if project.prepares.any({ p -> !isPrepared(p) && args.any({ a -> a.startsWith(p.dir + "/") }) }) {
+        runPrepares(project, false, log)
+    }
+    for t in order {
+        log("> {t.name}")
+        for s in t.steps {
+            taskStep(project, s)
+        }
+    }
+}
+
+// Adds [name] to [order] after the tasks it depends on. [path]: the tasks that depend on it, to find circles
+fn taskOrder(project: Project, name: String, order: MutableList<Task>, path: List<String>, pos: Pos?) {
+    if order.any({ t -> t.name == name }) {
+        return
+    }
+    let task = project.tasks.find({ t -> t.name == name }) ?? taskError("There's no task '{name}'", pos ?? Pos(0, 0, ""))
+    if path.contains(name) {
+        taskError("Tasks depend on each other in a circle: {(path.drop(path.indexOf(name)) + [name]).joinToString(" -> ")}", task.pos)
+    }
+    for other in task.dependsOn {
+        taskOrder(project, other, order, path + [name], task.pos)
+    }
+    order.add(task)
+}
+
+fn taskStep(project: Project, s: Step) {
+    let e = s.error
+    if e != null {
+        stop(e.kind, e.message, e.pos)
+    }
+    let a = s.args
+    let path = { p: String -> if isAbsolute(p) { p } else { "{project.dir}/{p}" } }
+    match s.kind {
+        "run" -> runProgram(a, project.dir, s.pos, { m, pos -> taskError(m, pos) })
+        "zyn" -> {
+            let properties = mutableListOf<String>()
+            commandLineProperties.forEach({ k, v -> properties.add("-P{k}={v}") })
+            match runAttached([executablePath() ?? "zyn"] + a + properties, project.dir) {
+                Ok(0) -> {}
+                Ok(code) -> taskError("'zyn {a.joinToString(" ")}' ended with exit code {code}", s.pos)
+                Err(message) -> taskError(message, s.pos)
+            }
+        }
+        "copy" -> {
+            let from = path(a[0])
+            if !fileExists(from) {
+                taskError("There's no file or folder '{a[0]}' to copy", s.pos)
+            }
+            let to = if a[1].endsWith("/") || isDirectory(path(a[1])) { "{path(a[1])}/{nameOf(from)}" } else { path(a[1]) }
+            let problem = copyAll(from, to)
+            if problem != null {
+                taskError(problem, s.pos)
+            }
+        }
+        _ -> {
+            for p in a {
+                if fileExists(path(p)) {
+                    match deleteAll(path(p)) {
+                        Ok(_) -> {}
+                        Err(message) -> taskError(message, s.pos)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Copies a file, or a folder and everything in it, making the folders [to] is in. Gives what went wrong, if anything
+fn copyAll(from: String, to: String): String? {
+    if isDirectory(from) {
+        match makeDirectory(to) {
+            Err(e) -> return e
+            Ok(_) -> {}
+        }
+        for name in listFiles(from).getOrElse([]) {
+            let problem = copyAll("{from}/{name}", "{to}/{name}")
+            if problem != null {
+                return problem
+            }
+        }
+        return null
+    }
+    let parent = parentOf(to)
+    if parent != null {
+        makeDirectory(parent)
+    }
+    return match readFile(from) {
+        Ok(content) -> match writeFile(to, content) {
+            Ok(_) -> null
+            Err(e) -> e
+        }
+        Err(e) -> e
+    }
+}
+
+// Deletes a file, or a folder and everything in it
+fn deleteAll(path: String): Result<Unit, String> {
+    if isDirectory(path) {
+        for name in listFiles(path).getOrElse([]) {
+            match deleteAll("{path}/{name}") {
+                Err(e) -> return Err(e)
+                Ok(_) -> {}
+            }
+        }
+    }
+    return deleteFile(path)
+}

@@ -1,0 +1,74 @@
+exit 0
+stdout
+| == tasks
+| hello          Runs the app
+| deploy         Copies what was prepared (after hello)
+| fails
+| loop           (after loop)
+| needsProperty
+| == project
+| implementation: files(DIR/home/prepared/stuff-HASH/again.jar)
+| prepare: stuff (download, unzip, run; not prepared yet)
+| task: hello: Runs the app
+| task: deploy: Copies what was prepared
+| task: fails
+| task: loop
+| task: needsProperty
+| == prepare
+| Preparing stuff...
+| Downloading file://DIR/files.zip...
+| stuff: DIR/home/prepared/stuff-HASH
+| inputs none
+| download SHA 512 file://DIR/files.zip
+| .
+| ..
+| .zyn-prepared
+| again.jar
+| files.zip
+| out
+| == again, already prepared
+| stuff: DIR/home/prepared/stuff-HASH
+| == task deploy
+| > hello
+| Hello from the app
+| > deploy
+| a
+| no deployed folder
+| == run prepares what's missing
+| Preparing stuff...
+| Downloading file://DIR/files.zip...
+| Hello from the app
+| == a download that changed
+| Preparing stuff...
+| Downloading file://DIR/files.zip...
+| Prepare error: The file at file://DIR/files.zip isn't what zyn.lock says it should be (its SHA-256 differs). If it really changed, take its line out of zyn.lock.
+|   --> build.zyn:6:13
+|   |
+| 6 |     download("file://DIR/files.zip", "files.zip")
+|   |             ^
+| 0
+| == taken out of zyn.lock, it's downloaded again
+| Preparing stuff...
+| Downloading file://DIR/files.zip...
+| stuff: DIR/home/prepared/stuff-HASH
+| == failing tasks
+| > fails
+| Task error: 'java -cp nothing NoSuchClass' ended with exit code 1
+|    --> build.zyn:27:8
+|    |
+| 27 |     run("java", "-cp", "nothing", "NoSuchClass")
+|    |        ^
+| Task error: Tasks depend on each other in a circle: loop -> loop
+|    --> build.zyn:30:5
+|    |
+| 30 | task("loop") {
+|    |     ^
+| > needsProperty
+| Build file error: The property 'which' isn't set. Set it in zyn.properties (the project's, or DIR/home/zyn.properties), with -Pwhich=..., or with the environment variable ZYN_PROP_WHICH
+|    --> build.zyn:35:24
+|    |
+| 35 |     zyn("run", property("which"))
+|    |                        ^
+| Error: there's no task 'nope' in build.zyn
+| The tasks are: hello, deploy, fails, loop, needsProperty
+stderr

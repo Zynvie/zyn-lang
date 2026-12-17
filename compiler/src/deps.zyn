@@ -14,6 +14,7 @@ import syntax.token.{Pos}
 import paths.{isAbsolute, normalize}
 import gen.zig.{onWindows}
 import maven.{LockedArtifact, mavenArtifacts, localRepository}
+import tasks.{runPrepares, unprepared}
 
 // [bundle], what `zyn build` puts in the jar, is the same as what the program runs with: [runtime]
 data Classpaths(compile: List<String>, runtime: List<String>, tests: List<String>)
@@ -70,7 +71,15 @@ fn addJars(dir: String, recursive: Bool, out: MutableList<String>) {
 // The project's classpaths. Maven dependencies come from zyn.lock while it's up to date with build.zyn, so nothing
 // is resolved (or downloaded) again; otherwise they're resolved, and zyn.lock is written. Mistakes stop it (see
 // report.catchingErrors): a "Build file error", or a "Dependency error" (at line 0 when it's about no line)
-fn projectClasspaths(project: Project, offline: Bool, update: Bool, log: (String) -> Unit): Classpaths {
+// The prepare blocks that haven't run are run first when [mayPrepare] (the language server doesn't: it says so)
+fn projectClasspaths(project: Project, offline: Bool, update: Bool, mayPrepare: Bool, log: (String) -> Unit): Classpaths {
+    let waiting = unprepared(project)
+    if waiting.isNotEmpty() {
+        if !mayPrepare {
+            stop("Prepare error", "'{waiting[0].name}' isn't prepared yet: run zyn prepare (or zyn build, run or test)", waiting[0].pos)
+        }
+        runPrepares(project, false, log)
+    }
     let local = mutableMapOf<String, MutableList<String>>()
     for d in project.dependencies {
         let paths = d.files

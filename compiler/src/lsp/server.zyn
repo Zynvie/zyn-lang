@@ -16,7 +16,7 @@ import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, u
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
 import json.{Json, parseJson, write, get, text, int, bool, items, isNull}
 import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
-import project.{Project, BUILD_FILE, BUILD_INFO_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, JAVA_PROPERTIES, RESOURCES_PROPERTIES, RESOURCES_FUNCTIONS, JAR_PROPERTIES, VALUE_FUNCTIONS, readProject, findProjectDir, importRoot, sourceFiles, addFilesIn, buildInfoSource}
+import project.{Project, BUILD_FILE, BUILD_INFO_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, JAVA_PROPERTIES, RESOURCES_PROPERTIES, RESOURCES_FUNCTIONS, JAR_PROPERTIES, VALUE_FUNCTIONS, PREPARE_FUNCTIONS, TASK_FUNCTIONS, readProject, findProjectDir, importRoot, sourceFiles, addFilesIn, buildInfoSource}
 import report.{catchingErrors, StopError}
 import deps.{expandClasspath, projectClasspaths}
 import maven.{localRepository}
@@ -610,9 +610,9 @@ class LanguageServer(let output: (Json) -> Unit) {
         if project != null {
             // Quick when zyn.lock is up to date and its jars are downloaded. Otherwise they're resolved and
             // downloaded now, once
-            var found = catchingErrors({ projectClasspaths(project, true, false, { line -> eprintln(line) }) })
+            var found = catchingErrors({ projectClasspaths(project, true, false, false, { line -> eprintln(line) }) })
             if found is Err {
-                found = catchingErrors({ projectClasspaths(project, false, false, { line -> eprintln(line) }) })
+                found = catchingErrors({ projectClasspaths(project, false, false, false, { line -> eprintln(line) }) })
             }
             match found {
                 Ok(paths) -> state.classpath = paths.tests
@@ -2712,7 +2712,14 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
                 item("files", 3, "local jars or folders")
                 for name in VALUE_FUNCTIONS {
-                    item(name, 3, "a property: from -Pkey=value, ZYN_PROP_KEY, or zyn.properties")
+                    item(name, 3, stepDoc(name))
+                }
+            } else if block == "prepare" || block == "task" {
+                for name in if block == "prepare" { PREPARE_FUNCTIONS } else { TASK_FUNCTIONS } {
+                    item(name, 3, stepDoc(name))
+                }
+                for name in VALUE_FUNCTIONS {
+                    item(name, 3, stepDoc(name))
                 }
             } else {
                 for name in BLOCKS {
@@ -3692,7 +3699,20 @@ fn importBeingWritten(before: String): ImportTyped? {
     return null
 }
 
-// In build.zyn, the block the end of [text] is in: project, repositories or dependencies (null for none)
+// What a step of a prepare block or task, or a function of build.zyn's values, does
+fn stepDoc(name: String): String = match name {
+    "download" -> "download(url, file): downloads url into the prepare's folder"
+    "unzip" -> "unzip(file) or unzip(file, folder): extracts a zip or jar"
+    "run" -> "run(program, args...): runs a program (java, javac and jar are the JDK's)"
+    "copy" -> "copy(from, to): copies a file or folder (into to, if it's a folder or ends with /)"
+    "delete" -> "delete(paths...): deletes files or folders"
+    "zyn" -> "zyn(args...): runs zyn, like zyn(\"build\")"
+    "dependsOn" -> "dependsOn(tasks...): runs these tasks first"
+    "prepared" -> "prepared(\"name\", paths...): files a prepare block made"
+    _ -> "a property: from -Pkey=value, ZYN_PROP_KEY, or zyn.properties"
+}
+
+// In build.zyn, the block the end of [text] is in, like dependencies or task (null for none)
 fn openBlock(text: String): String? {
     let chars = text.toList()
     for i in 0..<chars.size {
@@ -3703,6 +3723,16 @@ fn openBlock(text: String): String? {
             var j = i + block.length
             while j < chars.size && chars[j].isWhitespace() {
                 j += 1
+            }
+            // prepare("name") { and task("name", "what it does") {
+            if j < chars.size && chars[j] == '(' && (block == "prepare" || block == "task") {
+                while j < chars.size && chars[j] != ')' {
+                    j += 1
+                }
+                j += 1
+                while j < chars.size && chars[j].isWhitespace() {
+                    j += 1
+                }
             }
             if j < chars.size && chars[j] == '{' && !text.substring(j).contains("}") {
                 return block

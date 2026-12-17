@@ -58,6 +58,7 @@ import init.{initProject}
 import interp.run.{interpret, Ran}
 import interp.repl.{Repl}
 import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
+import tasks.{runPrepares, runTask, deleteAll, isPrepared}
 import project.{Project, BUILD_FILE, BUILD_INFO_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral}
 
 fn main(args: List<String>) {
@@ -83,6 +84,9 @@ fn command(args: List<String>) {
         "init" -> initProject(args.drop(1))
         "deps" -> showDependencies(args.drop(1))
         "clean" -> clean(args.drop(1))
+        "prepare" -> prepare(args.drop(1))
+        "task" -> task(args.drop(1))
+        "tasks" -> listTasks(args.drop(1))
         "--version" -> println("zyn {ZYN_VERSION}")
         "-v" -> println("zyn {ZYN_VERSION}")
         "--help" -> help()
@@ -184,6 +188,9 @@ let USAGE = [
     "       zyn build --native [FILE] [-o OUT] [--target SYSTEM]",
     "       zyn deps [--update] [--offline] [-Pkey=value]",
     "       zyn clean",
+    "       zyn prepare [--again] [-Pkey=value]",
+    "       zyn task NAME [-Pkey=value]",
+    "       zyn tasks",
     "       zyn repl",
     "       zyn fmt [--check] [FILES OR FOLDERS...]",
     "       zyn init [NAME]",
@@ -323,17 +330,80 @@ fn clean(args: List<String>) {
     }
 }
 
-// Deletes a file, or a folder and everything in it
-fn deleteAll(path: String): Result<Unit, String> {
-    if isDirectory(path) {
-        for name in listFiles(path).getOrElse([]) {
-            match deleteAll("{path}/{name}") {
-                Err(e) -> return Err(e)
-                Ok(_) -> {}
-            }
+// zyn prepare [--again]: runs the project's prepare blocks that haven't run (all of them, with --again)
+fn prepare(args: List<String>) {
+    let again = args.contains("--again")
+    if args.any({ a -> a != "--again" && !commandLineProperty(a) }) {
+        eprintln("Usage: zyn prepare [--again] [-Pkey=value]")
+        exit(64)
+    }
+    let project = projectAt(currentFolder()) ?? noProject("prepare")
+    if project.prepares.isEmpty() {
+        println("{project.name} has no prepare blocks. They make files the build uses, like:\n\n" +
+            "prepare(\"server\") \{\n    download(\"https://example.com/server.jar\", \"server.jar\")\n\}")
+        return
+    }
+    buildStep(project, { runPrepares(project, again, { message -> eprintln(message) }) })
+    for p in project.prepares {
+        println("{p.name}: {shortPath(p.dir)}")
+    }
+}
+
+// zyn task NAME: runs a task of build.zyn, after the tasks it depends on
+fn task(args: List<String>) {
+    let rest = args.filter({ a -> !commandLineProperty(a) })
+    if rest.size != 1 {
+        eprintln("Usage: zyn task NAME [-Pkey=value]")
+        exit(64)
+    }
+    let project = projectAt(currentFolder()) ?? noProject("run a task of")
+    if !project.tasks.any({ t -> t.name == rest[0] }) {
+        eprintln("Error: there's no task '{rest[0]}' in {shortPath(project.buildFile())}")
+        if project.tasks.isNotEmpty() {
+            eprintln("The tasks are: {project.tasks.map({ t -> t.name }).joinToString(", ")}")
+        }
+        exit(64)
+    }
+    buildStep(project, { runTask(project, rest[0], { message -> eprintln(message) }) })
+}
+
+// zyn tasks: the tasks of build.zyn, with what they do
+fn listTasks(args: List<String>) {
+    if args.any({ a -> !commandLineProperty(a) }) {
+        eprintln("Usage: zyn tasks")
+        exit(64)
+    }
+    let project = projectAt(currentFolder()) ?? noProject("list the tasks of")
+    if project.tasks.isEmpty() {
+        println("{project.name} has no tasks. Add some to build.zyn, like:\n\n" +
+            "task(\"hello\", \"Says hello\") \{\n    run(\"echo\", \"Hello\")\n\}")
+        return
+    }
+    let width = project.tasks.map({ t -> t.name.length }).maxOrNull() ?? 0
+    for t in project.tasks {
+        let after = if t.dependsOn.isEmpty() { "" } else { " (after {t.dependsOn.joinToString(", ")})" }
+        let text = (t.description + after).trim()
+        println(if text.isEmpty() { t.name } else { t.name + " ".repeat(width - t.name.length) + "  " + text })
+    }
+}
+
+// Runs [work] (prepare blocks or tasks), showing the error that stops it
+fn buildStep(project: Project, work: () -> Unit) {
+    match catchingErrors(work) {
+        Ok(_) -> {}
+        Err(error) -> {
+            printBuildError(error, project)
+            exit(buildErrorCode(error))
         }
     }
-    return deleteFile(path)
+}
+
+// The exit code for an error of build.zyn: a dependency that can't be had, a step that failed, or a mistake
+fn buildErrorCode(error: StopError): Int = match error.kind {
+    "Dependency error" -> 69
+    "Prepare error" -> 1
+    "Task error" -> 1
+    _ -> 65
 }
 
 // zyn project: the project, as build.zyn describes it
@@ -377,6 +447,13 @@ fn showProject(start: String) {
     if project.jar.sourcesJar {
         println("sources jar: yes")
     }
+    for p in project.prepares {
+        println("prepare: {p.name} ({p.steps.map({ s -> s.kind }).joinToString(", ")}; " +
+            (if isPrepared(p) { "prepared" } else { "not prepared yet" }) + ")")
+    }
+    for t in project.tasks {
+        println("task: {t.name}" + if t.description.isEmpty() { "" } else { ": {t.description}" })
+    }
 }
 
 // A program to compile: the file to read, the name its errors show, and the folder its imports start from ("" for
@@ -396,11 +473,11 @@ fn workspaceAt(start: String, offline: Bool): Workspace {
     if project == null {
         return Workspace(null, null)
     }
-    match catchingErrors({ projectClasspaths(project, offline, false, { message -> eprintln(message) }) }) {
+    match catchingErrors({ projectClasspaths(project, offline, false, true, { message -> eprintln(message) }) }) {
         Ok(classpaths) -> return Workspace(project, classpaths)
         Err(error) -> {
             printBuildError(error, project)
-            exit(if error.kind == "Dependency error" { 69 } else { 65 })
+            exit(buildErrorCode(error))
         }
     }
 }

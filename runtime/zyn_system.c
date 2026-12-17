@@ -26,6 +26,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 bool zyn_testing(void);
@@ -282,6 +285,14 @@ static bool is_folder(ZynString* folder) {
     if (folder->len == 0) return true;
     DWORD a = attributes(folder);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+ZynVal zs_fn_executablePath__(int line) {
+    (void)line;
+    wchar_t path[32768];
+    DWORD n = GetModuleFileNameW(NULL, path, 32768);
+    if (n == 0 || n >= 32768) return ZYN_NULLV;
+    return zyn_v_str(narrow(path, (int)n));
 }
 
 ZynVal zs_fn_env__s(ZynString* name, int line) {
@@ -623,6 +634,22 @@ static long proc_wait(Proc* p) {
 #else
 
 /* ---- POSIX ---- */
+
+ZynVal zs_fn_executablePath__(int line) {
+    (void)line;
+    char* found = NULL;
+#if defined(__APPLE__)
+    char buf[4096];
+    uint32_t size = sizeof buf;
+    if (_NSGetExecutablePath(buf, &size) == 0) found = realpath(buf, NULL);
+#elif defined(__linux__)
+    found = realpath("/proc/self/exe", NULL);
+#endif
+    if (found == NULL) return ZYN_NULLV;
+    ZynString* s = zyn_string(found, (int64_t)strlen(found));
+    free(found);
+    return zyn_v_str(s);
+}
 
 ZynVal zs_fn_env__s(ZynString* name, int line) {
     (void)line;

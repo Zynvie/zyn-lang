@@ -18,6 +18,14 @@ stdout
 | run: 65
 | run: 65
 | run: 65
+| run: 65
+| run: 65
+| run: 65
+| run: 65
+| run: 65
+| run: 65
+| run: 65
+| run: 65
 stderr
 | Build file error: Unknown function 'implemntation' in 'dependencies { }'. Did you mean 'implementation'?
 |   --> build.zyn:2:5
@@ -44,7 +52,7 @@ stderr
 |   |
 | 1 | var v = "1"
 |   | ^
-| Build file error: Unknown block 'println'. A build file has the blocks 'project', 'repositories', 'dependencies', 'java', 'resources', 'buildInfo', 'jar'
+| Build file error: Unknown block 'println'. A build file has the blocks 'project', 'repositories', 'dependencies', 'java', 'resources', 'buildInfo', 'jar', 'prepare', 'task'
 |   --> build.zyn:1:1
 |   |
 | 1 | println("hi")
@@ -69,7 +77,7 @@ stderr
 |   |
 | 2 |   implementation("a:b:{nope}")
 |   |                        ^
-| Build file error: build.zyn can only have 'let's and the blocks 'project', 'repositories', 'dependencies', 'java', 'resources', 'buildInfo', 'jar'
+| Build file error: build.zyn can only have 'let's and the blocks 'project', 'repositories', 'dependencies', 'java', 'resources', 'buildInfo', 'jar', 'prepare', 'task'
 |   --> build.zyn:1:1
 |   |
 | 1 | fn f() {}
@@ -94,7 +102,7 @@ stderr
 |   |
 | 2 |   manifest("Main-Class", "x")
 |   |            ^
-| Build file error: build.zyn's values can only call property(...)
+| Build file error: build.zyn's values can only call property(...), prepared(...)
 |   --> build.zyn:2:25
 |   |
 | 2 |   implementation(propety("lib"))
@@ -109,3 +117,43 @@ stderr
 |   |
 | 2 |   placeholder("version", "2")
 |   |               ^
+| Build file error: Write it as prepare("name") { download(...) }
+|   --> build.zyn:1:1
+|   |
+| 1 | prepare {
+|   | ^
+| Build file error: prepare("server") has no steps
+|   --> build.zyn:1:8
+|   |
+| 1 | prepare("server") {
+|   |        ^
+| Build file error: Unknown step 'wait' in 'task { }'. Its steps are 'run', 'copy', 'delete', 'zyn', 'dependsOn'
+|   --> build.zyn:2:3
+|   |
+| 2 |   wait(1)
+|   |   ^
+| Build file error: There's no task 'build'. The tasks are 'deploy'
+|   --> build.zyn:1:5
+|   |
+| 1 | task("deploy") {
+|   |     ^
+| Build file error: There's no prepare 'server' above this: add a prepare("server") { ... } block before it
+|   --> build.zyn:2:27
+|   |
+| 2 |   implementation(prepared("server", "a.jar"))
+|   |                           ^
+| Build file error: 'example.com/a.jar' isn't a URL (http://, https:// or file:)
+|   --> build.zyn:2:12
+|   |
+| 2 |   download("example.com/a.jar", "a.jar")
+|   |            ^
+| Build file error: A prepare's files are in its own folder: '../a.zip' would be outside it
+|   --> build.zyn:2:8
+|   |
+| 2 |   unzip("../a.zip")
+|   |        ^
+| Build file error: There's already a task 'a'
+|   --> build.zyn:3:6
+|   |
+| 3 | task("a") {
+|   |      ^

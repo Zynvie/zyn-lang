@@ -75,6 +75,7 @@ import java.util.zip.ZipFile;
  *                               jar's sources were missing
  *     sha256 <file>             the file's SHA-256, in hex, and its size
  *     copy <from>\t<to>          copies a file
+ *     unzip <zip>\t<folder>     extracts a zip (or jar) into the folder: {"ok": true, "files": n}
  *     properties                the JVM's system properties (java.version, os.name, ...)
  *
  * Types are JSON: {"c": "java.util.Map", "n": 2} is a class (n: how many type parameters it has), with "a": [...]
@@ -113,6 +114,10 @@ public class ZynJava {
                 else if (line.startsWith("sha256 ")) {
                     File f = new File(line.substring(7));
                     answer = "{\"ok\":true,\"sha256\":" + str(Fetch.sha256(f)) + ",\"size\":" + f.length() + "}";
+                }
+                else if (line.startsWith("unzip ")) {
+                    String[] p = line.substring(6).split("\t", -1);
+                    answer = "{\"ok\":true,\"files\":" + unzip(new File(p[0]), new File(p[1])) + "}";
                 }
                 else if (line.startsWith("copy ")) {
                     String[] p = line.substring(5).split("\t", -1);
@@ -1208,6 +1213,30 @@ public class ZynJava {
                     && (upper.endsWith(".SF") || upper.endsWith(".RSA") || upper.endsWith(".DSA") || upper.endsWith(".EC")))
                 || path.equals("module-info.class") || (path.startsWith("META-INF/versions/") && path.endsWith("/module-info.class"));
         }
+    }
+
+    // A zip's files, extracted into [to]. Entries that would land outside it are refused
+    static int unzip(File zip, File to) throws Exception {
+        Path base = to.toPath().toAbsolutePath().normalize();
+        int count = 0;
+        try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(zip)) {
+            Enumeration<? extends java.util.zip.ZipEntry> entries = z.entries();
+            while (entries.hasMoreElements()) {
+                java.util.zip.ZipEntry e = entries.nextElement();
+                Path target = base.resolve(e.getName()).normalize();
+                if (!target.startsWith(base)) throw new java.io.IOException(zip.getName() + " has a file outside its folder: " + e.getName());
+                if (e.isDirectory()) {
+                    Files.createDirectories(target);
+                    continue;
+                }
+                Files.createDirectories(target.getParent());
+                try (InputStream in = z.getInputStream(e)) {
+                    Files.copy(in, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+                count++;
+            }
+        }
+        return count;
     }
 
     // ---- Downloads ----

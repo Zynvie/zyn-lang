@@ -14,9 +14,9 @@ import syntax.ast.{Stmt, Expr, CallNode, TemplatePart, pos}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.suggest.{didYouMean}
-import report.{stop, sources}
+import report.{stop, sources, catchingErrors, StopError}
 import paths.{absolutePath, parentOf, nameOf, relativeTo}
-import gen.zig.{zynHome}
+import gen.zig.{zynHome, hashName}
 
 let BUILD_FILE = "build.zyn"
 let LOCK_FILE = "zyn.lock"
@@ -39,10 +39,22 @@ data JarOptions(excludes: List<String>, manifest: List<KeyValue>, sourcesJar: Bo
 // A `let` of the buildInfo block: a value the program can import from the module buildinfo
 data BuildInfoField(name: String, value: BuildValue, pos: Pos)
 
+// A step of a prepare block or a task: download, unzip, run, copy, delete or zyn, with its arguments. A task's step
+// whose arguments couldn't be worked out (a property that isn't set, say) has the [error], said when it runs
+data Step(kind: String, args: List<String>, pos: Pos, error: StopError?)
+
+// A prepare block: steps that make files the build uses (a server's jars, say), run once in [dir], a folder of
+// ~/.zyn/prepared that depends on the steps
+data Prepare(name: String, steps: List<Step>, dir: String, pos: Pos)
+
+// A task: steps that `zyn task <name>` runs, after the tasks it [dependsOn]
+data Task(name: String, description: String, dependsOn: List<String>, steps: List<Step>, pos: Pos)
+
 // [dir] is absolute; [main] is from it. [javaVersion]: the Java the project needs (and compiles for), if it says.
 // [placeholders]: what ${key} becomes in the text files of resources/ (nothing at all without [expandResources])
 data Project(dir: String, name: String, version: String, main: String, repositories: List<Repository>, dependencies: List<Dependency>, group: String,
-    javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions)
+    javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions,
+    prepares: List<Prepare>, tasks: List<Task>)
 
 fn Coordinates.text(): String = "{group}:{artifact}:{version}" + if classifier != null { ":{classifier}" } else { "" }
 
@@ -139,15 +151,17 @@ fn BuildValue.show(): String = match this {
     Paths(paths) -> "Files({paths})"
 }
 
-let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar"]
+let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar", "prepare", "task"]
 let PROJECT_PROPERTIES = ["name", "version", "main", "group"]
 let JAVA_PROPERTIES = ["version"]
 let RESOURCES_PROPERTIES = ["placeholders"]
 let RESOURCES_FUNCTIONS = ["placeholder"]
 let JAR_PROPERTIES = ["sourcesJar"]
 let JAR_FUNCTIONS = ["exclude", "manifest"]
+let PREPARE_FUNCTIONS = ["download", "unzip", "run"]
+let TASK_FUNCTIONS = ["run", "copy", "delete", "zyn", "dependsOn"]
 // What a build file's values can call
-let VALUE_FUNCTIONS = ["property"]
+let VALUE_FUNCTIONS = ["property", "prepared"]
 // What the module buildinfo always has
 let BUILD_INFO_NAMES = ["NAME", "VERSION", "GROUP", "COMMIT"]
 // The oldest Java Zyn's runtime compiles for
@@ -236,6 +250,8 @@ class BuildFileReader(let dir: String) {
     let excludes = mutableListOf<String>()
     let manifest = mutableListOf<KeyValue>()
     var sourcesJar = false
+    let prepares = mutableListOf<Prepare>()
+    let tasks = mutableListOf<Task>()
     // The properties files, read when a property is first wanted
     var ownProperties: Map<String, String>? = null
     var userProperties: Map<String, String>? = null
@@ -278,7 +294,9 @@ class BuildFileReader(let dir: String) {
                     if call == null || name == null {
                         buildError(blocksText(), at)
                     }
-                    if BLOCKS.contains(name) {
+                    if name == "prepare" || name == "task" {
+                        namedBlock(call, name)
+                    } else if BLOCKS.contains(name) {
                         block(call, name)
                     } else {
                         buildError("Unknown block '{name}'" + hint(name, BLOCKS, "A build file has the blocks"), call.callee.pos())
@@ -308,8 +326,15 @@ class BuildFileReader(let dir: String) {
                 repos.add(r)
             }
         }
+        for t in tasks {
+            for other in t.dependsOn {
+                if !tasks.any({ o -> o.name == other }) {
+                    buildError("There's no task '{other}'" + hint(other, tasks.map({ o -> o.name }), "The tasks are"), t.pos)
+                }
+            }
+        }
         return Project(dir, name, properties["version"] ?? "0.1.0", main, repos, dependencies, group, javaVersion, placeholders,
-            expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar))
+            expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar), prepares, tasks)
     }
 
     // ". Did you mean 'name'?", or else ". The properties are 'name', 'version', ..."
@@ -356,6 +381,146 @@ class BuildFileReader(let dir: String) {
                 _ -> jarSetting(stmt)
             }
         }
+    }
+
+    // prepare("name") \{ ... \} or task("name", "what it does") \{ ... \}
+    fn namedBlock(call: CallNode, kind: String) {
+        let usage = if kind == "prepare" { "prepare(\"name\") \{ download(...) \}" } else { "task(\"name\", \"what it does\") \{ run(...) \}" }
+        let lambda = if call.args.isNotEmpty() { call.args[call.args.size - 1] } else { null }
+        var body: List<Stmt>? = null
+        match lambda {
+            Lambda(params, b, _, _) -> {
+                if params != null {
+                    buildError("'{kind} \{ \}' takes no parameters", call.pos)
+                }
+                body = b.statements
+            }
+            _ -> {}
+        }
+        let statements = body
+        let given = call.args.size - 1
+        if statements == null || call.named.isNotEmpty() || given < 1 || given > (if kind == "task" { 2 } else { 1 }) {
+            buildError("Write it as {usage}", call.callee.pos())
+        }
+        let texts = call.args.take(given).map({ a ->
+            match value(a) {
+                Text(t) -> t
+                _ -> buildError("Write it as {usage}", a.pos())
+            }
+        })
+        let name = texts[0]
+        if name.isEmpty() || !name.toList().all({ c -> isAsciiLetterOrDigit(c) || c == '_' || c == '-' }) {
+            buildError("A {kind}'s name has letters, digits, '_' and '-'", call.args[0].pos())
+        }
+        if (kind == "prepare" && prepares.any({ p -> p.name == name })) || (kind == "task" && tasks.any({ t -> t.name == name })) {
+            buildError("There's already a {kind} '{name}'", call.args[0].pos())
+        }
+        let steps = mutableListOf<Step>()
+        let dependsOn = mutableListOf<String>()
+        for stmt in statements {
+            let c = callOf(match stmt {
+                ExprStmt(e, _, _) -> e
+                _ -> buildError("'{kind} \{ \}' has steps, like " + if kind == "prepare" { "download(...)" } else { "run(...)" }, stmt.pos())
+            }) ?? buildError("'{kind} \{ \}' has steps, like " + if kind == "prepare" { "download(...)" } else { "run(...)" }, stmt.pos())
+            let known = if kind == "prepare" { PREPARE_FUNCTIONS } else { TASK_FUNCTIONS }
+            let fname = variableName(c.callee)
+            if fname == null || !known.contains(fname) {
+                buildError("Unknown step '{fname ?? ""}' in '{kind} \{ \}'" + hint(fname ?? "", known, "Its steps are"), c.callee.pos())
+            }
+            if c.named.isNotEmpty() {
+                buildError("{fname}(...) takes no named arguments", c.pos)
+            }
+            // A prepare's steps must be known now (they make the classpath); a task's are said when it runs
+            var error: StopError? = null
+            var args: List<String> = []
+            if kind == "prepare" {
+                args = stepArgs(c)
+            } else {
+                match catchingErrors({ stepArgs(c) }) {
+                    Ok(a) -> args = a
+                    Err(e) -> error = e
+                }
+            }
+            if fname == "dependsOn" {
+                if c.args.isEmpty() {
+                    buildError("dependsOn(...) takes the names of tasks to run first", c.pos)
+                }
+                dependsOn.addAll(args)
+                continue
+            }
+            let counts = match fname {
+                "download" -> [2, 2]
+                "unzip" -> [1, 2]
+                "copy" -> [2, 2]
+                "delete" -> [1, 1000]
+                _ -> [1, 1000]
+            }
+            if c.args.size < counts[0] || c.args.size > counts[1] {
+                buildError(match fname {
+                    "download" -> "download(url, file) downloads url into file"
+                    "unzip" -> "unzip(file) or unzip(file, folder) extracts a zip or jar"
+                    "copy" -> "copy(from, to) copies a file or folder"
+                    "delete" -> "delete(...) takes the files or folders to delete"
+                    "zyn" -> "zyn(...) runs zyn with these arguments, like zyn(\"build\")"
+                    _ -> "run(...) takes the program to run and its arguments, like run(\"git\", \"pull\")"
+                }, c.pos)
+            }
+            if fname == "download" && !isRepositoryUrl(args[0]) {
+                buildError("'{args[0]}' isn't a URL (http://, https:// or file:)", c.args[0].pos())
+            }
+            steps.add(Step(fname, args, c.pos, error))
+        }
+        if kind == "task" {
+            tasks.add(Task(name, if texts.size > 1 { texts[1] } else { "" }, dependsOn, steps, call.pos))
+            return
+        }
+        if steps.isEmpty() {
+            buildError("prepare(\"{name}\") has no steps", call.pos)
+        }
+        for s in steps {
+            for a in s.args {
+                if s.kind != "run" && (a.startsWith("/") || a.contains("..") || a.contains(":")) && !(s.kind == "download" && a == s.args[0]) {
+                    buildError("A prepare's files are in its own folder: '{a}' would be outside it", s.pos)
+                }
+            }
+        }
+        let text = steps.map({ s -> s.kind + "\t" + s.args.joinToString("\t") }).joinToString("\n")
+        prepares.add(Prepare(name, steps, "{zynHome()}/prepared/{name}-{hashName(text)}", call.pos))
+    }
+
+    // A step's arguments, as strings (prepared(...) gives its paths)
+    fn stepArgs(c: CallNode): List<String> {
+        let out = mutableListOf<String>()
+        for a in c.args {
+            match value(a) {
+                Text(t) -> out.add(t)
+                Number(n) -> out.add("{n}")
+                Paths(paths) -> out.addAll(paths)
+                _ -> buildError("A step takes strings", a.pos())
+            }
+        }
+        return out
+    }
+
+    // prepared("name", "path", ...): files a prepare block made, for dependencies and tasks
+    fn preparedCall(c: CallNode): BuildValue {
+        if c.named.isNotEmpty() || c.args.size < 2 {
+            buildError("prepared(...) takes a prepare's name and its files: prepared(\"paper\", \"libraries/**\")", c.pos)
+        }
+        let texts = c.args.map({ a ->
+            match value(a) {
+                Text(t) -> t
+                _ -> buildError("prepared(...) takes strings", a.pos())
+            }
+        })
+        let p = prepares.find({ p -> p.name == texts[0] }) ?? buildError("There's no prepare '{texts[0]}' above this" +
+            (if prepares.isEmpty() { ": add a prepare(\"{texts[0]}\") \{ ... \} block before it" } else { hint(texts[0], prepares.map({ p -> p.name }), "The prepares are") }), c.args[0].pos())
+        for i in 1..<texts.size {
+            if texts[i].startsWith("/") || texts[i].contains("..") {
+                buildError("prepared(...) takes paths in the prepare's folder", c.args[i].pos())
+            }
+        }
+        return Paths(texts.drop(1).map({ t -> "{p.dir}/{t}" }))
     }
 
     // `name = value` in a block that only has [known] properties, or null if [stmt] isn't an assignment
@@ -640,6 +805,9 @@ class BuildFileReader(let dir: String) {
             let fname = variableName(c.callee)
             if fname == "property" {
                 return propertyCall(c)
+            }
+            if fname == "prepared" {
+                return preparedCall(c)
             }
             buildError("build.zyn's values can only call " + VALUE_FUNCTIONS.map({ f -> "{f}(...)" }).joinToString(", "), c.pos)
         }

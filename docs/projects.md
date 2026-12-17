@@ -30,6 +30,9 @@ Inside a project, the commands need no file name:
 | `zyn build --native` | Builds `build/<name>`, an executable (if the project uses no Java libraries) |
 | `zyn deps` | Shows the dependencies as a tree |
 | `zyn clean` | Deletes `build/` |
+| `zyn prepare` | Runs the [prepare blocks](#preparing-files) that haven't run |
+| `zyn task <name>` | Runs one of the project's [tasks](#tasks) |
+| `zyn tasks` | Lists the tasks, with what they do |
 
 They work from any folder inside the project. Naming a file still works too: `zyn run src/tool.zyn` runs another program of the project with the project's libraries, and `zyn build src/tool.zyn` builds `build/tool.jar`. Outside a project, Zyn works on single files as always.
 
@@ -232,6 +235,59 @@ A property is looked for in these places, and the first that has it wins:
 
 A `zyn.properties` file has one `key=value` per line, and lines starting with `#` are comments. Commit the project's `zyn.properties` with the code; secrets go in the one in your home folder. A property without a default that isn't set anywhere is an error, which says where it can be set.
 
+## Preparing files
+
+Some builds need files that aren't in a Maven repository: a game server's jars, say, that its own tool makes from a download. A `prepare` block makes them, once:
+
+```zyn build
+prepare("server") {
+    download("https://example.com/server-1.0.jar", "server.jar")
+    run("java", "-Dpatch.only=true", "-jar", "server.jar")
+}
+
+dependencies {
+    compileOnly(prepared("server", "versions/1.0/server-1.0.jar", "libraries/**"))
+}
+```
+
+Its steps run in a folder of its own, in `~/.zyn/prepared` (or `$ZYN_HOME/prepared`), shared by all your projects. `prepared("server", ...)` is files of that folder, for `dependencies` or a task: as with `files(...)`, `dir/*` is the jars in `dir`, and `dir/**` those in it and the folders below.
+
+| Step | What it does |
+|---|---|
+| `download(url, file)` | Downloads a file (`https://`, `http://` or `file:`) |
+| `unzip(file)` or `unzip(file, folder)` | Extracts a zip or jar |
+| `run(program, args...)` | Runs a program in the folder, and stops if it fails. `java`, `javac` and `jar` are the JDK's (see [java](#java)) |
+
+`zyn run`, `test` and `build` run a prepare block the first time it's needed, and `zyn prepare` runs them all now (`--again` runs them again). After that, nothing runs until the block's steps change: the folder's name comes from them, so a new version in a URL prepares it again. If a step fails, the folder is deleted and the next build starts over. A block's files can only be in its folder, and `prepared(...)` comes after the block it names.
+
+What `download` gets is checked like a library: [zyn.lock](#zyn-lock) keeps each file's SHA-256, so a file that changes on the server is refused. If it really changed, take its `download` line out of `zyn.lock`.
+
+## Tasks
+
+A task is steps you run by name: deploying to a test server, making a release, cleaning up. `zyn task deploy` runs this one:
+
+```zyn build
+task("deploy", "Copies the plugin to the test server") {
+    dependsOn("check")
+    zyn("build")
+    copy("build/hello-zyn-1.0.0.jar", "../server/plugins/")
+}
+
+task("check", "Runs the tests") {
+    zyn("test")
+}
+```
+
+| Step | What it does |
+|---|---|
+| `run(program, args...)` | Runs a program, and stops the task if it fails |
+| `zyn(args...)` | Runs `zyn` with these arguments (and the command line's `-P` properties) |
+| `copy(from, to)` | Copies a file or folder. If `to` ends with `/` or is a folder, it's copied into it |
+| `delete(paths...)` | Deletes files or folders |
+| `dependsOn(tasks...)` | Runs these tasks first. Each task runs once, however many tasks depend on it |
+
+A task's steps run in the project's folder, and paths are from there. The second part of `task(...)` says what it does, for `zyn tasks`. A task that uses `prepared(...)` files runs those prepare blocks first. A property a task's steps need only has to be set when that task runs.
+
 ## Class names on the JVM
 
 A project's classes are in a package of their own, `zynproject.<project name>`, followed by the folders under `src/`. A class keeps its name:
@@ -274,6 +330,8 @@ fn main() {
 The first time a project's dependencies are resolved, Zyn writes `zyn.lock`: every library the project uses, at its exact version, with its size and SHA-256 checksum. Commit it with your code.
 
 While `zyn.lock` matches `build.zyn`, nothing is resolved again: the program starts at once, works offline, and uses exactly the same libraries on every computer, even for snapshot versions that change on the server. A library whose download doesn't match its checksum is refused. When `build.zyn`'s dependencies or repositories change, they're resolved again and the lock is rewritten.
+
+It also keeps the SHA-256 of each file a [prepare block](#preparing-files) downloads.
 
 | Command | What it does |
 |---|---|
