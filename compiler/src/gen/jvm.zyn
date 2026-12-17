@@ -282,9 +282,22 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
     // The Java name of a Zyn class: its own name, in its file's package. Animal in app.zyn → Animal; in
     // pets/dogs.zyn → pets.Animal
     fn javaClassName(info: ClassInfo): String {
-        let pkg = packageOf(classOwners[info.name] ?? classFor(""))
-        return if pkg.isEmpty() { info.name } else { "{pkg}.{info.name}" }
+        let pkg = packageOf(classOwners[info.key] ?? classFor(""))
+        let simple = javaSimpleName(info.name, info.key)
+        return if pkg.isEmpty() { simple } else { "{pkg}.{simple}" }
     }
+
+    // A declared type's key, which tells it from another file's type of that name (`is` checks records by it)
+    fn typeKeyOf(declId: Int, name: String): String = match checker.declInfos[declId] {
+        IsData(info) -> info.key
+        IsEnum(info) -> info.key
+        IsClass(info) -> info.key
+        _ -> name
+    }
+
+    // A class's Java name in its package: its name, or for a class whose name another file's class has, its key with
+    // $ (Box@grid is Box$grid), so two files of a folder can each have a Box
+    fn javaSimpleName(name: String, key: String): String = if key == name { name } else { key.replace("@", "$").replace("/", "$") }
 
     // Value types
     fn valueJT(t: Type, at: Pos): JT {
@@ -325,10 +338,6 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
     // Compiles the program's files (the prelude, the imported files in the order they first run, then the main
     // file) to Java files
     fn compile(programFiles: List<ProgramFile>): List<JavaFile> {
-        if checker.duplicateTypes.isNotEmpty() {
-            eprintln("Compile error: Two files declare a type named '{checker.duplicateTypes[0]}'. The compilers can't tell them apart yet; rename one of them. 'zyn run' can run it")
-            exit(65)
-        }
         for f in programFiles {
             classes[f.key] = classFor(f.key)
         }
@@ -359,7 +368,8 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
             for s in f.statements {
                 match s {
                     ClassDecl(c) -> {
-                        let name = jvmClassName(if dot < 0 { c.name } else { fileClass.substring(0, dot + 1) + c.name })
+                        let simple = javaSimpleName(c.name, typeKeyOf(c.id, c.name))
+                        let name = jvmClassName(if dot < 0 { simple } else { fileClass.substring(0, dot + 1) + simple })
                         let what = (if c.isInterface { "interface " } else { "class " }) + c.name
                         let clash = taken[name]
                         if clash != null {
@@ -418,7 +428,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
                         _ -> {}
                     }
                 }
-                ClassDecl(c) -> classOwners[c.name] = owner
+                ClassDecl(c) -> classOwners[typeKeyOf(c.id, c.name)] = owner
                 _ -> {}
             }
         }
@@ -662,11 +672,11 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
                     members.add("    public static {javaTypeName(t)} {javaIdent(d.name)};", d.pos.line)
                 }
                 DataDecl(d) -> {
-                    shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name} = {newShape(d.name, d.name, d.fields, false)};", d.pos.line))
+                    shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name} = {newShape(jc.typeKeyOf(d.id, d.name), d.name, d.fields, false)};", d.pos.line))
                 }
                 EnumDecl(d) -> {
                     for v in d.variants {
-                        shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name}${v.name} = {newShape(d.name, v.name, v.fields ?? [], true)};", v.pos.line))
+                        shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name}${v.name} = {newShape(jc.typeKeyOf(d.id, d.name), v.name, v.fields ?? [], true)};", v.pos.line))
                     }
                 }
                 ClassDecl(c) -> ClassGen(this, c).compile()
@@ -924,7 +934,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
     let checker = fg.checker
     let info = jc.classOfDecl(decl)
     let javaName = jc.javaClassName(info)
-    let shortName = decl.name
+    let shortName = jc.javaSimpleName(info.name, info.key)
     let text = JavaText(fg.file.name)
 
     fn superJavaName(t: Type): String {
@@ -2253,8 +2263,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         }
         if name == "entries" {
             match obj {
-                Variable(enumName, _, _) -> {
-                    let info = jc.checker.enumInfo(enumName)
+                Variable(_, _, _) -> {
+                    let info = jc.checker.enumEntries[getId]
                     if info != null {
                         let units = mutableListOf<String>()
                         for v in info.variants {
@@ -2661,7 +2671,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let current = jc.checker.classInfo(simpleName(thisType ?? tAny) ?? "")
         if owner.isInterface() && current != null {
             for t in current.interfaces {
-                if simpleName(t) == owner.name {
+                if simpleName(t) == owner.key {
                     return "{jc.javaClassName(owner)}.super"
                 }
             }

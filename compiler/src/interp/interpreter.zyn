@@ -444,7 +444,7 @@ class Interpreter(let loader: ModuleLoader) {
                         validateType(t)
                     }
                 }
-                let shape = Shape(d.name, d.name, d.fields, false)
+                let shape = Shape(d.name, d.name, d.fields, false, here)
                 define(here, d.name, Fn(Constructor(shape, here)), false, d.pos, null)
             }
             EnumDecl(d) -> {
@@ -459,7 +459,7 @@ class Interpreter(let loader: ModuleLoader) {
                             }
                         }
                     }
-                    let shape = Shape(d.name, v.name, fields ?? [], true)
+                    let shape = Shape(d.name, v.name, fields ?? [], true, here)
                     variants[v.name] = if fields == null { Record(shape, []) } else { Fn(Constructor(shape, here)) }
                 }
                 define(here, d.name, EnumType(d.name, variants), false, d.pos, null)
@@ -513,7 +513,7 @@ class Interpreter(let loader: ModuleLoader) {
             let field = shape.fields[i]
             let t = field.type
             if t != null {
-                checkType(t, args[i], pos, "Field '{field.name}' of '{shape.name}' must be ")
+                checkType(t, args[i], pos, "Field '{field.name}' of '{shape.name}' must be ", shape.env)
             }
         }
         return Record(shape, args)
@@ -666,7 +666,7 @@ class Interpreter(let loader: ModuleLoader) {
             let cp = params[i]
             let t = cp.param.type
             if t != null {
-                checkType(t, args[i], pos, "Argument '{cp.param.name}' of '{klass.name}' must be ")
+                checkType(t, args[i], pos, "Argument '{cp.param.name}' of '{klass.name}' must be ", klass.env)
             }
             define(ctorScope, cp.param.name, args[i], false, cp.param.pos, null)
         }
@@ -739,7 +739,7 @@ class Interpreter(let loader: ModuleLoader) {
             let g = group ?? ExtGroup(name, scope)
             for f in g.functions {
                 let r = f.decl.receiver
-                if r != null && matchesType(r, receiver) {
+                if r != null && matchesType(r, receiver, f.env) {
                     let d = f.decl
                     return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(receiver, f.env, null)))
                 }
@@ -901,7 +901,7 @@ class Interpreter(let loader: ModuleLoader) {
             let newValue = combine(op, binding.value, right)
             let t = binding.type
             if t != null {
-                checkType(t, newValue, valueExpr.pos(), "'{name}' has type ")
+                checkType(t, newValue, valueExpr.pos(), "'{name}' has type ", obj.klass.env)
             }
             binding.value = newValue
             return
@@ -964,7 +964,7 @@ class Interpreter(let loader: ModuleLoader) {
                 let p = params[i]
                 let t = p.type
                 if t != null {
-                    checkType(t, args[i], pos, "Argument '{p.name}' of '{name}' must be ")
+                    checkType(t, args[i], pos, "Argument '{p.name}' of '{name}' must be ", closure)
                 }
                 define(scope, p.name, args[i], false, p.pos, null)
             }
@@ -988,7 +988,7 @@ class Interpreter(let loader: ModuleLoader) {
         }
         callDepth -= 1
         if returnType != null {
-            checkType(returnType, result, pos, "'{name}' must return ")
+            checkType(returnType, result, pos, "'{name}' must return ", closure)
         }
         return result
     }
@@ -1165,7 +1165,9 @@ class Interpreter(let loader: ModuleLoader) {
         }
     }
 
-    fn matchesType(t: TypeRef, value: Any?): Bool = match t {
+    // [scope] is where [t] is written (by default, the current scope): a type's name means the type it names there,
+    // as two files may each declare a type of the same name
+    fn matchesType(t: TypeRef, value: Any?, scope: Env? = null): Bool = match t {
         FunctionType(_, _, _) -> isCallable(value)
         NamedType(name, _, nullable, _) -> {
             if value == null {
@@ -1179,7 +1181,7 @@ class Interpreter(let loader: ModuleLoader) {
             } else if name == "Map" || name == "MutableMap" {
                 value is MutableMap<Any?, Any?>
             } else if userTypes.containsKey(name) {
-                (value is Record && value.shape.typeName == name) || (value is ZObject && value.klass.isSubtypeOf(name))
+                isUserType(value, name, scope ?? here)
             } else if KNOWN_TYPES.contains(name) {
                 typeName(value) == name
             } else {
@@ -1189,9 +1191,30 @@ class Interpreter(let loader: ModuleLoader) {
         }
     }
 
-    // Stops if [value] isn't a [t]. The message starts with [describe] and the type
-    fn checkType(t: TypeRef, value: Any?, pos: Pos, describe: String) {
-        if !matchesType(t, value) {
+    // True if [value] is of the data type, enum or class that [name] means in [scope]
+    fn isUserType(value: Any?, name: String, scope: Env): Bool {
+        let found = lookup(scope, name)
+        let thing: Any? = if found != null { found.value } else { null }
+        if thing is EnumType {
+            if !(value is Record) {
+                return false
+            }
+            let shape = value.shape
+            return thing.variants.values.any({ v -> constructorShape(v) == shape || (v is Record && v.shape == shape) })
+        }
+        if thing is ZClass {
+            return value is ZObject && value.klass.extends(thing)
+        }
+        let shape = constructorShape(thing)
+        if shape != null && !shape.isVariant {
+            return value is Record && value.shape == shape
+        }
+        return (value is Record && value.shape.typeName == name) || (value is ZObject && value.klass.isSubtypeOf(name))
+    }
+
+    // Stops if [value] isn't a [t]. The message starts with [describe] and the type. [scope] is where [t] is written
+    fn checkType(t: TypeRef, value: Any?, pos: Pos, describe: String, scope: Env? = null) {
+        if !matchesType(t, value, scope) {
             let got = if value == null { "null" } else { typeName(value) }
             let start = describe + showRef(t)
             let message = if describe.endsWith("has type ") { "{start}, so it can't hold this value" } else { start }

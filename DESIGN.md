@@ -400,8 +400,11 @@ Every program in `tests/` runs with the interpreter, and with `--native` and `--
 compiled for the JVM (`tests/run.zyn`); all must print what its `.expected` file says and end with its exit code.
 Compiled programs' error messages aren't compared: they know an error's line, not its column.
 
-Known gap: two files declaring types with the same name (other than a program's own `Result`, which hides
-the prelude's) can't be compiled yet, since types are told apart by name. The compilers say so.
+Two files may each declare a type of the same name: the checker gives each declared type a key, its name, or
+for a later file's type of a name already taken, the name and the file's module (`Point@grid`, shown in errors as
+`grid.Point`). Types are compared by key, the generators name C structs and JVM classes after it (`Box$grid`), and
+`is` checks compare it at run time; printed values keep the plain name. The interpreter looks a type's name up
+where it's written. A program's own `Result` hides the prelude's.
 
 ## Milestones (each for both compilers)
 

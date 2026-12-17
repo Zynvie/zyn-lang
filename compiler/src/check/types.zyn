@@ -125,10 +125,20 @@ fn substitute(t: Type, map: Map<String, Type>): Type {
 }
 
 // How a type is written in error messages. Unknown types show as `?`
+// A type's name as errors show it. A Java class: java.util.Map$Entry is shown as Map.Entry. A type whose name
+// another file's type has: Point@grid is shown as grid.Point, Id@model/user as model.user.Id
+fn showTypeName(name: String): String {
+    if name.contains(".") {
+        return name.split(".").last().replace("$", ".")
+    }
+    let at = name.indexOf("@")
+    return if at < 0 { name } else { name.substring(at + 1).replace("/", ".") + "." + name.substring(0, at) }
+}
+
 fn show(t: Type): String = match norm(t) {
     SimpleType(name, args) -> {
         // A Java class: java.util.Map$Entry is shown as Map.Entry
-        let shown = if name.contains(".") { name.split(".").last().replace("$", ".") } else { name }
+        let shown = showTypeName(name)
         if args.isEmpty() { shown } else { shown + "<" + args.joinToString(", ", { a -> show(a) }) + ">" }
     }
     FnType(params, ret) -> "(" + params.joinToString(", ", { p -> show(p) }) + ") -> " + show(ret)

@@ -564,10 +564,6 @@ class NativeCompiler(let checker: Checker, let file: String) {
 
     // Things the type checker allows that the compilers can't handle yet
     fn checkCompilable() {
-        if checker.duplicateTypes.isNotEmpty() {
-            eprintln("Compile error: Two files declare a type named '{checker.duplicateTypes[0]}'. The compilers can't tell them apart yet; rename one of them. 'zyn run' can run it")
-            exit(65)
-        }
     }
 
     fn classOfDecl(c: ClassNode): ClassInfo = match checker.declInfos[c.id] {
@@ -602,7 +598,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
                 }
                 DataDecl(d) -> {
                     match checker.declInfos[d.id] {
-                        IsData(info) -> addShape("zshape_{pre}{d.name}", dataKey(info), d.name, d.name, d.fields, false)
+                        IsData(info) -> addShape("zshape_{pre}{d.name}", dataKey(info), info.key, d.name, d.fields, false)
                         _ -> {}
                     }
                 }
@@ -611,7 +607,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
                         IsEnum(info) -> {
                             for i in 0..<minOf(info.variants.size, d.variants.size) {
                                 let v = info.variants[i]
-                                addShape("zshape_{pre}{d.name}_{v.name}", variantKey(v), d.name, v.name, d.variants[i].fields ?? [], true)
+                                addShape("zshape_{pre}{d.name}_{v.name}", variantKey(v), info.key, v.name, d.variants[i].fields ?? [], true)
                             }
                         }
                         _ -> {}
@@ -871,8 +867,8 @@ class NativeCompiler(let checker: Checker, let file: String) {
         for t in direct {
             let si = checker.classInfo(simpleName(t) ?? "")
             if si != null {
-                if !result.contains(si.name) {
-                    result.add(si.name)
+                if !result.contains(si.key) {
+                    result.add(si.key)
                 }
                 for a in ancestors(si) {
                     if !result.contains(a) {
@@ -884,7 +880,11 @@ class NativeCompiler(let checker: Checker, let file: String) {
         return result
     }
 
-    fn methodFn(m: MethodInfo): String = "zm_{m.owner.name}_{m.decl().name}"
+    fn methodFn(m: MethodInfo): String = "zm_{cls(m.owner)}_{m.decl().name}"
+
+    // A class's part of its C names: its name, or for a class whose name another file's class has, its key
+    // made a C name (Box@grid is Box__grid)
+    fn cls(info: ClassInfo): String = info.key.replace("@", "__").replace("/", "__")
 
     // A class's toString() (not an interface's), if it or a superclass has one
     fn toStringOf(info: ClassInfo): MethodInfo? {
@@ -900,12 +900,15 @@ class NativeCompiler(let checker: Checker, let file: String) {
     }
 
     fn compileClasses() {
-        let infos = classDecls.map({ c -> checker.classInfo(c.name) ?? compileError("This type was never declared", c.pos) })
+        let infos = classDecls.map({ c -> match checker.declInfos[c.id] {
+            IsClass(info) -> info
+            _ -> compileError("This type was never declared", c.pos)
+        } })
         for info in infos {
             if !info.isInterface() {
-                classPrototypes.appendLine("static const ZynClass zclass_{info.name};")
-                classPrototypes.appendLine("static ZynVal zc_{info.name}(ZynVal* args);")
-                classPrototypes.appendLine("static void zi_{info.name}(ZynVal self, ZynVal* args);")
+                classPrototypes.appendLine("static const ZynClass zclass_{cls(info)};")
+                classPrototypes.appendLine("static ZynVal zc_{cls(info)}(ZynVal* args);")
+                classPrototypes.appendLine("static void zi_{cls(info)}(ZynVal self, ZynVal* args);")
             }
             for _, m in info.methods {
                 if !m.decl().isAbstract {
@@ -927,7 +930,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
     }
 
     fn classTable(info: ClassInfo) {
-        let n = info.name
+        let n = cls(info)
         let type = info.type()
         let vtable = mutableListOf<String>()
         for name, _ in slots {
@@ -951,7 +954,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         let fieldsName = if fields.isEmpty() { "NULL" } else { "zclass_{n}_fields" }
         let ts = toStringOf(info)
         let toString = if ts != null { methodFn(ts) } else { "NULL" }
-        t.appendLine("static const ZynClass zclass_{n} = \{{cString(n)}, {supers.size}, {supersName}, {fields.size}, {fieldsName}, zclass_{n}_vtable, {toString}\};")
+        t.appendLine("static const ZynClass zclass_{n} = \{{cString(info.key)}, {supers.size}, {supersName}, {fields.size}, {fieldsName}, zclass_{n}_vtable, {toString}\};")
     }
 
     // A method: `this` and boxed arguments in, a boxed result out
@@ -993,7 +996,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
     // zc_Name makes the object and runs zi_Name: the superclass's zi first, then the properties and init blocks in order
     fn constructor(info: ClassInfo) {
         let decl = info.decl
-        let n = info.name
+        let n = cls(info)
         let sig = info.ctorSig ?? compileError("This class was never type-checked", decl.pos)
         let code = mutableListOf<Stmt>()
         for member in decl.members {
@@ -1025,7 +1028,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         if ref != null && sup != null {
             let supSig = sup.ctorSig ?? compileError("This class was never type-checked", sup.decl.pos)
             let superArgs = gen.orderedArgs(supSig.params.map({ p -> p.name }), ref.args ?? [], ref.named, sup.decl.params.map({ cp -> cp.param.default }), ref.pos)
-            sb.appendLine("    {superArgs.text}zi_{sup.name}(self, {superArgs.ctype});")
+            sb.appendLine("    {superArgs.text}zi_{cls(sup)}(self, {superArgs.ctype});")
         }
         for i in 0..<decl.params.size {
             let cp = decl.params[i]
@@ -1666,8 +1669,8 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         if name == "entries" {
             match obj {
-                Variable(enumName, _, _) -> {
-                    let info = nc.checker.enumInfo(enumName)
+                Variable(_, _, _) -> {
+                    let info = nc.checker.enumEntries[getId]
                     if info != null {
                         let units = mutableListOf<String>()
                         for v in info.variants {
@@ -1923,7 +1926,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 ClassTarget(info) -> {
                     let ctor = info.ctorSig ?? compileError("This class was never type-checked", c.pos)
                     let args = orderedArgs(ctor.params.map({ p -> p.name }), c.args, c.named, info.decl.params.map({ cp -> cp.param.default }), c.pos)
-                    return Code("(\{ {args.text}zc_{info.name}({args.ctype}); \})", "ZynVal")
+                    return Code("(\{ {args.text}zc_{nc.cls(info)}({args.ctype}); \})", "ZynVal")
                 }
                 _ -> return Code(constructorCall(c, targetKey(target)), "ZynVal")
             }

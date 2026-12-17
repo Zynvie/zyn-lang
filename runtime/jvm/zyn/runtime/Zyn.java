@@ -121,7 +121,8 @@ public final class Zyn {
         if (v instanceof java.util.List) return "List";
         if (v instanceof java.util.Map) return "Map";
         if (v instanceof Range) return "Range";
-        if (v instanceof Record r) return r.shape.typeName;
+        // Point, also for the Point another file declares (its name is Point@grid)
+        if (v instanceof Record r) return r.shape.typeName.split("@")[0];
         return v.getClass().getSimpleName();
     }
 

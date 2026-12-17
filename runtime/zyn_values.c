@@ -476,6 +476,16 @@ static uint64_t hash_val(ZynVal v) {
     }
 }
 
+/* A type's name for messages: Point, also for the Point another file declares (its name is Point@grid) */
+static const char* shown_type_name(const char* name) {
+    size_t n = strcspn(name, "@");
+    if (name[n] == 0) return name;
+    char* copy = zyn_alloc_atomic(n + 1);
+    memcpy(copy, name, n);
+    copy[n] = 0;
+    return copy;
+}
+
 const char* zyn_type_name(ZynVal v) {
     switch (v.tag) {
         case ZYN_NULL: return "Null";
@@ -490,8 +500,8 @@ const char* zyn_type_name(ZynVal v) {
         case ZYN_RANGE: return "Range";
         case ZYN_FN: return "Function";
         case ZYN_CELL: return "Cell";
-        case ZYN_RECORD: return ((ZynRecord*)v.p)->shape->type_name;
-        case ZYN_OBJECT: return ((ZynObject*)v.p)->klass->name;
+        case ZYN_RECORD: return shown_type_name(((ZynRecord*)v.p)->shape->type_name);
+        case ZYN_OBJECT: return shown_type_name(((ZynObject*)v.p)->klass->name);
     }
     return "?";
 }
@@ -600,7 +610,8 @@ static void add_val(ZynBuilder* sb, ZynVal v) {
                 zyn_sb_add(sb, zyn_as_str(zyn_invoke(k->to_string, v, NULL, 0)));
                 return;
             }
-            zyn_sb_add_bytes(sb, k->name, (int64_t)strlen(k->name));
+            /* The name without what tells it from another file's class of that name (Box@grid) */
+            zyn_sb_add_bytes(sb, k->name, (int64_t)strcspn(k->name, "@"));
             zyn_sb_add_bytes(sb, "(", 1);
             for (int64_t i = 0; i < k->nfields; i++) {
                 if (i > 0) zyn_sb_add_bytes(sb, ", ", 2);

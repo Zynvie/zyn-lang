@@ -33,8 +33,9 @@ fn ZRange.holds(x: Int): Bool {
 }
 
 // The layout of a data type, or of one enum variant: its type name (`Shape`), its own name (`Circle`) and fields.
-// Records with the same shape object are the same kind of value
-class Shape(let typeName: String, let name: String, let fields: List<Param>, let isVariant: Bool) {
+// Records with the same shape object are the same kind of value. [env] is the scope it's declared in, where its
+// fields' types are looked up
+class Shape(let typeName: String, let name: String, let fields: List<Param>, let isVariant: Bool, let env: Env? = null) {
     let fieldNames = fields.map({ f -> f.name })
 }
 
@@ -80,6 +81,18 @@ class ZClass(let name: String, let decl: ClassNode, let superclass: ZClass?, let
             }
         }
         return null
+    }
+
+    // True if it's [other] or extends it, directly or not
+    fn extends(other: ZClass): Bool {
+        if this == other {
+            return true
+        }
+        let s = superclass
+        if s != null && s.extends(other) {
+            return true
+        }
+        return interfaces.any({ i -> i.extends(other) })
     }
 
     fn isSubtypeOf(typeName: String): Bool {

@@ -34,25 +34,26 @@ data Field(name: String, type: Type)
 
 fn typeOfDecl(name: String, typeParams: List<String>): Type = SimpleType(name, typeParams.map({ p -> ParamType(p) }))
 
-class DataInfo(let name: String, let typeParams: List<String>) {
+// [key] tells types apart: it's the name, or for a type whose name another file's type has, like "Point@grid"
+class DataInfo(let name: String, let typeParams: List<String>, let key: String) {
     var fields: List<Field> = []
     // Its declaration (for editors); null if another type took its name
     var decl: DataNode? = null
-    fn type(): Type = typeOfDecl(name, typeParams)
+    fn type(): Type = typeOfDecl(key, typeParams)
 }
 
-class EnumInfo(let name: String, let typeParams: List<String>) {
+class EnumInfo(let name: String, let typeParams: List<String>, let key: String) {
     var variants: List<VariantInfo> = []
     // Where it's declared (for editors); null if another type took its name
     var pos: Pos? = null
-    fn type(): Type = typeOfDecl(name, typeParams)
+    fn type(): Type = typeOfDecl(key, typeParams)
 }
 
 // [fields] is null for a variant without data, like `Red`
 class VariantInfo(let owner: EnumInfo, let name: String, let fields: List<Field>?, let pos: Pos? = null)
 
 // A class or interface
-class ClassInfo(let name: String, let typeParams: List<String>, let decl: ClassNode, let declScope: Scope) {
+class ClassInfo(let name: String, let typeParams: List<String>, let decl: ClassNode, let declScope: Scope, let key: String) {
     var superclass: Type? = null
     var interfaces: List<Type> = []
     let properties = mutableMapOf<String, PropInfo>()
@@ -69,7 +70,7 @@ class ClassInfo(let name: String, let typeParams: List<String>, let decl: ClassN
     }
 
     fn isInterface(): Bool = decl.isInterface
-    fn type(): Type = typeOfDecl(name, typeParams)
+    fn type(): Type = typeOfDecl(key, typeParams)
 }
 
 // A property. Its type comes from the annotation, or is inferred from [init] when first needed
@@ -88,6 +89,14 @@ enum TypeInfo {
     IsClass(info: ClassInfo)
     // A Java class brought in with jimport
     IsJavaClass(c: JavaClass)
+}
+
+// The name a type's SimpleType has: a Zyn type's key, a Java class's name
+fn typeInfoKey(info: TypeInfo): String = match info {
+    IsData(d) -> d.key
+    IsEnum(e) -> e.key
+    IsClass(c) -> c.key
+    IsJavaClass(c) -> c.name
 }
 
 // What a constructor call makes, or what a pattern or `is` names

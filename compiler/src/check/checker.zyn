@@ -13,8 +13,8 @@ import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, nextId, pos, id}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, markTrail, undoTo, assignable, sameType}
-import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem}
+import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, markTrail, undoTo, assignable, sameType}
+import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem}
 import check.modules.{Module, ModuleLoader}
 import check.suggest.{didYouMean}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
@@ -562,8 +562,8 @@ class Checker(let loader: ModuleLoader) {
     let typeFiles = mutableMapOf<String, String>()
     // Each data, enum and class declaration (by its node's id) -> what it declares
     let declInfos = mutableMapOf<Int, TypeInfo>()
-    // Type names declared in more than one file (the compilers can't tell those apart yet)
-    let duplicateTypes = mutableListOf<String>()
+    // Each `Color.entries` (by the Get's id) -> its enum
+    let enumEntries = mutableMapOf<Int, EnumInfo>()
     // Imported files in the order they first run
     let moduleOrder = mutableListOf<Module>()
     // Each file's imports: "" (the main file) or a module's file -> the files it imports, in order
@@ -818,23 +818,25 @@ class Checker(let loader: ModuleLoader) {
         }
         let found = scope.lookupType(name)
         define(at, typeDeclPos(found), name)
+        if found == null {
+            error("Unknown type '{name}'{didYouMean(name, typeNames())}", at)
+            return ErrorType
+        }
         let typeParams = match found {
             IsData(info) -> info.typeParams
             IsEnum(info) -> info.typeParams
             IsClass(info) -> info.typeParams
             IsJavaClass(c) -> return javaTypeNamed(c, args, name, at)
-            null -> {
-                error("Unknown type '{name}'{didYouMean(name, typeNames())}", at)
-                return ErrorType
-            }
         }
+        let key = typeInfoKey(found)
         if typeParams.isEmpty() {
             if args.isNotEmpty() {
                 error("'{name}' doesn't take type arguments", at)
             }
-            return SimpleType(name, [])
+            return SimpleType(key, [])
         }
-        return expectArgs(name, args, typeParams.size, "{name}<{typeParams.joinToString(", ", { p -> "Int" })}>", at)
+        let checked = expectArgs(name, args, typeParams.size, "{name}<{typeParams.joinToString(", ", { p -> "Int" })}>", at)
+        return if checked is ErrorType { checked } else { SimpleType(key, args) }
     }
 
     // ---- Statements ----
@@ -983,7 +985,7 @@ class Checker(let loader: ModuleLoader) {
         let definedData = mutableListOf<DataNode>()
         let dataInfos = mutableListOf<DataInfo>()
         for d in dataDecls {
-            let info = DataInfo(d.name, d.typeParams.map({ tp -> tp.name }))
+            let info = DataInfo(d.name, d.typeParams.map({ tp -> tp.name }), typeKey(d.name))
             if registerType(d.name, d.pos, IsData(info)) {
                 definedData.add(d)
                 dataInfos.add(info)
@@ -994,7 +996,7 @@ class Checker(let loader: ModuleLoader) {
         let definedEnums = mutableListOf<EnumNode>()
         let enumInfos = mutableListOf<EnumInfo>()
         for e in enumDecls {
-            let info = EnumInfo(e.name, e.typeParams.map({ tp -> tp.name }))
+            let info = EnumInfo(e.name, e.typeParams.map({ tp -> tp.name }), typeKey(e.name))
             if registerType(e.name, e.pos, IsEnum(info)) {
                 definedEnums.add(e)
                 enumInfos.add(info)
@@ -1004,7 +1006,7 @@ class Checker(let loader: ModuleLoader) {
         }
         let classes = mutableListOf<ClassInfo>()
         for c in classDecls {
-            let info = ClassInfo(c.name, c.typeParams.map({ tp -> tp.name }), c, scope)
+            let info = ClassInfo(c.name, c.typeParams.map({ tp -> tp.name }), c, scope, typeKey(c.name))
             if registerType(c.name, c.pos, IsClass(info)) {
                 classes.add(info)
                 declInfos[c.id] = IsClass(info)
@@ -2066,6 +2068,26 @@ class Checker(let loader: ModuleLoader) {
         _ -> null
     }
 
+    // The key a type declared here as [name] gets: its name, unless another file's type has that name. Then it's
+    // the name and the file's module, like "Point@grid" or "Id@model/user", which errors show as grid.Point and
+    // model.user.Id. (A program may declare
+    // its own Result: it hides the prelude's.)
+    fn typeKey(name: String): String {
+        let file = typeFiles[name]
+        if file == null || file == PRELUDE_FILE || file == currentFile {
+            return name
+        }
+        // No dots: a type name with dots is a Java class's
+        let module = if currentFile.isEmpty() { "main" } else if currentFile.endsWith(".zyn") { currentFile.substring(0, currentFile.length - 4) } else { currentFile }
+        var key = "{name}@{module}"
+        var n = 2
+        while typeFiles.containsKey(key) {
+            key = "{name}@{module}{n}"
+            n += 1
+        }
+        return key
+    }
+
     fn registerType(name: String, at: Pos, info: TypeInfo): Bool {
         if builtinTypes.contains(name) || genericBuiltins.containsKey(name) {
             error("'{name}' is a built-in type name", at)
@@ -2076,14 +2098,9 @@ class Checker(let loader: ModuleLoader) {
             return false
         }
         scope.types[name] = info
-        // A program may declare its own Result: it hides the prelude's
-        let file = typeFiles[name]
-        if file == null || file == PRELUDE_FILE {
-            allTypes[name] = info
-            typeFiles[name] = currentFile
-        } else {
-            addNew(duplicateTypes, name)
-        }
+        let key = typeInfoKey(info)
+        allTypes[key] = info
+        typeFiles[key] = currentFile
         return true
     }
 
@@ -2717,8 +2734,15 @@ class Checker(let loader: ModuleLoader) {
 
     // ---- Classes ----
 
-    // A data type, enum or class: one in scope, or else any in the program (type names are unique across files)
-    fn zynType(name: String): TypeInfo? = scope.lookupType(name) ?? allTypes[name]
+    // The data type, enum or class a type's key names: the one in scope by that name, if that's it, or else the
+    // program's. (In scope, Result may be the prelude's, which the program's own hides in allTypes)
+    fn zynType(key: String): TypeInfo? {
+        let inScope = scope.lookupType(key)
+        if inScope != null && typeInfoKey(inScope) == key {
+            return inScope
+        }
+        return allTypes[key]
+    }
 
     fn classInfoOf(t: Type): ClassInfo? {
         let name = simpleName(t)
@@ -2977,10 +3001,10 @@ class Checker(let loader: ModuleLoader) {
 
     fn checkInheritanceCycles(classes: List<ClassInfo>) {
         for info in classes {
-            let seen = mutableListOf(info.name)
+            let seen = mutableListOf(info.key)
             var frontier = directSupers(info)
             while frontier.isNotEmpty() {
-                if frontier.any({ t -> simpleName(t) == info.name }) {
+                if frontier.any({ t -> simpleName(t) == info.key }) {
                     error("'{info.name}' inherits from itself", info.decl.pos)
                     info.superclass = null
                     info.interfaces = []
@@ -3261,7 +3285,7 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // The type of a fieldless variant like `None`: unused type parameters become Nothing, so it fits any Option<T>
-    fn variantValueType(v: VariantInfo): Type = SimpleType(v.owner.name, v.owner.typeParams.map({ p -> tNothing }))
+    fn variantValueType(v: VariantInfo): Type = SimpleType(v.owner.key, v.owner.typeParams.map({ p -> tNothing }))
 
     fn freshMap(typeParams: List<TypeParam>): MutableMap<String, Type> {
         let map = mutableMapOf<String, Type>()
@@ -3787,6 +3811,9 @@ class Checker(let loader: ModuleLoader) {
                 let sym = scope.lookup(objName)
                 match sym {
                     EnumTypeSym(info) -> {
+                        if name == "entries" {
+                            enumEntries[getId] = info
+                        }
                         let v = info.variants.find({ v -> v.name == name && v.fields == null })
                         if v != null {
                             variantRefs[getId] = v
@@ -3840,7 +3867,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn enumMember(info: EnumInfo, name: String, at: Pos): Type {
         if name == "entries" {
-            return listOfType(SimpleType(info.name, info.typeParams.map({ p -> tNothing })))
+            return listOfType(SimpleType(info.key, info.typeParams.map({ p -> tNothing })))
         }
         let v = info.variants.find({ v -> v.name == name })
         if v == null {
@@ -4869,7 +4896,7 @@ class Checker(let loader: ModuleLoader) {
             UnitVariantSym(v) -> {
                 patternTargets[patternId] = VariantTarget(v)
                 define(at, declPos(sym), name)
-                checkVariantSubject(v.owner.name, name, subject, at)
+                checkVariantSubject(v.owner.key, name, subject, at)
             }
             ConstructorSym(_, dataInfo, variant, klass) -> {
                 if dataInfo != null {
@@ -4882,7 +4909,7 @@ class Checker(let loader: ModuleLoader) {
                     error("Classes can't be used as patterns. Use 'is': match \{ x is {name} -> ... \}", at)
                     return
                 }
-                let owner = variant?.owner?.name ?? dataInfo?.name ?? ""
+                let owner = variant?.owner?.key ?? dataInfo?.key ?? ""
                 checkVariantSubject(owner, name, subject, at)
             }
             VarSym(v) -> {
@@ -4928,13 +4955,14 @@ class Checker(let loader: ModuleLoader) {
         NullVal -> "null"
     }
 
+    // [owner] is the key of the enum or data type a pattern names
     fn checkVariantSubject(owner: String, name: String, subject: Type, at: Pos) {
         let s = nonNull(subject)
         if s is ErrorType || s is VarType {
             return
         }
         if simpleName(s) != owner {
-            error("'{name}' is a {owner}, but the value being matched is a {show(subject)}", at)
+            error("'{name}' is a {showTypeName(owner)}, but the value being matched is a {show(subject)}", at)
         }
     }
 
@@ -4974,7 +5002,7 @@ class Checker(let loader: ModuleLoader) {
                 if (args ?? []).isNotEmpty() {
                     error("'{shown}' has no fields to match", at)
                 }
-                checkVariantSubject(v.owner.name, shown, subject, at)
+                checkVariantSubject(v.owner.key, shown, subject, at)
             }
             ConstructorSym(sig, dataInfo, variant, klass) -> {
                 if dataInfo != null {
@@ -4990,7 +5018,7 @@ class Checker(let loader: ModuleLoader) {
                     error("Classes can't be used as patterns. Use 'is': match \{ x is {shown} -> ... \}", at)
                     return
                 }
-                let owner = variant?.owner?.name ?? dataInfo?.name ?? ""
+                let owner = variant?.owner?.key ?? dataInfo?.key ?? ""
                 checkVariantSubject(owner, shown, subject, at)
                 let map = freshMap(sig.typeParams)
                 assignable(substitute(sig.ret, map), nonNull(subject))

@@ -32,6 +32,8 @@ println(distance(origin, Point(6.0, 8.0)))
 
 Everything at a module's top level can be imported: functions, `let`s and `var`s, data types, enums (with their cases), classes and interfaces. Types are imported by name, like `Point` above.
 
+Each file's types are its own: two files can both declare a `Point`, and each file's functions get its own. In an error message, the one declared later shows with its module, like `grid.Point`.
+
 ## Folders
 
 Module names follow folders, starting from the *project folder*: the folder of the file you run. `import text.format` loads `text/format.zyn`, from whichever file the import is in:
