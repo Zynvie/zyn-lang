@@ -9,7 +9,8 @@ Support for [Zyn](../../README.md) (`.zyn` files):
   hover with docs, signature help, go to definition, type definition and
   implementations, find references, rename, quick fixes (imports, missing `match` branches, missing methods,
   creating a function or class from a call, ...), intentions (add or remove a type, string interpolation,
-  invert `if`, `if` ↔ `match`, override a method), inlay hints, semantic highlighting, call and type hierarchies, links from imports to their files,
+  invert `if`, `if` ↔ `match`, override a method), refactorings (extract a variable or function, inline,
+  move or remove a parameter, delete what's unused, imports kept right when files move), inlay hints, semantic highlighting, call and type hierarchies, links from imports to their files,
   folding, and an outline of the file.
   The [docs' editor page](../../docs/editors.md) lists everything.
 - **Run and Run test** above `fn main` (or a script's first line) and each `test` block, and the commands

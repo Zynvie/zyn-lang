@@ -16,7 +16,7 @@ import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, u
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
 import json.{Json, parseJson, write, get, text, int, bool, items, isNull}
 import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
-import project.{Project, BUILD_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, readProject, findProjectDir, importRoot, sourceFiles}
+import project.{Project, BUILD_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, readProject, findProjectDir, importRoot, sourceFiles, addFilesIn}
 import report.{catchingErrors, StopError}
 import deps.{expandClasspath, projectClasspaths}
 import check.java.{javaImportRank}
@@ -27,7 +27,8 @@ import lsp.uris.{fileOf, uriOf}
 import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, isUpper}
 import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
 import lsp.intentions.{Intention, intentionsAt, createFromUsage}
-import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName}
+import lsp.refactorings.{refactoringsAt, projectRefactoringsAt}
+import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines}
 
 // ---- Messages ----
 
@@ -176,6 +177,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     // The index of each project, by its folder ("" for files outside projects), kept until a document changes
     let projectIndexes = mutableMapOf<String, SymbolIndex>()
     let projectPrograms = mutableMapOf<String, Map<String, List<Stmt>>>()
+    // The analyses of the project's files that aren't open, made with its index
+    let projectAnalyses = mutableMapOf<String, Map<String, Analysis>>()
 
     // Settings
     var runCommands = false
@@ -412,6 +415,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             "typeHierarchy/subtypes" -> return subtypes(params)
             "textDocument/documentLink" -> return documentLinks(params)
             "textDocument/linkedEditingRange" -> return linkedEditing(params)
+            "workspace/willRenameFiles" -> return willRenameFiles(params)
             // A code lens clicked in an editor that sends its command here (IntelliJ): nothing to do
             "workspace/executeCommand" -> return JsonNull
             _ -> panic("Unknown method {method}")
@@ -449,6 +453,11 @@ class LanguageServer(let output: (Json) -> Unit) {
             "documentOnTypeFormattingProvider": jobj(["firstTriggerCharacter": jstr("}"), "moreTriggerCharacter": jarray([jstr("\n")])]),
             "selectionRangeProvider": JsonBool(true),
             "workspaceSymbolProvider": JsonBool(true),
+            // Renaming or moving .zyn files and folders: imports of them are changed too
+            "workspace": jobj(["fileOperations": jobj(["willRename": jobj(["filters": jarray([
+                jobj(["pattern": jobj(["glob": jstr("**/*.zyn"), "matches": jstr("file")])]),
+                jobj(["pattern": jobj(["glob": jstr("**"), "matches": jstr("folder")])]),
+            ])])])]),
             "callHierarchyProvider": JsonBool(true),
             "renameProvider": jobj(["prepareProvider": JsonBool(true)]),
             "typeDefinitionProvider": JsonBool(true),
@@ -457,7 +466,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             "documentLinkProvider": jobj(["resolveProvider": JsonBool(false)]),
             "linkedEditingRangeProvider": JsonBool(true),
             "signatureHelpProvider": jobj(["triggerCharacters": jarray([jstr("("), jstr(",")]), "retriggerCharacters": jarray([jstr(",")])]),
-            "codeActionProvider": jobj(["codeActionKinds": jarray([jstr("quickfix"), jstr("refactor"), jstr("refactor.rewrite"), jstr("source.organizeImports"), jstr("source.addMissingImports")])]),
+            "codeActionProvider": jobj(["codeActionKinds": jarray([jstr("quickfix"), jstr("refactor"), jstr("refactor.extract"), jstr("refactor.inline"), jstr("refactor.rewrite"), jstr("source.organizeImports"), jstr("source.addMissingImports")])]),
         ])
         return jobj(["capabilities": capabilities, "serverInfo": jobj(["name": jstr("zyn"), "version": jstr(ZYN_VERSION)])])
     }
@@ -992,6 +1001,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let index = SymbolIndex()
         let programs = mutableMapOf<String, List<Stmt>>()
+        let analyses = mutableMapOf<String, Analysis>()
         for u, _ in docs {
             let f = fileOf(u)
             if f == null || nameOf(f) == BUILD_FILE || (findProjectDir(f) ?? "") != key {
@@ -1012,11 +1022,153 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let a = analyzeDocument(u, readFile(f).getOrElse(""), docs, null)
                 index.addAll(a.index())
                 programs[u] = a.program ?? []
+                analyses[u] = a
             }
         }
         projectIndexes[key] = index
         projectPrograms[key] = programs
+        projectAnalyses[key] = analyses
         return index
+    }
+
+    // The analysis of a project file: as it's open, or as the project index read it
+    fn analysisOf(uri: String): Analysis? {
+        if docs.containsKey(uri) {
+            return current(uri)
+        }
+        let analyses = projectAnalyses[projectOf(fileOf(uri))?.project?.dir ?? ""]
+        return if analyses != null { analyses[uri] } else { null }
+    }
+
+    // ---- Renaming files ----
+
+    // The folder [file]'s imports start from: its project's source folder, or its own folder
+    fn importBase(file: String): String {
+        let project = projectOf(file)?.project
+        return if project != null { project.importRoot(file) } else { parentOf(absolutePath(file)) ?? "/" }
+    }
+
+    // .zyn files and folders about to be renamed or moved: the imports of them, in the files that could import
+    // them, change to the new names. So do the moved files' own imports, if where they import from changes
+    fn willRenameFiles(params: Json): Json {
+        // Each moved file, old path -> new path
+        let moves = mutableMapOf<String, String>()
+        for f in params.get("files")?.items() ?? [] {
+            let from = fileOf(f.get("oldUri")?.text() ?? "")
+            let to = fileOf(f.get("newUri")?.text() ?? "")
+            if from == null || to == null {
+                continue
+            }
+            if isDirectory(from) {
+                let inside = mutableListOf<String>()
+                addFilesIn(from, inside)
+                for file in inside {
+                    moves[absolutePath(file)] = absolutePath(to + file.substring(from.length))
+                }
+            } else if from.endsWith(".zyn") {
+                moves[absolutePath(from)] = absolutePath(to)
+            }
+        }
+        if moves.isEmpty() {
+            return JsonNull
+        }
+        // What could import them: the project's files, the open ones, and the files in the moved files' folders
+        // and the folders above them
+        let candidates = mutableListOf<String>()
+        let addCandidate = { file: String ->
+            let p = absolutePath(file)
+            if p.endsWith(".zyn") && nameOf(p) != BUILD_FILE && !candidates.contains(p) {
+                candidates.add(p)
+            }
+        }
+        for from, _ in moves {
+            let project = projectOf(from)?.project
+            if project != null {
+                for file in project.sourceFiles() {
+                    addCandidate(file)
+                }
+            }
+            var dir = parentOf(from)
+            while dir != null {
+                let d = dir ?? "/"
+                for name in listFiles(d).getOrElse([]) {
+                    if !isDirectory("{d}/{name}") {
+                        addCandidate("{d}/{name}")
+                    }
+                }
+                dir = if root != null && relativeTo(d, root ?? "/") == null { null } else { parentOf(d) }
+            }
+        }
+        for u, _ in docs {
+            let f = fileOf(u)
+            if f != null {
+                addCandidate(f)
+            }
+        }
+        let changes = mutableMapOf<String, Json>()
+        for file in candidates {
+            let uri = uriOf(file)
+            let text = textOf(uri)
+            if text == null {
+                continue
+            }
+            let movedTo = moves[file]
+            let project = projectOf(file)?.project
+            let lines = text.lines()
+            let edits = mutableListOf<Json>()
+            for imp in importLines(text) {
+                if imp.java || imp.line >= lines.size {
+                    continue
+                }
+                let relPath = imp.path.joinToString("/") + ".zyn"
+                // Where the import is from: the project's source folder, or outside projects the program's
+                // folder, which is the file's own or one above it: the nearest with the imported file
+                var base: String? = null
+                if project != null {
+                    base = project.importRoot(file)
+                } else {
+                    var dir = parentOf(file)
+                    while dir != null && base == null {
+                        let d = dir ?? "/"
+                        let t = absolutePath(d + "/" + relPath)
+                        if moves.containsKey(t) || (fileExists(t) && !isDirectory(t)) {
+                            base = d
+                        }
+                        dir = parentOf(d)
+                    }
+                }
+                let oldBase = base
+                if oldBase == null {
+                    continue
+                }
+                // A moved file imports from its new place if it's the program, or in a project
+                var newBase = oldBase
+                if movedTo != null && project != null {
+                    newBase = importBase(movedTo)
+                } else if movedTo != null && parentOf(file) == oldBase {
+                    newBase = parentOf(movedTo) ?? oldBase
+                }
+                let target = absolutePath(oldBase + "/" + relPath)
+                let newTarget = moves[target] ?? target
+                let rel = relativeTo(newTarget, newBase)
+                if rel == null || !rel.endsWith(".zyn") {
+                    continue
+                }
+                let dotted = imp.path.joinToString(".")
+                let newDotted = rel.substring(0, rel.length - 4).replace("/", ".")
+                let lineText = lines[imp.line]
+                let at = lineText.indexOf(dotted)
+                if newDotted == dotted || at < 0 {
+                    continue
+                }
+                let col = utf16Length(lineText.substring(0, at))
+                edits.add(textEdit(TextChange(imp.line, col, imp.line, col + utf16Length(dotted), newDotted)))
+            }
+            if edits.isNotEmpty() {
+                changes[uri] = jarray(edits)
+            }
+        }
+        return if changes.isEmpty() { JsonNull } else { jobj(["changes": jobj(changes)]) }
     }
 
     // The declaration of the name at the cursor
@@ -2815,13 +2967,26 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             actions.addAll(creates)
         }
-        if wanted("refactor") {
+        // `only: ["refactor.extract"]` asks for some of the refactorings
+        if wanted("refactor") || (only != null && only.any({ o -> o.startsWith("refactor.") })) {
             // Rewrites where the cursor is: add a type, invert an if, override a method, ...
             let start = params.get("range")?.get("start")
             let cursor = Pos((start?.get("line")?.int() ?? 0) + 1, (start?.get("character")?.int() ?? 0) + 1, analysis.file)
-            for i in intentionsAt(analysis, cursor) {
+            let end = params.get("range")?.get("end")
+            let to = Pos((end?.get("line")?.int() ?? 0) + 1, (end?.get("character")?.int() ?? 0) + 1, analysis.file)
+            for i in refactoringsAt(analysis, cursor, to) + intentionsAt(analysis, cursor) {
                 if wanted(i.kind) {
                     actions.add(action(i.title, i.kind, uri, i.edits, null, false))
+                }
+            }
+            // Changing a signature or deleting a declaration: every file of the project
+            for r in projectRefactoringsAt(analysis, cursor, { -> projectIndex(uri) }, { u -> analysisOf(u) }) {
+                if wanted(r.kind) {
+                    let changes = mutableMapOf<String, Json>()
+                    for f in r.files {
+                        changes[f.uri] = jarray(f.edits.map({ e -> textEdit(e) }))
+                    }
+                    actions.add(jobj(["title": jstr(r.title), "kind": jstr(r.kind), "edit": jobj(["changes": jobj(changes)])]))
                 }
             }
         }
@@ -3571,7 +3736,7 @@ let KNOWN_METHODS = ["initialize", "initialized", "workspace/didChangeWatchedFil
     "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
     "textDocument/prepareRename", "textDocument/rename", "textDocument/typeDefinition", "textDocument/implementation",
     "textDocument/completion", "textDocument/codeAction", "textDocument/willSaveWaitUntil", "textDocument/prepareTypeHierarchy",
-    "typeHierarchy/supertypes", "typeHierarchy/subtypes", "textDocument/documentLink", "textDocument/linkedEditingRange",
+    "typeHierarchy/supertypes", "typeHierarchy/subtypes", "textDocument/documentLink", "textDocument/linkedEditingRange", "workspace/willRenameFiles",
     "completionItem/resolve"]
 
 // What completion and signature help put at the cursor, to find what's visible there

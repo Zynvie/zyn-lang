@@ -18,6 +18,8 @@ It gives `.zyn` files:
     deprecated Java APIs struck out
   - intentions (Alt+Enter): add or remove a type, convert to string interpolation, invert an `if`, replace
     `if` with `match` and back, override a method, create a function or class from a call
+  - refactorings (Alt+Enter): extract a variable or function from a selection, inline a variable or a call,
+    move or remove a parameter (every call changes too), delete an unused declaration
   - completion (also after a `.`) that adds the imports it needs, puts what fits first, shows docs, writes
     out methods to override and offers postfix templates like `.if`, `.for` and `.nn`
   - quick documentation (Ctrl+Q / F1 on macOS, or hover) and parameter info (Ctrl+P / Cmd+P)

@@ -3,7 +3,7 @@
 // Each works on the source text, with the checked program telling it what's where and what types things have.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{Stmt, Expr, Block, Pattern, MatchArm, LetDecl, FnNode, ClassNode, pos, id, stmtId, tokenEnd}
+import syntax.ast.{Stmt, Expr, Block, Pattern, MatchArm, TemplatePart, LetDecl, FnNode, ClassNode, pos, id, stmtId, tokenEnd}
 import check.checker.{Checker}
 import check.symbols.{TypeInfo, UnknownCall}
 import check.types.{Type, show, norm, tUnit, tNothing}
@@ -186,7 +186,21 @@ fn walkExpr(e: Expr, out: MutableList<Expr>) {
                 walkExpr(subject, out)
             }
             for arm in arms {
+                let condition = arm.condition
+                if condition != null {
+                    walkExpr(condition, out)
+                }
+                let guard = arm.guard
+                if guard != null {
+                    walkExpr(guard, out)
+                }
                 walkBlock(arm.body, out)
+            }
+        }
+        StringTemplate(parts, _, _) -> for part in parts {
+            match part {
+                ExprChunk(inner) -> walkExpr(inner, out)
+                _ -> {}
             }
         }
         TryExpr(value, _, _) -> walkExpr(value, out)

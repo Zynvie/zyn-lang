@@ -1,0 +1,1462 @@
+// Refactorings at the cursor or a selection: extract a variable or a function, inline a variable or a call.
+// Like the intentions, each works on the source text, with the checked program saying what's where. Each is only
+// offered where it keeps the program meaning the same: what it can't be sure of, it doesn't offer.
+
+import syntax.token.{Pos, Token, TokenType, keywords}
+import syntax.ast.{Stmt, Expr, Block, Param, NamedArg, CallNode, LetDecl, FnNode, ClassNode, TemplatePart, pos, id, stmtId, stmtStart, tokenEnd}
+import check.checker.{Checker}
+import check.types.{Type, show, norm, isError, tUnit, tNothing}
+import lsp.analysis.{Analysis}
+import lsp.imports.{TextChange, importLines, renderAnyImport}
+import lsp.index.{SymbolIndex, SymbolKey, Occurrence}
+import lsp.intentions.{Intention, Source, change, before, allExprs, unshifted, utf16Count, charIndex}
+import lsp.features.{startOf}
+
+// A block of statements and the top-level statement or class member it's in ([owner], null for the file's top
+// level), which is where an extracted function goes
+class Place(let block: Block, let braced: Bool, let owner: Stmt?, let klass: ClassNode?, let valueBlock: Bool)
+
+data Span(start: Pos, end: Pos)
+
+fn same(a: Pos, b: Pos): Bool = a.line == b.line && a.col == b.col
+
+// [p] is in [from, to)
+fn within(p: Pos, from: Pos, to: Pos): Bool = before(from, p) && !before(to, p)
+
+// The refactorings for a selection from [from] to [to] (the same place for just a cursor)
+fn refactoringsAt(a: Analysis, from: Pos, to: Pos): List<Intention> {
+    let c = a.checker
+    let program = a.program
+    if c == null || program == null || a.tokens == null {
+        return []
+    }
+    let r = Refactoring(Source(a), c, program)
+    let span = r.trimmed(from, to)
+    let out = mutableListOf<Intention>()
+    r.extractVariable(span, from, out)
+    r.extractFunction(span, out)
+    r.inlineVariable(from, out)
+    r.inlineCall(from, out)
+    return out
+}
+
+class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
+    let exprs = allExprs(program)
+    let places = mutableListOf<Place>()
+    // How tightly what's around each expression binds: anything that binds less tightly put there needs
+    // parentheses (see [binding])
+    let context = mutableMapOf<Int, Int>()
+    // Callees and assignment targets: not values that can be put in a variable
+    let notValues = mutableMapOf<Int, Bool>()
+    // Right sides of && and ||, which don't always run
+    let conditional = mutableListOf<Span>()
+    // Every let/var by where it's declared
+    let lets = mutableMapOf<Pos, LetDecl>()
+
+    init {
+        places.add(Place(Block(program, Pos(1, 1, src.a.file)), true, null, null, false))
+        for s in program {
+            match s {
+                ClassDecl(d) -> for m in d.members {
+                    stmtBlocks(m, m, d)
+                }
+                _ -> stmtBlocks(s, s, null)
+            }
+        }
+        for e in exprs {
+            match e {
+                Binary(left, op, right, _, _) -> {
+                    let level = binding(e)
+                    // Left to right, but `??` right to left
+                    let rightToLeft = op.type == QUESTION_QUESTION
+                    context[left.id()] = if rightToLeft { level + 1 } else { level }
+                    context[right.id()] = if rightToLeft { level } else { level + 1 }
+                    if op.type == AND_AND || op.type == OR_OR {
+                        let end = endOf(right)
+                        if end != null {
+                            conditional.add(Span(startOf(right), end))
+                        }
+                    }
+                }
+                Unary(_, operand, _, _) -> {
+                    context[operand.id()] = POSTFIX
+                }
+                Get(obj, _, _, _, _) -> {
+                    context[obj.id()] = POSTFIX
+                }
+                Index(obj, _, _, _) -> {
+                    context[obj.id()] = POSTFIX
+                }
+                RangeExpr(start, end, _, _, _) -> {
+                    context[start.id()] = 8
+                    context[end.id()] = 8
+                }
+                IsExpr(value, _, _, _) -> {
+                    context[value.id()] = 6
+                }
+                Call(call) -> {
+                    context[call.callee.id()] = POSTFIX
+                    notValues[call.callee.id()] = true
+                    // `a |> f(b)` is a call of f with a and b, but isn't written like one
+                    if isPipe(call.pos) {
+                        notValues[e.id()] = true
+                    }
+                }
+                _ -> {}
+            }
+        }
+        for p in places {
+            for s in p.block.statements {
+                match s {
+                    AssignStmt(target, _, _, _, _) -> {
+                        notValues[target.id()] = true
+                    }
+                    LetStmt(d) -> {
+                        lets[d.pos] = d
+                    }
+                    _ -> {}
+                }
+            }
+        }
+    }
+
+    fn endOf(e: Expr): Pos? = src.a.ends[e.id()]
+
+    fn isPipe(at: Pos): Bool {
+        let i = src.indexAt(at)
+        return i >= 0 && src.tokens[i].type == PIPE
+    }
+
+    // [e] needs parentheses where the expression [id] is
+    fn needsParens(e: Expr, id: Int): Bool = binding(e) < (context[id] ?? 0)
+
+    fn stmtEnd(s: Stmt): Pos? = src.a.ends[stmtId(s)]
+
+    // ---- Where the blocks are ----
+
+    fn addBlock(b: Block, owner: Stmt, klass: ClassNode?, valueBlock: Bool) {
+        let i = src.indexAt(b.pos)
+        let braced = i >= 0 && src.tokens[i].type == LBRACE
+        places.add(Place(b, braced, owner, klass, valueBlock))
+        for s in b.statements {
+            stmtBlocks(s, owner, klass)
+        }
+    }
+
+    fn stmtBlocks(s: Stmt, owner: Stmt, klass: ClassNode?) {
+        match s {
+            ExprStmt(e, _, _) -> exprBlocks(e, owner, klass)
+            LetStmt(d) -> exprBlocks(d.value, owner, klass)
+            AssignStmt(target, _, value, _, _) -> {
+                exprBlocks(target, owner, klass)
+                exprBlocks(value, owner, klass)
+            }
+            ReturnStmt(value, _, _) -> if value != null {
+                exprBlocks(value, owner, klass)
+            }
+            WhileStmt(condition, body, _, _) -> {
+                exprBlocks(condition, owner, klass)
+                addBlock(body, owner, klass, false)
+            }
+            ForStmt(_, iterable, body, _, _) -> {
+                exprBlocks(iterable, owner, klass)
+                addBlock(body, owner, klass, false)
+            }
+            FnDecl(d) -> addBlock(d.body, owner, klass, d.expressionBody)
+            TestDecl(_, body, _, _) -> addBlock(body, owner, klass, false)
+            InitBlock(body, _, _) -> addBlock(body, owner, klass, false)
+            _ -> {}
+        }
+    }
+
+    fn exprBlocks(e: Expr, owner: Stmt, klass: ClassNode?) {
+        match e {
+            IfExpr(condition, thenBlock, elseBlock, _, _) -> {
+                exprBlocks(condition, owner, klass)
+                addBlock(thenBlock, owner, klass, true)
+                if elseBlock != null {
+                    addBlock(elseBlock, owner, klass, true)
+                }
+            }
+            Lambda(_, body, _, _) -> addBlock(body, owner, klass, true)
+            MatchExpr(subject, arms, _, _) -> {
+                if subject != null {
+                    exprBlocks(subject, owner, klass)
+                }
+                for arm in arms {
+                    let condition = arm.condition
+                    if condition != null {
+                        exprBlocks(condition, owner, klass)
+                    }
+                    let guard = arm.guard
+                    if guard != null {
+                        exprBlocks(guard, owner, klass)
+                    }
+                    addBlock(arm.body, owner, klass, true)
+                }
+            }
+            _ -> for child in children(e) {
+                exprBlocks(child, owner, klass)
+            }
+        }
+    }
+
+    // ---- Selections ----
+
+    // [from, to) shrunk to the tokens in it; null when there are none
+    fn trimmed(from: Pos, to: Pos): Span? {
+        if same(from, to) {
+            return null
+        }
+        var start: Pos? = null
+        var end: Pos? = null
+        for t in src.tokens {
+            if t.type == NEWLINE || t.type == EOF {
+                continue
+            }
+            let tEnd = tokenEnd(t)
+            if start == null && before(from, t.pos) && before(tEnd, to) {
+                start = t.pos
+            }
+            if start != null && before(tEnd, to) {
+                end = tEnd
+            }
+        }
+        let first = start
+        let last = end
+        if first == null || last == null {
+            return null
+        }
+        return Span(first, last)
+    }
+
+    // The expression the selection is exactly (inside parentheses too), the outermost one if several
+    fn exprAt(span: Span): Expr? {
+        let found = exprs.find({ e -> same(startOf(e), span.start) && same(endOf(e) ?? span.start, span.end) })
+        if found != null {
+            return found
+        }
+        // `(a + b)` selected with its parentheses
+        let first = src.indexAt(span.start)
+        if first >= 0 && src.tokens[first].type == LPAREN {
+            let inner = src.nextAfter(first)
+            if inner >= 0 {
+                let inside = exprs.filter({ e -> same(startOf(e), src.tokens[inner].pos) })
+                for e in inside {
+                    let end = endOf(e)
+                    if end != null {
+                        let close = src.indexFrom(end)
+                        if close >= 0 && src.tokens[close].type == RPAREN && same(tokenEnd(src.tokens[close]), span.end) {
+                            return e
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    // The innermost braced block with a statement around [from, to), and that statement
+    fn statementAround(from: Pos, to: Pos): StmtIn? {
+        var best: StmtIn? = null
+        for p in places {
+            if !p.braced {
+                continue
+            }
+            for s in p.block.statements {
+                let end = stmtEnd(s)
+                if end != null && before(stmtStart(s), from) && before(to, end) {
+                    let known = best
+                    if known == null || before(stmtStart(known.stmt), stmtStart(s)) {
+                        best = StmtIn(s, p)
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    // Names [e] uses that are declared from [from] up to where [e] starts: they aren't there before [from]
+    fn usesNamesFrom(e: Expr, from: Pos): Bool {
+        let start = startOf(e)
+        let end = endOf(e) ?? start
+        return exprs.any({ v -> match v {
+            Variable(_, p, _) -> {
+                let decl = c.definitions[p]
+                within(p, start, end) && decl != null && within(decl, from, start)
+            }
+            _ -> false
+        } })
+    }
+
+    fn typeOf(e: Expr): Type? {
+        let t = c.exprTypes[e.id()]
+        if t == null || isError(t) || norm(t) == tUnit || norm(t) == tNothing {
+            return null
+        }
+        return t
+    }
+
+    // Every name written in the file, and the keywords: what a new name can't be
+    fn taken(): Map<String, Bool> {
+        let names = mutableMapOf<String, Bool>()
+        for i in 0..<src.tokens.size {
+            let t = src.tokens[i]
+            // Not `x.name`: a member's name doesn't clash with a local
+            if t.type == IDENTIFIER && (i == 0 || src.tokens[i - 1].type != DOT) {
+                names[t.text] = true
+            }
+        }
+        return names
+    }
+
+    fn freshName(base: String): String {
+        let names = taken()
+        var n = 1
+        var name = base
+        while names.containsKey(name) || keywords.containsKey(name) {
+            n += 1
+            name = "{base}{n}"
+        }
+        return name
+    }
+
+    // ---- Extract variable ----
+
+    // `total(price * count)` -> `let number = price * count` before the statement, and `total(number)`
+    fn extractVariable(span: Span?, cursor: Pos, out: MutableList<Intention>) {
+        var target: Expr? = null
+        if span != null {
+            target = exprAt(span)
+        } else {
+            // Just a cursor: the innermost expression around it worth a name
+            for e in exprs {
+                let end = endOf(e)
+                if end != null && before(startOf(e), cursor) && before(cursor, end) && worthAName(e) && !(notValues[e.id()] ?? false) {
+                    target = e
+                }
+            }
+        }
+        let e = target
+        if e == null || (notValues[e.id()] ?? false) {
+            return
+        }
+        let type = typeOf(e)
+        let text = src.textOf(e)
+        let end = endOf(e)
+        if type == null || text == null || end == null {
+            return
+        }
+        let start = startOf(e)
+        if conditional.any({ s -> within(start, s.start, s.end) }) {
+            return
+        }
+        let host = statementAround(start, end)
+        if host == null {
+            return
+        }
+        let s = host.stmt
+        match s {
+            // A loop's condition runs every time round
+            WhileStmt(condition, _, _, _) -> if within(start, startOf(condition), endOf(condition) ?? start) {
+                return
+            }
+            _ -> {}
+        }
+        let at = stmtStart(s)
+        // The statement must start its line, for the declaration to go on a line before it
+        let indent = src.indentOf(at.line)
+        if usesNamesFrom(e, at) || at.col != utf16Count(indent) + 1 {
+            return
+        }
+        let name = freshName(suggestedName(e, type))
+        let declaration = "let {name} = {text}\n{indent}"
+        out.add(Intention("Extract variable '{name}'", "refactor.extract", [change(at, at, declaration), change(start, end, name)]))
+    }
+
+    // ---- Extract function ----
+
+    // The selected statements (or expression) -> a new function after the one they're in, and a call to it
+    fn extractFunction(span: Span?, out: MutableList<Intention>) {
+        if span == null {
+            return
+        }
+        // Whole statements of one block
+        for p in places {
+            let ss = p.block.statements
+            for i in 0..<ss.size {
+                if !same(stmtStart(ss[i]), span.start) {
+                    continue
+                }
+                for j in i..<ss.size {
+                    let end = stmtEnd(ss[j])
+                    // One statement that's an expression with a value: extracted as an expression, below
+                    let isValue = i == j && match ss[i] {
+                        ExprStmt(e, _, _) -> typeOf(e) != null
+                        _ -> false
+                    }
+                    if end != null && same(end, span.end) && !isValue {
+                        extractStatements(p, ss.drop(i).take(j - i + 1), span, out)
+                        return
+                    }
+                }
+            }
+        }
+        let e = exprAt(span)
+        if e != null && !(notValues[e.id()] ?? false) && !conditional.any({ s -> within(span.start, s.start, s.end) }) {
+            extractExpression(e, span, out)
+        }
+    }
+
+    // The top-level statement or member around [span], with its place's class
+    fn ownerOf(span: Span): Place? {
+        var best: Place? = null
+        for p in places {
+            let owner = p.owner
+            if owner != null {
+                let end = stmtEnd(owner)
+                if end != null && before(stmtStart(owner), span.start) && before(span.end, end) {
+                    best = p
+                }
+            }
+        }
+        return best
+    }
+
+    fn extractStatements(place: Place, stmts: List<Stmt>, span: Span, out: MutableList<Intention>) {
+        if stmts.any({ s -> isDeclarationStmt(s) }) {
+            return
+        }
+        let last = stmts[stmts.size - 1]
+        // The last statement of a lambda's or an `if`'s block is its value
+        if place.valueBlock && stmtId(last) == stmtId(place.block.statements[place.block.statements.size - 1]) {
+            match last {
+                ExprStmt(e, _, _) -> if typeOf(e) != null {
+                    return
+                }
+                _ -> {}
+            }
+        }
+        let owner = ownerOf(span)
+        let ownerStmt = owner?.owner
+        if !escapesSafely(span) {
+            return
+        }
+        // What the statements declare and the code after them uses: at most one, returned
+        var output: LetDecl? = null
+        for s in stmts {
+            match s {
+                LetStmt(d) -> if exprs.any({ v -> isUseOf(v, d.pos) && !within(v.pos(), span.start, span.end) }) {
+                    if output != null {
+                        return
+                    }
+                    output = d
+                }
+                _ -> {}
+            }
+        }
+        let inputs = inputsOf(span, ownerStmt)
+        if inputs == null {
+            return
+        }
+        let declared = output
+        var returns = ""
+        if declared != null {
+            let t = c.letTypes[declared.id]
+            if t == null || isError(t) {
+                return
+            }
+            returns = ": {show(t)}"
+        }
+        let baseIndent = src.indentOf(span.start.line)
+        let fnIndent = if ownerStmt != null { src.indentOf(stmtStart(ownerStmt).line) } else { "" }
+        let bodyIndent = fnIndent + "    "
+        let body = StringBuilder()
+        for line in unshifted(src.slice(span.start, span.end), baseIndent).lines() {
+            body.append(if line.isBlank() { "" } else { bodyIndent + line }).append("\n")
+        }
+        if declared != null {
+            body.append("{bodyIndent}return {declared.name}\n")
+        }
+        let name = freshName("extracted")
+        let header = "fn {name}{typeParamsFor(owner, inputs, returns)}({inputs.map({ i -> "{i.name}: {i.type}" }).joinToString(", ")}){returns}"
+        let fnText = "{header} \{\n{body}{fnIndent}\}"
+        let call = "{name}({inputs.map({ i -> i.name }).joinToString(", ")})"
+        let replacement = if declared != null { "{if declared.mutable { "var" } else { "let" }} {declared.name} = {call}" } else { call }
+        addExtracted(owner, ownerStmt, fnIndent, fnText, span, replacement, out)
+    }
+
+    fn extractExpression(e: Expr, span: Span, out: MutableList<Intention>) {
+        let type = typeOf(e)
+        let text = src.textOf(e)
+        if type == null || text == null {
+            return
+        }
+        let owner = ownerOf(span)
+        let ownerStmt = owner?.owner
+        let inputs = inputsOf(span, ownerStmt)
+        if inputs == null {
+            return
+        }
+        let returns = ": {show(type)}"
+        let fnIndent = if ownerStmt != null { src.indentOf(stmtStart(ownerStmt).line) } else { "" }
+        let name = freshName("extracted")
+        let fnText = "fn {name}{typeParamsFor(owner, inputs, returns)}({inputs.map({ i -> "{i.name}: {i.type}" }).joinToString(", ")}){returns} = {text}"
+        let call = "{name}({inputs.map({ i -> i.name }).joinToString(", ")})"
+        addExtracted(owner, ownerStmt, fnIndent, fnText, span, call, out)
+    }
+
+    fn addExtracted(owner: Place?, ownerStmt: Stmt?, fnIndent: String, fnText: String, span: Span, replacement: String, out: MutableList<Intention>) {
+        if ownerStmt != null {
+            match ownerStmt {
+                // An extension function's `this` doesn't reach a new function
+                FnDecl(f) -> if f.receiver != null {
+                    return
+                }
+                _ -> {}
+            }
+        }
+        // After the function (or member) the selection is in, or at the end of the file
+        let end = if ownerStmt != null { stmtEnd(ownerStmt) } else { null }
+        let edits = mutableListOf(change(span.start, span.end, replacement))
+        if end != null {
+            edits.add(change(end, end, "\n\n{fnIndent}{fnText}"))
+        } else {
+            let lines = src.lines
+            let lastLine = lines.size
+            let atEnd = Pos(lastLine, utf16Count(lines[lastLine - 1]) + 1, src.a.file)
+            let sep = if lines[lastLine - 1].isBlank() { "\n" } else { "\n\n" }
+            edits.add(change(atEnd, atEnd, "{sep}{fnText}\n"))
+        }
+        let what = if owner?.klass != null { "method" } else { "function" }
+        out.add(Intention("Extract {what}", "refactor.extract", edits))
+    }
+
+    // The generic parameters the new function needs: the enclosing function's, if its types use them
+    fn typeParamsFor(owner: Place?, inputs: List<Input>, returns: String): String {
+        let ownerStmt = owner?.owner
+        if ownerStmt == null {
+            return ""
+        }
+        let f: FnNode? = match ownerStmt {
+            FnDecl(d) -> d
+            _ -> null
+        }
+        if f == null {
+            return ""
+        }
+        let types = inputs.map({ i -> i.type }).joinToString(" ") + " " + returns
+        let used = f.typeParams.filter({ tp -> containsWord(types, tp.name) })
+        if used.isEmpty() {
+            return ""
+        }
+        return "<{used.map({ tp -> if tp.bound != null { "{tp.name}: {tp.bound}" } else { tp.name } }).joinToString(", ")}>"
+    }
+
+    // Is [v] a use of what's declared at [decl]?
+    fn isUseOf(v: Expr, decl: Pos): Bool = match v {
+        Variable(_, p, _) -> {
+            let d = c.definitions[p]
+            d != null && same(d, decl)
+        }
+        _ -> false
+    }
+
+    // What the selection uses from around it in its function: those become parameters. Null if it can't be
+    // extracted: it changes one of them, or names mean different things
+    fn inputsOf(span: Span, ownerStmt: Stmt?): List<Input>? {
+        let around = ownerRange(span, ownerStmt)
+        let result = mutableListOf<Input>()
+        let byName = mutableMapOf<String, Pos>()
+        for e in exprs {
+            match e {
+                Variable(name, p, _) -> {
+                    let decl = c.definitions[p]
+                    if decl != null && within(p, span.start, span.end) && around != null && within(decl, around.start, around.end) && !within(decl, span.start, span.end) {
+                        let known = byName[name]
+                        if known != null {
+                            if !same(known, decl) {
+                                return null
+                            }
+                        } else {
+                            let t = c.exprTypes[e.id()]
+                            if t == null || isError(t) {
+                                return null
+                            }
+                            byName[name] = decl
+                            result.add(Input(name, show(t)))
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+        // Changing a local of the function: a new function can't
+        for p in places {
+            for s in p.block.statements {
+                match s {
+                    AssignStmt(target, _, _, _, _) -> match target {
+                        Variable(_, tp, _) -> {
+                            let decl = c.definitions[tp]
+                            if within(tp, span.start, span.end) && decl != null && around != null && within(decl, around.start, around.end) && !within(decl, span.start, span.end) {
+                                return null
+                            }
+                        }
+                        _ -> {}
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        return result
+    }
+
+    // Where the selection's own function (or top-level statement) is: what it declares there is passed in
+    fn ownerRange(span: Span, ownerStmt: Stmt?): Span? {
+        var owner = ownerStmt
+        if owner == null {
+            owner = program.find({ s -> before(stmtStart(s), span.start) && before(span.end, stmtEnd(s) ?? span.start) })
+        }
+        let o = owner
+        if o == null {
+            return null
+        }
+        let end = stmtEnd(o)
+        return if end != null { Span(stmtStart(o), end) } else { null }
+    }
+
+    // No `return`, and `break` and `continue` only for loops inside the selection
+    fn escapesSafely(span: Span): Bool {
+        let loops = mutableListOf<Span>()
+        let fns = mutableListOf<Span>()
+        for p in places {
+            for s in p.block.statements {
+                let end = stmtEnd(s)
+                if end != null && within(stmtStart(s), span.start, span.end) {
+                    match s {
+                        WhileStmt(_, _, _, _) -> loops.add(Span(stmtStart(s), end))
+                        ForStmt(_, _, _, _, _) -> loops.add(Span(stmtStart(s), end))
+                        FnDecl(_) -> fns.add(Span(stmtStart(s), end))
+                        _ -> {}
+                    }
+                }
+            }
+        }
+        for p in places {
+            for s in p.block.statements {
+                let at = s.pos()
+                if !within(at, span.start, span.end) {
+                    continue
+                }
+                let ok = match s {
+                    ReturnStmt(_, _, _) -> fns.any({ f -> within(at, f.start, f.end) })
+                    BreakStmt(_, _) -> loops.any({ l -> within(at, l.start, l.end) })
+                    ContinueStmt(_, _) -> loops.any({ l -> within(at, l.start, l.end) })
+                    _ -> true
+                }
+                if !ok {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    // ---- Inline variable ----
+
+    // `let total = price * count` and its uses -> the uses become `price * count`, and the declaration goes
+    fn inlineVariable(cursor: Pos, out: MutableList<Intention>) {
+        var found: LetDecl? = null
+        for p in places {
+            if p.owner == null {
+                continue
+            }
+            for s in p.block.statements {
+                match s {
+                    LetStmt(d) -> {
+                        let nameAt = src.nextAfter(src.indexAt(d.pos))
+                        let onName = nameAt >= 0 && cursor.line == d.pos.line && cursor.col >= src.tokens[nameAt].pos.col && cursor.col <= src.tokens[nameAt].pos.col + d.name.length
+                        if onName || exprs.any({ v -> isUseOf(v, d.pos) && onExpr(v, cursor) }) {
+                            found = d
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        let d = found
+        if d == null || d.mutable {
+            return
+        }
+        let text = src.textOf(d.value)
+        let valueEnd = endOf(d.value)
+        if text == null || valueEnd == null {
+            return
+        }
+        // A value read from a `var` could be different where it's used
+        let reads = exprs.filter({ v -> within(v.pos(), startOf(d.value), valueEnd) })
+        for v in reads {
+            match v {
+                Variable(_, p, _) -> {
+                    let decl = c.definitions[p]
+                    let l = if decl != null { lets[decl] } else { null }
+                    if l != null && l.mutable {
+                        return
+                    }
+                }
+                _ -> {}
+            }
+        }
+        let uses = exprs.filter({ v -> isUseOf(v, d.pos) })
+        let result = mutableListOf(removeLines(d.pos, valueEnd))
+        for v in uses {
+            let wrapped = if needsParens(d.value, v.id()) { "({text})" } else { text }
+            result.add(change(v.pos(), Pos(v.pos().line, v.pos().col + utf16Count(d.name), v.pos().file), wrapped))
+        }
+        out.add(Intention("Inline variable '{d.name}'", "refactor.inline", result))
+    }
+
+    fn onExpr(v: Expr, cursor: Pos): Bool {
+        let end = endOf(v)
+        return end != null && before(startOf(v), cursor) && before(cursor, end)
+    }
+
+    // A change removing [from, to): whole lines when nothing else is on them
+    fn removeLines(from: Pos, to: Pos): TextChange {
+        let first = src.lines[from.line - 1]
+        let last = src.lines[to.line - 1]
+        let lead = first.substring(0, charIndex(first, from.col - 1))
+        let rest = last.substring(charIndex(last, to.col - 1))
+        if lead.isBlank() && rest.isBlank() && to.line < src.lines.size {
+            return change(Pos(from.line, 1, from.file), Pos(to.line + 1, 1, from.file), "")
+        }
+        return change(from, to, "")
+    }
+
+    // ---- Inline a call ----
+
+    // `area(w, 2)` of `fn area(width: Int, height: Int) = width * height` -> `w * 2`
+    fn inlineCall(cursor: Pos, out: MutableList<Intention>) {
+        for e in exprs {
+            match e {
+                Call(call) -> if !isPipe(call.pos) {
+                    match call.callee {
+                        Variable(name, p, _) -> if p.line == cursor.line && cursor.col >= p.col && cursor.col <= p.col + utf16Count(name) {
+                            inlineThisCall(e, call.args, call.named, name, p, out)
+                            return
+                        }
+                        _ -> {}
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    fn inlineThisCall(callExpr: Expr, args: List<Expr>, named: List<NamedArg>, name: String, at: Pos, out: MutableList<Intention>) {
+        let decl = c.definitions[at]
+        if decl == null {
+            return
+        }
+        // A top-level function of this file, with one expression for its body
+        var target: FnNode? = null
+        for s in program {
+            match s {
+                FnDecl(d) -> if d.name == name && d.pos.line == decl.line && d.receiver == null {
+                    target = d
+                }
+                _ -> {}
+            }
+        }
+        let f = target
+        if f == null || f.body.statements.size != 1 || f.params.any({ p -> p.vararg }) || args.size > f.params.size {
+            return
+        }
+        let body = match f.body.statements[0] {
+            ExprStmt(e, _, _) -> if f.expressionBody { e } else { null }
+            ReturnStmt(value, _, _) -> value
+            _ -> null
+        }
+        let callEnd = endOf(callExpr)
+        let fnEnd = src.a.ends[f.id]
+        if body == null || callEnd == null || (fnEnd != null && within(at, f.pos, fnEnd)) {
+            return
+        }
+        let bodyStart = startOf(body)
+        let bodyEnd = endOf(body)
+        if bodyEnd == null {
+            return
+        }
+        // Each parameter's argument
+        let argTexts = mutableListOf<String>()
+        let argExprs = mutableListOf<Expr?>()
+        for i in 0..<f.params.size {
+            let p = f.params[i]
+            var arg: Expr? = if i < args.size { args[i] } else { null }
+            for n in named {
+                if n.name == p.name {
+                    arg = n.value
+                }
+            }
+            let given = arg
+            if given != null {
+                let t = src.textOf(given)
+                if t == null {
+                    return
+                }
+                argTexts.add(t)
+                argExprs.add(given)
+            } else {
+                let byDefault = p.default
+                if byDefault == null || !isSimple(byDefault) {
+                    return
+                }
+                argTexts.add(src.textOf(byDefault) ?? "")
+                argExprs.add(byDefault)
+            }
+        }
+        // The parameters in the body, each to be replaced by its argument
+        let inBody = exprs.filter({ v -> within(v.pos(), bodyStart, bodyEnd) })
+        let replacements = mutableListOf<Replacement>()
+        for i in 0..<f.params.size {
+            let p = f.params[i]
+            let uses = inBody.filter({ v -> isUseOf(v, p.pos) })
+            let arg = argExprs[i]
+            // An argument that does something must still run exactly once
+            if arg != null && uses.size != 1 && !isSimple(arg) {
+                return
+            }
+            for v in uses {
+                let wrapped = if arg != null && needsParens(arg, v.id()) { "({argTexts[i]})" } else { argTexts[i] }
+                replacements.add(Replacement(v.pos(), Pos(v.pos().line, v.pos().col + utf16Count(p.name), v.pos().file), wrapped))
+            }
+        }
+        let sorted = replacements.sortedBy({ r -> r.from.col }).sortedBy({ r -> r.from.line })
+        let text = StringBuilder()
+        var at2 = bodyStart
+        for r in sorted {
+            text.append(src.slice(at2, r.from)).append(r.text)
+            at2 = r.to
+        }
+        text.append(src.slice(at2, bodyEnd))
+        let inlined = if needsParens(body, callExpr.id()) { "({text})" } else { text.toString() }
+        out.add(Intention("Inline call to '{name}'", "refactor.inline", [change(startOf(callExpr), callEnd, inlined)]))
+    }
+}
+
+data StmtIn(stmt: Stmt, place: Place)
+
+data Input(name: String, type: String)
+
+data Replacement(from: Pos, to: Pos, text: String)
+
+fn isDeclarationStmt(s: Stmt): Bool = match s {
+    FnDecl(_) -> true
+    ClassDecl(_) -> true
+    DataDecl(_) -> true
+    EnumDecl(_) -> true
+    ImportStmt(_, _, _, _, _, _) -> true
+    TestDecl(_, _, _, _) -> true
+    _ -> false
+}
+
+// The direct sub-expressions of [e] (not those in its blocks)
+fn children(e: Expr): List<Expr> {
+    let out = mutableListOf<Expr>()
+    match e {
+        Get(obj, _, _, _, _) -> out.add(obj)
+        Call(call) -> {
+            out.add(call.callee)
+            out.addAll(call.args)
+            for n in call.named {
+                out.add(n.value)
+            }
+        }
+        Unary(_, operand, _, _) -> out.add(operand)
+        Binary(left, _, right, _, _) -> {
+            out.add(left)
+            out.add(right)
+        }
+        Index(obj, index, _, _) -> {
+            out.add(obj)
+            out.add(index)
+        }
+        RangeExpr(start, end, _, _, _) -> {
+            out.add(start)
+            out.add(end)
+        }
+        ListLit(items, _, _) -> out.addAll(items)
+        MapLit(entries, _, _) -> for entry in entries {
+            out.add(entry.key)
+            out.add(entry.value)
+        }
+        TryExpr(value, _, _) -> out.add(value)
+        IsExpr(value, _, _, _) -> out.add(value)
+        StringTemplate(parts, _, _) -> for part in parts {
+            match part {
+                ExprChunk(inner) -> out.add(inner)
+                _ -> {}
+            }
+        }
+        _ -> {}
+    }
+    return out
+}
+
+// Worth extracting from just a cursor: not a lone name or literal
+fn worthAName(e: Expr): Bool = match e {
+    Variable(_, _, _) -> false
+    IntLit(_, _, _) -> false
+    FloatLit(_, _, _) -> false
+    BoolLit(_, _, _) -> false
+    CharLit(_, _, _) -> false
+    NullLit(_, _) -> false
+    ThisExpr(_, _) -> false
+    _ -> true
+}
+
+// Where postfix operators are: `.`, `[`, a call's `(`, and after a unary `-` or `!`
+let POSTFIX = 11
+
+// How tightly [e] binds: `||` 1, `&&` 2, `==` 3, `<` 4, `is` 5, `??` 6, `..` 7, `+` 8, `*` 9, unary 10, and
+// names, literals, calls and the like more than anything. `if`, `match`, lambdas and `try` 0: they always
+// need parentheses inside something else
+fn binding(e: Expr): Int = match e {
+    Binary(_, op, _, _, _) -> {
+        let t = op.type
+        if t == OR_OR { 1 } else if t == AND_AND { 2 } else if t == EQ_EQ || t == BANG_EQ { 3 }
+        else if t == QUESTION_QUESTION { 6 } else if t == PLUS || t == MINUS { 8 }
+        else if t == STAR || t == SLASH || t == PERCENT { 9 } else { 4 }
+    }
+    IsExpr(_, _, _, _) -> 5
+    RangeExpr(_, _, _, _, _) -> 7
+    Unary(_, _, _, _) -> 10
+    IfExpr(_, _, _, _, _) -> 0
+    MatchExpr(_, _, _, _) -> 0
+    Lambda(_, _, _, _) -> 0
+    TryExpr(_, _, _) -> 0
+    _ -> 100
+}
+
+// Running it twice, or not at all, does nothing different
+fn isSimple(e: Expr): Bool = match e {
+    Variable(_, _, _) -> true
+    IntLit(_, _, _) -> true
+    FloatLit(_, _, _) -> true
+    StringLit(_, _, _) -> true
+    BoolLit(_, _, _) -> true
+    CharLit(_, _, _) -> true
+    NullLit(_, _) -> true
+    ThisExpr(_, _) -> true
+    Get(obj, _, _, _, _) -> isSimple(obj)
+    _ -> false
+}
+
+// A name for the value of [e]: what's called or read (`user.name` -> `name`, `findUser()` -> `user`), else
+// one from its type
+fn suggestedName(e: Expr, t: Type): String {
+    let base = match e {
+        Call(call) -> match call.callee {
+            Variable(n, _, _) -> n
+            Get(_, n, _, _, _) -> n
+            _ -> ""
+        }
+        Get(_, n, _, _, _) -> n
+        _ -> ""
+    }
+    for verb in ["get", "to", "find", "compute", "calculate", "make", "create", "build", "load", "read", "parse"] {
+        if base.length > verb.length && base.startsWith(verb) && base.substring(verb.length, verb.length + 1).uppercase() == base.substring(verb.length, verb.length + 1) {
+            return lowerFirst(base.substring(verb.length))
+        }
+    }
+    if base.isNotEmpty() && base != "it" {
+        return lowerFirst(base)
+    }
+    let shown = show(norm(t)).replace("?", "")
+    let simple = if shown.contains("<") { shown.substring(0, shown.indexOf("<")) } else { shown }
+    return match simple {
+        "Int" -> "number"
+        "Float" -> "number"
+        "String" -> "text"
+        "Bool" -> "condition"
+        "Char" -> "character"
+        "List" -> "items"
+        "MutableList" -> "items"
+        "Set" -> "items"
+        "MutableSet" -> "items"
+        "Map" -> "map"
+        "MutableMap" -> "map"
+        _ -> if simple.isNotEmpty() && simple.substring(0, 1).uppercase() == simple.substring(0, 1) && !simple.startsWith("(") { lowerFirst(simple) } else { "value" }
+    }
+}
+
+fn lowerFirst(s: String): String = if s.isEmpty() { s } else { s.substring(0, 1).lowercase() + s.substring(1) }
+
+fn containsWord(text: String, word: String): Bool {
+    var i = text.indexOf(word)
+    while i >= 0 {
+        let beforeOk = i == 0 || !isNamePart(text.substring(i - 1, i))
+        let afterOk = i + word.length >= text.length || !isNamePart(text.substring(i + word.length, i + word.length + 1))
+        if beforeOk && afterOk {
+            return true
+        }
+        let next = text.substring(i + 1).indexOf(word)
+        i = if next < 0 { -1 } else { i + 1 + next }
+    }
+    return false
+}
+
+fn isNamePart(s: String): Bool = s.isNotEmpty() && (s[0].isLetter() || s[0].isDigit() || s == "_")
+
+// ---- Refactorings across the project: change a signature, delete what's unused ----
+
+// Edits to one file
+data FileEdits(uri: String, edits: List<TextChange>)
+
+class ProjectRefactoring(let title: String, let kind: String, let files: List<FileEdits>)
+
+// One argument of a call, where it's written: positional ([name] null) or named
+data ArgAt(start: Pos, end: Pos, name: String?)
+
+// A call of the function being changed: its file, its arguments in the order they're written (only those in
+// the parentheses), how many are positional, and whether one isn't in the parentheses (`a |> f(b)`, or a lambda
+// after them)
+class CallSite(let uri: String, let src: Source, let call: CallNode, let args: List<ArgAt>, let positional: Int, let piped: Bool, let trailing: Bool)
+
+// The refactorings that change other files too, at [cursor]. [index] gives the project's symbol index and
+// [analysisOf] any project file's checked analysis; they're only asked for when the cursor is on a name that
+// could use them
+fn projectRefactoringsAt(a: Analysis, cursor: Pos, index: () -> SymbolIndex, analysisOf: (String) -> Analysis?): List<ProjectRefactoring> {
+    let c = a.checker
+    let program = a.program
+    if c == null || program == null || a.tokens == null {
+        return []
+    }
+    let src = Source(a)
+    let out = mutableListOf<ProjectRefactoring>()
+    // Top-level declarations and class members, with their class
+    let decls = mutableListOf<Stmt>()
+    let classOf = mutableMapOf<Int, ClassNode>()
+    for s in program {
+        decls.add(s)
+        match s {
+            ClassDecl(k) -> for m in k.members {
+                decls.add(m)
+                classOf[stmtId(m)] = k
+            }
+            _ -> {}
+        }
+    }
+    for s in decls {
+        match s {
+            FnDecl(f) -> changeSignature(src, c, f, classOf[f.id], cursor, index, analysisOf, out)
+            _ -> {}
+        }
+        safeDelete(src, s, classOf[stmtId(s)], cursor, index, analysisOf, out)
+    }
+    return out
+}
+
+// Where the name [name] is written in the declaration starting at [at]
+fn nameAfter(src: Source, at: Pos, name: String): Pos? {
+    var i = src.indexAt(at)
+    if i < 0 {
+        return null
+    }
+    var n = 0
+    while i < src.tokens.size && n < 16 {
+        let t = src.tokens[i]
+        if t.type == IDENTIFIER && t.text == name {
+            return t.pos
+        }
+        if t.type == LBRACE || t.type == EQ {
+            return null
+        }
+        i += 1
+        n += 1
+    }
+    return null
+}
+
+fn onName(cursor: Pos, at: Pos, name: String): Bool = cursor.line == at.line && cursor.col >= at.col && cursor.col <= at.col + utf16Count(name)
+
+// Where the parameter starting at [start] ends: before the ',' or ')' after it
+fn paramEnd(src: Source, start: Pos): Pos? {
+    var i = src.indexAt(start)
+    if i < 0 {
+        return null
+    }
+    var depth = 0
+    var inDefault = false
+    var last: Token? = null
+    while i < src.tokens.size {
+        let t = src.tokens[i]
+        let ty = t.type
+        if depth == 0 && (ty == COMMA || ty == RPAREN) {
+            let l = last
+            return if l != null { tokenEnd(l) } else { null }
+        }
+        if ty == LPAREN || ty == LBRACKET || ty == LBRACE || (!inDefault && ty == LT) {
+            depth += 1
+        } else if ty == RPAREN || ty == RBRACKET || ty == RBRACE || (!inDefault && ty == GT) {
+            depth -= 1
+        } else if depth == 0 && ty == EQ {
+            inDefault = true
+        }
+        if ty != NEWLINE {
+            last = t
+        }
+        i += 1
+    }
+    return null
+}
+
+// Every call of what's declared at [key], in the project; null if it's used in a way that isn't a call (passed
+// as a value, ...) and couldn't be changed with it
+fn callSites(key: SymbolKey, index: SymbolIndex, analysisOf: (String) -> Analysis?): List<CallSite>? {
+    let result = mutableListOf<CallSite>()
+    let sources = mutableMapOf<String, Source>()
+    for o in index.of(key) {
+        if o.isDeclaration {
+            continue
+        }
+        let a = analysisOf(o.uri)
+        let program = a?.program
+        if a == null || program == null || a.tokens == null {
+            return null
+        }
+        let known = sources[o.uri]
+        let src = if known != null { known } else { Source(a) }
+        sources[o.uri] = src
+        if o.line <= src.lines.size && src.lines[o.line - 1].trim().startsWith("import ") {
+            continue
+        }
+        var site: CallSite? = null
+        for e in allExprs(program) {
+            match e {
+                Call(call) -> {
+                    let calleeAt: Pos? = match call.callee {
+                        Variable(_, p, _) -> p
+                        Get(_, _, p, _, _) -> p
+                        _ -> null
+                    }
+                    if calleeAt != null && calleeAt.line == o.line && calleeAt.col == o.col {
+                        site = callSite(o.uri, src, call)
+                    }
+                }
+                _ -> {}
+            }
+        }
+        let found = site
+        if found == null {
+            return null
+        }
+        result.add(found)
+    }
+    return result
+}
+
+fn callSite(uri: String, src: Source, call: CallNode): CallSite? {
+    let close = callClose(src, call)
+    if close == null {
+        return null
+    }
+    let piped = src.indexAt(call.pos) >= 0 && src.tokens[src.indexAt(call.pos)].type == PIPE
+    let args = mutableListOf<ArgAt>()
+    var trailing = false
+    for i in 0..<call.args.size {
+        let arg = call.args[i]
+        let end = src.endOf(arg)
+        if end == null {
+            return null
+        }
+        let start = startOf(arg)
+        if piped && i == 0 {
+            continue
+        }
+        if before(close, start) {
+            trailing = true
+            continue
+        }
+        args.add(ArgAt(start, end, null))
+    }
+    for j in 0..<call.named.size {
+        let end = src.endOf(call.named[j].value)
+        if end == null || j >= call.namedPos.size {
+            return null
+        }
+        args.add(ArgAt(call.namedPos[j], end, call.named[j].name))
+    }
+    return CallSite(uri, src, call, args.sortedBy({ x -> x.start.col }).sortedBy({ x -> x.start.line }), call.args.size, piped, trailing)
+}
+
+// The ')' that ends [call]'s arguments
+fn callClose(src: Source, call: CallNode): Pos? {
+    let calleeEnd = src.endOf(call.callee)
+    if calleeEnd == null {
+        return null
+    }
+    var i = src.indexFrom(calleeEnd)
+    if i < 0 || src.tokens[i].type != LPAREN {
+        return null
+    }
+    var depth = 0
+    while i < src.tokens.size {
+        let ty = src.tokens[i].type
+        if ty == LPAREN || ty == LBRACKET || ty == LBRACE {
+            depth += 1
+        } else if ty == RPAREN || ty == RBRACKET || ty == RBRACE {
+            depth -= 1
+            if depth == 0 {
+                return src.tokens[i].pos
+            }
+        }
+        i += 1
+    }
+    return null
+}
+
+// The change removing element [i] of a list written in [spans], with the ', ' before or after it
+fn removeElement(spans: List<Span>, i: Int): TextChange =
+    if i < spans.size - 1 { change(spans[i].start, spans[i + 1].start, "") }
+    else if i > 0 { change(spans[i - 1].end, spans[i].end, "") }
+    else { change(spans[i].start, spans[i].end, "") }
+
+class EditsByFile {
+    let byUri = mutableMapOf<String, MutableList<TextChange>>()
+    let order = mutableListOf<String>()
+
+    fn add(uri: String, e: TextChange) {
+        let list = byUri[uri]
+        if list != null {
+            list.add(e)
+        } else {
+            byUri[uri] = mutableListOf(e)
+            order.add(uri)
+        }
+    }
+
+    fn files(): List<FileEdits> = order.map({ u -> FileEdits(u, byUri[u] ?? []) })
+}
+
+// On a parameter of a function: move it left or right, or remove it if the function doesn't use it; every call
+// in the project changes with it
+fn changeSignature(src: Source, c: Checker, f: FnNode, klass: ClassNode?, cursor: Pos, index: () -> SymbolIndex, analysisOf: (String) -> Analysis?, out: MutableList<ProjectRefactoring>) {
+    var at = -1
+    for i in 0..<f.params.size {
+        if onName(cursor, f.params[i].pos, f.params[i].name) {
+            at = i
+        }
+    }
+    // Overridden or overriding methods would have to change together
+    let inInterface = klass != null && klass.isInterface
+    if at < 0 || f.isOverride || f.isOpen || f.isAbstract || inInterface || f.params.any({ p -> p.vararg }) {
+        return
+    }
+    let namePos = nameAfter(src, f.pos, f.name)
+    if namePos == null {
+        return
+    }
+    let key = src.a.index().keyAt(src.a.uri, namePos.line, namePos.col)
+    if key == null {
+        return
+    }
+    let spans = mutableListOf<Span>()
+    for p in f.params {
+        let end = paramEnd(src, p.pos)
+        if end == null {
+            return
+        }
+        spans.add(Span(p.pos, end))
+    }
+    let sites = callSites(key, index(), analysisOf)
+    if sites == null {
+        return
+    }
+    let name = f.params[at].name
+    if at > 0 {
+        offer(moveParameter(src, f, spans, sites, at - 1), "Move parameter '{name}' left", out)
+    }
+    if at < f.params.size - 1 {
+        offer(moveParameter(src, f, spans, sites, at), "Move parameter '{name}' right", out)
+    }
+    let p = f.params[at]
+    let fnEnd = src.a.ends[f.id]
+    let used = fnEnd != null && allExprs([FnDecl(f)]).any({ e -> match e {
+        Variable(_, vp, _) -> {
+            let d = c.definitions[vp]
+            d != null && same(d, p.pos)
+        }
+        _ -> false
+    } })
+    if !used && fnEnd != null {
+        offer(removeParameter(src, f, spans, sites, at), "Remove unused parameter '{name}'", out)
+    }
+}
+
+fn offer(files: List<FileEdits>?, title: String, out: MutableList<ProjectRefactoring>) {
+    if files != null {
+        out.add(ProjectRefactoring(title, "refactor.rewrite", files))
+    }
+}
+
+// Swaps parameters [k] and [k + 1], and the arguments of each call
+fn moveParameter(src: Source, f: FnNode, spans: List<Span>, sites: List<CallSite>, k: Int): List<FileEdits>? {
+    let edits = EditsByFile()
+    edits.add(src.a.uri, change(spans[k].start, spans[k].end, src.slice(spans[k + 1].start, spans[k + 1].end)))
+    edits.add(src.a.uri, change(spans[k + 1].start, spans[k + 1].end, src.slice(spans[k].start, spans[k].end)))
+    for site in sites {
+        let positional = site.args.filter({ x -> x.name == null })
+        let offset = if site.piped { 1 } else { 0 }
+        let count = site.positional
+        // The piped value and a lambda after the parentheses stay where they are
+        if (site.piped && k == 0) || (site.trailing && k + 1 >= count - 1) {
+            return null
+        }
+        if k + 1 < count {
+            let a1 = positional[k - offset]
+            let a2 = positional[k + 1 - offset]
+            edits.add(site.uri, change(a1.start, a1.end, site.src.slice(a2.start, a2.end)))
+            edits.add(site.uri, change(a2.start, a2.end, site.src.slice(a1.start, a1.end)))
+        } else if k < count {
+            // Only the first of the two is passed: it's passed by name, to stay with its parameter
+            let a1 = positional[k - offset]
+            edits.add(site.uri, change(a1.start, a1.start, "{f.params[k].name} = "))
+        }
+    }
+    return edits.files()
+}
+
+// Removes parameter [k], and its argument from each call
+fn removeParameter(src: Source, f: FnNode, spans: List<Span>, sites: List<CallSite>, k: Int): List<FileEdits>? {
+    let edits = EditsByFile()
+    edits.add(src.a.uri, removeElement(spans, k))
+    for site in sites {
+        let offset = if site.piped { 1 } else { 0 }
+        if (site.piped && k == 0) || (site.trailing && k == site.positional - 1) {
+            return null
+        }
+        let spansHere = site.args.map({ x -> Span(x.start, x.end) })
+        var target = -1
+        if k < site.positional {
+            var n = offset
+            for i in 0..<site.args.size {
+                if site.args[i].name == null {
+                    if n == k {
+                        target = i
+                    }
+                    n += 1
+                }
+            }
+        } else {
+            for i in 0..<site.args.size {
+                if site.args[i].name == f.params[k].name {
+                    target = i
+                }
+            }
+        }
+        if target >= 0 {
+            edits.add(site.uri, removeElement(spansHere, target))
+        }
+    }
+    return edits.files()
+}
+
+// On the name of a declaration nothing in the project uses: delete it, and its imports in other files
+fn safeDelete(src: Source, s: Stmt, klass: ClassNode?, cursor: Pos, index: () -> SymbolIndex, analysisOf: (String) -> Analysis?, out: MutableList<ProjectRefactoring>) {
+    let named: NamedDecl? = match s {
+        FnDecl(f) -> if f.isOverride || f.isAbstract || f.name == "main" || (klass != null && klass.isInterface) { null } else { NamedDecl(f.name, f.pos, f.annotations.map({ x -> x.pos }), "function") }
+        ClassDecl(k) -> NamedDecl(k.name, k.pos, k.annotations.map({ x -> x.pos }), if k.isInterface { "interface" } else { "class" })
+        DataDecl(d) -> NamedDecl(d.name, d.pos, [], "type")
+        EnumDecl(d) -> NamedDecl(d.name, d.pos, [], "enum")
+        LetStmt(d) -> NamedDecl(d.name, d.pos, d.annotations.map({ x -> x.pos }), if klass != null { "property" } else { "value" })
+        _ -> null
+    }
+    if named == null {
+        return
+    }
+    let namePos = nameAfter(src, named.pos, named.name)
+    if namePos == null || !onName(cursor, namePos, named.name) {
+        return
+    }
+    let key = src.a.index().keyAt(src.a.uri, namePos.line, namePos.col)
+    let end = src.a.ends[stmtId(s)]
+    if key == null || end == null {
+        return
+    }
+    let edits = EditsByFile()
+    let imports = mutableListOf<Occurrence>()
+    for o in index().of(key) {
+        if o.isDeclaration {
+            continue
+        }
+        let text = if o.uri == src.a.uri { src.a.text } else { analysisOf(o.uri)?.text }
+        if text == null {
+            return
+        }
+        let lines = text.lines()
+        if o.line > lines.size || !lines[o.line - 1].trim().startsWith("import ") {
+            // Used
+            return
+        }
+        imports.add(o)
+    }
+    // The declaration, with its annotations and the comment above it
+    var start = named.pos
+    for p in named.annotations {
+        if before(p, start) {
+            start = p
+        }
+    }
+    var first = start.line
+    while first > 1 && src.lines[first - 2].trim().startsWith("//") {
+        first -= 1
+    }
+    var last = end.line
+    let blankAbove = first == 1 || src.lines[first - 2].isBlank()
+    // Nothing but blank lines after it: the blank lines before it go too
+    var atEnd = true
+    for n in last..<src.lines.size {
+        if !src.lines[n].isBlank() {
+            atEnd = false
+        }
+    }
+    if atEnd {
+        while first > 1 && src.lines[first - 2].isBlank() {
+            first -= 1
+        }
+    } else if blankAbove && last < src.lines.size && src.lines[last].isBlank() {
+        last += 1
+    }
+    let lead = src.lines[start.line - 1].substring(0, charIndex(src.lines[start.line - 1], start.col - 1))
+    if !lead.isBlank() {
+        return
+    }
+    edits.add(src.a.uri, change(Pos(first, 1, start.file), Pos(last + 1, 1, start.file), ""))
+    for o in imports {
+        let text = if o.uri == src.a.uri { src.a.text } else { analysisOf(o.uri)?.text ?? "" }
+        let line = importLines(text).find({ l -> l.line == o.line - 1 })
+        let names = line?.names
+        if line == null || names == null {
+            return
+        }
+        let rest = names.filter({ n -> n != named.name })
+        let lineText = text.lines()[line.line]
+        if rest.isEmpty() {
+            edits.add(o.uri, TextChange(line.line, 0, line.line + 1, 0, ""))
+        } else {
+            edits.add(o.uri, TextChange(line.line, 0, line.line, utf16Count(lineText), leadingSpacesOf(lineText) + renderAnyImport(line.path, rest, line.java, line.aliases)))
+        }
+    }
+    out.add(ProjectRefactoring("Delete unused {named.what} '{named.name}'", "refactor.rewrite", edits.files()))
+}
+
+data NamedDecl(name: String, pos: Pos, annotations: List<Pos>, what: String)
+
+fn leadingSpacesOf(line: String): String {
+    var i = 0
+    while i < line.length && (line[i] == ' ' || line[i] == '\t') {
+        i += 1
+    }
+    return line.substring(0, i)
+}
