@@ -112,7 +112,8 @@ import java.nio.file.Files;
 import java.util.Base64;
 
 // Serves the folder served/ over HTTP: GET and PUT, with the username "ada" and password "secret" (or the token
-// "t0ken") for everything. Writes its port to port.txt
+// "t0ken") for everything. Writes its port to port.txt, and ends when a file named stop appears (kill doesn't reach
+// java.exe from Git Bash on Windows), or after five minutes
 public class Server {
     public static void main(String[] args) throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
@@ -138,13 +139,17 @@ public class Server {
         });
         server.start();
         Files.writeString(new File("port.txt").toPath(), "" + server.getAddress().getPort());
+        long end = System.currentTimeMillis() + 300_000;
+        while (!new File("stop").exists() && System.currentTimeMillis() < end) Thread.sleep(100);
+        System.exit(0);
     }
 }
 J
 mkdir -p served
 java Server.java > server.log 2>&1 &
 server=$!
-trap 'kill $server 2>/dev/null' EXIT
+stop="$PWD/stop"
+trap 'touch "$stop"; kill $server 2>/dev/null' EXIT
 for i in $(seq 1 100); do [ -s port.txt ] && break; sleep 0.2; done
 port=$(cat port.txt)
 cd lib
