@@ -6,9 +6,13 @@
 // are JSON-RPC over stdin/stdout, each with a Content-Length header. It checks every change right
 // away (it has no background threads).
 
+import std.fs.{fileExists, isDirectory, listFiles, makeDirectory, readFile, writeFile}
+import std.io.{readInput, readLine}
+import std.math.{maxOf, minOf}
 import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
-import check.modules.{ModuleLoader, javaClassesFor}
+import check.modules.{ModuleLoader, javaClassesFor, stdBuiltinNames, isStdFile, stdModuleSource}
+import check.builtins.{STD_MODULES}
 import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, Visibility, keyword, pos, id}
 import check.checker.{Checker, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
@@ -749,7 +753,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             var uri = ""
             if p.file == a.file || p.file.isEmpty() {
                 uri = a.uri
-            } else if p.file == PRELUDE_FILE || a.baseDir.isEmpty() {
+            } else if p.file == PRELUDE_FILE || isStdFile(p.file) || a.baseDir.isEmpty() {
                 continue
             } else {
                 uri = uriOf(a.baseDir + "/" + p.file)
@@ -1042,6 +1046,10 @@ class LanguageServer(let output: (Json) -> Unit) {
     fn targetUri(a: Analysis, target: Pos): String? {
         if target.file == a.file || target.file.isEmpty() {
             return a.uri
+        }
+        if isStdFile(target.file) {
+            let file = stdSourceFile(target.file)
+            return if file != null { uriOf(file) } else { null }
         }
         if target.file == PRELUDE_FILE || a.baseDir.isEmpty() {
             return null
@@ -2253,7 +2261,8 @@ class LanguageServer(let output: (Json) -> Unit) {
         for stmt in a.program ?? [] {
             match stmt {
                 ImportStmt(path, _, p, _, java, _) -> {
-                    let file = normalize(absolutePath(a.baseDir + "/" + path.joinToString("/") + ".zyn"))
+                    let std = if path[0] == "std" { stdSourceFile(path.joinToString("/") + ".zyn") } else { null }
+                    let file = std ?? normalize(absolutePath(a.baseDir + "/" + path.joinToString("/") + ".zyn"))
                     if java || !fileExists(file) || p.line - 1 >= lines.size {
                         continue
                     }
@@ -2308,8 +2317,17 @@ class LanguageServer(let output: (Json) -> Unit) {
     // What other Zyn files offer for import into [uri]: the declarations of a project's files (as open in the
     // editor), or outside projects, of the .zyn files near it
     fn importables(uri: String, a: Analysis): List<ImportableDecl> {
+        // Zyn's standard library: what its files declare, and its modules' built-ins
+        let std = mutableListOf<ImportableDecl>()
+        for m in STD_MODULES {
+            let module = "std." + m.name
+            for name in stdBuiltinNames(module) {
+                std.add(ImportableDecl(name, module, ImportFunction, null, null))
+            }
+            std.addAll(zynDeclarations(module, m.source).filter({ d -> d.visibility == Public }))
+        }
         if a.baseDir.isEmpty() {
-            return []
+            return std
         }
         let root = normalize(absolutePath(a.baseDir))
         let selfFile = fileOf(uri)
@@ -2323,7 +2341,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             zynFilesIn(root, 1, found)
             files = found.sortedBy({ f -> f }).take(300)
         }
-        let out = mutableListOf<ImportableDecl>()
+        let out = std
         for f in files {
             let abs = normalize(absolutePath(f))
             if abs == self {
@@ -4150,4 +4168,21 @@ fn trimStart(s: String): String {
         i += 1
     }
     return s.substring(i)
+}
+
+// A std module's file (like "std/fs.zyn") written out where editors can open it: in Zyn's folder, by version.
+// Null if there's no such module or it can't be written
+fn stdSourceFile(file: String): String? {
+    let source = stdModuleSource(file.substring(4, file.length - 4))
+    if source == null {
+        return null
+    }
+    let folder = "{zynHome()}/std/{ZYN_VERSION}"
+    let path = "{folder}/{file.substring(4)}"
+    if readFile(path).getOrNull() != source {
+        if makeDirectory(folder).isErr() || writeFile(path, source).isErr() {
+            return null
+        }
+    }
+    return path
 }

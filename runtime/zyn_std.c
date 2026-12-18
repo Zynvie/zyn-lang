@@ -207,6 +207,16 @@ ZynVal zs_fn_mutableListOf__V(int64_t n, ZynVal* xs, int line) { (void)line; ret
 ZynVal zs_fn_mutableMapOf__(int line) { (void)line; return zyn_map_new_value(); }
 double zs_fn_sqrt__v(ZynVal x, int line) { (void)line; return sqrt(zyn_as_float(x)); }
 double zs_fn_pow__vv(ZynVal b, ZynVal e, int line) { (void)line; return pow(zyn_as_float(b), zyn_as_float(e)); }
+double zs_fn_sin__v(ZynVal x, int line) { (void)line; return sin(zyn_as_float(x)); }
+double zs_fn_cos__v(ZynVal x, int line) { (void)line; return cos(zyn_as_float(x)); }
+double zs_fn_tan__v(ZynVal x, int line) { (void)line; return tan(zyn_as_float(x)); }
+double zs_fn_asin__v(ZynVal x, int line) { (void)line; return asin(zyn_as_float(x)); }
+double zs_fn_acos__v(ZynVal x, int line) { (void)line; return acos(zyn_as_float(x)); }
+double zs_fn_atan__v(ZynVal x, int line) { (void)line; return atan(zyn_as_float(x)); }
+double zs_fn_log__v(ZynVal x, int line) { (void)line; return log(zyn_as_float(x)); }
+double zs_fn_log10__v(ZynVal x, int line) { (void)line; return log10(zyn_as_float(x)); }
+double zs_fn_exp__v(ZynVal x, int line) { (void)line; return exp(zyn_as_float(x)); }
+double zs_fn_atan2__vv(ZynVal y, ZynVal x, int line) { (void)line; return atan2(zyn_as_float(y), zyn_as_float(x)); }
 
 ZynVal zs_fn_abs__v(ZynVal x, int line) {
     if (x.tag == ZYN_INT) {

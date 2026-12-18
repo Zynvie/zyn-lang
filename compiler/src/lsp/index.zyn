@@ -9,6 +9,7 @@ import syntax.lexer.{Lexer}
 import syntax.ast.{Stmt, Param, Expr, Pattern, CallNode, DataNode, pos, id}
 import check.checker.{Checker}
 import check.builtins.{PRELUDE_FILE}
+import check.modules.{isStdFile}
 import check.types.{simpleName, nonNull}
 import lsp.nodes.{Node, SourceIndex}
 import lsp.uris.{uriOf}
@@ -73,7 +74,7 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
         if file.isEmpty() || file == mainFile {
             return mainUri
         }
-        if file == PRELUDE_FILE || baseDir.isEmpty() {
+        if file == PRELUDE_FILE || isStdFile(file) || baseDir.isEmpty() {
             return null
         }
         return uriOf(baseDir + "/" + file)

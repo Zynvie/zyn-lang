@@ -19,6 +19,7 @@ fn hi(name: String): String = "hi {name}"
 
 ```zyn args="Ada"
 import lib.greet.{hi}
+import std.system.{args}
 println(hi(args()[0]))
 ```
 MD

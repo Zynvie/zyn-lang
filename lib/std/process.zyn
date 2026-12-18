@@ -1,0 +1,67 @@
+// std.process: running other programs.
+//
+//     import std.process.{runCommand}
+
+// Unit, the value of Ok in Result<Unit, String>
+private fn done(): Unit {}
+
+// How a program that runCommand ran ended: its exit code, and what it printed
+data CommandResult(exitCode: Int, output: String, errorOutput: String)
+
+// Runs a program (the first item: a name found on the PATH, or a path) with arguments (the rest), waits for it
+// to end, and returns what it printed. No shell is involved, so arguments need no quoting. It runs in [folder],
+// or in this program's folder.
+fn runCommand(command: List<String>, folder: String? = null): Result<CommandResult, String> {
+    let r = __runCommand(command, folder ?? "")
+    if r[0] == "ok" {
+        return Ok(CommandResult(r[1].toIntOrNull() ?? -1, r[2], r[3]))
+    }
+    return Err(r[1])
+}
+
+// Runs a program like runCommand, but attached to this one's input and outputs: what it prints shows up as it
+// prints it, and it can read what's typed. Waits for it to end and returns its exit code.
+fn runAttached(command: List<String>, folder: String? = null): Result<Int, String> {
+    let r = __runAttached(command, folder ?? "")
+    if r[0] == "ok" {
+        return Ok(r[1].toIntOrNull() ?? -1)
+    }
+    return Err(r[1])
+}
+
+// A program started by startProcess, running alongside this one: write to its input, read its output a line at a
+// time, then wait for it to end. What it prints to its error output shows up as it prints it. [id] is its number
+// in this program.
+class Process(let id: Int) {
+    // Writes [text] to the program's input (UTF-8). Add "\n" to end a line: nothing else is added.
+    fn write(text: String): Result<Unit, String> {
+        let error = __processWrite(id, text)
+        if error != null {
+            return Err(error)
+        }
+        return Ok(done())
+    }
+
+    // The next line the program printed, without its line break, waiting for it if needed; null once its output
+    // has ended
+    fn readLine(): String? = __processReadLine(id)
+
+    // Closes the program's input, so it reads an end: programs that read until the end of their input then go on
+    fn closeInput() {
+        __processCloseInput(id)
+    }
+
+    // Closes the program's input, skips the rest of its output, waits for it to end and returns its exit code
+    fn wait(): Int = __processWait(id)
+}
+
+// Starts a program (the first item: a name found on the PATH, or a path) with arguments (the rest), without waiting
+// for it: write to it and read from it with the Process. No shell is involved, so arguments need no quoting. It
+// runs in [folder], or in this program's folder.
+fn startProcess(command: List<String>, folder: String? = null): Result<Process, String> {
+    let r = __startProcess(command, folder ?? "")
+    if r[0] == "ok" {
+        return Ok(Process(r[1].toIntOrNull() ?? -1))
+    }
+    return Err(r[1])
+}

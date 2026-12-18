@@ -7,6 +7,7 @@
 //  - after an operator or comma, e.g. `let x = 1 +` followed by a new line
 //  - before a line starting with `.`, `|>`, `?.`, `??`, `&&` or `||`
 
+import std.math.{maxOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, keywords}
 import report.{syntaxError, catchingErrors, StopError}
 
@@ -221,7 +222,9 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
         if last == NEWLINE {
             return
         }
-        if continuesOnNextLine(last) {
+        // `import a.*` ends there: the * isn't a multiplication that goes on
+        let starImport = last == STAR && tokens.size > 1 && tokens[tokens.size - 2].type == DOT
+        if continuesOnNextLine(last) && !starImport {
             // In tolerant mode, `let a = user.` followed by the next statement is unfinished code, not one
             // expression over two lines: a line only continues on a next line that's indented deeper
             if !tolerant || indentAt(nextLineStart()) > endedLineIndent {

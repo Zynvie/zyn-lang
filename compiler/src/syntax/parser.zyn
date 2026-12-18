@@ -4,6 +4,7 @@
 // Operator precedence, lowest to highest:
 //   |>   ||   &&   == !=   < <= > >=   ??   .. ..<   + -   * / %   unary - !   calls, .member, [index]
 
+import std.math.{maxOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
 import syntax.lexer.{Lexer}
 import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd}
@@ -588,6 +589,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         var names: MutableList<ImportName>? = null
         let aliases = mutableMapOf<String, ImportName>()
         while matches(DOT) {
+            // import util.text.*: everything the module has that this file can use
+            if check(STAR) {
+                let star = advance()
+                if java {
+                    syntaxError("jimport can't use *: name the classes, like jimport java.util.\{List, UUID\}", star.pos)
+                }
+                names = mutableListOf(ImportName("*", star.pos))
+                break
+            }
             if matches(LBRACE) {
                 // The names can go over several lines
                 let list = mutableListOf<ImportName>()

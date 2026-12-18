@@ -1,0 +1,53 @@
+// std.fs: files and folders. Paths are relative to the folder the program runs in.
+//
+//     import std.fs.{readFile, writeFile}
+//
+// Built in: fileExists(path) and isDirectory(path).
+
+// Unit, the value of Ok in Result<Unit, String>
+private fn done(): Unit {}
+
+// A file's text (UTF-8)
+fn readFile(path: String): Result<String, String> {
+    let r = __readFile(path)
+    if r[0] == "ok" {
+        return Ok(r[1])
+    }
+    return Err(r[1])
+}
+
+// Writes [text] to a file (UTF-8), replacing what it had
+fn writeFile(path: String, text: String): Result<Unit, String> {
+    let error = __writeFile(path, text)
+    if error != null {
+        return Err(error)
+    }
+    return Ok(done())
+}
+
+// The names of the files and folders in a folder, sorted
+fn listFiles(path: String): Result<List<String>, String> {
+    let r = __listFiles(path)
+    if r[0] == "ok" {
+        return Ok(r.drop(1))
+    }
+    return Err(r[1])
+}
+
+// Makes a folder, and the folders it's in if they're missing. Fine if it's already there.
+fn makeDirectory(path: String): Result<Unit, String> {
+    let error = __makeDirectory(path)
+    if error != null {
+        return Err(error)
+    }
+    return Ok(done())
+}
+
+// Deletes a file, or an empty folder
+fn deleteFile(path: String): Result<Unit, String> {
+    let error = __deleteFile(path)
+    if error != null {
+        return Err(error)
+    }
+    return Ok(done())
+}

@@ -147,6 +147,8 @@ println(next())
 The pipe operator `|>` passes the value on its left as the *first argument* of the function on its right. Long chains of calls read from top to bottom, in the order they happen:
 
 ```zyn
+import std.math.{minOf}
+
 fn double(x: Int): Int = x * 2
 fn addOne(x: Int): Int = x + 1
 fn clamp(x: Int, max: Int): Int = minOf(x, max)

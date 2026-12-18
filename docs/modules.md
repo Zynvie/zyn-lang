@@ -7,6 +7,8 @@ Every `.zyn` file is a *module*. A program can be split over many files, which u
 Say a project has a file `geometry.zyn`:
 
 ```zyn file=geometry.zyn
+import std.math.{pow, sqrt}
+
 data Point(x: Float, y: Float)
 
 fn distance(a: Point, b: Point): Float = sqrt(pow(a.x - b.x, 2) + pow(a.y - b.y, 2))
@@ -43,6 +45,16 @@ import geometry.{
 
 println(distance(origin, Point(5.0, 12.0)))
 ```
+
+Or import everything a module has with `*`:
+
+```zyn
+import geometry.*
+
+println(distance(origin, Point(8.0, 15.0)))
+```
+
+`*` brings what the module itself declares (not what it imports from elsewhere), and only what this file is allowed to use (see [Visibility](#visibility)). The file's own names, and names imported by name, win over those. When two `*` imports both have a name, using it is an error that says to import it by name from the one you mean.
 
 Each file's types are its own: two files can both declare a `Point`, and each file's functions get its own. In an error message, the one declared later shows with its module, like `grid.Point`.
 
@@ -94,6 +106,30 @@ println(slug("  Hello Modules World "))
 Importing `clean` here would be an error: `'clean' is private in util/slug.zyn: only util/slug.zyn can use it`. A private declaration that its own file never uses gets a warning, since nothing else can use it either.
 
 `private` and `protected` go before `fn`, `let`, `var`, `data`, `enum`, `class` and `interface`, and in a class before its members and constructor properties (`class User(private let password: String)`). An `override` can make a method more visible than the one it overrides, not less, and a private method can't be `open`. On the JVM everything is compiled as public: visibility is the compiler's check.
+
+## The standard library
+
+Besides what every file has (`println`, `listOf`, `Result`, `StringBuilder`, the methods of lists and strings, ...), Zyn's standard library is in `std` modules, which are imported like any other:
+
+```zyn
+import std.math.{sqrt, PI}
+import std.fs.*
+
+writeFile("circle.txt", "{PI * sqrt(2.0)}").unwrap()
+println(readFile("circle.txt").unwrap())
+```
+
+| Module | What's in it |
+|---|---|
+| `std.math` | `sqrt`, `pow`, `abs`, `floor`, `ceil`, `round`, `minOf`, `maxOf`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `log`, `log10`, `exp`, `PI`, `E` |
+| `std.io` | `readLine`, `readInput`, `inputReady` |
+| `std.fs` | `readFile`, `writeFile`, `listFiles`, `makeDirectory`, `deleteFile`, `fileExists`, `isDirectory` |
+| `std.process` | `runCommand`, `runAttached`, `startProcess`, `Process`, `CommandResult` |
+| `std.system` | `args`, `exit`, `env`, `executablePath` |
+
+Using one without importing it is an error that says where it is, like `Unknown function 'sqrt'. It's in std.math: import std.math.{sqrt}`, and editors offer the import. The [standard library](stdlib.md) page lists everything.
+
+`std` is taken by the standard library, so a project can't have modules in a folder named `std`.
 
 ## Imports come first
 

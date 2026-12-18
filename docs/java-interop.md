@@ -160,6 +160,7 @@ Java methods report problems with exceptions. One that nothing catches stops the
 ```zyn
 jimport java.io.{BufferedReader, FileReader, IOException}
 jimport java.lang.{Integer, NumberFormatException}
+import std.fs.{writeFile}
 
 fn firstLine(path: String): Result<String, IOException> = catching<IOException> {
     let reader = BufferedReader(FileReader(path))

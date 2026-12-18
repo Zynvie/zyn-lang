@@ -1,6 +1,6 @@
 // Writes the files that put lib/ and runtime/ inside the compiler, which has no files of its own when it runs:
 //
-//     check/builtins.zyn   the built-ins' signatures, the prelude, their docs and Zyn's version (from lib/)
+//     check/builtins.zyn   the built-ins' signatures, the prelude, the std modules, their docs and Zyn's version (from lib/)
 //     gen/runtime.zyn      the C runtime that native programs are built with (from runtime/)
 //     check/javahelper.zyn the Java helper that tells the compiler about Java classes, and the debugger for programs
 //                          on the JVM (from compiler/java/)
@@ -10,6 +10,8 @@
 // Run it in compiler/src: `zyn run embed.zyn` writes the files that changed, and `--check` only says
 // which did (with exit code 1). compiler/bootstrap/build.sh runs it.
 
+import std.fs.{listFiles, readFile, writeFile}
+import std.system.{exit}
 import json.{Json, parseJson, get, text, items}
 
 // The repository's folder, from compiler/src
@@ -82,6 +84,9 @@ fn builtinSources(): String {
         "let ZYN_VERSION = \"{lib("version.txt").trim()}\"\n\n" +
         textValue("STDLIB_SIGNATURES", lib("signatures.txt")) + "\n" +
         textValue("PRELUDE", lib("prelude.zyn")) + "\n" +
+        "// The std modules' files, from lib/std/: `import std.fs` reads fs.zyn\n" +
+        "data StdModule(name: String, source: String)\n\n" +
+        "let STD_MODULES = [\n" + stdModuleNames().map({ name -> "    StdModule(\"{name}\", " + zynText(lib("std/{name}.zyn"), "    ") + ")" }).joinToString(",\n") + ",\n]\n\n" +
         "// What each built-in function does (\"println\", \"String.trim\"), for hovers in editors\n" +
         docsMap("STDLIB_DOCS", functions) + "\n" +
         "// What each built-in property does (\"String.length\")\n" +
@@ -89,6 +94,9 @@ fn builtinSources(): String {
 }
 
 data DocEntry(name: String, doc: String)
+
+// The std modules in lib/std/, by name ("fs" for fs.zyn), sorted
+fn stdModuleNames(): List<String> = listFiles("{ROOT}/lib/std").unwrap().filter({ f -> f.endsWith(".zyn") }).map({ f -> f.substring(0, f.length - 4) })
 
 // gen/runtime.zyn
 fn runtimeSources(): String {

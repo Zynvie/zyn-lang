@@ -43,6 +43,8 @@ println(Config("example.com", debug = true))
 Data types have no body. Functions for them are [extension functions](functions.md#extension-functions):
 
 ```zyn
+import std.math.{pow, sqrt}
+
 data Point(x: Float, y: Float)
 
 fn Point.distanceTo(other: Point): Float = sqrt(pow(x - other.x, 2) + pow(y - other.y, 2))
@@ -96,6 +98,8 @@ println(shapes)
 The fields are read with [`match`](pattern-matching.md), which makes you handle every case:
 
 ```zyn
+import std.math.{PI}
+
 enum Shape {
     Circle(radius: Float)
     Rect(width: Float, height: Float)

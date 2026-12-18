@@ -6,7 +6,11 @@
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, DataNode, EnumNode, LetDecl, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos}
 import report.{stop, catchingErrors, StopError}
-import check.modules.{ModuleLoader, Module}
+import check.modules.{ModuleLoader, Module, stdBuiltinNames}
+import std.fs.{fileExists, isDirectory}
+import std.io.{inputReady, readInput, readLine}
+import std.math.{abs, acos, asin, atan, atan2, ceil, cos, exp, floor, log, log10, minOf, pow, round, sin, sqrt, tan}
+import std.system.{env, executablePath, exit}
 import interp.values.{ZRange, after, empty, holds, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, typeName, showRef}
 
 let FLOW_BREAK = 1
@@ -395,6 +399,10 @@ class Interpreter(let loader: ModuleLoader) {
     }
 
     fn define(scope: Env, name: String, value: Any?, mutable: Bool, pos: Pos, type: TypeRef?) {
+        if scope.starNames.contains(name) {
+            scope.starNames.remove(name)
+            scope.values.remove(name)
+        }
         if scope.values.containsKey(name) {
             err("'{name}' is already defined", pos)
         }
@@ -443,6 +451,34 @@ class Interpreter(let loader: ModuleLoader) {
 
     // ---- Modules ----
 
+    // `import a.*`: what [module] declares, and a std module's built-ins. The checker has left out what this file
+    // can't use, and names that two such imports both bring
+    fn importAll(module: Module, menv: Env) {
+        let names = stdBuiltinNames(module.name).toMutableList()
+        for stmt in module.program {
+            match stmt {
+                FnDecl(f) -> names.add(f.name)
+                LetStmt(l) -> names.add(l.name)
+                DataDecl(d) -> names.add(d.name)
+                EnumDecl(e) -> {
+                    names.add(e.name)
+                    for v in e.variants {
+                        names.add(v.name)
+                    }
+                }
+                ClassDecl(c) -> names.add(c.name)
+                _ -> {}
+            }
+        }
+        for name in names {
+            let slot = menv.values[name]
+            if slot != null && !here.values.containsKey(name) {
+                here.values[name] = slot
+                here.starNames.add(name)
+            }
+        }
+    }
+
     fn importModule(path: List<String>, names: List<ImportName>?, pos: Pos) {
         let module = match loader.load(path, pos.file) {
             Ok(m) -> m
@@ -451,6 +487,13 @@ class Interpreter(let loader: ModuleLoader) {
         var moduleEnv = moduleEnvs[module.file]
         if moduleEnv == null {
             let e = newEnv(prelude)
+            // A std module's built-ins (sqrt in std.math) are part of it
+            for name in stdBuiltinNames(module.name) {
+                let slot = builtins.values[name]
+                if slot != null {
+                    e.values[name] = slot
+                }
+            }
             moduleEnvs[module.file] = e
             let saved = here
             let savedMode = testMode
@@ -464,6 +507,10 @@ class Interpreter(let loader: ModuleLoader) {
         let menv = moduleEnv ?? prelude
         if names == null {
             define(here, path[path.size - 1], ZModule(module.name, menv), false, pos, null)
+            return
+        }
+        if names.size == 1 && names[0].name == "*" {
+            importAll(module, menv)
             return
         }
         for n in names {
@@ -2248,6 +2295,16 @@ class Interpreter(let loader: ModuleLoader) {
         function("args", 0, 0)
         function("sqrt", 1, 1)
         function("pow", 2, 2)
+        function("sin", 1, 1)
+        function("cos", 1, 1)
+        function("tan", 1, 1)
+        function("asin", 1, 1)
+        function("acos", 1, 1)
+        function("atan", 1, 1)
+        function("log", 1, 1)
+        function("log10", 1, 1)
+        function("exp", 1, 1)
+        function("atan2", 2, 2)
         function("abs", 1, 1)
         function("floor", 1, 1)
         function("ceil", 1, 1)
@@ -2306,7 +2363,6 @@ class Interpreter(let loader: ModuleLoader) {
             let a = functionArity[name] ?? Arity(0, 0)
             define(builtins, name, Fn(Builtin(name, a.min, a.max)), false, noPos, null)
         }
-        define(builtins, "PI", 3.141592653589793, false, noPos, null)
     }
 
     // The kind of receiver built-in methods are picked by
@@ -3080,6 +3136,16 @@ class Interpreter(let loader: ModuleLoader) {
             "args" -> return anyList(programArgs)
             "sqrt" -> return sqrt(numArg(a[0], "sqrt", p))
             "pow" -> return pow(numArg(a[0], "pow", p), numArg(a[1], "pow", p))
+            "sin" -> return sin(numArg(a[0], "sin", p))
+            "cos" -> return cos(numArg(a[0], "cos", p))
+            "tan" -> return tan(numArg(a[0], "tan", p))
+            "asin" -> return asin(numArg(a[0], "asin", p))
+            "acos" -> return acos(numArg(a[0], "acos", p))
+            "atan" -> return atan(numArg(a[0], "atan", p))
+            "log" -> return log(numArg(a[0], "log", p))
+            "log10" -> return log10(numArg(a[0], "log10", p))
+            "exp" -> return exp(numArg(a[0], "exp", p))
+            "atan2" -> return atan2(numArg(a[0], "atan2", p), numArg(a[1], "atan2", p))
             "abs" -> {
                 let x = a[0]
                 if x is Int {

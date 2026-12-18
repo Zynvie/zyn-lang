@@ -121,6 +121,9 @@ fn renderImport(path: List<String>, names: List<String>?): String = renderAnyImp
 // on a line of its own
 fn renderAnyImport(path: List<String>, names: List<String>?, java: Bool, aliases: Map<String, String>, multiline: Bool = false): String {
     let keyword = if java { "jimport " } else { "import " }
+    if names != null && names.contains("*") {
+        return keyword + path.joinToString(".") + ".*"
+    }
     if names == null {
         let a = aliases[path.last()]
         return keyword + path.joinToString(".") + (if a != null { " as " + a } else { "" })
@@ -243,7 +246,8 @@ fn organizeImports(text: String): TextChange? {
         }
     }
     let rest = restLines.joinToString("\n")
-    let used = { name: String -> usesName(rest, name) }
+    // `import a.*` stays: what it brings isn't known here
+    let used = { name: String -> name == "*" || usesName(rest, name) }
     // Paths (joined with '.') to the names imported from them, in order
     let zynNamedPaths = mutableListOf<List<String>>()
     let zynNamed = mutableMapOf<String, MutableList<String>>()

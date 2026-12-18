@@ -72,6 +72,16 @@ public final class Std {
 
     public static double fn_sqrt(Object x) { return Math.sqrt(num(x)); }
     public static double fn_pow(Object base, Object exponent) { return Math.pow(num(base), num(exponent)); }
+    public static double fn_sin(Object x) { return Math.sin(num(x)); }
+    public static double fn_cos(Object x) { return Math.cos(num(x)); }
+    public static double fn_tan(Object x) { return Math.tan(num(x)); }
+    public static double fn_asin(Object x) { return Math.asin(num(x)); }
+    public static double fn_acos(Object x) { return Math.acos(num(x)); }
+    public static double fn_atan(Object x) { return Math.atan(num(x)); }
+    public static double fn_log(Object x) { return Math.log(num(x)); }
+    public static double fn_log10(Object x) { return Math.log10(num(x)); }
+    public static double fn_exp(Object x) { return Math.exp(num(x)); }
+    public static double fn_atan2(Object y, Object x) { return Math.atan2(num(y), num(x)); }
 
     public static Object fn_abs(Object x) {
         if (x instanceof Long n) {

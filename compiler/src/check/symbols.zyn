@@ -194,6 +194,11 @@ class Scope(let parent: Scope?) {
     // public, with their visibility (an extension function's is its own)
     var file = ""
     let hidden = mutableMapOf<String, Visibility>()
+    // At a file's top level: the scope just outside it, which holds what `import a.*` brings, so the file's own
+    // names and the names it imports by name win over those
+    var starScope: Scope? = null
+    // In a star scope: the names that two `import x.*` both bring, with their modules. They aren't defined
+    let starClashes = mutableMapOf<String, List<String>>()
 
     // Inside a method or extension function: the type of `this`, whose members can be used by name
     var thisType: Type? = null

@@ -1,12 +1,15 @@
 // Finds and parses imported files. `import utils.text` loads
 // utils/text.zyn from the program's folder, whichever file the import is in. Each file is parsed once.
 
+import std.fs.{fileExists, isDirectory, readFile}
+import std.math.{minOf}
 import syntax.token.{Pos}
 import syntax.ast.{Stmt}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, StopError}
 import check.java.{JavaClasses}
+import check.builtins.{STD_MODULES, STDLIB_SIGNATURES}
 
 // One Java helper for each classpath, shared by every loader: editors and the REPL check code again and again,
 // and starting Java each time would be slow
@@ -22,6 +25,65 @@ fn javaClassesFor(classpath: List<String>): JavaClasses {
     javaHelpers[key] = made
     return made
 }
+
+// The text of the std module [name] ("fs" for std.fs), or null if there's no such module
+fn stdModuleSource(name: String): String? = STD_MODULES.find({ m -> m.name == name })?.source
+
+// The std modules' names, like "std.fs"
+fn stdModuleNames(): List<String> = STD_MODULES.map({ m -> "std." + m.name })
+
+// The built-in functions of the std module [module] ("std.math"): the ones after its `// module` line in
+// lib/signatures.txt
+fn stdBuiltinNames(module: String): List<String> {
+    let names = mutableListOf<String>()
+    var inModule = false
+    for line in STDLIB_SIGNATURES.split("\n") {
+        if line.startsWith("// module ") {
+            inModule = line.substring(10).trim() == module
+        } else if inModule && line.startsWith("fn ") {
+            let end = minOf(if line.indexOf("(") < 0 { line.length } else { line.indexOf("(") }, if line.indexOf("<") < 0 { line.length } else { line.indexOf("<") })
+            let name = line.substring(3, end)
+            if !names.contains(name) {
+                names.add(name)
+            }
+        }
+    }
+    return names
+}
+
+// The std module that has [name] ("std.fs" for readFile), or null: its built-ins and what its file declares
+fn stdModuleOf(name: String): String? {
+    for m in STD_MODULES {
+        let module = "std." + m.name
+        if stdBuiltinNames(module).contains(name) {
+            return module
+        }
+        for line in m.source.split("\n") {
+            for keyword in ["fn ", "let ", "var ", "class ", "data ", "enum ", "interface "] {
+                if line.startsWith(keyword) {
+                    let rest = line.substring(keyword.length)
+                    var end = 0
+                    while end < rest.length && (rest[end].isLetter() || rest[end].isDigit() || rest[end] == '_') {
+                        end += 1
+                    }
+                    if rest.substring(0, end) == name {
+                        return module
+                    }
+                }
+            }
+        }
+    }
+    return null
+}
+
+// What an error about the unknown [name] adds: where in std it is, or [otherwise] (a "did you mean")
+fn stdHint(name: String, otherwise: String): String {
+    let module = stdModuleOf(name)
+    return if module != null { ". It's in {module}: import {module}.\{{name}\}" } else { otherwise }
+}
+
+// True for a std module's file, like "std/fs.zyn"
+fn isStdFile(file: String): Bool = file.startsWith("std/")
 
 // A parsed file that other files can import. [file] is its path from the program's folder, like "utils/text.zyn"
 data Module(name: String, file: String, program: List<Stmt>)
@@ -62,6 +124,9 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     // What `import` of [path] in the file [from] is: in a library's files, its own file if it has one
     fn resolve(path: List<String>, from: String): List<String> {
         let library = libraryOf(from)
+        if path[0] == "std" {
+            return path
+        }
         if library != null && path[0] != library && fileExistsFor(library + "/" + path.joinToString("/") + ".zyn") {
             return [library] + path
         }
@@ -69,7 +134,7 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     }
 
     // True if `import` of [path] (in the file [from]) finds a .zyn file
-    fn exists(path: List<String>, from: String = ""): Bool = fileExistsFor(resolve(path, from).joinToString("/") + ".zyn")
+    fn exists(path: List<String>, from: String = ""): Bool = if path[0] == "std" { path.size == 2 && stdModuleSource(path[1]) != null } else { fileExistsFor(resolve(path, from).joinToString("/") + ".zyn") }
 
     // The module, or the message of the import error. [from]: the file the import is in
     fn load(asked: List<String>, from: String = ""): Result<Module, String> {
@@ -80,6 +145,9 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
             return Ok(cached)
         }
         let dotted = path.joinToString(".")
+        if path[0] == "std" {
+            return loadStd(path, file)
+        }
         if !exists(path) {
             return Err("Can't find the module '{asked.joinToString(".")}'. Looked for {file}")
         }
@@ -101,6 +169,21 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
             parsed
         }
         let module = Module(dotted, file, program)
+        cache[file] = module
+        return Ok(module)
+    }
+
+    // Zyn's standard library: std.fs is lib/std/fs.zyn, inside the compiler. A folder named std can't hold modules
+    fn loadStd(path: List<String>, file: String): Result<Module, String> {
+        let dotted = path.joinToString(".")
+        let source = if path.size == 2 { stdModuleSource(path[1]) } else { null }
+        if source == null {
+            let own = if fileExistsFor(file) { ". 'std' is Zyn's standard library, so a folder named std can't hold modules: rename it" } else { "" }
+            return Err("Zyn's standard library has no module '{dotted}'. Its modules are {stdModuleNames().joinToString(", ")}{own}")
+        }
+        sources[file] = source
+        loadedSources[file] = source
+        let module = Module(dotted, file, Parser(Lexer(source, file).tokenize()).parseProgram())
         cache[file] = module
         return Ok(module)
     }

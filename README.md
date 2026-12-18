@@ -97,7 +97,7 @@ release. To make one:
 
 `zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
 right away. What comes after the file goes to the program: `zyn run app.zyn a b` → `fn main(args: List<String>)`
-gets `[a, b]`, and so does the built-in `args()`. `zyn lsp` is a language server for editors (errors as you type, hover, go to definition, completion), and `zyn dap` a debugger for them;
+gets `[a, b]`, and so does `args()` from `std.system`. `zyn lsp` is a language server for editors (errors as you type, hover, go to definition, completion), and `zyn dap` a debugger for them;
 [editors/vscode](editors/vscode) uses both in VS Code, along with syntax highlighting, and
 [editors/intellij](editors/intellij) has an IntelliJ plugin that uses it through IntelliJ's built-in LSP support. Imports are found next to the file you run.
 
@@ -196,7 +196,7 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 | `compiler/src/main.zyn` | The `zyn` command: `run`, `test`, `build`, `repl`, `fmt`, `init`, `deps`, `lsp`, `dap`, ... |
 | `compiler/src/syntax/` | The lexer (source text to tokens), the parser (tokens to a syntax tree) and the tree's node types |
 | `compiler/src/check/` | The type checker, its types, imported files (`modules.zyn`), and Java classes (`java.zyn`) |
-| `lib/` | The built-in functions' types (`signatures.txt`), the prelude (`prelude.zyn`, Zyn code every program can use, like `Result`), their docs (`docs.json`) and Zyn's version |
+| `lib/` | The built-in functions' types (`signatures.txt`), the prelude (`prelude.zyn`, Zyn code every program can use, like `Result`), the `std` modules (`std/`, imported like `import std.fs.{readFile}`), their docs (`docs.json`) and Zyn's version |
 | `compiler/src/interp/` | The interpreter and the REPL |
 | `compiler/src/gen/native.zyn`, `zig.zyn` | Compiles Zyn to C, and runs Zig to turn it into an executable |
 | `runtime/` | The runtime native programs use (C) |

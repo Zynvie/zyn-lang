@@ -41,6 +41,8 @@ Every example in these docs is run by Zyn when the site is built, and the output
 ## A slightly longer example
 
 ```zyn
+import std.math.{PI, round}
+
 enum Shape {
     Circle(radius: Float)
     Rect(width: Float, height: Float)

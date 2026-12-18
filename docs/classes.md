@@ -167,6 +167,8 @@ println(LoudGreeter().greet("Ada"))
 An interface lists methods a class promises to have. Methods can have a default body:
 
 ```zyn
+import std.math.{PI}
+
 interface Shape {
     fn area(): Float
     fn describe(): String = "a shape with area {area()}"

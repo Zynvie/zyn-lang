@@ -20,6 +20,8 @@
 // Every line of Java knows the .zyn line it came from: the helper puts those into the class files, so errors
 // point at the .zyn file.
 
+import std.math.{minOf}
+import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{TypeRef, Param, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, NamedArg, pos, id}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
@@ -27,6 +29,7 @@ import check.symbols.{Sig, SigParam, DataInfo, EnumInfo, VariantInfo, ClassInfo,
 import check.checker.{Checker, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, ResolvedAnnotation, AnnotationValue, AnnValue}
 import check.java.{JavaClass, JMethod, JConstructor, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
+import check.modules.{isStdFile}
 import gen.freevars.{capturedInside}
 import gen.native.{ProgramFile, MainProblem, mainProblem, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
 
@@ -277,6 +280,10 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         }
         if fileKey == PRELUDE_FILE {
             return orDefault(prefix) + "ZynPrelude"
+        }
+        // std/fs.zyn → zyn.std.FsZyn, the same in every program
+        if isStdFile(fileKey) {
+            return "zyn.std." + classNameFor(fileKey)
         }
         let slash = lastIndexOf(fileKey, '/')
         let folder = if slash < 0 { "" } else { fileKey.substring(0, slash).replace("/", ".") + "." }
@@ -2353,9 +2360,6 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let f = (jc.fileFns[fg.file.key] ?? mutableMapOf<String, FnNode>())[name]
         if f != null {
             return loadTop(TopFn(f))
-        }
-        if name == "PI" {
-            return simpleCode("java.lang.Math.PI", TDouble)
         }
         jvmNotYet("'{name}' here", at)
     }

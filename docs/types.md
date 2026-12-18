@@ -62,6 +62,8 @@ let half: Float = 1
 ```
 
 ```zyn
+import std.math.{floor, round}
+
 let n = 7
 let f = n.toFloat() / 2
 println(f)

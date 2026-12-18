@@ -71,6 +71,8 @@ fn main(args: List<String>) {
 ```
 
 ```zyn args="1 2 3"
+import std.system.{args}
+
 // A script: args() works without main too
 let numbers = args().map { it.toIntOrNull() ?? 0 }
 println("The sum is {numbers.sum()}")
@@ -84,6 +86,8 @@ Built programs get theirs the usual way: `java -jar app.jar a b` and `./app a b`
 ending. Once the input has ended it gives `null`, so a loop can read until then:
 
 ```zyn input="Ada\nGrace\n"
+import std.io.{readLine}
+
 println("Who's there?")
 var name = readLine()
 while name != null {

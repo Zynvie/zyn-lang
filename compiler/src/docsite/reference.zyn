@@ -1,7 +1,8 @@
 // What the standard library reference lists: every built-in function (from lib/signatures.txt, the list the type
-// checker uses) and every function of the prelude (lib/prelude.zyn), grouped by what they work on, each with its
-// description from lib/docs.json. The page itself is made in markdown.zyn
+// checker uses), every function of the prelude (lib/prelude.zyn) and of the std modules (lib/std/), grouped by what
+// they work on or by module, each with its description from lib/docs.json. The page itself is made in markdown.zyn
 
+import std.fs.{listFiles, readFile}
 import json.{Json, parseJson, get, text, items}
 
 data RefEntry(key: String, group: String, signatures: List<String>, description: String?)
@@ -15,7 +16,7 @@ data RefProperty(group: String, name: String, signature: String, doc: String)
 data StdlibDocs(functions: Map<String, String>, properties: List<RefProperty>, types: Map<String, String>)
 
 let REF_GROUPS = [
-    RefGroup("functions", "Functions", "Called on their own: `println(x)`, `sqrt(2.0)`. Also the constant `PI`."),
+    RefGroup("functions", "Functions", "Called on their own, in every file: `println(x)`, `listOf(1, 2)`. The rest are in [std modules](#std-modules)."),
     RefGroup("collections", "Lists and ranges", "`Iterable` means any of `List`, `MutableList` and `Range`. Every one of these also works in a pipe (`list |> filter \{ it > 2 }`) and as a plain call (`filter(list) \{ it > 2 }`)."),
     RefGroup("mutable-lists", "Mutable lists", "Only for lists made with `mutableListOf()` or `.toMutableList()`. Items are also changed with `list[i] = value`."),
     RefGroup("maps", "Maps", "Look values up with `map[key]`, which gives `null` for a missing key. Lambdas get the key and the value: `map.filter \{ key, value -> value > 1 }`."),
@@ -23,11 +24,16 @@ let REF_GROUPS = [
     RefGroup("strings", "Strings", "Strings never change: these functions return new ones."),
     RefGroup("chars", "Chars", ""),
     RefGroup("numbers", "Numbers and conversions", "`Int` is a 64-bit whole number, `Float` a 64-bit floating point number. They don't convert by themselves: use these."),
-    RefGroup("system", "Input, files and other programs", "Paths are relative to the folder the program runs in, and files are read and written as UTF-8. Whatever can fail returns a `Result` whose error is a message saying what went wrong, like `'notes.txt' doesn't exist`. They work the same in every backend."),
     RefGroup("result", "Result", "`Result<T, E>` is `Ok(value)` or `Err(error)`; it's written in Zyn, in the prelude every program gets. See [Errors](errors.md)."),
+    RefGroup("std.math", "std.math", "Numbers: roots, powers, rounding, trigonometry (in radians) and logarithms. The ones that take a number take an `Int` or a `Float`.\n\n```zyn check\nimport std.math.\{sqrt, PI}\n```"),
+    RefGroup("std.io", "std.io", "Reading the input: what's typed, or piped in. `println` and `eprintln` need no import.\n\n```zyn check\nimport std.io.\{readLine}\n```"),
+    RefGroup("std.fs", "std.fs", "Files and folders. Paths are relative to the folder the program runs in, and files are read and written as UTF-8. Whatever can fail returns a `Result` whose error is a message saying what went wrong, like `'notes.txt' doesn't exist`.\n\n```zyn check\nimport std.fs.\{readFile, writeFile}\n```"),
+    RefGroup("std.process", "std.process", "Running other programs. No shell is involved, so arguments need no quoting.\n\n```zyn check\nimport std.process.\{runCommand}\n```"),
+    RefGroup("std.system", "std.system", "The program and the system it runs on.\n\n```zyn check\nimport std.system.\{args, exit}\n```"),
 ]
 
-let SYSTEM_FUNCTIONS = ["eprint", "eprintln", "exit", "env", "fileExists", "isDirectory", "readFile", "writeFile", "listFiles", "makeDirectory", "deleteFile", "runCommand", "runAttached", "startProcess", "readLine", "readInput"]
+// The std modules, in the order the reference shows them
+let STD_ORDER = ["std.math", "std.io", "std.fs", "std.process", "std.system"]
 
 let STRING_BUILDER_SIGNATURES = [
     "class StringBuilder",
@@ -67,9 +73,12 @@ fn readStdlibDocs(lib: String): StdlibDocs {
     return StdlibDocs(functions, properties, types)
 }
 
-fn groupOf(receiver: String?, name: String): String {
+fn groupOf(receiver: String?, name: String, module: String): String {
+    if module.isNotEmpty() {
+        return module
+    }
     if receiver == null {
-        return if SYSTEM_FUNCTIONS.contains(name) { "system" } else { "functions" }
+        return "functions"
     }
     return match receiver {
         "Iterable" -> "collections"
@@ -88,16 +97,36 @@ fn groupOf(receiver: String?, name: String): String {
     }
 }
 
-// Every built-in and prelude function, in order, with overloads together
+// Every built-in, prelude and std module function, in order, with overloads together
 fn refEntries(lib: String, docs: StdlibDocs): List<RefEntry> {
-    let lines = readFile("{lib}/signatures.txt").unwrap().lines().map({ l -> l.trim() }) +
-        readFile("{lib}/prelude.zyn").unwrap().lines().filter({ l -> l.startsWith("fn ") }).map({ l -> beforeText(beforeText(l, " = "), " \{").trim() })
+    // Each line with its module: "" before the first `// module std.x` line of signatures.txt and in the prelude
+    let lines = mutableListOf<List<String>>()
+    var module = ""
+    for raw in readFile("{lib}/signatures.txt").unwrap().lines() {
+        let l = raw.trim()
+        if l.startsWith("// module ") {
+            module = l.substring(10).trim()
+        } else {
+            lines.add([l, module])
+        }
+    }
+    for l in readFile("{lib}/prelude.zyn").unwrap().lines().filter({ l -> l.startsWith("fn ") }) {
+        lines.add([beforeText(beforeText(l, " = "), " \{").trim(), ""])
+    }
+    for file in listFiles("{lib}/std").unwrap().filter({ f -> f.endsWith(".zyn") }) {
+        let name = "std." + file.substring(0, file.length - 4)
+        for l in readFile("{lib}/std/{file}").unwrap().lines().filter({ l -> l.startsWith("fn ") }) {
+            lines.add([beforeText(beforeText(l, " = "), " \{").trim(), name])
+        }
+    }
     let keys = mutableListOf<String>()
     let signatures = mutableMapOf<String, MutableList<String>>()
     let receivers = mutableMapOf<String, String?>()
     let names = mutableMapOf<String, String>()
-    // Names starting with __ are the prelude's helpers, not for programs
-    for line in lines.filter({ l -> l.startsWith("fn ") && !l.startsWith("fn __") }) {
+    let modules = mutableMapOf<String, String>()
+    // Names starting with __ are the runtime's helpers, not for programs
+    for entry in lines.filter({ e -> e[0].startsWith("fn ") && !e[0].startsWith("fn __") }) {
+        let line = entry[0]
         let parsed = readSignature(line) ?? panic("Can't read: {line}")
         let receiver = parsed[0]
         let name = parsed[1] ?? ""
@@ -111,8 +140,9 @@ fn refEntries(lib: String, docs: StdlibDocs): List<RefEntry> {
         }
         receivers[key] = receiver
         names[key] = name
+        modules[key] = entry[1]
     }
-    return keys.map({ key -> RefEntry(key, groupOf(receivers[key] ?? null, names[key] ?? ""), signatures[key] ?? [], docs.functions[key]) })
+    return keys.map({ key -> RefEntry(key, groupOf(receivers[key] ?? null, names[key] ?? "", modules[key] ?? ""), signatures[key] ?? [], docs.functions[key]) })
 }
 
 // A signature's receiver (or null) and name: `fn Iterable<T>.map<T, R>(...)` gives Iterable and map
