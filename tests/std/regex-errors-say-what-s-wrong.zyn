@@ -1,0 +1,13 @@
+import std.regex.{Regex, parseRegex}
+
+fn main() {
+    let bad = ["(ab", "a)", "*a", "a**", "[z-a]", "[abc", "\\2(a)", "\\k<nope>(?<yes>a)", "(?<n>a)(?<n>b)", "a\{3,1\}", "\\q", "(?<=a)b", "(?x)a", "a\\", "\\u12", "^*"]
+    for pattern in bad {
+        println("{pattern} -> {parseRegex(pattern)}")
+    }
+    println(parseRegex("a\{2\}b").map({ r -> r.matches("aab") }))
+    // A { that doesn't start a repeat is a character
+    println(Regex("a\{b").matches("a\{b"))
+    let caught = runCatching({ Regex("(") })
+    println(caught)
+}

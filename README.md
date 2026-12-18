@@ -70,7 +70,7 @@ the site on GitHub Pages on every push to `main`.
 
 ## Build and run
 
-Building Zyn takes only [Zig](https://ziglang.org) (`pip install ziglang`, or a download from Zig's site):
+Building Zyn takes only [Zig](https://ziglang.org) 0.17.1 (`pip install ziglang==0.17.1`, or a download from Zig's site):
 [compiler/bootstrap/zyn.c](compiler/bootstrap) is the C the compiler made of its own source, and the script builds
 it, then checks that the new `zyn` compiles its source to that same C.
 

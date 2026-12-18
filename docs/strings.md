@@ -107,6 +107,42 @@ println("abc".toInt())
 println(12.toString().length)
 ```
 
+## Regular expressions
+
+`Regex` from `std.regex` finds patterns in text. Its engine is Zyn's own, so a pattern means the same in every backend:
+
+```zyn
+import std.regex.{Regex}
+
+let date = Regex("(\\d+)-(\\d+)-(\\d+)")
+let m = date.find("Due on 2026-12-18.")
+println(m?.value)
+println(m?.groups)
+println(date.matches("2026-12-18"))
+println(Regex("\\s*,\\s*").split("a , b,c"))
+println(Regex("(\\w+)@(\\w+)").replace("ada@home bob@work", "$2:$1"))
+println(Regex("\\d+").replaceWith("3 apples, 12 pears") { n -> "{n.value.toInt().unwrap() * 2}" })
+```
+
+In a Zyn string a `\` is written `\\`, and since `{ }` interpolates, a repeat's braces are written `\{` and `\}`: the pattern `\d{4}` is `Regex("\\d\{4\}")`.
+
+| In a pattern | Matches |
+|---|---|
+| `a`, `\.`, `\n`, `\t`, `\u00e9` | That character |
+| `.` | Any character but a line break (any at all with `(?s)`) |
+| `[abc]`, `[a-z0-9_]`, `[^,]` | One of these characters; one that isn't |
+| `\d`, `\w`, `\s` | A digit, a word character (`a-z`, `A-Z`, `0-9`, `_`), a space or line break; `\D`, `\W` and `\S` the opposite |
+| `^`, `$` | The start and end of the text (of each line with `(?m)` or `multiline = true`) |
+| `\b`, `\B` | Where a word starts or ends; anywhere else |
+| `x*`, `x+`, `x?`, `x{2}`, `x{2,}`, `x{2,5}` | Repeats of `x`, as many as possible; add `?` for as few as possible: `x*?` |
+| `a\|b` | `a` or `b` |
+| `(x)`, `(?<name>x)`, `(?:x)` | A group, a named group, a group that isn't kept |
+| `\1`, `\k<name>` | The same text as a group matched |
+| `x(?=y)`, `x(?!y)` | `x` followed by `y`; not followed by it |
+| `(?i)` | Ignore case (or `Regex(pattern, ignoreCase = true)`) |
+
+A wrong pattern stops the program with what's wrong; `parseRegex(pattern)` gives a `Result` instead, for patterns that come from users. `escapeRegex(text)` makes a pattern that matches just `text`.
+
 ## Comparing
 
 `==` compares the text; `<` and `>` compare alphabetically (by Unicode value).

@@ -125,6 +125,7 @@ println(readFile("circle.txt").unwrap())
 | `std.io` | `readLine`, `readInput`, `inputReady` |
 | `std.fs` | `readFile`, `writeFile`, `listFiles`, `makeDirectory`, `deleteFile`, `fileExists`, `isDirectory` |
 | `std.json` | `parseJson`, `jsonOf`, `Json` |
+| `std.regex` | `Regex`, `parseRegex`, `escapeRegex`, `RegexMatch` |
 | `std.process` | `runCommand`, `runAttached`, `startProcess`, `Process`, `CommandResult` |
 | `std.system` | `args`, `exit`, `env`, `executablePath` |
 

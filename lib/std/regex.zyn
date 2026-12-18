@@ -1,0 +1,1012 @@
+// std.regex: regular expressions, matched by Zyn's own engine (the same on every backend).
+//
+//     import std.regex.{Regex}
+//
+// Regex(pattern) compiles a pattern; find, findAll, matches, replace and split use it. parseRegex(pattern) gives a
+// Result instead of stopping the program when the pattern is wrong.
+//
+// Patterns: literal characters, `.`, classes like [a-z0-9_] and [^,], \d \w \s (and \D \W \S), anchors ^ $ \b \B
+// \A \z, groups (...), non-capturing groups (?:...), named groups (?<name>...), back-references \1 and \k<name>,
+// alternatives a|b, the repeats * + ? {n} {n,} {n,m} (lazy with a ? after them), lookahead (?=...) and (?!...), and
+// the flags (?i) (ignore case), (?m) (^ and $ at every line) and (?s) (. matches line breaks too).
+
+// A compiled regular expression. It stops the program with a message if [pattern] isn't one: use parseRegex for a
+// Result instead
+class Regex(let pattern: String, let ignoreCase: Bool = false, let multiline: Bool = false) {
+    protected let program: RegexProgram = match compileRegex(pattern, ignoreCase, multiline) {
+        Ok(p) -> p
+        Err(message) -> panic("Invalid regex \"{pattern}\": {message}")
+    }
+
+    fn toString(): String = pattern
+}
+
+// A match: its text, where it starts and ends in the text searched (end is just past it), the text of each group
+// (groups[0] is the whole match, groups[1] the first group, ...; null for a group that took no part), and the named
+// groups' numbers
+data RegexMatch(value: String, start: Int, end: Int, groups: List<String?>, groupNames: Map<String, Int>)
+
+// The regex [pattern] as a Regex, or what's wrong with it: "Missing ')' (at 4)"
+fn parseRegex(pattern: String, ignoreCase: Bool = false, multiline: Bool = false): Result<Regex, String> = match compileRegex(pattern, ignoreCase, multiline) {
+    Ok(_) -> Ok(Regex(pattern, ignoreCase, multiline))
+    Err(message) -> Err(message)
+}
+
+// [text] as a pattern that matches exactly it: every character that means something in a regex gets a \ before it
+fn escapeRegex(text: String): String {
+    let out = StringBuilder()
+    for c in text.toList() {
+        if "\\^$.|?*+()[]\{\}-/".contains(c.toString()) {
+            out.append("\\")
+        }
+        out.append(c)
+    }
+    return out.toString()
+}
+
+// ---- Using a regex ----
+
+// True if the whole of [text] matches
+fn Regex.matches(text: String): Bool = matchEntire(text) != null
+
+// The match of the whole of [text], or null
+fn Regex.matchEntire(text: String): RegexMatch? {
+    let chars = text.toList()
+    let m = RegexMatcher(program, chars)
+    return if m.runAt(0, true) { m.result(text) } else { null }
+}
+
+// True if some part of [text] matches
+fn Regex.containsMatchIn(text: String): Bool = find(text) != null
+
+// The first match in [text] at or after [start], or null
+fn Regex.find(text: String, start: Int = 0): RegexMatch? {
+    let chars = text.toList()
+    let m = RegexMatcher(program, chars)
+    return if m.search(start) { m.result(text) } else { null }
+}
+
+// Every match in [text], one after the other. An empty match moves on by one character, so it isn't found twice
+fn Regex.findAll(text: String): List<RegexMatch> {
+    let chars = text.toList()
+    let m = RegexMatcher(program, chars)
+    let found = mutableListOf<RegexMatch>()
+    var at = 0
+    while at <= chars.size && m.search(at) {
+        let r = m.result(text)
+        found.add(r)
+        at = if r.end == r.start { r.end + 1 } else { r.end }
+    }
+    return found
+}
+
+// [text] with every match replaced by [replacement], where $1 is the first group's text, $\{name\} a named group's,
+// $0 the whole match and $$ a dollar sign
+fn Regex.replace(text: String, replacement: String): String = replaceWith(text, { m -> expandReplacement(replacement, m) })
+
+// [text] with only the first match replaced by [replacement] (see replace)
+fn Regex.replaceFirst(text: String, replacement: String): String {
+    let m = find(text)
+    if m == null {
+        return text
+    }
+    return text.substring(0, m.start) + expandReplacement(replacement, m) + text.substring(m.end)
+}
+
+// [text] with every match replaced by what [transform] gives for it
+fn Regex.replaceWith(text: String, transform: (RegexMatch) -> String): String {
+    let out = StringBuilder()
+    var last = 0
+    for m in findAll(text) {
+        out.append(text.substring(last, m.start))
+        out.append(transform(m))
+        last = m.end
+    }
+    out.append(text.substring(last))
+    return out.toString()
+}
+
+// The parts of [text] between matches. [limit] > 0: at most that many parts, the last one the rest of the text
+fn Regex.split(text: String, limit: Int = 0): List<String> {
+    let parts = mutableListOf<String>()
+    var last = 0
+    for m in findAll(text) {
+        if limit > 0 && parts.size == limit - 1 {
+            break
+        }
+        // An empty match at the very start or end splits nothing off
+        if m.end == m.start && (m.start == 0 || m.start == text.length) {
+            continue
+        }
+        parts.add(text.substring(last, m.start))
+        last = m.end
+    }
+    parts.add(text.substring(last))
+    return parts
+}
+
+// The text of the group called [name], or null if it took no part in the match
+fn RegexMatch.group(name: String): String? {
+    let i = groupNames[name]
+    return if i != null && i < groups.size { groups[i] } else { null }
+}
+
+// ---- Replacements ----
+
+private fn expandReplacement(replacement: String, m: RegexMatch): String {
+    let chars = replacement.toList()
+    let out = StringBuilder()
+    var i = 0
+    while i < chars.size {
+        let c = chars[i]
+        if c == '\\' && i + 1 < chars.size {
+            out.append(chars[i + 1])
+            i += 2
+            continue
+        }
+        if c == '$' && i + 1 < chars.size {
+            let next = chars[i + 1]
+            if next == '$' {
+                out.append('$')
+                i += 2
+                continue
+            }
+            if next == '\{' {
+                var j = i + 2
+                let name = StringBuilder()
+                while j < chars.size && chars[j] != '\}' {
+                    name.append(chars[j])
+                    j += 1
+                }
+                out.append(m.group(name.toString()) ?? "")
+                i = j + 1
+                continue
+            }
+            if next.isDigit() {
+                var j = i + 1
+                var n = 0
+                // As many digits as still name a group: $12 is group 12 if there is one, else group 1 and a 2
+                while j < chars.size && chars[j].isDigit() && n * 10 + digitOf(chars[j]) < m.groups.size {
+                    n = n * 10 + digitOf(chars[j])
+                    j += 1
+                }
+                if j == i + 1 {
+                    out.append(c)
+                    i += 1
+                    continue
+                }
+                out.append(m.groups[n] ?? "")
+                i = j
+                continue
+            }
+        }
+        out.append(c)
+        i += 1
+    }
+    return out.toString()
+}
+
+private fn digitOf(c: Char): Int = c.code - '0'.code
+
+// ---- The compiled program ----
+//
+// A pattern is compiled to instructions for a backtracking machine: Split tries its first branch and comes back to
+// the second if that fails. Groups' starts and ends are saved in slots: 2n and 2n + 1 for group n
+
+protected enum RegexInst {
+    IChar(c: Char)
+    IAny
+    ISet(set: RegexSet)
+    ISplit(first: Int, second: Int)
+    IJump(to: Int)
+    ISave(slot: Int)
+    // ^ $ \b \B \A \z
+    IAssert(kind: Int)
+    IBackref(group: Int)
+    // An empty-matching loop body must move on: IMark keeps where the body started, ICheck fails if it's still there
+    IMark(register: Int)
+    ICheck(register: Int)
+    ILook(program: List<RegexInst>, negated: Bool)
+    IMatch
+}
+
+// A character class: single characters and ranges, \d \w \s and their opposites
+protected data RegexSet(singles: List<Char>, ranges: List<Char>, kinds: List<Char>, negated: Bool)
+
+protected data RegexProgram(code: List<RegexInst>, groups: Int, registers: Int, names: Map<String, Int>, ignoreCase: Bool, multiline: Bool, dotAll: Bool)
+
+private let A_START = 0
+private let A_END = 1
+private let A_WORD = 2
+private let A_NOT_WORD = 3
+private let A_TEXT_START = 4
+private let A_TEXT_END = 5
+
+protected fn compileRegex(pattern: String, ignoreCase: Bool, multiline: Bool): Result<RegexProgram, String> {
+    let parser = RegexParser(pattern.toList())
+    let tree = match parser.parse() {
+        Ok(t) -> t
+        Err(message) -> return Err(message)
+    }
+    for ref in parser.backrefs {
+        if ref > parser.groups {
+            return Err("There's no group {ref}")
+        }
+    }
+    let compiler = RegexCompiler(parser.namedRefs.map({ n -> parser.names[n] ?? 0 }))
+    let code = mutableListOf<RegexInst>()
+    compiler.emit(code, RSave(0, tree))
+    code.add(IMatch)
+    return Ok(RegexProgram(code, parser.groups + 1, compiler.registers, parser.names, ignoreCase || parser.ignoreCase, multiline || parser.multiline, parser.dotAll))
+}
+
+// ---- Parsing ----
+
+protected enum RegexNode {
+    RChar(c: Char)
+    RAny
+    RSet(set: RegexSet)
+    RAssert(kind: Int)
+    RConcat(items: List<RegexNode>)
+    RAlt(options: List<RegexNode>)
+    // max -1: no limit
+    RRepeat(node: RegexNode, min: Int, max: Int, greedy: Bool)
+    // A capturing group: saves where it starts and ends in slots 2n and 2n + 1
+    RSave(group: Int, node: RegexNode)
+    RBackref(group: Int)
+    RLook(node: RegexNode, negated: Bool)
+}
+
+private class RegexParser(let s: List<Char>) {
+    var i = 0
+    var groups = 0
+    var ignoreCase = false
+    var multiline = false
+    var dotAll = false
+    let names = mutableMapOf<String, Int>()
+    let backrefs = mutableListOf<Int>()
+    // Back-references by name, checked once every group is known
+    let namedRefs = mutableListOf<String>()
+
+    fn parse(): Result<RegexNode, String> {
+        let node = alternatives()
+        if node is Err {
+            return node
+        }
+        if i < s.size {
+            return Err(if s[i] == ')' { "Unmatched ')' (at {i + 1})" } else { "Unexpected '{s[i]}' (at {i + 1})" })
+        }
+        for name in namedRefs {
+            if !names.containsKey(name) {
+                return Err("There's no group called '{name}'")
+            }
+        }
+        return node
+    }
+
+    fn alternatives(): Result<RegexNode, String> {
+        let options = mutableListOf<RegexNode>()
+        while true {
+            match sequence() {
+                Ok(n) -> options.add(n)
+                Err(e) -> return Err(e)
+            }
+            if i < s.size && s[i] == '|' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        return Ok(if options.size == 1 { options[0] } else { RAlt(options) })
+    }
+
+    fn sequence(): Result<RegexNode, String> {
+        let items = mutableListOf<RegexNode>()
+        while i < s.size && s[i] != '|' && s[i] != ')' {
+            let atomStart = i
+            let piece = match atom() {
+                Ok(a) -> a
+                Err(e) -> return Err(e)
+            }
+            if piece == null {
+                continue
+            }
+            match repeat(piece, atomStart) {
+                Ok(r) -> items.add(r)
+                Err(e) -> return Err(e)
+            }
+        }
+        return Ok(if items.size == 1 { items[0] } else { RConcat(items) })
+    }
+
+    // A quantifier after [atom], if there is one
+    fn repeat(atom: RegexNode, atomStart: Int): Result<RegexNode, String> {
+        if i >= s.size {
+            return Ok(atom)
+        }
+        var min = 0
+        var max = 0
+        let c = s[i]
+        if c == '*' {
+            max = -1
+            i += 1
+        } else if c == '+' {
+            min = 1
+            max = -1
+            i += 1
+        } else if c == '?' {
+            max = 1
+            i += 1
+        } else if c == '\{' && countFollows() {
+            i += 1
+            min = number()
+            max = min
+            if s[i] == ',' {
+                i += 1
+                max = if s[i] == '\}' { -1 } else { number() }
+            }
+            i += 1
+            if max >= 0 && max < min {
+                return Err("The repeat \{{min},{max}\} has its numbers the wrong way round (at {atomStart + 1})")
+            }
+            if min > 1000 || max > 1000 {
+                return Err("Repeats can be at most 1000 (at {atomStart + 1})")
+            }
+        } else {
+            return Ok(atom)
+        }
+        if atom is RAssert || atom is RLook {
+            return Err("Nothing to repeat (at {atomStart + 1})")
+        }
+        var greedy = true
+        if i < s.size && s[i] == '?' {
+            greedy = false
+            i += 1
+        }
+        if i < s.size && (s[i] == '*' || s[i] == '+' || s[i] == '?') {
+            return Err("Nothing to repeat (at {i + 1})")
+        }
+        return Ok(RRepeat(atom, min, max, greedy))
+    }
+
+    // `{2}`, `{2,}` or `{2,5}` at i; otherwise a { is just a character
+    fn countFollows(): Bool {
+        var j = i + 1
+        var digits = 0
+        while j < s.size && s[j].isDigit() {
+            j += 1
+            digits += 1
+        }
+        if digits == 0 {
+            return false
+        }
+        if j < s.size && s[j] == ',' {
+            j += 1
+            while j < s.size && s[j].isDigit() {
+                j += 1
+            }
+        }
+        return j < s.size && s[j] == '\}'
+    }
+
+    fn number(): Int {
+        var n = 0
+        while i < s.size && s[i].isDigit() {
+            n = if n > 10000 { n } else { n * 10 + s[i].code - '0'.code }
+            i += 1
+        }
+        return n
+    }
+
+    // One character, class, group or escape. Null for a flag group like (?i), which matches nothing
+    fn atom(): Result<RegexNode?, String> {
+        let c = s[i]
+        if c == '(' {
+            return group()
+        }
+        if c == '[' {
+            return charClass()
+        }
+        if c == '\\' {
+            return escape(false)
+        }
+        if c == '*' || c == '+' || c == '?' {
+            return Err("Nothing to repeat (at {i + 1})")
+        }
+        i += 1
+        return Ok(match c {
+            '.' -> RAny
+            '^' -> RAssert(A_START)
+            '$' -> RAssert(A_END)
+            _ -> RChar(c)
+        })
+    }
+
+    fn group(): Result<RegexNode?, String> {
+        let openAt = i
+        i += 1
+        var capture = true
+        var look = 0
+        var name: String? = null
+        if i < s.size && s[i] == '?' {
+            i += 1
+            if i >= s.size {
+                return Err("Missing ')' (at {openAt + 1})")
+            }
+            let k = s[i]
+            if k == ':' {
+                capture = false
+                i += 1
+            } else if k == '=' || k == '!' {
+                capture = false
+                look = if k == '=' { 1 } else { 2 }
+                i += 1
+            } else if k == '<' && i + 1 < s.size && s[i + 1] != '=' && s[i + 1] != '!' {
+                i += 1
+                let n = StringBuilder()
+                while i < s.size && s[i] != '>' {
+                    if !(s[i].isLetter() || s[i].isDigit() || s[i] == '_') {
+                        return Err("A group's name has only letters, digits and _ (at {i + 1})")
+                    }
+                    n.append(s[i])
+                    i += 1
+                }
+                if i >= s.size || n.isEmpty() {
+                    return Err("A group's name ends with '>' (at {openAt + 1})")
+                }
+                i += 1
+                name = n.toString()
+            } else if k == '<' {
+                return Err("Lookbehind isn't supported (at {openAt + 1})")
+            } else {
+                // Flags: (?i), (?ms), ...
+                while i < s.size && s[i] != ')' {
+                    let f = s[i]
+                    if f == 'i' {
+                        ignoreCase = true
+                    } else if f == 'm' {
+                        multiline = true
+                    } else if f == 's' {
+                        dotAll = true
+                    } else {
+                        return Err("Unknown flag '{f}' (at {i + 1})")
+                    }
+                    i += 1
+                }
+                if i >= s.size {
+                    return Err("Missing ')' (at {openAt + 1})")
+                }
+                i += 1
+                return Ok(null)
+            }
+        }
+        var index = 0
+        if capture {
+            groups += 1
+            index = groups
+            let n = name
+            if n != null {
+                if names.containsKey(n) {
+                    return Err("Two groups are called '{n}'")
+                }
+                names[n] = index
+            }
+        }
+        let inner = match alternatives() {
+            Ok(x) -> x
+            Err(e) -> return Err(e)
+        }
+        if i >= s.size || s[i] != ')' {
+            return Err("Missing ')' (at {openAt + 1})")
+        }
+        i += 1
+        if look > 0 {
+            return Ok(RLook(inner, look == 2))
+        }
+        return Ok(if capture { RSave(index, inner) } else { inner })
+    }
+
+    // After a \. [inClass]: inside [ ], where \b is a backspace and anchors make no sense
+    fn escape(inClass: Bool): Result<RegexNode, String> {
+        let at = i
+        i += 1
+        if i >= s.size {
+            return Err("A pattern can't end with a single \\")
+        }
+        let c = s[i]
+        i += 1
+        if c == 'd' || c == 'w' || c == 's' || c == 'D' || c == 'W' || c == 'S' {
+            return Ok(RSet(RegexSet([], [], [c], false)))
+        }
+        if !inClass {
+            if c == 'b' {
+                return Ok(RAssert(A_WORD))
+            }
+            if c == 'B' {
+                return Ok(RAssert(A_NOT_WORD))
+            }
+            if c == 'A' {
+                return Ok(RAssert(A_TEXT_START))
+            }
+            if c == 'z' {
+                return Ok(RAssert(A_TEXT_END))
+            }
+            if c.isDigit() && c != '0' {
+                i -= 1
+                let n = number()
+                backrefs.add(n)
+                return Ok(RBackref(n))
+            }
+            if c == 'k' {
+                if i >= s.size || s[i] != '<' {
+                    return Err("\\k needs a group's name: \\k<name> (at {at + 1})")
+                }
+                i += 1
+                let n = StringBuilder()
+                while i < s.size && s[i] != '>' {
+                    n.append(s[i])
+                    i += 1
+                }
+                i += 1
+                let name = n.toString()
+                namedRefs.add(name)
+                return Ok(RBackref(-1 - namedRefs.size))
+            }
+        }
+        let simple = match c {
+            'n' -> '\n'
+            't' -> '\t'
+            'r' -> '\r'
+            'f' -> 12.toChar()
+            'v' -> 11.toChar()
+            '0' -> 0.toChar()
+            'b' -> 8.toChar()
+            _ -> null
+        }
+        if simple != null {
+            return Ok(RChar(simple))
+        }
+        if c == 'u' || c == 'x' {
+            let width = if c == 'u' { 4 } else { 2 }
+            var code = 0
+            for _ in 0..<width {
+                let d = if i < s.size { hexValue(s[i]) } else { -1 }
+                if d < 0 {
+                    return Err("\\{c} needs {width} hex digits (at {at + 1})")
+                }
+                code = code * 16 + d
+                i += 1
+            }
+            return Ok(RChar(code.toChar()))
+        }
+        if c.isLetter() || c.isDigit() {
+            return Err("Unknown escape \\{c} (at {at + 1})")
+        }
+        return Ok(RChar(c))
+    }
+
+    fn charClass(): Result<RegexNode, String> {
+        let openAt = i
+        i += 1
+        var negated = false
+        if i < s.size && s[i] == '^' {
+            negated = true
+            i += 1
+        }
+        let singles = mutableListOf<Char>()
+        let ranges = mutableListOf<Char>()
+        let kinds = mutableListOf<Char>()
+        var first = true
+        while i < s.size && (s[i] != ']' || first) {
+            first = false
+            var low: Char? = null
+            if s[i] == '\\' {
+                match escape(true) {
+                    Ok(n) -> match n {
+                        RChar(ch) -> low = ch
+                        RSet(set) -> kinds.addAll(set.kinds)
+                        _ -> {}
+                    }
+                    Err(e) -> return Err(e)
+                }
+            } else {
+                low = s[i]
+                i += 1
+            }
+            let l = low
+            if l == null {
+                continue
+            }
+            // A range a-z (a - at the end is just a -)
+            if i + 1 < s.size && s[i] == '-' && s[i + 1] != ']' {
+                i += 1
+                var high = s[i]
+                if high == '\\' {
+                    match escape(true) {
+                        Ok(n) -> match n {
+                            RChar(ch) -> high = ch
+                            _ -> return Err("A range can't end with a class (at {i})")
+                        }
+                        Err(e) -> return Err(e)
+                    }
+                } else {
+                    i += 1
+                }
+                if high < l {
+                    return Err("The range {l}-{high} is the wrong way round (at {openAt + 1})")
+                }
+                ranges.add(l)
+                ranges.add(high)
+            } else {
+                singles.add(l)
+            }
+        }
+        if i >= s.size {
+            return Err("Missing ']' (at {openAt + 1})")
+        }
+        i += 1
+        return Ok(RSet(RegexSet(singles, ranges, kinds, negated)))
+    }
+}
+
+private fn hexValue(c: Char): Int {
+    if c >= '0' && c <= '9' {
+        return c.code - '0'.code
+    }
+    if c >= 'a' && c <= 'f' {
+        return c.code - 'a'.code + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return c.code - 'A'.code + 10
+    }
+    return -1
+}
+
+// ---- Compiling ----
+
+private class RegexCompiler(let namedGroups: List<Int>) {
+    var registers = 0
+
+    fn emit(code: MutableList<RegexInst>, node: RegexNode) {
+        match node {
+            RChar(c) -> code.add(IChar(c))
+            RAny -> code.add(IAny)
+            RSet(set) -> code.add(ISet(set))
+            RAssert(kind) -> code.add(IAssert(kind))
+            // Named ones are numbered -2, -3, ... in the order they're written
+            RBackref(group) -> code.add(IBackref(if group < 0 { namedGroups[-2 - group] } else { group }))
+            RConcat(items) -> {
+                for item in items {
+                    emit(code, item)
+                }
+            }
+            RAlt(options) -> {
+                // split L1, next; L1: a; jump end; next: split L2, ...
+                let jumps = mutableListOf<Int>()
+                for k in 0..<options.size {
+                    if k < options.size - 1 {
+                        let split = code.size
+                        code.add(ISplit(split + 1, -1))
+                        emit(code, options[k])
+                        jumps.add(code.size)
+                        code.add(IJump(-1))
+                        code[split] = ISplit(split + 1, code.size)
+                    } else {
+                        emit(code, options[k])
+                    }
+                }
+                for j in jumps {
+                    code[j] = IJump(code.size)
+                }
+            }
+            RSave(group, inner) -> {
+                code.add(ISave(group * 2))
+                emit(code, inner)
+                code.add(ISave(group * 2 + 1))
+            }
+            RLook(inner, negated) -> {
+                let sub = mutableListOf<RegexInst>()
+                emit(sub, inner)
+                sub.add(IMatch)
+                code.add(ILook(sub, negated))
+            }
+            RRepeat(inner, min, max, greedy) -> {
+                for _ in 0..<min {
+                    emit(code, inner)
+                }
+                if max == -1 {
+                    loop(code, inner, greedy)
+                } else {
+                    // Each optional copy: split body, end
+                    let splits = mutableListOf<Int>()
+                    for _ in min..<max {
+                        splits.add(code.size)
+                        code.add(ISplit(-1, -1))
+                        emit(code, inner)
+                    }
+                    for at in splits {
+                        code[at] = if greedy { ISplit(at + 1, code.size) } else { ISplit(code.size, at + 1) }
+                    }
+                }
+            }
+        }
+    }
+
+    // inner*: L: split body, end; body: inner; jump L
+    fn loop(code: MutableList<RegexInst>, inner: RegexNode, greedy: Bool) {
+        let empty = canBeEmpty(inner)
+        let register = registers
+        if empty {
+            registers += 1
+        }
+        let start = code.size
+        code.add(ISplit(-1, -1))
+        if empty {
+            code.add(IMark(register))
+        }
+        emit(code, inner)
+        if empty {
+            code.add(ICheck(register))
+        }
+        code.add(IJump(start))
+        code[start] = if greedy { ISplit(start + 1, code.size) } else { ISplit(code.size, start + 1) }
+    }
+}
+
+private fn canBeEmpty(node: RegexNode): Bool = match node {
+    RChar(_) -> false
+    RAny -> false
+    RSet(_) -> false
+    RAssert(_) -> true
+    RBackref(_) -> true
+    RLook(_, _) -> true
+    RConcat(items) -> items.all({ x -> canBeEmpty(x) })
+    RAlt(options) -> options.any({ x -> canBeEmpty(x) })
+    RSave(_, inner) -> canBeEmpty(inner)
+    RRepeat(inner, min, _, _) -> min == 0 || canBeEmpty(inner)
+}
+
+// ---- Matching ----
+
+// Runs a program on [text]. The backtracking is done with a stack, not recursion, so long texts are fine: each entry
+// is three numbers, a place to go back to (pc, position) or a slot or register to put back as it was
+protected class RegexMatcher(let program: RegexProgram, let text: List<Char>) {
+    var slots = mutableListOf<Int>()
+    var registers = mutableListOf<Int>()
+    var steps = 0
+
+    // A match at or after [from]
+    fn search(from: Int): Bool {
+        var at = from
+        let first = firstChar()
+        while at <= text.size {
+            if first != null && !program.ignoreCase {
+                // Skip to where the match's first character is
+                while at < text.size && text[at] != first {
+                    at += 1
+                }
+                if at >= text.size {
+                    return false
+                }
+            }
+            if runAt(at, false) {
+                return true
+            }
+            at += 1
+        }
+        return false
+    }
+
+    // The character every match starts with, if the pattern starts with one
+    fn firstChar(): Char? {
+        let code = program.code
+        var pc = 0
+        while pc < code.size {
+            match code[pc] {
+                ISave(_) -> pc += 1
+                IChar(c) -> return c
+                _ -> return null
+            }
+        }
+        return null
+    }
+
+    // A match starting at [start]; [whole]: it must end at the text's end
+    fn runAt(start: Int, whole: Bool): Bool {
+        slots = mutableListOf<Int>()
+        for _ in 0..<(program.groups * 2) {
+            slots.add(-1)
+        }
+        registers = mutableListOf<Int>()
+        for _ in 0..<program.registers {
+            registers.add(-1)
+        }
+        return run(program.code, start, whole)
+    }
+
+    fn run(code: List<RegexInst>, start: Int, whole: Bool): Bool {
+        let stack = mutableListOf(0, start, 0)
+        while stack.isNotEmpty() {
+            let extra = stack.removeAt(stack.size - 1)
+            var pos = stack.removeAt(stack.size - 1)
+            var pc = stack.removeAt(stack.size - 1)
+            if pc == -1 {
+                slots[pos] = extra
+                continue
+            }
+            if pc == -2 {
+                registers[pos] = extra
+                continue
+            }
+            // Follow this thread until it fails or matches
+            var alive = true
+            while alive {
+                steps += 1
+                match code[pc] {
+                    IChar(c) -> {
+                        if pos < text.size && sameChar(text[pos], c) {
+                            pc += 1
+                            pos += 1
+                        } else {
+                            alive = false
+                        }
+                    }
+                    IAny -> {
+                        if pos < text.size && (program.dotAll || text[pos] != '\n') {
+                            pc += 1
+                            pos += 1
+                        } else {
+                            alive = false
+                        }
+                    }
+                    ISet(set) -> {
+                        if pos < text.size && inSet(set, text[pos]) {
+                            pc += 1
+                            pos += 1
+                        } else {
+                            alive = false
+                        }
+                    }
+                    ISplit(first, second) -> {
+                        stack.add(second)
+                        stack.add(pos)
+                        stack.add(0)
+                        pc = first
+                    }
+                    IJump(to) -> pc = to
+                    ISave(slot) -> {
+                        stack.add(-1)
+                        stack.add(slot)
+                        stack.add(slots[slot])
+                        slots[slot] = pos
+                        pc += 1
+                    }
+                    IMark(register) -> {
+                        stack.add(-2)
+                        stack.add(register)
+                        stack.add(registers[register])
+                        registers[register] = pos
+                        pc += 1
+                    }
+                    ICheck(register) -> {
+                        if registers[register] == pos {
+                            alive = false
+                        } else {
+                            pc += 1
+                        }
+                    }
+                    IAssert(kind) -> {
+                        if holds(kind, pos) {
+                            pc += 1
+                        } else {
+                            alive = false
+                        }
+                    }
+                    IBackref(group) -> {
+                        let from = slots[group * 2]
+                        let to = slots[group * 2 + 1]
+                        if from < 0 || to < 0 {
+                            // A group that took no part matches nothing (as in JavaScript): go on
+                            pc += 1
+                        } else if pos + (to - from) <= text.size && (0..<(to - from)).all({ k -> sameChar(text[pos + k], text[from + k]) }) {
+                            pos += to - from
+                            pc += 1
+                        } else {
+                            alive = false
+                        }
+                    }
+                    ILook(sub, negated) -> {
+                        let saved = slots.toList()
+                        let found = run(sub, pos, false)
+                        if found == negated {
+                            alive = false
+                        } else {
+                            if negated {
+                                restore(saved)
+                            }
+                            pc += 1
+                        }
+                    }
+                    IMatch -> {
+                        if !whole || pos == text.size {
+                            return true
+                        }
+                        alive = false
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    fn restore(saved: List<Int>) {
+        for k in 0..<saved.size {
+            slots[k] = saved[k]
+        }
+    }
+
+    fn sameChar(a: Char, b: Char): Bool = a == b || program.ignoreCase && a.lowercase() == b.lowercase()
+
+    fn inSet(set: RegexSet, c: Char): Bool {
+        let found = contains(set, c) || program.ignoreCase && (contains(set, c.lowercase()) || contains(set, c.uppercase()))
+        return found != set.negated
+    }
+
+    fn contains(set: RegexSet, c: Char): Bool {
+        if set.singles.contains(c) {
+            return true
+        }
+        var k = 0
+        while k + 1 < set.ranges.size {
+            if c >= set.ranges[k] && c <= set.ranges[k + 1] {
+                return true
+            }
+            k += 2
+        }
+        for kind in set.kinds {
+            let yes = match kind {
+                'd' -> c >= '0' && c <= '9'
+                'D' -> !(c >= '0' && c <= '9')
+                'w' -> isWordChar(c)
+                'W' -> !isWordChar(c)
+                's' -> c.isWhitespace()
+                _ -> !c.isWhitespace()
+            }
+            if yes {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn holds(kind: Int, pos: Int): Bool {
+        if kind == A_START {
+            return pos == 0 || program.multiline && text[pos - 1] == '\n'
+        }
+        if kind == A_END {
+            return pos == text.size || program.multiline && text[pos] == '\n'
+        }
+        if kind == A_TEXT_START {
+            return pos == 0
+        }
+        if kind == A_TEXT_END {
+            return pos == text.size
+        }
+        let before = pos > 0 && isWordChar(text[pos - 1])
+        let after = pos < text.size && isWordChar(text[pos])
+        return if kind == A_WORD { before != after } else { before == after }
+    }
+
+    // The match found, from the slots
+    fn result(source: String): RegexMatch {
+        let groups = mutableListOf<String?>()
+        for g in 0..<program.groups {
+            let from = slots[g * 2]
+            let to = slots[g * 2 + 1]
+            groups.add(if from >= 0 && to >= 0 { source.substring(from, to) } else { null })
+        }
+        return RegexMatch(groups[0] ?? "", slots[0], slots[1], groups, program.names)
+    }
+}
+
+private fn isWordChar(c: Char): Bool = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'

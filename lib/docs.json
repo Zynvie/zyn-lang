@@ -173,7 +173,19 @@
     "Json.keys": "The names, in order, if this is an object; else an empty list.",
     "Json.isNull": "Whether this is JSON's `null`.",
     "Json.stringify": "The value as JSON text on one line, without spaces: `{\"name\":\"Ada\",\"langs\":[\"en\",\"fr\"]}`. Not-a-number and infinities, which JSON can't hold, are written as `null`.",
-    "Json.pretty": "The value as JSON text over several lines, each level indented by `indent` more spaces than the one it's in."
+    "Json.pretty": "The value as JSON text over several lines, each level indented by `indent` more spaces than the one it's in.",
+    "parseRegex": "The regex `pattern` as a `Regex`, or what's wrong with it, like `Missing ')' (at 4)`. Use it for patterns that come from users or files; `Regex(pattern)` stops the program instead.",
+    "escapeRegex": "`text` as a pattern that matches exactly it: every character that means something in a regex gets a `\\\\` before it. `Regex(escapeRegex(\"1+1\"))` matches `1+1` and nothing else.",
+    "Regex.matches": "Whether the whole of `text` matches (not just a part of it).",
+    "Regex.matchEntire": "The match of the whole of `text`, with its groups, or `null` if it doesn't match all of it.",
+    "Regex.containsMatchIn": "Whether some part of `text` matches.",
+    "Regex.find": "The first match in `text` at or after `start`, or `null`.",
+    "Regex.findAll": "Every match in `text`, from the start. An empty match moves on by one character, so it isn't found twice.",
+    "Regex.replace": "`text` with every match replaced by `replacement`, where `$1` is the first group's text, `${name}` a named group's, `$0` the whole match and `$$` a dollar sign: `Regex(\"(\\\\w+)@(\\\\w+)\").replace(\"ada@home\", \"$2:$1\")` gives `home:ada`.",
+    "Regex.replaceFirst": "`text` with only the first match replaced by `replacement` (with `$1` and the rest, as in `replace`).",
+    "Regex.replaceWith": "`text` with every match replaced by what `transform` gives for it: `Regex(\"\\\\d+\").replaceWith(text) { m -> \"{m.value.toInt().unwrap() * 2}\" }`.",
+    "Regex.split": "The parts of `text` between matches. With a `limit` above 0, at most that many parts: the last one is the rest of the text.",
+    "RegexMatch.group": "The text of the group called `name` (`(?<name>...)`), or `null` if it took no part in the match."
   },
   "properties": [
     {
@@ -229,6 +241,8 @@
     "StringBuilder": "Builds a long string from pieces, quickly: adding strings together in a loop copies the whole string each time, while `append` only keeps the piece, and `toString()` joins them once. `append` takes any value and adds its text as `\"{value}\"` shows it, and returns the builder, so calls can be chained: `sb.append(\"x = \").append(x)`.",
     "CommandResult": "How a program run by `runCommand` ended: its exit code (0 usually means it went well) and what it printed to its output and its error output.",
     "Process": "A program started by `startProcess`, running alongside this one. `write` sends text to its input (add `\"\\n\"` to end a line), `readLine` gives the next line it printed (`null` once its output has ended), `closeInput` lets it read an end, and `wait` closes its input, skips what's left of its output, waits for it to end and gives its exit code.",
-    "Json": "A JSON value: `null`, a `Bool`, a whole or other number, a string, an array or an object. Read its parts with `get`, `at`, `text`, `int`, `float`, `bool`, `items`, `fields` and `keys`, which give `null` (or nothing) where the value isn't what they read, or `match` on its variants. Its functions come with it, without an import of their own."
+    "Json": "A JSON value: `null`, a `Bool`, a whole or other number, a string, an array or an object. Read its parts with `get`, `at`, `text`, `int`, `float`, `bool`, `items`, `fields` and `keys`, which give `null` (or nothing) where the value isn't what they read, or `match` on its variants. Its functions come with it, without an import of their own.",
+    "Regex": "A compiled regular expression, matched by Zyn's own engine, the same on every backend. `Regex(pattern)` stops the program if the pattern is wrong (`parseRegex` gives a `Result` instead); `ignoreCase` and `multiline` are the flags `(?i)` and `(?m)`. Its functions come with it, without an import of their own.",
+    "RegexMatch": "A match: its text (`value`), where it starts and ends in the text searched (`end` is just past it), each group's text in `groups` (`groups[0]` is the whole match, `groups[1]` the first group, `null` for a group that took no part) and the named groups' numbers."
   }
 }
