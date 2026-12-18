@@ -8,11 +8,11 @@
 // A git library is cloned once into ~/.zyn/git/<url's hash>/repo.git, and each commit used is checked out beside it.
 // zyn.lock keeps the commit its ref was found at, so the same code is used until `zyn deps --update`.
 
-import project.{Project, Dependency, SourceLibrary, BUILD_FILE, readProject, sourceDir, packageSegment, lockFile, describe}
+import project.{Project, Dependency, SourceLibrary, BUILD_FILE, readProject, sourceDir, packageSegment, describe}
 import report.{stop, catchingErrors}
 import syntax.token.{Pos}
 import gen.zig.{zynHome, hashName}
-import maven.{Lock, LockedGit, currentLock, saveLock}
+import maven.{Lock, LockedGit, currentLock, saveLock, lockPlace}
 import paths.{shortPath, isAbsolute}
 import tasks.{deleteAll}
 
@@ -28,14 +28,14 @@ fn libraryError(message: String, pos: Pos): Nothing = stop("Dependency error", m
 // refs are looked up again instead of taken from zyn.lock). [forTests] includes testImplementation libraries
 class LibraryFinder(let project: Project, let offline: Bool, let update: Bool, let mayFetch: Bool, let log: (String) -> Unit) {
     let found = mutableListOf<Library>()
-    let lock = currentLock(project.lockFile())
+    let lock = currentLock(project.lockPlace())
     let usedGits = mutableListOf<LockedGit>()
 
     fn find(): List<Library> {
         visit(project, true, [project.dir], null)
         let gits = usedGits.distinct()
         if gits != lock.gits {
-            saveLock(Lock(lock.key, lock.artifacts, lock.downloads, gits), project.lockFile())
+            saveLock(Lock(lock.key, lock.artifacts, lock.downloads, gits), project.lockPlace())
         }
         return found
     }

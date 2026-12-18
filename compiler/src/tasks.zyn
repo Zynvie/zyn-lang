@@ -7,13 +7,13 @@
 //
 // A task is steps that `zyn task <name>` runs in the project's folder, after the tasks it depends on.
 
-import project.{Project, Prepare, Task, Step, lockFile, commandLineProperties}
+import project.{Project, Prepare, Task, Step, commandLineProperties}
 import report.{stop, catchingErrors}
 import syntax.token.{Pos}
 import paths.{isAbsolute, nameOf, parentOf}
 import check.java.{JavaClasses, jdkCommand}
 import check.builtins.{ZYN_VERSION}
-import maven.{Lock, LockedDownload, readLock, currentLock, saveLock}
+import maven.{Lock, LockedDownload, readLock, currentLock, saveLock, lockPlace}
 
 // The file that marks a prepared folder
 let PREPARED_MARKER = ".zyn-prepared"
@@ -28,7 +28,7 @@ fn taskError(message: String, pos: Pos): Nothing = stop("Task error", message, p
 // prepare block has any more are taken out of it
 fn runPrepares(project: Project, again: Bool, log: (String) -> Unit) {
     let todo = project.prepares.filter({ p -> again || !isPrepared(p) })
-    let lock = readLock(project.lockFile())
+    let lock = readLock(project.lockPlace())
     let urls = project.prepares.flatMap({ p -> p.steps.filter({ s -> s.kind == "download" }).map({ s -> s.args[0] }) })
     let downloads = mutableMapOf<String, LockedDownload>()
     for d in lock?.downloads ?? [] {
@@ -61,8 +61,8 @@ fn runPrepares(project: Project, again: Bool, log: (String) -> Unit) {
             kept.add(d)
         }
     }
-    let old = currentLock(project.lockFile())
-    saveLock(Lock(old.key, old.artifacts, kept, old.gits), project.lockFile())
+    let old = currentLock(project.lockPlace())
+    saveLock(Lock(old.key, old.artifacts, kept, old.gits), project.lockPlace())
 }
 
 // The prepare blocks the dependencies use that haven't run yet
@@ -159,7 +159,7 @@ fn taskStep(project: Project, s: Step) {
         "zyn" -> {
             let properties = mutableListOf<String>()
             commandLineProperties.forEach({ k, v -> properties.add("-P{k}={v}") })
-            match runAttached([executablePath() ?? "zyn"] + a + properties, project.dir) {
+            match runAttached([executablePath() ?? "zyn", "-C", project.dir] + a + properties, project.dir) {
                 Ok(0) -> {}
                 Ok(code) -> taskError("'zyn {a.joinToString(" ")}' ended with exit code {code}", s.pos)
                 Err(message) -> taskError(message, s.pos)

@@ -115,9 +115,10 @@ Each kind of dependency is used in different places:
 |---|---|---|---|---|
 | `implementation` | yes | yes | yes | yes |
 | `compileOnly` | yes | no | yes | no |
+| `runtimeOnly` | no | yes | yes | yes |
 | `testImplementation` | no | no | yes | no |
 
-`compileOnly` is for libraries that whatever runs your program already has: a server's API for a server plugin, for example.
+`compileOnly` is for libraries that whatever runs your program already has: a server's API for a server plugin, for example. `runtimeOnly` is the other way round: libraries the program needs when it runs but never names in its code, like a database driver that Java finds by itself.
 
 The libraries a dependency needs come along by themselves, following Maven's rules: when two libraries want different versions of a third, the one nearest to your build file wins. `zyn deps` shows what came from where:
 
@@ -231,6 +232,7 @@ A property is looked for in these places, and the first that has it wins:
 | The command line | `zyn build -PpaperVersion=1.21.10-R0.1-SNAPSHOT` |
 | An environment variable: `ZYN_PROP_` and the key in capitals, with `_` for `.` and `-` | `ZYN_PROP_PAPERVERSION=...` |
 | `zyn.properties` in the project's folder | `paperVersion=1.21.10-R0.1-SNAPSHOT` |
+| For a [module](#modules), `zyn.properties` in its root project's folder | `paperVersion=...` |
 | `~/.zyn/zyn.properties` (or `$ZYN_HOME/zyn.properties`), for all your projects | `paperVersion=...` |
 
 A `zyn.properties` file has one `key=value` per line, and lines starting with `#` are comments. Commit the project's `zyn.properties` with the code; secrets go in the one in your home folder. A property without a default that isn't set anywhere is an error, which says where it can be set.
@@ -376,13 +378,60 @@ Inside the library, its files import each other as they do in its own project. A
 
 A git library is cloned into `~/.zyn/git` (or `$ZYN_HOME/git`), and [zyn.lock](#zyn-lock) keeps the commit its tag or branch was at. So a branch doesn't move on by itself: `zyn deps --update` looks it up again. Git libraries need `git` installed, with your usual login for private repositories. Zyn libraries can't be `compileOnly`, since they're compiled with the program.
 
+## Modules
+
+A bigger project can be split into modules: folders with a build file each, listed by the build file at the top with `modules(...)`. (These are parts of a project, not the [files that `import` loads](modules.md).)
+
+```text
+shop/
+    build.zyn          project { name = "shop" } and modules("core", "app")
+    zyn.lock           one lock for all the modules
+    core/
+        build.zyn
+        src/money.zyn
+    app/
+        build.zyn
+        src/main.zyn
+```
+
+```zyn ignore
+project {
+    name = "shop"
+    version = "2.0.0"
+    group = "dev.example"
+}
+
+modules("core", "app")
+```
+
+A module uses another with `project(":name")`, and imports its files by the module's name, as with any [Zyn library](#zyn-libraries):
+
+```zyn ignore
+dependencies {
+    implementation(project(":core"))
+}
+```
+
+```zyn ignore
+import core.money.{price}
+```
+
+A module's name is its project's name (which is its folder's name, unless its build file says otherwise). Modules that don't set them have the root project's `version`, `group` and `repositories`, and its [zyn.properties](#properties) is read after their own. Modules can't have modules of their own. A module that other modules use doesn't need a main file: `zyn build` only checks its code.
+
+| Command | What it does |
+|---|---|
+| `zyn build`, `zyn test` (at the root) | Builds or tests every module, in the order of `modules(...)`, and stops at the first that fails |
+| `zyn build :app` | Builds one module, from the root or another module's folder; this works for every command, like `zyn run :app` or `zyn test :core --jvm` |
+| `zyn run` (in a module's folder) | Commands in a module's folder work on that module |
+| `zyn -C app run` | Any command, as if started in another folder |
+
 ## zyn.lock
 
 The first time a project's dependencies are resolved, Zyn writes `zyn.lock`: every library the project uses, at its exact version, with its size and SHA-256 checksum. Commit it with your code.
 
 While `zyn.lock` matches `build.zyn`, nothing is resolved again: the program starts at once, works offline, and uses exactly the same libraries on every computer, even for snapshot versions that change on the server. A library whose download doesn't match its checksum is refused. When `build.zyn`'s dependencies or repositories change, they're resolved again and the lock is rewritten.
 
-It also keeps the SHA-256 of each file a [prepare block](#preparing-files) downloads, and the commit of each [git library](#zyn-libraries).
+It also keeps the SHA-256 of each file a [prepare block](#preparing-files) downloads, and the commit of each [git library](#zyn-libraries). A project with [modules](#modules) has one `zyn.lock`, at the root, with a part for each module.
 
 | Command | What it does |
 |---|---|

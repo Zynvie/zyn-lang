@@ -50,7 +50,7 @@ import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText}
 import check.java.{jdkCommand}
 import format.{format}
 import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
-import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize}
+import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize, givenFolder}
 import json.{parseJson, write}
 import lsp.analysis.{analyzeText, dumpAnalysis}
 import lsp.server.{runLanguageServer}
@@ -62,7 +62,13 @@ import libraries.{LibraryFinder, withLibraryDependencies}
 import tasks.{runPrepares, runTask, deleteAll, isPrepared}
 import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral}
 
-fn main(args: List<String>) {
+fn main(given: List<String>) {
+    // zyn -C FOLDER ...: as if started in FOLDER
+    var args = given
+    if args.size >= 2 && args[0] == "-C" {
+        givenFolder = normalize(absolutePath(args[1]))
+        args = args.drop(2)
+    }
     if args.isEmpty() {
         usage()
     }
@@ -76,7 +82,13 @@ fn main(args: List<String>) {
     }
 }
 
+// The commands that zyn <command> :module runs in a module's folder
+let MODULE_COMMANDS = ["build", "run", "test", "deps", "clean", "prepare", "task", "tasks", "project"]
+
 fn command(args: List<String>) {
+    if args.size >= 2 && args[1].startsWith(":") && args[1].length > 1 && MODULE_COMMANDS.contains(args[0]) {
+        inModule(args[0], args[1].substring(1), args.drop(2))
+    }
     match args[0] {
         "build" -> build(args.drop(1))
         "run" -> run(args.drop(1), false)
@@ -199,7 +211,9 @@ let USAGE = [
     "       zyn lsp",
     "       zyn dap",
     "       zyn project [FOLDER] [-Pkey=value]",
-    "(In a project, a folder with a build.zyn, FILE can be left out.)",
+    "       zyn -C FOLDER ...  (as if started in FOLDER)",
+    "(In a project, a folder with a build.zyn, FILE can be left out. With modules, zyn build :NAME, zyn run :NAME and",
+    "the other project commands work on the module NAME.)",
 ].joinToString("\n")
 
 fn usage(): Nothing {
@@ -276,6 +290,7 @@ fn showDependencies(args: List<String>) {
     let kinds = [
         ["implementation", "compiled against, used when running, and bundled in the jar"],
         ["compileOnly", "compiled against, but not bundled: whatever runs the program provides it"],
+        ["runtimeOnly", "used when running and bundled in the jar, but not compiled against"],
         ["testImplementation", "only for zyn test"],
     ]
     for kind in kinds {
@@ -422,6 +437,13 @@ fn showProject(start: String) {
     println("version: {project.version}")
     println("main: {project.main}")
     println("group: {project.group}")
+    let rootDir = project.rootDir
+    if rootDir != null {
+        println("module {project.moduleName ?? ""} of: {shortPath(rootDir)}")
+    }
+    for m in project.modules {
+        println("module: {m}")
+    }
     for r in project.repositories {
         println("repository: {r.name} {r.url}")
     }
@@ -679,8 +701,29 @@ fn build(args: List<String>) {
         usageError("--target only works with --native")
     }
     let input = file
+    if input == null {
+        // A project with modules: zyn build builds each of them, then the project's own main file, if it has one
+        let here = projectAt(currentFolder())
+        if here != null && here.modules.isNotEmpty() {
+            runInModules(here, "build", args)
+            if !fileExists(here.mainFile()) {
+                return
+            }
+        }
+    }
     let ws = workspaceAt(input ?? currentFolder(), offline)
     let project = ws.project
+    if input == null && project != null && project.main == "src/main.zyn" && !fileExists(project.mainFile()) {
+        // A library (like a module other modules use) has no main file: zyn build checks its code instead
+        let files = project.sourceFiles().filter({ f -> !hasTests(f, null) })
+        if files.isNotEmpty() {
+            for f in files {
+                check(programIn(ws, f, false, extra, false, null), true) ?? exit(65)
+            }
+            println("Checked {project.name}: it has no {project.main}, so it's a library and there's nothing to build")
+            return
+        }
+    }
     let path = input ?? (if project != null { project.mainFile() } else { noProject("build") })
     let program = programIn(ws, path, input == null, extra, false, null)
     // A project's main builds to build/<name>-<version>.jar (or build/<name>); another file to build/<file>
@@ -708,6 +751,39 @@ fn build(args: List<String>) {
         exit(problem.exitCode)
     }
     println("Built {shortPath(exe)}" + if target != null { " for {target}" } else { "" })
+}
+
+// Runs zyn [command] with [args] in each module of [project], in order, and stops at the first that fails
+fn runInModules(project: Project, command: String, args: List<String>) {
+    for m in project.modules {
+        println("> :{m}")
+        let code = runZyn([command] + args, "{project.dir}/{m}")
+        if code != 0 {
+            exit(code)
+        }
+    }
+}
+
+// zyn <command> :name [args...]: the command, in the folder of the module [name] (of the project here, or of the
+// project whose module this is)
+fn inModule(command: String, name: String, rest: List<String>): Nothing {
+    let project = projectAt(currentFolder()) ?? noProject("{command} a module of")
+    let rootDir = project.rootDir ?? project.dir
+    let modules = if project.rootDir != null { projectAt(rootDir)?.modules ?? [] } else { project.modules }
+    if !modules.contains(name) {
+        eprintln("Error: there's no module '{name}'" + if modules.isEmpty() { ": a project lists its modules with modules(\"core\", ...) in build.zyn" } else { ". The modules are: {modules.joinToString(", ")}" })
+        exit(64)
+    }
+    exit(runZyn([command] + rest, "{rootDir}/{name}"))
+}
+
+// Runs zyn (this program) with [args] in [folder]: its exit code
+fn runZyn(args: List<String>, folder: String): Int = match runAttached([executablePath() ?? "zyn", "-C", folder] + args, folder) {
+    Ok(code) -> code
+    Err(message) -> {
+        eprintln("Error: {message}")
+        70
+    }
 }
 
 // Makes the folder [file] goes in
@@ -886,6 +962,22 @@ fn run(args: List<String>, testMode: Bool) {
         }
     }
     let input = path
+    if input == null {
+        // A project with modules: zyn test tests each of them (and then the project's own files, if it has any);
+        // zyn run needs a module's name unless the project has a main file of its own
+        let here = projectAt(currentFolder())
+        if here != null && here.modules.isNotEmpty() {
+            if testMode {
+                runInModules(here, "test", args)
+                if here.sourceFiles().isEmpty() {
+                    exit(0)
+                }
+            } else if !fileExists(here.mainFile()) {
+                eprintln("Error: {here.name}'s code is in its modules: run one with zyn run :{here.modules[0]}. The modules are: {here.modules.joinToString(", ")}")
+                exit(64)
+            }
+        }
+    }
     let ws = workspaceAt(input ?? currentFolder(), offline)
     let project = ws.project
     if project == null && input == null {

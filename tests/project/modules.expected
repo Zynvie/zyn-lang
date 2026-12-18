@@ -1,0 +1,77 @@
+exit 0
+stdout
+| == one module
+| Cloning file://DIR/words...
+| Welcome! Version 2.0.0: that's 19.99. Enjoy
+| Running 1 test in src/money_test.zyn
+|   ✓ prices
+|
+| 1 passed, 0 failed
+| == in a module's folder
+| Welcome! Version 2.0.0: that's 19.99. Enjoy
+| name: app
+| version: 2.0.0
+| main: src/main.zyn
+| group: zynproject
+| module app of: DIR/shop
+| repository: mavenCentral https://repo1.maven.org/maven2/
+| implementation: project(DIR/shop/core)
+| implementation: git(file://DIR/words, v1)
+| buildInfo: GREETING = "Welcome"
+| == every module
+| > :core
+| Running 1 test in src/money_test.zyn
+|   ✓ prices
+|
+| 1 passed, 0 failed
+| > :app
+| No tests in src. Add some with: test "name" { ... }
+| > :core
+| Checked core: it has no src/main.zyn, so it's a library and there's nothing to build
+| > :app
+| Built build/app-2.0.0.jar
+| Run it with: java -jar build/app-2.0.0.jar
+| Welcome! Version 2.0.0: that's 19.99. Enjoy
+| module: core
+| module: app
+| == one zyn.lock
+| module app
+| inputs none
+| git COMMIT file://DIR/words v1
+| == mistakes
+| Error: shop's code is in its modules: run one with zyn run :core. The modules are: core, app
+| Error: there's no module 'nope'. The modules are: core, app
+| Build file error: There's no module 'cor'. Did you mean 'core'?
+|   --> build.zyn:2:27
+|   |
+| 2 |     implementation(project(":cor"))
+|   |                           ^
+| Dependency error: The build.zyn of project(DIR/shop/core) has a mistake (line 1): This project is a module, so it can't have modules of its own
+|   --> build.zyn:2:27
+|   |
+| 2 |     implementation(project(":core"))
+|   |                           ^
+| Build file error: The module 'web' has no build.zyn: make one in web/
+|   --> build.zyn:1:24
+|   |
+| 1 | modules("core", "app", "web")
+|   |                        ^
+| Build file error: The module 'core' is listed twice
+|   --> build.zyn:1:17
+|   |
+| 1 | modules("core", "core")
+|   |                 ^
+| Build file error: There are no modules: a project lists them with modules("core", ...)
+|   --> build.zyn:2:27
+|   |
+| 2 |     implementation(project(":core"))
+|   |                           ^
+| == runtimeOnly: on the classpath when running, but not when compiling
+| Hidden
+| runtimeOnly: files(../hidden.jar)
+| Import error: There's no Java class 'demo.Hidden'
+|   --> main.zyn:1:1
+|   |
+| 1 | jimport demo.Hidden
+|   | ^
+stderr

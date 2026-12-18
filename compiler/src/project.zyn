@@ -27,7 +27,7 @@ data Repository(name: String, url: String)
 data Coordinates(group: String, artifact: String, version: String, classifier: String?)
 
 // A library: Maven coordinates, local jars and folders ([files]), or a Zyn library's source ([source]). [kind] is
-// implementation, compileOnly or testImplementation
+// implementation, compileOnly, runtimeOnly or testImplementation
 data Dependency(kind: String, coordinates: Coordinates?, files: List<String>?, pos: Pos, source: SourceLibrary? = null)
 
 // A Zyn library used as source: a project in a folder (project("../lib"): [location] is its absolute path), or in
@@ -60,8 +60,37 @@ data Task(name: String, description: String, dependsOn: List<String>, steps: Lis
 // [placeholders]: what ${key} becomes in the text files of resources/ (nothing at all without [expandResources])
 data Project(dir: String, name: String, version: String, main: String, repositories: List<Repository>, dependencies: List<Dependency>, group: String,
     javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions,
-    prepares: List<Prepare>, tasks: List<Task>)
+    prepares: List<Prepare>, tasks: List<Task>, modules: List<String> = [], rootDir: String? = null, moduleName: String? = null)
 
+// A project's modules are folders with projects of their own, which it lists with modules("core", "app"). A module
+// knows its root project ([rootDir]) and its name there ([moduleName]): they share the root's zyn.lock, its
+// zyn.properties and (unless they say otherwise) its repositories, version and group
+data ModuleRoot(dir: String, project: Project, name: String)
+
+// The project whose module [dir] is: the nearest folder above it with a build.zyn, if that lists it in modules(...)
+fn findModuleRoot(dir: String): ModuleRoot? {
+    let here = normalize(absolutePath(dir))
+    var up = parentOf(here)
+    while up != null && up != here {
+        let above = up ?? ""
+        let file = "{above}/{BUILD_FILE}"
+        if fileExists(file) && !isDirectory(file) {
+            let text = readFile(file).getOrElse("")
+            let root = match catchingErrors({ BuildFileReader(above, null).read(text) }) {
+                Ok(p) -> p
+                Err(_) -> return null
+            }
+            let name = root.modules.find({ m -> normalize("{above}/{m}") == here })
+            return if name != null { ModuleRoot(above, root, name) } else { null }
+        }
+        let next = parentOf(above)
+        if next == null || next == above {
+            return null
+        }
+        up = next
+    }
+    return null
+}
 fn Coordinates.text(): String = "{group}:{artifact}:{version}" + if classifier != null { ":{classifier}" } else { "" }
 
 fn Project.buildFile(): String = "{dir}/{BUILD_FILE}"
@@ -77,7 +106,7 @@ fn Project.outputDir(): String = "{dir}/build"
 fn Project.resourcesDir(): String = "{dir}/resources"
 
 // The exact versions of the project's Maven dependencies
-fn Project.lockFile(): String = "{dir}/{LOCK_FILE}"
+fn Project.lockFile(): String = "{rootDir ?? dir}/{LOCK_FILE}"
 
 // The Java package of the project's classes: the group, then the name. hello-zyn → zynproject.hello_zyn; a class
 // Dog in src/pets/dogs.zyn is then zynproject.hello_zyn.pets.Dog
@@ -177,7 +206,7 @@ let BUILD_INFO_NAMES = ["NAME", "VERSION", "GROUP", "COMMIT"]
 let OLDEST_JAVA = 17
 let PROPERTIES_FILE = "zyn.properties"
 let REPOSITORY_FUNCTIONS = ["mavenCentral", "mavenLocal", "maven"]
-let DEPENDENCY_KINDS = ["implementation", "compileOnly", "testImplementation"]
+let DEPENDENCY_KINDS = ["implementation", "compileOnly", "runtimeOnly", "testImplementation"]
 let MAVEN_CENTRAL = Repository("mavenCentral", "https://repo1.maven.org/maven2/")
 let DEFAULT_GROUP = "zynproject"
 
@@ -241,10 +270,12 @@ fn isPropertyKey(key: String): Bool = key.isNotEmpty() && replaceOthers(key, "")
 
 // Reads the build file [text] of the project in [dir]. Mistakes stop it (see report.catchingErrors), with
 // positions in build.zyn
-fn readProject(dir: String, text: String): Project = BuildFileReader(dir).read(text)
+fn readProject(dir: String, text: String): Project = BuildFileReader(dir, findModuleRoot(dir)).read(text)
 
-// Reads a build.zyn, like a tiny interpreter that only knows the build file's blocks
-class BuildFileReader(let dir: String) {
+// Reads a build.zyn, like a tiny interpreter that only knows the build file's blocks. [root]: the project it's a
+// module of, if any
+class BuildFileReader(let dir: String, let root: ModuleRoot?) {
+    let modules = mutableListOf<String>()
     let values = mutableMapOf<String, BuildValue>()
     let properties = mutableMapOf<String, String>()
     let propertyPositions = mutableMapOf<String, Pos>()
@@ -277,12 +308,20 @@ class BuildFileReader(let dir: String) {
         if fromOwn != null {
             return fromOwn
         }
+        // A module's root project's
+        let r = root
+        if r != null {
+            let fromRoot = readPropertiesFile("{r.dir}/{PROPERTIES_FILE}", PROPERTIES_FILE)[key]
+            if fromRoot != null {
+                return fromRoot
+            }
+        }
         let user = userProperties ?? readPropertiesFile(userPropertiesFile(), userPropertiesFile())
         userProperties = user
         return user[key]
     }
 
-    fn blocksText(): String = "build.zyn can only have 'let's and the blocks " + BLOCKS.map({ b -> "'{b}'" }).joinToString(", ")
+    fn blocksText(): String = "build.zyn can only have 'let's, modules(...) and the blocks " + BLOCKS.map({ b -> "'{b}'" }).joinToString(", ")
 
     fn read(text: String): Project {
         let program = Parser(Lexer(text, BUILD_FILE).tokenize()).parseProgram()
@@ -305,6 +344,8 @@ class BuildFileReader(let dir: String) {
                     }
                     if name == "prepare" || name == "task" {
                         namedBlock(call, name)
+                    } else if name == "modules" {
+                        modulesCall(call)
                     } else if BLOCKS.contains(name) {
                         block(call, name)
                     } else {
@@ -323,18 +364,36 @@ class BuildFileReader(let dir: String) {
         if !main.endsWith(".zyn") {
             buildError("main must be a .zyn file, like \"src/main.zyn\"", propertyPositions["main"] ?? Pos(1, 1, BUILD_FILE))
         }
-        let group = properties["group"] ?? DEFAULT_GROUP
+        let r = root
+        let group = properties["group"] ?? r?.project?.group ?? DEFAULT_GROUP
         if !group.split(".").all({ part -> isJavaName(part) && !JAVA_KEYWORDS.contains(part) }) {
             buildError("group is the start of a Java package name: words of letters, digits and '_', separated by dots, like \"dev.emir\"", propertyPositions["group"] ?? Pos(1, 1, BUILD_FILE))
         }
         let repos = mutableListOf<Repository>()
         let urls = mutableListOf<String>()
-        for r in (if defaultRepositories { [MAVEN_CENTRAL] } else { [] }) + repositories {
-            if !urls.contains(r.url) {
-                urls.add(r.url)
-                repos.add(r)
+        // A module without a repositories block has its root project's
+        let given = if r != null && !seenBlocks.contains("repositories") { r.project.repositories } else { (if defaultRepositories { [MAVEN_CENTRAL] } else { [] }) + repositories }
+        for repository in given {
+            if !urls.contains(repository.url) {
+                urls.add(repository.url)
+                repos.add(repository)
             }
         }
+        // project(":name"): a module of this project, or of the project this is a module of
+        let moduleBase = if r != null { r.dir } else { dir }
+        let moduleNames = if r != null { r.project.modules } else { modules }
+        let resolved = dependencies.map({ d ->
+            let source = d.source
+            if source == null || source.git || !source.location.startsWith(":") {
+                d
+            } else {
+                let wanted = source.location.substring(1)
+                if !moduleNames.contains(wanted) {
+                    buildError(if moduleNames.isEmpty() { "There are no modules: a project lists them with modules(\"core\", ...)" } else { "There's no module '{wanted}'" + hint(wanted, moduleNames, "The modules are") }, d.pos)
+                }
+                Dependency(d.kind, null, null, d.pos, SourceLibrary(false, normalize(absolutePath("{moduleBase}/{wanted}")), ""))
+            }
+        })
         for t in tasks {
             for other in t.dependsOn {
                 if !tasks.any({ o -> o.name == other }) {
@@ -342,8 +401,37 @@ class BuildFileReader(let dir: String) {
                 }
             }
         }
-        return Project(dir, name, properties["version"] ?? "0.1.0", main, repos, dependencies, group, javaVersion, placeholders,
-            expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar), prepares, tasks)
+        return Project(dir, name, properties["version"] ?? r?.project?.version ?? "0.1.0", main, repos, resolved, group, javaVersion, placeholders,
+            expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar), prepares, tasks, modules, r?.dir, r?.name)
+    }
+
+    // modules("core", "app"): the folders of the project's modules, each with a build.zyn
+    fn modulesCall(call: CallNode) {
+        if call.args.isEmpty() || call.named.isNotEmpty() {
+            buildError("modules(...) takes the folders of the project's modules: modules(\"core\", \"app\")", call.pos)
+        }
+        if modules.isNotEmpty() {
+            buildError("There's already a modules(...)", call.pos)
+        }
+        if root != null {
+            buildError("This project is a module, so it can't have modules of its own", call.pos)
+        }
+        for a in call.args {
+            let folder = match value(a) {
+                Text(t) -> t
+                _ -> buildError("modules(...) takes folders, as strings", a.pos())
+            }
+            if folder.isEmpty() || folder.startsWith("/") || folder.contains("..") || folder.contains("\\") || folder.contains(":") {
+                buildError("'{folder}' isn't a folder in the project (like \"core\" or \"plugins/paper\")", a.pos())
+            }
+            if modules.contains(folder) {
+                buildError("The module '{folder}' is listed twice", a.pos())
+            }
+            if !fileExists("{dir}/{folder}/{BUILD_FILE}") {
+                buildError("The module '{folder}' has no {BUILD_FILE}: make one in {folder}/", a.pos())
+            }
+            modules.add(folder)
+        }
     }
 
     // ". Did you mean 'name'?", or else ". The properties are 'name', 'version', ..."
@@ -798,6 +886,10 @@ class BuildFileReader(let dir: String) {
         })
         if name == "project" {
             let folder = texts[0]
+            // project(":core"): a module, found once the modules are known
+            if folder.startsWith(":") {
+                return Source(SourceLibrary(false, folder, ""))
+            }
             return Source(SourceLibrary(false, normalize(if isAbsolute(folder) { folder } else { "{absolutePath(dir)}/{folder}" }), ""))
         }
         let url = texts[0]

@@ -23,6 +23,7 @@ fn localRepository(): String = "{zynHome()}/maven"
 fn scopeOf(kind: String): String = match kind {
     "implementation" -> "compile"
     "compileOnly" -> "provided"
+    "runtimeOnly" -> "runtime"
     _ -> "test"
 }
 
@@ -33,64 +34,113 @@ fn dependencyError(message: String, pos: Pos?): Nothing = stop("Dependency error
 // zyn.lock: the exact Maven artifacts a project uses, so every build uses the same ones. [key] says what it was
 // made from (see inputKey). Each line: id, scope, size, SHA-256, path. Files that prepare blocks download are kept
 // too ([downloads]), as lines "download <SHA-256> <size> <url>", and the commits of git libraries ([gits]), as lines
-// "git <commit> <url> <ref>" ("-" for the default branch). [key] is "none" when there are no Maven dependencies
+// "git <commit> <url> <ref>" ("-" for the default branch). [key] is "none" when there are no Maven dependencies.
+// A project with modules has one zyn.lock for all of them: each module's lines come after a line "module <name>"
 data Lock(key: String, artifacts: List<LockedArtifact>, downloads: List<LockedDownload>, gits: List<LockedGit>)
+
+// Where a project's lock is: the file, and its section ("" for a project's own, or a module's name)
+data LockPlace(file: String, section: String)
+
+fn Project.lockPlace(): LockPlace = LockPlace(lockFile(), moduleName ?? "")
 
 // The commit a git library's URL and ref were found at, as kept in zyn.lock
 data LockedGit(url: String, ref: String, commit: String)
 
-// zyn.lock as it is, or an empty one
-fn currentLock(file: String): Lock = readLock(file) ?? Lock("none", [], [], [])
-
-// Writes zyn.lock, or deletes it when it would have nothing in it
-fn saveLock(lock: Lock, file: String) {
-    if lock.key == "none" && lock.artifacts.isEmpty() && lock.downloads.isEmpty() && lock.gits.isEmpty() {
-        if fileExists(file) {
-            deleteFile(file)
-        }
-        return
-    }
-    writeLock(lock, file)
-}
-
 // A file a prepare block downloaded, as kept in zyn.lock
 data LockedDownload(url: String, size: Int, sha256: String)
 
+// The project's lock as it is, or an empty one
+fn currentLock(place: LockPlace): Lock = readLock(place) ?? Lock("none", [], [], [])
 
-fn writeLock(lock: Lock, file: String) {
+// Writes the project's lock, or takes it out when it would have nothing in it
+fn saveLock(lock: Lock, place: LockPlace) {
+    let empty = lock.key == "none" && lock.artifacts.isEmpty() && lock.downloads.isEmpty() && lock.gits.isEmpty()
+    writeSection(place, if empty { null } else { lockLines(lock) })
+}
+
+fn writeLock(lock: Lock, place: LockPlace) {
+    writeSection(place, lockLines(lock))
+}
+
+fn lockLines(lock: Lock): List<String> {
+    let lines = mutableListOf<String>()
+    lines.add("inputs {lock.key}")
+    for a in lock.artifacts {
+        lines.add("{a.id} {a.scope} {a.size} {a.sha256} {a.path}")
+    }
+    for d in lock.downloads.sortedBy({ d -> d.url }) {
+        lines.add("download {d.sha256} {d.size} {d.url}")
+    }
+    for g in lock.gits.sortedBy({ g -> g.url + " " + g.ref }) {
+        lines.add("git {g.commit} {g.url} {if g.ref.isEmpty() { "-" } else { g.ref }}")
+    }
+    return lines
+}
+
+// The lines of each section of a lock file: "" (the project's own) first, then the modules'
+fn lockSections(file: String): Map<String, List<String>> {
+    let sections = mutableMapOf<String, MutableList<String>>()
+    var section = ""
+    for line in readFile(file).getOrElse("").lines() {
+        if line.isBlank() || line.startsWith("#") {
+            continue
+        }
+        if line.startsWith("module ") {
+            section = line.substring(7).trim()
+            continue
+        }
+        let lines = sections[section] ?? mutableListOf<String>()
+        lines.add(line.trim())
+        sections[section] = lines
+    }
+    return sections
+}
+
+// Replaces a section of the lock file with [lines] (null takes it out). Without sections, the file is deleted
+fn writeSection(place: LockPlace, lines: List<String>?) {
+    let sections = lockSections(place.file).toMutableMap()
+    if lines == null {
+        sections.remove(place.section)
+    } else {
+        sections[place.section] = lines
+    }
+    if sections.isEmpty() {
+        if fileExists(place.file) {
+            deleteFile(place.file)
+        }
+        return
+    }
     let sb = StringBuilder()
     sb.append("# zyn.lock: the exact versions of this project's Maven dependencies and downloads. Made by Zyn: commit it, but don't edit it.\n")
     sb.append("# 'zyn deps' shows them as a tree; 'zyn deps --update' resolves them again.\n")
-    sb.append("inputs {lock.key}\n")
-    for a in lock.artifacts {
-        sb.append("{a.id} {a.scope} {a.size} {a.sha256} {a.path}\n")
+    for line in sections[""] ?? [] {
+        sb.append(line + "\n")
     }
-    for d in lock.downloads.sortedBy({ d -> d.url }) {
-        sb.append("download {d.sha256} {d.size} {d.url}\n")
-    }
-    for g in lock.gits.sortedBy({ g -> g.url + " " + g.ref }) {
-        sb.append("git {g.commit} {g.url} {if g.ref.isEmpty() { "-" } else { g.ref }}\n")
+    for name in sections.keys.sortedBy({ k -> k }) {
+        if name != "" {
+            sb.append("module {name}\n")
+            for line in sections[name] ?? [] {
+                sb.append(line + "\n")
+            }
+        }
     }
     let text = sb.toString()
-    if readFile(file) != Ok(text) {
-        writeFile(file, text)
+    if readFile(place.file) != Ok(text) {
+        writeFile(place.file, text)
     }
 }
 
-fn readLock(file: String): Lock? {
-    let text = match readFile(file) {
-        Ok(t) -> t
-        Err(_) -> return null
+fn readLock(place: LockPlace): Lock? {
+    let lines = lockSections(place.file)[place.section]
+    if lines == null {
+        return null
     }
     var key: String? = null
     let artifacts = mutableListOf<LockedArtifact>()
     let downloads = mutableListOf<LockedDownload>()
     let gits = mutableListOf<LockedGit>()
-    for line in text.lines() {
-        if line.isBlank() || line.startsWith("#") {
-            continue
-        }
-        let parts = line.trim().split(" ")
+    for line in lines {
+        let parts = line.split(" ")
         if parts[0] == "inputs" && parts.size == 2 {
             key = parts[1]
             continue
@@ -134,13 +184,13 @@ fn inputKey(project: Project, java: JavaClasses): String {
 // The project's Maven artifacts: from zyn.lock if it's up to date, or resolved (and locked) now
 fn mavenArtifacts(project: Project, offline: Bool, update: Bool, log: (String) -> Unit): List<LockedArtifact> {
     if project.dependencies.all({ d -> d.coordinates == null }) {
-        let old = currentLock(project.lockFile())
-        saveLock(Lock("none", [], old.downloads, old.gits), project.lockFile())
+        let old = currentLock(project.lockPlace())
+        saveLock(Lock("none", [], old.downloads, old.gits), project.lockPlace())
         return []
     }
     let java = JavaClasses([])
     let key = inputKey(project, java)
-    let lock = if update { null } else { readLock(project.lockFile()) }
+    let lock = if update { null } else { readLock(project.lockPlace()) }
     if lock != null && lock.key == key {
         let missing = lock.artifacts.filter({ a -> !fileExists("{localRepository()}/{a.path}") })
         if missing.isNotEmpty() {
@@ -161,8 +211,8 @@ fn mavenArtifacts(project: Project, offline: Bool, update: Bool, log: (String) -
     }
     log("Resolving the dependencies of {project.name}...")
     let resolution = Maven(project.repositories, offline, update, java, log).resolve(project)
-    let old = currentLock(project.lockFile())
-    writeLock(Lock(key, resolution.artifacts, old.downloads, old.gits), project.lockFile())
+    let old = currentLock(project.lockPlace())
+    writeLock(Lock(key, resolution.artifacts, old.downloads, old.gits), project.lockPlace())
     java.close()
     return resolution.artifacts
 }
@@ -175,8 +225,8 @@ fn resolveAgain(project: Project, offline: Bool, update: Bool, log: (String) -> 
     }
     let java = JavaClasses([])
     let resolution = Maven(project.repositories, offline, update, java, log).resolve(project)
-    let old = currentLock(project.lockFile())
-    writeLock(Lock(inputKey(project, java), resolution.artifacts, old.downloads, old.gits), project.lockFile())
+    let old = currentLock(project.lockPlace())
+    writeLock(Lock(inputKey(project, java), resolution.artifacts, old.downloads, old.gits), project.lockPlace())
     java.close()
     return resolution.roots
 }

@@ -28,7 +28,7 @@ zyn run --native app.zyn    # compile to a native executable first, then run
 
 Options go before the file: everything after the file is the program's.
 
-In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn build` work on the project, from any folder inside it, with its dependencies. There, `zyn run a b` passes `a b` to the program, and `zyn run -- --verbose` passes arguments that look like options.
+In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn build` work on the project, from any folder inside it, with its dependencies. There, `zyn run a b` passes `a b` to the program, and `zyn run -- --verbose` passes arguments that look like options. In a project with [modules](projects.md#modules), `zyn build :app` works on the module `app`, and `zyn -C folder build` runs any command as if it had been started in `folder`.
 
 | Option | For | What it does |
 |---|---|---|
