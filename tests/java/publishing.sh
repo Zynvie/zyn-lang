@@ -10,7 +10,7 @@ case "$here" in
     *) fileUrl="file:///$here" ;;
 esac
 tidy() {
-    grep -v '^Picked up\|^NOTE: Picked up\|^  Downloaded\|^Resolving\|^Downloading' | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" \
+    grep -v '^Picked up\|^NOTE: Picked up\|^  Downloaded\|^Resolving\|^Downloading' | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e "s|file:///DIR|file://DIR|g" \
         -e 's|[0-9]\{14\}|TIME|g' -e 's|[0-9]\{8\}\.[0-9]\{6\}|STAMP|g' -e "s|localhost:[0-9]*|localhost:PORT|g"
 }
 files() { (cd "$1" && find . -type f | sed 's|^\./||' | LC_ALL=C sort); }

@@ -3,7 +3,7 @@
 export ZYN_HOME="$PWD/home"
 export GIT_CEILING_DIRECTORIES="$PWD"
 here=$(pwd -W 2>/dev/null || pwd)
-tidy() { grep -v '^Picked up\|^NOTE: Picked up' | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g"; }
+tidy() { grep -v '^Picked up\|^NOTE: Picked up' | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e "s|file:///DIR|file://DIR|g"; }
 case "$here" in
     /*) url="file://$here/starter" ;;
     *) url="file:///$here/starter" ;;

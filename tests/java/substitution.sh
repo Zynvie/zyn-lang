@@ -4,7 +4,7 @@ export ZYN_HOME="$PWD/home"
 export GIT_CEILING_DIRECTORIES="$PWD"
 REPO="$PWD/repo"
 here=$(pwd -W 2>/dev/null || pwd)
-tidy() { grep -v '^Picked up\|^NOTE: Picked up\|^  Downloaded\|^Resolving' | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e "s|$REPO|REPO|g"; }
+tidy() { grep -v '^Picked up\|^NOTE: Picked up\|^  Downloaded\|^Resolving' | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e "s|file:///DIR|file://DIR|g" -e "s|$REPO|REPO|g"; }
 commit() { git -c user.email=test@example.com -c user.name=Test commit -q "$@"; }
 case "$here" in
     /*) repoUrl="file://$here/repo"; url="file://$here/words" ;;

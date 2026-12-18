@@ -82,15 +82,23 @@ fn compileJava(java: JavaClasses, files: List<JavaFile>, out: String, classpath:
     }
 }
 
-// javac's errors ("Dog.java:12: cannot find symbol"), each with its line of Java
+// javac's errors ("Dog.java:12: cannot find symbol"), each with its line of Java. Paths are shown with '/' (javac
+// writes C:\dir\Dog.java on Windows)
 fn withJavaLines(errors: String): String {
     let result = mutableListOf<String>()
     for line in errors.lines() {
-        result.add(line)
-        let parts = line.split(":")
-        if parts.size >= 3 && parts[0].endsWith(".java") {
-            match parts[1].toInt() {
-                Ok(n) -> match readFile(parts[0]) {
+        let end = line.indexOf(".java:")
+        if end <= 0 {
+            result.add(line)
+            continue
+        }
+        let file = line.substring(0, end + 5)
+        let rest = line.substring(end + 6)
+        result.add(file.replace("\\", "/") + ":" + rest)
+        let colon = rest.indexOf(":")
+        if colon > 0 {
+            match rest.substring(0, colon).toInt() {
+                Ok(n) -> match readFile(file) {
                     Ok(text) -> {
                         let lines = text.lines()
                         if n >= 1 && n <= lines.size {

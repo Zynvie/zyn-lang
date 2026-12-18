@@ -3,7 +3,7 @@
 export ZYN_HOME="$PWD/home"
 export GIT_CEILING_DIRECTORIES="$PWD"
 here=$(pwd -W 2>/dev/null || pwd)
-tidy() { grep -v '^Picked up\|^NOTE: Picked up' | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e 's|git [0-9a-f]\{40\}|git COMMIT|'; }
+tidy() { grep -v '^Picked up\|^NOTE: Picked up' | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e "s|file:///DIR|file://DIR|g" -e 's|git [0-9a-f]\{40\}|git COMMIT|'; }
 commit() { git -c user.email=test@example.com -c user.name=Test commit -q "$@"; }
 case "$here" in
     /*) url="file://$here/words" ;;
