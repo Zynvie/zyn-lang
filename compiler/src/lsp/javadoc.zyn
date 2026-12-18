@@ -1,0 +1,445 @@
+// Javadoc for hovers: the /** */ comment above a Java declaration, as Markdown, and the declaration's parameter names
+
+import std.fs.{readFile}
+
+// A Java declaration's docs. [paramNames]: its parameters' names as the source has them (none for classes and fields)
+data JavaDoc(markdown: String?, paramNames: List<String>)
+
+// The docs of the declaration on [line] (from 1) of the Java file [file]
+fn javaDocAt(file: String, line: Int): JavaDoc? {
+    let text = match readFile(file) {
+        Ok(t) -> t
+        Err(_) -> return null
+    }
+    let lines = text.lines()
+    if line < 1 || line > lines.size {
+        return null
+    }
+    let comment = commentAbove(lines, line - 1)
+    return JavaDoc(if comment != null { javadocMarkdown(comment) } else { null }, paramNamesFrom(lines, line - 1))
+}
+
+// The text of the /** */ comment above line [at] (from 0), past annotations and blank lines; without its /**, */
+// and leading stars
+private fn commentAbove(lines: List<String>, at: Int): String? {
+    var i = at - 1
+    while i >= 0 {
+        let l = lines[i].trim()
+        if l.isEmpty() || l.startsWith("@") || l.startsWith("//") || l == ")" {
+            i -= 1
+            continue
+        }
+        break
+    }
+    if i < 0 || !lines[i].trim().endsWith("*/") {
+        return null
+    }
+    var start = i
+    while start >= 0 && !lines[start].contains("/*") {
+        start -= 1
+    }
+    if start < 0 || !lines[start].contains("/**") {
+        return null
+    }
+    let out = mutableListOf<String>()
+    for k in start..i {
+        var l = trimStart(lines[k])
+        if k == start {
+            l = l.substring(l.indexOf("/**") + 3)
+        }
+        if k == i && l.trim().endsWith("*/") {
+            l = l.trim()
+            l = l.substring(0, l.length - 2)
+        }
+        if l.startsWith("*") {
+            l = l.substring(1)
+            if l.startsWith(" ") {
+                l = l.substring(1)
+            }
+        }
+        out.add(l)
+    }
+    return out.joinToString("\n").trim()
+}
+
+// The parameter names of the method or constructor declared from line [at] (from 0): `(String name, int... counts)`
+// gives name and counts
+private fn paramNamesFrom(lines: List<String>, at: Int): List<String> {
+    // The text from the first ( to its ), over as many lines as it takes
+    let sb = StringBuilder()
+    var depth = 0
+    var started = false
+    var k = at
+    while k < lines.size && k < at + 40 {
+        for c in lines[k].toList() {
+            if !started {
+                if c == '(' {
+                    started = true
+                    depth = 1
+                } else if c == '\{' || c == ';' || c == '=' {
+                    return []
+                }
+                continue
+            }
+            if c == '(' {
+                depth += 1
+            } else if c == ')' {
+                depth -= 1
+                if depth == 0 {
+                    return splitParams(sb.toString())
+                }
+            }
+            sb.append(c)
+        }
+        sb.append(" ")
+        k += 1
+    }
+    return []
+}
+
+private fn splitParams(text: String): List<String> {
+    let parts = mutableListOf<String>()
+    let sb = StringBuilder()
+    var depth = 0
+    for c in text.toList() {
+        if c == '<' || c == '(' {
+            depth += 1
+        } else if c == '>' || c == ')' {
+            depth -= 1
+        }
+        if c == ',' && depth == 0 {
+            parts.add(sb.toString())
+            sb.clear()
+        } else {
+            sb.append(c)
+        }
+    }
+    if sb.toString().trim().isNotEmpty() {
+        parts.add(sb.toString())
+    }
+    // Each one's last word is its name
+    return parts.map({ p ->
+        let words = p.trim().split(" ").filter({ w -> w.isNotEmpty() })
+        if words.isEmpty() { "" } else { words.last().replace("[]", "") }
+    }).filter({ n -> n.isNotEmpty() })
+}
+
+// ---- Javadoc to Markdown ----
+
+// The comment's description (its first few paragraphs, for a hover), then its parameters, result, exceptions,
+// since and deprecation
+private fn javadocMarkdown(comment: String): String {
+    // Split off the block tags: @param, @return, ... (a line starting with @)
+    let description = mutableListOf<String>()
+    let tags = mutableListOf<MutableList<String>>()
+    var inPre = false
+    for line in comment.lines() {
+        if line.contains("<pre") {
+            inPre = true
+        }
+        if line.contains("</pre>") {
+            inPre = false
+        }
+        let t = line.trim()
+        if !inPre && t.startsWith("@") {
+            tags.add(mutableListOf(t))
+        } else if tags.isNotEmpty() {
+            tags.last().add(t)
+        } else {
+            description.add(line)
+        }
+    }
+    let out = StringBuilder()
+    out.append(shorten(inlineMarkdown(description.joinToString("\n"))))
+    let params = mutableListOf<String>()
+    let throws = mutableListOf<String>()
+    var returns: String? = null
+    var since: String? = null
+    var deprecated: String? = null
+    for tag in tags {
+        let whole = tag.joinToString(" ").trim()
+        let name = firstWord(whole)
+        let rest = afterFirstWord(whole)
+        if name == "@param" {
+            let p = firstWord(rest)
+            let what = inlineMarkdown(afterFirstWord(rest))
+            params.add(if p.startsWith("<") { "- `{p.replace("<", "").replace(">", "")}` (type) – {what}" } else { "- `{p}` – {what}" })
+        } else if name == "@return" {
+            returns = inlineMarkdown(rest)
+        } else if name == "@throws" || name == "@exception" {
+            throws.add("- `{simpleClass(firstWord(rest))}` – {inlineMarkdown(afterFirstWord(rest))}")
+        } else if name == "@since" {
+            since = rest
+        } else if name == "@deprecated" {
+            deprecated = inlineMarkdown(rest)
+        }
+    }
+    let d = deprecated
+    if d != null {
+        out.append("\n\n**Deprecated.** {d}")
+    }
+    if params.isNotEmpty() {
+        out.append("\n\n**Parameters:**\n").append(params.joinToString("\n"))
+    }
+    let r = returns
+    if r != null && r.isNotEmpty() {
+        out.append("\n\n**Returns:** {r}")
+    }
+    if throws.isNotEmpty() {
+        out.append("\n\n**Throws:**\n").append(throws.joinToString("\n"))
+    }
+    let s = since
+    if s != null && s.isNotEmpty() {
+        out.append("\n\n**Since:** {s}")
+    }
+    return out.toString().trim()
+}
+
+// At most the first 3 paragraphs, and about 1500 characters
+private fn shorten(text: String): String {
+    // Paragraphs end at blank lines, but not inside code blocks
+    let paragraphs = mutableListOf<String>()
+    var lines = mutableListOf<String>()
+    var inFence = false
+    for line in text.lines() {
+        if line.trim().startsWith("```") {
+            inFence = !inFence
+        }
+        if !inFence && line.trim().isEmpty() {
+            if lines.isNotEmpty() {
+                paragraphs.add(lines.joinToString("\n"))
+                lines = mutableListOf()
+            }
+        } else {
+            lines.add(line)
+        }
+    }
+    if lines.isNotEmpty() {
+        paragraphs.add(lines.joinToString("\n"))
+    }
+    let out = StringBuilder()
+    var count = 0
+    for p in paragraphs {
+        if count == 3 || (count > 0 && out.length + p.length > 1500) {
+            out.append("\n\n…")
+            break
+        }
+        if count > 0 {
+            out.append("\n\n")
+        }
+        out.append(p.trim())
+        count += 1
+    }
+    return out.toString()
+}
+
+// Where [text] first is in [s] at or after [from], or -1
+private fn indexFrom(s: String, text: String, from: Int): Int {
+    let at = s.substring(from).indexOf(text)
+    return if at < 0 { -1 } else { at + from }
+}
+
+private fn trimStart(s: String): String {
+    var i = 0
+    let chars = s.toList()
+    while i < chars.size && (chars[i] == ' ' || chars[i] == '\t') {
+        i += 1
+    }
+    return s.substring(i)
+}
+
+private fn firstWord(s: String): String {
+    let t = s.trim()
+    let space = firstSpace(t)
+    return if space < 0 { t } else { t.substring(0, space) }
+}
+
+private fn afterFirstWord(s: String): String {
+    let t = s.trim()
+    let space = firstSpace(t)
+    return if space < 0 { "" } else { t.substring(space + 1).trim() }
+}
+
+// Where the first space, tab or line break is in [s], or -1
+private fn firstSpace(s: String): Int {
+    let chars = s.toList()
+    for i in 0..<chars.size {
+        if chars[i] == ' ' || chars[i] == '\n' || chars[i] == '\t' {
+            return i
+        }
+    }
+    return -1
+}
+
+// java.io.IOException → IOException
+private fn simpleClass(name: String): String {
+    let parts = name.split(".")
+    return parts.last()
+}
+
+// Javadoc's inline tags and HTML, as Markdown: {@code x} and <code>x</code> → `x`, {@link A#b label} → `label`,
+// <p> → a new paragraph, <pre> → a code block, <li> → a bullet, &lt; → <, ...
+private fn inlineMarkdown(text: String): String {
+    let chars = text.toList()
+    let out = StringBuilder()
+    var i = 0
+    var inPre = false
+    while i < chars.size {
+        let c = chars[i]
+        if c == '\{' && i + 1 < chars.size && chars[i + 1] == '@' {
+            // {@tag body}, with balanced braces inside
+            var depth = 1
+            var j = i + 1
+            while j + 1 < chars.size && depth > 0 {
+                j += 1
+                if chars[j] == '\{' {
+                    depth += 1
+                } else if chars[j] == '\}' {
+                    depth -= 1
+                }
+            }
+            let inner = chars.drop(i + 1).take(j - i - 1).joinToString("")
+            let tag = firstWord(inner)
+            // In a code block, {@code x} is just x
+            out.append(if inPre && (tag == "@code" || tag == "@literal") { afterFirstWord(inner) } else { inlineTag(tag, afterFirstWord(inner)) })
+            i = j + 1
+            continue
+        }
+        if c == '<' {
+            let close = indexFrom(text, ">", i)
+            if close > i {
+                let tag = text.substring(i + 1, close).trim().lowercase()
+                let name = firstWord(tag).replace("/", "")
+                let closing = tag.startsWith("/")
+                if name == "p" {
+                    out.append("\n\n")
+                } else if name == "br" {
+                    out.append("  \n")
+                } else if name == "code" || name == "tt" {
+                    if !inPre {
+                        out.append("`")
+                    }
+                } else if name == "b" || name == "strong" {
+                    out.append("**")
+                } else if name == "i" || name == "em" || name == "var" || name == "cite" {
+                    out.append("*")
+                } else if name == "li" && !closing {
+                    out.append("\n- ")
+                } else if name == "pre" {
+                    inPre = !closing
+                    out.append(if closing { "\n```\n" } else { "\n```java\n" })
+                } else if (name == "ul" || name == "ol" || name == "blockquote" || name == "table" || name == "dl") {
+                    out.append("\n")
+                } else if name == "dt" || name == "tr" {
+                    out.append("\n")
+                } else if name == "dd" || name == "td" || name == "th" {
+                    out.append(" ")
+                }
+                i = close + 1
+                continue
+            }
+        }
+        if c == '&' {
+            let semi = indexFrom(text, ";", i)
+            if semi > i && semi - i <= 8 {
+                let entity = text.substring(i + 1, semi)
+                let replaced = match entity {
+                    "lt" -> "<"
+                    "gt" -> ">"
+                    "amp" -> "&"
+                    "quot" -> "\""
+                    "apos" -> "'"
+                    "#39" -> "'"
+                    "nbsp" -> " "
+                    "#64" -> "@"
+                    _ -> null
+                }
+                if replaced != null {
+                    out.append(replaced)
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        if c == '\n' && !inPre {
+            // Javadoc's lines are one paragraph, unless a blank line ends it
+            if i + 1 < chars.size && chars[i + 1] == '\n' {
+                out.append("\n\n")
+                i += 2
+                continue
+            }
+            out.append(" ")
+            i += 1
+            continue
+        }
+        out.append(c)
+        i += 1
+    }
+    // Tidy the spaces the joining left
+    return out.toString().lines().map({ l -> collapseSpaces(l) }).joinToString("\n").replace("\n\n\n", "\n\n").trim()
+}
+
+private fn inlineTag(tag: String, body: String): String = match tag {
+    "@code" -> "`{body}`"
+    "@literal" -> body
+    "@link" -> "`{linkText(body)}`"
+    "@linkplain" -> linkText(body)
+    "@value" -> if body.isEmpty() { "" } else { "`{linkText(body)}`" }
+    "@systemProperty" -> "`{body}`"
+    "@index" -> firstWord(body)
+    "@summary" -> body
+    _ -> ""
+}
+
+// {@link java.util.List#add(Object) add}: its label if it has one, else List.add
+private fn linkText(body: String): String {
+    let label = afterLinkTarget(body)
+    if label.isNotEmpty() {
+        return label
+    }
+    let target = firstWord(body)
+    let hash = target.indexOf("#")
+    let cls = if hash < 0 { target } else { target.substring(0, hash) }
+    let member = if hash < 0 { "" } else { target.substring(hash + 1) }
+    let shortClass = simpleClass(cls)
+    let shortMember = if member.contains("(") { member.substring(0, member.indexOf("(")) + "()" } else { member }
+    return if shortClass.isEmpty() { shortMember } else if shortMember.isEmpty() { shortClass } else { "{shortClass}.{shortMember}" }
+}
+
+// The label after a link's target, which may have spaces inside its parentheses: List#add(int, Object) label
+private fn afterLinkTarget(body: String): String {
+    var depth = 0
+    let chars = body.toList()
+    for i in 0..<chars.size {
+        let c = chars[i]
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+        } else if c == ' ' && depth == 0 {
+            return body.substring(i + 1).trim()
+        }
+    }
+    return ""
+}
+
+private fn collapseSpaces(line: String): String {
+    let out = StringBuilder()
+    var space = false
+    var leading = true
+    for c in line.toList() {
+        if c == ' ' && !leading {
+            space = true
+            continue
+        }
+        if c != ' ' {
+            leading = false
+        }
+        if space {
+            out.append(' ')
+            space = false
+        }
+        out.append(c)
+    }
+    return out.toString()
+}

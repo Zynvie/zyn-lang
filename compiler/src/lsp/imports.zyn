@@ -3,7 +3,7 @@
 import syntax.token.{Pos}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import syntax.ast.{Stmt, TypeRef, Visibility}
+import syntax.ast.{Stmt, TypeRef, Param, FnNode, Visibility, keyword}
 import report.{catchingErrors}
 
 // What kind of declaration an importable name is
@@ -21,7 +21,35 @@ enum ImportKind {
 // Something a Zyn file declares at its top level, that other files can import. [module] is where to import it
 // from ("util.text" for src/util/text.zyn). [receiver]: for an extension function, its receiver type's name
 // (String for `fn String.shout()`). [enumName]: for an enum variant, the enum to import (which brings its variants)
-data ImportableDecl(name: String, module: String, kind: ImportKind, receiver: String?, enumName: String?, visibility: Visibility = Public)
+// [call]: for a function, what completing its name adds after it (see fnCallSuffix); [signature]: how it's declared
+data ImportableDecl(name: String, module: String, kind: ImportKind, receiver: String?, enumName: String?, visibility: Visibility = Public, call: String? = null, signature: String? = null)
+
+// What completing a function's name adds after it: `($0)`, the cursor between the parentheses, or `()` when it takes
+// nothing. For one whose only parameter is a function, a trailing lambda ` { $0 }`, as Kotlin does
+fn callSuffixOf(paramCounts: List<Int>, onlyLambda: Bool): String {
+    if onlyLambda {
+        return " \{ $0 \}"
+    }
+    return if paramCounts.any({ n -> n > 0 }) { "($0)" } else { "()" }
+}
+
+fn fnCallSuffix(params: List<Param>): String = callSuffixOf([params.size], params.size == 1 && params[0].type is FunctionType)
+
+// `fn name(a: Int): String`, as declared
+fn fnSignature(d: FnNode): String {
+    let params = d.params.map({ p ->
+        let t = p.type
+        p.name + (if t != null { ": " + showRef(t) } else { "" })
+    }).joinToString(", ")
+    let r = d.returnType
+    let tps = if d.typeParams.isEmpty() { "" } else { "<" + d.typeParams.map({ tp -> tp.name }).joinToString(", ") + ">" }
+    return "fn {d.name}{tps}({params})" + if r != null { ": " + showRef(r) } else { "" }
+}
+
+fn showRef(t: TypeRef): String = match t {
+    NamedType(name, args, isNullable, _) -> name + (if args.isEmpty() { "" } else { "<" + args.map({ a -> showRef(a) }).joinToString(", ") + ">" }) + if isNullable { "?" } else { "" }
+    FunctionType(params, returns, _) -> "(" + params.map({ p -> showRef(p) }).joinToString(", ") + ") -> " + showRef(returns)
+}
 
 // The name to put in the import: the enum, for one of its variants
 fn ImportableDecl.importName(): String = enumName ?? name
@@ -55,7 +83,7 @@ fn zynDeclarations(module: String, text: String): List<ImportableDecl> {
                 if receiverName != null {
                     out.add(ImportableDecl(d.name, module, ImportExtension, receiverName, null, d.visibility))
                 } else {
-                    out.add(ImportableDecl(d.name, module, ImportFunction, null, null, d.visibility))
+                    out.add(ImportableDecl(d.name, module, ImportFunction, null, null, d.visibility, fnCallSuffix(d.params), fnSignature(d)))
                 }
             }
             LetStmt(d) -> out.add(ImportableDecl(d.name, module, ImportValue, null, null, d.visibility))

@@ -11,7 +11,7 @@ import std.io.{readInput, readLine}
 import std.math.{maxOf, minOf}
 import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
-import check.modules.{ModuleLoader, javaClassesFor, stdBuiltinNames, isStdFile, stdModuleSource}
+import check.modules.{ModuleLoader, javaClassesFor, stdBuiltinNames, stdModuleNames, isStdFile, stdModuleSource}
 import check.builtins.{STD_MODULES}
 import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, Visibility, keyword, pos, id}
 import check.checker.{Checker, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
@@ -25,7 +25,8 @@ import report.{catchingErrors, StopError}
 import deps.{expandClasspath, projectClasspaths}
 import maven.{localRepository}
 import gen.zig.{zynHome}
-import check.java.{javaImportRank}
+import check.java.{javaImportRank, JavaClass, JType}
+import lsp.javadoc.{JavaDoc, javaDocAt}
 import lsp.analysis.{Analysis, analyzeText, problemOf}
 import lsp.nodes.{Node, SourceIndex}
 import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains}
@@ -34,7 +35,7 @@ import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, i
 import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
 import lsp.intentions.{Intention, intentionsAt, createFromUsage}
 import lsp.refactorings.{refactoringsAt, projectRefactoringsAt}
-import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines}
+import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, callSuffixOf}
 
 // ---- Messages ----
 
@@ -140,24 +141,57 @@ fn plainLinks(text: String): String {
     return out.toString()
 }
 
-fn showRef(t: TypeRef): String = match t {
-    NamedType(name, args, isNullable, _) -> name + (if args.isEmpty() { "" } else { "<" + args.map({ a -> showRef(a) }).joinToString(", ") + ">" }) + if isNullable { "?" } else { "" }
-    FunctionType(params, returns, _) -> "(" + params.map({ p -> showRef(p) }).joinToString(", ") + ") -> " + showRef(returns)
-}
+// What completing a function with these signatures adds after its name (see callSuffixOf)
+fn callSuffix(sigs: List<Sig>): String =
+    callSuffixOf(sigs.map({ s -> s.params.size }), sigs.isNotEmpty() && sigs.all({ s -> s.params.size == 1 && norm(s.params[0].type) is FnType }))
+
+// A completion item's label
+fn itemLabel(item: Json, key: String): String = item.get("label")?.text() ?? key
 
 // "private " or "protected ", for hovers
 fn modifier(v: Visibility): String = if v == Public { "" } else { v.keyword() + " " }
 
-fn signature(name: String, sig: Sig, constructor: Bool = false): String {
-    let params = sig.params.map({ p -> (if p.vararg { "vararg " } else { "" }) + "{p.name}: {show(p.type)}" }).joinToString(", ")
+fn signature(name: String, sig: Sig, constructor: Bool = false, names: List<String>? = null): String {
+    let decl = sig.decl
+    let params = sig.params.mapIndexed({ i, p ->
+        let shown = if names != null && i < names.size { names[i] } else { p.name }
+        let given = if decl != null && i < decl.params.size { decl.params[i].default } else { null }
+        let fallback = if p.hasDefault { " = …" } else { "" }
+        (if p.vararg { "vararg " } else { "" }) + "{shown}: {show(p.type)}" + if given != null { " = " + defaultText(given) } else { fallback }
+    }).joinToString(", ")
     if constructor {
         return "{name}({params})"
     }
     let receiver = sig.receiver
     let r = if receiver != null { show(receiver) + "." } else { "" }
     let tps = if sig.typeParams.isEmpty() { "" } else { "<" + sig.typeParams.map({ tp -> tp.name }).joinToString(", ") + ">" }
-    let decl = sig.decl
     return (if decl != null { modifier(decl.visibility) } else { "" }) + "fn {r}{name}{tps}({params}): {show(sig.ret)}"
+}
+
+// How a parameter's default value is shown: as written when it's short and simple, else "…"
+fn defaultText(e: Expr): String {
+    let text = match e {
+        IntLit(v, _, _) -> v.toString()
+        FloatLit(v, _, _) -> v.toString()
+        BoolLit(v, _, _) -> v.toString()
+        StringLit(v, _, _) -> "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+        CharLit(v, _, _) -> "'{v}'"
+        NullLit(_, _) -> "null"
+        Variable(n, _, _) -> n
+        Get(obj, n, _, _, _) -> match obj {
+            Variable(o, _, _) -> "{o}.{n}"
+            _ -> "…"
+        }
+        Unary(op, operand, _, _) -> match operand {
+            IntLit(_, _, _) -> op.text + defaultText(operand)
+            FloatLit(_, _, _) -> op.text + defaultText(operand)
+            _ -> "…"
+        }
+        ListLit(items, _, _) -> if items.isEmpty() { "[]" } else { "[…]" }
+        MapLit(entries, _, _) -> if entries.isEmpty() { "[:]" } else { "[…]" }
+        _ -> "…"
+    }
+    return if text.length > 40 { "…" } else { text }
 }
 
 // A project (a folder with a build.zyn) of open files: its build file, or the error in it
@@ -899,7 +933,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         _ -> null
     }
 
-    fn hoverText(a: Analysis, node: Node): String? {
+    fn hoverText(a: Analysis, node: Node, names: List<String>? = null): String? {
         let c = a.checker
         if c == null {
             return null
@@ -924,7 +958,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
                 _ -> sig.name
             }
-            return signature(name, sig, sig.kind == KindConstructor)
+            return signature(name, sig, sig.kind == KindConstructor, names)
         }
         return match node {
             ExprNode(e) -> match e {
@@ -966,16 +1000,103 @@ class LanguageServer(let output: (Json) -> Unit) {
             return JsonNull
         }
         let node = nodeAt(a, where(params))
-        if node == null {
+        // A Java class's name in a jimport isn't a node
+        let java = javaHover(a, node, where(params))
+        let text = java?.code ?? if node != null { hoverText(a, node, java?.names) } else { null }
+        if text == null || node == null && java == null {
             return JsonNull
         }
-        let text = hoverText(a, node)
-        if text == null {
-            return JsonNull
+        let origin = if java != null { java.origin } else if node != null { hoverOrigin(a, node) } else { null }
+        let docs = if java != null { java.docs } else if node != null { hoverDocs(a, node) } else { null }
+        var value = "```zyn\n{text}\n```"
+        if origin != null {
+            value += "\n\n{origin}"
         }
-        let docs = hoverDocs(a, node)
-        let value = "```zyn\n{text}\n```" + if docs != null { "\n\n{docs}" } else { "" }
+        if docs != null {
+            value += "\n\n---\n\n{docs}"
+        }
         return jobj(["contents": jobj(["kind": jstr("markdown"), "value": jstr(value)])])
+    }
+
+    // Where the thing at [node] comes from, when that's not this file: "In `app.util`", "In `std.fs`", "Built in"
+    fn hoverOrigin(a: Analysis, node: Node): String? {
+        let c = a.checker
+        if c == null {
+            return null
+        }
+        let call = callOf(a, node)
+        let sig = if call != null { c.callSigs[call.id] } else { null }
+        let declared = match node {
+            StmtNode(s) -> s.pos()
+            VariantNode(v) -> v.pos
+            _ -> c.definitions[node.pos()]
+        }
+        // Declared in this file: nothing to say
+        if declared != null && (declared.file == a.file || declared.file.isEmpty()) {
+            return null
+        }
+        if declared != null && declared.file != PRELUDE_FILE {
+            let module = moduleOfFile(declared.file)
+            return if module.isEmpty() { null } else { "*In* `{module}`" }
+        }
+        // Not declared in any file of the program: built in, or in the prelude
+        if sig != null {
+            let module = if sig.receiver == null { builtinModule(sig.name) } else { null }
+            return if module != null { "*In* `{module}`" } else { "*Built in*" }
+        }
+        return null
+    }
+
+    // A Java class, method, constructor or field: how it looks in Zyn (null: as for Zyn things), where it's from, its
+    // Javadoc, and its parameters' real names
+    fn javaHover(a: Analysis, node: Node?, p: Pos): JavaHover? {
+        let c = a.checker
+        if c == null {
+            return null
+        }
+        let wanted = javaTargetAt(a, node, p)
+        if wanted == null {
+            return null
+        }
+        let doc = javaDocOf(a, wanted)
+        let docs = doc?.markdown
+        let names = doc?.paramNames ?? []
+        let simple = simpleClass(wanted.className)
+        if wanted.kind == "class" {
+            let k = a.loader.java.find(wanted.className)
+            let dot = wanted.className.length - simple.length - 1
+            let pkg = if dot > 0 { wanted.className.substring(0, dot) } else { "" }
+            let code = if k != null { javaClassHeader(k) } else { "class {simple}" }
+            return JavaHover(code, if pkg.isEmpty() { "*Java*" } else { "*Java* · `{pkg}`" }, docs, [])
+        }
+        let call = if node != null { callOf(a, node) } else { null }
+        let javaCall = if call != null { c.javaCalls[call.id] } else { null }
+        let isStatic = match javaCall?.target {
+            JavaMethodTarget(m) -> m.isStatic
+            _ -> {
+                let e = match node {
+                    ExprNode(e) -> e
+                    _ -> null
+                }
+                if e != null { c.javaFields[e.id()]?.isStatic == true } else { false }
+            }
+        }
+        let what = match wanted.kind {
+            "constructor" -> "constructor of"
+            "field" -> if isStatic { "static field of" } else { "field of" }
+            _ -> if isStatic { "static method of" } else { "method of" }
+        }
+        let getter = if node != null && call == null && wanted.kind == "method" { " (from `{wanted.member}()`)" } else { "" }
+        return JavaHover(null, "*Java* · {what} `{wanted.className}`" + getter, docs, names)
+    }
+
+    // The Javadoc of a Java thing, from the JDK's or a library's sources if they're here (stubs have none)
+    fn javaDocOf(a: Analysis, wanted: JavaTargetRef): JavaDoc? {
+        let found = a.loader.java.source(wanted.className, wanted.kind, wanted.member, wanted.descriptor, "{zynHome()}/java-sources")
+        if found == null || found.stub {
+            return null
+        }
+        return javaDocAt(found.file, found.line)
     }
 
     // What a name is for: the `//` comment lines right above its declaration (in Zyn files and the prelude), or a
@@ -2322,7 +2443,9 @@ class LanguageServer(let output: (Json) -> Unit) {
         for m in STD_MODULES {
             let module = "std." + m.name
             for name in stdBuiltinNames(module) {
-                std.add(ImportableDecl(name, module, ImportFunction, null, null))
+                let sigs = a.checker?.stdBuiltinSigs(module, name) ?? []
+                std.add(ImportableDecl(name, module, ImportFunction, null, null, Public, if sigs.isEmpty() { null } else { callSuffix(sigs) },
+                    if sigs.isEmpty() { null } else { signature(name, sigs[0]) + overloads(sigs.size) }))
             }
             std.addAll(zynDeclarations(module, m.source).filter({ d -> d.visibility == Public }))
         }
@@ -2373,14 +2496,14 @@ class LanguageServer(let output: (Json) -> Unit) {
     }
 
     // A completion item that also adds an import: shown with where it comes from
-    fn importItem(items: MutableMap<String, Json>, name: String, kind: Int, from: String, change: TextChange, rank: String, key: String) {
+    fn importItem(items: MutableMap<String, Json>, name: String, kind: Int, from: String, change: TextChange, rank: String, key: String, signature: String? = null) {
         if items.containsKey(key) {
             return
         }
         items[key] = jobj([
             "label": jstr(name),
             "kind": jint(kind),
-            "detail": jstr("import from {from}"),
+            "detail": jstr(if signature != null { "{signature}  (import from {from})" } else { "import from {from}" }),
             "labelDetails": jobj(["description": jstr(from)]),
             "sortText": jstr("~{rank}{name}"),
             "filterText": jstr(name),
@@ -2895,14 +3018,14 @@ class LanguageServer(let output: (Json) -> Unit) {
         // For each item (by label): the type of value it gives, whether it's called with arguments (if it's a function)
         // and where its docs are
         let itemTypes = mutableMapOf<String, Type>()
-        let callables = mutableMapOf<String, Bool>()
+        let callables = mutableMapOf<String, String>()
         let itemData = mutableMapOf<String, Json>()
-        let note = { label: String, type: Type?, params: Bool?, extra: Json? ->
+        let note = { label: String, type: Type?, call: String?, extra: Json? ->
             if type != null && !itemTypes.containsKey(label) {
                 itemTypes[label] = type
             }
-            if params != null && !callables.containsKey(label) {
-                callables[label] = params
+            if call != null && !callables.containsKey(label) {
+                callables[label] = call
             }
             if extra != null && !itemData.containsKey(label) {
                 itemData[label] = extra
@@ -2911,7 +3034,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         let noteMember = { owner: Type?, mem: MemberInfo ->
             let memType = mem.type
             let sig = mem.sigs.firstOrNull()
-            note(mem.name, memType ?? sig?.ret, if memType == null && sig != null { mem.sigs.any({ s -> s.params.isNotEmpty() }) } else { null },
+            note(mem.name, memType ?? sig?.ret, if memType == null && sig != null { callSuffix(mem.sigs) } else { null },
                 if owner != null { memberData(uri, owner, mem) } else { null })
         }
         // Values of the type wanted at the cursor come first. Functions get their parentheses, unless they're there
@@ -2933,9 +3056,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                 if extra != null {
                     v = withField(v, "data", extra)
                 }
-                let hasParams = callables[key]
-                if hasParams != null && !callFollows && !wantsFunction && v.get("insertText") == null && v.get("textEdit") == null {
-                    v = withField(withField(v, "insertText", jstr(if hasParams { "{key}($0)" } else { "{key}()" })), "insertTextFormat", jint(2))
+                let call = callables[key]
+                if call != null && !callFollows && !wantsFunction && v.get("insertText") == null && v.get("textEdit") == null {
+                    v = withField(withField(v, "insertText", jstr(itemLabel(v, key) + call)), "insertTextFormat", jint(2))
                 }
                 let t = itemTypes[key]
                 if expected != null && t != null && v.get("sortText") == null && fitsExpected(t, expected) {
@@ -3058,10 +3181,10 @@ class LanguageServer(let output: (Json) -> Unit) {
                     VarSym(v) -> note(name, v.type, null, declared)
                     FnSym(f) -> {
                         let sig = c.fnSigs[f.decl.id]
-                        note(name, sig?.ret, if sig != null { sig.params.isNotEmpty() } else { null }, declared)
+                        note(name, sig?.ret, if sig != null { callSuffix([sig]) } else { null }, declared)
                     }
-                    BuiltinSym(sigs) -> note(name, if sigs.any({ s -> s.receiver == null }) { sigs.firstOrNull()?.ret } else { null }, sigs.any({ s -> s.params.isNotEmpty() }), if STDLIB_DOCS.containsKey(name) { jobj(["doc": jstr(name)]) } else { null })
-                    ConstructorSym(sig, _, _, _) -> note(name, sig.ret, sig.params.isNotEmpty(), declared)
+                    BuiltinSym(sigs) -> note(name, if sigs.any({ s -> s.receiver == null }) { sigs.firstOrNull()?.ret } else { null }, callSuffix(sigs), if STDLIB_DOCS.containsKey(name) { jobj(["doc": jstr(name)]) } else { null })
+                    ConstructorSym(sig, _, _, _) -> note(name, sig.ret, if sig.params.isEmpty() { "()" } else { "($0)" }, declared)
                     UnitVariantSym(v) -> note(name, v.owner.type(), null, declared)
                     _ -> note(name, null, null, declared)
                 }
@@ -3147,7 +3270,11 @@ class LanguageServer(let output: (Json) -> Unit) {
                 ImportEnum -> 13
                 _ -> 20
             }
-            importItem(items, d.name, kind, d.module, addImport(source, d.module, d.importName(), false), "1", "{d.module}.{d.name}")
+            importItem(items, d.name, kind, d.module, addImport(source, d.module, d.importName(), false), "1", "{d.module}.{d.name}", d.signature)
+            let call = d.call
+            if call != null {
+                callables["{d.module}.{d.name}"] = call
+            }
         }
         // Java classes whose name starts with what's typed, with their jimport
         var incomplete = false
@@ -3563,6 +3690,43 @@ fn classSortKey(full: String): String {
 // The name an "unknown name" diagnostic is about, and for a missing extension function, the type it's on
 // A Java class ([kind] "class") or member, as the Java helper's `source` request names it
 data JavaTargetRef(className: String, kind: String, member: String, descriptor: String)
+
+// A Java thing's hover: [code] (null: shown as for Zyn things), where it's from, its Javadoc, its parameters' names
+data JavaHover(code: String?, origin: String, docs: String?, names: List<String>)
+
+// A Java class as Zyn shows it: `abstract class AbstractList<E> : AbstractCollection<E>, List<E>`
+fn javaClassHeader(k: JavaClass): String {
+    let kind = if k.isAnnotation { "annotation class" } else if k.isInterface { "interface" } else if k.isEnum { "enum" } else { "class" }
+    let mods = (if k.isAbstract && !k.isInterface { "abstract " } else { "" }) + (if k.isFinal && !k.isEnum { "final " } else { "" })
+    let tps = if k.typeParams.isEmpty() { "" } else { "<" + k.typeParams.joinToString(", ") + ">" }
+    let supers = k.supers.filter({ t -> match t {
+        JClass(n, _, _) -> n != "java.lang.Object" && n != "java.lang.Enum" && n != "java.lang.Record" && n != "java.lang.annotation.Annotation"
+        _ -> true
+    } })
+    let after = if supers.isEmpty() { "" } else { " : " + supers.map({ t -> showJType(t) }).joinToString(", ") }
+    return "{mods}{kind} {simpleClass(k.name)}{tps}{after}"
+}
+
+fn showJType(t: JType): String = match t {
+    JClass(n, _, args) -> simpleClass(n) + if args.isEmpty() { "" } else { "<" + args.map({ x -> showJType(x) }).joinToString(", ") + ">" }
+    JVar(n) -> n
+    JArray(item) -> "Array<{showJType(item)}>"
+}
+
+// The last part of a dotted name: java.util.Map.Entry → Entry
+fn simpleClass(name: String): String {
+    let parts = name.split(".")
+    return parts[parts.size - 1]
+}
+
+// The module a file is: app/util.zyn → app.util, std/fs.zyn → std.fs
+fn moduleOfFile(file: String): String {
+    let f = if file.endsWith(".zyn") { file.substring(0, file.length - 4) } else { file }
+    return f.replace("\\", "/").split("/").filter({ x -> x.isNotEmpty() && x != "." }).joinToString(".")
+}
+
+// The std module a built-in function is in (null: in the core)
+fn builtinModule(name: String): String? = stdModuleNames().find({ m -> stdBuiltinNames(m).contains(name) })
 
 data UnknownName(name: String, receiver: String?)
 
