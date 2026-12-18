@@ -12,6 +12,9 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 | `zyn build app.zyn` | Compiles the program to `app.jar` |
 | `zyn build --native app.zyn` | Compiles the program to an executable that needs no Java |
 | `zyn init [name]` | Makes a [project](projects.md): a `build.zyn` and `src/main.zyn` |
+| `zyn init --from <template> [name]` | Makes a project from a [template](projects.md#starting-from-a-template): a folder or a git repository's URL |
+| `zyn check [app.zyn]` | Checks a program for errors and warnings without running it; in a project without a file, all its files |
+| `zyn doc` | In a project: writes its [API pages](projects.md#api-pages) to `build/doc` |
 | `zyn deps` | In a project: resolves its dependencies and shows them as a tree |
 | `zyn publish [--local]` | In a project: uploads its library to the repositories of its [publishing block](projects.md#publishing-a-library) |
 | `zyn fmt [files...]` | Formats `.zyn` files in Zyn's style (see [Formatting](#formatting)) |
@@ -34,6 +37,7 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | Option | For | What it does |
 |---|---|---|
 | `--jvm` | `run`, `test` | Compile to JVM bytecode and run that, instead of interpreting |
+| `--strict` | `run`, `test`, `build`, `check` | Warnings are errors: stop with exit code 65 if there are any (see [strict mode](projects.md#strict-mode)) |
 | `--only "name"` | `test` | Run only the test with this name (in a project without a file: wherever it is) |
 | `--native` | `run`, `test`, `build` | Compile to a native executable (Zig is downloaded if needed, see [Native programs](native.md)) |
 | `--classpath <jars>` | `run`, `test`, `build` | Java libraries to use, separated by `:` (`;` on Windows). `libs/*` means every jar in `libs`, `libs/**` also those in its subfolders |
@@ -44,6 +48,9 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | `--update` | `deps` | Check the repositories for newer snapshots |
 | `--outdated` | `deps` | Show the libraries that have newer versions |
 | `--why <library>` | `deps` | Show how a library comes into the project, and which version is used |
+| `--ref <ref>` | `init --from` | The tag, branch or commit of a git template |
+| `-Pkey=value` | `init --from` | A template's placeholder, instead of being asked for it |
+| `-o <folder>` | `doc` | Where to write the API pages (by default `build/doc`) |
 
 Programs that use [Java classes](java-interop.md) always run through the JVM compiler, also with a plain `zyn run`.
 
@@ -97,7 +104,7 @@ something to read.
 | 0 | Everything went well |
 | 1 | `zyn test`: some tests failed |
 | 64 | The command was used wrongly |
-| 65 | The program (or `build.zyn`) has errors, found before it ran |
+| 65 | The program (or `build.zyn`) has errors, found before it ran (or warnings, in [strict mode](projects.md#strict-mode)) |
 | 69 | A project's dependencies couldn't be downloaded |
 | 70 | The program stopped with an error while running (`panic`, a failed `assert`, an index out of bounds, ...) |
 | 71 | A bug in Zyn itself |

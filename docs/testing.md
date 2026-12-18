@@ -41,7 +41,7 @@ Editors run them from the code too: "â–¶ Run test" above each test in VS Code, â
 
 ## When a test fails
 
-Each test runs on its own: a failing (or crashing) test is reported, and the others still run. `zyn test` ends with exit code 1 if any test failed, so it works in scripts and CI.
+Each test runs on its own: a failing (or crashing) test is reported, and the others still run. `zyn test` ends with exit code 1 if any test failed, so it works in scripts and CI. In a project, it also writes [JUnit reports](projects.md#test-reports) that CI services show.
 
 ```zyn test
 fn average(numbers: List<Int>): Int = numbers.sum() / numbers.size

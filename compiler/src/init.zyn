@@ -2,12 +2,46 @@
 // test, and build/ in .gitignore
 
 import paths.{currentFolder, absolutePath, nameOf}
-import project.{BUILD_FILE}
+import project.{BUILD_FILE, BuildFileReader, Template, callOf, variableName, isPropertyKey, commandLineProperties}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import syntax.ast.{Stmt}
+import report.{catchingErrors, formatted, sources}
+import tasks.{deleteAll}
+import gen.zig.{zynHome, hashName}
+import check.modules.{javaClassesFor}
+import check.java.{JavaClasses}
 
-fn initProject(args: List<String>) {
-    if args.size > 1 || args.any({ a -> a.startsWith("-") }) {
-        eprintln("Usage: zyn init [name]   (makes the project in a new folder <name>, or in this folder)")
+let INIT_USAGE = "Usage: zyn init [name]   (makes the project in a new folder <name>, or in this folder)\n" +
+    "       zyn init --from TEMPLATE [--ref REF] [name] [-Pkey=value...]   (from a template: a git URL or a folder)"
+
+fn initProject(given: List<String>) {
+    // zyn init --from TEMPLATE [--ref REF] [name] [-Pkey=value]
+    var from: String? = null
+    var ref: String? = null
+    let args = mutableListOf<String>()
+    var i = 0
+    while i < given.size {
+        let a = given[i]
+        if (a == "--from" || a == "--ref") && i + 1 < given.size {
+            if a == "--from" { from = given[i + 1] } else { ref = given[i + 1] }
+            i += 2
+        } else if a.startsWith("-P") && a.indexOf("=") > 2 && isPropertyKey(a.substring(2, a.indexOf("="))) {
+            commandLineProperties[a.substring(2, a.indexOf("="))] = a.substring(a.indexOf("=") + 1)
+            i += 1
+        } else {
+            args.add(a)
+            i += 1
+        }
+    }
+    let source = from
+    if args.size > 1 || args.any({ a -> a.startsWith("-") }) || (ref != null && source == null) || (source == null && commandLineProperties.isNotEmpty()) {
+        eprintln(INIT_USAGE)
         exit(64)
+    }
+    if source != null {
+        fromTemplate(source, ref, args)
+        return
     }
     let dir = absolutePath(if args.isEmpty() { currentFolder() } else { args[0] })
     let name = projectName(nameOf(dir))
@@ -67,4 +101,276 @@ fn write(path: String, text: String) {
             exit(74)
         }
     }
+}
+
+// zyn init --from TEMPLATE: a copy of the template's files (a git repository's, at [ref], or a folder's), with its
+// $\{key\}s filled in: $\{name\} is the project's name, and the template block of its build.zyn lists the others
+// (asked for, unless given with -Pkey=value). The block isn't in the copy: the new project isn't a template
+fn fromTemplate(source: String, ref: String?, args: List<String>) {
+    let dir = absolutePath(if args.isEmpty() { currentFolder() } else { args[0] })
+    let name = projectName(nameOf(dir))
+    if fileExists("{dir}/{BUILD_FILE}") {
+        eprintln("Error: there's already a project here: {dir}/{BUILD_FILE}")
+        exit(73)
+    }
+    let local = isDirectory(source)
+    // Something that isn't a folder and doesn't look like a git repository's address (https://..., git@host:...,
+    // file://..., or a .git folder)
+    if !local && !source.contains("://") && !source.contains("@") && !source.endsWith(".git") {
+        eprintln("Error: there's no folder {source}: a template is a folder, or a git repository's URL")
+        exit(66)
+    }
+    let folder = if local { absolutePath(source) } else { cloneTemplate(source, ref) }
+    if local && ref != null {
+        eprintln("Error: --ref is for a template in a git repository, and {source} is a folder")
+        exit(64)
+    }
+    let buildText = readFile("{folder}/{BUILD_FILE}").getOrElse("")
+    if buildText.isEmpty() {
+        eprintln("Error: {source} isn't a template: it has no {BUILD_FILE}")
+        exit(65)
+    }
+    let found = findTemplateBlock(buildText, source)
+    let template = found.template
+    // What each $\{key\} becomes
+    let values = mutableMapOf<String, String>()
+    values["name"] = name
+    let keys = template.placeholders.map({ p -> p.key })
+    for key in commandLineProperties.keys {
+        if !keys.contains(key) {
+            eprintln("Error: the template has no placeholder '{key}'" + if keys.isEmpty() { "" } else { ". Its placeholders: {keys.joinToString(", ")}" })
+            exit(64)
+        }
+    }
+    if template.description.isNotEmpty() {
+        // With what's known so far filled in: the values given and the defaults
+        let known = mutableMapOf<String, String>()
+        known["name"] = name
+        for p in template.placeholders {
+            let value = commandLineProperties[p.key] ?? p.default
+            if value != null {
+                known[p.key] = value
+            }
+        }
+        println(filled(template.description, known))
+    }
+    for p in template.placeholders {
+        let given = commandLineProperties[p.key]
+        if given != null {
+            values[p.key] = given
+            continue
+        }
+        let fallback = p.default
+        print(p.key + (if fallback != null { " [{fallback}]" } else { "" }) + ": ")
+        let answer = readLine()?.trim() ?? ""
+        if answer.isEmpty() && fallback == null {
+            eprintln("\nError: the template needs a value for {p.key}: give it with -P{p.key}=...")
+            exit(64)
+        }
+        values[p.key] = if answer.isEmpty() { fallback ?? "" } else { answer }
+    }
+    // build.zyn without its template block
+    let lines = buildText.lines()
+    // (with the comment right above it, which is about the template)
+    var first = found.firstLine - 1
+    while first > 0 && lines[first - 1].trim().startsWith("//") {
+        first -= 1
+    }
+    let kept = lines.take(first) + lines.drop(found.lastLine).dropWhileBlank()
+    let newBuild = kept.joinToString("\n").trim() + "\n"
+    let copier = Copier()
+    let copied = copyTemplate(folder, dir, "", values, newBuild, { from, to -> copier.copy(from, to) })
+    copier.close()
+    println("Made the project '{name}' in {dir} from {source} ({copied} files)")
+    let where = if args.isEmpty() { "" } else { "cd {args[0]}\n  " }
+    println("\nNext:\n  {where}zyn run")
+}
+
+// Copies files that aren't text, with the Java helper (started the first time it's needed)
+class Copier() {
+    var java: JavaClasses? = null
+
+    fn copy(from: String, to: String): Result<Bool, String> {
+        let j = java ?? javaClassesFor([])
+        java = j
+        return j.copy(from, to)
+    }
+
+    fn close() {
+        java?.close()
+    }
+}
+
+// The template block of a template's build.zyn ([text]), and its first and last lines
+data TemplateBlock(template: Template, firstLine: Int, lastLine: Int)
+
+fn findTemplateBlock(original: String, source: String): TemplateBlock {
+    // A placeholder in a string of build.zyn (name = "$\{name\}") is text to fill in, not a value to put in it
+    let text = escapedPlaceholders(original)
+    sources[BUILD_FILE] = text
+    let parsed = catchingErrors({ Parser(Lexer(text, BUILD_FILE).tokenize()).parseProgram() })
+    let program = match parsed {
+        Ok(p) -> p
+        Err(error) -> {
+            eprintln(error.formatted())
+            exit(65)
+        }
+    }
+    for stmt in program {
+        let call = match stmt {
+            ExprStmt(expr, _, _) -> callOf(expr)
+            _ -> null
+        }
+        if call == null || variableName(call.callee) != "template" {
+            continue
+        }
+        let template = match catchingErrors({ BuildFileReader(".", null).readTemplate(call) }) {
+            Ok(t) -> t
+            Err(error) -> {
+                eprintln(error.formatted())
+                exit(65)
+            }
+        }
+        let first = call.pos.line
+        return TemplateBlock(template, first, closingLine(text.lines(), first))
+    }
+    eprintln("Error: {source} isn't a template: its {BUILD_FILE} has no template block. A template says it's one, like this:\n\n" +
+        "template \{\n    description = \"A web server\"\n    placeholder(\"package\", \"dev.example\")\n\}")
+    exit(65)
+}
+
+// The line (from 1) of the } that closes the block opened on line [first]: braces in strings don't count
+fn closingLine(lines: List<String>, first: Int): Int {
+    var depth = 0
+    var opened = false
+    for n in (first - 1)..<lines.size {
+        var inString = false
+        var previous = ' '
+        for c in lines[n] {
+            if c == '"' && previous != '\\' {
+                inString = !inString
+            } else if !inString && c == '{' {
+                depth += 1
+                opened = true
+            } else if !inString && c == '}' {
+                depth -= 1
+                if opened && depth == 0 {
+                    return n + 1
+                }
+            }
+            previous = c
+        }
+    }
+    return lines.size
+}
+
+fn List<String>.dropWhileBlank(): List<String> {
+    var i = 0
+    while i < this.size && this[i].isBlank() {
+        i += 1
+    }
+    return this.drop(i)
+}
+
+// Clones the git repository [url] (at [ref], or its default branch) for a template: its folder
+fn cloneTemplate(url: String, ref: String?): String {
+    let folder = "{zynHome()}/templates/{hashName(url + "#" + (ref ?? ""))}"
+    deleteAll(folder)
+    makeDirectory("{zynHome()}/templates")
+    let command = ["git", "clone", "--quiet", "--depth", "1"] + (if ref != null { ["--branch", ref] } else { [] }) + [url, folder]
+    match runCommand(command) {
+        Ok(r) -> if r.exitCode != 0 {
+            eprintln("Error: couldn't clone {url}" + (if ref != null { " at {ref}" } else { "" }) + ":\n" + r.errorOutput.trim())
+            exit(69)
+        }
+        Err(message) -> {
+            eprintln("Error: couldn't run git (it's needed for a template in a git repository): {message}")
+            exit(69)
+        }
+    }
+    return folder
+}
+
+// Copies the template's files in [from] (the folder [relative] in it) to [to], with the $\{key\}s of [values] filled
+// in, in text files and in names. Its build.zyn is [build]. .git and build/ aren't copied. [copyAsIs] copies a file
+// that isn't text. The number of files copied
+fn copyTemplate(from: String, to: String, relative: String, values: Map<String, String>, build: String, copyAsIs: (String, String) -> Result<Bool, String>): Int {
+    let source = if relative.isEmpty() { from } else { "{from}/{relative}" }
+    var count = 0
+    for name in listFiles(source).getOrElse([]).sortedBy({ n -> n }) {
+        if relative.isEmpty() && (name == ".git" || name == "build") {
+            continue
+        }
+        let path = "{source}/{name}"
+        let inside = if relative.isEmpty() { name } else { "{relative}/{name}" }
+        let target = "{to}/{filled(inside, values)}"
+        if isDirectory(path) {
+            makeDirectory(target)
+            count += copyTemplate(from, to, inside, values, build, copyAsIs)
+            continue
+        }
+        if fileExists(target) && !(relative.isEmpty() && name == ".gitignore") {
+            eprintln("Error: {target} is already there")
+            exit(73)
+        }
+        makeDirectory(parentFolder(target))
+        let text = if inside == BUILD_FILE { Ok(build) } else { readFile(path) }
+        let isText = match text {
+            Ok(t) -> !t.toList().any({ c -> c.code == 0 })
+            Err(_) -> false
+        }
+        if isText {
+            write(target, filled(text.getOrElse(""), values))
+        } else {
+            match copyAsIs(path, target) {
+                Ok(_) -> {}
+                Err(message) -> {
+                    eprintln("Error: can't copy {path}: {message}")
+                    exit(74)
+                }
+            }
+        }
+        count += 1
+    }
+    return count
+}
+
+// [text] with a backslash before the braces of each placeholder, so Zyn reads it as text (the lines stay where they are)
+fn escapedPlaceholders(text: String): String {
+    let out = StringBuilder()
+    let chars = text.toList()
+    var i = 0
+    while i < chars.size {
+        if chars[i] == '$' && i + 1 < chars.size && chars[i + 1] == '{' {
+            var j = i + 2
+            while j < chars.size && (chars[j].isLetter() || chars[j].isDigit() || chars[j] == '_' || chars[j] == '.') {
+                j += 1
+            }
+            if j < chars.size && chars[j] == '}' && j > i + 2 {
+                out.append("$\\\{" + text.substring(i + 2, j) + "\\\}")
+                i = j + 1
+                continue
+            }
+        }
+        out.append(chars[i])
+        i += 1
+    }
+    return out.toString()
+}
+
+// [text] with each $\{key\} of [values] filled in (others stay as they are)
+fn filled(text: String, values: Map<String, String>): String {
+    var out = text
+    for key in values.keys {
+        out = out.replace("$\{" + key + "\}", values[key] ?? "")
+    }
+    return out
+}
+
+fn parentFolder(path: String): String {
+    var i = path.length - 1
+    while i > 0 && path[i] != '/' {
+        i -= 1
+    }
+    return path.substring(0, i)
 }

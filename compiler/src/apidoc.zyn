@@ -1,0 +1,459 @@
+// zyn doc: the project's API as web pages (build/doc), in the docs site's look: a page for each file of src/ with
+// its functions, types and lets, their signatures as written, and the // comments right above them. A comment at
+// the top of a file (followed by a blank line) describes the file. Pages have the site's search
+
+import project.{Project, sourceDir, sourceFiles}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import syntax.ast.{Stmt, FnNode, ClassNode, pos}
+import report.{catchingErrors, formatted, sources}
+import docsite.highlight.{escapeHtml, highlightZyn}
+import docsite.siteassets.{SITE_STYLE, SITE_SCRIPT, SITE_LOGO}
+import json.{Json, write}
+import paths.{relativeTo}
+
+// A documented declaration: its anchor, name, kind (fn, data, enum, class, interface, let, variant, property),
+// signature, comment, and members (an enum's variants, a class's properties and methods)
+data DocItem(id: String, name: String, kind: String, signature: String, doc: String, members: List<DocItem>)
+
+// The page of a file: its import name (util.names), file (util/names.zyn), description and declarations
+data DocPage(module: String, file: String, intro: String, items: List<DocItem>)
+
+// Writes the pages of [project]'s files into [out]: the pages, or the problem (a syntax error) that stopped it
+fn writeApiDocs(project: Project, out: String): Result<List<DocPage>, String> {
+    let pages = mutableListOf<DocPage>()
+    let root = project.sourceDir()
+    for file in project.sourceFiles() {
+        let relative = relativeTo(file, root) ?? file
+        let text = readFile(file).getOrElse("")
+        sources[relative] = text
+        let parsed = catchingErrors({ Parser(Lexer(text, relative).tokenize()).parseProgram() })
+        let program = match parsed {
+            Ok(p) -> p
+            Err(error) -> return Err(error.formatted())
+        }
+        let items = declarations(program, text)
+        if items.isEmpty() {
+            continue
+        }
+        pages.add(DocPage(relative.substring(0, relative.length - 4).replace("/", "."), relative, fileIntro(text), items))
+    }
+    makeDirectory("{out}/assets")
+    writeFile("{out}/assets/style.css", SITE_STYLE + "\n" + EXTRA_STYLE)
+    writeFile("{out}/assets/site.js", SITE_SCRIPT)
+    writeFile("{out}/assets/logo.svg", SITE_LOGO)
+    writeFile("{out}/assets/search-index.js", "window.ZYN_SEARCH = " + searchIndex(project, pages) + ";\n")
+    writeFile("{out}/index.html", page(project, pages, null))
+    for p in pages {
+        writeFile("{out}/{p.module}.html", page(project, pages, p))
+    }
+    return Ok(pages)
+}
+
+// The documented declarations of a file (tests and imports aren't)
+fn declarations(program: List<Stmt>, text: String): List<DocItem> {
+    let lines = text.lines()
+    let items = mutableListOf<DocItem>()
+    for stmt in program {
+        match stmt {
+            FnDecl(f) -> items.add(fnItem(f, lines, "fn-"))
+            DataDecl(d) -> items.add(DocItem("data-{d.name}", d.name, "data", header(lines, d.pos.line, d.pos.col, "data"), commentAbove(lines, d.pos.line), []))
+            EnumDecl(e) -> {
+                let variants = e.variants.map({ v -> DocItem("enum-{e.name}.{v.name}", v.name, "variant", header(lines, v.pos.line, v.pos.col, "variant"), commentAbove(lines, v.pos.line), []) })
+                items.add(DocItem("enum-{e.name}", e.name, "enum", header(lines, e.pos.line, e.pos.col, "class"), commentAbove(lines, e.pos.line), variants))
+            }
+            ClassDecl(c) -> items.add(classItem(c, lines))
+            LetStmt(d) -> items.add(DocItem("let-{d.name}", d.name, "let", header(lines, d.pos.line, d.pos.col, "let"), commentAbove(lines, d.pos.line), []))
+            _ -> {}
+        }
+    }
+    return items
+}
+
+fn fnItem(f: FnNode, lines: List<String>, prefix: String): DocItem {
+    let receiver = f.receiver
+    let name = if receiver != null { header(lines, receiver.pos().line, receiver.pos().col, "receiver") + "." + f.name } else { f.name }
+    return DocItem(prefix + name, name, "fn", header(lines, f.pos.line, f.pos.col, if f.isAbstract { "abstract" } else { "fn" }), commentAbove(lines, f.pos.line), [])
+}
+
+fn classItem(c: ClassNode, lines: List<String>): DocItem {
+    let members = mutableListOf<DocItem>()
+    for p in c.params {
+        if p.property {
+            members.add(DocItem("class-{c.name}.{p.param.name}", p.param.name, "property", (if p.mutable { "var " } else { "let " }) + header(lines, p.param.pos.line, p.param.pos.col, "param"), "", []))
+        }
+    }
+    for m in c.members {
+        match m {
+            FnDecl(f) -> members.add(fnItem(f, lines, "class-{c.name}."))
+            LetStmt(d) -> members.add(DocItem("class-{c.name}.{d.name}", d.name, "property", header(lines, d.pos.line, d.pos.col, "let"), commentAbove(lines, d.pos.line), []))
+            _ -> {}
+        }
+    }
+    return DocItem("class-{c.name}", c.name, if c.isInterface { "interface" } else { "class" }, header(lines, c.pos.line, c.pos.col, "class"), commentAbove(lines, c.pos.line), members)
+}
+
+// A declaration's signature, as written from line [line], column [col], up to where its body starts (on one line):
+// "fn" stops at { or = (the body), "class" at {, "data" and "param" after their (...), "let" at = unless it has no
+// type, "variant" at , or the end of the line, "receiver" at the dot
+fn header(lines: List<String>, line: Int, col: Int, kind: String): String {
+    if line < 1 || line > lines.size {
+        return ""
+    }
+    // Words like open and override before it, on its line
+    let first = lines[line - 1]
+    let before = first.substring(0, minOf(col - 1, first.length))
+    let start = if kind != "receiver" && before.trim().isNotEmpty() && before.trim().toList().all({ c -> c.isLetter() || c == ' ' }) { indentOf(first) } else { col - 1 }
+    let out = StringBuilder()
+    var depth = 0
+    var opened = false
+    var inString = false
+    var previous = ' '
+    var n = line - 1
+    var i = start
+    var typed = false
+    while n < lines.size {
+        let chars = lines[n].toList()
+        while i < chars.size {
+            let c = chars[i]
+            if inString {
+                if c == '"' && previous != '\\' {
+                    inString = false
+                }
+            } else if c == '"' {
+                inString = true
+            } else if c == '(' || c == '[' {
+                depth += 1
+                opened = true
+            } else if c == ')' || c == ']' {
+                depth -= 1
+                if depth == 0 && kind == "data" {
+                    out.append(c)
+                    return tidy(out.toString())
+                }
+            } else if depth == 0 {
+                if c == '{' && kind != "variant" && kind != "param" {
+                    return tidy(out.toString())
+                }
+                if c == ':' && kind == "let" {
+                    typed = true
+                }
+                let next = if i + 1 < chars.size { chars[i + 1] } else { ' ' }
+                if c == '=' && next != '=' && previous != '=' && previous != '!' && previous != '<' && previous != '>' && (kind == "fn" || kind == "let" && typed || kind == "param") {
+                    return tidy(out.toString())
+                }
+                if c == ',' && (kind == "variant" || kind == "param") {
+                    return tidy(out.toString())
+                }
+                if c == '.' && kind == "receiver" {
+                    return tidy(out.toString())
+                }
+            }
+            if depth < 0 {
+                return tidy(out.toString())
+            }
+            out.append(c)
+            previous = c
+            i += 1
+        }
+        // A signature that ends with its line: a variant, a let's value, an abstract method
+        if depth == 0 && !inString && (kind == "variant" || kind == "let" || kind == "abstract" || kind == "param" || kind == "data" && !opened || kind == "class") {
+            let text = tidy(out.toString())
+            return if kind == "let" && text.length > 100 { text.substring(0, 97) + "..." } else { text }
+        }
+        out.append(" ")
+        n += 1
+        i = 0
+    }
+    return tidy(out.toString())
+}
+
+fn indentOf(line: String): Int {
+    var i = 0
+    while i < line.length && (line[i] == ' ' || line[i] == '\t') {
+        i += 1
+    }
+    return i
+}
+
+// A signature on one line: spaces made single, none just inside ( ), and no comma before )
+fn tidy(text: String): String {
+    let out = StringBuilder()
+    var space = false
+    for c in text.trim().toList() {
+        if c == ' ' || c == '\t' {
+            space = true
+            continue
+        }
+        if space && c != ')' && c != ']' && c != ',' && !(out.toString().endsWith("(") || out.toString().endsWith("[")) {
+            out.append(" ")
+        }
+        space = false
+        out.append(c)
+    }
+    return out.toString().replace(",)", ")").replace(", )", ")").replace(",]", "]")
+}
+
+// The // lines right above [line] (from 1), without the slashes; annotations are skipped
+fn commentAbove(lines: List<String>, line: Int): String {
+    var i = line - 2
+    while i >= 0 && i < lines.size && lines[i].trim().startsWith("@") {
+        i -= 1
+    }
+    let comment = mutableListOf<String>()
+    while i >= 0 && i < lines.size && lines[i].trim().startsWith("//") {
+        var l = lines[i].trim().substring(2)
+        while l.startsWith("/") {
+            l = l.substring(1)
+        }
+        if l.startsWith(" ") {
+            l = l.substring(1)
+        }
+        comment.insert(0, l)
+        i -= 1
+    }
+    return comment.joinToString("\n").trim()
+}
+
+// The comment at the top of a file, when a blank line (not a declaration) follows it
+fn fileIntro(text: String): String {
+    let lines = text.lines()
+    let comment = mutableListOf<String>()
+    var i = 0
+    while i < lines.size && lines[i].trim().startsWith("//") {
+        var l = lines[i].trim().substring(2)
+        while l.startsWith("/") {
+            l = l.substring(1)
+        }
+        if l.startsWith(" ") {
+            l = l.substring(1)
+        }
+        comment.add(l)
+        i += 1
+    }
+    return if comment.isNotEmpty() && (i >= lines.size || lines[i].isBlank()) { comment.joinToString("\n").trim() } else { "" }
+}
+
+// A comment as HTML: paragraphs (split by blank lines), ``` code blocks, `code` and [name]s
+fn commentHtml(text: String): String {
+    if text.isEmpty() {
+        return ""
+    }
+    let out = StringBuilder()
+    let paragraph = mutableListOf<String>()
+    var code: MutableList<String>? = null
+    let flush = { ->
+        if paragraph.isNotEmpty() {
+            out.append("<p>{inlineHtml(paragraph.joinToString(" "))}</p>")
+            paragraph.clear()
+        }
+    }
+    for line in text.lines() {
+        let block = code
+        if line.trim().startsWith("```") {
+            if block != null {
+                out.append("<div class=\"code\"><pre><code class=\"lang-zyn\">{highlightZyn(block.joinToString("\n"))}</code></pre></div>")
+                code = null
+            } else {
+                flush()
+                code = mutableListOf<String>()
+            }
+        } else if block != null {
+            block.add(line)
+        } else if line.isBlank() {
+            flush()
+        } else {
+            paragraph.add(line.trim())
+        }
+    }
+    flush()
+    return out.toString()
+}
+
+// `code` and [name] in a line of a comment
+fn inlineHtml(text: String): String {
+    let out = StringBuilder()
+    let chars = text.toList()
+    var i = 0
+    while i < chars.size {
+        let c = chars[i]
+        if c == '`' || c == '[' {
+            let close = if c == '`' { '`' } else { ']' }
+            var j = i + 1
+            while j < chars.size && chars[j] != close {
+                j += 1
+            }
+            if j < chars.size && j > i + 1 && !(c == '[' && j + 1 < chars.size && chars[j + 1] == '(') {
+                let name = text.substring(i + 1, j)
+                let target = if c == '[' { links[name] } else { null }
+                out.append(if target != null { "<a href=\"{escapeHtml(target)}\"><code>{escapeHtml(name)}</code></a>" } else { "<code>{escapeHtml(name)}</code>" })
+                i = j + 1
+                continue
+            }
+        }
+        out.append(escapeHtml("{c}"))
+        i += 1
+    }
+    return out.toString()
+}
+
+// The first sentence of [text], for lists
+fn firstSentence(text: String): String {
+    let flat = text.replace("\n", " ")
+    let dot = flat.indexOf(". ")
+    return if dot >= 0 { flat.substring(0, dot + 1) } else { flat }
+}
+
+fn itemHtml(item: DocItem): String {
+    let sb = StringBuilder()
+    sb.append("<div class=\"api\" id=\"{escapeHtml(item.id)}\"><div class=\"api-name\"><a href=\"#{escapeHtml(item.id)}\">{escapeHtml(item.name)}</a>")
+    sb.append("<span class=\"api-kind\">{item.kind}</span></div>")
+    sb.append("<pre class=\"api-sig\"><code class=\"lang-zyn\">{highlightZyn(item.signature)}</code></pre>")
+    if item.doc.isNotEmpty() {
+        sb.append("<div class=\"api-doc\">{commentHtml(item.doc)}</div>")
+    }
+    if item.members.isNotEmpty() {
+        sb.append("<div class=\"api-members\">")
+        for m in item.members {
+            sb.append(itemHtml(m))
+        }
+        sb.append("</div>")
+    }
+    sb.append("</div>\n")
+    return sb.toString()
+}
+
+// The search index, as the site's script reads it
+fn searchIndex(project: Project, pages: List<DocPage>): String = JsonArray(pages.map({ p ->
+    JsonObject([
+        "url": JsonString("{p.module}.html"),
+        "title": JsonString(p.module),
+        "section": JsonString(project.name),
+        "parts": JsonArray(searchParts(p.items, "")),
+    ])
+})).write()
+
+// Each declaration and member (named with its type: Rect.area) for the search
+fn searchParts(items: List<DocItem>, owner: String): List<Json> = items.flatMap({ item ->
+    let title = if owner.isEmpty() { item.name } else { "{owner}.{item.name}" }
+    [JsonObject(["id": JsonString(item.id), "title": JsonString(title), "text": JsonString(item.signature + " " + item.doc.replace("\n", " "))])] + searchParts(item.members, title)
+})
+
+// Where a [name] in a comment links to, on the page being written: a declaration of its file, or of another file
+var links = mutableMapOf<String, String>()
+
+fn linkTargets(pages: List<DocPage>, current: DocPage?): MutableMap<String, String> {
+    let targets = mutableMapOf<String, String>()
+    for p in pages.filter({ q -> current == null || q.module != current.module }) + (if current != null { [current] } else { [] }) {
+        let file = if current != null && p.module == current.module { "" } else { "{p.module}.html" }
+        for item in p.items {
+            targets[item.name] = "{file}#{item.id}"
+            for m in item.members {
+                targets["{item.name}.{m.name}"] = "{file}#{m.id}"
+            }
+        }
+    }
+    return targets
+}
+
+// The index page ([current] null) or a file's page
+fn page(project: Project, pages: List<DocPage>, current: DocPage?): String {
+    links = linkTargets(pages, current)
+    let sidebar = StringBuilder()
+    let folders = mutableListOf<String>()
+    for p in pages {
+        let folder = folderOf(p.module)
+        if !folders.contains(folder) {
+            folders.add(folder)
+        }
+    }
+    sidebar.append("<div class=\"nav-section\"><ul><li><a href=\"index.html\"" + (if current == null { " class=\"current\"" } else { "" }) + ">Overview</a></li></ul></div>")
+    for folder in folders {
+        sidebar.append("<div class=\"nav-section\"><div class=\"nav-title\">{escapeHtml(if folder.isEmpty() { project.name } else { folder })}</div><ul>")
+        for p in pages.filter({ q -> folderOf(q.module) == folder }) {
+            let mark = if current != null && current.module == p.module { " class=\"current\" aria-current=\"page\"" } else { "" }
+            sidebar.append("<li><a href=\"{p.module}.html\"{mark}>{escapeHtml(p.module)}</a></li>")
+        }
+        sidebar.append("</ul></div>")
+    }
+    let body = StringBuilder()
+    var toc = ""
+    if current == null {
+        body.append("<h1>{escapeHtml(project.name)} {escapeHtml(project.version)}</h1>")
+        body.append("<p>The API of {escapeHtml(project.name)}: a page for each file of <code>src/</code>.</p>")
+        body.append("<div class=\"api-list\">")
+        for p in pages {
+            body.append("<div class=\"api\"><div class=\"api-name\"><a href=\"{p.module}.html\">{escapeHtml(p.module)}</a></div>")
+            let summary = if p.intro.isNotEmpty() { inlineHtml(firstSentence(p.intro)) } else { escapeHtml(p.items.map({ i -> i.name }).take(6).joinToString(", ")) + if p.items.size > 6 { ", ..." } else { "" } }
+            body.append("<div class=\"api-doc\">{summary}</div></div>")
+        }
+        body.append("</div>")
+    } else {
+        body.append("<h1>{escapeHtml(current.module)}</h1>")
+        body.append("<p class=\"api-file\"><code>src/{escapeHtml(current.file)}</code> · <code>import {escapeHtml(current.module)}</code></p>")
+        body.append(commentHtml(current.intro))
+        body.append("<div class=\"api-list\">")
+        for item in current.items {
+            body.append(itemHtml(item))
+        }
+        body.append("</div>")
+        toc = "<div class=\"toc-title\">On this page</div><ul>" + current.items.map({ i -> "<li class=\"toc-h2\"><a href=\"#{escapeHtml(i.id)}\">{escapeHtml(i.name)}</a></li>" }).joinToString("") + "</ul>"
+    }
+    let title = if current == null { "{project.name} API" } else { "{current.module} | {project.name} API" }
+    return [
+        "<!doctype html>",
+        "<html lang=\"en\">",
+        "<head>",
+        "<meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "<title>{escapeHtml(title)}</title>",
+        "<link rel=\"icon\" href=\"assets/logo.svg\" type=\"image/svg+xml\">",
+        "<link rel=\"stylesheet\" href=\"assets/style.css\">",
+        "<script>try\{var t=localStorage.getItem(\"zyn-theme\");if(t)document.documentElement.setAttribute(\"data-theme\",t)}catch(e)\{}</script>",
+        "</head>",
+        "<body>",
+        "<header class=\"topbar\">",
+        "  <button class=\"menu-button\" type=\"button\" aria-label=\"Show the list of pages\" aria-expanded=\"false\"><span></span></button>",
+        "  <a class=\"brand\" href=\"index.html\"><img src=\"assets/logo.svg\" alt=\"\" width=\"26\" height=\"26\">{escapeHtml(project.name)}<span class=\"version\">{escapeHtml(project.version)}</span></a>",
+        "  <nav class=\"top-links\"><a href=\"index.html\" class=\"active\">API</a></nav>",
+        "  <div class=\"search\">",
+        "    <input id=\"search\" type=\"search\" placeholder=\"Search the API\" autocomplete=\"off\" spellcheck=\"false\" aria-label=\"Search the API\">",
+        "    <kbd>/</kbd>",
+        "    <div class=\"search-results\" role=\"listbox\" hidden></div>",
+        "  </div>",
+        "  <button class=\"theme-toggle\" type=\"button\" aria-label=\"Switch between light and dark\"><span></span></button>",
+        "</header>",
+        "<div class=\"layout\">",
+        "  <aside class=\"sidebar\"><nav aria-label=\"Files\">{sidebar}</nav></aside>",
+        "  <main class=\"content\">",
+        "    <article>",
+        body.toString(),
+        "    </article>",
+        "    <footer class=\"page-footer\"><span>Made by zyn doc</span></footer>",
+        "  </main>",
+        "  <aside class=\"toc\">{toc}</aside>",
+        "</div>",
+        "<script src=\"assets/search-index.js\"></script>",
+        "<script src=\"assets/site.js\"></script>",
+        "</body>",
+        "</html>",
+        "",
+    ].joinToString("\n")
+}
+
+fn folderOf(module: String): String {
+    var i = module.length - 1
+    while i >= 0 && module[i] != '.' {
+        i -= 1
+    }
+    return if i < 0 { "" } else { module.substring(0, i) }
+}
+
+// What the API pages add to the site's style
+let EXTRA_STYLE = [
+    ".api-kind \{ margin-left: 10px; font: 500 12px Inter, sans-serif; color: var(--ink-faint); text-transform: uppercase; letter-spacing: .04em; \}",
+    ".api-members \{ margin: 14px 0 0 18px; padding-left: 14px; border-left: 2px solid var(--line); \}",
+    ".api-members .api \{ margin-bottom: 14px; \}",
+    ".api-file \{ color: var(--ink-faint); \}",
+    ".api \{ margin-bottom: 26px; \}",
+].joinToString("\n")

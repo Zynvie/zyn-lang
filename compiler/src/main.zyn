@@ -36,6 +36,8 @@ import syntax.parser.{Parser}
 import report.{sources, formatError, catchingErrors, StopError, formatted}
 import deps.{Classpaths, projectClasspaths, expandClasspath, pathSeparator}
 import maven.{resolveAgain, dependencyTree, scopeOf, DepNode, label, conflictKey, outdatedLibraries, currentLock, lockPlace, localRepository}
+import testreport.{junitReport}
+import apidoc.{writeApiDocs}
 import publish.{pomOf, artifactMetadata, snapshotMetadata, snapshotBuildNumber, PublishedFile}
 import debug.{dumpTokens, dumpTree, dumpJavaClass}
 import check.java.{JavaClasses}
@@ -84,9 +86,30 @@ fn main(given: List<String>) {
 }
 
 // The commands that zyn <command> :module runs in a module's folder
-let MODULE_COMMANDS = ["build", "run", "test", "deps", "clean", "prepare", "task", "tasks", "project", "publish"]
+let MODULE_COMMANDS = ["build", "run", "test", "check", "deps", "clean", "prepare", "task", "tasks", "project", "publish", "doc"]
 
-fn command(args: List<String>) {
+// --strict: warnings are errors, as with project \{ strict = true \}
+var strictFlag = false
+// The warnings shown so far (zyn check of a project checks a file imported by others more than once)
+let shownWarnings = mutableMapOf<String, Bool>()
+
+fn command(given: List<String>) {
+    let strict = match given[0] {
+        "build" -> given.contains("--strict")
+        "test" -> given.contains("--strict")
+        "check" -> given.contains("--strict")
+        "run" -> strictBeforeFile(given)
+        _ -> false
+    }
+    let args = if strict {
+        strictFlag = true
+        withoutFirst(given, "--strict")
+    } else {
+        given
+    }
+    if args.isEmpty() {
+        usage()
+    }
     if args.size >= 2 && args[1].startsWith(":") && args[1].length > 1 && MODULE_COMMANDS.contains(args[0]) {
         inModule(args[0], args[1].substring(1), args.drop(2))
     }
@@ -94,6 +117,7 @@ fn command(args: List<String>) {
         "build" -> build(args.drop(1))
         "run" -> run(args.drop(1), false)
         "test" -> run(args.drop(1), true)
+        "check" -> checkCommand(args.drop(1))
         "fmt" -> formatFiles(args.drop(1))
         "init" -> initProject(args.drop(1))
         "deps" -> showDependencies(args.drop(1))
@@ -102,6 +126,7 @@ fn command(args: List<String>) {
         "task" -> task(args.drop(1))
         "tasks" -> listTasks(args.drop(1))
         "publish" -> publish(args.drop(1))
+        "doc" -> apiDocs(args.drop(1))
         "--version" -> println("zyn {ZYN_VERSION}")
         "-v" -> println("zyn {ZYN_VERSION}")
         "--help" -> help()
@@ -196,6 +221,25 @@ fn command(args: List<String>) {
     }
 }
 
+// zyn run --strict app.zyn: the flag is zyn's when it comes before the file (after, it's the program's)
+fn strictBeforeFile(args: List<String>): Bool {
+    for a in args.drop(1) {
+        if a == "--strict" {
+            return true
+        }
+        if a.endsWith(".zyn") {
+            return false
+        }
+    }
+    return false
+}
+
+// [list] without the first [item]
+fn withoutFirst(list: List<String>, item: String): List<String> {
+    let i = list.indexOf(item)
+    return list.take(i) + list.drop(i + 1)
+}
+
 let USAGE = [
     "Usage: zyn [run] [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [FILE] [ARGS...]",
     "       zyn test [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [--only NAME] [FILE]",
@@ -210,11 +254,15 @@ let USAGE = [
     "       zyn repl",
     "       zyn fmt [--check] [FILES OR FOLDERS...]",
     "       zyn init [NAME]",
-    "       zyn check|c|c-test|java|format|tokens|ast|tolerant|analyze|json FILE",
+    "       zyn init --from TEMPLATE [--ref REF] [NAME] [-Pkey=value]",
+    "       zyn doc [-o FOLDER]",
+    "       zyn check [FILE]",
+    "       zyn c|c-test|java|format|tokens|ast|tolerant|analyze|json FILE",
     "       zyn lsp",
     "       zyn dap",
     "       zyn project [FOLDER] [-Pkey=value]",
     "       zyn -C FOLDER ...  (as if started in FOLDER)",
+    "(--strict, with run, test, build or check: warnings are errors.)",
     "(In a project, a folder with a build.zyn, FILE can be left out. With modules, zyn build :NAME, zyn run :NAME and",
     "the other project commands work on the module NAME.)",
 ].joinToString("\n")
@@ -625,6 +673,19 @@ fn showProject(start: String) {
     if project.jar.sourcesJar {
         println("sources jar: yes")
     }
+    let template = project.template
+    if template != null {
+        println("template: " + (if template.description.isEmpty() { "yes" } else { template.description }))
+        for p in template.placeholders {
+            println("template placeholder: {p.key}" + match p.default {
+                null -> ""
+                d -> " (default: {d})"
+            })
+        }
+    }
+    if project.strict {
+        println("strict: yes (warnings are errors)")
+    }
     let publishing = project.publishing
     if publishing != null {
         println("publish: {project.group}:{publishing.artifactId}:{project.version}")
@@ -971,8 +1032,49 @@ fn inModule(command: String, name: String, rest: List<String>): Nothing {
     exit(runZyn([command] + rest, "{rootDir}/{name}"))
 }
 
+// zyn check [FILE]: type-checks the file (as part of its project, if it's in one), or with no file, every file of
+// the project here, showing the warnings too. Nothing is shown when all is well
+fn checkCommand(args: List<String>) {
+    let rest = args.filter({ a -> !commandLineProperty(a) })
+    if rest.size > 1 || (rest.size == 1 && rest[0].startsWith("-")) {
+        usage()
+    }
+    if rest.size == 1 {
+        let file = rest[0]
+        let ws = workspaceAt(file, false)
+        let target = if ws.project != null {
+            programIn(ws, file, false, [], true, null)
+        } else {
+            Program(file, file, if file.contains("/") { file.substring(0, lastSlash(file)) } else { "" }, null, [], [], "", null)
+        }
+        if check(target, true) == null {
+            exit(65)
+        }
+        return
+    }
+    let project = projectAt(currentFolder()) ?? noProject("check")
+    if project.modules.isNotEmpty() {
+        runInModules(project, "check", args)
+    }
+    let ws = workspaceAt(currentFolder(), false)
+    var failed = false
+    for file in project.sourceFiles() {
+        if check(programIn(ws, file, false, [], true, null), true) == null {
+            failed = true
+        }
+    }
+    if failed {
+        exit(65)
+    }
+}
+
 // Runs zyn (this program) with [args] in [folder]: its exit code
-fn runZyn(args: List<String>, folder: String): Int = match runAttached([executablePath() ?? "zyn", "-C", folder] + args, folder) {
+fn runZyn(given: List<String>, folder: String): Int {
+    let args = if strictFlag && ["build", "test", "run", "check"].contains(given[0]) { [given[0], "--strict"] + given.drop(1) } else { given }
+    return runZynWith(args, folder)
+}
+
+fn runZynWith(args: List<String>, folder: String): Int = match runAttached([executablePath() ?? "zyn", "-C", folder] + args, folder) {
     Ok(code) -> code
     Err(message) -> {
         eprintln("Error: {message}")
@@ -1056,6 +1158,47 @@ fn buildSourcesJar(project: Project, jar: String) {
         }
     }
     java.close()
+}
+
+// zyn doc [-o FOLDER]: the project's API as web pages, in build/doc (see apidoc.zyn). At the root of a project with
+// modules, each module's goes in its own build/doc
+fn apiDocs(args: List<String>) {
+    var output: String? = null
+    var i = 0
+    while i < args.size {
+        if args[i] == "-o" && i + 1 < args.size {
+            output = args[i + 1]
+            i += 2
+        } else if commandLineProperty(args[i]) {
+            i += 1
+        } else {
+            usageError("Unexpected '{args[i]}'")
+        }
+    }
+    let project = projectAt(currentFolder()) ?? noProject("doc")
+    if project.modules.isNotEmpty() && output == null {
+        runInModules(project, "doc", args)
+    }
+    if project.sourceFiles().isEmpty() {
+        if project.modules.isEmpty() {
+            println("No files in {shortPath(project.sourceDir())} to document")
+        }
+        return
+    }
+    let out = output ?? "{project.outputDir()}/doc"
+    match writeApiDocs(project, out) {
+        Ok(pages) -> {
+            if pages.isEmpty() {
+                println("Nothing to document in {shortPath(project.sourceDir())}: it has only tests")
+            } else {
+                println("Wrote the API of {project.name} ({pages.size} {if pages.size == 1 { "file" } else { "files" }}) to {shortPath(out)}: open {shortPath(out)}/index.html")
+            }
+        }
+        Err(message) -> {
+            eprintln(message)
+            exit(65)
+        }
+    }
 }
 
 // zyn publish [--local]: builds the project's library (its jar, without the Maven libraries it uses, its sources jar
@@ -1502,12 +1645,23 @@ fn testProject(ws: Workspace, extra: List<String>, only: String?, backend: Strin
     var passed = 0
     var failed = 0
     var worst = 0
+    // A JUnit report for each file, for CI tools (the old ones go first)
+    let reports = "{project.outputDir()}/test-results"
+    for name in listFiles(reports).getOrElse([]) {
+        if name.startsWith("TEST-") && name.endsWith(".xml") {
+            deleteFile("{reports}/{name}")
+        }
+    }
+    makeDirectory(reports)
     for i in 0..<files.size {
         let file = files[i]
         if i > 0 {
             println()
         }
+        let relative = relativeTo(file, project.sourceDir()) ?? nameOf(file)
+        let suite = relative.substring(0, relative.length - 4).replace("/", ".")
         let r = testFile(programIn(ws, file, false, extra, true, only), backend)
+        writeFile("{reports}/TEST-{suite}.xml", if r == null { junitReport(suite, "", "{shortPath(file)} has errors, so its tests didn't run", false) } else { junitReport(suite, r.output, r.errorOutput, true) })
         if r == null {
             worst = maxOf(worst, 65)
             continue
@@ -1700,9 +1854,26 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
             return null
         }
     }
-    if showWarnings && errors.isEmpty() && checker.warnings.isNotEmpty() {
+    let strict = strictFlag || target.project?.strict == true
+    if (showWarnings || strict) && errors.isEmpty() && checker.warnings.isNotEmpty() {
         let sorted = checker.warnings.distinct().sortedBy({ w -> w.pos.col }).sortedBy({ w -> w.pos.line }).sortedBy({ w -> w.pos.file })
-        say(sorted.joinToString("\n\n", { w -> show(w) }) + "\n")
+        // A file imported by several checked files: its warnings are shown once
+        let fresh = sorted.filter({ w -> !shownWarnings.containsKey(show(w)) })
+        for w in fresh {
+            shownWarnings[show(w)] = true
+        }
+        if fresh.isNotEmpty() {
+            say(fresh.joinToString("\n\n", { w -> show(w) }) + "\n")
+        }
+        if strict {
+            if fresh.isEmpty() {
+                return null
+            }
+            let count = fresh.size
+            say("Error: {if count == 1 { "a warning" } else { "{count} warnings" }} in strict mode (" +
+                (if strictFlag { "--strict" } else { "project \{ strict = true \} in build.zyn" }) + "), where warnings are errors")
+            return null
+        }
     }
     // Java classes too new for the JDK: the project's Java version says it best
     let javaVersion = target.project?.javaVersion

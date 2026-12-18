@@ -694,6 +694,8 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     fn publishFor(a: Analysis) {
         let byUri = mutableMapOf<String, MutableList<Json>>()
+        // In a strict project, warnings are errors
+        let strict = a.file != BUILD_FILE && projectOf(fileOf(a.uri))?.project?.strict == true
         for d in a.diagnostics {
             let p = d.pos
             var uri = ""
@@ -715,7 +717,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if warning && end != null {
                 diagnostic["range"] = range(p.line - 1, p.col - 1, end.line - 1, end.col - 1)
             }
-            diagnostic["severity"] = jint(if warning { 2 } else { 1 })
+            diagnostic["severity"] = jint(if warning && !strict { 2 } else { 1 })
             diagnostic["source"] = jstr("zyn")
             diagnostic["message"] = jstr(if warning { d.message } else { "{d.kind}: {d.message}" })
             // Editors gray out what isn't needed and strike out what's deprecated
@@ -2702,9 +2704,12 @@ class LanguageServer(let output: (Json) -> Unit) {
                 item("license", 3, "license(\"name\", \"url\"): a license, for the POM")
                 item("developer", 3, "developer(\"name\", \"email\"): an author, for the POM")
                 item("property", 3, stepDoc("property"))
+            } else if block == "template" {
+                item("description", 10, "what the template makes, shown by zyn init --from")
+                item("placeholder", 3, "placeholder(\"key\", \"default\"): zyn init --from asks for key (or takes -Pkey=...) and puts it for $\{key\} in the files and their names")
             } else if block == "project" {
                 for name in PROJECT_PROPERTIES {
-                    item(name, 10, null)
+                    item(name, 10, if name == "strict" { "true: warnings are errors" } else { null })
                 }
             } else if block == "java" {
                 for name in JAVA_PROPERTIES {

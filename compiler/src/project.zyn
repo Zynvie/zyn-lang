@@ -81,6 +81,11 @@ data KeyValue(key: String, value: String)
 data Publishing(artifactId: String, description: String, url: String, licenses: List<KeyValue>, developers: List<KeyValue>,
     repositories: List<Repository>, snapshotRepositories: List<Repository>, local: Bool, pos: Pos)
 
+// A project others can start from with zyn init --from: what it is, and the $\{key\}s zyn init fills in its files
+// (besides $\{name\}, the new project's name), with their defaults
+data Template(description: String, placeholders: List<TemplatePlaceholder>)
+data TemplatePlaceholder(key: String, default: String?)
+
 data JarOptions(excludes: List<String>, manifest: List<KeyValue>, sourcesJar: Bool, relocations: List<KeyValue> = [])
 
 // A `let` of the buildInfo block: a value the program can import from the module buildinfo
@@ -102,7 +107,8 @@ data Task(name: String, description: String, dependsOn: List<String>, steps: Lis
 data Project(dir: String, name: String, version: String, main: String, repositories: List<Repository>, dependencies: List<Dependency>, group: String,
     javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions,
     prepares: List<Prepare>, tasks: List<Task>, modules: List<String> = [], rootDir: String? = null, moduleName: String? = null,
-    substitutions: List<Substitution> = [], exclusions: List<String> = [], publishing: Publishing? = null)
+    substitutions: List<Substitution> = [], exclusions: List<String> = [], publishing: Publishing? = null, strict: Bool = false,
+    template: Template? = null)
 
 // A project's modules are folders with projects of their own, which it lists with modules("core", "app"). A module
 // knows its root project ([rootDir]) and its name there ([moduleName]): they share the root's zyn.lock, its
@@ -234,8 +240,8 @@ fn BuildValue.show(): String = match this {
     Bom(c) -> "platform({c.text()})"
 }
 
-let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar", "publishing", "prepare", "task"]
-let PROJECT_PROPERTIES = ["name", "version", "main", "group"]
+let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar", "publishing", "template", "prepare", "task"]
+let PROJECT_PROPERTIES = ["name", "version", "main", "group", "strict"]
 let JAVA_PROPERTIES = ["version"]
 let RESOURCES_PROPERTIES = ["placeholders"]
 let RESOURCES_FUNCTIONS = ["placeholder"]
@@ -243,6 +249,8 @@ let JAR_PROPERTIES = ["sourcesJar"]
 let JAR_FUNCTIONS = ["exclude", "manifest", "relocate"]
 let PUBLISHING_PROPERTIES = ["artifactId", "description", "url"]
 let PUBLISHING_FUNCTIONS = ["repository", "snapshotRepository", "mavenLocal", "license", "developer"]
+let TEMPLATE_PROPERTIES = ["description"]
+let TEMPLATE_FUNCTIONS = ["placeholder"]
 let PREPARE_FUNCTIONS = ["download", "unzip", "run"]
 let TASK_FUNCTIONS = ["run", "copy", "delete", "zyn", "dependsOn"]
 // What a build file's values can call
@@ -347,6 +355,8 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     let snapshotRepositories = mutableListOf<Repository>()
     var publishLocal = false
     var publishingPos: Pos? = null
+    var templateDescription = ""
+    let templatePlaceholders = mutableListOf<TemplatePlaceholder>()
     let prepares = mutableListOf<Prepare>()
     let tasks = mutableListOf<Task>()
     // The properties files, read when a property is first wanted
@@ -472,7 +482,10 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
         }
         return Project(dir, name, properties["version"] ?? r?.project?.version ?? "0.1.0", main, repos, resolved, group, javaVersion, placeholders,
             expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar, relocations), prepares, tasks, modules, r?.dir, r?.name, substituted,
-            (exclusions + (r?.project?.exclusions ?? [])).distinct(), publishing)
+            (exclusions + (r?.project?.exclusions ?? [])).distinct(), publishing,
+            // A module is strict when its root project is, unless it says otherwise
+            if properties.containsKey("strict") { properties["strict"] == "true" } else { r?.project?.strict ?? false },
+            if seenBlocks.contains("template") { Template(templateDescription, templatePlaceholders) } else { null })
     }
 
     // modules("core", "app"): the folders of the project's modules, each with a build.zyn
@@ -549,6 +562,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
                 "resources" -> resourcesSetting(stmt)
                 "buildInfo" -> buildInfoField(stmt)
                 "publishing" -> publishingSetting(stmt)
+                "template" -> templateSetting(stmt)
                 _ -> jarSetting(stmt)
             }
         }
@@ -770,6 +784,43 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
         }
     }
 
+    // The template block [call] alone (zyn init --from reads only it: the rest of a template's build.zyn may have
+    // $\{key\}s that aren't filled in yet)
+    fn readTemplate(call: CallNode): Template {
+        block(call, "template")
+        return Template(templateDescription, templatePlaceholders)
+    }
+
+    // template \{ description = "..."; placeholder("key", "default") \}
+    fn templateSetting(stmt: Stmt) {
+        let set = assignment(stmt, "template", TEMPLATE_PROPERTIES)
+        if set != null {
+            match set.value {
+                Text(t) -> templateDescription = t
+                _ -> buildError("description must be a string", set.pos)
+            }
+            return
+        }
+        let c = call(stmt, "template", TEMPLATE_FUNCTIONS)
+        let usage = "placeholder(\"key\") or placeholder(\"key\", \"default\"): zyn init --from asks for $\{key\}'s value, and puts it in the new project's files"
+        if c.args.isEmpty() || c.args.size > 2 {
+            buildError(usage, c.pos)
+        }
+        let texts = c.args.map({ a ->
+            match a.value {
+                Text(t) -> t
+                _ -> buildError(usage, a.pos)
+            }
+        })
+        if !isPropertyKey(texts[0]) {
+            buildError("A placeholder's key can only have letters, digits, '_', '-' and '.'", c.args[0].pos)
+        }
+        if texts[0] == "name" || templatePlaceholders.any({ p -> p.key == texts[0] }) {
+            buildError(if texts[0] == "name" { "$\{name\} is always the new project's name" } else { "There's already a placeholder '{texts[0]}'" }, c.args[0].pos)
+        }
+        templatePlaceholders.add(TemplatePlaceholder(texts[0], if texts.size == 2 { texts[1] } else { null }))
+    }
+
     // publishing \{ ... \}: what zyn publish uploads, and where
     fn publishingSetting(stmt: Stmt) {
         let set = assignment(stmt, "publishing", PUBLISHING_PROPERTIES)
@@ -942,10 +993,19 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
                 }
                 match value(valueExpr) {
                     Text(t) -> {
+                        if name == "strict" {
+                            buildError("strict is true or false", valueExpr.pos())
+                        }
                         properties[name] = t
                         propertyPositions[name] = valueExpr.pos()
                     }
-                    _ -> buildError("{name} must be a string", valueExpr.pos())
+                    Truth(b) -> {
+                        if name != "strict" {
+                            buildError("{name} must be a string", valueExpr.pos())
+                        }
+                        properties[name] = "{b}"
+                    }
+                    _ -> buildError(if name == "strict" { "strict is true or false" } else { "{name} must be a string" }, valueExpr.pos())
                 }
             }
             _ -> buildError(wrong, stmt.pos())

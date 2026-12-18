@@ -25,7 +25,8 @@ Inside a project, the commands need no file name:
 | Command | What it does |
 |---|---|
 | `zyn run [args...]` | Runs the project's main file, with its libraries |
-| `zyn test` | Runs the tests of every file in `src/` |
+| `zyn test` | Runs the tests of every file in `src/`, and writes [test reports](#test-reports) |
+| `zyn check` | Checks every file in `src/` for errors and warnings, without running anything |
 | `zyn build` | Builds `build/<name>-<version>.jar`, with the libraries inside |
 | `zyn build --native` | Builds `build/<name>`, an executable (if the project uses no Java libraries) |
 | `zyn deps` | Shows the dependencies as a tree |
@@ -33,8 +34,40 @@ Inside a project, the commands need no file name:
 | `zyn prepare` | Runs the [prepare blocks](#preparing-files) that haven't run |
 | `zyn task <name>` | Runs one of the project's [tasks](#tasks) |
 | `zyn tasks` | Lists the tasks, with what they do |
+| `zyn doc` | Writes the project's [API pages](#api-pages) to `build/doc` |
+
+`zyn build`, `zyn run`, `zyn test` and `zyn check` take `--strict`, which makes warnings errors for that run (see [strict mode](#strict-mode)).
 
 They work from any folder inside the project. Naming a file still works too: `zyn run src/tool.zyn` runs another program of the project with the project's libraries, and `zyn build src/tool.zyn` builds `build/tool.jar`. Outside a project, Zyn works on single files as always.
+
+### Starting from a template
+
+A *template* is a project to start new ones from: a folder, or a git repository, whose `build.zyn` has a `template` block. `zyn init --from` copies it, filling in its placeholders:
+
+```bash
+zyn init --from https://github.com/someone/server-template myserver
+zyn init --from ../my-template tool -Ppackage=dev.emir.tool
+zyn init --from https://github.com/someone/server-template --ref v2 myserver
+```
+
+The template block lists the placeholders, with their defaults:
+
+```zyn ignore
+template {
+    description = "A web server, with its code in src/${package}"
+    placeholder("package", "server")    // asked for, or -Ppackage=...; "server" if left empty
+    placeholder("author")               // no default: a value is needed
+}
+
+project {
+    name = "${name}"
+    version = "0.1.0"
+}
+```
+
+`zyn init` shows the description and asks for each placeholder that wasn't given with `-Pkey=value`. Then, in every file and file name of the template, `${key}` becomes its value, and `${name}` the new project's name: `src/${package}/routes.zyn` becomes `src/server/routes.zyn`. Files that aren't text (images, jars) are copied as they are, and so are placeholders that the template doesn't list. The copy's `build.zyn` has no template block (with the comment above it): the new project isn't a template.
+
+A template's `.git` and `build/` folders aren't copied. `--ref` picks a tag, branch or commit of a git template; without it, it's the repository's default branch.
 
 ## The build file
 
@@ -60,7 +93,7 @@ dependencies {
 
 A build file only *describes* the project: it can set properties, list repositories and dependencies, and use `let`s of plain values (strings, numbers, booleans and lists, with `{interpolation}`) and [properties](#properties). It can't run code, so building a project never runs anything you didn't write in `src/`.
 
-Besides `project`, `repositories` and `dependencies`, a build file can have the blocks [`java`](#java), [`resources`](#resources), [`buildInfo`](#buildinfo), [`jar`](#jar) and [`publishing`](#publishing). Each block is optional.
+Besides `project`, `repositories` and `dependencies`, a build file can have the blocks [`java`](#java), [`resources`](#resources), [`buildInfo`](#buildinfo), [`jar`](#jar) and [`publishing`](#publishing), and a template's [`template`](#starting-from-a-template) block. Each block is optional.
 
 Mistakes are found like in any Zyn file:
 
@@ -82,6 +115,20 @@ dependencies {
 | `version` | `"0.1.0"` | Its version, also in the jar's name |
 | `main` | `"src/main.zyn"` | The program's entry point. Imports start from its folder: `import util.text` is `src/util/text.zyn` |
 | `group` | `"zynproject"` | The start of the [package](#class-names-on-the-jvm) of the project's classes, like `"dev.emir"` |
+| `strict` | `false` | `true`: warnings are errors, so the project doesn't build, run or pass its tests with any (see [strict mode](#strict-mode)) |
+
+#### Strict mode
+
+Warnings (an unused variable, a `var` that never changes, code that's never reached) don't stop a program. In a strict project they do: `zyn build`, `zyn run`, `zyn test` and `zyn check` show them, and stop with exit code 65. Editors show them as errors too.
+
+```zyn build
+project {
+    name = "careful"
+    strict = true
+}
+```
+
+`--strict` does the same for one run, in any project or for a single file: `zyn build --strict` in CI keeps warnings out of the main branch without getting in your way as you work. In a project with [modules](#modules), the modules are strict when the root project is.
 
 ### repositories
 
@@ -598,6 +645,25 @@ A `-SNAPSHOT` version is uploaded as Maven does it: its files are named by the t
 `files(...)` libraries aren't in any repository, so they go inside the published jar, with a warning. [Zyn libraries](#zyn-libraries) used with `project(...)` or `git(...)` are compiled into it, and their Maven libraries are in its POM.
 
 At the root of a project with [modules](#modules), `zyn publish` publishes each module that has a `publishing` block; `zyn publish :core` publishes one. Signing the files (which Maven Central needs, with GPG) isn't done by Zyn: sign them yourself, or publish to a repository that doesn't need it.
+
+## Test reports
+
+`zyn test` in a project also writes a report for each file with tests to `build/test-results`, in the JUnit XML that CI services (GitHub Actions, GitLab, Jenkins) and IDEs read, the same as Gradle's: `TEST-util.text.xml` for `src/util/text.zyn`. Each test is a test case, with its failure's message and where it happened; what the tests printed is in the report too. A file that doesn't compile is reported as an error. The reports of the last run replace the earlier ones.
+
+## API pages
+
+`zyn doc` writes the project's API as web pages to `build/doc` (`-o folder` for another place), in the look of this site: a page for each file of `src/`, with its functions, types and `let`s, their signatures as written, and the comments right above them. Open `build/doc/index.html`; the search box (or <kbd>/</kbd>) finds any declaration.
+
+```zyn ignore
+// Words and the things done to them.
+//
+// Start with [words].
+
+// The words of [text], split at spaces. `words("a b")` is `["a", "b"]`.
+fn words(text: String): List<String> = text.split(" ").filter({ w -> w.isNotEmpty() })
+```
+
+A comment at the top of a file, with a blank line after it, describes the file. In comments, `` `code` `` is code, a block between ```` ``` ```` lines is a code example, and `[name]` links to the declaration with that name (`[Rect.area]` to a member). Tests and imports aren't documented. At the root of a project with [modules](#modules), `zyn doc` writes each module's pages to its own `build/doc`.
 
 ## An example: a server plugin
 

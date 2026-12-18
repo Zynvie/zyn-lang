@@ -5,6 +5,7 @@
 //     check/javahelper.zyn the Java helper that tells the compiler about Java classes, and the debugger for programs
 //                          on the JVM (from compiler/java/)
 //     gen/jvmruntime.zyn   the Java runtime that JVM programs are compiled against (from runtime/jvm/zyn/runtime/)
+//     docsite/siteassets.zyn the docs site's style, script and logo, for zyn doc (from docs/assets/)
 //
 // Run it in compiler/src: `zyn run embed.zyn` writes the files that changed, and `--check` only says
 // which did (with exit code 1). compiler/bootstrap/build.sh runs it.
@@ -29,6 +30,7 @@ fn main(args: List<String>) {
         GeneratedFile("gen/runtime.zyn", runtimeSources()),
         GeneratedFile("check/javahelper.zyn", javaHelperSource()),
         GeneratedFile("gen/jvmruntime.zyn", jvmRuntimeSources()),
+        GeneratedFile("docsite/siteassets.zyn", siteAssetsSource()),
     ] {
         let now = match readFile(file.path) {
             Ok(text) -> text
@@ -119,6 +121,13 @@ fn javaHelperSource(): String =
         "// compiler/src/embed.zyn writes this file: change those files instead.\n\n" +
         textValue("JAVA_HELPER_SOURCE", readFile("{ROOT}/compiler/java/ZynJava.java").unwrap()) + "\n" +
         textValue("JAVA_DEBUGGER_SOURCE", readFile("{ROOT}/compiler/java/ZynDebug.java").unwrap())
+
+fn siteAssetsSource(): String =
+    "// The docs site's style, script and logo (from docs/assets/), for the pages zyn doc makes (see apidoc.zyn).\n" +
+        "// compiler/src/embed.zyn writes this file: change those files instead.\n\n" +
+        textValue("SITE_STYLE", readFile("{ROOT}/docs/assets/style.css").unwrap()) + "\n" +
+        textValue("SITE_SCRIPT", readFile("{ROOT}/docs/assets/site.js").unwrap()) + "\n" +
+        textValue("SITE_LOGO", readFile("{ROOT}/docs/assets/logo.svg").unwrap())
 
 // A map of strings as a Zyn map literal
 fn docsMap(name: String, entries: List<DocEntry>): String {
