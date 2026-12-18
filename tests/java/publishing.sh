@@ -69,7 +69,7 @@ files ../published
 cat ../published/dev/example/text-helpers/1.0.0/text-helpers-1.0.0.pom
 cat ../published/dev/example/text-helpers/maven-metadata.xml | tidy
 jar tf ../published/dev/example/text-helpers/1.0.0/text-helpers-1.0.0.jar | tr -d '\r' | grep '^dev/.*class$'
-unzip -p ../published/dev/example/text-helpers/1.0.0/text-helpers-1.0.0.jar META-INF/MANIFEST.MF | tr -d '\r'
+(mkdir -p manifest && cd manifest && jar xf ../../published/dev/example/text-helpers/1.0.0/text-helpers-1.0.0.jar META-INF/MANIFEST.MF && tr -d '\r' < META-INF/MANIFEST.MF)
 jar tf ../published/dev/example/text-helpers/1.0.0/text-helpers-1.0.0-sources.jar | tr -d '\r' | grep zyn
 sum=$(cat ../published/dev/example/text-helpers/1.0.0/text-helpers-1.0.0.pom.sha1)
 [ ${#sum} = 40 ] && echo "sha1 has 40 digits"
