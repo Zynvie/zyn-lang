@@ -30,7 +30,7 @@ mkdir -p build && echo "left behind" > build/junk.txt
 cd ..
 echo "--- from a folder, with -P"
 $ZYN init --from starter tools -Ppackage=kit -Pauthor=Ann | tidy
-(cd tools && find . -type f | sort && cat build.zyn src/main.zyn && od -c resources/icon.png | head -1 && $ZYN run)
+(cd tools && find . -type f | LC_ALL=C sort && cat build.zyn src/main.zyn && cmp resources/icon.png ../starter/resources/icon.png && echo 'icon.png: copied as it is' && $ZYN run)
 echo "--- asking"
 printf '\nBob\n' | $ZYN init --from starter asked | tidy
 echo

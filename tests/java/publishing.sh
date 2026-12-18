@@ -84,7 +84,7 @@ echo "== snapshots: named by time and build number"
 sed -i.bak 's/1.1.0/1.2.0-SNAPSHOT/' build.zyn && rm -f build.zyn.bak
 $ZYN publish 2>&1 | tidy
 $ZYN publish 2>&1 | tidy
-files ../published/dev/example/text-helpers/1.2.0-SNAPSHOT | grep -v '\.md5$\|\.sha256$\|\.sha512$' | tidy
+files ../published/dev/example/text-helpers/1.2.0-SNAPSHOT | grep -v -E '\.(md5|sha256|sha512)$' | tidy
 cat ../published/dev/example/text-helpers/1.2.0-SNAPSHOT/maven-metadata.xml | tidy
 grep '<version>\|<latest>\|<release>' ../published/dev/example/text-helpers/maven-metadata.xml
 cd ..
@@ -170,7 +170,7 @@ $ZYN publish -PrepoUser=ada -PrepoPassword=nope 2>&1 | tidy
 echo "-- the right one"
 $ZYN project -PrepoUser=ada -PrepoPassword=secret 2>&1 | grep '^publish to' | tidy
 ZYN_PROP_REPOPASSWORD=secret $ZYN publish -PrepoUser=ada 2>&1 | tidy
-files ../served | grep -v '\.md5$\|\.sha256$\|\.sha512$'
+files ../served | grep -v -E '\.(md5|sha256|sha512)$'
 echo "-- a token"
 withRepo 2.0.1 '{
         token = property("repoToken")
@@ -213,5 +213,5 @@ printf 'publishing {\n    repository("%s/published")\n}\n' "$fileUrl" > core/bui
 printf 'import math.{twice}\n\nfn main() {\n    println(twice(21))\n}\n' > app/src/main.zyn
 printf 'dependencies {\n    implementation(project(":core"))\n}\n' > app/build.zyn
 $ZYN publish 2>&1 | tidy
-ls ../published/dev/example/core/3.0.0 | grep -v '\.md5$\|\.sha\(1\|256\|512\)$'
+ls ../published/dev/example/core/3.0.0 | grep -v -E '\.(md5|sha1|sha256|sha512)$'
 $ZYN publish :app 2>&1 | tidy

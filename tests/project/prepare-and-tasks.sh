@@ -3,7 +3,7 @@ export ZYN_HOME="$PWD/home"
 quiet() { grep -v '^Picked up\|^NOTE: Picked up'; }
 # Paths and hashes that differ from run to run
 here=$(pwd -W 2>/dev/null || pwd)
-tidy() { quiet | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e 's|stuff-[0-9-]*|stuff-HASH|g' -e 's|download [0-9a-f]\{64\}|download SHA|'; }
+tidy() { quiet | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e 's|stuff-[0-9-]*|stuff-HASH|g' -e 's|download [0-9a-f]\{64\} [0-9]*|download SHA SIZE|'; }
 case "$here" in
     /*) url="file://$here/files.zip" ;;
     *) url="file:///$here/files.zip" ;;

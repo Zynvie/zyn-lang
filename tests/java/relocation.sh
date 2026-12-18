@@ -59,7 +59,7 @@ echo "== zyn run: as it is"
 $ZYN run 2>&1 | quiet
 echo "== the jar: moved"
 $ZYN build 2>&1 | quiet
-jar tf build/app-0.1.0.jar | tr -d '\r' | grep 'shout\|Voice\|Deep' | sort
+jar tf build/app-0.1.0.jar | tr -d '\r' | grep 'shout\|Voice\|Deep' | LC_ALL=C sort
 (mkdir -p unpacked && cd unpacked && jar xf ../build/app-0.1.0.jar META-INF/services && ls META-INF/services && cat META-INF/services/* | tr -d '\r')
 java -jar build/app-0.1.0.jar 2>&1 | quiet
 $ZYN project 2>&1 | grep relocate
