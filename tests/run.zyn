@@ -6,6 +6,11 @@
 //     compiler/build/zyn run tests/run.zyn --jvm       also compiles each for the JVM (with javac)
 //     compiler/build/zyn run tests/run.zyn class/      only the cases whose path has "class/" in it
 //     compiler/build/zyn run tests/run.zyn --update    writes what the interpreter does into .expected files
+//     compiler/build/zyn run tests/run.zyn --jobs 1    runs one case at a time (by default, as many as there are
+//                                                      processors; $ZYN_TEST_JOBS sets it too)
+//
+// The cases run side by side: the runner starts copies of itself, each running every Nth case in its own folder of
+// build/tests, with its own Zyn home folder (ZYN_HOME, for Zyn's caches), and shows what they found when all are done.
 //
 // A case is a program, tests/<group>/<name>.zyn, or a folder of them, tests/<group>/<name>/ (which runs main.zyn,
 // and can import the other files). Beside it:
@@ -48,7 +53,7 @@ fn main(args: List<String>) {
     let native = args.contains("--native")
     let jvm = args.contains("--jvm")
     let update = args.contains("--update")
-    let filters = args.filter({ a -> !a.startsWith("--") })
+    let filters = withoutOptionValues(args).filter({ a -> !a.startsWith("--") })
     let compiler = absolute(COMPILER)
     // $ZYN_JVM_COMPILER: a command to use for --jvm instead (like a script running compiler/src/main.zyn from source)
     let jvmCompiler = env("ZYN_JVM_COMPILER") ?? compiler
@@ -58,11 +63,62 @@ fn main(args: List<String>) {
         eprintln("No test cases match {filters}")
         exit(1)
     }
+    let shard = optionValue(args, "--shard")
+    if shard != null {
+        // A copy started by the runner: its share of the cases, with what it found written to a file
+        let parts = shard.split("/")
+        let index = parts[0].toInt().unwrap()
+        let count = parts[1].toInt().unwrap()
+        let report = runCases(cases, { i -> i % count == index }, native, jvm, update, compiler, jvmCompiler)
+        writeFile(shardFile(index), "{report.runs} {report.failures} {report.skipped}\n" + report.findings.map({ f -> "@@ {f.order}\n{f.text}\n" }).joinToString("")).unwrap()
+        return
+    }
     sh("rm -rf {quote(WORK)} && mkdir -p {quote(WORK)}")
+    let jobs = minOf(maxOf(1, (optionValue(args, "--jobs") ?? env("ZYN_TEST_JOBS") ?? processors()).toIntOrNull() ?? 1), maxOf(1, cases.size))
     var runs = 0
     var failures = 0
     var skipped = 0
-    for c in cases {
+    // The copies run the cases while this one checks the formatter
+    let started = if jobs > 1 { startShards(jobs, args, compiler) } else { [] }
+    if formatting {
+        runs += 1
+        let problem = checkFormatting(compiler)
+        if problem != null {
+            failures += 1
+            println(problem)
+        }
+    }
+    let report = if jobs == 1 { runCases(cases, { _ -> true }, native, jvm, update, compiler, jvmCompiler) } else { waitForShards(started) }
+    for f in report.findings.sortedBy({ f -> f.order }) {
+        println(f.text)
+    }
+    runs += report.runs
+    failures += report.failures
+    skipped += report.skipped
+    if !update {
+        println("{runs - failures} passed, {failures} failed" + if skipped > 0 { ", {skipped} skipped" } else { "" })
+    }
+    if failures > 0 {
+        exit(1)
+    }
+}
+
+// What some cases did: how many runs there were, how many failed or were skipped, and what was found (failures,
+// updated files), each with its place in the order of the cases
+data Report(runs: Int, failures: Int, skipped: Int, findings: List<Finding>)
+data Finding(order: Int, text: String)
+
+// Runs the cases whose number [mine] accepts
+fn runCases(cases: List<Case>, mine: (Int) -> Bool, native: Bool, jvm: Bool, update: Bool, compiler: String, jvmCompiler: String): Report {
+    var runs = 0
+    var failures = 0
+    var skipped = 0
+    let findings = mutableListOf<Finding>()
+    for n in 0..<cases.size {
+        if !mine(n) {
+            continue
+        }
+        let c = cases[n]
         if fileExists("tests/{c.path}.skip") {
             skipped += 1
             continue
@@ -79,7 +135,7 @@ fn main(args: List<String>) {
             if update {
                 if actual != expected {
                     writeFile(expectedFile, showExpected(actual)).unwrap()
-                    println("Updated {expectedFile}")
+                    findings.add(Finding(n, "Updated {expectedFile}"))
                 }
                 continue
             }
@@ -95,26 +151,99 @@ fn main(args: List<String>) {
                 problem = compare("{c.path} ({mode} --jvm)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
                     Ran(ran.exitCode, withoutCode(ran.output, mode), ""), false)
             }
-            if problem != null {
+            let found = problem
+            if found != null {
                 failures += 1
-                println(problem)
+                findings.add(Finding(n, found))
             }
         }
     }
-    if formatting {
-        runs += 1
-        let problem = checkFormatting(compiler)
-        if problem != null {
-            failures += 1
-            println(problem)
+    return Report(runs, failures, skipped, findings)
+}
+
+// Starts [jobs] copies of this runner, each with every jobs-th case and a Zyn home folder of its own
+fn startShards(jobs: Int, args: List<String>, compiler: String): List<Process> {
+    let started = mutableListOf<Process>()
+    for i in 0..<jobs {
+        let home = absolute("{WORK}/home-{i}")
+        let command = ["env", "ZYN_HOME={home}", compiler, "run", "tests/run.zyn"] + withoutOptionValues(args) + ["--shard", "{i}/{jobs}"]
+        match startProcess(command) {
+            Ok(p) -> started.add(p)
+            Err(message) -> {
+                eprintln("Couldn't start the tests: {message}")
+                exit(1)
+            }
         }
     }
-    if !update {
-        println("{runs - failures} passed, {failures} failed" + if skipped > 0 { ", {skipped} skipped" } else { "" })
+    return started
+}
+
+// Waits for the copies and puts what they found together
+fn waitForShards(started: List<Process>): Report {
+    var runs = 0
+    var failures = 0
+    var skipped = 0
+    let findings = mutableListOf<Finding>()
+    for i in 0..<started.size {
+        let code = started[i].wait()
+        let text = readFile(shardFile(i)).getOrElse("")
+        if text.isEmpty() {
+            failures += 1
+            findings.add(Finding(-1, "✗ the runner's copy {i} stopped (exit code {code}) before it finished its cases"))
+            continue
+        }
+        let lines = text.split("\n")
+        let totals = lines[0].split(" ")
+        runs += totals[0].toInt().unwrap()
+        failures += totals[1].toInt().unwrap()
+        skipped += totals[2].toInt().unwrap()
+        var order = -1
+        var current = mutableListOf<String>()
+        for line in lines.drop(1) {
+            if line.startsWith("@@ ") {
+                if order >= 0 {
+                    findings.add(Finding(order, current.joinToString("\n")))
+                }
+                order = line.substring(3, line.length).toInt().unwrap()
+                current = mutableListOf<String>()
+            } else {
+                current.add(line)
+            }
+        }
+        if order >= 0 {
+            findings.add(Finding(order, current.joinToString("\n").trim()))
+        }
     }
-    if failures > 0 {
-        exit(1)
+    return Report(runs, failures, skipped, findings)
+}
+
+fn shardFile(index: Int): String = "{WORK}/shard-{index}.txt"
+
+// The value after [name] in [args] (--jobs 4), or null
+fn optionValue(args: List<String>, name: String): String? {
+    let i = args.indexOf(name)
+    return if i >= 0 && i + 1 < args.size { args[i + 1] } else { null }
+}
+
+// How many processors this computer has (2 if it can't tell)
+fn processors(): String = match runCommand(["sh", "-c", "nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2"]) {
+    Ok(r) -> r.output.trim()
+    Err(_) -> "2"
+}
+
+// [args] without the values of --jobs and --shard
+fn withoutOptionValues(args: List<String>): List<String> {
+    let out = mutableListOf<String>()
+    var i = 0
+    while i < args.size {
+        if args[i] == "--jobs" || args[i] == "--shard" {
+            i += 2
+        } else {
+            out.add(args[i])
+            i += 1
+        }
     }
+    return out
 }
 
 // A test case: its path in tests/ without the extension, like "class/extension-functions", and its kind
