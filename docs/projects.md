@@ -378,6 +378,28 @@ Inside the library, its files import each other as they do in its own project. A
 
 A git library is cloned into `~/.zyn/git` (or `$ZYN_HOME/git`), and [zyn.lock](#zyn-lock) keeps the commit its tag or branch was at. So a branch doesn't move on by itself: `zyn deps --update` looks it up again. Git libraries need `git` installed, with your usual login for private repositories. Zyn libraries can't be `compileOnly`, since they're compiled with the program.
 
+## Using your own copy of a library
+
+`substitute(...)` in the dependencies block uses something else in place of a library, wherever it's used: by your build file, or by a library of a library. It's for trying a fix to a library before it's released, or for working on a library and a program together:
+
+```zyn build
+dependencies {
+    implementation("com.google.guava:guava:33.4.0-jre")
+    substitute("com.google.guava:failureaccess", files("../failureaccess/build/failureaccess.jar"))
+    substitute("org.checkerframework:checker-qual", "org.checkerframework:checker-qual:3.49.0")
+    substitute("https://github.com/example/colors.git", project("../colors"))
+}
+```
+
+| Substitution | What's used instead |
+|---|---|
+| `substitute("group:artifact", files(...))` | Local jars or folders, with the library's scope. The library's own dependencies are left out, since the files are all of it |
+| `substitute("group:artifact", "group:artifact:version")` | Another Maven library, or another version of the same one |
+| `substitute(gitUrl, project("../folder"))` | A Zyn library in a folder (your checkout of it), instead of the git library at that URL |
+| `substitute(gitUrl, git(otherUrl, ref))` | Another git library, like your fork |
+
+`zyn deps` shows what was substituted (`org.example:lib -> files(../lib.jar)`). A [module](#modules)'s project has its root project's substitutions too.
+
 ## Modules
 
 A bigger project can be split into modules: folders with a build file each, listed by the build file at the top with `modules(...)`. (These are parts of a project, not the [files that `import` loads](modules.md).)

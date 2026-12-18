@@ -8,7 +8,7 @@
 // A git library is cloned once into ~/.zyn/git/<url's hash>/repo.git, and each commit used is checked out beside it.
 // zyn.lock keeps the commit its ref was found at, so the same code is used until `zyn deps --update`.
 
-import project.{Project, Dependency, SourceLibrary, BUILD_FILE, readProject, sourceDir, packageSegment, describe}
+import project.{Project, Dependency, SourceLibrary, BUILD_FILE, readProject, sourceDir, packageSegment, describe, git}
 import report.{stop, catchingErrors}
 import syntax.token.{Pos}
 import gen.zig.{zynHome, hashName}
@@ -44,10 +44,12 @@ class LibraryFinder(let project: Project, let offline: Bool, let update: Bool, l
     // in a library's libraries are shown at [via], the project's dependency they came through
     fn visit(p: Project, top: Bool, path: List<String>, via: Pos?) {
         for d in p.dependencies {
-            let source = d.source
-            if source == null || (!top && d.kind == "testImplementation") {
+            let given = d.source
+            if given == null || (!top && d.kind == "testImplementation") {
                 continue
             }
+            // A git library may be substituted (by the program's project), wherever it is
+            let source = project.substitutions.find({ x -> x.git() && x.target == given.location })?.source ?? given
             let pos = via ?? d.pos
             let dir = if source.git { checkout(source, pos) } else { source.location }
             let buildFile = "{dir}/{BUILD_FILE}"

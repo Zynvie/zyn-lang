@@ -1,0 +1,49 @@
+exit 0
+stdout
+| == a library of a library, replaced by local jars
+| implementation: compiled against, used when running, and bundled in the jar
+| \--- org.demo:a:1.0
+|      \--- org.demo:b -> files(../my-b.jar)
+|  a-1.0 my-b 
+| org.demo:b compile 0 substituted -
+| substitute: org.demo:b -> files(../my-b.jar)
+| == by another version
+| implementation: compiled against, used when running, and bundled in the jar
+| \--- org.demo:a:1.0
+|      \--- org.demo:b:1.0 -> org.demo:b:2.0
+|  a-1.0 b-2.0 
+| == a library of build.zyn's
+| implementation: compiled against, used when running, and bundled in the jar
+| \--- org.demo:b -> files(../my-b.jar)
+|  my-b 
+| == a git library, replaced by a folder
+| from my folder
+| Cloning file://DIR/words...
+| from git
+| == mistakes
+| Build file error: 'org.demo:b:1.0' isn't a Maven library ("group:artifact", without a version) or a git repository's URL
+|   --> build.zyn:2:16
+|   |
+| 2 |     substitute("org.demo:b:1.0", files("../my-b.jar"))
+|   |                ^
+| Build file error: A Maven library is replaced by files(...) or another Maven library ("group:artifact:version")
+|   --> build.zyn:2:37
+|   |
+| 2 |     substitute("org.demo:b", project("../my-words"))
+|   |                                     ^
+| Build file error: A git library is replaced by project("../folder") or git(...)
+|   --> build.zyn:2:54
+|   |
+| 2 |     substitute("https://example.com/words.git", files("../my-b.jar"))
+|   |                                                      ^
+| Build file error: substitute(...) takes what to replace and what to use instead: substitute("com.example:lib", files("../lib/build/lib.jar")), or substitute("https://example.com/lib.git", project("../lib"))
+|   --> build.zyn:2:15
+|   |
+| 2 |     substitute("org.demo:b")
+|   |               ^
+| Build file error: Not found: DIR/app/../nope.jar
+|   --> build.zyn:7:15
+|   |
+| 7 |     substitute("org.demo:b", files("../nope.jar"))
+|   |               ^
+stderr

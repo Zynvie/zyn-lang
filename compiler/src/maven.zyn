@@ -4,7 +4,7 @@
 // Downloads are kept in ~/.zyn/maven (or $ZYN_HOME/maven), shared by all projects, and the exact artifacts in the
 // project's zyn.lock, so nothing is resolved again until build.zyn changes.
 
-import project.{Project, Repository, Dependency, Coordinates, lockFile, text}
+import project.{Project, Repository, Dependency, Coordinates, Substitution, lockFile, text, git, describe}
 import report.{stop}
 import syntax.token.{Pos}
 import gen.zig.{zynHome, hashName}
@@ -169,7 +169,8 @@ fn readLock(place: LockPlace): Lock? {
 // What zyn.lock depends on: the repositories and Maven dependencies of build.zyn (a SHA-256)
 fn inputKey(project: Project, java: JavaClasses): String {
     let text = project.repositories.map({ r -> "repository {r.url}" }).joinToString("\n") + "\n" +
-        project.dependencies.filter({ d -> d.coordinates != null }).map({ d -> "{d.kind} {d.coordinates?.text() ?? ""}" }).joinToString("\n")
+        project.dependencies.filter({ d -> d.coordinates != null }).map({ d -> "{d.kind} {d.coordinates?.text() ?? ""}" }).joinToString("\n") +
+        project.substitutions.filter({ x -> !x.git() }).map({ x -> "\nsubstitute {x.describe()}" }).joinToString("")
     let file = "{zynHome()}/inputs-{hashName(text)}.txt"
     makeDirectory(zynHome())
     writeFile(file, text)
@@ -192,7 +193,7 @@ fn mavenArtifacts(project: Project, offline: Bool, update: Bool, log: (String) -
     let key = inputKey(project, java)
     let lock = if update { null } else { readLock(project.lockPlace()) }
     if lock != null && lock.key == key {
-        let missing = lock.artifacts.filter({ a -> !fileExists("{localRepository()}/{a.path}") })
+        let missing = lock.artifacts.filter({ a -> a.sha256 != SUBSTITUTED && !fileExists("{localRepository()}/{a.path}") })
         if missing.isNotEmpty() {
             log("Downloading {missing.size} locked {if missing.size == 1 { "library" } else { "libraries" }} of {project.name}...")
             let maven = Maven(project.repositories, offline, update, java, log)
@@ -299,6 +300,9 @@ class DepNode(let group: String, let artifact: String, let version: String, let 
     var finalScope = ""
     // For a snapshot, the version of the file used (1.0-20240101.120000-1)
     var resolvedVersion = ""
+    // When substituted: the files used instead ("files(a.jar)"), or the library it replaced ("org.x:lib:1.0")
+    var replacedBy = ""
+    var replaced = ""
 }
 
 fn DepNode.conflictKey(): String = "{group}:{artifact}:{ext}:{classifier ?? ""}"
@@ -403,6 +407,20 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
     var systemProps: Map<String, String>? = null
     // The dependency of build.zyn being resolved (where errors point)
     var currentPos: Pos? = null
+    // The project's substitutions of Maven libraries
+    var substitutions: List<Substitution> = []
+
+    fn substitutionOf(group: String, artifact: String): Substitution? = substitutions.find({ x -> x.target == "{group}:{artifact}" })
+
+    // The node of a library substituted by files: it depends on nothing (the files are what it is)
+    fn substitutedNode(parent: DepNode?, group: String, artifact: String, scope: String, depth: Int, x: Substitution, pos: Pos?): DepNode {
+        let node = DepNode(group, artifact, "", "jar", null, scope, depth, parent, pos)
+        node.replacedBy = "files({(x.files ?? []).joinToString(", ")})"
+        if parent != null {
+            parent.children.add(node)
+        }
+        return node
+    }
 
     fn properties(): Map<String, String> {
         let known = systemProps
@@ -829,13 +847,20 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
 
     // Resolves every Maven dependency of [project], with what they depend on
     fn resolve(project: Project): Resolution {
+        substitutions = project.substitutions.filter({ x -> !x.git() })
         let roots = mutableListOf<DepNode>()
         for d in project.dependencies {
-            let c = d.coordinates
-            if c == null {
+            let given = d.coordinates
+            if given == null {
                 continue
             }
             currentPos = d.pos
+            let x = substitutionOf(given.group, given.artifact)
+            if x != null && x.files != null {
+                roots.add(substitutedNode(null, given.group, given.artifact, scopeOf(d.kind), 1, x, d.pos))
+                continue
+            }
+            let c = x?.coordinates ?? given
             let version = if c.version.endsWith("+") {
                 newestMatching(c, d.pos)
             } else if isVersionRange(c.version) {
@@ -844,8 +869,11 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
                 c.version
             }
             let dep = MavenDep(c.group, c.artifact, version, "jar", c.classifier, scopeOf(d.kind), false, [])
-            let node = addNode(null, dep, 1, [], [], d.pos)
+            let node = addNode(null, dep, 1, [], [], d.pos, false)
             if node != null {
+                if x != null {
+                    node.replaced = given.text()
+                }
                 roots.add(node)
             }
         }
@@ -913,6 +941,10 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
             next += 1
         }
         for n in ordered {
+            if n.replacedBy != "" {
+                artifacts.add(LockedArtifact("{n.group}:{n.artifact}", if n.finalScope == "" { "compile" } else { n.finalScope }, 0, SUBSTITUTED, "-"))
+                continue
+            }
             if n.ext != "jar" || n.finalScope == "system" {
                 continue
             }
@@ -937,7 +969,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
     }
 
     // Adds the node for [dep] (and, below it, what it depends on). Null if it's left out
-    fn addNode(parent: DepNode?, dep: MavenDep, depth: Int, exclusions: List<String>, path: List<String>, pos: Pos?): DepNode? {
+    fn addNode(parent: DepNode?, dep: MavenDep, depth: Int, exclusions: List<String>, path: List<String>, pos: Pos?, substitute: Bool = true): DepNode? {
         if depth >= 2 && (dep.scope == "test" || dep.scope == "provided" || dep.optional) {
             return null
         }
@@ -947,6 +979,18 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
         var group = dep.group
         var artifact = dep.artifact
         var version = dep.version ?? ""
+        var replaced = ""
+        let x = if substitute { substitutionOf(group, artifact) } else { null }
+        if x != null {
+            let c = x.coordinates
+            if c == null {
+                return substitutedNode(parent, group, artifact, dep.scope ?? "compile", depth, x, pos)
+            }
+            replaced = "{group}:{artifact}:{version}"
+            group = c.group
+            artifact = c.artifact
+            version = c.version
+        }
         if isVersionRange(version) {
             version = versionInRange(group, artifact, version)
         }
@@ -970,8 +1014,9 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
             pom = effectivePom(group, artifact, version)
             moves += 1
         }
-        let classifier = dep.classifier ?? classifierOf(dep.type)
+        let classifier = x?.coordinates?.classifier ?? dep.classifier ?? classifierOf(dep.type)
         let node = DepNode(group, artifact, version, extensionOf(dep.type), classifier, dep.scope ?? "compile", depth, parent, pos)
+        node.replaced = replaced
         if parent != null {
             parent.children.add(node)
         }
@@ -986,6 +1031,9 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
         return node
     }
 }
+
+// The sha256 of a locked artifact that's substituted by files: its files are the substitution's
+let SUBSTITUTED = "substituted"
 
 fn preorder(n: DepNode, out: MutableList<DepNode>) {
     out.add(n)
@@ -1063,7 +1111,10 @@ fn dependencyTree(roots: List<DepNode>): String {
 }
 
 fn treeLines(n: DepNode, prefix: String, last: Bool, sb: StringBuilder) {
-    sb.append(prefix + (if last { "\\--- " } else { "+--- " }) + "{n.group}:{n.artifact}:{if n.resolvedVersion != "" { n.resolvedVersion } else { n.version }}" + (if n.classifier != null { " ({n.classifier})" } else { "" }) + "\n")
+    let name = if n.replacedBy != "" { "{n.group}:{n.artifact} -> {n.replacedBy}" } else {
+        (if n.replaced != "" { "{n.replaced} -> " } else { "" }) + "{n.group}:{n.artifact}:{if n.resolvedVersion != "" { n.resolvedVersion } else { n.version }}" + (if n.classifier != null { " ({n.classifier})" } else { "" })
+    }
+    sb.append(prefix + (if last { "\\--- " } else { "+--- " }) + name + "\n")
     let children = n.children.filter({ c -> c.alive })
     for i in 0..<children.size {
         treeLines(children[i], prefix + if last { "     " } else { "|    " }, i == children.size - 1, sb)

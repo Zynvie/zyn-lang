@@ -34,6 +34,21 @@ data Dependency(kind: String, coordinates: Coordinates?, files: List<String>?, p
 // a git repository ([git]: [location] is its URL, [ref] a tag, branch or commit, "" for the default branch)
 data SourceLibrary(git: Bool, location: String, ref: String)
 
+// substitute(target, replacement) in the dependencies block: [target] is a Maven library ("group:artifact"), used
+// instead as [coordinates] (another Maven library) or [files] (local jars), or a git library's URL, used instead as
+// [source] (a project in a folder, or another git library). It works wherever the target is in the tree. [dir]: the
+// folder of the build file that says it, which [files] are from
+data Substitution(target: String, coordinates: Coordinates?, files: List<String>?, source: SourceLibrary?, pos: Pos, dir: String)
+
+fn Substitution.git(): Bool = target.contains("://") || target.startsWith("git@")
+
+fn Substitution.describe(): String {
+    let c = coordinates
+    let f = files
+    let s = source
+    return target + " -> " + if c != null { c.text() } else if f != null { "files({f.joinToString(", ")})" } else if s != null { s.describe() } else { "?" }
+}
+
 fn SourceLibrary.describe(): String = if git { "git({location}" + (if ref.isEmpty() { "" } else { ", {ref}" }) + ")" } else { "project({location})" }
 
 data KeyValue(key: String, value: String)
@@ -60,7 +75,8 @@ data Task(name: String, description: String, dependsOn: List<String>, steps: Lis
 // [placeholders]: what ${key} becomes in the text files of resources/ (nothing at all without [expandResources])
 data Project(dir: String, name: String, version: String, main: String, repositories: List<Repository>, dependencies: List<Dependency>, group: String,
     javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions,
-    prepares: List<Prepare>, tasks: List<Task>, modules: List<String> = [], rootDir: String? = null, moduleName: String? = null)
+    prepares: List<Prepare>, tasks: List<Task>, modules: List<String> = [], rootDir: String? = null, moduleName: String? = null,
+    substitutions: List<Substitution> = [])
 
 // A project's modules are folders with projects of their own, which it lists with modules("core", "app"). A module
 // knows its root project ([rootDir]) and its name there ([moduleName]): they share the root's zyn.lock, its
@@ -282,6 +298,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     let repositories = mutableListOf<Repository>()
     var defaultRepositories = true
     let dependencies = mutableListOf<Dependency>()
+    let substitutions = mutableListOf<Substitution>()
     let seenBlocks = mutableListOf<String>()
     var javaVersion: Int? = null
     let placeholders = mutableListOf<KeyValue>()
@@ -382,18 +399,25 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
         // project(":name"): a module of this project, or of the project this is a module of
         let moduleBase = if r != null { r.dir } else { dir }
         let moduleNames = if r != null { r.project.modules } else { modules }
-        let resolved = dependencies.map({ d ->
-            let source = d.source
+        let inModules = { source: SourceLibrary?, pos: Pos ->
             if source == null || source.git || !source.location.startsWith(":") {
-                d
+                source
             } else {
                 let wanted = source.location.substring(1)
                 if !moduleNames.contains(wanted) {
-                    buildError(if moduleNames.isEmpty() { "There are no modules: a project lists them with modules(\"core\", ...)" } else { "There's no module '{wanted}'" + hint(wanted, moduleNames, "The modules are") }, d.pos)
+                    buildError(if moduleNames.isEmpty() { "There are no modules: a project lists them with modules(\"core\", ...)" } else { "There's no module '{wanted}'" + hint(wanted, moduleNames, "The modules are") }, pos)
                 }
-                Dependency(d.kind, null, null, d.pos, SourceLibrary(false, normalize(absolutePath("{moduleBase}/{wanted}")), ""))
+                SourceLibrary(false, normalize(absolutePath("{moduleBase}/{wanted}")), "")
             }
-        })
+        }
+        let resolved = dependencies.map({ d -> d.copy(source = inModules(d.source, d.pos)) })
+        // A module has its root project's substitutions too (its own come first)
+        let substituted = substitutions.map({ x -> x.copy(source = inModules(x.source, x.pos)) }).toMutableList()
+        for x in r?.project?.substitutions ?? [] {
+            if !substituted.any({ o -> o.target == x.target }) {
+                substituted.add(x)
+            }
+        }
         for t in tasks {
             for other in t.dependsOn {
                 if !tasks.any({ o -> o.name == other }) {
@@ -402,7 +426,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
             }
         }
         return Project(dir, name, properties["version"] ?? r?.project?.version ?? "0.1.0", main, repos, resolved, group, javaVersion, placeholders,
-            expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar), prepares, tasks, modules, r?.dir, r?.name)
+            expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar), prepares, tasks, modules, r?.dir, r?.name, substituted)
     }
 
     // modules("core", "app"): the folders of the project's modules, each with a build.zyn
@@ -904,7 +928,11 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     }
 
     fn dependency(stmt: Stmt) {
-        let c = call(stmt, "dependencies", DEPENDENCY_KINDS)
+        let c = call(stmt, "dependencies", DEPENDENCY_KINDS + ["substitute"])
+        if c.name == "substitute" {
+            substitute(c)
+            return
+        }
         if c.args.size != 1 {
             buildError("{c.name}(...) takes one dependency: {c.name}(\"group:artifact:version\") or {c.name}(files(\"libs/x.jar\"))", c.pos)
         }
@@ -925,6 +953,44 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
                 dependencies.add(Dependency(c.name, coordinates, null, arg.pos))
             }
             _ -> buildError("{c.name}(...) takes \"group:artifact:version\" or files(...)", arg.pos)
+        }
+    }
+
+    // substitute("group:artifact", files(...) or "group:artifact:version"), or substitute(git URL, project(...) or git(...))
+    fn substitute(c: BlockCall) {
+        let usage = "substitute(...) takes what to replace and what to use instead: substitute(\"com.example:lib\", files(\"../lib/build/lib.jar\")), or substitute(\"https://example.com/lib.git\", project(\"../lib\"))"
+        if c.args.size != 2 {
+            buildError(usage, c.pos)
+        }
+        let target = match c.args[0].value {
+            Text(t) -> t
+            _ -> buildError(usage, c.args[0].pos)
+        }
+        if substitutions.any({ x -> x.target == target }) {
+            buildError("'{target}' is already substituted", c.args[0].pos)
+        }
+        let replacement = c.args[1]
+        if target.contains("://") || target.startsWith("git@") {
+            match replacement.value {
+                Source(library) -> substitutions.add(Substitution(target, null, null, library, c.pos, dir))
+                _ -> buildError("A git library is replaced by project(\"../folder\") or git(...)", replacement.pos)
+            }
+            return
+        }
+        let parts = target.split(":")
+        if parts.size != 2 || parts.any({ p -> p.isEmpty() || p.toList().any({ ch -> ch.isWhitespace() }) }) {
+            buildError("'{target}' isn't a Maven library (\"group:artifact\", without a version) or a git repository's URL", c.args[0].pos)
+        }
+        match replacement.value {
+            Paths(paths) -> substitutions.add(Substitution(target, null, paths, null, c.pos, dir))
+            Text(t) -> {
+                let coordinates = parseCoordinates(t)
+                if coordinates == null {
+                    buildError("'{t}' isn't a Maven dependency. Write it as \"group:artifact:version\"", replacement.pos)
+                }
+                substitutions.add(Substitution(target, coordinates, null, null, c.pos, dir))
+            }
+            _ -> buildError("A Maven library is replaced by files(...) or another Maven library (\"group:artifact:version\")", replacement.pos)
         }
     }
 

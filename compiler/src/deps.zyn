@@ -4,6 +4,7 @@
 // |--------------------|---------|-----|------|--------------------|
 // | implementation     | yes     | yes | yes  | yes                |
 // | compileOnly        | yes     | no  | yes  | no                 |
+// | runtimeOnly        | no      | yes | yes  | yes                |
 // | testImplementation | no      | no  | yes  | no                 |
 //
 // What implementation and compileOnly libraries depend on comes along, with Maven's rules (see maven.zyn).
@@ -13,7 +14,7 @@ import report.{stop}
 import syntax.token.{Pos}
 import paths.{isAbsolute, normalize}
 import gen.zig.{onWindows}
-import maven.{LockedArtifact, mavenArtifacts, localRepository}
+import maven.{LockedArtifact, mavenArtifacts, localRepository, SUBSTITUTED}
 import tasks.{runPrepares, unprepared, deleteAll}
 import libraries.{LibraryFinder, withLibraryDependencies}
 import check.java.{JavaClasses}
@@ -110,8 +111,25 @@ fn projectClasspaths(own: Project, offline: Bool, update: Bool, mayPrepare: Bool
     }
     let maven = mavenArtifacts(project, offline, update, log)
     let repo = localRepository()
+    // A Maven library substituted by files is those files
+    let filesOf = { a: LockedArtifact ->
+        if a.sha256 != SUBSTITUTED {
+            ["{repo}/{a.path}"]
+        } else {
+            let x = project.substitutions.find({ x -> x.target == a.id })
+            let found = mutableListOf<String>()
+            for path in x?.files ?? [] {
+                let entries = expandClasspath(path, x?.dir ?? project.dir)
+                if entries.missing.isNotEmpty() {
+                    stop("Build file error", "Not found: {entries.missing[0]}", x?.pos ?? Pos(0, 0, ""))
+                }
+                found.addAll(entries.files)
+            }
+            found
+        }
+    }
     let of = { kinds: List<String>, scopes: List<String> ->
-        (kinds.flatMap({ k -> local[k] ?? [] }) + maven.filter({ a -> scopes.contains(a.scope) }).map({ a -> "{repo}/{a.path}" })).distinct()
+        (kinds.flatMap({ k -> local[k] ?? [] }) + maven.filter({ a -> scopes.contains(a.scope) }).flatMap(filesOf)).distinct()
     }
     let compile = of(["implementation", "compileOnly"], ["compile", "provided", "system"])
     let runtime = of(["implementation", "runtimeOnly"], ["compile", "runtime"])
