@@ -189,3 +189,7 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 
 - [DESIGN.md](DESIGN.md): the language design and roadmap
 - [examples/tour.zyn](examples/tour.zyn): a tour of every planned feature
+
+## License
+
+All rights reserved: see [LICENSE](LICENSE). The code is public to read, but using, copying or distributing it needs permission.
