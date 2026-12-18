@@ -32,6 +32,8 @@ resources/
 └── images/logo.png   → images/logo.png in the jar
 ```
 
+They're there when the program runs on the JVM too (`zyn run` and `zyn test`, with a Java library), so a program can read them as Java does, with `getResourceAsStream`.
+
 ## How fast
 
 Running `fib(27)` and a 3-million-step loop:

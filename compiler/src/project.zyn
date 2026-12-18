@@ -103,12 +103,12 @@ data Prepare(name: String, steps: List<Step>, dir: String, pos: Pos)
 data Task(name: String, description: String, dependsOn: List<String>, steps: List<Step>, pos: Pos)
 
 // [dir] is absolute; [main] is from it. [javaVersion]: the Java the project needs (and compiles for), if it says.
-// [placeholders]: what ${key} becomes in the text files of resources/ (nothing at all without [expandResources])
+// [javaVersionPos]: where build.zyn sets it (for editors). [placeholders]: what ${key} becomes in the text files of resources/ (nothing at all without [expandResources])
 data Project(dir: String, name: String, version: String, main: String, repositories: List<Repository>, dependencies: List<Dependency>, group: String,
     javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions,
     prepares: List<Prepare>, tasks: List<Task>, modules: List<String> = [], rootDir: String? = null, moduleName: String? = null,
     substitutions: List<Substitution> = [], exclusions: List<String> = [], publishing: Publishing? = null, strict: Bool = false,
-    template: Template? = null)
+    template: Template? = null, javaVersionPos: Pos? = null)
 
 // A project's modules are folders with projects of their own, which it lists with modules("core", "app"). A module
 // knows its root project ([rootDir]) and its name there ([moduleName]): they share the root's zyn.lock, its
@@ -342,6 +342,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     let exclusions = mutableListOf<String>()
     let seenBlocks = mutableListOf<String>()
     var javaVersion: Int? = null
+    var javaVersionPos: Pos? = null
     let placeholders = mutableListOf<KeyValue>()
     var expandResources = true
     let buildInfo = mutableListOf<BuildInfoField>()
@@ -486,7 +487,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
             (exclusions + (r?.project?.exclusions ?? [])).distinct(), publishing,
             // A module is strict when its root project is, unless it says otherwise
             if properties.containsKey("strict") { properties["strict"] == "true" } else { r?.project?.strict ?? false },
-            if seenBlocks.contains("template") { Template(templateDescription, templatePlaceholders) } else { null })
+            if seenBlocks.contains("template") { Template(templateDescription, templatePlaceholders) } else { null }, javaVersionPos)
     }
 
     // modules("core", "app"): the folders of the project's modules, each with a build.zyn
@@ -739,6 +740,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
                     buildError("Zyn needs Java {OLDEST_JAVA} or newer", set.pos)
                 }
                 javaVersion = n
+                javaVersionPos = set.pos
             }
             _ -> buildError("version is a number, like 21", set.pos)
         }

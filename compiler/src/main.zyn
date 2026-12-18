@@ -1470,8 +1470,9 @@ fn debugTarget(launch: Launch, say: (String) -> Unit): Result<Prepared, String> 
     if checked.checker.usesJava || launch.jvm {
         // On the JVM, as zyn run runs it: Zyn's debugger for the JVM takes over
         let built = compileForJvm(program, checked)
+        let resources = runResources(program, checked.checker.loader.java)
         checked.checker.loader.java.close()
-        let command = jvmCommand(program, built, testMode, launch.args)
+        let command = jvmCommand(program, built, testMode, launch.args, resources)
         return Ok(OnJvm(JvmTarget(command, command.indexOf(jdkCommand("java")) + 1, program.name, normalize(path), root)))
     }
     return Ok(Interpreted(DebugTarget(checked.checker.loader, checked.program, checked.prelude, program.name, normalize(path), program.root, testMode, launch.args)))
@@ -1670,8 +1671,13 @@ fn testProject(ws: Workspace, extra: List<String>, only: String?, backend: Strin
         }
         let relative = relativeTo(file, project.sourceDir()) ?? nameOf(file)
         let suite = relative.substring(0, relative.length - 4).replace("/", ".")
-        let r = testFile(programIn(ws, file, false, extra, true, only), backend)
-        writeFile("{reports}/TEST-{suite}.xml", if r == null { junitReport(suite, "", "{shortPath(file)} has errors, so its tests didn't run", false) } else { junitReport(suite, r.output, r.errorOutput, true) })
+        // The errors are shown, and go in the report too
+        let errors = StringBuilder()
+        let r = testFile(programIn(ws, file, false, extra, true, only), backend, { text ->
+            eprintln(text)
+            errors.append(text + "\n")
+        })
+        writeFile("{reports}/TEST-{suite}.xml", if r == null { junitReport(suite, "", "{shortPath(file)} has errors, so its tests didn't run:\n\n{errors}", false) } else { junitReport(suite, r.output, r.errorOutput, true) })
         if r == null {
             worst = maxOf(worst, 65)
             continue
@@ -1709,9 +1715,9 @@ fn testProject(ws: Workspace, extra: List<String>, only: String?, backend: Strin
 
 // Tests one file of a project: its output (with the line of code after each failure's location), error output
 // and exit code. Null if it has errors found before running
-fn testFile(target: Program, backend: String): CommandResult? {
+fn testFile(target: Program, backend: String, say: (String) -> Unit): CommandResult? {
     if backend != "native" {
-        let checked = check(target, true)
+        let checked = check(target, true, say)
         if checked == null {
             return null
         }
@@ -1721,7 +1727,7 @@ fn testFile(target: Program, backend: String): CommandResult? {
         let r = interpret(checked.checker.loader, checked.program, checked.prelude, target.name, true, [], true)
         return CommandResult(r.exitCode, r.output, "")
     }
-    let c = compileToC(target, true)
+    let c = compileToC(target, true, say)
     if c == null {
         return null
     }
@@ -1976,8 +1982,9 @@ fn requireJava(java: JavaClasses, version: Int) {
 // has only the exit code), or with [captured] output
 fn runOnJvm(target: Program, checked: Checked, testMode: Bool, programArgs: List<String>, captured: Bool): CommandResult {
     let built = compileForJvm(target, checked)
+    let resources = runResources(target, checked.checker.loader.java)
     checked.checker.loader.java.close()
-    let command = jvmCommand(target, built, testMode, programArgs)
+    let command = jvmCommand(target, built, testMode, programArgs, resources)
     if captured {
         return match runCommand(command) {
             Ok(r) -> r
@@ -1993,14 +2000,40 @@ fn runOnJvm(target: Program, checked: Checked, testMode: Bool, programArgs: List
     }
 }
 
-// The command that runs a program compiled for the JVM (or, with [testMode], its tests)
-fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: List<String>): List<String> {
-    let cp = classpathText([built.runtime, built.classes] + target.runtime)
+// The resources a program runs with on the JVM, as zyn build puts them in its jar: resources/ (the project's, or
+// next to the file), or null if there's none. A project's get its placeholders filled in, in a jar of their own
+fn runResources(target: Program, java: JavaClasses): String? {
+    let project = target.project
+    let dir = if project != null { project.resourcesDir() } else { (parentOf(absolutePath(target.path)) ?? ".") + "/resources" }
+    if !isDirectory(dir) {
+        return null
+    }
+    if project == null || !project.expandResources {
+        return dir
+    }
+    let jar = "{project.outputDir()}/run/resources.jar"
+    makeDirectory("{project.outputDir()}/run")
+    let placeholders = jarOptions(project).filter({ o -> o.startsWith("P:") })
+    return match java.jar(jar, "", "Zyn {ZYN_VERSION}", ["R:{dir}"] + placeholders) {
+        Ok(_) -> jar
+        Err(message) -> {
+            eprintln("Warning: the resources' placeholders couldn't be filled in ({message}): the program has resources/ as it is")
+            dir
+        }
+    }
+}
+
+// The command that runs a program compiled for the JVM (or, with [testMode], its tests), with [resources] (from
+// runResources) on its classpath
+fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: List<String>, resources: String?): List<String> {
+    let cp = classpathText([built.runtime, built.classes] + (if resources != null { [resources] } else { [] }) + target.runtime)
     // Java reads the command line in the system's encoding: UTF-8 unless a locale says otherwise
     let locale = env("LC_ALL") ?? env("LC_CTYPE") ?? env("LANG") ?? ""
     let utf8 = onWindows() || locale.lowercase().contains("utf-8") || locale.lowercase().contains("utf8")
     // Where the sources are, so errors can show their line of code
-    let sourcesAt = ["-Dzyn.sources={absolutePath(if target.root == "" { "." } else { target.root })}", "-Dzyn.mainName={target.name}", "-Dzyn.mainPath={absolutePath(target.path)}"]
+    let libraries = target.libraries.keys.map({ name -> "{name}={absolutePath(target.libraries[name] ?? "")}" })
+    let sourcesAt = ["-Dzyn.sources={absolutePath(if target.root == "" { "." } else { target.root })}", "-Dzyn.mainName={target.name}", "-Dzyn.mainPath={absolutePath(target.path)}"] +
+        (if libraries.isEmpty() { [] } else { ["-Dzyn.libraries=" + libraries.joinToString("|")] })
     let start = (if utf8 { [] } else { ["env", "LC_ALL=C.UTF-8"] }) + [jdkCommand("java")] + sourcesAt + ["-cp", cp]
     return if testMode {
         start + ["zyn.runtime.Zyn", "--test", built.mainClass, target.name]
@@ -2010,8 +2043,8 @@ fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: Lis
 }
 
 // A program as C, or null after showing its errors. With [testMode], the program runs the main file's tests
-fn compileToC(target: Program, testMode: Bool): String? {
-    let checked = check(target, true)
+fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text -> eprintln(text) }): String? {
+    let checked = check(target, true, say)
     if checked == null {
         return null
     }
@@ -2021,7 +2054,7 @@ fn compileToC(target: Program, testMode: Bool): String? {
             ImportStmt(_, _, p, _, _, _) -> p
             _ -> Pos(1, 1, target.name)
         }
-        eprintln(formatError("Compile error", "Native programs can't use Java classes: build this one for the JVM (zyn build without --native)", at))
+        say(formatError("Compile error", "Native programs can't use Java classes: build this one for the JVM (zyn build without --native)", at))
         return null
     }
     let files = programFiles(checked.checker, checked.program, checked.prelude, target.name)

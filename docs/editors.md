@@ -128,7 +128,7 @@ Other editors start `zyn dap` and talk to it over stdin and stdout; the launch a
 
 ## Projects
 
-In a [project](projects.md), the language server uses the project's libraries, so classes from Maven dependencies type-check and complete as you type. It checks `build.zyn` too, with completion for what each block can have. When `build.zyn` is saved, the project is read again; new libraries download in the background, and then open files are checked again.
+In a [project](projects.md), the language server uses the project's libraries, so classes from Maven dependencies type-check and complete as you type. It checks `build.zyn` too, with completion for what each block can have. When `build.zyn` is saved, the project is read again; new libraries download in the background, and then open files are checked again. The same happens when the project's `.java` files change, so their classes are compiled again and the Zyn code using them sees the change. A `java { version }` newer than the Java Zyn uses is underlined, since building would stop.
 
 ## Warnings
 

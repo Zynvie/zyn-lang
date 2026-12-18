@@ -8,7 +8,7 @@
 
 import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
-import check.modules.{ModuleLoader}
+import check.modules.{ModuleLoader, javaClassesFor}
 import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, pos, id}
 import check.checker.{Checker, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
@@ -156,6 +156,8 @@ fn signature(name: String, sig: Sig, constructor: Bool = false): String {
 class ProjectState(let dir: String, let project: Project?, let error: StopError?) {
     // The jars of its libraries (what its tests use, which is all of them), and why they couldn't be had
     var classpath: List<String> = []
+    // The version of the Java zyn runs Java programs with, once asked
+    var javaFound: Int? = null
     var dependencyError: StopError? = null
     // The folders of its Zyn libraries' files, by the name they're imported by
     var libraries: Map<String, String> = mutableMapOf()
@@ -213,6 +215,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     var watchFiles = false
     // Jars for Java classes, from the "classpath" setting
     var classpath: List<String> = []
+    // The version of the Java zyn runs Java programs with, once asked
+    var javaFound: Int? = null
 
     fn respond(id: Json, result: Json) {
         send(jobj(["jsonrpc": jstr("2.0"), "id": id, "result": result]))
@@ -313,13 +317,16 @@ class LanguageServer(let output: (Json) -> Unit) {
                 if file != null && nameOf(file) == BUILD_FILE {
                     projects.remove(parentOf(absolutePath(file)) ?? "/")
                     changed(docs.keys)
+                } else if file != null && file.endsWith(".java") && forgetProjectOf(file) {
+                    changed(docs.keys)
                 }
                 return null
             }
             "initialized" -> {
-                // Ask to hear of .zyn files changed outside the editor (by git, or another program)
+                // Ask to hear of .zyn files changed outside the editor (by git, or another program), and of a
+                // project's Java files (compiled again when they change)
                 if watchFiles {
-                    let watchers = jarray([jobj(["globPattern": jstr("**/*.zyn")])])
+                    let watchers = jarray([jobj(["globPattern": jstr("**/*.zyn")]), jobj(["globPattern": jstr("**/*.java")])])
                     let registration = jobj(["id": jstr("zyn-files"), "method": jstr("workspace/didChangeWatchedFiles"),
                         "registerOptions": jobj(["watchers": watchers])])
                     send(jobj(["jsonrpc": jstr("2.0"), "id": jstr("register-zyn-files"), "method": jstr("client/registerCapability"),
@@ -336,6 +343,13 @@ class LanguageServer(let output: (Json) -> Unit) {
                     if file != null && nameOf(file) == BUILD_FILE {
                         projects.remove(parentOf(absolutePath(file)) ?? "/")
                         buildChanged = true
+                    }
+                    if file != null && file.endsWith(".java") {
+                        // The project reads its Java files again, compiling them if they changed
+                        if forgetProjectOf(file) {
+                            buildChanged = true
+                        }
+                        continue
                     }
                     // Open documents are what the editor has, not what's on disk
                     if !docs.containsKey(u) {
@@ -629,6 +643,27 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     fn analyze(uri: String): Analysis = analyzeDocument(uri, docs[uri] ?? "", docs, null)
 
+    // Forgets what's known of the project [file] is in, if it's in one, so it's read again when needed (with its
+    // Java files compiled again, if they changed). False if it isn't in a known project
+    fn forgetProjectOf(file: String): Bool {
+        let dir = findProjectDir(file)
+        return dir != null && projects.remove(dir) != null
+    }
+
+    // The version of the Java zyn runs Java programs with (JAVA_HOME's, or else the PATH's), or 0 if there's none.
+    // Asked once
+    fn runningJava(): Int {
+        let known = javaFound
+        if known != null {
+            return known
+        }
+        let found = javaClassesFor([]).systemProperties()["java.specification.version"] ?? ""
+        // "1.8" for Java 8, "21" for 21
+        let version = (if found.startsWith("1.") { found.substring(2) } else { found }).toIntOrNull() ?? 0
+        javaFound = version
+        return version
+    }
+
     // Checks [text] as the document [uri] (which may differ from what's open: completion adds a marker), with
     // [openDocs] as the open documents
     fn analyzeDocument(uri: String, text: String, openDocs: Map<String, String>, probe: String?): Analysis {
@@ -681,11 +716,20 @@ class LanguageServer(let output: (Json) -> Unit) {
         })
         match result {
             Err(e) -> diagnostics.add(problemOf(e))
-            Ok(_) -> {
+            Ok(project) -> {
                 // Problems with the dependencies, as of the last save
                 let problem = projectOf(path)?.dependencyError
                 if problem != null && readFile(path).getOrElse("") == text {
                     diagnostics.add(problemOf(problem))
+                }
+                // A Java version this computer's Java is older than: zyn build, run and test stop
+                let needed = project.javaVersion
+                let at = project.javaVersionPos
+                if needed != null && at != null {
+                    let running = runningJava()
+                    if running > 0 && running < needed {
+                        diagnostics.add(Problem("Warning", "This project requires Java {needed}+, newer than the Java zyn uses (JAVA_HOME's, or else the PATH's): zyn build, run and test will stop. Install Java {needed} or newer, and set JAVA_HOME to it", at))
+                    }
                 }
             }
         }

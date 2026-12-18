@@ -67,11 +67,14 @@ fn junitReport(suite: String, output: String, errorOutput: String, compiled: Boo
     }
     if !compiled {
         let message = errorOutput.trim()
+        // The first line, without the colon before the errors
+        let first = message.lines().firstOrNull() ?? ""
+        let summary = if first.endsWith(":") { first.substring(0, first.length - 1) } else { first }
         out.append("  <testcase name=\"(compiling)\" classname=\"{xmlText(suite)}\" time=\"0\">\n")
-        out.append("    <error message=\"{xmlText(message.lines().firstOrNull() ?? "")}\">{xmlText(message)}</error>\n  </testcase>\n")
+        out.append("    <error message=\"{xmlText(summary)}\">{xmlText(message)}</error>\n  </testcase>\n")
     }
     out.append("  <system-out>{xmlText(read.other)}</system-out>\n")
-    out.append("  <system-err>{xmlText(if compiled { errorOutput.trim() } else { "" })}</system-err>\n")
+    out.append("  <system-err>{xmlText(errorOutput.trim())}</system-err>\n")
     out.append("</testsuite>\n")
     return out.toString()
 }

@@ -65,3 +65,10 @@ appBuild 'git("text-utils")'
 $ZYN run 2>&1 | tidy
 printf 'project {\n    name = "app"\n}\n\ndependencies {\n    compileOnly(project("../colors"))\n}\n' > build.zyn
 $ZYN run 2>&1 | tidy
+echo "== a runtime error in a library shows its line of code (interpreted, and on the JVM)"
+printf 'project {\n    name = "colors"\n}\n' > ../colors/build.zyn
+printf 'fn favorite(): String = "green"\n\nfn pick(n: Int): String = ["red", "green"][n]\n' > ../colors/src/names.zyn
+appBuild 'project("../colors")'
+printf 'import colors.names.{pick}\n\nfn main() {\n    println(pick(5))\n}\n' > src/main.zyn
+$ZYN run 2>&1 | tidy
+$ZYN run --jvm 2>&1 | tidy

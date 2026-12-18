@@ -246,7 +246,7 @@ java {
 }
 ```
 
-When the program runs on the JVM, or is built into a jar, Zyn checks the JDK it uses (`JAVA_HOME`'s, or else the one on the `PATH`). An older JDK stops it with an error that names the version needed; Zyn never downloads a JDK itself. The program and Zyn's runtime are compiled for that version (`javac --release`), so the jar runs on Java 21 even when it's built with Java 25. The oldest version is 17.
+When the program runs on the JVM, or is built into a jar, Zyn checks the JDK it uses (`JAVA_HOME`'s, or else the one on the `PATH`). An older JDK stops it with an error that names the version needed; Zyn never downloads a JDK itself. The program and Zyn's runtime are compiled for that version (`javac --release`), so the jar runs on Java 21 even when it's built with Java 25. The oldest version is 17. The language server warns about it too, on the build file's `version`.
 
 Without a `java` block, the jar is compiled for the JDK that builds it.
 
@@ -269,6 +269,8 @@ api-version: '${apiVersion}'
 ```
 
 goes into the jar of version 1.0.0 as `version: 1.0.0`, and so on. Only these keys are replaced: any other `${...}` stays as it is, and so do binary files. `placeholders = false` in the block turns this off.
+
+`zyn run` and `zyn test` put the resources on the classpath too when the program runs on the JVM, with their keys replaced the same way.
 
 ### buildInfo
 
@@ -648,7 +650,7 @@ At the root of a project with [modules](#modules), `zyn publish` publishes each 
 
 ## Test reports
 
-`zyn test` in a project also writes a report for each file with tests to `build/test-results`, in the JUnit XML that CI services (GitHub Actions, GitLab, Jenkins) and IDEs read, the same as Gradle's: `TEST-util.text.xml` for `src/util/text.zyn`. Each test is a test case, with its failure's message and where it happened; what the tests printed is in the report too. A file that doesn't compile is reported as an error. The reports of the last run replace the earlier ones.
+`zyn test` in a project also writes a report for each file with tests to `build/test-results`, in the JUnit XML that CI services (GitHub Actions, GitLab, Jenkins) and IDEs read, the same as Gradle's: `TEST-util.text.xml` for `src/util/text.zyn`. Each test is a test case, with its failure's message and where it happened; what the tests printed is in the report too. A file that doesn't compile is reported as an error, with the compiler's messages. The reports of the last run replace the earlier ones.
 
 ## API pages
 
