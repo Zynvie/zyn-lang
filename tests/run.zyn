@@ -119,6 +119,11 @@ fn runCases(cases: List<Case>, mine: (Int) -> Bool, native: Bool, jvm: Bool, upd
             continue
         }
         let c = cases[n]
+        // $ZYN_TEST_PROGRESS: say when each case starts and ends (to find one that never ends)
+        let progress = env("ZYN_TEST_PROGRESS") != null
+        if progress {
+            eprintln("start {c.path}")
+        }
         if fileExists("tests/{c.path}.skip") {
             skipped += 1
             continue
@@ -156,6 +161,9 @@ fn runCases(cases: List<Case>, mine: (Int) -> Bool, native: Bool, jvm: Bool, upd
                 failures += 1
                 findings.add(Finding(n, found))
             }
+        }
+        if progress {
+            eprintln("end {c.path}")
         }
     }
     return Report(runs, failures, skipped, findings)
