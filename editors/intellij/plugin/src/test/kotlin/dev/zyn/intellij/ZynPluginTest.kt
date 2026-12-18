@@ -135,4 +135,26 @@ class ZynPluginTest : BasePlatformTestCase() {
         myFixture.type("}")
         myFixture.checkResult("fn f() {\n    let x = 1\n}<caret>\n")
     }
+
+    fun testRunConfigurationsMakeZynCommandLines() {
+        fun args(command: String, file: String = "", test: String = "", options: String = "", program: String = ""): List<String> {
+            val o = ZynRunOptions()
+            o.command = command
+            o.file = file
+            o.test = test
+            o.commandArguments = options
+            o.programArguments = program
+            return zynArguments(o)
+        }
+        assertEquals(listOf("run", "--jvm", "app.zyn", "a", "b c"), args("run", "app.zyn", options = "--jvm", program = "a \"b c\""))
+        assertEquals(listOf("test", "--only", "adds", "app.zyn"), args("test", "app.zyn", test = "adds"))
+        assertEquals(listOf("test", "app.zyn"), args("test", "app.zyn", test = "*"))
+        // Older configurations: command run with a test's name
+        assertEquals(listOf("test", "--only", "adds", "app.zyn"), args("run", "app.zyn", test = "adds"))
+        assertEquals(listOf("build", "--native", "-o", "app"), args("build", options = "--native -o app"))
+        assertEquals(listOf("deps", "--outdated"), args("deps", "app.zyn", options = "--outdated"))
+        assertEquals(listOf("task", "generate"), args("task", options = "generate"))
+        assertEquals(listOf("run"), args(""))
+    }
+
 }

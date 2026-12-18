@@ -22,6 +22,7 @@ import com.intellij.icons.AllIcons
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.options.SettingsEditor
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.util.Ref
 import com.intellij.openapi.util.TextRange
@@ -33,11 +34,12 @@ import com.intellij.util.ui.FormBuilder
 import javax.swing.JComponent
 
 /*
- * Running Zyn programs and tests from the IDE: a "Zyn" run configuration (zyn run, or zyn test with --only for one
- * test), ▶ icons in the gutter next to `fn main` and each `test` block, and Run on a .zyn file's context menu.
+ * Running Zyn from the IDE: a "Zyn" run configuration for any zyn command (run, test with --only for one test, build,
+ * deps, publish, a project task, ...), ▶ icons in the gutter next to `fn main` and each `test` block, and Run on a
+ * .zyn file's context menu.
  */
 
-class ZynRunConfigurationType : ConfigurationTypeBase("ZynRunConfiguration", "Zyn", "Run a Zyn program or its tests", ZynIcons.FILE) {
+class ZynRunConfigurationType : ConfigurationTypeBase("ZynRunConfiguration", "Zyn", "Run a Zyn program, its tests, or another zyn command", ZynIcons.FILE) {
     init {
         addFactory(ZynConfigurationFactory(this))
     }
@@ -53,13 +55,26 @@ class ZynConfigurationFactory(type: ConfigurationType) : ConfigurationFactory(ty
     override fun getOptionsClass() = ZynRunOptions::class.java
 }
 
+/** The zyn commands the run configuration offers (any other can be typed in). */
+val ZYN_COMMANDS = listOf("run", "test", "build", "check", "deps", "publish", "clean", "prepare", "task", "tasks", "doc", "fmt")
+
+/** The commands that take a .zyn file (in a project it can be left out). */
+private val FILE_COMMANDS = setOf("run", "test", "build", "check", "fmt")
+
 class ZynRunOptions : RunConfigurationOptions() {
-    /** The .zyn file. */
+    /** The zyn command: run, test, build, ... (empty: run, as before there was a choice). */
+    var command by string("run")
+    /** The .zyn file (empty in a project: its main file). */
     var file by string("")
-    /** Empty: run the program. "*": all its tests. Otherwise: the test with this name. */
+    /** For run: empty runs the program. For test (and run, for older configurations): "*" or empty runs all the
+     * tests, otherwise the test with this name. */
     var test by string("")
+    /** The command's own options, like `--native -o app` for build, or a task's name for task. */
+    var commandArguments by string("")
     /** Arguments for the program (when running it). */
     var programArguments by string("")
+    /** Where zyn runs (empty: the project's folder). */
+    var workingDirectory by string("")
 }
 
 class ZynRunConfiguration(project: Project, factory: ConfigurationFactory, name: String) :
@@ -71,18 +86,10 @@ class ZynRunConfiguration(project: Project, factory: ConfigurationFactory, name:
 
     override fun getState(executor: Executor, environment: ExecutionEnvironment): RunProfileState = object : CommandLineState(environment) {
         override fun startProcess(): ProcessHandler {
-            val o = options
-            val file = o.file.orEmpty()
             val command = GeneralCommandLine(zynCommand()).withCharset(Charsets.UTF_8)
-            when (val test = o.test.orEmpty()) {
-                "" -> {
-                    command.addParameters("run", file)
-                    command.addParameters(ParametersListUtil.parse(o.programArguments.orEmpty()))
-                }
-                "*" -> command.addParameters("test", file)
-                else -> command.addParameters("test", "--only", test, file)
-            }
-            project.basePath?.let { command.withWorkDirectory(it) }
+            command.addParameters(zynArguments(options))
+            val folder = options.workingDirectory.orEmpty().ifBlank { project.basePath }
+            folder?.let { command.withWorkDirectory(it) }
             val handler = KillableColoredProcessHandler(command)
             ProcessTerminatedListener.attach(handler)
             return handler
@@ -90,29 +97,62 @@ class ZynRunConfiguration(project: Project, factory: ConfigurationFactory, name:
     }
 }
 
+/** What comes after `zyn` for [o]: the command, its options, the file, and for run the program's arguments. */
+fun zynArguments(o: ZynRunOptions): List<String> {
+    val file = o.file.orEmpty()
+    val test = o.test.orEmpty()
+    var command = o.command.orEmpty().trim().ifEmpty { "run" }
+    // Older configurations ran a test with command run and a test name
+    if (command == "run" && test.isNotEmpty()) command = "test"
+    val args = mutableListOf(command)
+    // The command's options go before the file: after it, run's arguments are the program's
+    args += ParametersListUtil.parse(o.commandArguments.orEmpty())
+    if (command == "test" && test.isNotEmpty() && test != "*") args += listOf("--only", test)
+    if (command in FILE_COMMANDS && file.isNotEmpty()) args += file
+    if (command == "run") args += ParametersListUtil.parse(o.programArguments.orEmpty())
+    return args
+}
+
 class ZynRunSettingsEditor(project: Project) : SettingsEditor<ZynRunConfiguration>() {
+    private val command = ComboBox(ZYN_COMMANDS.toTypedArray()).apply { isEditable = true }
     private val file = TextFieldWithBrowseButton().apply {
         addBrowseFolderListener(project, FileChooserDescriptorFactory.createSingleFileDescriptor("zyn").withTitle("The Zyn File"))
     }
     private val test = JBTextField()
+    private val commandArguments = JBTextField()
     private val arguments = JBTextField()
+    private val folder = TextFieldWithBrowseButton().apply {
+        addBrowseFolderListener(project, FileChooserDescriptorFactory.createSingleFolderDescriptor().withTitle("Working Directory"))
+    }
 
     override fun resetEditorFrom(c: ZynRunConfiguration) {
-        file.text = c.options.file.orEmpty()
-        test.text = c.options.test.orEmpty()
-        arguments.text = c.options.programArguments.orEmpty()
+        val o = c.options
+        val chosen = o.command.orEmpty().ifEmpty { "run" }
+        command.selectedItem = if (chosen == "run" && o.test.orEmpty().isNotEmpty()) "test" else chosen
+        file.text = o.file.orEmpty()
+        test.text = o.test.orEmpty()
+        commandArguments.text = o.commandArguments.orEmpty()
+        arguments.text = o.programArguments.orEmpty()
+        folder.text = o.workingDirectory.orEmpty()
     }
 
     override fun applyEditorTo(c: ZynRunConfiguration) {
-        c.options.file = file.text
-        c.options.test = test.text
-        c.options.programArguments = arguments.text
+        val o = c.options
+        o.command = (command.editor.item as? String ?: command.selectedItem as? String ?: "run").trim()
+        o.file = file.text
+        o.test = if (o.command == "test") test.text else ""
+        o.commandArguments = commandArguments.text
+        o.programArguments = arguments.text
+        o.workingDirectory = folder.text
     }
 
     override fun createEditor(): JComponent = FormBuilder.createFormBuilder()
-        .addLabeledComponent("File:", file)
-        .addLabeledComponent("Test (empty: run the program, *: all tests):", test)
-        .addLabeledComponent("Program arguments:", arguments)
+        .addLabeledComponent("Command:", command)
+        .addLabeledComponent("File (empty in a project: its main file):", file)
+        .addLabeledComponent("Test (for test; empty: all of them):", test)
+        .addLabeledComponent("Command options (like --native -o app, or a task's name):", commandArguments)
+        .addLabeledComponent("Program arguments (for run):", arguments)
+        .addLabeledComponent("Working directory (empty: the project's):", folder)
         .panel
 }
 
@@ -152,6 +192,7 @@ class ZynRunConfigurationProducer : LazyRunConfigurationProducer<ZynRunConfigura
         val vf = element.containingFile?.virtualFile ?: return false
         if (!isZyn(vf)) return false
         val test = testOnLine(element)
+        configuration.options.command = if (test != null) "test" else "run"
         configuration.options.file = vf.path
         configuration.options.test = test.orEmpty()
         configuration.name = if (test != null) "Test: $test" else vf.name
@@ -161,6 +202,10 @@ class ZynRunConfigurationProducer : LazyRunConfigurationProducer<ZynRunConfigura
     override fun isConfigurationFromContext(configuration: ZynRunConfiguration, context: ConfigurationContext): Boolean {
         val element = context.psiLocation ?: return false
         val vf = element.containingFile?.virtualFile ?: return false
-        return configuration.options.file == vf.path && configuration.options.test.orEmpty() == testOnLine(element).orEmpty()
+        val test = testOnLine(element)
+        val command = configuration.options.command.orEmpty().ifEmpty { "run" }
+        val wanted = if (test != null) "test" else "run"
+        return configuration.options.file == vf.path && configuration.options.test.orEmpty() == test.orEmpty() &&
+            (command == wanted || command == "run" && test != null) && configuration.options.commandArguments.orEmpty().isEmpty()
     }
 }
