@@ -132,7 +132,8 @@ fn findModuleRoot(dir: String): ModuleRoot? {
             return if name != null { ModuleRoot(above, root, name) } else { null }
         }
         let next = parentOf(above)
-        if next == null || next == above {
+        // A relative path's parents go on forever ("..", "../..", ...): stop there
+        if next == null || next == above || next == ".." || next.startsWith("../") {
             return null
         }
         up = next
