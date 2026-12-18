@@ -2,6 +2,8 @@
 # one zyn.lock and zyn.properties for all of them, and runtimeOnly
 export ZYN_HOME="$PWD/home"
 export GIT_CEILING_DIRECTORIES="$PWD"
+# Git for Windows turns LF into CRLF (and says so) unless told not to
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
 here=$(pwd -W 2>/dev/null || pwd)
 tidy() { grep -v '^Picked up\|^NOTE: Picked up' | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e "s|file:///DIR|file://DIR|g" -e 's|git [0-9a-f]\{40\}|git COMMIT|'; }
 commit() { git -c user.email=test@example.com -c user.name=Test commit -q "$@"; }

@@ -4,6 +4,8 @@
 export ZYN_HOME="$PWD/home"
 export HOME="$PWD/userhome"
 export GIT_CEILING_DIRECTORIES="$PWD"
+# Git for Windows turns LF into CRLF (and says so) unless told not to
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
 here=$(pwd -W 2>/dev/null || pwd)
 case "$here" in
     /*) fileUrl="file://$here" ;;

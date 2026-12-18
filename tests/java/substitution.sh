@@ -2,6 +2,8 @@
 # wherever it is in the tree, and a git library replaced by a project in a folder
 export ZYN_HOME="$PWD/home"
 export GIT_CEILING_DIRECTORIES="$PWD"
+# Git for Windows turns LF into CRLF (and says so) unless told not to
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
 REPO="$PWD/repo"
 here=$(pwd -W 2>/dev/null || pwd)
 tidy() { grep -v '^Picked up\|^NOTE: Picked up\|^  Downloaded\|^Resolving' | tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e "s|file:///DIR|file://DIR|g" -e "s|$REPO|REPO|g"; }
