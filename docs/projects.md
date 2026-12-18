@@ -235,6 +235,26 @@ A property is looked for in these places, and the first that has it wins:
 
 A `zyn.properties` file has one `key=value` per line, and lines starting with `#` are comments. Commit the project's `zyn.properties` with the code; secrets go in the one in your home folder. A property without a default that isn't set anywhere is an error, which says where it can be set.
 
+## Java files
+
+A project can have Java files in `src/` too, beside its Zyn files, in folders that match their packages as usual. They're compiled with javac before the Zyn code, against the same libraries, and the Zyn code uses them like any [Java class](java-interop.md):
+
+```text
+src/
+├── main.zyn
+└── com/example/Greeter.java
+```
+
+```zyn ignore
+jimport com.example.Greeter
+
+fn main() {
+    println(Greeter("Zyn").greet())
+}
+```
+
+They're compiled again only when they change, into `build/java`, and their classes go in the jar with the rest. The Java code can't use the Zyn code, since it's compiled first. A program that uses Java classes runs on the JVM, so it can't be built with `--native`.
+
 ## Preparing files
 
 Some builds need files that aren't in a Maven repository: a game server's jars, say, that its own tool makes from a download. A `prepare` block makes them, once:
@@ -325,13 +345,44 @@ fn main() {
 }
 ```
 
+## Zyn libraries
+
+A library written in Zyn is used as source: its files are compiled with your program, so it works with `--native` too. It's a Zyn project of its own, in another folder or in a git repository:
+
+```zyn build
+dependencies {
+    implementation(project("../text-utils"))
+    implementation(git("https://github.com/example/colors.git", "v1.2.0"))
+}
+```
+
+Its files are imported by its project's name, written as a package name (`text-utils` is `text_utils`):
+
+```zyn ignore
+import text_utils.strings.{shout}
+
+fn main() {
+    println(shout("hello"))
+}
+```
+
+Inside the library, its files import each other as they do in its own project. A library's `implementation` dependencies, Maven libraries and Zyn libraries alike, are your program's too.
+
+| Dependency | What it is |
+|---|---|
+| `project("../lib")` | The Zyn project in that folder (from the project's folder) |
+| `git(url)` | The project in a git repository, at its default branch |
+| `git(url, ref)` | At a tag, branch or commit |
+
+A git library is cloned into `~/.zyn/git` (or `$ZYN_HOME/git`), and [zyn.lock](#zyn-lock) keeps the commit its tag or branch was at. So a branch doesn't move on by itself: `zyn deps --update` looks it up again. Git libraries need `git` installed, with your usual login for private repositories. Zyn libraries can't be `compileOnly`, since they're compiled with the program.
+
 ## zyn.lock
 
 The first time a project's dependencies are resolved, Zyn writes `zyn.lock`: every library the project uses, at its exact version, with its size and SHA-256 checksum. Commit it with your code.
 
 While `zyn.lock` matches `build.zyn`, nothing is resolved again: the program starts at once, works offline, and uses exactly the same libraries on every computer, even for snapshot versions that change on the server. A library whose download doesn't match its checksum is refused. When `build.zyn`'s dependencies or repositories change, they're resolved again and the lock is rewritten.
 
-It also keeps the SHA-256 of each file a [prepare block](#preparing-files) downloads.
+It also keeps the SHA-256 of each file a [prepare block](#preparing-files) downloads, and the commit of each [git library](#zyn-libraries).
 
 | Command | What it does |
 |---|---|

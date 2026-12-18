@@ -1,0 +1,46 @@
+exit 0
+stdout
+| == a library in another folder (and its library)
+| HELLO! (in green)
+| HELLO! (in green)
+| HELLO! (in green)
+| implementation: project(DIR/text-utils)
+| == a git library at a tag
+| Cloning file://DIR/text-utils...
+| HELLO!
+| inputs none
+| git COMMIT file://DIR/text-utils v1
+| == locked: not fetched again
+| HELLO!
+| == the default branch
+| Fetching file://DIR/text-utils...
+| HELLO!!
+| git COMMIT file://DIR/text-utils -
+| == mistakes
+| Fetching file://DIR/text-utils...
+| Dependency error: file://DIR/text-utils has no tag, branch or commit 'v9'
+|   --> build.zyn:6:23
+|   |
+| 6 |     implementation(git("file://DIR/text-utils", "v9"))
+|   |                       ^
+| Dependency error: project(DIR/colors/src) isn't a Zyn project: it has no build.zyn
+|   --> build.zyn:6:27
+|   |
+| 6 |     implementation(project("../colors/src"))
+|   |                           ^
+| Dependency error: Libraries use each other in a circle: DIR/text-utils -> DIR/colors -> DIR/text-utils
+|   --> build.zyn:6:27
+|   |
+| 6 |     implementation(project("../text-utils"))
+|   |                           ^
+| Build file error: 'text-utils' isn't a git repository's URL (https://..., ssh://..., git@... or file://...)
+|   --> build.zyn:6:24
+|   |
+| 6 |     implementation(git("text-utils"))
+|   |                        ^
+| Build file error: A Zyn library is compiled with the program, so it can't be compileOnly: use implementation
+|   --> build.zyn:6:16
+|   |
+| 6 |     compileOnly(project("../colors"))
+|   |                ^
+stderr

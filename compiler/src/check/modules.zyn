@@ -29,8 +29,10 @@ data Module(name: String, file: String, program: List<Stmt>)
 // [baseDir] is the program's folder ("" for the current folder). [virtualFiles] are read instead of what's on disk
 // (in editors: open documents, by path from the program's folder). [tolerant] reads imported files with the
 // tolerant parser (for editors): their syntax errors go to [syntaxErrors]. [classpath] has the jars and folders
-// of the Java classes that `jimport` can use (besides the JDK's)
-class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = mutableMapOf(), let tolerant: Bool = false, let classpath: List<String> = []) {
+// of the Java classes that `jimport` can use (besides the JDK's). [libraries]: the folders of Zyn libraries' files,
+// by the name they're imported by: `import text_utils.strings` is text_utils/strings.zyn, read from that folder, and
+// in a library's files, imports find its own files first
+class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = mutableMapOf(), let tolerant: Bool = false, let classpath: List<String> = [], let libraries: Map<String, String> = mutableMapOf()) {
     // Java classes, for `jimport java.util.UUID`. Java is only started when one is needed
     let java = javaClassesFor(classpath)
     let cache = mutableMapOf<String, Module>()
@@ -38,16 +40,40 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     // The text of each file read, by its name (like "utils/text.zyn")
     let loadedSources = mutableMapOf<String, String>()
 
-    fn pathOf(file: String): String = if baseDir.isEmpty() { file } else { baseDir + "/" + file }
-
-    // True if `import` of [path] finds a .zyn file
-    fn exists(path: List<String>): Bool {
-        let file = path.joinToString("/") + ".zyn"
-        return cache.containsKey(file) || virtualFiles.containsKey(file) || (fileExists(pathOf(file)) && !isDirectory(pathOf(file)))
+    fn pathOf(file: String): String {
+        let slash = file.indexOf("/")
+        if slash > 0 {
+            let library = libraries[file.substring(0, slash)]
+            if library != null {
+                return library + file.substring(slash)
+            }
+        }
+        return if baseDir.isEmpty() { file } else { baseDir + "/" + file }
     }
 
-    // The module, or the message of the import error
-    fn load(path: List<String>): Result<Module, String> {
+    // The library a file (as imports name it) is in, or null
+    fn libraryOf(file: String): String? {
+        let slash = file.indexOf("/")
+        return if slash > 0 && libraries.containsKey(file.substring(0, slash)) { file.substring(0, slash) } else { null }
+    }
+
+    fn fileExistsFor(file: String): Bool = cache.containsKey(file) || virtualFiles.containsKey(file) || (fileExists(pathOf(file)) && !isDirectory(pathOf(file)))
+
+    // What `import` of [path] in the file [from] is: in a library's files, its own file if it has one
+    fn resolve(path: List<String>, from: String): List<String> {
+        let library = libraryOf(from)
+        if library != null && path[0] != library && fileExistsFor(library + "/" + path.joinToString("/") + ".zyn") {
+            return [library] + path
+        }
+        return path
+    }
+
+    // True if `import` of [path] (in the file [from]) finds a .zyn file
+    fn exists(path: List<String>, from: String = ""): Bool = fileExistsFor(resolve(path, from).joinToString("/") + ".zyn")
+
+    // The module, or the message of the import error. [from]: the file the import is in
+    fn load(asked: List<String>, from: String = ""): Result<Module, String> {
+        let path = resolve(asked, from)
         let file = path.joinToString("/") + ".zyn"
         let cached = cache[file]
         if cached != null {
@@ -55,7 +81,7 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
         }
         let dotted = path.joinToString(".")
         if !exists(path) {
-            return Err("Can't find the module '{dotted}'. Looked for {file}")
+            return Err("Can't find the module '{asked.joinToString(".")}'. Looked for {file}")
         }
         let source = virtualFiles[file] ?? match readFile(pathOf(file)) {
             Ok(text) -> text

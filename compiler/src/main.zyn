@@ -58,8 +58,9 @@ import init.{initProject}
 import interp.run.{interpret, Ran}
 import interp.repl.{Repl}
 import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
+import libraries.{LibraryFinder, withLibraryDependencies}
 import tasks.{runPrepares, runTask, deleteAll, isPrepared}
-import project.{Project, BUILD_FILE, BUILD_INFO_FILE, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral}
+import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral}
 
 fn main(args: List<String>) {
     if args.isEmpty() {
@@ -260,7 +261,11 @@ fn showDependencies(args: List<String>) {
         exit(64)
     }
     let project = projectAt(currentFolder()) ?? exit(64)
-    let roots = match catchingErrors({ resolveAgain(project, offline, update, { message -> eprintln(message) }) }) {
+    // Git libraries are looked up again too (with --update), and the Zyn libraries' dependencies are the project's
+    let roots = match catchingErrors({
+        let libraries = LibraryFinder(project, offline, update, true, { message -> eprintln(message) }).find()
+        resolveAgain(withLibraryDependencies(project, libraries), offline, update, { message -> eprintln(message) })
+    }) {
         Ok(r) -> r
         Err(error) -> {
             printBuildError(error, project)
@@ -287,6 +292,10 @@ fn showDependencies(args: List<String>) {
         for d in ofKind {
             for f in d.files ?? [] {
                 println("files(\"{f}\")")
+            }
+            let source = d.source
+            if source != null {
+                println(if source.git { source.describe() } else { "project(\"{shortPath(source.location)}\")" })
             }
         }
     }
@@ -419,10 +428,13 @@ fn showProject(start: String) {
     for d in project.dependencies {
         let coordinates = d.coordinates
         let files = d.files
+        let source = d.source
         if coordinates != null {
             println("{d.kind}: {coordinates.text()}")
         } else if files != null {
             println("{d.kind}: files({files.joinToString(", ")})")
+        } else if source != null {
+            println("{d.kind}: " + if source.git { source.describe() } else { "project({shortPath(source.location)})" })
         }
     }
     let javaVersion = project.javaVersion
@@ -461,7 +473,7 @@ fn showProject(start: String) {
 // [only]: the one test to keep, of the file's tests (zyn test --only NAME)
 // [classpath]: the Java libraries it's compiled against, [runtime] those it runs with; [basePackage]: the Java package
 // of its classes ("" outside a project); [project]: the project it's in
-data Program(path: String, name: String, root: String, only: String?, classpath: List<String>, runtime: List<String>, basePackage: String, project: Project?)
+data Program(path: String, name: String, root: String, only: String?, classpath: List<String>, runtime: List<String>, basePackage: String, project: Project?, libraries: Map<String, String> = mutableMapOf())
 
 // Where a command runs: in a project (with its dependencies' jars) or not
 data Workspace(project: Project?, classpaths: Classpaths?)
@@ -504,7 +516,7 @@ fn programIn(ws: Workspace, path: String, fromBuildFile: Bool, extra: List<Strin
     let cp = ws.classpaths
     let compile = extra + (if cp == null { [] } else if forTests { cp.tests } else { cp.compile })
     let runtime = extra + (if cp == null { [] } else if forTests { cp.tests } else { cp.runtime })
-    return Program(path, nameOf(path), root, only, compile.distinct(), runtime.distinct(), if project != null { project.jvmPackage() } else { "" }, project)
+    return Program(path, nameOf(path), root, only, compile.distinct(), runtime.distinct(), if project != null { project.jvmPackage() } else { "" }, project, cp?.libraries ?? mutableMapOf())
 }
 
 // --classpath: the jars and folders of [text]. One that isn't there ends the command
@@ -739,7 +751,8 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
         let names = duplicates.take(3).map({ d -> d.substring(0, d.length - 6).replace("/", ".") }).joinToString(", ")
         eprintln("Warning: {duplicates.size} classes are in more than one library; the jar has the first library's: {names}" + if duplicates.size > 3 { ", ..." } else { "" })
     }
-    let count = bundled.size
+    // The project's compiled Java files are a folder, not a library
+    let count = bundled.filter({ b -> b.endsWith(".jar") }).size
     println("Built {shortPath(jar)}" + if count > 0 { " (with {count} {if count == 1 { "library" } else { "libraries" }} inside)" } else { "" })
     let outside = program.classpath.filter({ c -> !bundled.contains(c) })
     if outside.isEmpty() {
@@ -1165,7 +1178,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     }
     sources[PRELUDE_FILE] = PRELUDE
     let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
-    let checker = Checker(ModuleLoader(target.root, generatedModules(target.project, target.root), false, target.classpath))
+    let checker = Checker(ModuleLoader(target.root, generatedModules(target.project, target.root), false, target.classpath, target.libraries))
     let checking = catchingErrors({ checker.check(program, prelude) })
     let errors = match checking {
         Ok(e) -> e

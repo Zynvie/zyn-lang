@@ -32,14 +32,30 @@ fn dependencyError(message: String, pos: Pos?): Nothing = stop("Dependency error
 
 // zyn.lock: the exact Maven artifacts a project uses, so every build uses the same ones. [key] says what it was
 // made from (see inputKey). Each line: id, scope, size, SHA-256, path. Files that prepare blocks download are kept
-// too ([downloads]), as lines "download <SHA-256> <size> <url>"; [key] is "none" when there are no Maven dependencies
-data Lock(key: String, artifacts: List<LockedArtifact>, downloads: List<LockedDownload>)
+// too ([downloads]), as lines "download <SHA-256> <size> <url>", and the commits of git libraries ([gits]), as lines
+// "git <commit> <url> <ref>" ("-" for the default branch). [key] is "none" when there are no Maven dependencies
+data Lock(key: String, artifacts: List<LockedArtifact>, downloads: List<LockedDownload>, gits: List<LockedGit>)
+
+// The commit a git library's URL and ref were found at, as kept in zyn.lock
+data LockedGit(url: String, ref: String, commit: String)
+
+// zyn.lock as it is, or an empty one
+fn currentLock(file: String): Lock = readLock(file) ?? Lock("none", [], [], [])
+
+// Writes zyn.lock, or deletes it when it would have nothing in it
+fn saveLock(lock: Lock, file: String) {
+    if lock.key == "none" && lock.artifacts.isEmpty() && lock.downloads.isEmpty() && lock.gits.isEmpty() {
+        if fileExists(file) {
+            deleteFile(file)
+        }
+        return
+    }
+    writeLock(lock, file)
+}
 
 // A file a prepare block downloaded, as kept in zyn.lock
 data LockedDownload(url: String, size: Int, sha256: String)
 
-// The downloads zyn.lock has, kept when the Maven part of it changes
-fn lockedDownloads(file: String): List<LockedDownload> = readLock(file)?.downloads ?? []
 
 fn writeLock(lock: Lock, file: String) {
     let sb = StringBuilder()
@@ -51,6 +67,9 @@ fn writeLock(lock: Lock, file: String) {
     }
     for d in lock.downloads.sortedBy({ d -> d.url }) {
         sb.append("download {d.sha256} {d.size} {d.url}\n")
+    }
+    for g in lock.gits.sortedBy({ g -> g.url + " " + g.ref }) {
+        sb.append("git {g.commit} {g.url} {if g.ref.isEmpty() { "-" } else { g.ref }}\n")
     }
     let text = sb.toString()
     if readFile(file) != Ok(text) {
@@ -66,6 +85,7 @@ fn readLock(file: String): Lock? {
     var key: String? = null
     let artifacts = mutableListOf<LockedArtifact>()
     let downloads = mutableListOf<LockedDownload>()
+    let gits = mutableListOf<LockedGit>()
     for line in text.lines() {
         if line.isBlank() || line.startsWith("#") {
             continue
@@ -79,6 +99,10 @@ fn readLock(file: String): Lock? {
             downloads.add(LockedDownload(parts[3], parts[2].toIntOrNull() ?? 0, parts[1]))
             continue
         }
+        if parts[0] == "git" && parts.size == 4 {
+            gits.add(LockedGit(parts[2], if parts[3] == "-" { "" } else { parts[3] }, parts[1]))
+            continue
+        }
         if parts.size != 5 {
             return null
         }
@@ -89,7 +113,7 @@ fn readLock(file: String): Lock? {
         artifacts.add(LockedArtifact(parts[0], parts[1], size, parts[3], parts[4]))
     }
     let k = key
-    return if k == null { null } else { Lock(k, artifacts, downloads) }
+    return if k == null { null } else { Lock(k, artifacts, downloads, gits) }
 }
 
 // What zyn.lock depends on: the repositories and Maven dependencies of build.zyn (a SHA-256)
@@ -110,12 +134,8 @@ fn inputKey(project: Project, java: JavaClasses): String {
 // The project's Maven artifacts: from zyn.lock if it's up to date, or resolved (and locked) now
 fn mavenArtifacts(project: Project, offline: Bool, update: Bool, log: (String) -> Unit): List<LockedArtifact> {
     if project.dependencies.all({ d -> d.coordinates == null }) {
-        let downloads = lockedDownloads(project.lockFile())
-        if downloads.isNotEmpty() {
-            writeLock(Lock("none", [], downloads), project.lockFile())
-        } else if fileExists(project.lockFile()) {
-            deleteFile(project.lockFile())
-        }
+        let old = currentLock(project.lockFile())
+        saveLock(Lock("none", [], old.downloads, old.gits), project.lockFile())
         return []
     }
     let java = JavaClasses([])
@@ -141,7 +161,8 @@ fn mavenArtifacts(project: Project, offline: Bool, update: Bool, log: (String) -
     }
     log("Resolving the dependencies of {project.name}...")
     let resolution = Maven(project.repositories, offline, update, java, log).resolve(project)
-    writeLock(Lock(key, resolution.artifacts, lockedDownloads(project.lockFile())), project.lockFile())
+    let old = currentLock(project.lockFile())
+    writeLock(Lock(key, resolution.artifacts, old.downloads, old.gits), project.lockFile())
     java.close()
     return resolution.artifacts
 }
@@ -154,7 +175,8 @@ fn resolveAgain(project: Project, offline: Bool, update: Bool, log: (String) -> 
     }
     let java = JavaClasses([])
     let resolution = Maven(project.repositories, offline, update, java, log).resolve(project)
-    writeLock(Lock(inputKey(project, java), resolution.artifacts, lockedDownloads(project.lockFile())), project.lockFile())
+    let old = currentLock(project.lockFile())
+    writeLock(Lock(inputKey(project, java), resolution.artifacts, old.downloads, old.gits), project.lockFile())
     java.close()
     return resolution.roots
 }

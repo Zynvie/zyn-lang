@@ -13,7 +13,7 @@ import syntax.token.{Pos}
 import paths.{isAbsolute, nameOf, parentOf}
 import check.java.{JavaClasses, jdkCommand}
 import check.builtins.{ZYN_VERSION}
-import maven.{Lock, LockedDownload, readLock, writeLock}
+import maven.{Lock, LockedDownload, readLock, currentLock, saveLock}
 
 // The file that marks a prepared folder
 let PREPARED_MARKER = ".zyn-prepared"
@@ -61,14 +61,8 @@ fn runPrepares(project: Project, again: Bool, log: (String) -> Unit) {
             kept.add(d)
         }
     }
-    if lock != null || kept.isNotEmpty() {
-        let updated = Lock(lock?.key ?? "none", lock?.artifacts ?? [], kept)
-        if updated.key == "none" && kept.isEmpty() {
-            deleteFile(project.lockFile())
-        } else {
-            writeLock(updated, project.lockFile())
-        }
-    }
+    let old = currentLock(project.lockFile())
+    saveLock(Lock(old.key, old.artifacts, kept, old.gits), project.lockFile())
 }
 
 // The prepare blocks the dependencies use that haven't run yet

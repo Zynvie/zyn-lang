@@ -8,16 +8,21 @@
 //
 // What implementation and compileOnly libraries depend on comes along, with Maven's rules (see maven.zyn).
 
-import project.{Project, lockFile}
+import project.{Project, lockFile, sourceDir, outputDir}
 import report.{stop}
 import syntax.token.{Pos}
 import paths.{isAbsolute, normalize}
 import gen.zig.{onWindows}
 import maven.{LockedArtifact, mavenArtifacts, localRepository}
-import tasks.{runPrepares, unprepared}
+import tasks.{runPrepares, unprepared, deleteAll}
+import libraries.{LibraryFinder, withLibraryDependencies}
+import check.java.{JavaClasses}
+import gen.zig.{hashName}
+import gen.jvmbuild.{withJavaLines}
 
-// [bundle], what `zyn build` puts in the jar, is the same as what the program runs with: [runtime]
-data Classpaths(compile: List<String>, runtime: List<String>, tests: List<String>)
+// [bundle], what `zyn build` puts in the jar, is the same as what the program runs with: [runtime]. [libraries]: the
+// folders of the Zyn libraries' files, by the name they're imported by
+data Classpaths(compile: List<String>, runtime: List<String>, tests: List<String>, libraries: Map<String, String>)
 
 // The jars and folders of a classpath text ("a.jar:libs/*"), and the entries that don't exist
 data ClasspathEntries(files: List<String>, missing: List<String>)
@@ -72,7 +77,14 @@ fn addJars(dir: String, recursive: Bool, out: MutableList<String>) {
 // is resolved (or downloaded) again; otherwise they're resolved, and zyn.lock is written. Mistakes stop it (see
 // report.catchingErrors): a "Build file error", or a "Dependency error" (at line 0 when it's about no line)
 // The prepare blocks that haven't run are run first when [mayPrepare] (the language server doesn't: it says so)
-fn projectClasspaths(project: Project, offline: Bool, update: Bool, mayPrepare: Bool, log: (String) -> Unit): Classpaths {
+fn projectClasspaths(own: Project, offline: Bool, update: Bool, mayPrepare: Bool, log: (String) -> Unit): Classpaths {
+    // The Zyn libraries' dependencies are the project's too
+    let found = LibraryFinder(own, offline, update, mayPrepare, log).find()
+    let libraries = mutableMapOf<String, String>()
+    for l in found {
+        libraries[l.name] = l.sourceDir
+    }
+    let project = withLibraryDependencies(own, found)
     let waiting = unprepared(project)
     if waiting.isNotEmpty() {
         if !mayPrepare {
@@ -101,9 +113,78 @@ fn projectClasspaths(project: Project, offline: Bool, update: Bool, mayPrepare: 
     let of = { kinds: List<String>, scopes: List<String> ->
         (kinds.flatMap({ k -> local[k] ?? [] }) + maven.filter({ a -> scopes.contains(a.scope) }).map({ a -> "{repo}/{a.path}" })).distinct()
     }
-    return Classpaths(
-        of(["implementation", "compileOnly"], ["compile", "provided", "system"]),
-        of(["implementation"], ["compile", "runtime"]),
-        of(["implementation", "compileOnly", "testImplementation"], ["compile", "provided", "system", "runtime", "test"]),
-    )
+    let compile = of(["implementation", "compileOnly"], ["compile", "provided", "system"])
+    let runtime = of(["implementation"], ["compile", "runtime"])
+    let tests = of(["implementation", "compileOnly", "testImplementation"], ["compile", "provided", "system", "runtime", "test"])
+    // The project's Java files come first: the Zyn code is compiled against them, and they run with it
+    let java = javaSourceClasses(project, compile, mayPrepare, log)
+    if java == null {
+        return Classpaths(compile, runtime, tests, libraries)
+    }
+    return Classpaths([java] + compile, [java] + runtime, [java] + tests, libraries)
+}
+
+// The project's Java files (the .java files in src/), compiled with javac before the Zyn code, into a folder of
+// build/java named after them (so they're compiled again only when they, the classpath or the Java version change).
+// Null if there are none. Their errors stop it, unless not [strict] (in editors): then the classes the last time
+// they compiled are used, if any
+fn javaSourceClasses(project: Project, classpath: List<String>, strict: Bool, log: (String) -> Unit): String? {
+    let files = mutableListOf<String>()
+    addJavaFiles(project.sourceDir(), files)
+    if files.isEmpty() {
+        return null
+    }
+    let sorted = files.sortedBy({ f -> f })
+    let inputs = StringBuilder()
+    inputs.append(classpath.joinToString("\n"))
+    inputs.append("\nrelease {project.javaVersion}\n")
+    for f in sorted {
+        inputs.append("// {f}\n")
+        inputs.append(readFile(f).getOrElse(""))
+        inputs.append("\n")
+    }
+    let out = "{project.outputDir()}/java"
+    let stampFile = "{out}/compiled"
+    let classes = "{out}/classes-{hashName(inputs.toString())}"
+    let last = readFile(stampFile).getOrElse("")
+    if last == classes && isDirectory(classes) {
+        return classes
+    }
+    log("Compiling {sorted.size} Java {if sorted.size == 1 { "file" } else { "files" }}...")
+    deleteAll(classes)
+    makeDirectory(classes)
+    let java = JavaClasses([])
+    let result = java.compile(classes, classpath, sorted, project.javaVersion)
+    java.close()
+    match result {
+        Ok(_) -> {
+            writeFile(stampFile, classes)
+            // The classes of older versions of the files
+            for name in listFiles(out).getOrElse([]) {
+                if name.startsWith("classes-") && "{out}/{name}" != classes {
+                    deleteAll("{out}/{name}")
+                }
+            }
+            return classes
+        }
+        Err(message) -> {
+            deleteAll(classes)
+            if !strict && last != "" && isDirectory(last) {
+                return last
+            }
+            let text = withJavaLines(message).replace(normalize(project.dir) + "/", "").replace(project.dir + "/", "").trim()
+            stop("Java error", "The project's Java files don't compile:\n{text}", Pos(0, 0, ""))
+        }
+    }
+}
+
+fn addJavaFiles(dir: String, out: MutableList<String>) {
+    for name in listFiles(dir).getOrElse([]) {
+        let path = "{dir}/{name}"
+        if isDirectory(path) {
+            addJavaFiles(path, out)
+        } else if name.endsWith(".java") {
+            out.add(path)
+        }
+    }
 }

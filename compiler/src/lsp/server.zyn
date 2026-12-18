@@ -157,6 +157,8 @@ class ProjectState(let dir: String, let project: Project?, let error: StopError?
     // The jars of its libraries (what its tests use, which is all of them), and why they couldn't be had
     var classpath: List<String> = []
     var dependencyError: StopError? = null
+    // The folders of its Zyn libraries' files, by the name they're imported by
+    var libraries: Map<String, String> = mutableMapOf()
     // The module buildinfo, made the first time it's wanted
     var buildInfo: String? = null
 
@@ -615,7 +617,10 @@ class LanguageServer(let output: (Json) -> Unit) {
                 found = catchingErrors({ projectClasspaths(project, false, false, false, { line -> eprintln(line) }) })
             }
             match found {
-                Ok(paths) -> state.classpath = paths.tests
+                Ok(paths) -> {
+                    state.classpath = paths.tests
+                    state.libraries = paths.libraries
+                }
                 Err(e) -> state.dependencyError = e
             }
         }
@@ -662,7 +667,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
             }
         }
-        return analyzeText(uri, text, file, baseDir, virtual, probe, (classpath + (state?.classpath ?? [])).distinct())
+        return analyzeText(uri, text, file, baseDir, virtual, probe, (classpath + (state?.classpath ?? [])).distinct(), state?.libraries ?? mutableMapOf())
     }
 
     // build.zyn: checked by reading it as a build file (it isn't a program)
@@ -2711,6 +2716,8 @@ class LanguageServer(let output: (Json) -> Unit) {
                     item(DEPENDENCY_KINDS[i], 3, DEPENDENCY_DESCRIPTIONS[i])
                 }
                 item("files", 3, "local jars or folders")
+                item("project", 3, "project(\"../lib\"): a Zyn library in another folder")
+                item("git", 3, "git(url, ref): a Zyn library in a git repository, at a tag, branch or commit")
                 for name in VALUE_FUNCTIONS {
                     item(name, 3, stepDoc(name))
                 }

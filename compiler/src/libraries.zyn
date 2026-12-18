@@ -1,0 +1,153 @@
+// Zyn libraries used as source: projects in other folders (project("../lib")) and in git repositories
+// (git("https://...", "v1.0")). Their files are compiled with the program, so they work on every backend.
+//
+// A library is imported by its project's name (as a package name: text-utils is text_utils), like
+// `import text_utils.strings`; inside it, its own files import each other as they do in its own project. Its
+// implementation dependencies are the program's too, and so are its own Zyn libraries.
+//
+// A git library is cloned once into ~/.zyn/git/<url's hash>/repo.git, and each commit used is checked out beside it.
+// zyn.lock keeps the commit its ref was found at, so the same code is used until `zyn deps --update`.
+
+import project.{Project, Dependency, SourceLibrary, BUILD_FILE, readProject, sourceDir, packageSegment, lockFile, describe}
+import report.{stop, catchingErrors}
+import syntax.token.{Pos}
+import gen.zig.{zynHome, hashName}
+import maven.{Lock, LockedGit, currentLock, saveLock}
+import paths.{shortPath, isAbsolute}
+import tasks.{deleteAll}
+
+// A library: the name it's imported by, its project, and the folder its files are in
+data Library(name: String, project: Project, sourceDir: String)
+
+// The file that marks a checked-out commit as whole
+let CHECKED_OUT = ".zyn-checked-out"
+
+fn libraryError(message: String, pos: Pos): Nothing = stop("Dependency error", message, pos)
+
+// The project's Zyn libraries, and theirs. Git libraries are cloned or fetched when [mayFetch] (with [update], their
+// refs are looked up again instead of taken from zyn.lock). [forTests] includes testImplementation libraries
+class LibraryFinder(let project: Project, let offline: Bool, let update: Bool, let mayFetch: Bool, let log: (String) -> Unit) {
+    let found = mutableListOf<Library>()
+    let lock = currentLock(project.lockFile())
+    let usedGits = mutableListOf<LockedGit>()
+
+    fn find(): List<Library> {
+        visit(project, true, [project.dir], null)
+        let gits = usedGits.distinct()
+        if gits != lock.gits {
+            saveLock(Lock(lock.key, lock.artifacts, lock.downloads, gits), project.lockFile())
+        }
+        return found
+    }
+
+    // The libraries of [p] ([top]: the program's own project, whose testImplementation libraries count too). Errors
+    // in a library's libraries are shown at [via], the project's dependency they came through
+    fn visit(p: Project, top: Bool, path: List<String>, via: Pos?) {
+        for d in p.dependencies {
+            let source = d.source
+            if source == null || (!top && d.kind == "testImplementation") {
+                continue
+            }
+            let pos = via ?? d.pos
+            let dir = if source.git { checkout(source, pos) } else { source.location }
+            let buildFile = "{dir}/{BUILD_FILE}"
+            if !fileExists(buildFile) {
+                libraryError("{source.describe()} isn't a Zyn project: it has no {BUILD_FILE}", pos)
+            }
+            if path.contains(dir) {
+                libraryError("Libraries use each other in a circle: {(path.drop(path.indexOf(dir)) + [dir]).map({ x -> shortPath(x) }).joinToString(" -> ")}", pos)
+            }
+            let text = readFile(buildFile).getOrElse("")
+            let library = match catchingErrors({ readProject(dir, text) }) {
+                Ok(lp) -> lp
+                Err(e) -> libraryError("The build.zyn of {source.describe()} has a mistake (line {e.pos.line}): {e.message}", pos)
+            }
+            let name = packageSegment(library.name)
+            let known = found.find({ l -> l.name == name })
+            if known != null {
+                if known.project.dir != dir {
+                    libraryError("Two libraries are named '{library.name}': {shortPath(known.project.dir)} and {shortPath(dir)}", pos)
+                }
+                continue
+            }
+            found.add(Library(name, library, library.sourceDir()))
+            visit(library, false, path + [dir], pos)
+        }
+    }
+
+    // The folder of the commit [source] is at: from zyn.lock, or looked up (and locked)
+    fn checkout(source: SourceLibrary, pos: Pos): String {
+        let cache = "{zynHome()}/git/{hashName(source.location)}"
+        let repo = "{cache}/repo.git"
+        let locked = if update { null } else { lock.gits.find({ g -> g.url == source.location && g.ref == source.ref }) }
+        if locked != null && fileExists("{cache}/{locked.commit}/{CHECKED_OUT}") {
+            usedGits.add(locked)
+            return "{cache}/{locked.commit}"
+        }
+        if !mayFetch {
+            libraryError("{source.describe()} isn't downloaded yet: run zyn deps", pos)
+        }
+        if offline {
+            libraryError("{source.describe()} isn't downloaded, and --offline doesn't download it", pos)
+        }
+        if !isDirectory(repo) {
+            log("Cloning {source.location}...")
+            makeDirectory(cache)
+            git(["clone", "--bare", "--quiet", source.location, repo], pos)
+        } else if locked == null || !hasCommit(repo, locked.commit) {
+            log("Fetching {source.location}...")
+            git(["--git-dir", repo, "fetch", "--quiet", "--force", "--tags", "origin", "+refs/heads/*:refs/heads/*"], pos)
+        }
+        let commit = if locked != null { locked.commit } else {
+            let ref = if source.ref.isEmpty() { "HEAD" } else { source.ref }
+            match runCommand(["git", "--git-dir", repo, "rev-parse", "--verify", "--quiet", ref + "^\{commit\}"]) {
+                Ok(r) -> if r.exitCode == 0 { r.output.trim() } else {
+                    libraryError("{source.location} has no tag, branch or commit '{source.ref}'", pos)
+                }
+                Err(message) -> libraryError(gitMissing(message), pos)
+            }
+        }
+        let dir = "{cache}/{commit}"
+        deleteAll(dir)
+        makeDirectory(dir)
+        git(["--git-dir", repo, "--work-tree", dir, "checkout", "--quiet", "--force", commit, "--", "."], pos)
+        writeFile("{dir}/{CHECKED_OUT}", "")
+        usedGits.add(LockedGit(source.location, source.ref, commit))
+        return dir
+    }
+
+    fn hasCommit(repo: String, commit: String): Bool = match runCommand(["git", "--git-dir", repo, "cat-file", "-e", commit + "^\{commit\}"]) {
+        Ok(r) -> r.exitCode == 0
+        Err(_) -> false
+    }
+
+    // Runs git, which must work
+    fn git(args: List<String>, pos: Pos) {
+        match runCommand(["git"] + args) {
+            Ok(r) -> if r.exitCode != 0 {
+                libraryError("git {args[0]} failed: {(r.errorOutput + r.output).trim()}", pos)
+            }
+            Err(message) -> libraryError(gitMissing(message), pos)
+        }
+    }
+}
+
+fn gitMissing(message: String): String = "Git libraries need git, which couldn't be run ({message}). Install it, or put it on the PATH"
+
+// The libraries' dependencies (implementation ones: Maven libraries and files) are the project's too
+fn withLibraryDependencies(project: Project, libraries: List<Library>): Project {
+    if libraries.isEmpty() {
+        return project
+    }
+    let extra = mutableListOf<Dependency>()
+    for l in libraries {
+        for d in l.project.dependencies {
+            if d.source == null && d.kind != "testImplementation" && !project.dependencies.any({ x -> x.coordinates == d.coordinates && x.files == d.files }) {
+                // Its files are in its folder
+                let files = d.files?.map({ f -> if isAbsolute(f) { f } else { "{l.project.dir}/{f}" } })
+                extra.add(Dependency(d.kind, d.coordinates, files, Pos(0, 0, "")))
+            }
+        }
+    }
+    return project.copy(dependencies = project.dependencies + extra)
+}
