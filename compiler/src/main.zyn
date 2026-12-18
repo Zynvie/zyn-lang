@@ -1861,6 +1861,8 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     sources[PRELUDE_FILE] = PRELUDE
     let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
     let checker = Checker(ModuleLoader(target.root, generatedModules(target.project, target.root), false, target.classpath, target.libraries))
+    // The file as imports would name it, for private and protected declarations
+    checker.mainFile = if target.path.isEmpty() { "" } else { relativeTo(target.path, if target.root.isEmpty() { "." } else { target.root }) ?? nameOf(target.path) }
     let checking = catchingErrors({ checker.check(program, prelude) })
     let errors = match checking {
         Ok(e) -> e

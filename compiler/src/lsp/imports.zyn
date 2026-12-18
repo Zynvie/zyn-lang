@@ -3,7 +3,7 @@
 import syntax.token.{Pos}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import syntax.ast.{Stmt, TypeRef}
+import syntax.ast.{Stmt, TypeRef, Visibility}
 import report.{catchingErrors}
 
 // What kind of declaration an importable name is
@@ -21,7 +21,7 @@ enum ImportKind {
 // Something a Zyn file declares at its top level, that other files can import. [module] is where to import it
 // from ("util.text" for src/util/text.zyn). [receiver]: for an extension function, its receiver type's name
 // (String for `fn String.shout()`). [enumName]: for an enum variant, the enum to import (which brings its variants)
-data ImportableDecl(name: String, module: String, kind: ImportKind, receiver: String?, enumName: String?)
+data ImportableDecl(name: String, module: String, kind: ImportKind, receiver: String?, enumName: String?, visibility: Visibility = Public)
 
 // The name to put in the import: the enum, for one of its variants
 fn ImportableDecl.importName(): String = enumName ?? name
@@ -53,18 +53,18 @@ fn zynDeclarations(module: String, text: String): List<ImportableDecl> {
                     _ -> null
                 }
                 if receiverName != null {
-                    out.add(ImportableDecl(d.name, module, ImportExtension, receiverName, null))
+                    out.add(ImportableDecl(d.name, module, ImportExtension, receiverName, null, d.visibility))
                 } else {
-                    out.add(ImportableDecl(d.name, module, ImportFunction, null, null))
+                    out.add(ImportableDecl(d.name, module, ImportFunction, null, null, d.visibility))
                 }
             }
-            LetStmt(d) -> out.add(ImportableDecl(d.name, module, ImportValue, null, null))
-            ClassDecl(d) -> out.add(ImportableDecl(d.name, module, if d.isInterface { ImportInterface } else { ImportClass }, null, null))
-            DataDecl(d) -> out.add(ImportableDecl(d.name, module, ImportData, null, null))
+            LetStmt(d) -> out.add(ImportableDecl(d.name, module, ImportValue, null, null, d.visibility))
+            ClassDecl(d) -> out.add(ImportableDecl(d.name, module, if d.isInterface { ImportInterface } else { ImportClass }, null, null, d.visibility))
+            DataDecl(d) -> out.add(ImportableDecl(d.name, module, ImportData, null, null, d.visibility))
             EnumDecl(d) -> {
-                out.add(ImportableDecl(d.name, module, ImportEnum, null, null))
+                out.add(ImportableDecl(d.name, module, ImportEnum, null, null, d.visibility))
                 for v in d.variants {
-                    out.add(ImportableDecl(v.name, module, ImportVariant, null, d.name))
+                    out.add(ImportableDecl(v.name, module, ImportVariant, null, d.name, d.visibility))
                 }
             }
             _ -> {}
@@ -78,11 +78,17 @@ fn zynDeclarations(module: String, text: String): List<ImportableDecl> {
 // A change to a document: replace the range (lines and columns from 0, end not included) with [newText]
 data TextChange(startLine: Int, startCol: Int, endLine: Int, endCol: Int, newText: String)
 
-// One import line of a file. [line] from 0
-data ImportLine(line: Int, path: List<String>, names: List<String>?, java: Bool, aliases: Map<String, String>)
+// One import of a file. [line] from 0; [endLine] is its last line, the one with the `}` when its names go over
+// several lines
+data ImportLine(line: Int, path: List<String>, names: List<String>?, java: Bool, aliases: Map<String, String>, endLine: Int)
+
+fn ImportLine.isMultiline(): Bool = endLine > line
+
+fn ImportLine.covers(l: Int): Bool = l >= line && l <= endLine
 
 fn importLines(text: String): List<ImportLine> {
     let result = mutableListOf<ImportLine>()
+    let lines = text.lines()
     for s in parseTolerantly(text, "") {
         match s {
             ImportStmt(path, names, at, _, java, aliases) -> {
@@ -93,7 +99,15 @@ fn importLines(text: String): List<ImportLine> {
                         named[k] = a.name
                     }
                 }
-                result.add(ImportLine(at.line - 1, path, if names != null { names.map({ n -> n.name }) } else { null }, java, named))
+                // `import a.{` with the names on the lines after it: it ends at the line with the `}`
+                let first = at.line - 1
+                var last = first
+                if first < lines.size && lines[first].contains("\{") && !lines[first].contains("\}") {
+                    while last + 1 < lines.size && !lines[last].contains("\}") {
+                        last += 1
+                    }
+                }
+                result.add(ImportLine(first, path, if names != null { names.map({ n -> n.name }) } else { null }, java, named, last))
             }
             _ -> {}
         }
@@ -103,8 +117,9 @@ fn importLines(text: String): List<ImportLine> {
 
 fn renderImport(path: List<String>, names: List<String>?): String = renderAnyImport(path, names, false, mutableMapOf<String, String>())
 
-// `import util.text.{a, b}`, or with [java], `jimport java.util.{List as JList, UUID}`
-fn renderAnyImport(path: List<String>, names: List<String>?, java: Bool, aliases: Map<String, String>): String {
+// `import util.text.{a, b}`, or with [java], `jimport java.util.{List as JList, UUID}`. With [multiline], each name is
+// on a line of its own
+fn renderAnyImport(path: List<String>, names: List<String>?, java: Bool, aliases: Map<String, String>, multiline: Bool = false): String {
     let keyword = if java { "jimport " } else { "import " }
     if names == null {
         let a = aliases[path.last()]
@@ -114,6 +129,9 @@ fn renderAnyImport(path: List<String>, names: List<String>?, java: Bool, aliases
         let a = aliases[n]
         if a != null { n + " as " + a } else { n }
     })
+    if multiline {
+        return keyword + path.joinToString(".") + ".\{\n" + parts.map({ p -> "    " + p + ",\n" }).joinToString("") + "\}"
+    }
     return keyword + path.joinToString(".") + ".\{" + parts.joinToString(", ") + "\}"
 }
 
@@ -124,10 +142,10 @@ fn addImport(text: String, module: String, name: String, java: Bool): TextChange
     let lines = text.lines()
     let imports = importLines(text)
     let path = module.split(".")
-    let replace = { l: ImportLine, newLine: String -> TextChange(l.line, 0, l.line, utf16Units(lines[l.line]), newLine) }
+    let replace = { l: ImportLine, newLine: String -> TextChange(l.line, 0, l.endLine, utf16Units(lines[l.endLine]), newLine) }
     let named = imports.find({ l -> l.path == path && l.names != null && l.java == java })
     if named != null {
-        return replace(named, renderAnyImport(path, ((named.names ?? []) + [name]).distinct().sorted(), java, named.aliases))
+        return replace(named, renderAnyImport(path, ((named.names ?? []) + [name]).distinct().sorted(), java, named.aliases, named.isMultiline()))
     }
     if java {
         // jimport java.util.Random → jimport java.util.{Random, UUID}
@@ -150,8 +168,8 @@ fn addImport(text: String, module: String, name: String, java: Bool): TextChange
     if after == null {
         return TextChange(imports.first().line, 0, imports.first().line, 0, newLine + "\n")
     }
-    let end = utf16Units(lines[after.line])
-    return TextChange(after.line, end, after.line, end, "\n" + newLine)
+    let end = utf16Units(lines[after.endLine])
+    return TextChange(after.endLine, end, after.endLine, end, "\n" + newLine)
 }
 
 fn utf16Units(text: String): Int {
@@ -211,10 +229,10 @@ fn organizeImports(text: String): TextChange? {
         return null
     }
     let first = imports.first().line
-    let last = imports.last().line
+    let last = imports.last().endLine
     // Comments or code between the imports: leave them as they are
     for i in first..last {
-        if !lines[i].isBlank() && !imports.any({ l -> l.line == i }) {
+        if !lines[i].isBlank() && !imports.any({ l -> l.covers(i) }) {
             return null
         }
     }
@@ -229,6 +247,13 @@ fn organizeImports(text: String): TextChange? {
     // Paths (joined with '.') to the names imported from them, in order
     let zynNamedPaths = mutableListOf<List<String>>()
     let zynNamed = mutableMapOf<String, MutableList<String>>()
+    // The paths whose names were on several lines, which stay that way
+    let multiline = mutableListOf<String>()
+    for l in imports {
+        if l.isMultiline() {
+            multiline.add((if l.java && l.names == null { l.path.take(l.path.size - 1) } else { l.path }).joinToString("."))
+        }
+    }
     let zynModules = mutableListOf<List<String>>()
     let javaPaths = mutableListOf<List<String>>()
     let javaByPackage = mutableMapOf<String, MutableList<String>>()
@@ -272,7 +297,7 @@ fn organizeImports(text: String): TextChange? {
     for p in zynNamedPaths {
         let names = zynNamed[p.joinToString(".")] ?? []
         if names.isNotEmpty() {
-            rendered.add(renderImport(p, names.sorted()))
+            rendered.add(renderAnyImport(p, names.sorted(), false, mutableMapOf<String, String>(), multiline.contains(p.joinToString("."))))
         }
     }
     for p in javaPaths {
@@ -281,7 +306,7 @@ fn organizeImports(text: String): TextChange? {
             continue
         }
         let aliases = javaAliases[p.joinToString(".")] ?? mutableMapOf<String, String>()
-        rendered.add(if names.size == 1 { renderAnyImport(p + [names[0]], null, true, aliases) } else { renderAnyImport(p, names.sorted(), true, aliases) })
+        rendered.add(if names.size == 1 { renderAnyImport(p + [names[0]], null, true, aliases) } else { renderAnyImport(p, names.sorted(), true, aliases, multiline.contains(p.joinToString("."))) })
     }
     let newText = rendered.sorted().distinct().joinToString("\n")
     let oldLines = mutableListOf<String>()

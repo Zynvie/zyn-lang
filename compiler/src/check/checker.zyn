@@ -10,7 +10,7 @@
 // in maps keyed by the syntax tree's node ids, for the code generator.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, nextId, pos, id, stmtId, stmtStart, isDeclaration}
+import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, markTrail, undoTo, assignable, sameType}
@@ -207,6 +207,11 @@ class Checker(let loader: ModuleLoader) {
     let builtins = Scope(null)
     var scope = Scope(null)
     var preludeScope = Scope(null)
+    // The program's own file (the one checked, not imported), as imports would name it: like "util/text.zyn" for
+    // src/util/text.zyn in a project. Private and protected declarations are allowed by where files are
+    var mainFile = ""
+    // Checks of data types' defaults, run once every type of the file is defined
+    let pendingDefaults = mutableListOf<() -> Unit>()
     let fnStack = mutableListOf<FnContext>()
     let methods = mutableMapOf<String, MutableList<Sig>>()
 
@@ -289,6 +294,8 @@ class Checker(let loader: ModuleLoader) {
     var probe: String? = null
     var probedScope: Map<String, Sym>? = null
     var probedThis: Type? = null
+    // `value.name` nodes (by id) inside a class's body -> the class
+    let classAtNode = mutableMapOf<Int, ClassInfo>()
     // ...and the type wanted where the marker is (an argument's parameter type, a declared variable's type), if any
     var probedExpected: Type? = null
     // While completing: each class's methods it could override, as declarations to fill in, by its position
@@ -399,7 +406,7 @@ class Checker(let loader: ModuleLoader) {
     fn propertyOf(t: Type, name: String): Type? = quietProperty(t, name)
 
     // Everything that can follow `value.` for a value of type [t]: properties and methods
-    fn memberDetails(t: Type): List<MemberInfo> {
+    fn memberDetails(t: Type, nodeId: Int = -1): List<MemberInfo> {
         let n = norm(nonNull(t))
         let typeName = simpleName(n)
         if typeName == null {
@@ -430,7 +437,10 @@ class Checker(let loader: ModuleLoader) {
             }
         }
         let noise = ["wait", "notify", "notifyAll", "getClass"]
-        return names.filter({ name -> !noise.contains(name) && !name.contains("$") }).map({ name -> memberDetail(n, typeName, name) })
+        // Not the private and protected members that can't be used where completion was asked for
+        let probed = probedThis
+        let inside = classAtNode[nodeId] ?? if probed != null { classInfoOf(norm(probed)) } else { enclosingClass() }
+        return names.filter({ name -> !noise.contains(name) && !name.contains("$") && memberBlocked(n, name, inside) == null }).map({ name -> memberDetail(n, typeName, name) })
     }
 
     fn memberDetail(n: Type, typeName: String, name: String): MemberInfo {
@@ -528,6 +538,9 @@ class Checker(let loader: ModuleLoader) {
         ModuleSym(_, moduleScope) -> {
             let result = mutableListOf<MemberInfo>()
             for n, sym in moduleScope.symbols {
+                if !canUseTopLevel(moduleScope, n, sym) {
+                    continue
+                }
                 match sym {
                     VarSym(v) -> result.add(MemberInfo(n, v.type))
                     FnSym(f) -> result.add(MemberInfo(n, null, [sigOf(f)]))
@@ -706,6 +719,7 @@ class Checker(let loader: ModuleLoader) {
         scope = programScope
         checkStatements(program, null, false)
         checkMain(program)
+        warnUnusedPrivate(program)
         if !usesJava {
             for w in nullWarnings {
                 if !warnings.contains(w) {
@@ -961,6 +975,50 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // Warns about variables in [s] that are never used, or never changed
+    // Warns about the private declarations of the program's own file that nothing uses: only that file (or class)
+    // could. Not annotated ones, which a Java library may call
+    fn warnUnusedPrivate(program: List<Stmt>) {
+        let used = mutableMapOf<Pos, Bool>()
+        for p in definitions.values {
+            used[p] = true
+        }
+        let unused = { name: String, at: Pos -> if !used.containsKey(at) && !name.startsWith("_") {
+            warn("'{name}' is never used", at)
+        } }
+        for stmt in program {
+            match stmt {
+                FnDecl(f) -> if f.visibility == Private && f.annotations.isEmpty() && f.receiver == null {
+                    unused(f.name, f.pos)
+                }
+                LetStmt(d) -> if d.visibility == Private && d.annotations.isEmpty() {
+                    let v = varOf(scope.symbols[d.name])
+                    if v != null && !v.used {
+                        warn("'{d.name}' is never used", d.pos)
+                    }
+                }
+                ClassDecl(c) -> {
+                    for cp in c.params {
+                        if cp.property && cp.visibility == Private {
+                            unused(cp.param.name, cp.param.pos)
+                        }
+                    }
+                    for m in c.members {
+                        match m {
+                            FnDecl(f) -> if f.visibility == Private && f.annotations.isEmpty() {
+                                unused(f.name, f.pos)
+                            }
+                            LetStmt(l) -> if l.visibility == Private && l.annotations.isEmpty() {
+                                unused(l.name, l.pos)
+                            }
+                            _ -> {}
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+
     fn warnUnused(s: Scope) {
         if s.fileLevel {
             return
@@ -1034,6 +1092,7 @@ class Checker(let loader: ModuleLoader) {
         for d in dataDecls {
             let info = DataInfo(d.name, d.typeParams.map({ tp -> tp.name }), typeKey(d.name))
             if registerType(d.name, d.pos, IsData(info)) {
+                hide(d.name, d.visibility)
                 definedData.add(d)
                 dataInfos.add(info)
                 declInfos[d.id] = IsData(info)
@@ -1045,6 +1104,7 @@ class Checker(let loader: ModuleLoader) {
         for e in enumDecls {
             let info = EnumInfo(e.name, e.typeParams.map({ tp -> tp.name }), typeKey(e.name))
             if registerType(e.name, e.pos, IsEnum(info)) {
+                hide(e.name, e.visibility)
                 definedEnums.add(e)
                 enumInfos.add(info)
                 declInfos[e.id] = IsEnum(info)
@@ -1054,7 +1114,9 @@ class Checker(let loader: ModuleLoader) {
         let classes = mutableListOf<ClassInfo>()
         for c in classDecls {
             let info = ClassInfo(c.name, c.typeParams.map({ tp -> tp.name }), c, scope, typeKey(c.name))
+            info.file = currentFile
             if registerType(c.name, c.pos, IsClass(info)) {
+                hide(c.name, c.visibility)
                 classes.add(info)
                 declInfos[c.id] = IsClass(info)
             }
@@ -1065,6 +1127,9 @@ class Checker(let loader: ModuleLoader) {
             let sym = FnInfo(f, scope)
             if isTopLevel() {
                 topFile[f.id] = currentFile
+                if f.receiver == null {
+                    hide(f.name, f.visibility)
+                }
             }
             var defined = true
             if f.receiver != null {
@@ -1098,6 +1163,11 @@ class Checker(let loader: ModuleLoader) {
         for info in classes {
             defineClass(info)
         }
+        // Defaults are checked once every type is known, so a default can use a type declared after it
+        for check in pendingDefaults {
+            check()
+        }
+        pendingDefaults.clear()
         checkInheritanceCycles(classes)
         for stmt in statements {
             match stmt {
@@ -2041,6 +2111,7 @@ class Checker(let loader: ModuleLoader) {
             modulesBeingChecked.add(module.file)
             let s = Scope(preludeScope)
             s.fileLevel = true
+            s.file = module.file
             let savedFns = fnStack.toList()
             fnStack.clear()
             let savedFile = currentFile
@@ -2074,9 +2145,11 @@ class Checker(let loader: ModuleLoader) {
             let type = ms.types[name]
             let sym = ms.symbols[name]
             if type == null && sym == null {
-                error("'{module.name}' has nothing named '{name}'{didYouMean(name, ms.symbols.keys + ms.types.keys.filter({ k -> !ms.symbols.containsKey(k) }))}", namePos)
+                error("'{module.name}' has nothing named '{name}'{didYouMean(name, (ms.symbols.keys + ms.types.keys.filter({ k -> !ms.symbols.containsKey(k) })).filter({ k -> canUseTopLevel(ms, k, sym) }))}", namePos)
                 continue
             }
+            // An error if this file can't use it; it's imported anyway, so its uses aren't errors too
+            checkTopLevelAccess(ms, name, sym, namePos)
             if type != null {
                 if scope.types.containsKey(name) {
                     error("The type '{name}' is already defined", namePos)
@@ -2085,7 +2158,14 @@ class Checker(let loader: ModuleLoader) {
                 }
             }
             if sym != null {
-                defineSymbol(scope, name, sym, namePos)
+                // Of extension functions sharing a name, the ones this file can use
+                let usable = match sym {
+                    ExtensionSym(functions) -> if functions.all({ f -> allowedHere(f.decl.visibility, ms.file) }) { sym } else {
+                        ExtensionSym(functions.filter({ f -> allowedHere(f.decl.visibility, ms.file) }).toMutableList())
+                    }
+                    _ -> sym
+                }
+                defineSymbol(scope, name, usable, namePos)
             }
             // Importing an enum brings its variants too, so they can be used without the enum's name
             let enumInfo = enumOf(type)
@@ -2163,7 +2243,13 @@ class Checker(let loader: ModuleLoader) {
         }
         let sig = Sig(decl.name, decl.typeParams, null, params, info.type(), KindConstructor)
         defineSymbol(outer, decl.name, ConstructorSym(sig, info, null, null), decl.pos)
-        checkDefaults(decl.fields, info.fields)
+        let typeScope = scope
+        pendingDefaults.add({ ->
+            let before = scope
+            scope = typeScope
+            checkDefaults(decl.fields, info.fields)
+            scope = before
+        })
         scope = outer
     }
 
@@ -2284,6 +2370,7 @@ class Checker(let loader: ModuleLoader) {
         if isTopLevel() {
             v.topDecl = stmt
             topFile[stmt.id] = currentFile
+            hide(stmt.name, stmt.visibility)
         }
     }
 
@@ -2390,6 +2477,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn assignProperty(objType: Type, name: String, op: Token, value: Expr, at: Pos, assignId: Int) {
         let o = norm(objType)
+        checkMemberAccess(o, name, at)
         if o is ErrorType {
             checkExpr(value)
             return
@@ -2693,7 +2781,14 @@ class Checker(let loader: ModuleLoader) {
         ListLit(items, at, _) -> listType(items, at, expected)
         MapLit(entries, at, _) -> mapType(entries, at, expected)
         Index(obj, index, at, _) -> indexType(obj, index, at)
-        Get(obj, name, at, safe, getId) -> getType(obj, name, at, safe, getId)
+        Get(obj, name, at, safe, getId) -> {
+            // For completion after the dot: which class's private members can be offered there
+            let inside = enclosingClass()
+            if inside != null {
+                classAtNode[getId] = inside
+            }
+            getType(obj, name, at, safe, getId)
+        }
         Call(call) -> callType(call, expected)
         Lambda(params, body, at, _) -> lambdaType(params, body, at, expected)
         IsExpr(value, target, _, isId) -> {
@@ -2776,6 +2871,154 @@ class Checker(let loader: ModuleLoader) {
             s = current.parent
         }
         return null
+    }
+
+    // ---- Visibility ----
+
+    // Notes that the top-level [name] of this file isn't public
+    fn hide(name: String, v: Visibility) {
+        if v != Public && isTopLevel() {
+            scope.hidden[name] = v
+        }
+    }
+
+    // A file as imports name it: the program's own file is "" while it's checked, and [mainFile] otherwise
+    fn realFile(file: String): String = if file.isEmpty() { mainFile } else { file }
+
+    // The folder of a file ("" for one in the program's folder)
+    fn folderOf(file: String): String {
+        let parts = realFile(file).split("/")
+        return parts.take(parts.size - 1).joinToString("/")
+    }
+
+    // True if code in the current file can use something declared in [file] with [v]: a private one only in its
+    // own file, a protected one in the files of its folder and the folders below it
+    fn allowedHere(v: Visibility, file: String): Bool {
+        if v == Public {
+            return true
+        }
+        let here = realFile(currentFile)
+        if v == Private {
+            return here == realFile(file)
+        }
+        let folder = folderOf(file)
+        let mine = folderOf(currentFile)
+        return folder.isEmpty() || mine == folder || mine.startsWith(folder + "/")
+    }
+
+    // What an error says of where something with [v] in [file] can be used
+    fn whoCanUse(v: Visibility, file: String): String {
+        if v == Private {
+            return "only {realFile(file)} can use it"
+        }
+        let folder = folderOf(file)
+        return "only files in {if folder.isEmpty() { "its folder" } else { folder + "/" }} and its subfolders can use it"
+    }
+
+    fn visibilityRank(v: Visibility): Int = match v {
+        Private -> 0
+        Protected -> 1
+        Public -> 2
+    }
+
+    // The visibility of the top-level [name] of the module [ms] whose symbol is [sym]. For extension functions
+    // sharing a name, the most visible one's
+    fn topLevelVisibility(ms: Scope, name: String, sym: Sym?): Visibility {
+        match sym {
+            ExtensionSym(functions) -> {
+                if functions.any({ f -> allowedHere(f.decl.visibility, ms.file) }) {
+                    return Public
+                }
+                return if functions.any({ f -> f.decl.visibility == Protected }) { Protected } else { Private }
+            }
+            _ -> {}
+        }
+        return ms.hidden[name] ?? Public
+    }
+
+    fn canUseTopLevel(ms: Scope, name: String, sym: Sym?): Bool = allowedHere(topLevelVisibility(ms, name, sym), ms.file)
+
+    // An error, and false, if the current file can't use the top-level [name] of the module [ms]
+    fn checkTopLevelAccess(ms: Scope, name: String, sym: Sym?, at: Pos): Bool {
+        let v = topLevelVisibility(ms, name, sym)
+        if allowedHere(v, ms.file) {
+            return true
+        }
+        error("'{name}' is {v.keyword()} in {realFile(ms.file)}: {whoCanUse(v, ms.file)}", at)
+        return false
+    }
+
+    // The class whose body the code being checked is in, if any
+    fn enclosingClass(): ClassInfo? {
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            let c = current.classInfo
+            if c != null {
+                return c
+            }
+            s = current.parent
+        }
+        return null
+    }
+
+    // True if [c] is [ancestor] or extends it
+    fn extendsClass(c: ClassInfo, ancestor: ClassInfo): Bool {
+        var at: ClassInfo? = c
+        while at != null {
+            let current = at ?? c
+            if current.key == ancestor.key {
+                return true
+            }
+            let sup = current.superclass
+            at = if sup != null { classInfoOf(sup) } else { null }
+        }
+        return false
+    }
+
+    // An error if the member [name] of the class type [o] isn't public and can't be used here. A private member
+    // can be used in its class's body; a protected one there, in subclasses, and in the files of the class's
+    // folder and the folders below it
+    fn checkMemberAccess(o: Type, name: String, at: Pos) {
+        let blocked = memberBlocked(o, name, enclosingClass())
+        if blocked != null {
+            error(blocked, at)
+        }
+    }
+
+    // Why code in the class [inside] (or outside classes) of the current file can't use the member [name] of [o],
+    // or null if it can
+    fn memberBlocked(o: Type, name: String, inside: ClassInfo?): String? {
+        if !(norm(o) is SimpleType) || classInfoOf(norm(o)) == null {
+            return null
+        }
+        var v = Public
+        var owner: ClassInfo? = null
+        var what = "property"
+        let p = findProperty(norm(o), name)
+        if p != null {
+            v = p.prop.visibility
+            owner = p.prop.owner
+        } else {
+            let m = findMethod(norm(o), name)
+            if m != null {
+                v = m.method.decl().visibility
+                owner = m.method.owner
+                what = "method"
+            }
+        }
+        let ownerInfo = owner
+        if v == Public || ownerInfo == null {
+            return null
+        }
+        if inside != null && inside.key == ownerInfo.key {
+            return null
+        }
+        if v == Protected && ((inside != null && extendsClass(inside, ownerInfo)) || allowedHere(Protected, ownerInfo.file)) {
+            return null
+        }
+        let who = if v == Private { "only {ownerInfo.name} itself can use it" } else { "only {ownerInfo.name}, its subclasses and {whoCanUse(Protected, ownerInfo.file).substring(5)}" }
+        return "The {what} '{name}' is {v.keyword()} in {ownerInfo.name}: {who}"
     }
 
     // Finds what a name means: local names first, then members of `this`, then outer names
@@ -3023,7 +3266,10 @@ class Checker(let loader: ModuleLoader) {
         for i in 0..<decl.params.size {
             let cp = decl.params[i]
             if cp.property {
-                info.properties[cp.param.name] = PropInfo(cp.param.name, cp.mutable, null, params[i].type)
+                let prop = PropInfo(cp.param.name, cp.mutable, null, params[i].type)
+                prop.visibility = cp.visibility
+                prop.owner = info
+                info.properties[cp.param.name] = prop
             }
         }
         for member in decl.members {
@@ -3033,7 +3279,10 @@ class Checker(let loader: ModuleLoader) {
                         error("'{l.name}' is already defined in {decl.name}", l.pos)
                     } else {
                         let typeAnnotation = l.type
-                        info.properties[l.name] = PropInfo(l.name, l.mutable, l.value, if typeAnnotation != null { resolveType(typeAnnotation) } else { null })
+                        let prop = PropInfo(l.name, l.mutable, l.value, if typeAnnotation != null { resolveType(typeAnnotation) } else { null })
+                        prop.visibility = l.visibility
+                        prop.owner = info
+                        info.properties[l.name] = prop
                     }
                 }
                 FnDecl(f) -> {
@@ -3216,6 +3465,16 @@ class Checker(let loader: ModuleLoader) {
                 }
             }
             let found = inherited
+            if decl.visibility == Private && decl.isOpen {
+                error("A private method can't be open: subclasses can't see it", decl.pos)
+            }
+            if found != null && decl.isOverride {
+                // An override can be more visible than what it overrides, not less
+                let theirs = if found.method.owner.isInterface() { Public } else { found.method.decl().visibility }
+                if visibilityRank(decl.visibility) < visibilityRank(theirs) {
+                    error("'{decl.name}' overrides a {if theirs == Public { "public" } else { theirs.keyword() }} method, so it can't be {decl.visibility.keyword()}", decl.pos)
+                }
+            }
             if found == null {
                 if javaOverride(info, m) {
                     continue
@@ -3374,6 +3633,7 @@ class Checker(let loader: ModuleLoader) {
                 implicitThis[varId] = thisType
                 define(at, memberPos(thisType, name), name)
                 recordJavaField(varId, thisType, name)
+                checkMemberAccess(thisType, name, at)
                 let p = memberProperty(thisType, name, at)
                 if p == null {
                     error("'{name}' is a method, so it needs parentheses: {name}()", at)
@@ -4025,7 +4285,10 @@ class Checker(let loader: ModuleLoader) {
                     ModuleSym(moduleName, moduleScope) -> {
                         let member = moduleScope.symbols[name]
                         if member == null {
-                            error("'{moduleName}' has nothing named '{name}'{didYouMean(name, moduleScope.symbols.keys)}", at)
+                            error("'{moduleName}' has nothing named '{name}'{didYouMean(name, moduleScope.symbols.keys.filter({ k -> canUseTopLevel(moduleScope, k, moduleScope.symbols[k]) }))}", at)
+                            return ErrorType
+                        }
+                        if !checkTopLevelAccess(moduleScope, name, member, at) {
                             return ErrorType
                         }
                         recordRef(getId, member)
@@ -4045,6 +4308,7 @@ class Checker(let loader: ModuleLoader) {
         }
         recordJavaField(getId, o, name)
         define(at, memberPos(o, name), name)
+        checkMemberAccess(o, name, at)
         let result = property(o, name, at)
         if result == null {
             let isMethod = methods.containsKey(name) || (name == "copy" && isData(o)) ||
@@ -4184,7 +4448,11 @@ class Checker(let loader: ModuleLoader) {
                     ModuleSym(moduleName, moduleScope) -> {
                         let member = moduleScope.symbols[name]
                         if member == null {
-                            error("'{moduleName}' has nothing named '{name}'{didYouMean(name, moduleScope.symbols.keys)}", namePos)
+                            error("'{moduleName}' has nothing named '{name}'{didYouMean(name, moduleScope.symbols.keys.filter({ k -> canUseTopLevel(moduleScope, k, moduleScope.symbols[k]) }))}", namePos)
+                            checkArgsLoosely(call)
+                            return ErrorType
+                        }
+                        if !checkTopLevelAccess(moduleScope, name, member, namePos) {
                             checkArgsLoosely(call)
                             return ErrorType
                         }
@@ -4443,6 +4711,7 @@ class Checker(let loader: ModuleLoader) {
             checkArgsLoosely(call)
             return ErrorType
         }
+        checkMemberAccess(o, name, namePos)
         let arrayResult = arrayMethod(o, name, call)
         if arrayResult != null {
             return if safe { nullable(arrayResult) } else { arrayResult }

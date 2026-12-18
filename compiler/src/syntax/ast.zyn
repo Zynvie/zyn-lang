@@ -250,7 +250,22 @@ enum Stmt {
     TestDecl(name: String, body: Block, pos: Pos, id: Int)
 }
 
-data LetDecl(name: String, mutable: Bool, type: TypeRef?, value: Expr, pos: Pos, annotations: List<Annotation>, id: Int)
+data LetDecl(name: String, mutable: Bool, type: TypeRef?, value: Expr, pos: Pos, annotations: List<Annotation>, id: Int, visibility: Visibility = Public)
+
+// Who can use a declaration: anyone (Public), only its file or class (Private), or the files in its file's folder and
+// the folders below it (Protected; for a class member, its subclasses too)
+enum Visibility {
+    Public
+    Private
+    Protected
+}
+
+// The keyword, or "" for Public
+fn Visibility.keyword(): String = match this {
+    Public -> ""
+    Private -> "private"
+    Protected -> "protected"
+}
 
 // `@EventHandler` or `@Deprecated(since = "2")` before a declaration. A single value without a name is `value`
 data Annotation(name: String, args: List<NamedArg>, pos: Pos)
@@ -271,11 +286,12 @@ data FnNode(
     isAbstract: Bool,
     annotations: List<Annotation>,
     id: Int,
+    visibility: Visibility = Public,
 )
 
-data DataNode(name: String, fields: List<Param>, pos: Pos, typeParams: List<TypeParam>, id: Int)
+data DataNode(name: String, fields: List<Param>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public)
 
-data EnumNode(name: String, variants: List<EnumVariantDecl>, pos: Pos, typeParams: List<TypeParam>, id: Int)
+data EnumNode(name: String, variants: List<EnumVariantDecl>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public)
 
 // One variant. [fields] is null for a variant without data, like `Red`
 data EnumVariantDecl(name: String, fields: List<Param>?, pos: Pos)
@@ -292,10 +308,11 @@ data ClassNode(
     pos: Pos,
     annotations: List<Annotation>,
     id: Int,
+    visibility: Visibility = Public,
 )
 
 // A constructor parameter. With `let`/`var` it's also a property
-data ClassParam(param: Param, property: Bool, mutable: Bool)
+data ClassParam(param: Param, property: Bool, mutable: Bool, visibility: Visibility = Public)
 
 // `Animal(name)` (a superclass, with constructor arguments) or `Speaker` (an interface) after the ':'
 data SuperRef(type: TypeRef, args: List<Expr>?, named: List<NamedArg>, pos: Pos)

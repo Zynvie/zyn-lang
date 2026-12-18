@@ -1,7 +1,7 @@
 // What the type checker knows about names and declarations
 
 import syntax.token.{Pos}
-import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, Expr, Block, LetDecl, Stmt}
+import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, Expr, Block, LetDecl, Stmt, Visibility}
 import check.types.{Type}
 import check.java.{JavaClass}
 
@@ -59,6 +59,8 @@ class ClassInfo(let name: String, let typeParams: List<String>, let decl: ClassN
     let properties = mutableMapOf<String, PropInfo>()
     let methods = mutableMapOf<String, MethodInfo>()
     var ctorSig: Sig? = null
+    // The file it's declared in, as imports name it ("" for the program's own file)
+    var file = ""
 
     // The scope methods run in: `this` is an object of this class
     let classScope = Scope(declScope)
@@ -76,6 +78,9 @@ class ClassInfo(let name: String, let typeParams: List<String>, let decl: ClassN
 // A property. Its type comes from the annotation, or is inferred from [init] when first needed
 class PropInfo(let name: String, let mutable: Bool, let init: Expr?, var type: Type?) {
     var inferring = false
+    var visibility: Visibility = Public
+    // The class it's in
+    var owner: ClassInfo? = null
 }
 
 class MethodInfo(let sym: FnInfo, let owner: ClassInfo) {
@@ -185,6 +190,10 @@ class Scope(let parent: Scope?) {
 
     // The top level of a file. Variables there aren't warned about, since other files may import them
     var fileLevel = false
+    // At a file's top level: the file, as imports name it ("" for the program's own), and the names that aren't
+    // public, with their visibility (an extension function's is its own)
+    var file = ""
+    let hidden = mutableMapOf<String, Visibility>()
 
     // Inside a method or extension function: the type of `this`, whose members can be used by name
     var thisType: Type? = null

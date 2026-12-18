@@ -93,4 +93,46 @@ class ZynPluginTest : BasePlatformTestCase() {
             settings.formatOnType = false
         }
     }
+
+    fun testTabPutsInFourSpaces() {
+        myFixture.configureByText("app.zyn", "fn f() {\n<caret>\n}\n")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_TAB)
+        myFixture.checkResult("fn f() {\n    <caret>\n}\n")
+    }
+
+    fun testBackspaceTakesOutOneIndentation() {
+        myFixture.configureByText("app.zyn", "fn f() {\n        <caret>x\n}\n")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_BACKSPACE)
+        myFixture.checkResult("fn f() {\n    <caret>x\n}\n")
+        myFixture.configureByText("app.zyn", "      <caret>\n")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_BACKSPACE)
+        myFixture.checkResult("    <caret>\n")
+        myFixture.configureByText("app.zyn", "let x = 1<caret>\n")
+        myFixture.performEditorAction(IdeActions.ACTION_EDITOR_BACKSPACE)
+        myFixture.checkResult("let x = <caret>\n")
+    }
+
+    fun testEnterBetweenBracketsIndents() {
+        myFixture.configureByText("app.zyn", "fn f() {<caret>}\n")
+        myFixture.type("\n")
+        myFixture.checkResult("fn f() {\n    <caret>\n}\n")
+        myFixture.configureByText("app.zyn", "    println(<caret>)\n")
+        myFixture.type("\n")
+        myFixture.checkResult("    println(\n        <caret>\n    )\n")
+        myFixture.configureByText("app.zyn", "let xs = [<caret>\n")
+        myFixture.type("\n")
+        myFixture.checkResult("let xs = [\n    <caret>\n")
+    }
+
+    fun testEnterKeepsTheIndentation() {
+        myFixture.configureByText("app.zyn", "fn f() {\n    let x = 1<caret>\n}\n")
+        myFixture.type("\n")
+        myFixture.checkResult("fn f() {\n    let x = 1\n    <caret>\n}\n")
+    }
+
+    fun testClosingBracketGoesBackToItsOpening() {
+        myFixture.configureByText("app.zyn", "fn f() {\n    let x = 1\n    <caret>\n")
+        myFixture.type("}")
+        myFixture.checkResult("fn f() {\n    let x = 1\n}<caret>\n")
+    }
 }

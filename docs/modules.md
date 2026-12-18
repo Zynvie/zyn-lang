@@ -30,7 +30,19 @@ import geometry.{Point, distance, origin}
 println(distance(origin, Point(6.0, 8.0)))
 ```
 
-Everything at a module's top level can be imported: functions, `let`s and `var`s, data types, enums (with their cases), classes and interfaces. Types are imported by name, like `Point` above.
+Everything public at a module's top level can be imported: functions, `let`s and `var`s, data types, enums (with their cases), classes and interfaces. Types are imported by name, like `Point` above.
+
+A long list of names can go over several lines:
+
+```zyn
+import geometry.{
+    Point,
+    distance,
+    origin,
+}
+
+println(distance(origin, Point(5.0, 12.0)))
+```
 
 Each file's types are its own: two files can both declare a `Point`, and each file's functions get its own. In an error message, the one declared later shows with its module, like `grid.Point`.
 
@@ -52,6 +64,36 @@ import text.format.{title, box}
 
 println(box(title("hello from a module")))
 ```
+
+## Visibility
+
+Declarations are public: any file can import them. `private` and `protected` keep them closer:
+
+| | At a file's top level | In a class |
+|---|---|---|
+| (nothing) | every file | everywhere |
+| `private` | only this file | only the class itself |
+| `protected` | the files in this file's folder and the folders below it | the class, its subclasses, and the files in the class's file's folder and below |
+
+So in `util/text.zyn`, a `protected fn` can be used by `util/format.zyn` and `util/html/escape.zyn`, but not by `main.zyn` or `model/user.zyn`. Folders count from where imports start (a project's `src/`); a [library's](projects.md#zyn-libraries) from its own folder, so its protected declarations are its own.
+
+```zyn file=util/slug.zyn
+private fn clean(s: String): String = s.trim().lowercase()
+
+protected fn joinWords(words: List<String>): String = words.joinToString("-")
+
+fn slug(title: String): String = joinWords(clean(title).split(" "))
+```
+
+```zyn
+import util.slug.{slug}
+
+println(slug("  Hello Modules World "))
+```
+
+Importing `clean` here would be an error: `'clean' is private in util/slug.zyn: only util/slug.zyn can use it`. A private declaration that its own file never uses gets a warning, since nothing else can use it either.
+
+`private` and `protected` go before `fn`, `let`, `var`, `data`, `enum`, `class` and `interface`, and in a class before its members and constructor properties (`class User(private let password: String)`). An `override` can make a method more visible than the one it overrides, not less, and a private method can't be `open`. On the JVM everything is compiled as public: visibility is the compiler's check.
 
 ## Imports come first
 

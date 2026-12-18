@@ -6,7 +6,7 @@
 
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
 import syntax.lexer.{Lexer}
-import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, nextId, pos, isNotingEnds, tokenRead, tokenEnd}
+import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd}
 import report.{syntaxError, catchingErrors, StopError}
 
 // [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
@@ -164,6 +164,13 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if check(AT) {
             return annotated(false, false)
         }
+        if check(PRIVATE) || check(PROTECTED) {
+            let modifier = advance()
+            if blockDepth > 0 {
+                problem("'{modifier.text}' is for declarations at the top level of a file, and in classes", modifier.pos)
+            }
+            return withVisibility(statement(), modifier)
+        }
         if matches(LET) {
             return letStatement(false)
         }
@@ -214,6 +221,19 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             syntaxError("A block can't stand on its own. Use it with if, while or for", peek().pos)
         }
         return expressionOrAssignment()
+    }
+
+    // The visibility that [modifier] (`private` or `protected`) gives to [decl]
+    fn withVisibility(decl: Stmt, modifier: Token): Stmt {
+        let v = if modifier.type == PRIVATE { Private } else { Protected }
+        return match decl {
+            FnDecl(f) -> FnDecl(f.copy(visibility = v))
+            LetStmt(l) -> LetStmt(l.copy(visibility = v))
+            DataDecl(d) -> DataDecl(d.copy(visibility = v))
+            EnumDecl(e) -> EnumDecl(e.copy(visibility = v))
+            ClassDecl(c) -> ClassDecl(c.copy(visibility = v))
+            _ -> syntaxError("'{modifier.text}' goes before fn, let, var, data, enum, class or interface", modifier.pos)
+        }
     }
 
     // Annotations, then the declaration they belong to: `@EventHandler fn onJoin(...)`. [inClass] parses a class
@@ -442,7 +462,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
             advance()
             while !check(RPAREN) {
+                let modifier = if check(PRIVATE) || check(PROTECTED) { advance() } else { null }
                 let property = check(LET) || check(VAR)
+                if modifier != null && !property {
+                    problem("'{modifier.text}' is for properties: '{modifier.text} let' or '{modifier.text} var'", modifier.pos)
+                }
                 let mutable = check(VAR)
                 if property {
                     advance()
@@ -451,7 +475,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 if params.any({ c -> c.param.name == p.name }) {
                     syntaxError("Duplicate parameter '{p.name}'", p.pos)
                 }
-                params.add(ClassParam(p, property, mutable))
+                let visibility = if modifier == null { Public } else if modifier.type == PRIVATE { Private } else { Protected }
+                params.add(ClassParam(p, property, mutable, visibility))
                 if !matches(COMMA) {
                     break
                 }
@@ -507,6 +532,17 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if check(AT) {
             return annotated(true, isInterface)
         }
+        if check(PRIVATE) || check(PROTECTED) {
+            let modifier = advance()
+            if isInterface {
+                problem("An interface's methods are public, so they can't be '{modifier.text}'", modifier.pos)
+            }
+            let member = classMember(isInterface)
+            return match member {
+                InitBlock(_, _, _) -> syntaxError("'{modifier.text}' goes before fn, let or var", modifier.pos)
+                _ -> withVisibility(member, modifier)
+            }
+        }
         let token = peek()
         let isOpen = matches(OPEN)
         let isOverride = !isOpen && matches(OVERRIDE)
@@ -553,7 +589,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let aliases = mutableMapOf<String, ImportName>()
         while matches(DOT) {
             if matches(LBRACE) {
+                // The names can go over several lines
                 let list = mutableListOf<ImportName>()
+                skipNewlines()
                 while true {
                     if check(RBRACE) {
                         break
@@ -564,9 +602,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                     if a != null {
                         aliases[name.text] = a
                     }
+                    skipNewlines()
                     if !matches(COMMA) {
                         break
                     }
+                    skipNewlines()
                 }
                 consume(RBRACE, "Expected '\}' after the imported names")
                 if list.isEmpty() {

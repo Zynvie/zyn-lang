@@ -27,7 +27,7 @@ Support for [Zyn](../../README.md) (`.zyn` files):
 - Settings: `zyn.path` (the zyn command), `zyn.classpath` (jars for Java classes, outside projects),
   `zyn.inlayHints` (`types`, `parameterNames`), `zyn.referencesLens` (on unless turned off) and
   `zyn.organizeImportsOnSave` (off unless turned on)
-- comment toggling, bracket matching, auto-closing quotes and indentation
+- comment toggling, bracket matching, auto-closing quotes, and indentation like Java and Kotlin: 4 spaces that Tab and Backspace treat as one step, indented after Enter inside `()`, `[]` and `{}`
 
 ## Installing
 

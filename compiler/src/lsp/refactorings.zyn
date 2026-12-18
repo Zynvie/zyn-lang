@@ -7,7 +7,7 @@ import syntax.ast.{Stmt, Expr, Block, Param, NamedArg, CallNode, LetDecl, FnNode
 import check.checker.{Checker}
 import check.types.{Type, show, norm, isError, tUnit, tNothing}
 import lsp.analysis.{Analysis}
-import lsp.imports.{TextChange, importLines, renderAnyImport}
+import lsp.imports.{TextChange, importLines, renderAnyImport, isMultiline}
 import lsp.index.{SymbolIndex, SymbolKey, Occurrence}
 import lsp.intentions.{Intention, Source, change, before, allExprs, unshifted, utf16Count, charIndex}
 import lsp.features.{startOf}
@@ -1443,9 +1443,10 @@ fn safeDelete(src: Source, s: Stmt, klass: ClassNode?, cursor: Pos, index: () ->
         let rest = names.filter({ n -> n != named.name })
         let lineText = text.lines()[line.line]
         if rest.isEmpty() {
-            edits.add(o.uri, TextChange(line.line, 0, line.line + 1, 0, ""))
+            edits.add(o.uri, TextChange(line.line, 0, line.endLine + 1, 0, ""))
         } else {
-            edits.add(o.uri, TextChange(line.line, 0, line.line, utf16Count(lineText), leadingSpacesOf(lineText) + renderAnyImport(line.path, rest, line.java, line.aliases)))
+            let endText = text.lines()[line.endLine]
+            edits.add(o.uri, TextChange(line.line, 0, line.endLine, utf16Count(endText), leadingSpacesOf(lineText) + renderAnyImport(line.path, rest, line.java, line.aliases, line.isMultiline())))
         }
     }
     out.add(ProjectRefactoring("Delete unused {named.what} '{named.name}'", "refactor.rewrite", edits.files()))

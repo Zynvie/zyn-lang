@@ -29,6 +29,10 @@ Then *Settings → Plugins → ⚙ → Install Plugin from Disk…* and pick the
 
 IntelliJ uses the language server for errors, completion (with auto-imports), quick documentation, parameter info, go to declaration, type declaration and implementation (with gutter icons for overrides), find usages, rename, quick fixes, intentions and refactorings (Alt+Enter), optimize imports, folding, inlay hints, semantic highlighting, the structure view, call and type hierarchies, highlighting of a name's uses, extend selection, "Go to Symbol", and Reformat Code for a file or a selection. The "N references" counts open IntelliJ's usages popup. Formatting as you type is off unless you turn it on in *Settings → Languages & Frameworks → Zyn*. *Settings → Tools → Actions on Save → Optimize imports* organizes imports on save. Running programs and tests is the plugin's own: ▶ next to `fn main` and each `test`, and Run on a `.zyn` file's context menu.
 
+### Indentation
+
+Both editors indent like Java and Kotlin: with 4 spaces that act like a tab. Tab puts in 4 spaces, Backspace in a line's indentation takes out 4, Enter inside `()`, `[]` or `{}` indents the new line (and puts the closing bracket on the line after it), and a closing bracket typed on a line of its own goes back to its opening line's indentation. It's typing help only, not formatting: nothing else in the file changes.
+
 ## Other editors
 
 Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It talks JSON-RPC over stdin and stdout.

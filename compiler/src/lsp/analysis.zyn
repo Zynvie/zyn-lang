@@ -7,6 +7,8 @@ import syntax.parser.{Parser}
 import syntax.ast.{Stmt, noteEnds, nodeEnds}
 import report.{sources, catchingErrors, StopError}
 import check.checker.{Checker}
+import lsp.uris.{fileOf}
+import paths.{relativeTo, nameOf}
 import check.modules.{ModuleLoader}
 import check.builtins.{PRELUDE, PRELUDE_FILE}
 import check.symbols.{Problem}
@@ -101,6 +103,9 @@ fn analyzeText(uri: String, text: String, file: String, baseDir: String, virtual
         }
         let c = Checker(loader)
         c.probe = probe
+        // The file as imports would name it, for private and protected declarations
+        let real = fileOf(uri)
+        c.mainFile = if real != null && baseDir.isNotEmpty() { relativeTo(real, baseDir) ?? nameOf(real) } else { nameOf(file) }
         diagnostics.addAll(c.check(parsed, prelude))
         diagnostics.addAll(c.warnings)
         for e in loader.syntaxErrors {

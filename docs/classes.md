@@ -47,6 +47,23 @@ println("{account.owner} has {account.balance}, after {account.history}")
 
 A constructor parameter without `let` or `var` (like `opening` above) is only visible while the object is set up: in property values, `init` blocks and the superclass call.
 
+`private` members can only be used inside the class, and `protected` ones also in its subclasses (and the files of its folder; see [Visibility](modules.md#visibility)):
+
+```zyn
+class Counter(private var count: Int) {
+    fn next(): Int {
+        count += 1
+        return count
+    }
+}
+
+let c = Counter(0)
+c.next()
+println(c.next())
+```
+
+`c.count` outside the class would be an error: `The property 'count' is private in Counter: only Counter itself can use it`.
+
 ### Init blocks
 
 `init { }` runs when an object is made, after the properties above it are set:

@@ -9,7 +9,7 @@
 import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader, javaClassesFor}
-import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, pos, id}
+import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, Visibility, keyword, pos, id}
 import check.checker.{Checker, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
 import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tUnit, tNothing}
@@ -141,6 +141,9 @@ fn showRef(t: TypeRef): String = match t {
     FunctionType(params, returns, _) -> "(" + params.map({ p -> showRef(p) }).joinToString(", ") + ") -> " + showRef(returns)
 }
 
+// "private " or "protected ", for hovers
+fn modifier(v: Visibility): String = if v == Public { "" } else { v.keyword() + " " }
+
 fn signature(name: String, sig: Sig, constructor: Bool = false): String {
     let params = sig.params.map({ p -> (if p.vararg { "vararg " } else { "" }) + "{p.name}: {show(p.type)}" }).joinToString(", ")
     if constructor {
@@ -149,7 +152,8 @@ fn signature(name: String, sig: Sig, constructor: Bool = false): String {
     let receiver = sig.receiver
     let r = if receiver != null { show(receiver) + "." } else { "" }
     let tps = if sig.typeParams.isEmpty() { "" } else { "<" + sig.typeParams.map({ tp -> tp.name }).joinToString(", ") + ">" }
-    return "fn {r}{name}{tps}({params}): {show(sig.ret)}"
+    let decl = sig.decl
+    return (if decl != null { modifier(decl.visibility) } else { "" }) + "fn {r}{name}{tps}({params}): {show(sig.ret)}"
 }
 
 // A project (a folder with a build.zyn) of open files: its build file, or the error in it
@@ -932,18 +936,18 @@ class LanguageServer(let output: (Json) -> Unit) {
             StmtNode(s) -> match s {
                 LetStmt(d) -> {
                     let t = c.letTypes[d.id]
-                    if t == null { null } else { "{if d.mutable { "var" } else { "let" }} {d.name}: {show(t)}" }
+                    if t == null { null } else { modifier(d.visibility) + "{if d.mutable { "var" } else { "let" }} {d.name}: {show(t)}" }
                 }
                 FnDecl(f) -> {
                     let sig = c.fnSigs[f.id]
                     if sig == null { null } else { signature(f.name, sig) }
                 }
-                ClassDecl(k) -> (if k.isInterface { "interface " } else { "class " }) + k.name
-                DataDecl(d) -> "data {d.name}(" + d.fields.map({ f ->
+                ClassDecl(k) -> modifier(k.visibility) + (if k.isInterface { "interface " } else { "class " }) + k.name
+                DataDecl(d) -> modifier(d.visibility) + "data {d.name}(" + d.fields.map({ f ->
                     let t = f.type
                     "{f.name}: {if t != null { showRef(t) } else { "?" }}"
                 }).joinToString(", ") + ")"
-                EnumDecl(e) -> "enum {e.name} \{ {e.variants.map({ v -> v.name }).joinToString(", ")} \}"
+                EnumDecl(e) -> modifier(e.visibility) + "enum {e.name} \{ {e.variants.map({ v -> v.name }).joinToString(", ")} \}"
                 _ -> null
             }
             VariantNode(v) -> v.name
@@ -2338,7 +2342,14 @@ class LanguageServer(let output: (Json) -> Unit) {
             if text == null {
                 continue
             }
-            out.addAll(zynDeclarations(module, text))
+            // Not what [uri] can't use: private declarations, and protected ones of a folder it isn't in
+            let selfRel = relativeTo(self, root) ?? ""
+            let selfParts = selfRel.split("/")
+            let selfFolder = selfParts.take(selfParts.size - 1).joinToString("/")
+            let parts = r.split("/")
+            let folder = parts.take(parts.size - 1).joinToString("/")
+            let reachable = folder.isEmpty() || selfFolder == folder || selfFolder.startsWith(folder + "/")
+            out.addAll(zynDeclarations(module, text).filter({ d -> d.visibility == Public || (d.visibility == Protected && reachable) }))
         }
         return out
     }
@@ -2926,7 +2937,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             let type = c.exprTypes[obj.id()]
             var members: List<MemberInfo> = []
             if type != null {
-                members = c.memberDetails(type)
+                members = c.memberDetails(type, t.id())
             } else {
                 match obj {
                     Variable(name, _, _) -> members = c.staticMembers(name) ?? []

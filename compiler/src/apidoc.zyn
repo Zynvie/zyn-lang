@@ -5,7 +5,7 @@
 import project.{Project, sourceDir, sourceFiles}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import syntax.ast.{Stmt, FnNode, ClassNode, pos}
+import syntax.ast.{Stmt, FnNode, ClassNode, Visibility, pos}
 import report.{catchingErrors, formatted, sources}
 import docsite.highlight.{escapeHtml, highlightZyn}
 import docsite.siteassets.{SITE_STYLE, SITE_SCRIPT, SITE_LOGO}
@@ -50,11 +50,14 @@ fn writeApiDocs(project: Project, out: String): Result<List<DocPage>, String> {
     return Ok(pages)
 }
 
-// The documented declarations of a file (tests and imports aren't)
+// The documented declarations of a file (tests, imports and private declarations aren't)
 fn declarations(program: List<Stmt>, text: String): List<DocItem> {
     let lines = text.lines()
     let items = mutableListOf<DocItem>()
     for stmt in program {
+        if isPrivate(stmt) {
+            continue
+        }
         match stmt {
             FnDecl(f) -> items.add(fnItem(f, lines, "fn-"))
             DataDecl(d) -> items.add(DocItem("data-{d.name}", d.name, "data", header(lines, d.pos.line, d.pos.col, "data"), commentAbove(lines, d.pos.line), []))
@@ -70,6 +73,15 @@ fn declarations(program: List<Stmt>, text: String): List<DocItem> {
     return items
 }
 
+fn isPrivate(s: Stmt): Bool = match s {
+    FnDecl(f) -> f.visibility == Private
+    DataDecl(d) -> d.visibility == Private
+    EnumDecl(e) -> e.visibility == Private
+    ClassDecl(c) -> c.visibility == Private
+    LetStmt(d) -> d.visibility == Private
+    _ -> false
+}
+
 fn fnItem(f: FnNode, lines: List<String>, prefix: String): DocItem {
     let receiver = f.receiver
     let name = if receiver != null { header(lines, receiver.pos().line, receiver.pos().col, "receiver") + "." + f.name } else { f.name }
@@ -79,11 +91,14 @@ fn fnItem(f: FnNode, lines: List<String>, prefix: String): DocItem {
 fn classItem(c: ClassNode, lines: List<String>): DocItem {
     let members = mutableListOf<DocItem>()
     for p in c.params {
-        if p.property {
-            members.add(DocItem("class-{c.name}.{p.param.name}", p.param.name, "property", (if p.mutable { "var " } else { "let " }) + header(lines, p.param.pos.line, p.param.pos.col, "param"), "", []))
+        if p.property && p.visibility != Private {
+            members.add(DocItem("class-{c.name}.{p.param.name}", p.param.name, "property", (if p.visibility == Protected { "protected " } else { "" }) + (if p.mutable { "var " } else { "let " }) + header(lines, p.param.pos.line, p.param.pos.col, "param"), "", []))
         }
     }
     for m in c.members {
+        if isPrivate(m) {
+            continue
+        }
         match m {
             FnDecl(f) -> members.add(fnItem(f, lines, "class-{c.name}."))
             LetStmt(d) -> members.add(DocItem("class-{c.name}.{d.name}", d.name, "property", header(lines, d.pos.line, d.pos.col, "let"), commentAbove(lines, d.pos.line), []))

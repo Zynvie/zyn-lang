@@ -12,6 +12,8 @@ It gives `.zyn` files:
 
 - their own file type and icon, highlighting (colors adjustable in *Settings → Editor → Color Scheme → Zyn*),
   comment toggling (Ctrl+/ / Cmd+/) and brace matching
+- indentation like Java and Kotlin: 4 spaces that Tab and Backspace treat as one step, Enter inside `()`, `[]`
+  and `{}` indents the new line, and a closing bracket on a line of its own goes back to its opening line
 - ▶ next to `fn main` and each `test`, and a Zyn run configuration
 - from Zyn's language server (`zyn lsp`):
   - errors and warnings as you type, with quick fixes (Alt+Enter); unused and unreachable code grayed out,
