@@ -11,6 +11,7 @@
 //     zyn clean                 deletes the project's build/ folder
 //     zyn fmt [--check] [FILES OR FOLDERS...]   formats files
 //     zyn init [NAME]           makes a project (in a new folder NAME, or here)
+//     zyn upgrade [VERSION]     replaces this zyn with the newest release (or VERSION)
 //     zyn repl                  runs Zyn code as it's typed
 //     zyn check FILE            prints the program's type errors and warnings
 //     zyn c FILE                prints the program as C (to build with the runtime, like `zyn build --native`)
@@ -59,6 +60,7 @@ import lsp.analysis.{analyzeText, dumpAnalysis}
 import lsp.server.{runLanguageServer}
 import lsp.uris.{uriOf}
 import init.{initProject}
+import upgrade.{upgradeZyn}
 import interp.run.{interpret, Ran}
 import interp.repl.{Repl}
 import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
@@ -128,6 +130,12 @@ fn command(given: List<String>) {
         "tasks" -> listTasks(args.drop(1))
         "publish" -> publish(args.drop(1))
         "doc" -> apiDocs(args.drop(1))
+        "upgrade" -> {
+            if args.size > 2 || (args.size == 2 && args[1].startsWith("-")) {
+                usage()
+            }
+            exit(upgradeZyn(args.drop(1)))
+        }
         "--version" -> println("zyn {ZYN_VERSION}")
         "-v" -> println("zyn {ZYN_VERSION}")
         "--help" -> help()
@@ -257,6 +265,7 @@ let USAGE = [
     "       zyn init [NAME]",
     "       zyn init --from TEMPLATE [--ref REF] [NAME] [-Pkey=value]",
     "       zyn doc [-o FOLDER]",
+    "       zyn upgrade [VERSION]",
     "       zyn check [FILE]",
     "       zyn c|c-test|java|format|tokens|ast|tolerant|analyze|json FILE",
     "       zyn lsp",

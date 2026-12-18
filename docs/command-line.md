@@ -21,6 +21,7 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 | `zyn repl` | Type Zyn and see results at once |
 | `zyn lsp` | Runs the language server, for editors (over stdin and stdout) |
 | `zyn --version` | Shows Zyn's version |
+| `zyn upgrade [version]` | Replaces `zyn` with the newest [release](https://github.com/Zynvie/zyn-lang/releases), or the version given (`0.2.0`) |
 
 ## Running programs
 

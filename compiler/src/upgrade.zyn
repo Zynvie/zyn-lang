@@ -1,0 +1,144 @@
+// zyn upgrade [VERSION]: replaces this zyn with a release from GitHub (the newest, or VERSION), as the install
+// scripts (install.sh, install.ps1) install it. A release has, for each system, zyn-<system>.tar.gz (zyn-<system>.zip
+// on Windows) holding the zyn executable, SHA256SUMS with their checksums, and version.txt.
+
+import gen.zig.{zigPlatform, sha256Of, onWindows, windowsPath, deleteFolder, works, zynHome}
+import paths.{parentOf, normalize, shortPath}
+import check.builtins.{ZYN_VERSION}
+
+// Where the releases are; $ZYN_RELEASES can name another place laid out the same way (a mirror, or a folder as a
+// file: URL)
+let RELEASES = "https://github.com/Zynvie/zyn-lang/releases"
+
+// Upgrades this zyn (or changes it to [args]' version). Gives the exit code
+fn upgradeZyn(args: List<String>): Int {
+    let base = trimSlash(env("ZYN_RELEASES") ?? RELEASES)
+    let found = executablePath()
+    if found == null {
+        eprintln("Error: can't tell where this zyn is, to replace it")
+        return 70
+    }
+    let exe = normalize(found)
+    let checkout = parentOf(parentOf(exe) ?? "") ?? ""
+    if fileExists("{checkout}/bootstrap/build.sh") {
+        eprintln("Error: this zyn was built from Zyn's source ({shortPath(exe)}). Update the source (git pull), then build it again with {shortPath(checkout)}/bootstrap/build.sh")
+        return 1
+    }
+    let platform = zigPlatform()
+    if platform == null {
+        eprintln("Error: there are no Zyn releases for this system (they're for Linux, macOS and Windows, on x86_64 and arm64)")
+        return 69
+    }
+    let work = "{zynHome()}/upgrade"
+    deleteFolder(work)
+    match makeDirectory(work) {
+        Err(message) -> {
+            eprintln("Error: {message}")
+            return 73
+        }
+        Ok(_) -> {}
+    }
+    let code = upgradeIn(work, base, exe, platform, args)
+    deleteFolder(work)
+    return code
+}
+
+fn upgradeIn(work: String, base: String, exe: String, platform: String, args: List<String>): Int {
+    let asked = if args.isEmpty() { null } else { withoutV(args[0]) }
+    var version = asked ?? ""
+    if asked == null {
+        if !download("{base}/latest/download/version.txt", "{work}/version.txt") {
+            eprintln("Error: couldn't find out the newest version from {base} (with curl or wget)")
+            return 69
+        }
+        version = readFile("{work}/version.txt").getOrElse("").trim()
+        if version == "" {
+            eprintln("Error: {base}'s newest release doesn't say its version")
+            return 69
+        }
+    }
+    if version == ZYN_VERSION {
+        println(if asked == null { "zyn {version} is the newest version" } else { "zyn {version} is already installed" })
+        return 0
+    }
+    let archive = "zyn-{platform}" + if onWindows() { ".zip" } else { ".tar.gz" }
+    let release = "{base}/download/v{version}"
+    println("Downloading zyn {version} for {platform} ...")
+    if !download("{release}/{archive}", "{work}/{archive}") {
+        eprintln("Error: there's no zyn {version} for {platform} at {release}. The versions are at {base}")
+        return 69
+    }
+    if !download("{release}/SHA256SUMS", "{work}/SHA256SUMS") {
+        eprintln("Error: couldn't download {release}/SHA256SUMS, to check the download")
+        return 69
+    }
+    let expected = checksumOf(readFile("{work}/SHA256SUMS").getOrElse(""), archive)
+    let sum = sha256Of("{work}/{archive}")
+    if sum == null {
+        eprintln("Error: couldn't check the download: there's no sha256sum, shasum or certutil")
+        return 69
+    }
+    if expected == null || sum != expected {
+        eprintln("Error: the download isn't the file the release lists in SHA256SUMS (its SHA-256 is {sum})")
+        return 65
+    }
+    let unpacked = "{work}/unpacked"
+    makeDirectory(unpacked).unwrap()
+    // tar is bsdtar on Windows (since Windows 10), which reads zips
+    let extract = if onWindows() { ["tar", "-xf", "{work}/{archive}", "-C", unpacked] } else { ["tar", "-xzf", "{work}/{archive}", "-C", unpacked] }
+    let fresh = "{unpacked}/" + if onWindows() { "zyn.exe" } else { "zyn" }
+    if !works(extract) || !fileExists(fresh) {
+        eprintln("Error: couldn't unpack {archive}, or it has no zyn in it")
+        return 65
+    }
+    if !replace(exe, fresh) {
+        eprintln("Error: couldn't replace {exe}. If it's in a folder only an administrator can change, run this as one (or install Zyn in your own folder)")
+        return 73
+    }
+    println("zyn is now {version} (it was {ZYN_VERSION}): {exe}")
+    return 0
+}
+
+// Puts the executable [fresh] in place of [exe], which is running
+fn replace(exe: String, fresh: String): Bool {
+    if onWindows() {
+        // A running program can't be overwritten, but it can be renamed: the old one is left as zyn.exe.old
+        let old = "{exe}.old"
+        deleteFile(old)
+        if fileExists(old) {
+            return false
+        }
+        if !works(["cmd", "/c", "move", "/y", windowsPath(exe), windowsPath(old)]) {
+            return false
+        }
+        if works(["cmd", "/c", "move", "/y", windowsPath(fresh), windowsPath(exe)]) {
+            return true
+        }
+        works(["cmd", "/c", "move", "/y", windowsPath(old), windowsPath(exe)])
+        return false
+    }
+    // Copied next to it first, so that the last step is a rename (which a running program doesn't mind)
+    let next = "{exe}.new"
+    return works(["cp", fresh, next]) && works(["chmod", "+x", next]) && works(["mv", "-f", next, exe])
+}
+
+// Downloads [url] to [file], with curl or wget. False if it failed
+fn download(url: String, file: String): Bool {
+    deleteFile(file)
+    return works(["curl", "-fsSL", "-o", file, url]) || works(["wget", "-q", "-O", file, url])
+}
+
+// The checksum SHA256SUMS ("<sha256>  <file>" lines) gives [name], in lowercase
+fn checksumOf(sums: String, name: String): String? {
+    for line in sums.lines() {
+        let parts = line.trim().split(" ").filter({ p -> p != "" })
+        if parts.size == 2 && (parts[1] == name || parts[1] == "*{name}") {
+            return parts[0].lowercase()
+        }
+    }
+    return null
+}
+
+fn withoutV(version: String): String = if version.startsWith("v") { version.substring(1) } else { version }
+
+fn trimSlash(url: String): String = if url.endsWith("/") { url.substring(0, url.length - 1) } else { url }

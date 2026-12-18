@@ -1,0 +1,145 @@
+# Makes a GitHub release when a version tag (v0.2.0) is pushed: zyn for Linux, macOS and Windows, on x86_64 and arm64,
+# all built on one Linux runner from compiler/bootstrap/zyn.c by Zig (compiler/bootstrap/release.sh). Each build is
+# then installed with install.sh or install.ps1 on its own system, and tried, before the release is published. A push
+# to main that changes these files builds and tries them too, without publishing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - compiler/bootstrap/release.sh
+      - install.sh
+      - install.ps1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig
+        run: |
+          pip install ziglang==0.17.1
+          python -c "import ziglang, os; print(os.path.dirname(ziglang.__file__))" >> "$GITHUB_PATH"
+
+      - name: Check the tag is lib/version.txt's version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(tr -d '\r\n' < lib/version.txt)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag is $GITHUB_REF_NAME, but lib/version.txt says $version: tag v$version (or change lib/version.txt and rebuild zyn.c)" >&2
+            exit 1
+          fi
+
+      # Also checks that zyn.c is up to date with the source
+      - name: Build Zyn from its C
+        run: compiler/bootstrap/build.sh
+
+      - name: Build zyn for every system
+        run: compiler/bootstrap/release.sh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          retention-days: 1
+
+  try:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: release
+          path: dist
+
+      # As a GitHub release is: latest/download/<file> and download/v<version>/<file>
+      - name: Lay the files out as a release
+        run: |
+          version=$(cat dist/version.txt)
+          mkdir -p releases/latest/download "releases/download/v$version"
+          cp dist/* releases/latest/download/
+          cp dist/* "releases/download/v$version/"
+
+      - name: Install with install.sh
+        if: runner.os != 'Windows'
+        run: ZYN_RELEASES="file://$PWD/releases" ZYN_INSTALL="$PWD/installed" sh install.sh
+
+      - name: Install with install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:ZYN_RELEASES = 'file:///' + ($PWD.Path -replace '\\', '/') + '/releases'
+          $env:ZYN_INSTALL = Join-Path $PWD 'installed'
+          ./install.ps1
+
+      - name: Try it
+        run: |
+          export ZYN_HOME="$PWD/home"
+          zyn=installed/zyn
+          $zyn --version
+          printf 'fn main() {\n    println("Hello from {executablePath() ?? "zyn"}")\n}\n' > hello.zyn
+          $zyn run hello.zyn
+          # The first native build downloads Zig
+          $zyn build --native hello.zyn -o hello
+          ./hello
+          case "$(uname -s)" in
+            MINGW*|MSYS*) releases="file:///$(pwd -W)/releases" ;;
+            *) releases="file://$PWD/releases" ;;
+          esac
+          ZYN_RELEASES="$releases" $zyn upgrade
+
+  publish:
+    needs: try
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: release
+          path: dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cat dist/version.txt)
+          cat > notes.md <<EOF
+          Install on Linux or macOS:
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh
+          \`\`\`
+
+          On Windows, in PowerShell:
+
+          \`\`\`powershell
+          irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex
+          \`\`\`
+
+          Already have Zyn? Run \`zyn upgrade\`.
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Zyn $version" \
+            --notes-file notes.md --generate-notes

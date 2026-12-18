@@ -36,6 +36,23 @@ existed, now runs (with three small changes made along the way, noted in DESIGN.
 Zyn is written in Zyn: the `zyn` command (interpreter, compilers, language server, formatter and all) is the
 program in [compiler/](compiler), and it compiles itself.
 
+## Install
+
+On Linux or macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Zynvie/zyn-lang/main/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Zynvie/zyn-lang/main/install.ps1 | iex
+```
+
+This installs the newest [release](https://github.com/Zynvie/zyn-lang/releases) in `~/.zyn/bin`; `zyn upgrade`
+updates it later. To build Zyn from its source instead, see [Build and run](#build-and-run).
+
 ## Documentation
 
 The documentation site, in the style of the Kotlin docs, is built from the Markdown pages in [docs/](docs):
@@ -65,6 +82,18 @@ compiler/build/zyn test examples/tour.zyn
 
 Put `compiler/build` on your `PATH` to type just `zyn`. Programs that use Java classes, and jars (`zyn build`),
 need a JDK 17 or newer.
+
+### Releases
+
+[compiler/bootstrap/release.sh](compiler/bootstrap/release.sh) builds `zyn` for Linux, macOS and Windows (x86_64
+and arm64) from `zyn.c`, all on one computer, as Zig compiles for every system. The
+[Release workflow](.github/workflows/release.yml) runs it when a version tag is pushed, installs each build on its
+own system with [install.sh](install.sh) or [install.ps1](install.ps1) to try it, then publishes the GitHub
+release. To make one:
+
+1. Set the version in [lib/version.txt](lib/version.txt).
+2. Run `compiler/bootstrap/build.sh --update` until it says Done (the version is built into `zyn`).
+3. Commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 
 `zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
 right away. What comes after the file goes to the program: `zyn run app.zyn a b` → `fn main(args: List<String>)`
@@ -180,7 +209,8 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 | `compiler/src/dap/` | `zyn dap`, the debugger for editors (Debug Adapter Protocol), running programs in the interpreter (or on the JVM, with `ZynDebug.java`) |
 | `compiler/src/format.zyn` | `zyn fmt`, Zyn's code style |
 | `compiler/src/embed.zyn` | Puts `lib/`, `runtime/`, the Java helper and the JVM debugger inside the compiler (it has no files of its own when it runs) |
-| `compiler/bootstrap/` | `zyn.c`, the C the compiler makes of its own source, and `build.sh`, which builds `zyn` from it with Zig |
+| `compiler/bootstrap/` | `zyn.c`, the C the compiler makes of its own source, `build.sh`, which builds `zyn` from it with Zig, and `release.sh`, which builds it for every system |
+| `install.sh`, `install.ps1` | Install the newest release (on Linux and macOS, and on Windows) |
 | `editors/vscode/` | The VS Code extension: highlighting, the language server and the debugger (see its README to install it) |
 | `editors/intellij/` | The IntelliJ plugin (highlighting, and the language server through IntelliJ's LSP support), and an LSP4IJ setup for other editions |
 | `tests/` | Test programs and what they must print, with their runner (`run.zyn`) |

@@ -4,8 +4,36 @@ This page installs Zyn, runs a first program and shows the three ways of running
 
 ## Install Zyn
 
+On Linux or macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Zynvie/zyn-lang/main/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Zynvie/zyn-lang/main/install.ps1 | iex
+```
+
+Either downloads the newest [release](https://github.com/Zynvie/zyn-lang/releases) for your system (x86_64 or
+arm64), checks it, and puts the `zyn` command in `~/.zyn/bin`. The Windows script adds that folder to your `Path`;
+on Linux and macOS, the script shows the line to add to your shell's settings if it isn't on your `PATH` yet. Then:
+
+```bash
+zyn --version
+```
+
+`zyn upgrade` replaces it with the newest release later on (`zyn upgrade 0.2.0` with a given one).
+
+Running programs needs nothing more, and neither do native executables: the first `zyn build --native` downloads
+[Zig](https://ziglang.org), which Zyn compiles them with. Programs that use Java classes, and `zyn build` (which
+makes jars), need a **JDK 17 or newer** (any JDK, 25 included).
+
+### From the source
+
 Zyn is written in Zyn. Its repository has the C its compiler makes of itself, so building the `zyn` command takes
-only [Zig](https://ziglang.org)'s C compiler, which `pip install ziglang` installs (or download it from Zig's site):
+only Zig's C compiler, which `pip install ziglang` installs (or download it from Zig's site):
 
 ```bash
 git clone https://github.com/Zynvie/zyn-lang.git
@@ -14,20 +42,9 @@ pip install ziglang
 compiler/bootstrap/build.sh
 ```
 
-This makes the `zyn` command in `compiler/build`. Add that folder to your `PATH` so you can type `zyn` anywhere:
-
-```bash
-export PATH="$PWD/compiler/build:$PATH"   # in ~/.bashrc or ~/.zshrc to keep it
-zyn --version
-```
-
-On Windows, run `compiler/bootstrap/build.sh` in Git Bash, and add `compiler\build` to your `Path`; it holds a `zyn.exe`.
-
-Running programs and building native executables needs nothing more. Programs that use Java classes, and
-`zyn build` (which makes jars), need a **JDK 17 or newer** (any JDK, 25 included).
-
-> [!TIP]
-> After pulling a newer version of Zyn, run `compiler/bootstrap/build.sh` again to update the `zyn` command.
+This makes the `zyn` command in `compiler/build`; add that folder to your `PATH`. On Windows, run
+`compiler/bootstrap/build.sh` in Git Bash: it makes a `zyn.exe`. After pulling a newer version of the source, run
+`compiler/bootstrap/build.sh` again to update the command.
 
 ## Your first program
 
