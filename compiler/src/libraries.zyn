@@ -12,7 +12,7 @@ import project.{Project, Dependency, SourceLibrary, BUILD_FILE, readProject, sou
 import report.{stop, catchingErrors}
 import syntax.token.{Pos}
 import gen.zig.{zynHome, hashName}
-import maven.{Lock, LockedGit, currentLock, saveLock, lockPlace}
+import maven.{Lock, LockedGit, currentLock, saveLock, lockPlace, newestAfter}
 import paths.{shortPath, isAbsolute}
 import tasks.{deleteAll}
 
@@ -133,6 +133,29 @@ class LibraryFinder(let project: Project, let offline: Bool, let update: Bool, l
         }
     }
 }
+
+// The newest tag of a git library's repository that's a newer version than its ref (v1.2.0 after v1.1.0), if its
+// ref is a version tag
+fn newerTag(source: SourceLibrary, pos: Pos): String? {
+    let current = withoutV(source.ref)
+    if !startsWithDigit(current) {
+        return null
+    }
+    let output = match runCommand(["git", "ls-remote", "--tags", "--refs", source.location]) {
+        Ok(r) -> if r.exitCode == 0 { r.output } else { libraryError("git ls-remote failed: {(r.errorOutput + r.output).trim()}", pos) }
+        Err(message) -> libraryError(gitMissing(message), pos)
+    }
+    let tags = output.lines().filter({ l -> l.contains("refs/tags/") }).map({ l -> l.substring(l.indexOf("refs/tags/") + 10) }).filter({ t -> startsWithDigit(withoutV(t)) })
+    let newest = newestAfter(current, tags.map({ t -> withoutV(t) }))
+    if newest == null {
+        return null
+    }
+    return tags.find({ t -> withoutV(t) == newest })
+}
+
+fn withoutV(tag: String): String = if tag.startsWith("v") { tag.substring(1) } else { tag }
+
+fn startsWithDigit(text: String): Bool = text.isNotEmpty() && text.toList()[0].isDigit()
 
 fn gitMissing(message: String): String = "Git libraries need git, which couldn't be run ({message}). Install it, or put it on the PATH"
 

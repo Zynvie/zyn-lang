@@ -24,6 +24,8 @@ Zig compiles for other systems from any system, so you can build a Windows `.exe
 ```bash
 zyn build --native --target windows app.zyn    # app.exe
 zyn build --native --target macos-arm app.zyn  # for Apple silicon
+zyn build --native --target linux,windows app.zyn  # app-linux and app-windows.exe
+zyn build --native --target all app.zyn        # one for each system below
 ```
 
 | Target | System |

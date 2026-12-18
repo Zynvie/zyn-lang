@@ -28,7 +28,11 @@ data Coordinates(group: String, artifact: String, version: String, classifier: S
 
 // A library: Maven coordinates, local jars and folders ([files]), or a Zyn library's source ([source]). [kind] is
 // implementation, compileOnly, runtimeOnly or testImplementation
-data Dependency(kind: String, coordinates: Coordinates?, files: List<String>?, pos: Pos, source: SourceLibrary? = null)
+// [platform]: a BOM (platform("group:artifact:version")), whose managed versions are used for the libraries that
+// have none, and for libraries of libraries. [exclusions]: libraries of this one to leave out ("group:artifact", either
+// part may be "*")
+data Dependency(kind: String, coordinates: Coordinates?, files: List<String>?, pos: Pos, source: SourceLibrary? = null,
+    platform: Bool = false, exclusions: List<String> = [])
 
 // A Zyn library used as source: a project in a folder (project("../lib"): [location] is its absolute path), or in
 // a git repository ([git]: [location] is its URL, [ref] a tag, branch or commit, "" for the default branch)
@@ -54,8 +58,9 @@ fn SourceLibrary.describe(): String = if git { "git({location}" + (if ref.isEmpt
 data KeyValue(key: String, value: String)
 
 // What `zyn build` puts in the jar besides what it always does: [excludes] are globs of paths to leave out, [manifest]
-// entries for META-INF/MANIFEST.MF, and with [sourcesJar] a <name>-<version>-sources.jar of src/ too
-data JarOptions(excludes: List<String>, manifest: List<KeyValue>, sourcesJar: Bool)
+// entries for META-INF/MANIFEST.MF, and with [sourcesJar] a <name>-<version>-sources.jar of src/ too. [relocations]:
+// packages moved to another (key: from, value: to), in every class of the jar
+data JarOptions(excludes: List<String>, manifest: List<KeyValue>, sourcesJar: Bool, relocations: List<KeyValue> = [])
 
 // A `let` of the buildInfo block: a value the program can import from the module buildinfo
 data BuildInfoField(name: String, value: BuildValue, pos: Pos)
@@ -76,7 +81,7 @@ data Task(name: String, description: String, dependsOn: List<String>, steps: Lis
 data Project(dir: String, name: String, version: String, main: String, repositories: List<Repository>, dependencies: List<Dependency>, group: String,
     javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions,
     prepares: List<Prepare>, tasks: List<Task>, modules: List<String> = [], rootDir: String? = null, moduleName: String? = null,
-    substitutions: List<Substitution> = [])
+    substitutions: List<Substitution> = [], exclusions: List<String> = [])
 
 // A project's modules are folders with projects of their own, which it lists with modules("core", "app"). A module
 // knows its root project ([rootDir]) and its name there ([moduleName]): they share the root's zyn.lock, its
@@ -107,7 +112,7 @@ fn findModuleRoot(dir: String): ModuleRoot? {
     }
     return null
 }
-fn Coordinates.text(): String = "{group}:{artifact}:{version}" + if classifier != null { ":{classifier}" } else { "" }
+fn Coordinates.text(): String = "{group}:{artifact}" + (if version.isEmpty() { "" } else { ":{version}" }) + if classifier != null { ":{classifier}" } else { "" }
 
 fn Project.buildFile(): String = "{dir}/{BUILD_FILE}"
 
@@ -193,6 +198,8 @@ enum BuildValue {
     Paths(paths: List<String>)
     // project("../lib") or git("https://...", "v1.0"), only as a dependency
     Source(library: SourceLibrary)
+    // platform("group:artifact:version"): a BOM, only as a dependency
+    Bom(coordinates: Coordinates)
 }
 
 // The value as Kotlin's toString shows it, for "{value}" and +
@@ -203,6 +210,7 @@ fn BuildValue.show(): String = match this {
     Items(items) -> "[" + items.map({ v -> v.show() }).joinToString(", ") + "]"
     Paths(paths) -> "Files({paths})"
     Source(library) -> library.describe()
+    Bom(c) -> "platform({c.text()})"
 }
 
 let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar", "prepare", "task"]
@@ -211,7 +219,7 @@ let JAVA_PROPERTIES = ["version"]
 let RESOURCES_PROPERTIES = ["placeholders"]
 let RESOURCES_FUNCTIONS = ["placeholder"]
 let JAR_PROPERTIES = ["sourcesJar"]
-let JAR_FUNCTIONS = ["exclude", "manifest"]
+let JAR_FUNCTIONS = ["exclude", "manifest", "relocate"]
 let PREPARE_FUNCTIONS = ["download", "unzip", "run"]
 let TASK_FUNCTIONS = ["run", "copy", "delete", "zyn", "dependsOn"]
 // What a build file's values can call
@@ -299,6 +307,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     var defaultRepositories = true
     let dependencies = mutableListOf<Dependency>()
     let substitutions = mutableListOf<Substitution>()
+    let exclusions = mutableListOf<String>()
     let seenBlocks = mutableListOf<String>()
     var javaVersion: Int? = null
     let placeholders = mutableListOf<KeyValue>()
@@ -307,6 +316,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     let excludes = mutableListOf<String>()
     let manifest = mutableListOf<KeyValue>()
     var sourcesJar = false
+    let relocations = mutableListOf<KeyValue>()
     let prepares = mutableListOf<Prepare>()
     let tasks = mutableListOf<Task>()
     // The properties files, read when a property is first wanted
@@ -426,7 +436,8 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
             }
         }
         return Project(dir, name, properties["version"] ?? r?.project?.version ?? "0.1.0", main, repos, resolved, group, javaVersion, placeholders,
-            expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar), prepares, tasks, modules, r?.dir, r?.name, substituted)
+            expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar, relocations), prepares, tasks, modules, r?.dir, r?.name, substituted,
+            (exclusions + (r?.project?.exclusions ?? [])).distinct())
     }
 
     // modules("core", "app"): the folders of the project's modules, each with a build.zyn
@@ -730,6 +741,21 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
             return
         }
         let c = call(stmt, "jar", JAR_FUNCTIONS)
+        if c.name == "relocate" {
+            let usage = "relocate(\"from.package\", \"to.package\") moves a package (and the ones in it) in the jar, like relocate(\"com.google.gson\", \"dev.emir.libs.gson\")"
+            let pair = textPair(c, usage)
+            for i in 0..<2 {
+                let name = if i == 0 { pair.key } else { pair.value }
+                if !name.split(".").all({ part -> isJavaName(part) && !JAVA_KEYWORDS.contains(part) }) {
+                    buildError("'{name}' isn't a package name, like \"com.google.gson\"", c.args[i].pos)
+                }
+            }
+            if relocations.any({ r -> r.key == pair.key }) {
+                buildError("'{pair.key}' is already relocated", c.args[0].pos)
+            }
+            relocations.add(pair)
+            return
+        }
         if c.name == "manifest" {
             let pair = textPair(c, "manifest(\"Name\", \"value\") adds an entry to the jar's META-INF/MANIFEST.MF")
             if pair.key.isEmpty() || pair.key.length > 70 || !pair.key.toList().all({ ch -> isAsciiLetterOrDigit(ch) || ch == '_' || ch == '-' }) {
@@ -845,19 +871,36 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
         if call.named.isNotEmpty() {
             buildError("{name}(...) takes no named arguments", call.pos)
         }
-        let args = call.args.map({ a ->
+        // implementation("group:artifact:version") \{ exclude(...) \}
+        var trailing: List<Stmt>? = null
+        var given = call.args
+        if name != "substitute" && name != "exclude" && given.isNotEmpty() {
+            match given[given.size - 1] {
+                Lambda(params, b, _, _) -> {
+                    if block != "dependencies" || params != null {
+                        buildError("{name}(...) takes no block", call.pos)
+                    }
+                    trailing = b.statements
+                    given = given.take(given.size - 1)
+                }
+                _ -> {}
+            }
+        }
+        let args = given.map({ a ->
             let inner = callOf(a)
             let innerName = if inner != null { variableName(inner.callee) } else { null }
             let v = if inner != null && innerName == "files" {
                 filesCall(inner)
             } else if inner != null && (innerName == "project" || innerName == "git") && block == "dependencies" {
                 sourceCall(inner, innerName ?? "")
+            } else if inner != null && innerName == "platform" && block == "dependencies" {
+                platformCall(inner)
             } else {
                 value(a)
             }
             Arg(v, a.pos())
         })
-        return BlockCall(name, args, call.pos)
+        return BlockCall(name, args, call.pos, trailing)
     }
 
     fn repository(stmt: Stmt) {
@@ -897,6 +940,22 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
         }))
     }
 
+    // platform("group:artifact:version"): a BOM
+    fn platformCall(call: CallNode): BuildValue {
+        let usage = "platform(...) takes a BOM, as \"group:artifact:version\": platform(\"org.springframework.boot:spring-boot-dependencies:3.4.0\")"
+        if call.named.isNotEmpty() || call.args.size != 1 {
+            buildError(usage, call.pos)
+        }
+        let c = match value(call.args[0]) {
+            Text(t) -> parseCoordinates(t)
+            _ -> null
+        }
+        if c == null || c.version.isEmpty() {
+            buildError(usage, call.args[0].pos())
+        }
+        return Bom(c)
+    }
+
     // project("../lib") or git("https://example.com/lib.git", "v1.0"): a Zyn library, as source
     fn sourceCall(call: CallNode, name: String): BuildValue {
         if call.named.isNotEmpty() || call.args.isEmpty() || call.args.size > (if name == "git" { 2 } else { 1 }) {
@@ -928,15 +987,24 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     }
 
     fn dependency(stmt: Stmt) {
-        let c = call(stmt, "dependencies", DEPENDENCY_KINDS + ["substitute"])
+        let c = call(stmt, "dependencies", DEPENDENCY_KINDS + ["substitute", "exclude"])
         if c.name == "substitute" {
             substitute(c)
+            return
+        }
+        if c.name == "exclude" {
+            exclusions.add(exclusionOf(c))
             return
         }
         if c.args.size != 1 {
             buildError("{c.name}(...) takes one dependency: {c.name}(\"group:artifact:version\") or {c.name}(files(\"libs/x.jar\"))", c.pos)
         }
         let arg = c.args[0]
+        // implementation("group:artifact:version") \{ exclude("group:artifact") \}
+        let excluded = (c.block ?? []).map({ st -> exclusionOf(call(st, "{c.name}(...) \{ \}", ["exclude"])) })
+        if c.block != null && !(arg.value is Text) {
+            buildError("Only a Maven library has libraries of its own to exclude", c.pos)
+        }
         match arg.value {
             Paths(paths) -> dependencies.add(Dependency(c.name, null, paths, arg.pos))
             Source(library) -> {
@@ -945,15 +1013,30 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
                 }
                 dependencies.add(Dependency(c.name, null, null, arg.pos, library))
             }
+            Bom(coordinates) -> dependencies.add(Dependency(c.name, coordinates, null, arg.pos, null, true))
             Text(t) -> {
                 let coordinates = parseCoordinates(t)
                 if coordinates == null {
                     buildError("'{t}' isn't a Maven dependency. Write it as \"group:artifact:version\", like \"com.google.code.gson:gson:2.11.0\"", arg.pos)
                 }
-                dependencies.add(Dependency(c.name, coordinates, null, arg.pos))
+                dependencies.add(Dependency(c.name, coordinates, null, arg.pos, null, false, excluded))
             }
             _ -> buildError("{c.name}(...) takes \"group:artifact:version\" or files(...)", arg.pos)
         }
+    }
+
+    // exclude("group:artifact"): what it leaves out (either part may be "*")
+    fn exclusionOf(c: BlockCall): String {
+        let usage = "exclude(...) takes a library: exclude(\"commons-logging:commons-logging\"), with * for any group or artifact"
+        let text = match (if c.args.size == 1 { c.args[0].value } else { Number(0) }) {
+            Text(t) -> t
+            _ -> buildError(usage, c.pos)
+        }
+        let parts = text.split(":")
+        if parts.size != 2 || parts.any({ p -> p.isEmpty() || p.toList().any({ ch -> ch.isWhitespace() }) }) {
+            buildError(usage, c.args[0].pos)
+        }
+        return text
     }
 
     // substitute("group:artifact", files(...) or "group:artifact:version"), or substitute(git URL, project(...) or git(...))
@@ -985,7 +1068,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
             Paths(paths) -> substitutions.add(Substitution(target, null, paths, null, c.pos, dir))
             Text(t) -> {
                 let coordinates = parseCoordinates(t)
-                if coordinates == null {
+                if coordinates == null || coordinates.version.isEmpty() {
                     buildError("'{t}' isn't a Maven dependency. Write it as \"group:artifact:version\"", replacement.pos)
                 }
                 substitutions.add(Substitution(target, coordinates, null, null, c.pos, dir))
@@ -1041,7 +1124,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
 
 // A call in a build file's block
 data Arg(value: BuildValue, pos: Pos)
-data BlockCall(name: String, args: List<Arg>, pos: Pos)
+data BlockCall(name: String, args: List<Arg>, pos: Pos, block: List<Stmt>? = null)
 
 fn callOf(e: Expr): CallNode? = match e {
     Call(c) -> c
@@ -1085,7 +1168,7 @@ fn isRepositoryUrl(url: String): Bool {
 
 fn parseCoordinates(text: String): Coordinates? {
     let parts = text.split(":")
-    if parts.size < 3 || parts.size > 4 {
+    if parts.size < 2 || parts.size > 4 {
         return null
     }
     for part in parts {
@@ -1093,7 +1176,8 @@ fn parseCoordinates(text: String): Coordinates? {
             return null
         }
     }
-    return Coordinates(parts[0], parts[1], parts[2], if parts.size == 4 { parts[3] } else { null })
+    // "group:artifact": its version comes from a platform(...)
+    return Coordinates(parts[0], parts[1], if parts.size >= 3 { parts[2] } else { "" }, if parts.size == 4 { parts[3] } else { null })
 }
 
 // The file name of the module `import buildinfo` finds in a project (when the project has no such file itself)
@@ -1152,4 +1236,5 @@ fn zynLiteral(v: BuildValue): String = match v {
     Items(items) -> "[" + items.map({ i -> zynLiteral(i) }).joinToString(", ") + "]"
     Paths(_) -> "[]"
     Source(_) -> "[]"
+    Bom(_) -> "[]"
 }

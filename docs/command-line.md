@@ -38,9 +38,11 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | `--classpath <jars>` | `run`, `test`, `build` | Java libraries to use, separated by `:` (`;` on Windows). `libs/*` means every jar in `libs`, `libs/**` also those in its subfolders |
 | `-o <file>` | `build` | Where to write the jar or executable (by default next to the `.zyn` file) |
 | `--no-runtime` | `build` | Leave Zyn's runtime out of the jar (for when something else provides it) |
-| `--target <system>` | `build --native` | Build for another system: `linux`, `windows`, `macos`, `linux-arm` or `macos-arm` |
+| `--target <system>` | `build --native` | Build for another system: `linux`, `windows`, `macos`, `linux-arm` or `macos-arm`. Several, separated by commas (or `all`), build an executable for each, named after it (`app-linux`, `app-windows.exe`) |
 | `--offline` | `run`, `test`, `build`, `deps` | In a project: don't download anything, use what's already there |
 | `--update` | `deps` | Check the repositories for newer snapshots |
+| `--outdated` | `deps` | Show the libraries that have newer versions |
+| `--why <library>` | `deps` | Show how a library comes into the project, and which version is used |
 
 Programs that use [Java classes](java-interop.md) always run through the JVM compiler, also with a plain `zyn run`.
 

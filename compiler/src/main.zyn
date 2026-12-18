@@ -35,7 +35,7 @@ import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, formatError, catchingErrors, StopError, formatted}
 import deps.{Classpaths, projectClasspaths, expandClasspath, pathSeparator}
-import maven.{resolveAgain, dependencyTree, scopeOf, DepNode}
+import maven.{resolveAgain, dependencyTree, scopeOf, DepNode, label, conflictKey, outdatedLibraries}
 import debug.{dumpTokens, dumpTree, dumpJavaClass}
 import check.java.{JavaClasses}
 import check.checker.{Checker}
@@ -58,7 +58,7 @@ import init.{initProject}
 import interp.run.{interpret, Ran}
 import interp.repl.{Repl}
 import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
-import libraries.{LibraryFinder, withLibraryDependencies}
+import libraries.{LibraryFinder, withLibraryDependencies, newerTag}
 import tasks.{runPrepares, runTask, deleteAll, isPrepared}
 import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral}
 
@@ -198,8 +198,8 @@ let USAGE = [
     "Usage: zyn [run] [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [FILE] [ARGS...]",
     "       zyn test [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [--only NAME] [FILE]",
     "       zyn build [FILE] [-o OUT] [--offline] [--classpath JARS] [-Pkey=value] [--no-runtime]",
-    "       zyn build --native [FILE] [-o OUT] [--target SYSTEM]",
-    "       zyn deps [--update] [--offline] [-Pkey=value]",
+    "       zyn build --native [FILE] [-o OUT] [--target SYSTEM[,SYSTEM...]|all]",
+    "       zyn deps [--update] [--offline] [--outdated] [--why LIBRARY] [-Pkey=value]",
     "       zyn clean",
     "       zyn prepare [--again] [-Pkey=value]",
     "       zyn task NAME [-Pkey=value]",
@@ -264,10 +264,30 @@ fn noProject(command: String): Nothing {
 
 // zyn deps: resolves the project's dependencies (rewriting zyn.lock) and shows them as trees
 fn showDependencies(args: List<String>) {
-    let update = args.contains("--update")
-    let offline = args.contains("--offline")
-    if args.any({ a -> a != "--update" && a != "--offline" && !commandLineProperty(a) }) {
-        eprintln("Usage: zyn deps [--update] [--offline] [-Pkey=value]")
+    var update = false
+    var offline = false
+    var outdated = false
+    var why: String? = null
+    var i = 0
+    while i < args.size {
+        let a = args[i]
+        if a == "--update" {
+            update = true
+        } else if a == "--offline" {
+            offline = true
+        } else if a == "--outdated" {
+            outdated = true
+        } else if a == "--why" && i + 1 < args.size && !args[i + 1].startsWith("-") {
+            why = args[i + 1]
+            i += 1
+        } else if !commandLineProperty(a) {
+            eprintln("Usage: zyn deps [--update] [--offline] [--outdated] [--why group:artifact] [-Pkey=value]")
+            exit(64)
+        }
+        i += 1
+    }
+    if outdated && (offline || why != null) {
+        eprintln("Error: " + if offline { "--outdated looks in the repositories, so it can't be --offline" } else { "use --outdated or --why, not both" })
         exit(64)
     }
     if findProjectDir(currentFolder()) == null {
@@ -275,6 +295,10 @@ fn showDependencies(args: List<String>) {
         exit(64)
     }
     let project = projectAt(currentFolder()) ?? exit(64)
+    if outdated {
+        showOutdated(project)
+        return
+    }
     // Git libraries are looked up again too (with --update), and the Zyn libraries' dependencies are the project's
     let roots = match catchingErrors({
         let libraries = LibraryFinder(project, offline, update, true, { message -> eprintln(message) }).find()
@@ -285,6 +309,11 @@ fn showDependencies(args: List<String>) {
             printBuildError(error, project)
             exit(if error.kind == "Dependency error" { 69 } else { 65 })
         }
+    }
+    let wanted = why
+    if wanted != null {
+        showWhy(roots, wanted, project.name)
+        return
     }
     var first = true
     let kinds = [
@@ -305,6 +334,9 @@ fn showDependencies(args: List<String>) {
         println("{kind[0]}: {kind[1]}")
         print(dependencyTree(roots.filter({ r -> r.alive && r.finalScope == scopeOf(kind[0]) })))
         for d in ofKind {
+            if d.platform {
+                println("platform(\"{d.coordinates?.text() ?? ""}\")")
+            }
             for f in d.files ?? [] {
                 println("files(\"{f}\")")
             }
@@ -317,6 +349,104 @@ fn showDependencies(args: List<String>) {
     if first {
         println("{project.name} has no dependencies. Add some to build.zyn, like:\n\ndependencies \{\n    implementation(\"com.google.code.gson:gson:2.11.0\")\n\}")
     }
+}
+
+// zyn deps --outdated: build.zyn's Maven libraries with newer versions in the repositories, and its git libraries
+// with newer version tags
+fn showOutdated(project: Project) {
+    let lines = match catchingErrors({
+        let found = mutableListOf<String>()
+        for o in outdatedLibraries(project, { message -> eprintln(message) }) {
+            found.add("{o.name} {o.current} -> {o.newest}")
+        }
+        for d in project.dependencies {
+            let source = d.source
+            if source != null && source.git {
+                let tag = newerTag(source, d.pos)
+                if tag != null {
+                    found.add("{source.location} {source.ref} -> {tag}")
+                }
+            }
+        }
+        found
+    }) {
+        Ok(l) -> l
+        Err(error) -> {
+            printBuildError(error, project)
+            exit(69)
+        }
+    }
+    if lines.isEmpty() {
+        println("{project.name}'s libraries are up to date")
+        return
+    }
+    for line in lines {
+        println(line)
+    }
+}
+
+// zyn deps --why lib: each way a Maven library ("group:artifact", or just "artifact") comes into the project, and
+// which version is used
+fn showWhy(roots: List<DepNode>, wanted: String, projectName: String) {
+    let paths = mutableListOf<List<DepNode>>()
+    for r in roots {
+        collectPaths(r, [], wanted, paths)
+    }
+    if paths.isEmpty() {
+        println("{projectName} doesn't use {wanted}")
+        exit(1)
+    }
+    let all = mutableListOf<DepNode>()
+    for r in roots {
+        collectAll(r, all)
+    }
+    let shown = mutableListOf<String>()
+    for path in paths {
+        let n = path[path.size - 1]
+        let name = n.label()
+        if shown.contains(name) {
+            continue
+        }
+        shown.add(name)
+        if shown.size > 1 {
+            println()
+        }
+        let ways = paths.filter({ q -> q[q.size - 1].label() == name })
+        let used = ways.any({ q -> q[q.size - 1].alive })
+        let winner = all.find({ o -> o.alive && o.conflictKey() == n.conflictKey() })
+        println(name + if used { "" } else if winner != null { " (not used: {winner.label()} is, being nearer to build.zyn)" } else { " (not used)" })
+        for p in ways {
+            println("    {kindOfScope(p[0].scope)}: " + p.map({ x -> x.label() }).joinToString(" > "))
+        }
+    }
+}
+
+// The paths from [n] down to the libraries [wanted] names (through libraries that are used)
+fn collectPaths(n: DepNode, above: List<DepNode>, wanted: String, out: MutableList<List<DepNode>>) {
+    let path = above + [n]
+    if "{n.group}:{n.artifact}" == wanted || n.artifact == wanted {
+        out.add(path)
+    }
+    if n.alive {
+        for c in n.children {
+            collectPaths(c, path, wanted, out)
+        }
+    }
+}
+
+fn collectAll(n: DepNode, out: MutableList<DepNode>) {
+    out.add(n)
+    for c in n.children {
+        collectAll(c, out)
+    }
+}
+
+// The kind of dependency of a Maven scope
+fn kindOfScope(scope: String): String = match scope {
+    "compile" -> "implementation"
+    "provided" -> "compileOnly"
+    "runtime" -> "runtimeOnly"
+    _ -> "testImplementation"
 }
 
 // -Pkey=value: a property for build.zyn (true), or false if [arg] isn't one
@@ -452,7 +582,8 @@ fn showProject(start: String) {
         let files = d.files
         let source = d.source
         if coordinates != null {
-            println("{d.kind}: {coordinates.text()}")
+            println("{d.kind}: " + (if d.platform { "platform({coordinates.text()})" } else { coordinates.text() }) +
+                if d.exclusions.isEmpty() { "" } else { " (without {d.exclusions.joinToString(", ")})" })
         } else if files != null {
             println("{d.kind}: files({files.joinToString(", ")})")
         } else if source != null {
@@ -461,6 +592,9 @@ fn showProject(start: String) {
     }
     for x in project.substitutions {
         println("substitute: {x.describe()}")
+    }
+    for x in project.exclusions {
+        println("exclude: {x}")
     }
     let javaVersion = project.javaVersion
     if javaVersion != null {
@@ -480,6 +614,9 @@ fn showProject(start: String) {
     }
     for m in project.jar.manifest {
         println("jar manifest: {m.key}: {m.value}")
+    }
+    for r in project.jar.relocations {
+        println("jar relocate: {r.key} -> {r.value}")
     }
     if project.jar.sourcesJar {
         println("sources jar: yes")
@@ -745,8 +882,26 @@ fn build(args: List<String>) {
         }
         return
     }
+    // --target linux,windows (or all): an executable for each, named after it
+    let targets = if target == "all" { NATIVE_TARGETS } else { (target ?? "").split(",").map({ t -> t.trim() }).filter({ t -> t.isNotEmpty() }) }
+    if targets.size > 1 && output != null {
+        usageError("-o names one file, so it can't be used when building for several systems")
+    }
     let c = compileToC(program, false) ?? exit(65)
-    let exe = output ?? base + if buildsForWindows(target) { ".exe" } else { "" }
+    if targets.size <= 1 {
+        buildNative(c, path, output ?? base + if buildsForWindows(target) { ".exe" } else { "" }, target)
+        return
+    }
+    for t in targets {
+        buildNative(c, path, "{base}-{t}" + if buildsForWindows(t) { ".exe" } else { "" }, t)
+    }
+}
+
+// The systems --target all builds for
+let NATIVE_TARGETS = ["linux", "linux-arm", "windows", "macos", "macos-arm"]
+
+// Builds the C code [c] of the program [path] into the executable [exe], for [target] (or this system)
+fn buildNative(c: String, path: String, exe: String, target: String?) {
     makeFolderFor(exe)
     let problem = buildExecutable(c, "{zynHome()}/build/{hashName(absolutePath(path))}", exe, target)
     if problem != null {
@@ -844,13 +999,13 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
     }
 }
 
-// What build.zyn says about the jar, for the Java helper's jar: placeholders (P:), paths to leave out (X:) and
-// manifest entries (M:)
+// What build.zyn says about the jar, for the Java helper's jar: placeholders (P:), paths to leave out (X:), manifest
+// entries (M:) and relocated packages (S:)
 fn jarOptions(project: Project): List<String> {
     let placeholders = [["name", project.name], ["version", project.version], ["group", project.group]] +
         project.placeholders.map({ p -> [p.key, p.value] })
     return placeholders.map({ p -> "P:{p[0]}={p[1]}" }) + project.jar.excludes.map({ x -> "X:{x}" }) +
-        project.jar.manifest.map({ m -> "M:{m.key}={m.value}" })
+        project.jar.manifest.map({ m -> "M:{m.key}={m.value}" }) + project.jar.relocations.map({ r -> "S:{r.key}={r.value}" })
 }
 
 // The project's sources (src/), in [jar]

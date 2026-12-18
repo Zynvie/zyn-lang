@@ -169,7 +169,9 @@ fn readLock(place: LockPlace): Lock? {
 // What zyn.lock depends on: the repositories and Maven dependencies of build.zyn (a SHA-256)
 fn inputKey(project: Project, java: JavaClasses): String {
     let text = project.repositories.map({ r -> "repository {r.url}" }).joinToString("\n") + "\n" +
-        project.dependencies.filter({ d -> d.coordinates != null }).map({ d -> "{d.kind} {d.coordinates?.text() ?? ""}" }).joinToString("\n") +
+        project.dependencies.filter({ d -> d.coordinates != null }).map({ d -> "{d.kind} {if d.platform { "platform " } else { "" }}{d.coordinates?.text() ?? ""}" +
+            d.exclusions.map({ x -> " -{x}" }).joinToString("") }).joinToString("\n") +
+        project.exclusions.map({ x -> "\nexclude {x}" }).joinToString("") +
         project.substitutions.filter({ x -> !x.git() }).map({ x -> "\nsubstitute {x.describe()}" }).joinToString("")
     let file = "{zynHome()}/inputs-{hashName(text)}.txt"
     makeDirectory(zynHome())
@@ -409,6 +411,8 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
     var currentPos: Pos? = null
     // The project's substitutions of Maven libraries
     var substitutions: List<Substitution> = []
+    // The versions the project's BOMs (platform(...)) manage, by "group:artifact"
+    let managedVersions = mutableMapOf<String, String>()
 
     fn substitutionOf(group: String, artifact: String): Substitution? = substitutions.find({ x -> x.target == "{group}:{artifact}" })
 
@@ -848,11 +852,30 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
     // Resolves every Maven dependency of [project], with what they depend on
     fn resolve(project: Project): Resolution {
         substitutions = project.substitutions.filter({ x -> !x.git() })
+        // The BOMs first: the versions they manage are used for the libraries without one, and for libraries of libraries
+        for d in project.dependencies.filter({ d -> d.platform }) {
+            let c = d.coordinates
+            if c == null {
+                continue
+            }
+            currentPos = d.pos
+            let version = if c.version.endsWith("+") { newestMatching(c, d.pos) } else if isVersionRange(c.version) { versionInRange(c.group, c.artifact, c.version) } else { c.version }
+            for m in effectivePom(c.group, c.artifact, version).managed {
+                let v = m.version
+                if v != null && managedVersions["{m.group}:{m.artifact}"] == null {
+                    managedVersions["{m.group}:{m.artifact}"] = v
+                }
+            }
+        }
         let roots = mutableListOf<DepNode>()
         for d in project.dependencies {
-            let given = d.coordinates
-            if given == null {
+            let declared = d.coordinates
+            if declared == null || d.platform {
                 continue
+            }
+            let given = if declared.version.isNotEmpty() { declared } else {
+                declared.copy(version = managedVersions["{declared.group}:{declared.artifact}"] ??
+                    dependencyError("{declared.text()} has no version: give it one, or add a platform(...) that manages it", d.pos))
             }
             currentPos = d.pos
             let x = substitutionOf(given.group, given.artifact)
@@ -868,8 +891,8 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
             } else {
                 c.version
             }
-            let dep = MavenDep(c.group, c.artifact, version, "jar", c.classifier, scopeOf(d.kind), false, [])
-            let node = addNode(null, dep, 1, [], [], d.pos, false)
+            let dep = MavenDep(c.group, c.artifact, version, "jar", c.classifier, scopeOf(d.kind), false, d.exclusions)
+            let node = addNode(null, dep, 1, project.exclusions, [], d.pos, false)
             if node != null {
                 if x != null {
                     node.replaced = given.text()
@@ -990,6 +1013,9 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
             group = c.group
             artifact = c.artifact
             version = c.version
+        } else if depth >= 2 {
+            // A BOM's version wins over what a library asks for
+            version = managedVersions["{group}:{artifact}"] ?? version
         }
         if isVersionRange(version) {
             version = versionInRange(group, artifact, version)
@@ -1110,13 +1136,73 @@ fn dependencyTree(roots: List<DepNode>): String {
     return sb.toString()
 }
 
+// How `zyn deps` shows a library: group:artifact:version (with what it replaced, or what replaced it)
+fn DepNode.label(): String = if replacedBy != "" { "{group}:{artifact} -> {replacedBy}" } else {
+    (if replaced != "" { "{replaced} -> " } else { "" }) + "{group}:{artifact}:{if resolvedVersion != "" { resolvedVersion } else { version }}" + (if classifier != null { " ({classifier})" } else { "" })
+}
+
 fn treeLines(n: DepNode, prefix: String, last: Bool, sb: StringBuilder) {
-    let name = if n.replacedBy != "" { "{n.group}:{n.artifact} -> {n.replacedBy}" } else {
-        (if n.replaced != "" { "{n.replaced} -> " } else { "" }) + "{n.group}:{n.artifact}:{if n.resolvedVersion != "" { n.resolvedVersion } else { n.version }}" + (if n.classifier != null { " ({n.classifier})" } else { "" })
-    }
-    sb.append(prefix + (if last { "\\--- " } else { "+--- " }) + name + "\n")
+    sb.append(prefix + (if last { "\\--- " } else { "+--- " }) + n.label() + "\n")
     let children = n.children.filter({ c -> c.alive })
     for i in 0..<children.size {
         treeLines(children[i], prefix + if last { "     " } else { "|    " }, i == children.size - 1, sb)
     }
+}
+
+// ---- zyn deps --outdated ----
+
+// A library with a newer version than the one build.zyn asks for
+data Outdated(name: String, current: String, newest: String)
+
+// The words of a version that mark it as not a release (1.0-beta2, 2.0-RC1, 3.0-SNAPSHOT, 1.0-M1)
+let PRE_RELEASE_WORDS = ["alpha", "a", "beta", "b", "rc", "cr", "m", "milestone", "snapshot", "preview", "pre", "ea", "dev", "incubating"]
+
+// The runs of letters in [version], lowercased ("33.4.0-jre" has "jre")
+fn versionWords(version: String): List<String> {
+    let words = mutableListOf<String>()
+    var word = ""
+    for c in version.lowercase().toList() {
+        if c.isLetter() {
+            word = word + "{c}"
+        } else if word.isNotEmpty() {
+            words.add(word)
+            word = ""
+        }
+    }
+    if word.isNotEmpty() {
+        words.add(word)
+    }
+    return words
+}
+
+fn isPreRelease(version: String): Bool = versionWords(version).any({ w -> PRE_RELEASE_WORDS.contains(w) })
+
+// The newest of [versions] that's newer than [current]: a release, unless [current] isn't one either, and with the
+// same words as [current] when there is one (so 33.4.0-jre goes to a newer -jre, not to -android)
+fn newestAfter(current: String, versions: List<String>): String? {
+    let newer = versions.filter({ v -> compareVersions(v, current) > 0 && (isPreRelease(current) || !isPreRelease(v)) })
+    let words = versionWords(current)
+    let alike = newer.filter({ v -> versionWords(v) == words })
+    let pick = if alike.isNotEmpty() { alike } else { newer }
+    return if pick.isEmpty() { null } else { pick[pick.size - 1] }
+}
+
+// The Maven libraries of build.zyn (with a plain version) that have newer versions in the repositories
+fn outdatedLibraries(project: Project, log: (String) -> Unit): List<Outdated> {
+    let java = JavaClasses([])
+    let maven = Maven(project.repositories, false, true, java, log)
+    let found = mutableListOf<Outdated>()
+    for d in project.dependencies {
+        let c = d.coordinates
+        if c == null || c.version.endsWith("+") || isVersionRange(c.version) || project.substitutions.any({ x -> x.target == "{c.group}:{c.artifact}" }) {
+            continue
+        }
+        maven.currentPos = d.pos
+        let newest = newestAfter(c.version, maven.versionsOf(c.group, c.artifact))
+        if newest != null && !found.any({ o -> o.name == "{c.group}:{c.artifact}" }) {
+            found.add(Outdated("{c.group}:{c.artifact}", c.version, newest))
+        }
+    }
+    java.close()
+    return found
 }

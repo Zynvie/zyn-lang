@@ -135,6 +135,41 @@ implementation: compiled against, used when running, and bundled in the jar
 
 Libraries are downloaded once, into `~/.zyn/maven` (or `$ZYN_HOME/maven`), and shared by all projects.
 
+`zyn deps --why gson` (or `--why com.google.code.gson:gson`) shows each way a library comes into the project, and which version is used when several are asked for. `zyn deps --outdated` shows the Maven libraries of build.zyn that have newer versions (releases only, unless yours isn't one), and the git libraries whose repository has a newer version tag:
+
+```text
+$ zyn deps --outdated
+com.google.guava:guava 33.3.0-jre -> 33.4.0-jre
+https://github.com/example/colors.git v1.2.0 -> v1.3.0
+```
+
+#### Leaving libraries out
+
+A library's libraries can be left out with `exclude("group:artifact")` in a block after it, and a library left out wherever it is with `exclude` in the dependencies block itself. Either part can be `*`:
+
+```zyn build
+dependencies {
+    implementation("org.apache.httpcomponents:httpclient:4.5.14") {
+        exclude("commons-logging:commons-logging")
+    }
+    exclude("org.checkerframework:*")
+}
+```
+
+#### BOMs
+
+A BOM (a "bill of materials") is a list of versions that work together, published by a group of libraries. `platform(...)` uses one: libraries without a version get theirs from it, and so do the libraries of libraries, which keeps them all in step:
+
+```zyn build
+dependencies {
+    implementation(platform("com.fasterxml.jackson:jackson-bom:2.18.2"))
+    implementation("com.fasterxml.jackson.core:jackson-databind")
+    implementation("com.fasterxml.jackson.core:jackson-annotations")
+}
+```
+
+A version written in build.zyn wins over the BOM's.
+
 ### java
 
 The Java the project needs:
@@ -203,6 +238,7 @@ buildInfo {
 jar {
     exclude("**/*.md", "assets/raw/**")
     manifest("Implementation-Title", "Weather")
+    relocate("com.google.gson", "dev.emir.weather.libs.gson")
     sourcesJar = true
 }
 ```
@@ -211,7 +247,10 @@ jar {
 |---|---|
 | `exclude(...)` | Leaves paths out of the jar: `*` is any part of a name, `**` any number of folders, `?` one character. They apply to everything in the jar, libraries included |
 | `manifest(name, value)` | Adds an entry to the jar's `META-INF/MANIFEST.MF` |
+| `relocate(from, to)` | Moves a package (and the packages in it) to another, in the jar only |
 | `sourcesJar = true` | Also builds `build/<name>-<version>-sources.jar`, with the files of `src/` |
+
+`relocate` is for a library bundled in a jar that runs next to other jars, like a server plugin: if two plugins bundle different versions of the same library, the server may load the wrong one, unless each has its copy in a package of its own. The library's files are moved, and the class names in every class of the jar (yours and the libraries') and in its service files (`META-INF/services`) are changed to match. Class names written in strings, as for `Class.forName("com.google.gson.Gson")`, stay as they are. `zyn run` uses the libraries as they are; only the jar is relocated.
 
 ## Properties
 

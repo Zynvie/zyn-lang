@@ -1,0 +1,57 @@
+exit 0
+stdout
+| == without exclusions
+| implementation: compiled against, used when running, and bundled in the jar
+| \--- org.demo:http:1.0
+|      +--- org.demo:json:1.0
+|      \--- org.demo:log:1.0
+| == zyn deps --why
+| org.demo:log:1.0
+|     implementation: org.demo:http:1.0 > org.demo:json:1.0 > org.demo:log:1.0
+|     implementation: org.demo:http:1.0 > org.demo:log:1.0
+| org.demo:json:1.0
+|     implementation: org.demo:http:1.0 > org.demo:json:1.0
+| app doesn't use org.demo:nope
+| == a library's library left out
+| implementation: compiled against, used when running, and bundled in the jar
+| \--- org.demo:http:1.0
+|      \--- org.demo:log:1.0
+| implementation: org.demo:http:1.0 (without org.demo:json)
+| == left out everywhere
+| implementation: compiled against, used when running, and bundled in the jar
+| \--- org.demo:http:1.0
+|      \--- org.demo:json:1.0
+| http-1.0 json-1.0 
+| == a BOM: versions for libraries without one, and for libraries of libraries
+| implementation: compiled against, used when running, and bundled in the jar
+| \--- org.demo:json:1.0
+|      \--- org.demo:log:2.0
+| platform("org.demo:bom:1.0")
+| json-1.0 log-2.0 
+| == zyn deps --outdated
+| org.demo:http 1.0 -> 1.2
+| file://DIR/words v1.0.0 -> v1.1.0
+| app's libraries are up to date
+| == mistakes
+| Dependency error: org.demo:json has no version: give it one, or add a platform(...) that manages it
+|   --> build.zyn:6:20
+|   |
+| 6 |     implementation("org.demo:json")
+|   |                    ^
+| Build file error: Only a Maven library has libraries of its own to exclude
+|   --> build.zyn:6:19
+|   |
+| 6 |     implementation(files("x.jar")) {
+|   |                   ^
+| Build file error: exclude(...) takes a library: exclude("commons-logging:commons-logging"), with * for any group or artifact
+|   --> build.zyn:6:13
+|   |
+| 6 |     exclude("org.demo")
+|   |             ^
+| Build file error: platform(...) takes a BOM, as "group:artifact:version": platform("org.springframework.boot:spring-boot-dependencies:3.4.0")
+|   --> build.zyn:6:29
+|   |
+| 6 |     implementation(platform("org.demo:bom"))
+|   |                             ^
+| Error: --outdated looks in the repositories, so it can't be --offline
+stderr
