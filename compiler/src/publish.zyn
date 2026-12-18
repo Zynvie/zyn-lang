@@ -1,0 +1,231 @@
+// What zyn publish writes besides the jars: the library's POM, and the maven-metadata.xml files that list its
+// versions (merged with what the repository already has)
+
+import project.{Project, Dependency, Publishing, Coordinates}
+import maven.{LockedArtifact}
+import xml.{parseXml, XmlElement, at, childText, childrenNamed}
+
+// [text] in XML
+fn xmlText(text: String): String = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+// An element on one line: <name>text</name>, indented by [depth] steps
+fn element(out: StringBuilder, depth: Int, name: String, text: String) {
+    out.append("  ".repeat(depth))
+    out.append("<{name}>{xmlText(text)}</{name}>\n")
+}
+
+fn openTag(out: StringBuilder, depth: Int, name: String) {
+    out.append("  ".repeat(depth))
+    out.append("<{name}>\n")
+}
+
+fn closeTag(out: StringBuilder, depth: Int, name: String) {
+    out.append("  ".repeat(depth))
+    out.append("</{name}>\n")
+}
+
+// The version a POM gives [c]: its own, except that a Gradle-style one ("1.2.+") is the version zyn.lock has
+fn publishedVersion(c: Coordinates, locked: List<LockedArtifact>): String {
+    if !c.version.endsWith("+") {
+        return c.version
+    }
+    let found = locked.find({ a -> a.id.startsWith("{c.group}:{c.artifact}:") })
+    if found == null {
+        return c.version
+    }
+    let parts = found.id.split(":")
+    return parts[parts.size - 1]
+}
+
+// The POM's scope for a kind of dependency (null: none, which is compile), or "" for one that isn't in the POM
+fn pomScope(kind: String): String? = match kind {
+    "implementation" -> null
+    "runtimeOnly" -> "runtime"
+    "compileOnly" -> "provided"
+    _ -> ""
+}
+
+// The POM of [project]'s library, published as [publishing] says: its Maven [dependencies] (the project's, with
+// those of its Zyn libraries) with the versions of [locked] (zyn.lock) for Gradle-style ones, BOMs as imports,
+// and exclusions (the project's own apply to each library)
+fn pomOf(project: Project, publishing: Publishing, dependencies: List<Dependency>, locked: List<LockedArtifact>): String {
+    let out = StringBuilder()
+    out.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.append("<project xmlns=\"http://maven.apache.org/POM/4.0.0\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ")
+    out.append("xsi:schemaLocation=\"http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd\">\n")
+    element(out, 1, "modelVersion", "4.0.0")
+    element(out, 1, "groupId", project.group)
+    element(out, 1, "artifactId", publishing.artifactId)
+    element(out, 1, "version", project.version)
+    element(out, 1, "name", project.name)
+    if publishing.description.isNotEmpty() {
+        element(out, 1, "description", publishing.description)
+    }
+    if publishing.url.isNotEmpty() {
+        element(out, 1, "url", publishing.url)
+    }
+    if publishing.licenses.isNotEmpty() {
+        openTag(out, 1, "licenses")
+        for l in publishing.licenses {
+            openTag(out, 2, "license")
+            element(out, 3, "name", l.key)
+            if l.value.isNotEmpty() {
+                element(out, 3, "url", l.value)
+            }
+            closeTag(out, 2, "license")
+        }
+        closeTag(out, 1, "licenses")
+    }
+    if publishing.developers.isNotEmpty() {
+        openTag(out, 1, "developers")
+        for d in publishing.developers {
+            openTag(out, 2, "developer")
+            element(out, 3, "name", d.key)
+            if d.value.isNotEmpty() {
+                element(out, 3, "email", d.value)
+            }
+            closeTag(out, 2, "developer")
+        }
+        closeTag(out, 1, "developers")
+    }
+    let maven = dependencies.filter({ d -> d.coordinates != null && pomScope(d.kind) != "" })
+    let boms = maven.filter({ d -> d.platform })
+    if boms.isNotEmpty() {
+        openTag(out, 1, "dependencyManagement")
+        openTag(out, 2, "dependencies")
+        for d in boms {
+            let c = d.coordinates ?? Coordinates("", "", "", null)
+            openTag(out, 3, "dependency")
+            element(out, 4, "groupId", c.group)
+            element(out, 4, "artifactId", c.artifact)
+            element(out, 4, "version", publishedVersion(c, locked))
+            element(out, 4, "type", "pom")
+            element(out, 4, "scope", "import")
+            closeTag(out, 3, "dependency")
+        }
+        closeTag(out, 2, "dependencies")
+        closeTag(out, 1, "dependencyManagement")
+    }
+    let libraries = maven.filter({ d -> !d.platform })
+    if libraries.isNotEmpty() {
+        openTag(out, 1, "dependencies")
+        for d in libraries {
+            let c = d.coordinates ?? Coordinates("", "", "", null)
+            openTag(out, 2, "dependency")
+            element(out, 3, "groupId", c.group)
+            element(out, 3, "artifactId", c.artifact)
+            // A library a BOM gives the version of has none here either
+            if c.version.isNotEmpty() {
+                element(out, 3, "version", publishedVersion(c, locked))
+            }
+            let classifier = c.classifier
+            if classifier != null {
+                element(out, 3, "classifier", classifier)
+            }
+            let scope = pomScope(d.kind)
+            if scope != null {
+                element(out, 3, "scope", scope)
+            }
+            let exclusions = (d.exclusions + project.exclusions).distinct()
+            if exclusions.isNotEmpty() {
+                openTag(out, 3, "exclusions")
+                for x in exclusions {
+                    let parts = x.split(":")
+                    openTag(out, 4, "exclusion")
+                    element(out, 5, "groupId", parts[0])
+                    element(out, 5, "artifactId", if parts.size > 1 { parts[1] } else { "*" })
+                    closeTag(out, 4, "exclusion")
+                }
+                closeTag(out, 3, "exclusions")
+            }
+            closeTag(out, 2, "dependency")
+        }
+        closeTag(out, 1, "dependencies")
+    }
+    out.append("</project>\n")
+    return out.toString()
+}
+
+// The versions an artifact's maven-metadata.xml lists (none if [text] isn't one), and its release version
+fn listedVersions(text: String): List<String> = match parseXml(text) {
+    Ok(m) -> (m.at("versioning/versions")?.childrenNamed("version") ?? []).map({ v -> v.text.trim() })
+    Err(_) -> []
+}
+
+fn listedRelease(text: String): String = match parseXml(text) {
+    Ok(m) -> m.at("versioning")?.childText("release") ?? ""
+    Err(_) -> ""
+}
+
+// An artifact's maven-metadata.xml ([existing]: what the repository has, maybe ""), with [version] added as the
+// latest version (and the release, unless it's a snapshot). [time]: now, as yyyyMMddHHmmss
+fn artifactMetadata(existing: String, group: String, artifact: String, version: String, time: String): String {
+    let versions = listedVersions(existing).toMutableList()
+    if !versions.contains(version) {
+        versions.add(version)
+    }
+    let release = if version.endsWith("-SNAPSHOT") { listedRelease(existing) } else { version }
+    let out = StringBuilder()
+    out.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n")
+    element(out, 1, "groupId", group)
+    element(out, 1, "artifactId", artifact)
+    openTag(out, 1, "versioning")
+    element(out, 2, "latest", version)
+    if release.isNotEmpty() {
+        element(out, 2, "release", release)
+    }
+    openTag(out, 2, "versions")
+    for v in versions {
+        element(out, 3, "version", v)
+    }
+    closeTag(out, 2, "versions")
+    element(out, 2, "lastUpdated", time)
+    closeTag(out, 1, "versioning")
+    out.append("</metadata>\n")
+    return out.toString()
+}
+
+// The build number of the newest snapshot a snapshot version's maven-metadata.xml names (0 for none)
+fn snapshotBuildNumber(existing: String): Int = match parseXml(existing) {
+    Ok(m) -> (m.at("versioning/snapshot")?.childText("buildNumber") ?? "").toIntOrNull() ?? 0
+    Err(_) -> 0
+}
+
+// A file of a publication: its classifier ("" for none) and extension
+data PublishedFile(path: String, classifier: String, ext: String)
+
+// The maven-metadata.xml of the snapshot version [version], whose files ([files]) are named with [fileVersion]
+// (1.0-20261218.120000-3). [buildNumber] 0 is a local copy (in ~/.m2: the files keep -SNAPSHOT)
+fn snapshotMetadata(group: String, artifact: String, version: String, fileVersion: String, buildNumber: Int, files: List<PublishedFile>, time: String): String {
+    let out = StringBuilder()
+    out.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata modelVersion=\"1.1.0\">\n")
+    element(out, 1, "groupId", group)
+    element(out, 1, "artifactId", artifact)
+    element(out, 1, "version", version)
+    openTag(out, 1, "versioning")
+    openTag(out, 2, "snapshot")
+    if buildNumber == 0 {
+        element(out, 3, "localCopy", "true")
+    } else {
+        let stamp = fileVersion.substring(version.length - 8, fileVersion.length - "-{buildNumber}".length)
+        element(out, 3, "timestamp", stamp)
+        element(out, 3, "buildNumber", "{buildNumber}")
+    }
+    closeTag(out, 2, "snapshot")
+    element(out, 2, "lastUpdated", time)
+    openTag(out, 2, "snapshotVersions")
+    for f in files {
+        openTag(out, 3, "snapshotVersion")
+        if f.classifier.isNotEmpty() {
+            element(out, 4, "classifier", f.classifier)
+        }
+        element(out, 4, "extension", f.ext)
+        element(out, 4, "value", fileVersion)
+        element(out, 4, "updated", time)
+        closeTag(out, 3, "snapshotVersion")
+    }
+    closeTag(out, 2, "snapshotVersions")
+    closeTag(out, 1, "versioning")
+    out.append("</metadata>\n")
+    return out.toString()
+}

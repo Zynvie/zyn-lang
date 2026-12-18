@@ -60,7 +60,7 @@ dependencies {
 
 A build file only *describes* the project: it can set properties, list repositories and dependencies, and use `let`s of plain values (strings, numbers, booleans and lists, with `{interpolation}`) and [properties](#properties). It can't run code, so building a project never runs anything you didn't write in `src/`.
 
-Besides `project`, `repositories` and `dependencies`, a build file can have the blocks [`java`](#java), [`resources`](#resources), [`buildInfo`](#buildinfo) and [`jar`](#jar). Each block is optional.
+Besides `project`, `repositories` and `dependencies`, a build file can have the blocks [`java`](#java), [`resources`](#resources), [`buildInfo`](#buildinfo), [`jar`](#jar) and [`publishing`](#publishing). Each block is optional.
 
 Mistakes are found like in any Zyn file:
 
@@ -94,6 +94,25 @@ Where libraries are downloaded from. Without a `repositories` block, it's Maven 
 | `mavenLocal()` | `~/.m2/repository`, where Maven installs what you build locally |
 
 Only these repositories are used: repositories that libraries list in their own POM files are ignored, as in Gradle. What your program runs is decided by your build file alone.
+
+#### Private repositories
+
+A repository that needs a login takes a block with a username and password, or a token (sent as `Authorization: Bearer`, as GitHub Packages and GitLab want):
+
+```zyn build
+repositories {
+    mavenCentral()
+    maven("https://repo.example.com/private/") {
+        username = property("repoUser")
+        password = property("repoPassword")
+    }
+    maven("https://maven.pkg.github.com/me/my-library") {
+        token = property("githubToken")
+    }
+}
+```
+
+Credentials always come from [properties](#properties), so they stay out of the repository: put them in `~/.zyn/zyn.properties`, or in `ZYN_PROP_REPOUSER`-style environment variables on a CI server. A property that isn't set is only a mistake once the repository is needed: while [zyn.lock](#zyn-lock) is up to date and its libraries are downloaded, nothing asks for it. They're sent only to the repository's own server (not to another server it redirects to), never written to `zyn.lock`, and `zyn project` shows them as hidden.
 
 ### dependencies
 
@@ -251,6 +270,45 @@ jar {
 | `sourcesJar = true` | Also builds `build/<name>-<version>-sources.jar`, with the files of `src/` |
 
 `relocate` is for a library bundled in a jar that runs next to other jars, like a server plugin: if two plugins bundle different versions of the same library, the server may load the wrong one, unless each has its copy in a package of its own. The library's files are moved, and the class names in every class of the jar (yours and the libraries') and in its service files (`META-INF/services`) are changed to match. Class names written in strings, as for `Class.forName("com.google.gson.Gson")`, stay as they are. `zyn run` uses the libraries as they are; only the jar is relocated.
+
+### publishing
+
+What [`zyn publish`](#publishing-a-library) uploads, and where. A project without a `publishing` block isn't published.
+
+```zyn build
+project {
+    group = "dev.emir"
+    version = "1.0.0"
+}
+
+publishing {
+    artifactId = "text-tools"
+    description = "Small helpers for text"
+    url = "https://github.com/emir/text-tools"
+    license("MIT", "https://opensource.org/licenses/MIT")
+    developer("Emir", "emir@example.com")
+    repository("https://repo.example.com/releases/") {
+        username = property("repoUser")
+        password = property("repoPassword")
+    }
+    snapshotRepository("https://repo.example.com/snapshots/") {
+        username = property("repoUser")
+        password = property("repoPassword")
+    }
+}
+```
+
+| Setting | What it does |
+|---|---|
+| `artifactId` | The library's Maven name. By default, the project's name |
+| `description`, `url` | What the library is and its web page, for its POM |
+| `license(name, url)` | A license, for its POM |
+| `developer(name, email)` | An author, for its POM |
+| `repository(url)` | A repository to publish to. It takes credentials like a [private repository](#private-repositories) |
+| `snapshotRepository(url)` | Where `-SNAPSHOT` versions go instead (without one, they go to `repository`) |
+| `mavenLocal()` | Also publish to `~/.m2/repository` |
+
+A published library needs a `group` in the `project` block: its coordinates are `group:artifactId:version`.
 
 ## Properties
 
@@ -514,6 +572,32 @@ Libraries' service files (`META-INF/services`) are merged, and their signature f
 The jar is *reproducible*: building the same code again makes exactly the same bytes, on any computer. Its files are always in the same order and all have the same date (February 1, 1980, as in Gradle's and Paper's jars), so a jar shows as changed only when something in it changed, and anyone can check that a released jar was built from its source.
 
 `zyn clean` deletes `build/`.
+
+## Publishing a library
+
+`zyn publish` builds the project and uploads it to the repositories of its [publishing](#publishing) block, as Maven and Gradle do, so any Maven or Gradle project (or another Zyn project) can use it:
+
+```bash
+zyn publish                       # to the publishing block's repositories
+zyn publish --local               # only to ~/.m2/repository
+zyn publish -PrepoPassword=...    # with a property for the credentials
+```
+
+It uploads three files, each with its `.md5`, `.sha1`, `.sha256` and `.sha512` checksums, and updates the `maven-metadata.xml` that lists the library's versions:
+
+| File | What's in it |
+|---|---|
+| `<artifactId>-<version>.jar` | Your code, Zyn's runtime and `resources/`. Unlike `zyn build`'s jar, the Maven libraries stay out: the POM lists them, and whoever uses the library gets them from their own repositories |
+| `<artifactId>-<version>-sources.jar` | The files of `src/` |
+| `<artifactId>-<version>.pom` | The library's coordinates, the settings of the `publishing` block, and its dependencies: `implementation` ones as `compile`, `runtimeOnly` ones as `runtime`, `compileOnly` ones as `provided`, with their exclusions; BOMs as imports. `testImplementation` ones are left out |
+
+A project without `src/main.zyn` is a library: all its files (but those with tests) are compiled, and its jar has no `Main-Class`. Each file is a class that Java and Kotlin can call: the functions of `src/text/words.zyn` in a project of the group `dev.emir` named `text-tools` are static methods of `dev.emir.text_tools.text.WordsZyn` (see [Class names on the JVM](#class-names-on-the-jvm)).
+
+A `-SNAPSHOT` version is uploaded as Maven does it: its files are named by the time and a build number (`1.1.0-20261218.093000-3`), and its own `maven-metadata.xml` names the newest. In `~/.m2`, its files keep the name `-SNAPSHOT`.
+
+`files(...)` libraries aren't in any repository, so they go inside the published jar, with a warning. [Zyn libraries](#zyn-libraries) used with `project(...)` or `git(...)` are compiled into it, and their Maven libraries are in its POM.
+
+At the root of a project with [modules](#modules), `zyn publish` publishes each module that has a `publishing` block; `zyn publish :core` publishes one. Signing the files (which Maven Central needs, with GPG) isn't done by Zyn: sign them yourself, or publish to a repository that doesn't need it.
 
 ## An example: a server plugin
 

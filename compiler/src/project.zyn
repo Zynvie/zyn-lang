@@ -21,7 +21,22 @@ import gen.zig.{zynHome, hashName}
 let BUILD_FILE = "build.zyn"
 let LOCK_FILE = "zyn.lock"
 
-data Repository(name: String, url: String)
+// A Maven repository. [credentials]: for a private one, from maven(url) \{ username = ...; password = ... \}
+data Repository(name: String, url: String, credentials: Credentials? = null)
+
+// A username and password, or a token (sent as "Authorization: Bearer"). [problem]: why they couldn't be read (a
+// property that isn't set), which is only said when they're needed
+data Credentials(username: String, password: String, token: String, problem: String?)
+
+// The credentials for the Java helper: "basic:user:password", "bearer:token", or "" for none
+fn Credentials.auth(): String =
+    if token.isNotEmpty() { "bearer:{token}" } else if username.isNotEmpty() || password.isNotEmpty() { "basic:{username}:{password}" } else { "" }
+
+// What zyn project shows for them: never the password or token
+fn Credentials.describe(): String =
+    if problem != null { "credentials not set: {problem}" } else if token.isNotEmpty() { "token (hidden)" } else { "username {username}, password (hidden)" }
+
+let CREDENTIAL_PROPERTIES = ["username", "password", "token"]
 
 // `group:artifact:version`, or `group:artifact:version:classifier`
 data Coordinates(group: String, artifact: String, version: String, classifier: String?)
@@ -60,6 +75,12 @@ data KeyValue(key: String, value: String)
 // What `zyn build` puts in the jar besides what it always does: [excludes] are globs of paths to leave out, [manifest]
 // entries for META-INF/MANIFEST.MF, and with [sourcesJar] a <name>-<version>-sources.jar of src/ too. [relocations]:
 // packages moved to another (key: from, value: to), in every class of the jar
+// What zyn publish does, from build.zyn's publishing block: where the library goes ([repositories]; -SNAPSHOT
+// versions go to [snapshotRepositories] when there are any; [local]: also ~/.m2), and what its POM says
+// ([licenses] and [developers]: name and URL, name and email)
+data Publishing(artifactId: String, description: String, url: String, licenses: List<KeyValue>, developers: List<KeyValue>,
+    repositories: List<Repository>, snapshotRepositories: List<Repository>, local: Bool, pos: Pos)
+
 data JarOptions(excludes: List<String>, manifest: List<KeyValue>, sourcesJar: Bool, relocations: List<KeyValue> = [])
 
 // A `let` of the buildInfo block: a value the program can import from the module buildinfo
@@ -81,7 +102,7 @@ data Task(name: String, description: String, dependsOn: List<String>, steps: Lis
 data Project(dir: String, name: String, version: String, main: String, repositories: List<Repository>, dependencies: List<Dependency>, group: String,
     javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions,
     prepares: List<Prepare>, tasks: List<Task>, modules: List<String> = [], rootDir: String? = null, moduleName: String? = null,
-    substitutions: List<Substitution> = [], exclusions: List<String> = [])
+    substitutions: List<Substitution> = [], exclusions: List<String> = [], publishing: Publishing? = null)
 
 // A project's modules are folders with projects of their own, which it lists with modules("core", "app"). A module
 // knows its root project ([rootDir]) and its name there ([moduleName]): they share the root's zyn.lock, its
@@ -213,13 +234,15 @@ fn BuildValue.show(): String = match this {
     Bom(c) -> "platform({c.text()})"
 }
 
-let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar", "prepare", "task"]
+let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar", "publishing", "prepare", "task"]
 let PROJECT_PROPERTIES = ["name", "version", "main", "group"]
 let JAVA_PROPERTIES = ["version"]
 let RESOURCES_PROPERTIES = ["placeholders"]
 let RESOURCES_FUNCTIONS = ["placeholder"]
 let JAR_PROPERTIES = ["sourcesJar"]
 let JAR_FUNCTIONS = ["exclude", "manifest", "relocate"]
+let PUBLISHING_PROPERTIES = ["artifactId", "description", "url"]
+let PUBLISHING_FUNCTIONS = ["repository", "snapshotRepository", "mavenLocal", "license", "developer"]
 let PREPARE_FUNCTIONS = ["download", "unzip", "run"]
 let TASK_FUNCTIONS = ["run", "copy", "delete", "zyn", "dependsOn"]
 // What a build file's values can call
@@ -317,6 +340,13 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     let manifest = mutableListOf<KeyValue>()
     var sourcesJar = false
     let relocations = mutableListOf<KeyValue>()
+    let publishSettings = mutableMapOf<String, String>()
+    let licenses = mutableListOf<KeyValue>()
+    let developers = mutableListOf<KeyValue>()
+    let publishRepositories = mutableListOf<Repository>()
+    let snapshotRepositories = mutableListOf<Repository>()
+    var publishLocal = false
+    var publishingPos: Pos? = null
     let prepares = mutableListOf<Prepare>()
     let tasks = mutableListOf<Task>()
     // The properties files, read when a property is first wanted
@@ -435,9 +465,14 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
                 }
             }
         }
+        let at = publishingPos
+        let publishing = if at == null { null } else {
+            Publishing(publishSettings["artifactId"] ?? name, publishSettings["description"] ?? "", publishSettings["url"] ?? "", licenses, developers,
+                publishRepositories, snapshotRepositories, publishLocal, at)
+        }
         return Project(dir, name, properties["version"] ?? r?.project?.version ?? "0.1.0", main, repos, resolved, group, javaVersion, placeholders,
             expandResources, buildInfo, JarOptions(excludes, manifest, sourcesJar, relocations), prepares, tasks, modules, r?.dir, r?.name, substituted,
-            (exclusions + (r?.project?.exclusions ?? [])).distinct())
+            (exclusions + (r?.project?.exclusions ?? [])).distinct(), publishing)
     }
 
     // modules("core", "app"): the folders of the project's modules, each with a build.zyn
@@ -499,6 +534,9 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
             buildError("There's already a '{name}' block; put everything in one", call.callee.pos())
         }
         seenBlocks.add(name)
+        if name == "publishing" {
+            publishingPos = call.callee.pos()
+        }
         if name == "repositories" {
             defaultRepositories = false
         }
@@ -510,6 +548,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
                 "java" -> javaSetting(stmt)
                 "resources" -> resourcesSetting(stmt)
                 "buildInfo" -> buildInfoField(stmt)
+                "publishing" -> publishingSetting(stmt)
                 _ -> jarSetting(stmt)
             }
         }
@@ -731,6 +770,64 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
         }
     }
 
+    // publishing \{ ... \}: what zyn publish uploads, and where
+    fn publishingSetting(stmt: Stmt) {
+        let set = assignment(stmt, "publishing", PUBLISHING_PROPERTIES)
+        if set != null {
+            let key = match stmt {
+                AssignStmt(target, _, _, _, _) -> variableName(target) ?? ""
+                _ -> ""
+            }
+            let text = match set.value {
+                Text(t) -> t
+                _ -> buildError("{key} must be a string", set.pos)
+            }
+            if key == "artifactId" && (text.isEmpty() || replaceOthers(text, "") != text) {
+                buildError("An artifactId can only have letters, digits, '_', '-' and '.'", set.pos)
+            }
+            publishSettings[key] = text
+            return
+        }
+        let c = call(stmt, "publishing", PUBLISHING_FUNCTIONS)
+        if c.name == "mavenLocal" {
+            if c.args.isNotEmpty() {
+                buildError("mavenLocal() takes no arguments", c.pos)
+            }
+            publishLocal = true
+            return
+        }
+        if c.name == "license" || c.name == "developer" {
+            let usage = if c.name == "license" { "license(\"name\", \"url\"), like license(\"MIT\", \"https://opensource.org/licenses/MIT\")" } else { "developer(\"name\", \"email\"), like developer(\"Ada Lovelace\", \"ada@example.com\")" }
+            let texts = c.args.map({ a ->
+                match a.value {
+                    Text(t) -> t
+                    _ -> buildError(usage, a.pos)
+                }
+            })
+            if texts.isEmpty() || texts.size > 2 {
+                buildError(usage, c.pos)
+            }
+            let pair = KeyValue(texts[0], if texts.size == 2 { texts[1] } else { "" })
+            if c.name == "license" { licenses.add(pair) } else { developers.add(pair) }
+            return
+        }
+        // repository(url) or snapshotRepository(url), maybe with credentials
+        let url = match (if c.args.size == 1 { c.args[0].value } else { Number(0) }) {
+            Text(t) -> t
+            _ -> buildError("{c.name}(...) takes the repository's URL: {c.name}(\"https://repo.example.com/releases/\")", c.pos)
+        }
+        if !isRepositoryUrl(url) {
+            buildError("'{url}' isn't a repository URL (http://, https:// or file://)", c.args[0].pos)
+        }
+        var trimmed = url
+        while trimmed.endsWith("/") {
+            trimmed = trimmed.substring(0, trimmed.length - 1)
+        }
+        let block = c.block
+        let repo = Repository(c.name, trimmed + "/", if block != null { credentials(block, "{c.name}(...)", c.pos) } else { null })
+        if c.name == "repository" { publishRepositories.add(repo) } else { snapshotRepositories.add(repo) }
+    }
+
     fn jarSetting(stmt: Stmt) {
         let set = assignment(stmt, "jar", JAR_PROPERTIES)
         if set != null {
@@ -877,7 +974,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
         if name != "substitute" && name != "exclude" && given.isNotEmpty() {
             match given[given.size - 1] {
                 Lambda(params, b, _, _) -> {
-                    if block != "dependencies" || params != null {
+                    if !(block == "dependencies" || block == "repositories" && name == "maven" || block == "publishing" && (name == "repository" || name == "snapshotRepository")) || params != null {
                         buildError("{name}(...) takes no block", call.pos)
                     }
                     trailing = b.statements
@@ -925,7 +1022,61 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
         while trimmed.endsWith("/") {
             trimmed = trimmed.substring(0, trimmed.length - 1)
         }
-        repositories.add(Repository("maven{numbered + 1}", trimmed + "/"))
+        let block = c.block
+        repositories.add(Repository("maven{numbered + 1}", trimmed + "/", if block != null { credentials(block, "maven(...)", c.pos) } else { null }))
+    }
+
+    // username = ..., password = ... or token = ..., in [owner]'s block. A property that isn't set is only a mistake
+    // when the credentials are needed, so it's kept as their problem
+    fn credentials(statements: List<Stmt>, owner: String, at: Pos): Credentials {
+        let found = mutableMapOf<String, String>()
+        var problem: String? = null
+        let wrong = "{owner} \{ \} sets credentials, like this: username = property(\"repoUser\"); password = property(\"repoPassword\") (or token = property(\"repoToken\"))"
+        for stmt in statements {
+            match stmt {
+                AssignStmt(target, op, valueExpr, at, _) -> {
+                    let name = variableName(target)
+                    if name == null || op.type != EQ {
+                        buildError(wrong, at)
+                    }
+                    if !CREDENTIAL_PROPERTIES.contains(name) {
+                        buildError("Unknown setting '{name}' in {owner} \{ \}" + hint(name, CREDENTIAL_PROPERTIES, "It has"), target.pos())
+                    }
+                    if found.containsKey(name) {
+                        buildError("'{name}' is already set", at)
+                    }
+                    match catchingErrors({ value(valueExpr) }) {
+                        Ok(v) -> match v {
+                            Text(t) -> {
+                                if t.contains("\t") || t.contains("\n") {
+                                    buildError("{name} can't have tabs or line breaks", valueExpr.pos())
+                                }
+                                found[name] = t
+                            }
+                            _ -> buildError("{name} must be a string", valueExpr.pos())
+                        }
+                        Err(error) -> {
+                            found[name] = ""
+                            if problem == null {
+                                problem = error.message
+                            }
+                        }
+                    }
+                }
+                _ -> buildError(wrong, stmt.pos())
+            }
+        }
+        if found.isEmpty() {
+            buildError(wrong, at)
+        }
+        let hasToken = found.containsKey("token")
+        if hasToken && (found.containsKey("username") || found.containsKey("password")) {
+            buildError("{owner} \{ \} takes a username and password, or a token, not both", at)
+        }
+        if !hasToken && found.containsKey("username") != found.containsKey("password") {
+            buildError("{owner} \{ \} needs both a username and a password (or a token instead)", at)
+        }
+        return Credentials(found["username"] ?? "", found["password"] ?? "", found["token"] ?? "", problem)
     }
 
     fn filesCall(call: CallNode): BuildValue {

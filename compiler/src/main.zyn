@@ -35,14 +35,15 @@ import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, formatError, catchingErrors, StopError, formatted}
 import deps.{Classpaths, projectClasspaths, expandClasspath, pathSeparator}
-import maven.{resolveAgain, dependencyTree, scopeOf, DepNode, label, conflictKey, outdatedLibraries}
+import maven.{resolveAgain, dependencyTree, scopeOf, DepNode, label, conflictKey, outdatedLibraries, currentLock, lockPlace, localRepository}
+import publish.{pomOf, artifactMetadata, snapshotMetadata, snapshotBuildNumber, PublishedFile}
 import debug.{dumpTokens, dumpTree, dumpJavaClass}
 import check.java.{JavaClasses}
 import check.checker.{Checker}
 import check.modules.{ModuleLoader, javaClassesFor}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION}
 import check.symbols.{Problem}
-import syntax.ast.{Stmt}
+import syntax.ast.{Stmt, nextId}
 import syntax.token.{Pos}
 import gen.native.{NativeCompiler, programFiles}
 import gen.jvm.{JvmCompiler, jvmClassName}
@@ -50,7 +51,7 @@ import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText}
 import check.java.{jdkCommand}
 import format.{format}
 import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
-import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize, givenFolder}
+import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize, givenFolder, relativeTo}
 import json.{parseJson, write}
 import lsp.analysis.{analyzeText, dumpAnalysis}
 import lsp.server.{runLanguageServer}
@@ -60,7 +61,7 @@ import interp.repl.{Repl}
 import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
 import libraries.{LibraryFinder, withLibraryDependencies, newerTag}
 import tasks.{runPrepares, runTask, deleteAll, isPrepared}
-import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral}
+import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral, Publishing, Repository, DEFAULT_GROUP, auth}
 
 fn main(given: List<String>) {
     // zyn -C FOLDER ...: as if started in FOLDER
@@ -83,7 +84,7 @@ fn main(given: List<String>) {
 }
 
 // The commands that zyn <command> :module runs in a module's folder
-let MODULE_COMMANDS = ["build", "run", "test", "deps", "clean", "prepare", "task", "tasks", "project"]
+let MODULE_COMMANDS = ["build", "run", "test", "deps", "clean", "prepare", "task", "tasks", "project", "publish"]
 
 fn command(args: List<String>) {
     if args.size >= 2 && args[1].startsWith(":") && args[1].length > 1 && MODULE_COMMANDS.contains(args[0]) {
@@ -100,6 +101,7 @@ fn command(args: List<String>) {
         "prepare" -> prepare(args.drop(1))
         "task" -> task(args.drop(1))
         "tasks" -> listTasks(args.drop(1))
+        "publish" -> publish(args.drop(1))
         "--version" -> println("zyn {ZYN_VERSION}")
         "-v" -> println("zyn {ZYN_VERSION}")
         "--help" -> help()
@@ -200,6 +202,7 @@ let USAGE = [
     "       zyn build [FILE] [-o OUT] [--offline] [--classpath JARS] [-Pkey=value] [--no-runtime]",
     "       zyn build --native [FILE] [-o OUT] [--target SYSTEM[,SYSTEM...]|all]",
     "       zyn deps [--update] [--offline] [--outdated] [--why LIBRARY] [-Pkey=value]",
+    "       zyn publish [--local] [-Pkey=value]",
     "       zyn clean",
     "       zyn prepare [--again] [-Pkey=value]",
     "       zyn task NAME [-Pkey=value]",
@@ -575,7 +578,8 @@ fn showProject(start: String) {
         println("module: {m}")
     }
     for r in project.repositories {
-        println("repository: {r.name} {r.url}")
+        let credentials = r.credentials
+        println("repository: {r.name} {r.url}" + if credentials != null { " ({credentials.describe()})" } else { "" })
     }
     for d in project.dependencies {
         let coordinates = d.coordinates
@@ -621,6 +625,24 @@ fn showProject(start: String) {
     if project.jar.sourcesJar {
         println("sources jar: yes")
     }
+    let publishing = project.publishing
+    if publishing != null {
+        println("publish: {project.group}:{publishing.artifactId}:{project.version}")
+        for r in publishing.repositories {
+            let c = r.credentials
+            println("publish to: {r.url}" + if c != null { " ({c.describe()})" } else { "" })
+        }
+        for r in publishing.snapshotRepositories {
+            let c = r.credentials
+            println("publish snapshots to: {r.url}" + if c != null { " ({c.describe()})" } else { "" })
+        }
+        if publishing.local {
+            println("publish to: ~/.m2/repository")
+        }
+        for l in publishing.licenses {
+            println("license: {l.key}" + if l.value.isEmpty() { "" } else { " ({l.value})" })
+        }
+    }
     for p in project.prepares {
         println("prepare: {p.name} ({p.steps.map({ s -> s.kind }).joinToString(", ")}; " +
             (if isPrepared(p) { "prepared" } else { "not prepared yet" }) + ")")
@@ -635,7 +657,9 @@ fn showProject(start: String) {
 // [only]: the one test to keep, of the file's tests (zyn test --only NAME)
 // [classpath]: the Java libraries it's compiled against, [runtime] those it runs with; [basePackage]: the Java package
 // of its classes ("" outside a project); [project]: the project it's in
-data Program(path: String, name: String, root: String, only: String?, classpath: List<String>, runtime: List<String>, basePackage: String, project: Project?, libraries: Map<String, String> = mutableMapOf())
+// [modules]: for a library (a project without its main file), the import paths of its files: the program is
+// those, with nothing else
+data Program(path: String, name: String, root: String, only: String?, classpath: List<String>, runtime: List<String>, basePackage: String, project: Project?, libraries: Map<String, String> = mutableMapOf(), modules: List<List<String>> = [])
 
 // Where a command runs: in a project (with its dependencies' jars) or not
 data Workspace(project: Project?, classpaths: Classpaths?)
@@ -679,6 +703,18 @@ fn programIn(ws: Workspace, path: String, fromBuildFile: Bool, extra: List<Strin
     let compile = extra + (if cp == null { [] } else if forTests { cp.tests } else { cp.compile })
     let runtime = extra + (if cp == null { [] } else if forTests { cp.tests } else { cp.runtime })
     return Program(path, nameOf(path), root, only, compile.distinct(), runtime.distinct(), if project != null { project.jvmPackage() } else { "" }, project, cp?.libraries ?? mutableMapOf())
+}
+
+// A library project (one without its main file) as a program: all its source files but those with tests
+fn libraryProgram(ws: Workspace, project: Project): Program {
+    let root = project.sourceDir()
+    let files = project.sourceFiles().filter({ f -> !hasTests(f, null) })
+    let modules = files.map({ f ->
+        let relative = relativeTo(f, root) ?? f
+        relative.substring(0, relative.length - 4).split("/")
+    })
+    let cp = ws.classpaths
+    return Program("{root}/main.zyn", "main.zyn", root, null, cp?.compile ?? [], cp?.runtime ?? [], project.jvmPackage(), project, cp?.libraries ?? mutableMapOf(), modules)
 }
 
 // --classpath: the jars and folders of [text]. One that isn't there ends the command
@@ -974,7 +1010,8 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
         (if isDirectory(resources) { [(if filled { "R:" } else { "D:" }) + resources] } else { [] }) + bundled.map({ b -> "L:{b}" }) +
         (if project != null { jarOptions(project) } else { [] })
     let duplicates = match java.jar(jar, built.mainClass, "Zyn {ZYN_VERSION}", sources) {
-        Ok(d) -> d
+        // Published Zyn libraries have Zyn's runtime too: the program's comes first
+        Ok(d) -> d.filter({ c -> !c.startsWith("zyn/") })
         Err(message) -> {
             eprintln("Error: {message}")
             exit(73)
@@ -1019,6 +1056,229 @@ fn buildSourcesJar(project: Project, jar: String) {
         }
     }
     java.close()
+}
+
+// zyn publish [--local]: builds the project's library (its jar, without the Maven libraries it uses, its sources jar
+// and its POM) and uploads it to the repositories of build.zyn's publishing block (with --local: only to ~/.m2). At
+// the root of a project with modules, the modules with a publishing block are published first
+fn publish(args: List<String>) {
+    var local = false
+    for a in args {
+        if a == "--local" {
+            local = true
+        } else if !commandLineProperty(a) {
+            usageError("Unexpected '{a}'")
+        }
+    }
+    let project = projectAt(currentFolder()) ?? noProject("publish")
+    if project.modules.isNotEmpty() {
+        var published = false
+        for m in project.modules {
+            let module = projectAt("{project.dir}/{m}")
+            if module != null && module.publishing != null {
+                println("> :{m}")
+                let code = runZyn(["publish"] + args, "{project.dir}/{m}")
+                if code != 0 {
+                    exit(code)
+                }
+                published = true
+            }
+        }
+        if project.publishing == null && published {
+            return
+        }
+    }
+    let publishing = project.publishing ?? noPublishing()
+    if project.group == DEFAULT_GROUP {
+        eprintln("Error: a published library needs a group (the start of its Maven coordinates), like this in build.zyn:\n\nproject \{\n    group = \"dev.example\"\n\}")
+        exit(65)
+    }
+    let snapshot = project.version.endsWith("-SNAPSHOT")
+    let remote = if local { [] } else if snapshot && publishing.snapshotRepositories.isNotEmpty() { publishing.snapshotRepositories } else { publishing.repositories }
+    let toLocal = local || publishing.local
+    if remote.isEmpty() && !toLocal {
+        eprintln("Error: the publishing block has nowhere to publish to: add repository(\"https://...\") or mavenLocal() to it (or use zyn publish --local)")
+        exit(65)
+    }
+    for repo in remote {
+        let problem = repo.credentials?.problem
+        if problem != null {
+            eprintln("Error: the repository {repo.url} needs credentials, but {lowercaseFirst(problem)}")
+            exit(65)
+        }
+    }
+    let ws = workspaceAt(project.dir, false)
+    let library = project.main == "src/main.zyn" && !fileExists(project.mainFile())
+    if library && project.sourceFiles().all({ f -> hasTests(f, null) }) {
+        eprintln("Error: there's nothing to publish: src/ has no .zyn files (besides tests)")
+        exit(66)
+    }
+    let program = if library { libraryProgram(ws, project) } else { programIn(ws, project.mainFile(), true, [], false, null) }
+    let out = "{project.outputDir()}/publish"
+    let base = "{publishing.artifactId}-{project.version}"
+    let jar = "{out}/{base}.jar"
+    publishedJar(program, ws, jar, library)
+    let sources = "{out}/{base}-sources.jar"
+    buildSourcesJar(project, sources)
+    // The POM lists the Maven libraries of the project and its Zyn libraries
+    let found = LibraryFinder(project, false, false, true, { message -> eprintln(message) }).find()
+    let all = withLibraryDependencies(project, found)
+    let pom = "{out}/{base}.pom"
+    match writeFile(pom, pomOf(project, publishing, all.dependencies, currentLock(project.lockPlace()).artifacts)) {
+        Err(message) -> {
+            eprintln("Error: {message}")
+            exit(73)
+        }
+        Ok(_) -> {}
+    }
+    let java = javaClassesFor([])
+    let time = java.utcTime() ?? fail(java.problem ?? "The Java helper stopped working")
+    let files = [PublishedFile(jar, "", "jar"), PublishedFile(sources, "sources", "jar"), PublishedFile(pom, "", "pom")]
+    let coordinates = "{project.group}:{publishing.artifactId}:{project.version}"
+    for repo in remote {
+        uploadTo(java, repo, project, publishing, files, out, time)
+        println("Published {coordinates} to {repo.url}")
+    }
+    if toLocal {
+        installLocally(java, project, publishing, files, out, time)
+        println("Published {coordinates} to ~/.m2/repository")
+    }
+    java.close()
+}
+
+fn noPublishing(): Nothing {
+    eprintln("Error: build.zyn has no publishing block, so there's nothing to publish to. Add one, like:\n\n" +
+        "publishing \{\n    repository(\"https://repo.example.com/releases/\") \{\n        username = property(\"repoUser\")\n" +
+        "        password = property(\"repoPassword\")\n    \}\n\}\n\n(or mavenLocal() in it, to publish to ~/.m2)")
+    exit(65)
+}
+
+fn fail(message: String): Nothing {
+    eprintln("Error: {message}")
+    exit(74)
+}
+
+// [text] with its first letter lowercase
+fn lowercaseFirst(text: String): String = if text.isEmpty() { text } else { text.substring(0, 1).lowercase() + text.substring(1) }
+
+// The library's jar: its classes, Zyn's runtime and resources, and the files(...) libraries and Java files it
+// uses. Maven libraries stay out: the POM lists them. A library (without a main file) has no Main-Class
+fn publishedJar(program: Program, ws: Workspace, jar: String, library: Bool) {
+    let checked = check(program, true) ?? exit(65)
+    let built = compileForJvm(program, checked)
+    let java = checked.checker.loader.java
+    let project = ws.project
+    let resources = project?.resourcesDir() ?? ""
+    let maven = localRepository()
+    let bundled = (ws.classpaths?.runtime ?? []).filter({ b -> !b.startsWith(maven + "/") })
+    let jars = bundled.filter({ b -> b.endsWith(".jar") })
+    if jars.isNotEmpty() {
+        eprintln("Warning: files(...) libraries aren't in a Maven repository, so they go inside the published jar: " + jars.map({ j -> nameOf(j) }).joinToString(", "))
+    }
+    let filled = project != null && project.expandResources
+    let sources = ["D:{built.runtime}", "D:{built.classes}"] +
+        (if isDirectory(resources) { [(if filled { "R:" } else { "D:" }) + resources] } else { [] }) + bundled.map({ b -> "L:{b}" }) +
+        (if project != null { jarOptions(project) } else { [] }) +
+        // A library's root is only its imports: an empty class
+        (if library { ["X:{built.mainClass.replace(".", "/")}.class"] } else { [] })
+    match java.jar(jar, if library { "" } else { built.mainClass }, "Zyn {ZYN_VERSION}", sources) {
+        Ok(_) -> {}
+        Err(message) -> fail(message)
+    }
+    java.close()
+    println("Built {shortPath(jar)}")
+}
+
+// Uploads [files] (with their checksums) to [repo], and the maven-metadata.xml files that list them. A snapshot's
+// files are named by the time ([time]) and their build number, as Maven names them
+fn uploadTo(java: JavaClasses, repo: Repository, project: Project, publishing: Publishing, files: List<PublishedFile>, out: String, time: String) {
+    let auth = repo.credentials?.auth() ?? ""
+    let folder = "{project.group.replace(".", "/")}/{publishing.artifactId}"
+    let version = project.version
+    let at = { path: String -> repo.url + path }
+    var fileVersion = version
+    var buildNumber = 0
+    if version.endsWith("-SNAPSHOT") {
+        let existing = fetched(java, at("{folder}/{version}/maven-metadata.xml"), "{out}/version-metadata.xml", auth)
+        buildNumber = snapshotBuildNumber(existing) + 1
+        fileVersion = version.substring(0, version.length - 8) + time.substring(0, 8) + "." + time.substring(8) + "-{buildNumber}"
+    }
+    for f in files {
+        let name = "{publishing.artifactId}-{fileVersion}" + (if f.classifier.isEmpty() { "" } else { "-{f.classifier}" }) + ".{f.ext}"
+        upload(java, f.path, at("{folder}/{version}/{name}"), auth)
+    }
+    if buildNumber > 0 {
+        let metadata = "{out}/maven-metadata-version.xml"
+        writeOrFail(metadata, snapshotMetadata(project.group, publishing.artifactId, version, fileVersion, buildNumber, files, time))
+        upload(java, metadata, at("{folder}/{version}/maven-metadata.xml"), auth)
+    }
+    let existing = fetched(java, at("{folder}/maven-metadata.xml"), "{out}/artifact-metadata.xml", auth)
+    let metadata = "{out}/maven-metadata.xml"
+    writeOrFail(metadata, artifactMetadata(existing, project.group, publishing.artifactId, version, time))
+    upload(java, metadata, at("{folder}/maven-metadata.xml"), auth)
+}
+
+// Copies [files] into ~/.m2/repository as `mvn install` does: with plain names, no checksums, and
+// maven-metadata-local.xml files
+fn installLocally(java: JavaClasses, project: Project, publishing: Publishing, files: List<PublishedFile>, out: String, time: String) {
+    let home = env("HOME") ?? env("USERPROFILE") ?? ""
+    let folder = "{home}/.m2/repository/{project.group.replace(".", "/")}/{publishing.artifactId}"
+    let version = project.version
+    for f in files {
+        let name = "{publishing.artifactId}-{version}" + (if f.classifier.isEmpty() { "" } else { "-{f.classifier}" }) + ".{f.ext}"
+        copyOrFail(java, f.path, "{folder}/{version}/{name}")
+    }
+    if version.endsWith("-SNAPSHOT") {
+        let metadata = "{out}/maven-metadata-local-version.xml"
+        writeOrFail(metadata, snapshotMetadata(project.group, publishing.artifactId, version, version, 0, files, time))
+        copyOrFail(java, metadata, "{folder}/{version}/maven-metadata-local.xml")
+    }
+    let metadata = "{out}/maven-metadata-local.xml"
+    writeOrFail(metadata, artifactMetadata(readFile("{folder}/maven-metadata-local.xml").getOrElse(""), project.group, publishing.artifactId, version, time))
+    copyOrFail(java, metadata, "{folder}/maven-metadata-local.xml")
+}
+
+// What the repository has at [url] ("" if nothing), downloaded into [file]
+fn fetched(java: JavaClasses, url: String, file: String, auth: String): String {
+    deleteFile(file)
+    return match java.fetch(url, file, "Zyn/{ZYN_VERSION}", auth) {
+        Ok(found) -> if found { readFile(file).getOrElse("") } else { "" }
+        Err(message) -> fail(message)
+    }
+}
+
+// Uploads [file] to [url], with its .md5, .sha1, .sha256 and .sha512 checksums
+fn upload(java: JavaClasses, file: String, url: String, auth: String) {
+    match java.put(url, file, "Zyn/{ZYN_VERSION}", auth) {
+        Ok(_) -> {}
+        Err(message) -> fail(message)
+    }
+    let digests = match java.digests(file) {
+        Ok(d) -> d
+        Err(message) -> fail(message)
+    }
+    for kind in ["md5", "sha1", "sha256", "sha512"] {
+        let sum = "{file}.{kind}"
+        writeOrFail(sum, digests[kind] ?? "")
+        match java.put("{url}.{kind}", sum, "Zyn/{ZYN_VERSION}", auth) {
+            Ok(_) -> {}
+            Err(message) -> fail(message)
+        }
+    }
+}
+
+fn copyOrFail(java: JavaClasses, file: String, to: String) {
+    match java.put("file:{absolutePath(to)}", file, "Zyn/{ZYN_VERSION}", "") {
+        Ok(_) -> {}
+        Err(message) -> fail(message)
+    }
+}
+
+fn writeOrFail(file: String, text: String) {
+    match writeFile(file, text) {
+        Ok(_) -> {}
+        Err(message) -> fail(message)
+    }
 }
 
 // zyn dap: the program a launch request names, checked. Its errors and warnings are said with [say]
@@ -1418,9 +1678,11 @@ data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
 // Type-checks a program, and shows its errors (or, if there are none and [showWarnings], its warnings) like `zyn run`
 // does ([say] shows them: by default on stderr). Null if it has errors
 fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> eprintln(text) }): Checked? {
-    let parsed = catchingErrors({ Parser(Lexer(read(target.path, target.name), target.name).tokenize()).parseProgram() })
+    let text = if target.modules.isNotEmpty() { "" } else { read(target.path, target.name) }
+    let parsed = catchingErrors({ Parser(Lexer(text, target.name).tokenize()).parseProgram() })
+    let at = Pos(1, 1, target.name)
     let program = match parsed {
-        Ok(p) -> p.filter({ s -> keepTest(s, target.only) })
+        Ok(p) -> target.modules.map({ m -> ImportStmt(m, [], at, nextId(), false, mutableMapOf()) }) + p.filter({ s -> keepTest(s, target.only) })
         Err(error) -> {
             say(error.formatted())
             return null

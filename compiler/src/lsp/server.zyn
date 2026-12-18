@@ -2684,7 +2684,25 @@ class LanguageServer(let output: (Json) -> Unit) {
             // In build.zyn: what the block the cursor is in can have
             let opened = lines.take(p.line - 1).joinToString("\n") + (if p.line - 1 > 0 { "\n" } else { "" }) + before
             let block = openBlock(opened)
-            if block == "project" {
+            let inner = innerBlockCall(opened)
+            if (block == "repositories" && inner == "maven") || (block == "publishing" && (inner == "repository" || inner == "snapshotRepository")) {
+                item("username", 10, "the username for the repository, like property(\"repoUser\")")
+                item("password", 10, "the password for the repository, like property(\"repoPassword\"); never shown")
+                item("token", 10, "a token, sent as \"Authorization: Bearer\", instead of a username and password")
+                item("property", 3, stepDoc("property"))
+                return jarray(items.map({ _, v -> v }))
+            }
+            if block == "publishing" {
+                item("artifactId", 10, "the library's Maven name (the project's name by default)")
+                item("description", 10, "what the library is, for its POM")
+                item("url", 10, "the library's web page, for its POM")
+                item("repository", 3, "repository(\"https://...\") \{ username = ...; password = ... \}: a repository to publish to")
+                item("snapshotRepository", 3, "snapshotRepository(\"https://...\"): where -SNAPSHOT versions go instead")
+                item("mavenLocal", 3, "also publish to ~/.m2/repository")
+                item("license", 3, "license(\"name\", \"url\"): a license, for the POM")
+                item("developer", 3, "developer(\"name\", \"email\"): an author, for the POM")
+                item("property", 3, stepDoc("property"))
+            } else if block == "project" {
                 for name in PROJECT_PROPERTIES {
                     item(name, 10, null)
                 }
@@ -3753,6 +3771,47 @@ fn openBlock(text: String): String? {
         }
     }
     return null
+}
+
+// The call whose block the end of [text] is in, like maven in `maven("https://...") \{ user|` (null if none)
+fn innerBlockCall(text: String): String? {
+    let chars = text.toList()
+    let braces = mutableListOf<Int>()
+    for i in 0..<chars.size {
+        if chars[i] == '{' {
+            braces.add(i)
+        } else if chars[i] == '}' && braces.isNotEmpty() {
+            braces.removeAt(braces.size - 1)
+        }
+    }
+    if braces.isEmpty() {
+        return null
+    }
+    var j = braces[braces.size - 1] - 1
+    while j >= 0 && chars[j].isWhitespace() {
+        j -= 1
+    }
+    if j < 0 || chars[j] != ')' {
+        return null
+    }
+    var depth = 0
+    while j >= 0 {
+        if chars[j] == ')' {
+            depth += 1
+        } else if chars[j] == '(' {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        }
+        j -= 1
+    }
+    let end = j
+    j -= 1
+    while j >= 0 && (chars[j].isLetter() || chars[j].isDigit() || chars[j] == '_') {
+        j -= 1
+    }
+    return if end > j + 1 { text.substring(j + 1, end) } else { null }
 }
 
 // The name at [i] of [chars], or "" if none starts there

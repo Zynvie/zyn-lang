@@ -13,6 +13,7 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 | `zyn build --native app.zyn` | Compiles the program to an executable that needs no Java |
 | `zyn init [name]` | Makes a [project](projects.md): a `build.zyn` and `src/main.zyn` |
 | `zyn deps` | In a project: resolves its dependencies and shows them as a tree |
+| `zyn publish [--local]` | In a project: uploads its library to the repositories of its [publishing block](projects.md#publishing-a-library) |
 | `zyn fmt [files...]` | Formats `.zyn` files in Zyn's style (see [Formatting](#formatting)) |
 | `zyn repl` | Type Zyn and see results at once |
 | `zyn lsp` | Runs the language server, for editors (over stdin and stdout) |

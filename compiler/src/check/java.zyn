@@ -478,9 +478,10 @@ class JavaClasses(let classpath: List<String>) {
         return Err(answer.get("error")?.text() ?? "Couldn't write the jar")
     }
 
-    // Downloads [url] into the file [out]. Ok(true) when it's there, Ok(false) when the server doesn't have it
-    fn fetch(url: String, out: String, userAgent: String): Result<Bool, String> {
-        let answer = ask("fetch {url}\t{out}\t{userAgent}")
+    // Downloads [url] into the file [out]. Ok(true) when it's there, Ok(false) when the server doesn't have it.
+    // [auth]: the credentials to send, as "basic:user:password" or "bearer:token" (or "")
+    fn fetch(url: String, out: String, userAgent: String, auth: String = ""): Result<Bool, String> {
+        let answer = ask("fetch {url}\t{out}\t{userAgent}\t{auth}")
         if answer == null {
             return Err(problem ?? "The Java helper stopped working")
         }
@@ -502,6 +503,34 @@ class JavaClasses(let classpath: List<String>) {
             return null
         }
         return JavaSource(file, answer.get("line")?.int() ?? 1, answer.get("col")?.int() ?? 1, answer.get("stub")?.bool() == true, answer.get("jar")?.text())
+    }
+
+    // Uploads the file [file] to [url] (HTTP PUT; a file: URL gets a copy), sending [auth] like fetch
+    fn put(url: String, file: String, userAgent: String, auth: String): Result<Bool, String> {
+        let answer = ask("put {url}\t{file}\t{userAgent}\t{auth}")
+        if answer == null {
+            return Err(problem ?? "The Java helper stopped working")
+        }
+        return if answer.get("ok")?.bool() == true { Ok(true) } else { Err(answer.get("error")?.text() ?? "Couldn't upload to {url}") }
+    }
+
+    // The time now, in UTC, as yyyyMMddHHmmss (as maven-metadata.xml has it)
+    fn utcTime(): String? = ask("time")?.get("time")?.text()
+
+    // The MD5, SHA-1, SHA-256 and SHA-512 of a file, in hex, by "md5", "sha1", "sha256" and "sha512"
+    fn digests(file: String): Result<Map<String, String>, String> {
+        let answer = ask("digest {file}")
+        if answer == null {
+            return Err(problem ?? "The Java helper stopped working")
+        }
+        if answer.get("ok")?.bool() != true {
+            return Err(answer.get("error")?.text() ?? "Couldn't read {file}")
+        }
+        let out = mutableMapOf<String, String>()
+        for k in ["md5", "sha1", "sha256", "sha512"] {
+            out[k] = answer.get(k)?.text() ?? ""
+        }
+        return Ok(out)
     }
 
     // The SHA-256 of a file, in hex, and its size

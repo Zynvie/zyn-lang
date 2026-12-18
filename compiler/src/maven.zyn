@@ -4,7 +4,7 @@
 // Downloads are kept in ~/.zyn/maven (or $ZYN_HOME/maven), shared by all projects, and the exact artifacts in the
 // project's zyn.lock, so nothing is resolved again until build.zyn changes.
 
-import project.{Project, Repository, Dependency, Coordinates, Substitution, lockFile, text, git, describe}
+import project.{Project, Repository, Dependency, Coordinates, Substitution, lockFile, text, git, describe, auth}
 import report.{stop}
 import syntax.token.{Pos}
 import gen.zig.{zynHome, hashName}
@@ -445,18 +445,34 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
 
     fn url(repo: Repository, path: String): String = if repo.url.endsWith("/") { repo.url + path } else { repo.url + "/" + path }
 
+    // Downloads [path] from [repo] into [local], with the repository's credentials
+    fn fetchFrom(repo: Repository, path: String, local: String): Result<Bool, String> {
+        let credentials = repo.credentials
+        let problem = credentials?.problem
+        if problem != null {
+            dependencyError("Couldn't get the dependencies: the repository {repo.url} needs credentials, but {lowercaseFirst(problem)}", currentPos)
+        }
+        return java.fetch(url(repo, path), local, "Zyn/{ZYN_VERSION}", credentials?.auth() ?? "")
+    }
+
     // Downloads [remotePath] from the first repository that has it into [local]. False if none has it
     fn download(remotePath: String, local: String): Bool {
         if offline {
             return false
         }
         for repo in repositories {
-            match java.fetch(url(repo, remotePath), local, "Zyn/{ZYN_VERSION}") {
+            match fetchFrom(repo, remotePath, local) {
                 Ok(found) -> if found {
                     return true
                 }
                 Err(message) -> {
-                    let hint = if message.contains("429") { "\n(The repository is refusing requests right now because there were too many. Try again in a minute.)" } else { "" }
+                    let hint = if message.contains("429") {
+                        "\n(The repository is refusing requests right now because there were too many. Try again in a minute.)"
+                    } else if (message.contains("HTTP 401") || message.contains("HTTP 403")) && repo.credentials == null {
+                        "\nA private repository's credentials go in build.zyn: maven(\"{repo.url}\") \{ username = property(\"repoUser\"); password = property(\"repoPassword\") \}"
+                    } else {
+                        ""
+                    }
                     dependencyError("Couldn't get the dependencies: {message}{hint}", currentPos)
                 }
             }
@@ -505,7 +521,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
         for repo in repositories {
             let local = "{localRepository()}/{folder}/maven-metadata-{repo.name}.xml"
             if !offline && !repo.url.startsWith("file:") {
-                match java.fetch(url(repo, "{folder}/maven-metadata.xml"), local, "Zyn/{ZYN_VERSION}") {
+                match fetchFrom(repo, "{folder}/maven-metadata.xml", local) {
                     Ok(_) -> {}
                     Err(_) -> {}
                 }
@@ -574,7 +590,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
         for repo in repositories {
             let local = "{localRepository()}/{folder}/maven-metadata-{repo.name}.xml"
             if !offline {
-                match java.fetch(url(repo, "{folder}/maven-metadata.xml"), local, "Zyn/{ZYN_VERSION}") {
+                match fetchFrom(repo, "{folder}/maven-metadata.xml", local) {
                     Ok(_) -> {}
                     Err(message) -> dependencyError("Couldn't get the dependencies: {message}", currentPos)
                 }
@@ -1206,3 +1222,6 @@ fn outdatedLibraries(project: Project, log: (String) -> Unit): List<Outdated> {
     java.close()
     return found
 }
+
+// [text] with its first letter lowercase ("The property ..." -> "the property ...")
+fn lowercaseFirst(text: String): String = if text.isEmpty() { text } else { text.substring(0, 1).lowercase() + text.substring(1) }
