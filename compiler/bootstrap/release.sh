@@ -62,6 +62,8 @@ fi
 
 rm -rf "$out"
 mkdir -p "$out"
+# Absolute, as the archives are made from inside the builds' folders
+out=$(cd "$out" && pwd)
 for target in $targets; do
     system=${target%%:*}
     rm -f "$work/$system"/*.pdb

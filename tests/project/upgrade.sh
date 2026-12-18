@@ -46,6 +46,9 @@ echo "== the newest is this one"
 fresh
 echo "$current" > releases/latest/download/version.txt
 try bin/zyn upgrade
+echo "== the newest is older than this one (an unreleased build)"
+echo "0.0.1" > releases/latest/download/version.txt
+try bin/zyn upgrade
 echo "== a version that isn't there"
 try bin/zyn upgrade 9.9.8
 echo "== a download that doesn't match SHA256SUMS"

@@ -5,6 +5,7 @@
 import gen.zig.{zigPlatform, sha256Of, onWindows, windowsPath, deleteFolder, works, zynHome}
 import paths.{parentOf, normalize, shortPath}
 import check.builtins.{ZYN_VERSION}
+import mavenversion.{compareVersions}
 
 // Where the releases are; $ZYN_RELEASES can name another place laid out the same way (a mirror, or a folder as a
 // file: URL)
@@ -59,6 +60,12 @@ fn upgradeIn(work: String, base: String, exe: String, platform: String, args: Li
     }
     if version == ZYN_VERSION {
         println(if asked == null { "zyn {version} is the newest version" } else { "zyn {version} is already installed" })
+        return 0
+    }
+    // Newer than any release: most likely built from the source before its release. It's kept (a version given
+    // with zyn upgrade VERSION is installed all the same)
+    if asked == null && compareVersions(version, ZYN_VERSION) < 0 {
+        println("zyn {ZYN_VERSION} is newer than the newest release ({version}), so it's probably a build that isn't released yet. It's kept as it is: zyn upgrade {version} installs that release instead")
         return 0
     }
     let archive = "zyn-{platform}" + if onWindows() { ".zip" } else { ".tar.gz" }
