@@ -135,6 +135,7 @@ uint32_t zs_char_lowercase__(uint32_t c, int line);
 ZynString* zs_char_toString__(uint32_t c, int line);
 double zs_int_toFloat__(int64_t n, int line);
 uint32_t zs_int_toChar__(int64_t n, int line);
+ZynString* zs_int_toCharString__(int64_t n, int line);
 ZynString* zs_int_toString__(int64_t n, int line);
 int64_t zs_float_toInt__(double x, int line);
 ZynString* zs_float_toString__(double x, int line);

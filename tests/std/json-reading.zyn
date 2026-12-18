@@ -1,0 +1,33 @@
+import std.json.*
+
+fn show(text: String) {
+    match parseJson(text) {
+        Ok(json) -> println(json.stringify())
+        Err(problem) -> println(problem)
+    }
+}
+
+fn main() {
+    let json = parseJson("\{\"name\": \"Ada\", \"age\": 36, \"langs\": [\"en\", \"fr\"], \"admin\": false, \"boss\": null\}").getOrNull() ?? JsonNull
+    println(json.get("name")?.text())
+    println(json.get("age")?.int())
+    println(json.get("age")?.float())
+    println(json.get("langs")?.at(1)?.text())
+    println(json.get("langs")?.at(2))
+    println(json.get("admin")?.bool())
+    println(json.get("boss")?.isNull())
+    println(json.get("missing"))
+    println(json.keys())
+    println(json.get("langs")?.items()?.size)
+    match json.get("age") {
+        JsonInt(n) -> println("int {n}")
+        _ -> println("not an int")
+    }
+
+    // Numbers
+    show("[0, -7, 2.5, 2.0, -0.5e3, 1E2, 123456789012345678901234]")
+    // Escapes, and characters past 65535 written as two \u halves
+    show("\"tab\\there \\\"quoted\\\" \\\\ \\/ \\u00e9 \\ud83d\\ude00\"")
+    // Space around everything
+    show(" \n\t\{ \"a\" : [ 1 , \{ \} , [ ] ] \} \n")
+}

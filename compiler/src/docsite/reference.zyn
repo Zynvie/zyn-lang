@@ -28,12 +28,24 @@ let REF_GROUPS = [
     RefGroup("std.math", "std.math", "Numbers: roots, powers, rounding, trigonometry (in radians) and logarithms. The ones that take a number take an `Int` or a `Float`.\n\n```zyn check\nimport std.math.\{sqrt, PI}\n```"),
     RefGroup("std.io", "std.io", "Reading the input: what's typed, or piped in. `println` and `eprintln` need no import.\n\n```zyn check\nimport std.io.\{readLine}\n```"),
     RefGroup("std.fs", "std.fs", "Files and folders. Paths are relative to the folder the program runs in, and files are read and written as UTF-8. Whatever can fail returns a `Result` whose error is a message saying what went wrong, like `'notes.txt' doesn't exist`.\n\n```zyn check\nimport std.fs.\{readFile, writeFile}\n```"),
+    RefGroup("std.json", "std.json", "Reading and writing JSON. `parseJson` reads text into a `Json` value, whose parts are read with `get`, `at`, `text`, ... or with `match`; `stringify` and `pretty` write one back, and `jsonOf` makes one from lists, maps, strings and numbers. `Json`'s functions come with it: they need no import of their own.\n\n```zyn check\nimport std.json.\{Json, parseJson}\n```"),
     RefGroup("std.process", "std.process", "Running other programs. No shell is involved, so arguments need no quoting.\n\n```zyn check\nimport std.process.\{runCommand}\n```"),
     RefGroup("std.system", "std.system", "The program and the system it runs on.\n\n```zyn check\nimport std.system.\{args, exit}\n```"),
 ]
 
 // The std modules, in the order the reference shows them
-let STD_ORDER = ["std.math", "std.io", "std.fs", "std.process", "std.system"]
+let STD_ORDER = ["std.math", "std.io", "std.fs", "std.json", "std.process", "std.system"]
+
+let JSON_SIGNATURES = [
+    "enum Json",
+    "JsonNull",
+    "JsonBool(value: Bool)",
+    "JsonInt(value: Int)",
+    "JsonFloat(value: Float)",
+    "JsonString(value: String)",
+    "JsonArray(items: List<Json>)",
+    "JsonObject(fields: Map<String, Json>)",
+]
 
 let STRING_BUILDER_SIGNATURES = [
     "class StringBuilder",
@@ -67,7 +79,7 @@ fn readStdlibDocs(lib: String): StdlibDocs {
         RefProperty(p.get("group")?.text() ?? "", p.get("name")?.text() ?? "", p.get("signature")?.text() ?? "", p.get("doc")?.text() ?? "")
     })
     let types = mutableMapOf<String, String>()
-    for name in ["StringBuilder", "CommandResult", "Process"] {
+    for name in ["StringBuilder", "CommandResult", "Process", "Json"] {
         types[name] = json.get("types")?.get(name)?.text() ?? ""
     }
     return StdlibDocs(functions, properties, types)
@@ -111,12 +123,12 @@ fn refEntries(lib: String, docs: StdlibDocs): List<RefEntry> {
         }
     }
     for l in readFile("{lib}/prelude.zyn").unwrap().lines().filter({ l -> l.startsWith("fn ") }) {
-        lines.add([beforeText(beforeText(l, " = "), " \{").trim(), ""])
+        lines.add([declaredSignature(l), ""])
     }
     for file in listFiles("{lib}/std").unwrap().filter({ f -> f.endsWith(".zyn") }) {
         let name = "std." + file.substring(0, file.length - 4)
         for l in readFile("{lib}/std/{file}").unwrap().lines().filter({ l -> l.startsWith("fn ") }) {
-            lines.add([beforeText(beforeText(l, " = "), " \{").trim(), name])
+            lines.add([declaredSignature(l), name])
         }
     }
     let keys = mutableListOf<String>()
@@ -204,6 +216,26 @@ fn nameAt(s: List<Char>, i: Int): String? {
 fn isLetterAscii(c: Char): Bool = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 
 // [s] up to [text], or all of it
+// A fn declaration's line without its body: what's before ` = ` or ` {` after the parameters (whose defaults have
+// ` = ` too: fn pretty(indent: Int = 2))
+fn declaredSignature(line: String): String {
+    let chars = line.toList()
+    var depth = 0
+    var end = chars.size
+    for i in 0..<chars.size {
+        let c = chars[i]
+        if c == '(' || c == '<' {
+            depth += 1
+        } else if c == ')' || (c == '>' && (i == 0 || chars[i - 1] != '-')) {
+            depth -= 1
+        } else if depth == 0 && i > 0 && chars[i - 1] == ' ' && (c == '\{' || (c == '=' && i + 1 < chars.size && chars[i + 1] == ' ')) {
+            end = i
+            break
+        }
+    }
+    return line.substring(0, end).trim()
+}
+
 fn beforeText(s: String, text: String): String {
     let at = s.indexOf(text)
     return if at >= 0 { s.substring(0, at) } else { s }

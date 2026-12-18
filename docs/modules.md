@@ -32,7 +32,7 @@ import geometry.{Point, distance, origin}
 println(distance(origin, Point(6.0, 8.0)))
 ```
 
-Everything public at a module's top level can be imported: functions, `let`s and `var`s, data types, enums (with their cases), classes and interfaces. Types are imported by name, like `Point` above.
+Everything public at a module's top level can be imported: functions, `let`s and `var`s, data types, enums (with their cases), classes and interfaces. Types are imported by name, like `Point` above. Extension functions a module declares for its own types come with them and need no import (see [Extension functions](functions.md#extension-functions)).
 
 A long list of names can go over several lines:
 
@@ -124,6 +124,7 @@ println(readFile("circle.txt").unwrap())
 | `std.math` | `sqrt`, `pow`, `abs`, `floor`, `ceil`, `round`, `minOf`, `maxOf`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `log`, `log10`, `exp`, `PI`, `E` |
 | `std.io` | `readLine`, `readInput`, `inputReady` |
 | `std.fs` | `readFile`, `writeFile`, `listFiles`, `makeDirectory`, `deleteFile`, `fileExists`, `isDirectory` |
+| `std.json` | `parseJson`, `jsonOf`, `Json` |
 | `std.process` | `runCommand`, `runAttached`, `startProcess`, `Process`, `CommandResult` |
 | `std.system` | `args`, `exit`, `env`, `executablePath` |
 

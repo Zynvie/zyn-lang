@@ -582,6 +582,12 @@ public final class Std {
         return (char) n;
     }
 
+    // Past 65535, the two UTF-16 halves a JVM string holds such a character as
+    public static String int_toCharString(long n) {
+        if (n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) throw new ZynException(n + " isn't a character code");
+        return Character.toString((int) n);
+    }
+
     // ---- The system: files, other programs, the environment, exit ----
     // The interpreter uses these too. Failures are a message, the same on every backend (zyn_system.c natively).
 

@@ -462,22 +462,11 @@ class Checker(let loader: ModuleLoader) {
         if builtin != null {
             sigs.addAll(builtin.filter({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }))
         }
-        var s: Scope? = scope
-        while s != null {
-            let current = s ?? scope
-            match current.symbols[name] {
-                ExtensionSym(functions) -> {
-                    for f in functions {
-                        let sig = sigOf(f)
-                        let receiver = sig.receiver
-                        if receiver != null && receiverFits(n, receiver, sig) {
-                            sigs.add(sig)
-                        }
-                    }
-                }
-                _ -> {}
+        for sig in extensionsOn(n, name) {
+            let receiver = sig.receiver
+            if receiver != null && receiverFits(n, receiver, sig) {
+                sigs.add(sig)
             }
-            s = current.parent
         }
         for m in javaMethods(n, name) {
             sigs.add(javaSig(JavaMethodTarget(m), varsFor(n, m.declaring), name, javaMethodOwner(n, m)))
@@ -1296,6 +1285,20 @@ class Checker(let loader: ModuleLoader) {
                 }
             }
             s = current.parent
+        }
+        // The extension functions beside the type, which need no import
+        let home = homeScope(n)
+        if home != null {
+            for symName, sym in home.symbols {
+                match sym {
+                    ExtensionSym(functions) -> {
+                        if functions.any({ f -> extensionFits(n, f) && allowedHere(f.decl.visibility, home.file) }) {
+                            addNew(names, symName)
+                        }
+                    }
+                    _ -> {}
+                }
+            }
         }
         return names
     }
@@ -2201,7 +2204,10 @@ class Checker(let loader: ModuleLoader) {
                     }
                     _ -> sym
                 }
-                defineSymbol(scope, name, usable, namePos)
+                // import m.{Shape, Circle}: the enum Shape brought its variant Circle already
+                if variantOwnerName(usable) == null || scope.symbols[name] != usable {
+                    defineSymbol(scope, name, usable, namePos)
+                }
             }
             // Importing an enum brings its variants too, so they can be used without the enum's name
             let enumInfo = enumOf(type)
@@ -2212,6 +2218,9 @@ class Checker(let loader: ModuleLoader) {
                         continue
                     }
                     let existing = scope.symbols[v.name]
+                    if existing == vSym {
+                        continue
+                    }
                     scope.symbols[v.name] = match existing {
                         null -> vSym
                         AmbiguousSym(_, owners) -> AmbiguousSym(v.name, owners + [enumInfo.name])
@@ -3301,7 +3310,7 @@ class Checker(let loader: ModuleLoader) {
         if classInfoOf(n) != null {
             return findProperty(n, name) != null || findMethod(n, name) != null ||
                 javaFieldOf(n, name) != null || javaMethods(n, name).isNotEmpty() || javaGetterOf(n, name) != null ||
-                extensionSigs(name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) })
+                extensionsOn(n, name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) })
         }
         if quietProperty(n, name) != null {
             return true
@@ -3309,7 +3318,7 @@ class Checker(let loader: ModuleLoader) {
         if name == "copy" && isData(n) {
             return true
         }
-        if extensionSigs(name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }) {
+        if extensionsOn(n, name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }) {
             return true
         }
         let builtinMethods = methods[name]
@@ -3324,8 +3333,62 @@ class Checker(let loader: ModuleLoader) {
         return p
     }
 
-    // User extension functions named [name], from the innermost scope outwards
-    fn extensionSigs(name: String): List<Sig> = callableSigs(name).filter({ sig -> sig.kind == KindMethod && !sig.isBuiltin })
+    // The scope of the module that declares [t]'s type, if it's another module's
+    fn homeScope(t: Type): Scope? {
+        let typeName = simpleName(norm(t))
+        let file = if typeName != null { typeFiles[typeName] } else { null }
+        return if file != null { moduleScopes[file] } else { null }
+    }
+
+    // Extension functions named [name] that can be called on [o]: the ones in scope, and the ones declared in the
+    // module of o's own type, which work like its members without an import (std.json's fn Json.text() on any Json)
+    fn extensionsOn(o: Type, name: String): List<Sig> {
+        let inScope = extensionSigs(name)
+        let ms = homeScope(o)
+        if ms == null {
+            return inScope
+        }
+        match ms.symbols[name] {
+            ExtensionSym(functions) -> {
+                let result = inScope.toMutableList()
+                for f in functions {
+                    let sig = sigOf(f)
+                    let known = result.any({ other ->
+                        let d = other.decl
+                        d != null && d.id == f.decl.id
+                    })
+                    if !known && sig.kind == KindMethod && allowedHere(f.decl.visibility, ms.file) {
+                        result.add(sig)
+                    }
+                }
+                return result
+            }
+            _ -> return inScope
+        }
+    }
+
+    // User extension functions named [name], from the innermost scope outwards. Other names don't hide them:
+    // a local variable named text doesn't stop x.text() from finding fn Json.text()
+    fn extensionSigs(name: String): List<Sig> {
+        let result = mutableListOf<Sig>()
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            match current.symbols[name] {
+                ExtensionSym(functions) -> {
+                    for f in functions {
+                        let sig = sigOf(f)
+                        if sig.kind == KindMethod && !sig.isBuiltin {
+                            result.add(sig)
+                        }
+                    }
+                }
+                _ -> {}
+            }
+            s = current.parent
+        }
+        return result
+    }
 
     // Everything callable named [name] that extension functions and built-ins provide, innermost first.
     // Stops at any other kind of name (a local variable or fn hides outer ones)
@@ -4165,6 +4228,8 @@ class Checker(let loader: ModuleLoader) {
 
     // ---- Collections ----
 
+    // The item types a list or map literal should have where [expected] is wanted. Where Any is, anything:
+    // jsonOf(["a": 1, "b": [true, null]]) is fine
     fn elementExpected(expected: Type?, a: String, b: String): List<Type>? {
         if expected == null {
             return null
@@ -4173,6 +4238,22 @@ class Checker(let loader: ModuleLoader) {
         let name = simpleName(e)
         if name == a || name == b {
             return simpleArgs(e)
+        }
+        if name == "Any" {
+            let anything = nullable(tAny)
+            return if a == "List" { [anything] } else { [anything, anything] }
+        }
+        return null
+    }
+
+    // The type of a literal's items: theirs if they share one, else the one wanted, if they all fit it
+    fn joinItems(types: List<Type>, wanted: Type?): Type? {
+        let joined = join(types)
+        if joined != null {
+            return joined
+        }
+        if wanted != null && types.all({ t -> assignable(t, wanted) }) {
+            return wanted
         }
         return null
     }
@@ -4184,7 +4265,7 @@ class Checker(let loader: ModuleLoader) {
             return listOfType(elemExpected ?? freshVar())
         }
         let types = items.map({ item -> checkExpr(item, elemExpected) })
-        let elem = join(types)
+        let elem = joinItems(types, elemExpected)
         if elem == null {
             error("List items have different types: {types.map({ t -> show(t) }).distinct().joinToString(" and ")}", at)
             return listOfType(ErrorType)
@@ -4201,12 +4282,12 @@ class Checker(let loader: ModuleLoader) {
         }
         let keys = entries.map({ e -> checkExpr(e.key, keyExpected) })
         let values = entries.map({ e -> checkExpr(e.value, valueExpected) })
-        var k = join(keys)
+        var k = joinItems(keys, keyExpected)
         if k == null {
             error("Map keys have different types", at)
             k = ErrorType
         }
-        var v = join(values)
+        var v = joinItems(values, valueExpected)
         if v == null {
             error("Map values have different types", at)
             v = ErrorType
@@ -4438,7 +4519,7 @@ class Checker(let loader: ModuleLoader) {
         let result = property(o, name, at)
         if result == null {
             let isMethod = methods.containsKey(name) || (name == "copy" && isData(o)) ||
-                (o is SimpleType && findMethod(o, name) != null) || extensionSigs(name).isNotEmpty() ||
+                (o is SimpleType && findMethod(o, name) != null) || extensionsOn(o, name).isNotEmpty() ||
                 (o is SimpleType && javaMethods(o, name).isNotEmpty())
             if isMethod {
                 error("'{name}' is a method, so it needs parentheses: .{name}()", at)
@@ -4805,7 +4886,7 @@ class Checker(let loader: ModuleLoader) {
         let oName = simpleName(n)
         let isList = oName == "List" || oName == "MutableList"
         let fits = (item != null && name == "toList") || (isList && name == "toArray")
-        if !fits || extensionSigs(name).isNotEmpty() {
+        if !fits || extensionsOn(o, name).isNotEmpty() {
             return null
         }
         if call.args.isNotEmpty() || call.named.isNotEmpty() {
@@ -4850,7 +4931,7 @@ class Checker(let loader: ModuleLoader) {
         // A field that holds a function: config.handler(x). An enum's fields can't be read like that, so on an enum
         // `shape.area()` calls the extension function even if some variant has a field named `area`
         let oName = simpleName(o)
-        let enumWithExtension = oName != null && zynType(oName) is IsEnum && extensionSigs(name).isNotEmpty()
+        let enumWithExtension = oName != null && zynType(oName) is IsEnum && extensionsOn(o, name).isNotEmpty()
         // ex.shutdown() on a Java object with isShutdown() too: the call means the method, not the getter's value
         let javaMethodToo = o is SimpleType && javaMethods(o, name).isNotEmpty()
         var methodNotProperty = false
@@ -4892,7 +4973,7 @@ class Checker(let loader: ModuleLoader) {
             result = callSig(sig, null, call, false)
         } else {
             // User extension functions come before built-ins
-            let candidates = extensionSigs(name) + (methods[name] ?? [])
+            let candidates = extensionsOn(o, name) + (methods[name] ?? [])
             if candidates.isEmpty() {
                 error("{show(o)} has no member '{name}'{didYouMean(name, memberNames(o))}", namePos)
                 checkArgsLoosely(call)

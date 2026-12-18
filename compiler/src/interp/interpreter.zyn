@@ -519,7 +519,11 @@ class Interpreter(let loader: ModuleLoader) {
                 err("'{module.name}' has nothing named '{n.name}'", n.pos)
             }
             let value = found.value
-            define(here, n.name, value, false, n.pos, null)
+            // import m.{Shape, Circle}: the enum Shape brought its variant Circle already
+            let already = here.values[n.name]
+            if already == null || already.value != value {
+                define(here, n.name, value, false, n.pos, null)
+            }
             // Importing an enum brings its variants too
             if value is EnumType {
                 for variant in value.variants.keys {
@@ -530,7 +534,7 @@ class Interpreter(let loader: ModuleLoader) {
                     let existing = here.values[variant]
                     if existing == null {
                         define(here, variant, v.value, false, n.pos, null)
-                    } else {
+                    } else if existing.value != v.value {
                         let old = existing.value
                         if old is Ambiguous {
                             here.values[variant] = Slot(Ambiguous(variant, old.owners + [value.name]), false, null)
@@ -847,36 +851,34 @@ class Interpreter(let loader: ModuleLoader) {
 
     // ---- Extension functions ----
 
-    // The extension function [name] for [receiver], already bound to it. Looks through outer scopes too
-    // [name] as declared: not as a member of `this` (which extension functions mustn't find instead)
-    fn lookupDeclared(scope: Env, name: String): Slot? {
+    // The extension function [name] for [receiver], already bound to it. Looks through outer scopes too, then in
+    // the module of the receiver's own type, whose extension functions work like its members without an import
+    fn findExtension(name: String, receiver: Any?, scope: Env): Fn? {
+        let found = findExtensionFrom(name, receiver, scope)
+        if found != null {
+            return found
+        }
+        let home = if receiver is Record { receiver.shape.env } else if receiver is ZObject { receiver.klass.env } else { null }
+        return if home != null { findExtensionFrom(name, receiver, home) } else { null }
+    }
+
+    // Other names don't hide extension functions: a local variable named text doesn't stop x.text()
+    fn findExtensionFrom(name: String, receiver: Any?, scope: Env): Fn? {
         var current: Env? = scope
         while current != null {
             let e = current ?? scope
             let here = e.values[name]
-            if here != null {
-                return here
-            }
-            current = e.parent
-        }
-        return null
-    }
-
-    fn findExtension(name: String, receiver: Any?, scope: Env): Fn? {
-        let first = lookupDeclared(scope, name)
-        var group: ExtGroup? = if first != null { groupOf(first.value) } else { null }
-        while group != null {
-            let g = group ?? ExtGroup(name, scope)
-            for f in g.functions {
-                let r = f.decl.receiver
-                if r != null && matchesType(r, receiver, f.env) {
-                    let d = f.decl
-                    return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(receiver, f.env, null)))
+            let group = if here != null { groupOf(here.value) } else { null }
+            if group != null {
+                for f in group.functions {
+                    let r = f.decl.receiver
+                    if r != null && matchesType(r, receiver, f.env) {
+                        let d = f.decl
+                        return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(receiver, f.env, null)))
+                    }
                 }
             }
-            let p = g.scope.parent
-            let outer = if p != null { lookupDeclared(p, name) } else { null }
-            group = if outer != null { groupOf(outer.value) } else { null }
+            current = e.parent
         }
         return null
     }
@@ -2289,6 +2291,7 @@ class Interpreter(let loader: ModuleLoader) {
         method("repeat", ["Int"], 1, 1)
         method("toFloat", ["Int"], 0, 0)
         method("toChar", ["Int"], 0, 0)
+        method("toCharString", ["Int"], 0, 0)
         method("toInt", ["Float"], 0, 0)
         method("toString", ["Int", "Float", "Bool", "Char"], 0, 0)
 
@@ -2620,6 +2623,13 @@ class Interpreter(let loader: ModuleLoader) {
                     let code: Int = r
                     match runCatching({ code.toChar() }) {
                         Ok(c) -> return c
+                        Err(message) -> err(message, p)
+                    }
+                }
+                "toCharString" -> {
+                    let code: Int = r
+                    match runCatching({ code.toChar() }) {
+                        Ok(c) -> return "{c}"
                         Err(message) -> err(message, p)
                     }
                 }

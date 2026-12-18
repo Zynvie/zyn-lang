@@ -184,6 +184,8 @@ println("pipes too" |> shout)
 
 A class's own methods win over extensions with the same name, and your extensions win over the built-in ones.
 
+Another file's extension functions are imported by name, like its other functions (`import text.{shout}`). The ones a module declares for its own types are the exception: they come with the type, like members, so `json.stringify()` works on any [std.json](stdlib.md) `Json` without importing `stringify`. Data types and enums have no bodies, so this is how they get methods.
+
 ## Generic functions
 
 Type parameters go in angle brackets after the name. Zyn works out what they are at each call:

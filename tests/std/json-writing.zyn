@@ -1,0 +1,23 @@
+import std.json.*
+
+fn main() {
+    let json = JsonObject([
+        "name": JsonString("Ada \"the first\"\n"),
+        "age": JsonInt(36),
+        "height": JsonFloat(1.7),
+        "whole": JsonFloat(2.0),
+        "langs": JsonArray([JsonString("en"), JsonString("fr")]),
+        "none": JsonNull,
+        "empty": JsonObject(mutableMapOf<String, Json>()),
+        "nothing": JsonArray([]),
+    ])
+    println(json.stringify())
+    println(json.pretty())
+    println(json.get("langs")?.pretty(4))
+    println(JsonString("bell{7.toChar()}").stringify())
+    // JSON has no not-a-number or infinities
+    println(JsonArray([JsonFloat(0.0 / 0.0), JsonFloat(1.0 / 0.0)]).stringify())
+    // What's written reads back the same
+    let again = parseJson(json.pretty()).getOrNull()
+    println(again?.stringify() == json.stringify())
+}

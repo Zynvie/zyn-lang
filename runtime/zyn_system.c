@@ -251,6 +251,8 @@ uint32_t zs_int_toChar__(int64_t n, int line) {
     return (uint32_t)n;
 }
 
+ZynString* zs_int_toCharString__(int64_t n, int line) { return zyn_str_char(zs_int_toChar__(n, line)); }
+
 #ifdef _WIN32
 
 /* ---- Windows: paths are UTF-8 in Zyn, UTF-16 for Windows ---- */

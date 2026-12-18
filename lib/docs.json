@@ -144,6 +144,7 @@
     "Char.lowercase": "The character as a small letter.",
     "Int.repeat": "Calls `action` this many times, with 0, 1, 2, ...",
     "Int.toChar": "The character with this Unicode number: `65.toChar()` is `'A'`.",
+    "Int.toCharString": "The character with this Unicode number, as a string: `128512.toCharString()` is `\"😀\"`. Unlike `toChar`, it works on the JVM for characters past 65535, which a JVM string holds as two halves.",
     "Int.toFloat": "The number as a `Float`.",
     "Float.toInt": "The number as an `Int`, without its fraction (rounds toward zero).",
     "Int.toString": "The number as text.",
@@ -158,7 +159,21 @@
     "Result.map": "Changes the value of an `Ok`; an `Err` stays as it is.",
     "Result.mapErr": "Changes the error of an `Err`; an `Ok` stays as it is.",
     "Result.andThen": "Runs the next step (which can fail too) if this is an `Ok`.",
-    "Result.unwrap": "The value of an `Ok`. For an `Err`, it stops the program."
+    "Result.unwrap": "The value of an `Ok`. For an `Err`, it stops the program.",
+    "parseJson": "Reads JSON text into a `Json` value, or says what's wrong with it and where: `Expected ':' after the name (line 3, column 9)`. Whole numbers that fit an `Int` become `JsonInt`, other numbers `JsonFloat`; objects keep their keys in order.",
+    "jsonOf": "Makes a `Json` value from a Zyn one: `null`, `Bool`, `Int`, `Float`, `String` and `Char` become JSON's own, lists become arrays and maps objects (each key's text as its name), item by item, and a `Json` stays as it is. Anything else becomes its text. `jsonOf([\"name\": \"Ada\", \"langs\": [\"en\", \"fr\"]])`",
+    "Json.get": "The value of `key`, if this is an object that has it: `json.get(\"name\")?.text()`.",
+    "Json.at": "The item at `index`, if this is an array that long.",
+    "Json.text": "The text, if this is a string.",
+    "Json.int": "The number, if this is a whole number.",
+    "Json.float": "The number, if this is a number: whole ones too.",
+    "Json.bool": "The value, if this is `true` or `false`.",
+    "Json.items": "The items, if this is an array; else an empty list.",
+    "Json.fields": "The names and values, if this is an object; else an empty map.",
+    "Json.keys": "The names, in order, if this is an object; else an empty list.",
+    "Json.isNull": "Whether this is JSON's `null`.",
+    "Json.stringify": "The value as JSON text on one line, without spaces: `{\"name\":\"Ada\",\"langs\":[\"en\",\"fr\"]}`. Not-a-number and infinities, which JSON can't hold, are written as `null`.",
+    "Json.pretty": "The value as JSON text over several lines, each level indented by `indent` more spaces than the one it's in."
   },
   "properties": [
     {
@@ -213,6 +228,7 @@
   "types": {
     "StringBuilder": "Builds a long string from pieces, quickly: adding strings together in a loop copies the whole string each time, while `append` only keeps the piece, and `toString()` joins them once. `append` takes any value and adds its text as `\"{value}\"` shows it, and returns the builder, so calls can be chained: `sb.append(\"x = \").append(x)`.",
     "CommandResult": "How a program run by `runCommand` ended: its exit code (0 usually means it went well) and what it printed to its output and its error output.",
-    "Process": "A program started by `startProcess`, running alongside this one. `write` sends text to its input (add `\"\\n\"` to end a line), `readLine` gives the next line it printed (`null` once its output has ended), `closeInput` lets it read an end, and `wait` closes its input, skips what's left of its output, waits for it to end and gives its exit code."
+    "Process": "A program started by `startProcess`, running alongside this one. `write` sends text to its input (add `\"\\n\"` to end a line), `readLine` gives the next line it printed (`null` once its output has ended), `closeInput` lets it read an end, and `wait` closes its input, skips what's left of its output, waits for it to end and gives its exit code.",
+    "Json": "A JSON value: `null`, a `Bool`, a whole or other number, a string, an array or an object. Read its parts with `get`, `at`, `text`, `int`, `float`, `bool`, `items`, `fields` and `keys`, which give `null` (or nothing) where the value isn't what they read, or `match` on its variants. Its functions come with it, without an import of their own."
   }
 }

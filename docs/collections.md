@@ -16,6 +16,13 @@ println(primes.contains(7))
 println(primes.indexOf(5))
 ```
 
+A list's items have one type. Mixing types is an error, unless the list is somewhere that says what it holds:
+
+```zyn
+let things: List<Any?> = [1, "two", null]
+println(things)
+```
+
 Reading past the end stops the program with an error:
 
 ```zyn error
