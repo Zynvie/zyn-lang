@@ -1,0 +1,100 @@
+// Random numbers: a generator that can be seeded, and shortcuts that use a shared one. The numbers come
+// from SplitMix64, so a seed gives the same numbers in every backend.
+
+// A generator of random numbers. The same seed always gives the same numbers; without one, it starts from
+// the system's random source. Not for secrets like passwords or tokens.
+class Random(let seed: Int = __randomSeed()) {
+    protected var count = 0
+}
+
+private let MAX_INT = 9_223_372_036_854_775_807
+
+// The generator the functions use when none is given
+private let SHARED = Random()
+
+// A random Int, any of them, negative ones too
+fn Random.nextBits(): Int {
+    let bits = __splitMix(seed, count)
+    count = count + 1
+    return bits
+}
+
+// A random Int from 0 up to (not including) until
+fn Random.nextInt(until: Int): Int {
+    if until <= 0 {
+        panic("The number to stay under must be above 0, but got {until}")
+    }
+    return below(this, until - 1)
+}
+
+// A random Float from 0.0 up to (not including) 1.0
+fn Random.nextFloat(): Float = (positive(nextBits()) / 1024).toFloat() / 9_007_199_254_740_992.0
+
+// true or false, each half the time
+fn Random.nextBool(): Bool = nextBits() < 0
+
+// A random Int from 0 up to (not including) until, from the shared generator
+fn randomInt(until: Int): Int = SHARED.nextInt(until)
+
+// A random Float from 0.0 up to (not including) 1.0, from the shared generator
+fn randomFloat(): Float = SHARED.nextFloat()
+
+// true or false, each half the time, from the shared generator
+fn randomBool(): Bool = SHARED.nextBool()
+
+// A random number of the range
+fn Range.random(random: Random? = null): Int {
+    let first = __rangeFirst(this)
+    let last = __rangeLast(this)
+    let step = __rangeStep(this)
+    if (step > 0 && first > last) || (step < 0 && first < last) {
+        panic("Can't pick a number from an empty range")
+    }
+    return first + below(random ?? SHARED, (last - first) / step) * step
+}
+
+// A random item of the list
+fn List<T>.random<T>(random: Random? = null): T {
+    if isEmpty() {
+        panic("Can't pick an item from an empty list")
+    }
+    return this[(random ?? SHARED).nextInt(size)]
+}
+
+// A random item of the list, or null if it's empty
+fn List<T>.randomOrNull<T>(random: Random? = null): T? = if isEmpty() { null } else { this[(random ?? SHARED).nextInt(size)] }
+
+// The items in a random order
+fn List<T>.shuffled<T>(random: Random? = null): List<T> {
+    let copy = toMutableList()
+    copy.shuffle(random)
+    return copy
+}
+
+// Puts the items in a random order
+fn MutableList<T>.shuffle<T>(random: Random? = null) {
+    let r = random ?? SHARED
+    var i = size - 1
+    while i > 0 {
+        let j = r.nextInt(i + 1)
+        let item = this[i]
+        this[i] = this[j]
+        this[j] = item
+        i = i - 1
+    }
+}
+
+// A random Int from 0 to max, both included (any max >= 0, so even the largest Int works)
+private fn below(random: Random, max: Int): Int {
+    // Keep only numbers under the largest multiple of max + 1, so that every result is as likely
+    let span = if max == MAX_INT { 0 } else { max + 1 }
+    let limit = if span == 0 { MAX_INT } else { MAX_INT - MAX_INT % span }
+    var x = positive(random.nextBits())
+    while x >= limit && span != 0 {
+        x = positive(random.nextBits())
+    }
+    return if span == 0 { x } else { x % span }
+}
+
+// Turns any Int into one from 0 to MAX_INT, each as likely
+private fn positive(bits: Int): Int = if bits < 0 { -(bits + 1) } else { bits }

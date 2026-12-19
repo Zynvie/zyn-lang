@@ -55,6 +55,11 @@ int64_t zs_fn___epochMillis__(int line);
 int64_t zs_fn___monotonicNanos__(int line);
 void zs_fn___sleepMillis__i(int64_t millis, int line);
 int64_t zs_fn___utcOffsetSeconds__i(int64_t epochSeconds, int line);
+int64_t zs_fn___randomSeed__(int line);
+int64_t zs_fn___splitMix__ii(int64_t seed, int64_t n, int line);
+int64_t zs_fn___rangeFirst__v(ZynVal range, int line);
+int64_t zs_fn___rangeLast__v(ZynVal range, int line);
+int64_t zs_fn___rangeStep__v(ZynVal range, int line);
 
 int64_t zs_seq_count__(ZynVal seq, int line);
 bool zs_seq_any__(ZynVal seq, int line);

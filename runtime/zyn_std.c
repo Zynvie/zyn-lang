@@ -470,6 +470,23 @@ ZynVal zs_range_step__i(ZynVal range, int64_t step, int line) {
     return zyn_v_range(n);
 }
 
+/* The parts of a range, for std.random */
+int64_t zs_fn___rangeFirst__v(ZynVal range, int line) { (void)line; return ((ZynRange*)range.p)->first; }
+int64_t zs_fn___rangeLast__v(ZynVal range, int line) { (void)line; return ((ZynRange*)range.p)->last; }
+int64_t zs_fn___rangeStep__v(ZynVal range, int line) { (void)line; return ((ZynRange*)range.p)->step; }
+
+/* ---- Random numbers ---- */
+
+/* The n-th number (from 0) of the SplitMix64 sequence that starts at seed. Unsigned math, so it wraps
+   instead of overflowing, and every backend gives the same numbers. */
+int64_t zs_fn___splitMix__ii(int64_t seed, int64_t n, int line) {
+    (void)line;
+    uint64_t z = (uint64_t)seed + ((uint64_t)n + 1) * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return (int64_t)(z ^ (z >> 31));
+}
+
 /* ---- Maps ---- */
 
 bool zs_map_containsKey__v(ZynVal map, ZynVal key, int line) {

@@ -2340,6 +2340,11 @@ class Interpreter(let loader: ModuleLoader) {
         function("__monotonicNanos", 0, 0)
         function("__sleepMillis", 1, 1)
         function("__utcOffsetSeconds", 1, 1)
+        function("__randomSeed", 0, 0)
+        function("__splitMix", 2, 2)
+        function("__rangeFirst", 1, 1)
+        function("__rangeLast", 1, 1)
+        function("__rangeStep", 1, 1)
         function("panic", 1, 1)
         function("assert", 1, 2)
         function("assertEq", 2, 2)
@@ -2413,6 +2418,13 @@ class Interpreter(let loader: ModuleLoader) {
             err("'{name}' needs a function, but got {typeName(v)}", pos)
         }
         return v
+    }
+
+    fn rangeArg(v: Any?, name: String, pos: Pos): ZRange {
+        if v is ZRange {
+            return v
+        }
+        err("'{name}' needs a Range, but got {typeName(v)}", pos)
     }
 
     fn intArg(v: Any?, name: String, pos: Pos): Int {
@@ -3238,6 +3250,11 @@ class Interpreter(let loader: ModuleLoader) {
                 return UNIT
             }
             "__utcOffsetSeconds" -> return __utcOffsetSeconds(intArg(a[0], "utcOffset", p))
+            "__randomSeed" -> return __randomSeed()
+            "__splitMix" -> return __splitMix(intArg(a[0], "random", p), intArg(a[1], "random", p))
+            "__rangeFirst" -> return rangeArg(a[0], "random", p).first
+            "__rangeLast" -> return rangeArg(a[0], "random", p).last
+            "__rangeStep" -> return rangeArg(a[0], "random", p).step
             "__catch" -> {
                 let action = fnArg(a[0], "runCatching", p)
                 let savedEnv = here

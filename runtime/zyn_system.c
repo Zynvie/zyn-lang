@@ -3,6 +3,7 @@
  * Mirrors the "system" part of Std.java: same results, same messages. POSIX and Windows.
  */
 #define _POSIX_C_SOURCE 200809L
+#define _CRT_RAND_S
 #define _DEFAULT_SOURCE
 #include "zyn.h"
 
@@ -1189,3 +1190,26 @@ int64_t zs_fn___utcOffsetSeconds__i(int64_t epochSeconds, int line) {
     return (int64_t)local.tm_gmtoff;
 }
 #endif
+
+/* ---- Random seeds ---- */
+
+/* A seed for std.random from the system's random source; if that fails, from the clock and process id */
+int64_t zs_fn___randomSeed__(int line) {
+    uint64_t seed = 0;
+#ifdef _WIN32
+    unsigned int high, low;
+    if (rand_s(&high) == 0 && rand_s(&low) == 0) return (int64_t)(((uint64_t)high << 32) | low);
+    seed = (uint64_t)GetCurrentProcessId();
+#else
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (f != NULL) {
+        size_t got = fread(&seed, sizeof seed, 1, f);
+        fclose(f);
+        if (got == 1) return (int64_t)seed;
+    }
+    seed = (uint64_t)getpid();
+#endif
+    seed = seed * 0x100000001B3ULL ^ (uint64_t)zs_fn___monotonicNanos__(line);
+    seed = seed * 0x100000001B3ULL ^ (uint64_t)zs_fn___epochMillis__(line);
+    return zs_fn___splitMix__ii((int64_t)seed, 0, line);
+}

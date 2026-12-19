@@ -1,0 +1,43 @@
+import std.random.*
+
+fn main() {
+    // Every number comes up about as often
+    let counts = mutableListOf(0, 0, 0, 0, 0, 0)
+    for _ in 1..60000 {
+        let k = randomInt(6)
+        counts[k] = counts[k] + 1
+    }
+    println(counts.all { c -> c > 9400 && c < 10600 })
+
+    var trues = 0
+    var below = 0
+    for _ in 1..20000 {
+        if randomBool() { trues = trues + 1 }
+        let f = randomFloat()
+        assert(f >= 0.0 && f < 1.0)
+        if f < 0.25 { below = below + 1 }
+    }
+    println(trues > 9500 && trues < 10500)
+    println(below > 4600 && below < 5400)
+
+    // Picks stay inside the range, even the biggest ones
+    let r = Random()
+    for _ in 1..1000 {
+        let n = (-5..5).random(r)
+        assert(n >= -5 && n <= 5)
+        assert((0..9_223_372_036_854_775_807).random(r) >= 0)
+        assert(r.nextInt(1) == 0)
+    }
+    for range in [(0..10).step(3), (1..10).reversed().step(4), 0..<3, 7..7] {
+        let items = range.toList()
+        println("{items} {(1..200).all { _ -> items.contains(range.random()) }}")
+    }
+
+    // A shuffle keeps every item
+    let deck = (1..52).toList()
+    println(deck.shuffled().sorted() == deck)
+    println(deck.shuffled() != deck)
+
+    // Without a seed, each generator starts somewhere else
+    println(Random().seed != Random().seed)
+}

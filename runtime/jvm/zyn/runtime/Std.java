@@ -1003,6 +1003,20 @@ public final class Std {
         return java.time.ZoneId.systemDefault().getRules().getOffset(java.time.Instant.ofEpochSecond(epochSeconds)).getTotalSeconds();
     }
 
+    public static long fn___randomSeed() { return new java.security.SecureRandom().nextLong(); }
+
+    // The n-th number (from 0) of the SplitMix64 sequence that starts at seed; the same in every backend
+    public static long fn___splitMix(long seed, long n) {
+        long z = seed + (n + 1) * 0x9E3779B97F4A7C15L;
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        return z ^ (z >>> 31);
+    }
+
+    public static long fn___rangeFirst(Object range) { return ((Range) range).first; }
+    public static long fn___rangeLast(Object range) { return ((Range) range).last; }
+    public static long fn___rangeStep(Object range) { return ((Range) range).step; }
+
     public static Object fn___catch(Object action) {
         try {
             fn(action).call0();
