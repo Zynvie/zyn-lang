@@ -7,8 +7,9 @@ case "$here" in
     /*) export ZYN_RELEASES="file://$here/releases" ;;
     *) export ZYN_RELEASES="file:///$here/releases" ;;
 esac
-tidy() { tr -d '\r' | sed -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e "s|$repo|REPO|g" -e "s|$REPO|REPO|g" -e "s|file:///DIR|file://DIR|g" \
-    -e "s|$system|SYSTEM|g" -e "s|$current|CURRENT|g" -e 's|zyn\.exe|zyn|g' -e 's|[0-9a-f]\{64\}|SHA|g'; }
+# (Hashes first: a version's dots match any character, so it could be found inside one)
+tidy() { tr -d '\r' | sed -e 's|[0-9a-f]\{64\}|SHA|g' -e "s|$here|DIR|g" -e "s|$PWD|DIR|g" -e "s|$repo|REPO|g" -e "s|$REPO|REPO|g" -e "s|file:///DIR|file://DIR|g" \
+    -e "s|$system|SYSTEM|g" -e "s|$current|CURRENT|g" -e 's|zyn\.exe|zyn|g'; }
 
 case "$(uname -s)" in
     Linux) os=linux ;;
