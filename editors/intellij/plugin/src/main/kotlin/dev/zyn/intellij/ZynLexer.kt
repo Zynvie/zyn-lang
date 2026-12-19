@@ -39,6 +39,9 @@ object ZynTokens {
         "data", "class", "interface", "open", "override", "private", "protected", "import", "jimport", "test", "try", "true", "false", "null", "is",
         "this", "super",
     )
+
+    /** Soft keywords: bit operators between two operands (`flags and MASK`), names anywhere else. */
+    val BIT_WORDS = setOf("and", "or", "xor", "shl", "shr", "ushr")
 }
 
 /**
@@ -131,6 +134,12 @@ class ZynLexer : LexerBase() {
                     if (at(i) == '\'') i++
                     emit(ZynTokens.CHAR, start, minOf(i, to))
                 }
+                c == '0' && at(i + 1).lowercaseChar() in "xbo" -> {
+                    // 0xFF, 0b1010, 0o17
+                    i += 2
+                    while (i < to && (buffer[i].isLetterOrDigit() || buffer[i] == '_')) i++
+                    emit(ZynTokens.NUMBER, start, i)
+                }
                 c.isDigit() -> {
                     while (i < to && (buffer[i].isDigit() || buffer[i] == '_')) i++
                     if (at(i) == '.' && at(i + 1).isDigit()) {
@@ -145,6 +154,7 @@ class ZynLexer : LexerBase() {
                     val type = when {
                         word in ZynTokens.KEYWORDS -> ZynTokens.KEYWORD
                         word == "init" && nextNonSpace(i, to) == '{' -> ZynTokens.KEYWORD
+                        word in ZynTokens.BIT_WORDS && afterOperand(start) -> ZynTokens.KEYWORD
                         word[0].isUpperCase() -> ZynTokens.TYPE_NAME
                         else -> ZynTokens.IDENTIFIER
                     }
@@ -186,6 +196,16 @@ class ZynLexer : LexerBase() {
                 else -> { emit(TokenType.BAD_CHARACTER, i, i + 1); i++ }
             }
         }
+    }
+
+    /** Whether the last token ends an operand on the same line, so a bit word after it is an operator. */
+    private fun afterOperand(start: Int): Boolean {
+        var last = types.lastIndex
+        if (last >= 0 && types[last] == TokenType.WHITE_SPACE) last--
+        if (last < 0) return false
+        for (k in ends[last] until start) if (buffer[k] == '\n') return false
+        return types[last] in setOf(ZynTokens.IDENTIFIER, ZynTokens.TYPE_NAME, ZynTokens.NUMBER, ZynTokens.STRING, ZynTokens.CHAR, ZynTokens.RPAREN, ZynTokens.RBRACKET) ||
+            (types[last] == ZynTokens.KEYWORD && buffer.subSequence(starts[last], ends[last]).toString() in setOf("true", "false", "null", "this"))
     }
 
     private fun nextNonSpace(from: Int, to: Int): Char {

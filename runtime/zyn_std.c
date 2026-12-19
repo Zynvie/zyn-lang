@@ -36,6 +36,7 @@ static ZynList* copy(ZynList* l) {
 }
 
 _Noreturn static void fail(const char* message, int line) { zyn_error("Runtime error", message, line); }
+static void check_radix(int64_t radix, int line);
 
 static void require_not_empty(ZynList* l, const char* name, int line) {
     if (l->len == 0) {
@@ -725,6 +726,32 @@ ZynVal zs_string_toIntOrNull__(ZynString* s, int line) {
     return zyn_v_int(value);
 }
 
+/* Like Java's Long.parseLong(s, radix): an optional sign, then digits of the base, letters in either case */
+ZynVal zs_string_toIntOrNull__i(ZynString* s, int64_t radix, int line) {
+    check_radix(radix, line);
+    ZynString* t = zs_string_trim__(s, line);
+    int64_t i = 0;
+    bool negative = false;
+    if (t->len == 0) return ZYN_NULLV;
+    if (t->data[0] == '-' || t->data[0] == '+') {
+        negative = t->data[0] == '-';
+        i = 1;
+    }
+    if (i == t->len) return ZYN_NULLV;
+    int64_t value = 0;
+    for (; i < t->len; i++) {
+        char c = t->data[i];
+        int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : c >= 'A' && c <= 'Z' ? c - 'A' + 10 : 99;
+        if (d >= radix) return ZYN_NULLV;
+        if (__builtin_mul_overflow(value, radix, &value) || __builtin_sub_overflow(value, d, &value)) return ZYN_NULLV;
+    }
+    if (!negative) {
+        if (value == INT64_MIN) return ZYN_NULLV;
+        value = -value;
+    }
+    return zyn_v_int(value);
+}
+
 ZynVal zs_string_toFloatOrNull__(ZynString* s, int line) {
     ZynString* t = zs_string_trim__(s, line);
     if (t->len == 0) return ZYN_NULLV;
@@ -764,6 +791,36 @@ uint32_t zs_char_lowercase__(uint32_t c, int line) { (void)line; return lower(c)
 ZynString* zs_char_toString__(uint32_t c, int line) { (void)line; return zyn_str_char(c); }
 double zs_int_toFloat__(int64_t n, int line) { (void)line; return (double)n; }
 ZynString* zs_int_toString__(int64_t n, int line) { (void)line; return zyn_str_int(n); }
+
+static void check_radix(int64_t radix, int line) {
+    if (radix < 2 || radix > 36) {
+        char msg[80];
+        snprintf(msg, sizeof msg, "The radix must be from 2 to 36, but got %lld", (long long)radix);
+        fail(msg, line);
+    }
+}
+
+/* Digits for base 2 to 36, with a - for negative numbers: 255.toString(16) is "ff", -255 gives "-ff" */
+ZynString* zs_int_toString__i(int64_t n, int64_t radix, int line) {
+    check_radix(radix, line);
+    char buf[72];
+    int at = (int)sizeof buf;
+    uint64_t m = n < 0 ? (uint64_t)0 - (uint64_t)n : (uint64_t)n;
+    do {
+        buf[--at] = "0123456789abcdefghijklmnopqrstuvwxyz"[m % (uint64_t)radix];
+        m /= (uint64_t)radix;
+    } while (m > 0);
+    if (n < 0) buf[--at] = '-';
+    return zyn_string(buf + at, (int64_t)sizeof buf - at);
+}
+
+int64_t zs_int_inv__(int64_t n, int line) { (void)line; return ~n; }
+int64_t zs_int_countOneBits__(int64_t n, int line) { (void)line; return __builtin_popcountll((uint64_t)n); }
+int64_t zs_int_countLeadingZeroBits__(int64_t n, int line) { (void)line; return n == 0 ? 64 : __builtin_clzll((uint64_t)n); }
+int64_t zs_int_countTrailingZeroBits__(int64_t n, int line) { (void)line; return n == 0 ? 64 : __builtin_ctzll((uint64_t)n); }
+int64_t zs_int_wrappingAdd__i(int64_t a, int64_t b, int line) { (void)line; return (int64_t)((uint64_t)a + (uint64_t)b); }
+int64_t zs_int_wrappingSub__i(int64_t a, int64_t b, int line) { (void)line; return (int64_t)((uint64_t)a - (uint64_t)b); }
+int64_t zs_int_wrappingMul__i(int64_t a, int64_t b, int line) { (void)line; return (int64_t)((uint64_t)a * (uint64_t)b); }
 
 int64_t zs_float_toInt__(double x, int line) {
     (void)line;

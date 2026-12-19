@@ -55,6 +55,12 @@ class ZynPluginTest : BasePlatformTestCase() {
         assertEquals("IDENTIFIER", tokens("let init = 1")[1].second)
     }
 
+    fun testBitWordsAreKeywordsOnlyBetweenOperands() {
+        val t = tokens("let and = x and 0xFF shl 2")
+        assertEquals("IDENTIFIER", t[1].second)
+        assertEquals(listOf("and" to "KEYWORD", "0xFF" to "NUMBER", "shl" to "KEYWORD"), t.drop(4).filter { it.second != "OPERATOR" }.take(3))
+    }
+
     fun testCommentToggling() {
         myFixture.configureByText("app.zyn", "let x = 1<caret>\n")
         myFixture.performEditorAction(IdeActions.ACTION_COMMENT_LINE)

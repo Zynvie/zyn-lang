@@ -1947,7 +1947,31 @@ class Interpreter(let loader: ModuleLoader) {
             LT_EQ -> compareValues(left, right, op.pos, op.text) <= 0
             GT -> compareValues(left, right, op.pos, op.text) > 0
             GT_EQ -> compareValues(left, right, op.pos, op.text) >= 0
+            BIT_AND -> intOperand(left, op) and intOperand(right, op)
+            BIT_OR -> intOperand(left, op) or intOperand(right, op)
+            BIT_XOR -> intOperand(left, op) xor intOperand(right, op)
+            SHL -> shift(t, intOperand(left, op), intOperand(right, op), op.pos)
+            SHR -> shift(t, intOperand(left, op), intOperand(right, op), op.pos)
+            USHR -> shift(t, intOperand(left, op), intOperand(right, op), op.pos)
             _ -> err("Unknown operator {op.text}", pos)
+        }
+    }
+
+    fn intOperand(value: Any?, op: Token): Int {
+        if value is Int {
+            return value
+        }
+        err("'{op.text}' works on Int values, but got {typeName(value)}", op.pos)
+    }
+
+    fn shift(op: TokenType, a: Int, n: Int, pos: Pos): Int {
+        if n < 0 {
+            err("Can't shift by a negative number of bits ({n})", pos)
+        }
+        return match op {
+            SHL -> a shl n
+            SHR -> a shr n
+            _ -> a ushr n
         }
     }
 
@@ -2294,6 +2318,14 @@ class Interpreter(let loader: ModuleLoader) {
         method("toCharString", ["Int"], 0, 0)
         method("toInt", ["Float"], 0, 0)
         method("toString", ["Int", "Float", "Bool", "Char"], 0, 0)
+        method("toString", ["Int"], 0, 1)
+        method("toIntOrNull", ["String"], 0, 1)
+        for name in ["inv", "countOneBits", "countLeadingZeroBits", "countTrailingZeroBits"] {
+            method(name, ["Int"], 0, 0)
+        }
+        for name in ["wrappingAdd", "wrappingSub", "wrappingMul"] {
+            method(name, ["Int"], 1, 1)
+        }
 
         function("args", 0, 0)
         function("sqrt", 1, 1)
@@ -2649,6 +2681,24 @@ class Interpreter(let loader: ModuleLoader) {
                         Err(message) -> err(message, p)
                     }
                 }
+                "toString" -> {
+                    if a.isEmpty() {
+                        return stringify(r)
+                    }
+                    let n: Int = r
+                    let radix = intArg(a[0], "toString", p)
+                    match runCatching({ n.toString(radix) }) {
+                        Ok(text) -> return text
+                        Err(message) -> err(message, p)
+                    }
+                }
+                "inv" -> return r.inv()
+                "countOneBits" -> return r.countOneBits()
+                "countLeadingZeroBits" -> return r.countLeadingZeroBits()
+                "countTrailingZeroBits" -> return r.countTrailingZeroBits()
+                "wrappingAdd" -> return r.wrappingAdd(intArg(a[0], name, p))
+                "wrappingSub" -> return r.wrappingSub(intArg(a[0], name, p))
+                "wrappingMul" -> return r.wrappingMul(intArg(a[0], name, p))
                 _ -> return stringify(r)
             }
         }
@@ -3140,7 +3190,13 @@ class Interpreter(let loader: ModuleLoader) {
             }
             s.substring(start, end)
         }
-        "toIntOrNull" -> s.trim().toIntOrNull()
+        "toIntOrNull" -> if a.isEmpty() { s.trim().toIntOrNull() } else {
+            let radix = intArg(a[0], "toIntOrNull", p)
+            match runCatching({ s.toIntOrNull(radix) }) {
+                Ok(n) -> n
+                Err(message) -> err(message, p)
+            }
+        }
         "toFloatOrNull" -> s.trim().toFloatOrNull()
         "toList" -> anyList(s.toList())
         "toMutableList" -> anyList(s.toList())

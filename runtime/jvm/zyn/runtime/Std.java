@@ -550,6 +550,19 @@ public final class Std {
         }
     }
 
+    public static Object string_toIntOrNull(String s, long radix) {
+        checkRadix(radix);
+        try {
+            return Long.parseLong(s.trim(), (int) radix);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static void checkRadix(long radix) {
+        if (radix < 2 || radix > 36) throw new ZynException("The radix must be from 2 to 36, but got " + radix);
+    }
+
     public static Object string_toFloatOrNull(String s) {
         try {
             String t = s.trim();
@@ -572,6 +585,14 @@ public final class Std {
 
     public static double int_toFloat(long n) { return n; }
     public static String int_toString(long n) { return Long.toString(n); }
+    public static String int_toString(long n, long radix) { checkRadix(radix); return Long.toString(n, (int) radix); }
+    public static long int_inv(long n) { return ~n; }
+    public static long int_countOneBits(long n) { return Long.bitCount(n); }
+    public static long int_countLeadingZeroBits(long n) { return Long.numberOfLeadingZeros(n); }
+    public static long int_countTrailingZeroBits(long n) { return Long.numberOfTrailingZeros(n); }
+    public static long int_wrappingAdd(long a, long b) { return a + b; }
+    public static long int_wrappingSub(long a, long b) { return a - b; }
+    public static long int_wrappingMul(long a, long b) { return a * b; }
     public static long float_toInt(double x) { return (long) x; }
     public static String float_toString(double x) { return Double.toString(x); }
     public static String bool_toString(boolean b) { return Boolean.toString(b); }

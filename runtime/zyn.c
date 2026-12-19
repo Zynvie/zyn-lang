@@ -78,6 +78,12 @@ _Noreturn void zyn_overflow(int line) {
     zyn_error("Runtime error", "Int overflow: the result is too large", line);
 }
 
+_Noreturn void zyn_bad_shift(int64_t n, int line) {
+    char message[80];
+    snprintf(message, sizeof message, "Can't shift by a negative number of bits (%lld)", (long long)n);
+    zyn_error("Runtime error", message, line);
+}
+
 _Noreturn void zyn_stack_overflow(int line) {
     zyn_error("Runtime error", "Stack overflow. Is there a recursion without an end?", line);
 }

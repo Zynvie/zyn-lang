@@ -5,7 +5,7 @@
 
 import std.math.{maxOf, minOf}
 import syntax.lexer.{Lexer}
-import syntax.parser.{Parser}
+import syntax.parser.{Parser, bitOperator}
 import syntax.token.{Token, TokenType, keywords}
 
 let INDENT = "    "
@@ -84,7 +84,9 @@ fn format(source: String, file: String): String {
                 // (the lexer put no NEWLINE between them). Not after a comma, nor after a lambda's `{ x ->`.
                 let joined = tokens[prevIndex + 1].type != NEWLINE
                 let lambdaArrow = p.type == ARROW && inner != null && inner.type == LBRACE && inner.line == p.pos.line
-                let continues = joined && !closing && p.type != COMMA && !lambdaArrow && (isBinary(p.type) || startsContinuation(t))
+                // `a xor` at the end of a line: the lexer took `xor` for a name, so it put a NEWLINE after it
+                let bitWord = isBitWordOperator(tokens, code, i - 1)
+                let continues = !closing && ((joined && p.type != COMMA && !lambdaArrow && (isBinary(p.type) || startsContinuation(t))) || bitWord)
                 if continues {
                     indent += 1
                 }
@@ -333,6 +335,15 @@ fn isBinary(type: TokenType): Bool = match type {
 }
 
 let keywordTypes = keywords.values
+
+// Whether the token at code[k] is a bit operator like `xor`: a soft keyword right after the end of an operand.
+// (`a xor and`: the second `and` is a name, since `xor` doesn't end an operand)
+fn isBitWordOperator(tokens: List<Token>, code: List<Int>, k: Int): Bool {
+    if k < 1 || bitOperator(tokens[code[k]]) == null {
+        return false
+    }
+    return !startsOperand(tokens[code[k - 1]]) && !isBitWordOperator(tokens, code, k - 1)
+}
 
 // Things after which `-` or `!` or `[` start something new (a unary minus, a list), not an operation
 fn startsOperand(prev: Token): Bool {

@@ -39,6 +39,7 @@ _Noreturn void zyn_error(const char* kind, const char* message, int line);
 _Noreturn void zyn_test_error(const char* message, int line);
 _Noreturn void zyn_overflow(int line);
 _Noreturn void zyn_stack_overflow(int line);
+_Noreturn void zyn_bad_shift(int64_t n, int line);
 
 /* ---- Memory (zyn_gc.c) ---- */
 
@@ -85,6 +86,21 @@ static inline int64_t zyn_rem(int64_t a, int64_t b, int line) {
 static inline int64_t zyn_neg(int64_t a, int line) {
     if (a == INT64_MIN) zyn_overflow(line);
     return -a;
+}
+
+/* Shifts: by 64 or more gives 0 (-1 for shr of a negative number), the same on every backend */
+static inline int64_t zyn_shl(int64_t a, int64_t n, int line) {
+    if (n < 0) zyn_bad_shift(n, line);
+    return n >= 64 ? 0 : (int64_t)((uint64_t)a << n);
+}
+static inline int64_t zyn_shr(int64_t a, int64_t n, int line) {
+    if (n < 0) zyn_bad_shift(n, line);
+    if (n >= 64) return a < 0 ? -1 : 0;
+    return a < 0 ? (int64_t)~(~(uint64_t)a >> n) : (int64_t)((uint64_t)a >> n);
+}
+static inline int64_t zyn_ushr(int64_t a, int64_t n, int line) {
+    if (n < 0) zyn_bad_shift(n, line);
+    return n >= 64 ? 0 : (int64_t)((uint64_t)a >> n);
 }
 
 /** Counts nested calls, so endless recursion gives a Zyn error instead of a crash. */

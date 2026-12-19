@@ -20,7 +20,7 @@ Zyn has two number types:
 | `Int` | A 64-bit whole number | `0`, `42`, `-7`, `1_000_000` |
 | `Float` | A 64-bit floating point number | `3.14`, `-0.5`, `2.0` |
 
-Underscores in numbers are only for reading: `1_000_000` is a million.
+Underscores in numbers are only for reading: `1_000_000` is a million. Whole numbers can also be written in hexadecimal (`0xFF`), binary (`0b1010`) or octal (`0o17`).
 
 ### Arithmetic
 
@@ -51,6 +51,46 @@ An `Int` that grows too big for 64 bits stops the program with an error instead 
 ```zyn error
 let big = 9223372036854775807
 println(big + 1)
+```
+
+For hashes and checksums, where wrapping around is what's wanted, use `wrappingAdd`, `wrappingSub` and `wrappingMul`:
+
+```zyn
+let big = 9223372036854775807
+println(big.wrappingAdd(1))
+println(0x100000001B3.wrappingMul(0xCBF29CE484222325))
+```
+
+### Bits
+
+As in Kotlin, the bit operators are words: `and`, `or`, `xor`, `shl` (shift left), `shr` (shift right, keeping the sign) and `ushr` (shift right, filling with zeros), with `inv()` turning every bit over. They work on `Int`s:
+
+```zyn
+let flags = 0b0110
+println(flags and 0b0100)
+println(flags or 0b0001)
+println(flags xor 0b1111)
+println(1 shl 10)
+println(-16 shr 2)
+println(-1 ushr 60)
+println(0.inv())
+println(flags and 1 == 0)
+```
+
+They bind more tightly than comparisons and less tightly than `+`, so `flags and 1 == 0` checks the lowest bit and `1 + 2 shl 1` is `6`. All six bind the same, from the left. They're only operators between two values, so `and` and the others still work as names.
+
+Shifting by 64 or more gives 0 (-1 for `shr` of a negative number), and shifting by a negative number is an error.
+
+To see or read the bits, numbers convert to and from other bases, and count their bits:
+
+```zyn
+println(255.toString(16))
+println(10.toString(2))
+println("ff".toInt(16))
+println("777".toIntOrNull(8))
+println(0b1011.countOneBits())
+println(8.countTrailingZeroBits())
+println(1.countLeadingZeroBits())
 ```
 
 ### Converting

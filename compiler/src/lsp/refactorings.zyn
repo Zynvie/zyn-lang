@@ -4,7 +4,7 @@
 
 import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.ast.{Stmt, Expr, Block, Param, NamedArg, CallNode, LetDecl, FnNode, ClassNode, TemplatePart, pos, id, stmtId, stmtStart, tokenEnd}
-import check.checker.{Checker}
+import check.checker.{Checker, isBitOperator}
 import check.types.{Type, show, norm, isError, tUnit, tNothing}
 import lsp.analysis.{Analysis}
 import lsp.imports.{TextChange, importLines, renderAnyImport, isMultiline}
@@ -88,8 +88,8 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
                     context[obj.id()] = POSTFIX
                 }
                 RangeExpr(start, end, _, _, _) -> {
-                    context[start.id()] = 8
-                    context[end.id()] = 8
+                    context[start.id()] = 9
+                    context[end.id()] = 9
                 }
                 IsExpr(value, _, _, _) -> {
                     context[value.id()] = 6
@@ -916,21 +916,21 @@ fn worthAName(e: Expr): Bool = match e {
 }
 
 // Where postfix operators are: `.`, `[`, a call's `(`, and after a unary `-` or `!`
-let POSTFIX = 11
+let POSTFIX = 12
 
-// How tightly [e] binds: `||` 1, `&&` 2, `==` 3, `<` 4, `is` 5, `??` 6, `..` 7, `+` 8, `*` 9, unary 10, and
+// How tightly [e] binds: `||` 1, `&&` 2, `==` 3, `<` 4, `is` 5, `??` 6, `and` `shl` ... 7, `..` 8, `+` 9, `*` 10, unary 11, and
 // names, literals, calls and the like more than anything. `if`, `match`, lambdas and `try` 0: they always
 // need parentheses inside something else
 fn binding(e: Expr): Int = match e {
     Binary(_, op, _, _, _) -> {
         let t = op.type
         if t == OR_OR { 1 } else if t == AND_AND { 2 } else if t == EQ_EQ || t == BANG_EQ { 3 }
-        else if t == QUESTION_QUESTION { 6 } else if t == PLUS || t == MINUS { 8 }
-        else if t == STAR || t == SLASH || t == PERCENT { 9 } else { 4 }
+        else if t == QUESTION_QUESTION { 6 } else if isBitOperator(t) { 7 } else if t == PLUS || t == MINUS { 9 }
+        else if t == STAR || t == SLASH || t == PERCENT { 10 } else { 4 }
     }
     IsExpr(_, _, _, _) -> 5
-    RangeExpr(_, _, _, _, _) -> 7
-    Unary(_, _, _, _) -> 10
+    RangeExpr(_, _, _, _, _) -> 8
+    Unary(_, _, _, _) -> 11
     IfExpr(_, _, _, _, _) -> 0
     MatchExpr(_, _, _, _) -> 0
     Lambda(_, _, _, _) -> 0

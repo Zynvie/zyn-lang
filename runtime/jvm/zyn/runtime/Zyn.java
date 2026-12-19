@@ -90,6 +90,14 @@ public final class Zyn {
     public static long neg(long a) {
         try { return Math.negateExact(a); } catch (ArithmeticException e) { throw overflow(); }
     }
+    // Shifts: by 64 or more gives 0 (-1 for shr of a negative number), the same on every backend
+    public static long shl(long a, long n) { return n >= 64 ? 0 : a << shift(n); }
+    public static long shr(long a, long n) { return n >= 64 ? (a < 0 ? -1 : 0) : a >> shift(n); }
+    public static long ushr(long a, long n) { return n >= 64 ? 0 : a >>> shift(n); }
+    private static int shift(long n) {
+        if (n < 0) throw new ZynException("Can't shift by a negative number of bits (" + n + ")");
+        return (int) n;
+    }
     private static ZynException overflow() { return new ZynException("Int overflow: the result is too large"); }
 
     // ---- Comparing ----------------------------------------------------------

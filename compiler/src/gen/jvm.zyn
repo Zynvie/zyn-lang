@@ -26,7 +26,7 @@ import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{TypeRef, Param, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, NamedArg, pos, id}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, SigParam, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
-import check.checker.{Checker, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, ResolvedAnnotation, AnnotationValue, AnnValue}
+import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, ResolvedAnnotation, AnnotationValue, AnnValue}
 import check.java.{JavaClass, JMethod, JConstructor, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.modules.{isStdFile}
@@ -2061,6 +2061,19 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 }
             })
             return arithmetic(op, codes[0], codes[1], resultType)
+        }
+        if isBitOperator(op) {
+            let codes = inOrder(2, { i -> coerce(expr(if i == 0 { left } else { right }), TLong) })
+            let l = codes[0].text
+            let r = codes[1].text
+            return match op {
+                BIT_AND -> plainCode("(({l}) & ({r}))", TLong)
+                BIT_OR -> plainCode("(({l}) | ({r}))", TLong)
+                BIT_XOR -> plainCode("(({l}) ^ ({r}))", TLong)
+                SHL -> callCode("zyn.runtime.Zyn.shl({l}, {r})", TLong)
+                SHR -> callCode("zyn.runtime.Zyn.shr({l}, {r})", TLong)
+                _ -> callCode("zyn.runtime.Zyn.ushr({l}, {r})", TLong)
+            }
         }
         // Comparisons and equality
         let lt = valueJT(typeOf(left), at)

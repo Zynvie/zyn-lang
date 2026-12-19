@@ -14,7 +14,7 @@ import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{TypeRef, Param, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, NamedArg, pos, id}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, SigParam, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
-import check.checker.{Checker}
+import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import gen.freevars.{usedNames, usedNamesIn, capturedInside}
 import report.{formatError}
@@ -1837,7 +1837,19 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         if op == PLUS || op == MINUS || op == STAR || op == SLASH || op == PERCENT {
             return ordered(left, right, { l, r -> arithmetic(op, l, lt, r, rt, typeOf(e), at) })
         }
+        if isBitOperator(op) {
+            return ordered(left, right, { l, r -> bits(op, adapt(l, cType(lt, at), "int64_t"), adapt(r, cType(rt, at), "int64_t"), at) })
+        }
         return ordered(left, right, { l, r -> comparison(op, l, lt, r, rt, at) })
+    }
+
+    fn bits(op: TokenType, l: String, r: String, at: Pos): String = match op {
+        BIT_AND -> "(({l}) & ({r}))"
+        BIT_OR -> "(({l}) | ({r}))"
+        BIT_XOR -> "(({l}) ^ ({r}))"
+        SHL -> "zyn_shl({l}, {r}, {at.line})"
+        SHR -> "zyn_shr({l}, {r}, {at.line})"
+        _ -> "zyn_ushr({l}, {r}, {at.line})"
     }
 
     fn comparison(op: TokenType, l: String, lt: Type, r: String, rt: Type, at: Pos): String {

@@ -957,11 +957,27 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     // `a ?? b`: a, or b if a is null. Groups to the right: `a ?? b ?? c`
     fn elvis(): Expr {
-        let left = range()
+        let left = bitwise()
         if check(QUESTION_QUESTION) {
             let op = advance()
             skipNewlines()
             return Binary(left, op, elvis(), op.pos, nextId())
+        }
+        return left
+    }
+
+    // Kotlin's infix bit operators: `flags and MASK`, `x shl 3`. They're soft keywords, so `and` and the others still
+    // work as names, and all six bind the same, from the left
+    fn bitwise(): Expr {
+        var left = range()
+        while true {
+            let type = bitOperator(peek())
+            if type == null {
+                return left
+            }
+            let word = advance()
+            skipNewlines()
+            left = Binary(left, Token(type, word.text, NoValue, word.pos), range(), word.pos, nextId())
         }
         return left
     }
@@ -1604,4 +1620,17 @@ fn floatValue(t: Token): Float = match t.literal {
 fn charValue(t: Token): Char = match t.literal {
     CharValue(v) -> v
     _ -> ' '
+}
+
+// The bit operator a soft keyword like `and` stands for, when [t] is one
+fn bitOperator(t: Token): TokenType? = if t.type != IDENTIFIER { null } else {
+    match t.text {
+        "and" -> BIT_AND
+        "or" -> BIT_OR
+        "xor" -> BIT_XOR
+        "shl" -> SHL
+        "shr" -> SHR
+        "ushr" -> USHR
+        _ -> null
+    }
 }

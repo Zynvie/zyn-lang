@@ -342,6 +342,11 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
     // ---- Literals ----
 
     fn number() {
+        let radix = if chars[start] == '0' { radixOf(peek()) } else { 0 }
+        if radix != 0 {
+            radixNumber(radix)
+            return
+        }
         while peek().isDigit() || peek() == '_' {
             advance()
         }
@@ -360,6 +365,38 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
             let value = text.toIntOrNull() ?? syntaxError("Number {text} is too large for an Int", startPos)
             add(INT, IntValue(value))
         }
+    }
+
+    // `0xFF`, `0b1010` or `0o17`. Up to 64 bits, read as two's complement, so `0xFFFF_FFFF_FFFF_FFFF` is -1
+    fn radixNumber(radix: Int) {
+        let kind = if radix == 16 { "hexadecimal" } else if radix == 2 { "binary" } else { "octal" }
+        advance()
+        // The value as two 32-bit halves, so that building it never overflows
+        let half = 4_294_967_296
+        var high = 0
+        var low = 0
+        var digits = 0
+        while peek().isLetter() || peek().isDigit() || peek() == '_' {
+            let c = advance()
+            if c != '_' {
+                let d = digitValue(c)
+                if d < 0 || d >= radix {
+                    syntaxError("'{c}' isn't a {kind} digit", startPos)
+                }
+                low = low * radix + d
+                high = high * radix + low / half
+                low = low % half
+                if high >= half {
+                    syntaxError("Number {source.substring(start, current)} doesn't fit in 64 bits", startPos)
+                }
+                digits = digits + 1
+            }
+        }
+        if digits == 0 {
+            syntaxError("Expected {kind} digits after '{source.substring(start, current)}'", startPos)
+        }
+        let value = if high >= half / 2 { (high - half) * half + low } else { high * half + low }
+        add(INT, IntValue(value))
     }
 
     // Strings can contain interpolations: "Hi {name}". The lexer only finds where each `{ }` starts and ends;
@@ -653,4 +690,18 @@ fn continuesOnNextLine(type: TokenType): Bool = match type {
     COLON -> true
     ARROW -> true
     _ -> false
+}
+
+// The value of a digit in any base up to 36: 0-9, then a-z or A-Z; -1 for anything else
+fn digitValue(c: Char): Int = if c >= '0' && c <= '9' { c.code - '0'.code } else if c >= 'a' && c <= 'z' { c.code - 'a'.code + 10 } else if c >= 'A' && c <= 'Z' { c.code - 'A'.code + 10 } else { -1 }
+
+// The base that a letter after a leading 0 asks for: 0x, 0b or 0o; 0 for none
+fn radixOf(c: Char): Int = match c {
+    'x' -> 16
+    'X' -> 16
+    'b' -> 2
+    'B' -> 2
+    'o' -> 8
+    'O' -> 8
+    _ -> 0
 }

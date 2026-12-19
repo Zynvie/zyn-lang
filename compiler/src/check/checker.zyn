@@ -4048,6 +4048,16 @@ class Checker(let loader: ModuleLoader) {
         if opType == PLUS || opType == MINUS || opType == STAR || opType == SLASH || opType == PERCENT {
             return arithmeticType(opType, left, right, at)
         }
+        if isBitOperator(opType) {
+            guessFrom(left, right)
+            let a = norm(left)
+            let b = norm(right)
+            if !(a is ErrorType) && !(b is ErrorType) && (a != tInt || b != tInt) {
+                error("'{op.text}' works on Int values, but got {show(a)} and {show(b)}", op.pos)
+                return ErrorType
+            }
+            return tInt
+        }
         if opType == EQ_EQ || opType == BANG_EQ {
             let other = if rightExpr is NullLit { left } else if leftExpr is NullLit { right } else { null }
             if other != null && neverNull(other) {
@@ -5745,3 +5755,5 @@ class Coverage {
     let variants = mutableListOf<String>()
     let bools = mutableListOf<String>()
 }
+
+fn isBitOperator(t: TokenType): Bool = t == BIT_AND || t == BIT_OR || t == BIT_XOR || t == SHL || t == SHR || t == USHR
