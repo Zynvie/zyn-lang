@@ -5,6 +5,8 @@
 #define _POSIX_C_SOURCE 200809L
 #define _CRT_RAND_S
 #define _DEFAULT_SOURCE
+/* macOS hides some of what's used here (like _SC_NPROCESSORS_ONLN) in strict POSIX mode */
+#define _DARWIN_C_SOURCE
 #include "zyn.h"
 
 #include <errno.h>
