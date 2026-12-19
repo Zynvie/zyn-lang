@@ -26,6 +26,8 @@ public final class Zyn {
     // ---- Printing ----------------------------------------------------------
 
     public static void print(String text) { output.accept(text); }
+    /** Shows what was printed so far, before the program stops. */
+    public static void flush() { STDOUT.flush(); }
     public static void println(String text) { output.accept(text + "\n"); }
     public static void println() { output.accept("\n"); }
 
@@ -456,7 +458,7 @@ public final class Zyn {
     public static int run(Class<?> program, PrintStream errors) {
         try {
             program.getMethod("zyn$run").invoke(null);
-            return 0;
+            return Std.waitForTasks(0, errors);
         } catch (InvocationTargetException wrapped) {
             Throwable e = wrapped.getCause();
             if (e instanceof ZynExit exit) return exit.code;
@@ -513,7 +515,7 @@ public final class Zyn {
         }
         sb.append("\n").append(names.length - failed).append(" passed, ").append(failed).append(" failed\n");
         print(sb.toString());
-        return failed == 0 ? 0 : 1;
+        return Std.waitForTasks(failed == 0 ? 0 : 1, errors);
     }
 
     /** Runs a compiled program's tests: java zyn.runtime.Zyn --test HelloZyn hello.zyn (zyn test --jvm). */

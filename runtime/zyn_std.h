@@ -60,6 +60,17 @@ int64_t zs_fn___splitMix__ii(int64_t seed, int64_t n, int line);
 int64_t zs_fn___rangeFirst__v(ZynVal range, int line);
 int64_t zs_fn___rangeLast__v(ZynVal range, int line);
 int64_t zs_fn___rangeStep__v(ZynVal range, int line);
+ZynVal zs_fn___spawn__v(ZynVal action, int line);
+ZynVal zs_fn___join__v(ZynVal task, int line);
+bool zs_fn___taskDone__v(ZynVal task, int line);
+ZynVal zs_fn___lockNew__(int line);
+void zs_fn___lock__v(ZynVal lock, int line);
+bool zs_fn___tryLock__v(ZynVal lock, int line);
+void zs_fn___unlock__v(ZynVal lock, int line);
+ZynVal zs_fn___conditionNew__v(ZynVal lock, int line);
+bool zs_fn___conditionWait__vi(ZynVal condition, int64_t millis, int line);
+void zs_fn___conditionNotify__vb(ZynVal condition, bool all, int line);
+int64_t zs_fn___cpuCount__(int line);
 
 int64_t zs_seq_count__(ZynVal seq, int line);
 bool zs_seq_any__(ZynVal seq, int line);

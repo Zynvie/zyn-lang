@@ -18,8 +18,9 @@ typedef uint8_t ZynUnit;
 typedef struct ZynString {
     int64_t len;          /* bytes (UTF-8), not counting the closing 0 */
     int64_t chars;        /* characters, or -1 until counted */
-    int64_t seen_index;   /* the last character looked up by index, and its byte offset: walking a string */
-    int64_t seen_offset;  /* with s[i], s[i + 1], ... is then quick even when it isn't all ASCII */
+    /* The last character looked up by index and its byte offset, as index << 32 | offset: walking a string with
+       s[i], s[i + 1], ... is then quick even when it isn't all ASCII. One word, so threads can share it. */
+    uint64_t seen;
     char data[];
 } ZynString;
 
@@ -27,7 +28,8 @@ extern const char* zyn_file;
 /** The program's files (the main file first): an error's line says which one it's in. */
 extern const char* const* zyn_files;
 extern int zyn_nfiles;
-extern int64_t zyn_depth;
+/** How deep the calls on this thread are nested */
+extern _Thread_local int64_t zyn_depth;
 
 /** Line numbers of imported files are file * ZYN_FILE_LINES + line, so errors can name the file. */
 #define ZYN_FILE_LINES 1000000
@@ -55,6 +57,42 @@ void zyn_gc_root(void* p, size_t size);
 void zyn_gc_set_stack_base(void* base);
 void zyn_gc_collect(void);
 int64_t zyn_gc_collections(void);
+
+/* ---- Threads (zyn_gc.c): tasks run at the same time and share the heap ----
+ * A collection stops every thread first. Each one checks zyn_gc_stop at calls, loop iterations and allocations,
+ * and waits there while a collection runs. A thread that waits for something else (a lock, a task, sleep, input)
+ * runs that wait through zyn_blocking, so it doesn't hold up a collection.
+ */
+extern volatile int zyn_gc_stop;
+void zyn_safepoint(void);
+#define ZYN_POLL() do { if (__builtin_expect(zyn_gc_stop, 0)) zyn_safepoint(); } while (0)
+/** Runs [wait] (which mustn't touch the heap) while the collector may run. */
+void zyn_blocking(void (*wait)(void* arg), void* arg);
+/**
+ * The same as a pair, around a system call that may wait: between them, the thread mustn't allocate or read
+ * pointers out of the heap (the collector may be running). zyn_park says whether it parked, for zyn_unpark.
+ */
+bool zyn_park(void);
+void zyn_unpark(bool parked);
+/** A thread for the collector to know about, made before it starts: the object [keep] points to stays alive until it ends. */
+void* zyn_gc_thread_new(void* keep);
+/** The first thing the new thread does, with where its stack starts */
+void zyn_gc_thread_begin(void* thread, void* stack_base);
+/** The last thing it does (or what the starter does if the thread couldn't start) */
+void zyn_gc_thread_end(void* thread);
+
+/** A mutex and a condition variable: pthreads, or SRWLOCK and CONDITION_VARIABLE on Windows */
+typedef struct { _Alignas(16) unsigned char bytes[64]; } ZynMutex;
+typedef struct { _Alignas(16) unsigned char bytes[64]; } ZynCond;
+void zyn_mutex_init(ZynMutex* m);
+/** Locks [m], letting the collector run while it waits: for a mutex held while allocating */
+void zyn_mutex_lock(ZynMutex* m);
+bool zyn_mutex_try_lock(ZynMutex* m);
+void zyn_mutex_unlock(ZynMutex* m);
+void zyn_cond_init(ZynCond* c);
+/** Waits for a signal (unlocking [m] meanwhile), at most [millis] ms if that's 0 or more. False if it timed out. */
+bool zyn_cond_wait(ZynCond* c, ZynMutex* m, int64_t millis);
+void zyn_cond_signal(ZynCond* c, bool all);
 
 /* ---- Int arithmetic: overflow and division by zero are errors ---- */
 
@@ -105,6 +143,7 @@ static inline int64_t zyn_ushr(int64_t a, int64_t n, int line) {
 
 /** Counts nested calls, so endless recursion gives a Zyn error instead of a crash. */
 static inline void zyn_enter(int line) {
+    ZYN_POLL();
     if (++zyn_depth > ZYN_MAX_DEPTH) zyn_stack_overflow(line);
 }
 
@@ -263,6 +302,11 @@ ZynVal zyn_closure(ZynVal (*call)(ZynFn*, ZynVal*), const char* name, int64_t nc
 ZynVal zyn_call(ZynVal f, ZynVal* args, int line);
 /** A heap cell for a `var` that a lambda captures. */
 ZynVal* zyn_cell(ZynVal initial);
+
+/** Runs a task's action on its thread: null, or its error's message, with the whole error in [*full] (malloc'd). */
+char* zyn_run_task(ZynVal action, char** full);
+/** Waits for every task to end, when the program has: then stops it if a task failed and nothing awaited it. */
+void zyn_tasks_wait_all(void);
 
 /* Unboxing. An Int stored where a Float is wanted still works, like on the JVM. */
 static inline int64_t zyn_as_int(ZynVal v) { return v.tag == ZYN_FLOAT ? (int64_t)v.f : v.i; }

@@ -58,8 +58,8 @@ static int64_t count_arg(int64_t n, const char* name, int line) {
 static ZynString* cstr(const char* s) { return zyn_string(s, (int64_t)strlen(s)); }
 
 /** Stable merge sort, like Java's List.sort. */
-static int sort_line;
-static bool sort_descending;
+static _Thread_local int sort_line;
+static _Thread_local bool sort_descending;
 
 static int cmp(ZynVal a, ZynVal b) {
     int c = zyn_compare(a, b, sort_line);
@@ -944,8 +944,8 @@ ZynVal zs_seq_minByOrNull__v(ZynVal s, ZynVal f, int line) { return best_by(s, f
 ZynVal zs_seq_maxByOrNull__v(ZynVal s, ZynVal f, int line) { return best_by(s, f, "maxByOrNull", true, true, line); }
 
 /* Sorting by a key: sort (key, item) pairs, stored as 2-item lists, by their keys */
-static int pair_cmp_line;
-static bool pair_descending;
+static _Thread_local int pair_cmp_line;
+static _Thread_local bool pair_descending;
 
 static void merge_pairs(ZynVal* a, ZynVal* tmp, int64_t n) {
     if (n < 2) return;

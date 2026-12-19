@@ -23,6 +23,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -117,26 +118,41 @@ static void start_reading(void) {
     }
 }
 
-static _Noreturn void cant_read(int line) {
-    char m[300];
-    snprintf(m, sizeof m, "Can't read the input: %s", strerror(errno));
-    zyn_error("Runtime error", m, line);
-}
-
-/* The input is read through this buffer (not stdio's), so inputReady can tell whether a read would wait */
+/* The input is read through this buffer (not stdio's), so inputReady can tell whether a read would wait.
+   Tasks take turns with it: in_lock is held while reading. */
 static char in_buf[65536];
 static size_t in_pos = 0, in_len = 0;
 static bool in_ended = false;
+static ZynMutex in_lock;
+
+/* Processes started with startProcess: procs_lock is held while the list changes or is read */
+static ZynMutex procs_lock;
+
+__attribute__((constructor)) static void init_locks(void) {
+    zyn_mutex_init(&in_lock);
+    zyn_mutex_init(&procs_lock);
+}
+
+static _Noreturn void cant_read(int line) {
+    char m[300];
+    snprintf(m, sizeof m, "Can't read the input: %s", strerror(errno));
+    zyn_mutex_unlock(&in_lock);
+    zyn_error("Runtime error", m, line);
+}
 
 /* Reads more of the input into the buffer: false at its end. An error ends the program */
 static bool in_fill(int line) {
     if (in_ended) return false;
     for (;;) {
+        bool parked = zyn_park();
 #ifdef _WIN32
         int n = _read(0, in_buf, (unsigned)sizeof in_buf);
 #else
         ssize_t n = read(0, in_buf, sizeof in_buf);
 #endif
+        int e = errno;
+        zyn_unpark(parked);
+        errno = e;
         if (n > 0) {
             in_pos = 0;
             in_len = (size_t)n;
@@ -164,9 +180,13 @@ static int in_getc(int line) {
 }
 
 ZynVal zs_fn_readLine__(int line) {
+    zyn_mutex_lock(&in_lock);
     start_reading();
     int c = in_getc(line);
-    if (c == EOF) return ZYN_NULLV;
+    if (c == EOF) {
+        zyn_mutex_unlock(&in_lock);
+        return ZYN_NULLV;
+    }
     size_t cap = 128, n = 0;
     char* buf = malloc(cap);
     while (c != EOF && c != '\n') {
@@ -175,12 +195,14 @@ ZynVal zs_fn_readLine__(int line) {
         c = in_getc(line);
     }
     if (n > 0 && buf[n - 1] == '\r') n--;
+    zyn_mutex_unlock(&in_lock);
     ZynString* s = zyn_string(buf, (int64_t)n);
     free(buf);
     return zyn_v_str(s);
 }
 
 ZynString* zs_fn_readInput__(int line) {
+    zyn_mutex_lock(&in_lock);
     start_reading();
     ZynBuilder sb;
     zyn_sb_init(&sb);
@@ -188,6 +210,7 @@ ZynString* zs_fn_readInput__(int line) {
         zyn_sb_add_bytes(&sb, in_buf + in_pos, (int64_t)(in_len - in_pos));
         in_pos = in_len;
     }
+    zyn_mutex_unlock(&in_lock);
     return zyn_sb_done(&sb);
 }
 
@@ -197,6 +220,7 @@ ZynVal zs_fn_readInput__i(int64_t byteCount, int line) {
         snprintf(m, sizeof m, "readInput can't read %lld bytes", (long long)byteCount);
         zyn_error("Runtime error", m, line);
     }
+    zyn_mutex_lock(&in_lock);
     start_reading();
     char* buf = malloc(byteCount > 0 ? (size_t)byteCount : 1);
     size_t got = 0;
@@ -207,6 +231,7 @@ ZynVal zs_fn_readInput__i(int64_t byteCount, int line) {
         in_pos += take;
         got += take;
     }
+    zyn_mutex_unlock(&in_lock);
     if (got < (size_t)byteCount) {
         free(buf);
         return ZYN_NULLV;
@@ -219,7 +244,10 @@ ZynVal zs_fn_readInput__i(int64_t byteCount, int line) {
 /* True if reading the input won't wait: some of it is there, or it has ended */
 bool zs_fn_inputReady__(int line) {
     (void)line;
-    if (in_pos < in_len || in_ended) return true;
+    zyn_mutex_lock(&in_lock);
+    bool ready = in_pos < in_len || in_ended;
+    zyn_mutex_unlock(&in_lock);
+    if (ready) return true;
 #ifdef _WIN32
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     switch (GetFileType(h)) {
@@ -480,10 +508,12 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     }
     Reader out = {outRead, NULL, 0, 0}, err = {errRead, NULL, 0, 0};
     HANDLE errThread = CreateThread(NULL, 0, read_all, &err, 0, NULL);
+    bool parked = zyn_park();
     read_all(&out);
     WaitForSingleObject(errThread, INFINITE);
     CloseHandle(errThread);
     WaitForSingleObject(pi.hProcess, INFINITE);
+    zyn_unpark(parked);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
@@ -528,7 +558,9 @@ ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
         if (startError == ERROR_FILE_NOT_FOUND || startError == ERROR_PATH_NOT_FOUND) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
         return err_list(message("Can't run '", name->data, "': ", win_reason(startError), NULL));
     }
+    bool parked = zyn_park();
     WaitForSingleObject(pi.hProcess, INFINITE);
+    zyn_unpark(parked);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
@@ -597,7 +629,10 @@ static ZynString* start_proc(ZynList* items, ZynString* folder, Proc* proc) {
 /* Bytes of its output: 0 at the end */
 static long proc_read(Proc* p, char* into, size_t n) {
     DWORD got = 0;
-    if (!ReadFile(p->out, into, (DWORD)n, &got, NULL)) return 0;
+    bool parked = zyn_park();
+    BOOL ok = ReadFile(p->out, into, (DWORD)n, &got, NULL);
+    zyn_unpark(parked);
+    if (!ok) return 0;
     return (long)got;
 }
 
@@ -605,7 +640,10 @@ static long proc_read(Proc* p, char* into, size_t n) {
 static const char* proc_write(Proc* p, const char* data, size_t n) {
     while (n > 0) {
         DWORD wrote = 0;
-        if (!WriteFile(p->in, data, (DWORD)n, &wrote, NULL)) {
+        bool parked = zyn_park();
+        BOOL ok = WriteFile(p->in, data, (DWORD)n, &wrote, NULL);
+        zyn_unpark(parked);
+        if (!ok) {
             DWORD e = GetLastError();
             return e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA ? "it has stopped reading its input" : win_reason(e);
         }
@@ -626,7 +664,9 @@ static void proc_close_output(Proc* p) {
 }
 
 static long proc_wait(Proc* p) {
+    bool parked = zyn_park();
     WaitForSingleObject(p->process, INFINITE);
+    zyn_unpark(parked);
     DWORD code = 0;
     GetExitCodeProcess(p->process, &code);
     CloseHandle(p->process);
@@ -818,8 +858,12 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     int open_count = 2;
     char chunk[8192];
     while (open_count > 0) {
-        if (poll(fds, 2, -1) < 0) {
-            if (errno == EINTR) continue;
+        bool parked = zyn_park();
+        int polled = poll(fds, 2, -1);
+        int e = errno;
+        zyn_unpark(parked);
+        if (polled < 0) {
+            if (e == EINTR) continue;
             break;
         }
         for (int i = 0; i < 2; i++) {
@@ -835,7 +879,9 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
         }
     }
     int status = 0;
+    bool waiting = zyn_park();
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    zyn_unpark(waiting);
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
 
     char number[24];
@@ -867,7 +913,9 @@ ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
     if (started == ENOENT) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
     if (started != 0) return err_list(message("Can't run '", name->data, "': ", reason(started), NULL));
     int status = 0;
+    bool waiting = zyn_park();
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    zyn_unpark(waiting);
     return exit_code_list(WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
 }
 
@@ -934,17 +982,28 @@ static ZynString* start_proc(ZynList* items, ZynString* folder, Proc* proc) {
 
 /* Bytes of its output: 0 at the end */
 static long proc_read(Proc* p, char* into, size_t n) {
+    bool parked = zyn_park();
+    long result = 0;
     for (;;) {
         ssize_t got = read(p->out, into, n);
-        if (got >= 0) return (long)got;
-        if (errno != EINTR) return 0;
+        if (got >= 0) {
+            result = (long)got;
+            break;
+        }
+        if (errno != EINTR) break;
     }
+    zyn_unpark(parked);
+    return result;
 }
 
 /* NULL, or why it couldn't be written */
 static const char* proc_write(Proc* p, const char* data, size_t n) {
     while (n > 0) {
+        bool parked = zyn_park();
         ssize_t wrote = write(p->in, data, n);
+        int e = errno;
+        zyn_unpark(parked);
+        errno = e;
         if (wrote < 0) {
             if (errno == EINTR) continue;
             return errno == EPIPE ? "it has stopped reading its input" : reason(errno);
@@ -967,7 +1026,9 @@ static void proc_close_output(Proc* p) {
 
 static long proc_wait(Proc* p) {
     int status = 0;
+    bool parked = zyn_park();
     while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
+    zyn_unpark(parked);
     return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
 }
 
@@ -982,8 +1043,11 @@ static Proc** procs = NULL;
 static int64_t proc_count = 0;
 
 static Proc* proc_of(int64_t id, int line) {
-    if (id < 1 || id > proc_count) zyn_error("Runtime error", "There's no process with that number", line);
-    return procs[id - 1];
+    zyn_mutex_lock(&procs_lock);
+    Proc* p = id >= 1 && id <= proc_count ? procs[id - 1] : NULL;
+    zyn_mutex_unlock(&procs_lock);
+    if (p == NULL) zyn_error("Runtime error", "There's no process with that number", line);
+    return p;
 }
 
 ZynVal zs_fn___startProcess__vs(ZynVal command, ZynString* folder, int line) {
@@ -1000,10 +1064,13 @@ ZynVal zs_fn___startProcess__vs(ZynVal command, ZynString* folder, int line) {
     ZynString* name = zyn_as_str(items->items[0]);
     p->name = malloc((size_t)name->len + 1);
     memcpy(p->name, name->data, (size_t)name->len + 1);
+    zyn_mutex_lock(&procs_lock);
     procs = realloc(procs, sizeof(Proc*) * (size_t)(proc_count + 1));
     procs[proc_count++] = p;
+    int64_t id = proc_count;
+    zyn_mutex_unlock(&procs_lock);
     char number[24];
-    snprintf(number, sizeof number, "%lld", (long long)proc_count);
+    snprintf(number, sizeof number, "%lld", (long long)id);
     ZynList* l = zyn_list_new(2);
     zyn_list_push(l, zyn_v_str(str("ok")));
     zyn_list_push(l, zyn_v_str(str(number)));
@@ -1148,7 +1215,10 @@ int64_t zs_fn___monotonicNanos__(int line) {
 
 void zs_fn___sleepMillis__i(int64_t millis, int line) {
     (void)line;
-    if (millis > 0) Sleep((DWORD)(millis > 0x7fffffff ? 0x7fffffff : millis));
+    if (millis <= 0) return;
+    bool parked = zyn_park();
+    Sleep((DWORD)(millis > 0x7fffffff ? 0x7fffffff : millis));
+    zyn_unpark(parked);
 }
 
 /* How far the local time zone is ahead of UTC at that moment, in seconds */
@@ -1179,7 +1249,9 @@ void zs_fn___sleepMillis__i(int64_t millis, int line) {
     if (millis <= 0) return;
     struct timespec wanted = { (time_t)(millis / 1000), (long)(millis % 1000) * 1000000L };
     struct timespec left;
+    bool parked = zyn_park();
     while (nanosleep(&wanted, &left) != 0 && errno == EINTR) wanted = left;
+    zyn_unpark(parked);
 }
 
 int64_t zs_fn___utcOffsetSeconds__i(int64_t epochSeconds, int line) {
@@ -1212,4 +1284,266 @@ int64_t zs_fn___randomSeed__(int line) {
     seed = seed * 0x100000001B3ULL ^ (uint64_t)zs_fn___monotonicNanos__(line);
     seed = seed * 0x100000001B3ULL ^ (uint64_t)zs_fn___epochMillis__(line);
     return zs_fn___splitMix__ii((int64_t)seed, 0, line);
+}
+
+/* ---- Tasks, locks and conditions (std.concurrent) ----
+ * Each is an object of a class with no fields, with what the runtime needs after the class pointer. Zyn code sees
+ * it as an Any. The collector frees it like any other object (mutexes and condition variables need no freeing).
+ */
+
+static const ZynClass task_class = {"TaskHandle", 0, NULL, 0, NULL, NULL, NULL};
+static const ZynClass lock_class = {"LockHandle", 0, NULL, 0, NULL, NULL, NULL};
+static const ZynClass condition_class = {"ConditionHandle", 0, NULL, 0, NULL, NULL, NULL};
+
+/* Its address tells threads apart */
+static _Thread_local char me;
+
+/* The object in [v], if it's of [klass] (a Task made with a number instead of a handle would otherwise crash) */
+static void* handle(ZynVal v, const ZynClass* klass, int line) {
+    if (v.tag != ZYN_OBJECT || ((ZynObject*)v.p)->klass != klass) {
+        zyn_error("Runtime error", "This isn't a handle made by std.concurrent", line);
+    }
+    return v.p;
+}
+
+typedef struct Task {
+    const ZynClass* klass;
+    ZynMutex mutex;
+    ZynCond cond;
+    ZynVal action;
+    bool done, awaited;
+    ZynString* error;      /* its error's message, once it's done */
+    ZynString* full_error; /* the whole error, with where it happened */
+} Task;
+
+typedef struct {
+    const ZynClass* klass;
+    ZynMutex mutex;
+    void* owner; /* &me of the thread that holds it */
+} Lock;
+
+typedef struct {
+    const ZynClass* klass;
+    ZynCond cond;
+    Lock* lock;
+} Condition;
+
+/* Tasks still running, and tasks that failed (nothing may await them), under tasks_lock */
+static ZynMutex tasks_lock;
+static ZynCond tasks_cond;
+static int64_t live_tasks = 0;
+static bool spawned = false;
+static ZynList* failed_tasks = NULL;
+
+__attribute__((constructor)) static void init_tasks(void) {
+    zyn_mutex_init(&tasks_lock);
+    zyn_cond_init(&tasks_cond);
+    zyn_gc_root(&failed_tasks, sizeof failed_tasks);
+}
+
+typedef struct {
+    Task* task;
+    void* thread;
+    int64_t depth;
+} TaskStart;
+
+static void run_task(TaskStart* start) {
+    Task* t = start->task;
+    void* thread = start->thread;
+    int64_t depth = start->depth;
+    free(start);
+    zyn_gc_thread_begin(thread, __builtin_frame_address(0));
+    zyn_depth = depth;
+    char* full = NULL;
+    char* error = zyn_run_task(t->action, &full);
+    ZynString* message = error != NULL ? str(error) : NULL;
+    ZynString* whole = full != NULL ? str(full) : NULL;
+    free(error);
+    free(full);
+    zyn_mutex_lock(&t->mutex);
+    t->error = message;
+    t->full_error = whole;
+    t->done = true;
+    bool unawaited = message != NULL && !t->awaited;
+    zyn_cond_signal(&t->cond, true);
+    zyn_mutex_unlock(&t->mutex);
+    zyn_mutex_lock(&tasks_lock);
+    if (unawaited) {
+        if (failed_tasks == NULL) failed_tasks = zyn_list_new(4);
+        zyn_list_push(failed_tasks, (ZynVal){.tag = ZYN_OBJECT, .p = t});
+    }
+    live_tasks--;
+    zyn_cond_signal(&tasks_cond, true);
+    zyn_mutex_unlock(&tasks_lock);
+    zyn_gc_thread_end(thread);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI task_thread(LPVOID start) {
+    run_task(start);
+    return 0;
+}
+#else
+static void* task_thread(void* start) {
+    run_task(start);
+    return NULL;
+}
+#endif
+
+/* Starts a thread for the task, with a big stack (deep recursion needs it), or a smaller one if that fails */
+static bool start_thread(TaskStart* start) {
+    size_t sizes[] = {(size_t)512 * 1024 * 1024, (size_t)64 * 1024 * 1024, (size_t)8 * 1024 * 1024};
+    for (int i = 0; i < 3; i++) {
+        /* A smaller stack has room for fewer calls: start the count higher, so too deep is still an error */
+        start->depth = i == 0 ? 0 : ZYN_MAX_DEPTH - (int64_t)((double)sizes[i] / (double)sizes[0] * ZYN_MAX_DEPTH);
+#ifdef _WIN32
+        HANDLE h = CreateThread(NULL, sizes[i], task_thread, start, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (h != NULL) {
+            CloseHandle(h);
+            return true;
+        }
+#else
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, sizes[i]);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t thread;
+        int failed = pthread_create(&thread, &attr, task_thread, start);
+        pthread_attr_destroy(&attr);
+        if (failed == 0) return true;
+#endif
+    }
+    return false;
+}
+
+ZynVal zs_fn___spawn__v(ZynVal action, int line) {
+    Task* t = zyn_alloc(sizeof(Task));
+    t->klass = &task_class;
+    zyn_mutex_init(&t->mutex);
+    zyn_cond_init(&t->cond);
+    t->action = action;
+    void* thread = zyn_gc_thread_new(t);
+    zyn_mutex_lock(&tasks_lock);
+    spawned = true;
+    live_tasks++;
+    zyn_mutex_unlock(&tasks_lock);
+    TaskStart* start = malloc(sizeof(TaskStart));
+    start->task = t;
+    start->thread = thread;
+    if (!start_thread(start)) {
+        free(start);
+        zyn_gc_thread_end(thread);
+        zyn_mutex_lock(&tasks_lock);
+        live_tasks--;
+        zyn_mutex_unlock(&tasks_lock);
+        zyn_error("Runtime error", "Can't start a task: the system has no room for another thread", line);
+    }
+    return (ZynVal){.tag = ZYN_OBJECT, .p = t};
+}
+
+/* Waits for the task to end: null if it went well, or its error's message */
+ZynVal zs_fn___join__v(ZynVal task, int line) {
+    Task* t = handle(task, &task_class, line);
+    zyn_mutex_lock(&t->mutex);
+    t->awaited = true;
+    while (!t->done) zyn_cond_wait(&t->cond, &t->mutex, -1);
+    ZynString* error = t->error;
+    zyn_mutex_unlock(&t->mutex);
+    return error != NULL ? zyn_v_str(error) : ZYN_NULLV;
+}
+
+bool zs_fn___taskDone__v(ZynVal task, int line) {
+    Task* t = handle(task, &task_class, line);
+    zyn_mutex_lock(&t->mutex);
+    bool done = t->done;
+    zyn_mutex_unlock(&t->mutex);
+    return done;
+}
+
+void zyn_tasks_wait_all(void) {
+    zyn_mutex_lock(&tasks_lock);
+    if (!spawned) {
+        zyn_mutex_unlock(&tasks_lock);
+        return;
+    }
+    while (live_tasks > 0) zyn_cond_wait(&tasks_cond, &tasks_lock, -1);
+    ZynString* failure = NULL;
+    for (int64_t i = 0; failed_tasks != NULL && i < failed_tasks->len && failure == NULL; i++) {
+        Task* t = failed_tasks->items[i].p;
+        if (!t->awaited) failure = t->full_error;
+    }
+    zyn_mutex_unlock(&tasks_lock);
+    if (failure != NULL) {
+        fflush(stdout);
+        fprintf(stderr, "%s\n  (in a task that nothing awaited)\n", failure->data);
+        fflush(stderr);
+        exit(70);
+    }
+}
+
+ZynVal zs_fn___lockNew__(int line) {
+    (void)line;
+    Lock* l = zyn_alloc(sizeof(Lock));
+    l->klass = &lock_class;
+    zyn_mutex_init(&l->mutex);
+    return (ZynVal){.tag = ZYN_OBJECT, .p = l};
+}
+
+void zs_fn___lock__v(ZynVal lock, int line) {
+    Lock* l = handle(lock, &lock_class, line);
+    if (l->owner == &me) zyn_error("Runtime error", "This task holds the lock already: it would wait for itself forever", line);
+    zyn_mutex_lock(&l->mutex);
+    l->owner = &me;
+}
+
+bool zs_fn___tryLock__v(ZynVal lock, int line) {
+    Lock* l = handle(lock, &lock_class, line);
+    if (l->owner == &me || !zyn_mutex_try_lock(&l->mutex)) return false;
+    l->owner = &me;
+    return true;
+}
+
+void zs_fn___unlock__v(ZynVal lock, int line) {
+    Lock* l = handle(lock, &lock_class, line);
+    if (l->owner != &me) zyn_error("Runtime error", "unlock() was called by a task that doesn't hold the lock", line);
+    l->owner = NULL;
+    zyn_mutex_unlock(&l->mutex);
+}
+
+ZynVal zs_fn___conditionNew__v(ZynVal lock, int line) {
+    Lock* l = handle(lock, &lock_class, line);
+    Condition* c = zyn_alloc(sizeof(Condition));
+    c->klass = &condition_class;
+    zyn_cond_init(&c->cond);
+    c->lock = l;
+    return (ZynVal){.tag = ZYN_OBJECT, .p = c};
+}
+
+/* Waits for a notify (at most [millis] ms if that's 0 or more), with the lock let go meanwhile. False if it timed out */
+bool zs_fn___conditionWait__vi(ZynVal condition, int64_t millis, int line) {
+    Condition* c = handle(condition, &condition_class, line);
+    Lock* l = c->lock;
+    if (l->owner != &me) zyn_error("Runtime error", "wait() needs the condition's lock, but this task doesn't hold it", line);
+    l->owner = NULL;
+    bool signaled = zyn_cond_wait(&c->cond, &l->mutex, millis);
+    l->owner = &me;
+    return signaled;
+}
+
+void zs_fn___conditionNotify__vb(ZynVal condition, bool all, int line) {
+    Condition* c = handle(condition, &condition_class, line);
+    if (c->lock->owner != &me) zyn_error("Runtime error", "notify() needs the condition's lock, but this task doesn't hold it", line);
+    zyn_cond_signal(&c->cond, all);
+}
+
+int64_t zs_fn___cpuCount__(int line) {
+    (void)line;
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwNumberOfProcessors > 0 ? (int64_t)info.dwNumberOfProcessors : 1;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int64_t)n : 1;
+#endif
 }

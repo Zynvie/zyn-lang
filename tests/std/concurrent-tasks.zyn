@@ -1,0 +1,36 @@
+import std.concurrent.*
+
+fn fib(n: Int): Int = if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+
+fn main() {
+    // Tasks give their values to await()
+    let a = spawn({ fib(20) })
+    let b = spawn({ fib(21) })
+    println(a.await() + b.await())
+
+    // awaitAll keeps the order
+    println(awaitAll((1..5).map({ n -> spawn({ n * 10 }) })))
+
+    // A failed task fails await(), and gives Err to awaitResult()
+    let bad = spawn({ [1, 2][7] })
+    println(bad.awaitResult())
+    println(runCatching({ bad.await() }))
+    println(spawn({ "fine" }).awaitResult())
+
+    // isDone doesn't wait
+    let done = spawn({ 1 })
+    done.await()
+    println(done.isDone())
+
+    // Tasks can start tasks
+    let outer = spawn({ spawn({ "inner" }).await() + " and outer" })
+    println(outer.await())
+
+    // mapConcurrently keeps the order, whatever the number of tasks
+    println((1..10).toList().mapConcurrently({ x -> x * x }))
+    println((1..10).toList().mapConcurrently({ x -> x + 1 }, maxTasks = 3))
+    println(listOf<Int>().mapConcurrently({ x -> x }))
+    println(runCatching({ [1].mapConcurrently({ x -> x }, maxTasks = 0) }))
+
+    println(cpuCount() >= 1)
+}

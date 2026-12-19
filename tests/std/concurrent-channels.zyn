@@ -1,0 +1,54 @@
+import std.concurrent.*
+
+fn main() {
+    // Values come out in the order they went in
+    let numbers = Channel<Int>(capacity = 2)
+    let producer = spawn({
+        for i in 1..100 {
+            numbers.send(i)
+        }
+        numbers.close()
+    })
+    var sum = 0
+    var count = 0
+    numbers.forEach({ n ->
+        sum = sum + n
+        count = count + 1
+    })
+    producer.await()
+    println("{count} values, sum {sum}")
+
+    // Several senders and receivers
+    let jobs = Channel<Int>()
+    let results = Channel<String>()
+    let workers = (0..<3).map({ _ -> spawn({
+        while true {
+            let job = jobs.receive()
+            if job == null {
+                break
+            }
+            results.send("job {job}")
+        }
+    }) })
+    for i in 1..9 {
+        jobs.send(i)
+    }
+    jobs.close()
+    awaitAll(workers)
+    results.close()
+    let got = mutableListOf<String>()
+    results.forEach({ r -> got.add(r) })
+    println(got.sorted())
+
+    // tryReceive doesn't wait, receive gives null once closed and empty
+    let c = Channel<String>()
+    println(c.tryReceive())
+    c.send("hi")
+    println(c.tryReceive())
+    c.send("last")
+    c.close()
+    println(c.receive())
+    println(c.receive())
+    println(runCatching({ c.send("late") }))
+    println(runCatching({ Channel<Int>(capacity = 0).send(1) }))
+}

@@ -1,0 +1,71 @@
+// Tasks (std.concurrent) in the interpreter. Each task runs on a thread of its own, with an interpreter of its own
+// (its own calls and scopes) sharing the program's modules and globals. They take turns: one runs Zyn code at a
+// time, since the interpreter's own data isn't made for threads. A task hands over its turn while it waits (sleep,
+// a lock, a task, input, a process) and every so many steps, so the others get to run. Compiled programs run their
+// tasks at the same time instead.
+
+import std.concurrent.{Condition, Lock, Task}
+import report.{StopError}
+
+// A task the program started: the thread running it, and how it ended
+class InterpTask(let task: Task<StopError?>) {
+    // Set once something awaits it: then its error isn't reported when the program ends
+    var awaited = false
+}
+
+// Whose turn it is to run Zyn code, first come first served
+class Turns {
+    protected let lock = Lock()
+    protected let changed = Condition(lock)
+    // Turns are numbered in the order they're asked for: [serving] runs, the rest wait
+    protected var serving = 0
+    protected var next = 0
+    // True once the program has started a task: until then there's one thread, and nothing takes turns
+    var started = false
+    // Every task the program started, to wait for when it ends
+    let tasks = mutableListOf<InterpTask>()
+
+    // Waits for this thread's turn
+    fn take(): Unit {
+        lock.lock()
+        let mine = next
+        next = next + 1
+        while serving != mine {
+            changed.wait()
+        }
+        lock.unlock()
+    }
+
+    // Ends this thread's turn, for the next one waiting
+    fn give(): Unit {
+        lock.lock()
+        serving = serving + 1
+        changed.notifyAll()
+        lock.unlock()
+    }
+
+    // Lets the threads waiting for a turn run first, if there are any
+    fn pass(): Unit {
+        lock.lock()
+        let others = next - serving > 1
+        lock.unlock()
+        if others {
+            give()
+            take()
+        }
+    }
+}
+
+// Runs [work], which may wait for a while, letting the other tasks run meanwhile
+fn waitingOn<T>(turns: Turns, work: () -> T): T {
+    if !turns.started {
+        return work()
+    }
+    turns.give()
+    let result = runCatching(work)
+    turns.take()
+    return match result {
+        Ok(value) -> value
+        Err(message) -> panic(message)
+    }
+}

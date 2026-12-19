@@ -14,7 +14,7 @@ int64_t zyn_str_length(ZynString* s) {
     for (int64_t i = 0; i < s->len; i++) {
         if (((unsigned char)s->data[i] & 0xC0) != 0x80) n++;
     }
-    s->chars = n;
+    s->chars = n; /* threads may both count it: they get the same */
     return n;
 }
 
@@ -42,10 +42,10 @@ uint32_t zyn_utf8_next(ZynString* s, int64_t* pos) {
 int64_t zyn_utf8_offset(ZynString* s, int64_t index) {
     if (zyn_str_length(s) == s->len) return index < s->len ? index : s->len;
     int64_t i = 0, pos = 0;
-    if (s->seen_index <= index) { i = s->seen_index; pos = s->seen_offset; }
+    uint64_t seen = __atomic_load_n(&s->seen, __ATOMIC_RELAXED);
+    if ((int64_t)(seen >> 32) <= index) { i = (int64_t)(seen >> 32); pos = (int64_t)(seen & 0xFFFFFFFF); }
     for (; i < index && pos < s->len; i++) zyn_utf8_next(s, &pos);
-    s->seen_index = i;
-    s->seen_offset = pos;
+    if (i <= 0xFFFFFFFF && pos <= 0xFFFFFFFF) __atomic_store_n(&s->seen, (uint64_t)i << 32 | (uint64_t)pos, __ATOMIC_RELAXED);
     return pos;
 }
 

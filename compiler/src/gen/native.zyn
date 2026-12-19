@@ -1258,6 +1258,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             WhileStmt(condition, body, _, _) -> {
                 let loop = Loop(fresh("cont"), fresh("brk"))
                 sb.appendLine("{indent}while (1) \{")
+                sb.appendLine("{indent}    ZYN_POLL();")
                 sb.appendLine("{indent}    if (!({expr(condition)})) break;")
                 loops.add(loop)
                 block(body, sb, "{indent}    ")
@@ -1421,6 +1422,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         sb.appendLine("{indent}    ZynVal {k}, {v};")
         sb.appendLine("{indent}    int64_t {index} = -1;")
         sb.appendLine("{indent}    while (zyn_iter_next(&{it}, &{k}, &{v})) \{")
+        sb.appendLine("{indent}        ZYN_POLL();")
         sb.appendLine("{indent}        {index}++;")
         pushScope()
         if isMap {
@@ -1462,6 +1464,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     sb.appendLine("{indent}    int64_t {counter} = {expr(start)};")
                     sb.appendLine("{indent}    int64_t {endName} = {endValue};")
                     sb.appendLine("{indent}    if ({counter} <= {endName}) while (1) \{")
+                    sb.appendLine("{indent}        ZYN_POLL();")
                     pushScope()
                     sb.appendLine("{indent}        int64_t {declare(names[0], tInt)} = {counter};")
                     loops.add(loop)

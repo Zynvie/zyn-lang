@@ -11,6 +11,9 @@ import std.fs.{fileExists, isDirectory}
 import std.io.{inputReady, readInput, readLine}
 import std.math.{abs, acos, asin, atan, atan2, ceil, cos, exp, floor, log, log10, minOf, pow, round, sin, sqrt, tan}
 import std.system.{env, executablePath, exit}
+import std.concurrent.{Condition, Lock, cpuCount, spawn}
+import std.time.{Duration}
+import interp.tasks.{InterpTask, Turns, waitingOn}
 import interp.values.{ZRange, after, empty, holds, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, typeName, showRef}
 
 let FLOW_BREAK = 1
@@ -75,20 +78,26 @@ fn anyList(items: List<Any?>): MutableList<Any?> {
     return out
 }
 
-class Interpreter(let loader: ModuleLoader) {
+// With a [parent], it's the interpreter of a task the parent's program started: it shares the program (modules,
+// globals, types), with calls and scopes of its own (see interp/tasks.zyn)
+class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // Modules that were already run, by file. Each runs once, however often it's imported
-    let moduleEnvs = mutableMapOf<String, Env>()
+    let moduleEnvs: MutableMap<String, Env> = parent?.moduleEnvs ?? mutableMapOf<String, Env>()
     // The command-line arguments, for args() and fn main(args: List<String>)
-    var programArgs: List<String> = []
+    var programArgs: List<String> = parent?.programArgs ?? []
     // In test mode, loose top-level code (like a script's println calls) is skipped
-    var testMode = false
+    var testMode: Bool = parent?.testMode ?? false
     // Where the program's output goes, when it's kept instead of printed
-    var captured: StringBuilder? = null
+    var captured: StringBuilder? = parent?.captured
     // Built-ins live in their own scope, so programs can reuse their names
-    let builtins = newEnv(null)
-    let prelude = newEnv(builtins)
-    let globals = newEnv(prelude)
+    let builtins: Env = parent?.builtins ?? newEnv(null)
+    let prelude: Env = parent?.prelude ?? newEnv(builtins)
+    let globals: Env = parent?.globals ?? newEnv(prelude)
     var here = globals
+    // Whose turn it is to run, once the program starts tasks
+    let turns: Turns = parent?.turns ?? Turns()
+    // Steps (calls and loop rounds) since this thread last let other tasks run
+    var steps = 0
     var callDepth = 0
     // Set by break, continue and return (FLOW_...), until the loop or function they leave sees it
     var flow = 0
@@ -96,13 +105,13 @@ class Interpreter(let loader: ModuleLoader) {
     var exitedInTest = false
     // The numbers of the processes the program started (startProcess): this program's own, so a wrong number is the
     // program's error, not the interpreter's
-    let processes = mutableListOf<Int>()
+    let processes: MutableList<Int> = parent?.processes ?? mutableListOf<Int>()
     var returnValue: Any? = null
     // Names of data types, enums and classes declared by the program
-    let userTypes = mutableMapOf<String, Bool>()
+    let userTypes: MutableMap<String, Bool> = parent?.userTypes ?? mutableMapOf<String, Bool>()
     // method name -> receiver kind -> arity
-    let methods = mutableMapOf<String, MutableMap<String, Arity>>()
-    let functionArity = mutableMapOf<String, Arity>()
+    let methods: MutableMap<String, MutableMap<String, Arity>> = parent?.methods ?? mutableMapOf<String, MutableMap<String, Arity>>()
+    let functionArity: MutableMap<String, Arity> = parent?.functionArity ?? mutableMapOf<String, Arity>()
 
     // ---- For a debugger ----
 
@@ -114,7 +123,87 @@ class Interpreter(let loader: ModuleLoader) {
     var catching = 0
 
     init {
-        installBuiltins()
+        if parent == null {
+            installBuiltins()
+        }
+    }
+
+    // ---- Tasks ----
+
+    // Counts a step, and every so many lets the other tasks run
+    fn tick() {
+        if turns.started {
+            steps += 1
+            if steps >= 1000 {
+                steps = 0
+                turns.pass()
+            }
+        }
+    }
+
+    // On a task's thread: runs [action] in its turns. The error that stopped it, if any
+    fn runTask(action: Any?, pos: Pos): StopError? {
+        turns.take()
+        let ran = runCatching({ catchingErrors({ callValue(action, [], pos, []) }) })
+        turns.give()
+        return match ran {
+            Ok(result) -> match result {
+                Ok(_) -> null
+                Err(e) -> e
+            }
+            Err(message) -> panic(message)
+        }
+    }
+
+    // When the program has ended: waits for the tasks it started. The error of a task that failed while nothing
+    // awaited it, if any
+    fn waitForTasks(): StopError? {
+        if !turns.started {
+            return null
+        }
+        // Tasks may start more tasks meanwhile
+        var i = 0
+        while i < turns.tasks.size {
+            let t = turns.tasks[i]
+            waitingOn(turns, { t.task.await() })
+            i += 1
+        }
+        for t in turns.tasks {
+            let e = t.task.await()
+            if e != null && !t.awaited {
+                return e
+            }
+        }
+        return null
+    }
+
+    // Runs [work] (on std.concurrent's objects), turning its failure into a runtime error at [pos]
+    fn hostErrors(pos: Pos, work: () -> Unit) {
+        match runCatching(work) {
+            Ok(_) -> {}
+            Err(message) -> err(message, pos)
+        }
+    }
+
+    fn taskArg(v: Any?, pos: Pos): InterpTask {
+        if v is InterpTask {
+            return v
+        }
+        err("This isn't a handle made by std.concurrent", pos)
+    }
+
+    fn lockArg(v: Any?, pos: Pos): Lock {
+        if v is Lock {
+            return v
+        }
+        err("This isn't a handle made by std.concurrent", pos)
+    }
+
+    fn conditionArg(v: Any?, pos: Pos): Condition {
+        if v is Condition {
+            return v
+        }
+        err("This isn't a handle made by std.concurrent", pos)
     }
 
     // ---- Running programs ----
@@ -369,6 +458,7 @@ class Interpreter(let loader: ModuleLoader) {
                         return
                     }
                     debugger?.loop()
+                    tick()
                     executeBlock(body, newEnv(here))
                     if flow == FLOW_BREAK {
                         flow = 0
@@ -958,6 +1048,7 @@ class Interpreter(let loader: ModuleLoader) {
             define(scope, names[i], row[i], false, pos, null)
         }
         debugger?.loop()
+        tick()
         executeBlock(body, scope)
         if flow == FLOW_BREAK {
             flow = 0
@@ -1106,6 +1197,7 @@ class Interpreter(let loader: ModuleLoader) {
             err("Stack overflow: more than {MAX_CALL_DEPTH} nested calls. Is there a recursion without an end?", pos)
         }
         callDepth += 1
+        tick()
         let depth = frames.size
         if debugger != null {
             if depth > 0 {
@@ -2377,6 +2469,17 @@ class Interpreter(let loader: ModuleLoader) {
         function("__rangeFirst", 1, 1)
         function("__rangeLast", 1, 1)
         function("__rangeStep", 1, 1)
+        function("__spawn", 1, 1)
+        function("__join", 1, 1)
+        function("__taskDone", 1, 1)
+        function("__lockNew", 0, 0)
+        function("__lock", 1, 1)
+        function("__tryLock", 1, 1)
+        function("__unlock", 1, 1)
+        function("__conditionNew", 1, 1)
+        function("__conditionWait", 2, 2)
+        function("__conditionNotify", 2, 2)
+        function("__cpuCount", 0, 0)
         function("panic", 1, 1)
         function("assert", 1, 2)
         function("assertEq", 2, 2)
@@ -3261,17 +3364,17 @@ class Interpreter(let loader: ModuleLoader) {
             "env" -> return env(strArg(a[0], "env", p))
             "executablePath" -> return executablePath()
             // A debugger's messages come on the input, so the program sees it as ended
-            "readLine" -> return if debugger != null { null } else { readLine() }
+            "readLine" -> return if debugger != null { null } else { waitingOn(turns, { readLine() }) }
             "inputReady" -> return debugger == null && inputReady()
             "readInput" -> {
                 if debugger != null {
                     return if a.isEmpty() { "" } else { null }
                 }
                 if a.isEmpty() {
-                    return readInput()
+                    return waitingOn(turns, { readInput() })
                 }
                 let n = intArg(a[0], "readInput", p)
-                match runCatching({ readInput(n) }) {
+                match runCatching({ waitingOn(turns, { readInput(n) }) }) {
                     Ok(text) -> return text
                     Err(message) -> err(message, p)
                 }
@@ -3283,8 +3386,16 @@ class Interpreter(let loader: ModuleLoader) {
             "__listFiles" -> return listOfStrings(__listFiles(strArg(a[0], "listFiles", p)))
             "__makeDirectory" -> return __makeDirectory(strArg(a[0], "makeDirectory", p))
             "__deleteFile" -> return __deleteFile(strArg(a[0], "deleteFile", p))
-            "__runCommand" -> return listOfStrings(__runCommand(stringsOf(a[0], "runCommand", p), strArg(a[1], "runCommand", p)))
-            "__runAttached" -> return listOfStrings(__runAttached(stringsOf(a[0], "runAttached", p), strArg(a[1], "runAttached", p)))
+            "__runCommand" -> {
+                let command = stringsOf(a[0], "runCommand", p)
+                let folder = strArg(a[1], "runCommand", p)
+                return listOfStrings(waitingOn(turns, { __runCommand(command, folder) }))
+            }
+            "__runAttached" -> {
+                let command = stringsOf(a[0], "runAttached", p)
+                let folder = strArg(a[1], "runAttached", p)
+                return listOfStrings(waitingOn(turns, { __runAttached(command, folder) }))
+            }
             "__startProcess" -> {
                 let r = __startProcess(stringsOf(a[0], "startProcess", p), strArg(a[1], "startProcess", p))
                 if r[0] == "ok" {
@@ -3292,19 +3403,84 @@ class Interpreter(let loader: ModuleLoader) {
                 }
                 return listOfStrings(r)
             }
-            "__processWrite" -> return __processWrite(processArg(a[0], "write", p), strArg(a[1], "write", p))
-            "__processReadLine" -> return __processReadLine(processArg(a[0], "readLine", p))
+            "__processWrite" -> {
+                let id = processArg(a[0], "write", p)
+                let text = strArg(a[1], "write", p)
+                return waitingOn(turns, { __processWrite(id, text) })
+            }
+            "__processReadLine" -> {
+                let id = processArg(a[0], "readLine", p)
+                return waitingOn(turns, { __processReadLine(id) })
+            }
             "__processCloseInput" -> {
                 __processCloseInput(processArg(a[0], "closeInput", p))
                 return UNIT
             }
-            "__processWait" -> return __processWait(processArg(a[0], "wait", p))
+            "__processWait" -> {
+                let id = processArg(a[0], "wait", p)
+                return waitingOn(turns, { __processWait(id) })
+            }
             "__epochMillis" -> return __epochMillis()
             "__monotonicNanos" -> return __monotonicNanos()
             "__sleepMillis" -> {
-                __sleepMillis(intArg(a[0], "sleep", p))
+                let millis = intArg(a[0], "sleep", p)
+                waitingOn(turns, { __sleepMillis(millis) })
                 return UNIT
             }
+            "__spawn" -> {
+                let action = fnArg(a[0], "spawn", p)
+                if !turns.started {
+                    // This thread has the first turn: the task runs when it lets go of it
+                    turns.started = true
+                    turns.take()
+                }
+                let child = Interpreter(loader, this)
+                let task = InterpTask(spawn({ child.runTask(action, p) }))
+                turns.tasks.add(task)
+                return task
+            }
+            "__join" -> {
+                let t = taskArg(a[0], p)
+                t.awaited = true
+                return waitingOn(turns, { t.task.await() })?.message
+            }
+            "__taskDone" -> return taskArg(a[0], p).task.isDone()
+            "__lockNew" -> return Lock()
+            "__lock" -> {
+                let lock = lockArg(a[0], p)
+                if !lock.tryLock() {
+                    hostErrors(p, { waitingOn(turns, { lock.lock() }) })
+                }
+                return UNIT
+            }
+            "__tryLock" -> return lockArg(a[0], p).tryLock()
+            "__unlock" -> {
+                let lock = lockArg(a[0], p)
+                hostErrors(p, { lock.unlock() })
+                return UNIT
+            }
+            "__conditionNew" -> return Condition(lockArg(a[0], p))
+            "__conditionWait" -> {
+                let condition = conditionArg(a[0], p)
+                let millis = intArg(a[1], "wait", p)
+                let timeout = if millis < 0 || millis > 1_000_000_000_000 { null } else { Duration(millis * 1_000_000) }
+                var signaled = true
+                hostErrors(p, { signaled = waitingOn(turns, { condition.wait(timeout) }) })
+                return signaled
+            }
+            "__conditionNotify" -> {
+                let condition = conditionArg(a[0], p)
+                let all = a[1] == true
+                hostErrors(p, {
+                    if all {
+                        condition.notifyAll()
+                    } else {
+                        condition.notify()
+                    }
+                })
+                return UNIT
+            }
+            "__cpuCount" -> return cpuCount()
             "__utcOffsetSeconds" -> return __utcOffsetSeconds(intArg(a[0], "utcOffset", p))
             "__randomSeed" -> return __randomSeed()
             "__splitMix" -> return __splitMix(intArg(a[0], "random", p), intArg(a[1], "random", p))

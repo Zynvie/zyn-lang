@@ -1,0 +1,65 @@
+import std.concurrent.*
+import std.time.{milliseconds}
+
+fn main() {
+    // A lock keeps changes whole
+    let lock = Lock()
+    var total = 0
+    let adders = (0..<4).map({ _ -> spawn({
+        for _ in 0..<500 {
+            lock.withLock({ total = total + 1 })
+        }
+    }) })
+    awaitAll(adders)
+    println(total)
+
+    // withLock gives the value, and lets go of the lock when the code fails
+    println(lock.withLock({ "inside" }))
+    println(runCatching({ lock.withLock({ panic("oops") }) }))
+    println(lock.tryLock())
+    println(spawn({ lock.tryLock() }).await())
+    lock.unlock()
+
+    // Mistakes are errors, not hangs
+    lock.lock()
+    println(runCatching({ lock.lock() }))
+    lock.unlock()
+    println(runCatching({ lock.unlock() }))
+    let condition = Condition(lock)
+    println(runCatching({ condition.wait() }))
+    println(runCatching({ condition.notify() }))
+
+    // Waiting with a timeout
+    println(lock.withLock({ condition.wait(milliseconds(10)) }))
+
+    // A condition wakes a waiting task
+    var ready = false
+    let waiter = spawn({
+        lock.withLock({
+            while !ready {
+                condition.wait()
+            }
+            "woke up"
+        })
+    })
+    lock.withLock({
+        ready = true
+        condition.notifyAll()
+    })
+    println(waiter.await())
+
+    // Atomic numbers
+    let counter = AtomicInt()
+    awaitAll((0..<4).map({ _ -> spawn({
+        for _ in 0..<250 {
+            counter.incrementAndGet()
+        }
+    }) }))
+    println(counter)
+    println(counter.addAndGet(5))
+    println(counter.decrementAndGet())
+    println(counter.compareAndSet(1004, 0))
+    println(counter.compareAndSet(1004, 7))
+    counter.set(42)
+    println(counter.get())
+}

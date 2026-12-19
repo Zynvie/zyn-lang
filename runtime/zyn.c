@@ -16,7 +16,7 @@
 const char* zyn_file = "?";
 const char* const* zyn_files = NULL;
 int zyn_nfiles = 0;
-int64_t zyn_depth = 0;
+_Thread_local int64_t zyn_depth = 0;
 static int exit_code = 0;
 
 /*
@@ -28,8 +28,10 @@ typedef struct Catcher {
     struct Catcher* outer;
     bool test;
 } Catcher;
-static Catcher* catcher = NULL;
-static char* caught = NULL;
+/* Each thread has its own: a task's errors are its own */
+static _Thread_local Catcher* catcher = NULL;
+static _Thread_local char* caught = NULL;       /* the message, or the whole error for a test */
+static _Thread_local char* caught_full = NULL;  /* the whole error */
 static bool testing = false;
 
 /** True while tests run (exit() is then an error in the test). */
@@ -38,7 +40,7 @@ bool zyn_testing(void) { return testing; }
 /* ---- Errors ---- */
 
 /* Set for an error that runCatching doesn't catch: exit() in a test */
-static bool skip_run_catching = false;
+static _Thread_local bool skip_run_catching = false;
 
 _Noreturn void zyn_test_error(const char* message, int line) {
     skip_run_catching = true;
@@ -57,10 +59,13 @@ _Noreturn void zyn_error(const char* kind, const char* message, int line) {
     }
     if (c != NULL) {
         free(caught);
+        free(caught_full);
+        int n = snprintf(NULL, 0, "%s: %s\n  --> %s:%d", kind, message, file, line);
+        caught_full = malloc((size_t)n + 1);
+        snprintf(caught_full, (size_t)n + 1, "%s: %s\n  --> %s:%d", kind, message, file, line);
         if (c->test) {
-            int n = snprintf(NULL, 0, "%s: %s\n  --> %s:%d", kind, message, file, line);
             caught = malloc((size_t)n + 1);
-            snprintf(caught, (size_t)n + 1, "%s: %s\n  --> %s:%d", kind, message, file, line);
+            strcpy(caught, caught_full);
         } else {
             caught = malloc(strlen(message) + 1);
             strcpy(caught, message);
@@ -94,24 +99,26 @@ ZynString* zyn_string(const char* bytes, int64_t len) {
     ZynString* s = zyn_alloc_atomic(sizeof(ZynString) + (size_t)len + 1);
     s->len = len;
     s->chars = -1;
-    s->seen_index = 0;
-    s->seen_offset = 0;
+    s->seen = 0;
     memcpy(s->data, bytes, (size_t)len);
     s->data[len] = '\0';
     return s;
 }
 
 ZynString* zyn_lit(ZynString** cache, const char* bytes, int64_t len) {
-    if (*cache == NULL) *cache = zyn_string(bytes, len);
-    return *cache;
+    ZynString* s = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    if (s == NULL) {
+        s = zyn_string(bytes, len);
+        __atomic_store_n(cache, s, __ATOMIC_RELEASE); /* two threads may both make it: either is fine */
+    }
+    return s;
 }
 
 ZynString* zyn_concat(ZynString* a, ZynString* b) {
     ZynString* s = zyn_alloc_atomic(sizeof(ZynString) + (size_t)(a->len + b->len) + 1);
     s->len = a->len + b->len;
     s->chars = a->chars >= 0 && b->chars >= 0 ? a->chars + b->chars : -1;
-    s->seen_index = 0;
-    s->seen_offset = 0;
+    s->seen = 0;
     memcpy(s->data, a->data, (size_t)a->len);
     memcpy(s->data + a->len, b->data, (size_t)b->len);
     s->data[s->len] = '\0';
@@ -262,9 +269,20 @@ void zyn_print(ZynString* s) {
     fwrite(s->data, 1, (size_t)s->len, stdout);
 }
 
+/* A line and its line break go out together, even when tasks print at the same time */
+#ifdef _WIN32
+#define lock_output() _lock_file(stdout)
+#define unlock_output() _unlock_file(stdout)
+#else
+#define lock_output() flockfile(stdout)
+#define unlock_output() funlockfile(stdout)
+#endif
+
 void zyn_println(ZynString* s) {
+    lock_output();
     fwrite(s->data, 1, (size_t)s->len, stdout);
     fputc('\n', stdout);
+    unlock_output();
 }
 
 void zyn_println_empty(void) {
@@ -275,18 +293,24 @@ void zyn_println_empty(void) {
 
 static void (*program_run)(void);
 
+/* The program, then waiting for the tasks it started */
+static void run_program(void) {
+    program_run();
+    zyn_tasks_wait_all();
+}
+
 #ifdef _WIN32
 static DWORD WINAPI run_thread(LPVOID unused) {
     (void)unused;
     zyn_gc_set_stack_base(__builtin_frame_address(0));
-    program_run();
+    run_program();
     return 0;
 }
 #else
 static void* run_thread(void* unused) {
     (void)unused;
     zyn_gc_set_stack_base(__builtin_frame_address(0));
-    program_run();
+    run_program();
     return NULL;
 }
 #endif
@@ -303,7 +327,7 @@ int zyn_start(void (*run)(void)) {
     HANDLE thread = CreateThread(NULL, stack, run_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (thread == NULL) {
         zyn_gc_set_stack_base(__builtin_frame_address(0));
-        run();
+        run_program();
     } else {
         WaitForSingleObject(thread, INFINITE);
         CloseHandle(thread);
@@ -315,7 +339,7 @@ int zyn_start(void (*run)(void)) {
     pthread_t thread;
     if (pthread_create(&thread, &attr, run_thread, NULL) != 0) {
         zyn_gc_set_stack_base(__builtin_frame_address(0));
-        run();
+        run_program();
     } else {
         pthread_join(thread, NULL);
     }
@@ -341,6 +365,29 @@ ZynVal zs_fn___catch__v(ZynVal action, int line) {
     catcher = frame.outer;
     zyn_depth = depth;
     return zyn_v_str(zyn_string(caught, (int64_t)strlen(caught)));
+}
+
+/**
+ * Runs a task's [action] on this (new) thread. Null if it went well, or the message of the error that stopped it
+ * (malloc'd), with the whole error (with where it happened) in [*full].
+ */
+char* zyn_run_task(ZynVal action, char** full) {
+    Catcher frame;
+    frame.outer = NULL;
+    frame.test = false;
+    *full = NULL;
+    if (setjmp(frame.jump) == 0) {
+        catcher = &frame;
+        zyn_call(action, NULL, 0);
+        catcher = NULL;
+        return NULL;
+    }
+    catcher = NULL;
+    char* message = caught;
+    *full = caught_full;
+    caught = NULL;
+    caught_full = NULL;
+    return message;
 }
 
 /* ---- Tests ---- */

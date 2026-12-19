@@ -24,14 +24,28 @@ fn interpret(loader: ModuleLoader, program: List<Stmt>, prelude: List<Stmt>, fil
         match catchingErrors({ interpreter.runTests(program, prelude) }) {
             Ok(results) -> {
                 let code = report(results, file, interpreter)
-                return Ran(code, out.toString())
+                return Ran(afterTasks(code, interpreter), out.toString())
             }
             Err(e) -> return Ran(failed(e, interpreter), out.toString())
         }
     }
     match catchingErrors({ interpreter.run(program, prelude) }) {
-        Ok(_) -> return Ran(0, out.toString())
+        Ok(_) -> return Ran(afterTasks(0, interpreter), out.toString())
         Err(e) -> return Ran(failed(e, interpreter), out.toString())
+    }
+}
+
+// Waits for the tasks the program started. A task that failed while nothing awaited it makes the program fail
+fn afterTasks(code: Int, interpreter: Interpreter): Int {
+    match catchingErrors({ interpreter.waitForTasks() }) {
+        Ok(e) -> {
+            if e == null {
+                return code
+            }
+            interpreter.errorOutput(e.formatted() + "\n  (in a task that nothing awaited)\n")
+            return 70
+        }
+        Err(e) -> return failed(e, interpreter)
     }
 }
 

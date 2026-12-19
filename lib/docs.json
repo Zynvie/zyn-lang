@@ -261,7 +261,12 @@
     "List.random": "A random item. Stops the program if the list is empty (`randomOrNull` gives `null` instead).",
     "List.randomOrNull": "A random item, or `null` if the list is empty.",
     "List.shuffled": "A new list with the items in a random order.",
-    "MutableList.shuffle": "Puts the items in a random order, in place."
+    "MutableList.shuffle": "Puts the items in a random order, in place.",
+    "spawn": "Starts running `action` at the same time as the rest of the program, on another core if there's one free, and gives the `Task` to await its value. An error in the task stops just the task: `await()` then fails with it.",
+    "awaitAll": "Waits for every task and gives their values, in the tasks' order. Fails with the first failed task's error.",
+    "List.mapConcurrently": "Applies `transform` to every item at the same time, in up to `maxTasks` tasks, and gives the results in the items' order. For work that takes a while for each item.",
+    "cpuCount": "How many cores the computer has: how many tasks can run at once.",
+    "Lock.withLock": "Runs `action` while holding the lock, and gives its value. The lock is let go even if `action` fails."
   },
   "properties": [
     {
@@ -325,6 +330,11 @@
     "Date": "A day on the calendar, with no time of day or time zone: `Date(2026, 12, 19)`, `today()`, `parseDate(\"2026-12-19\")`. Months and days count from 1.",
     "DateTime": "A date and a time of day at an offset from UTC, as clocks show it somewhere: `localNow()`, `utcNow()`, `instant.toLocal()`, `date.at(9, 30)`, `parseDateTime(...)`.",
     "Weekday": "A day of the week: `Monday` to `Sunday`. `Date.dayOfWeek()` gives one, and `match` tells them apart.",
-    "Random": "A generator of random numbers. `Random(seed)` gives the same numbers every time, on every backend, which makes tests and games repeatable; `Random()` starts from the system's random source. The functions that take a `random` use a shared generator without one. Not for secrets like passwords or tokens. Its functions come with it, without an import of their own."
+    "Random": "A generator of random numbers. `Random(seed)` gives the same numbers every time, on every backend, which makes tests and games repeatable; `Random()` starts from the system's random source. The functions that take a `random` use a shared generator without one. Not for secrets like passwords or tokens. Its functions come with it, without an import of their own.",
+    "Task": "Code running at the same time as the rest of the program, started by `spawn`. `await()` waits for it and gives its value (failing if the task failed), `awaitResult()` gives `Ok` or `Err` instead, and `isDone()` tells if it has ended without waiting. The program waits for its tasks before it ends.",
+    "Lock": "Lets one task at a time run the code that changes shared data. `withLock { ... }` holds it while the code runs and lets go even if it fails; `lock()`, `tryLock()` and `unlock()` do it by hand. A task can't lock a lock it holds already.",
+    "Condition": "Lets tasks wait, holding its lock, until another task says something changed. `wait()` lets go of the lock while it waits (optionally for at most a `Duration`), `notify()` wakes one waiting task and `notifyAll()` all of them.",
+    "Channel": "Passes values from tasks that send them to tasks that receive them, in order. `send` adds one (waiting while a channel with a `capacity` is full), `receive` waits for the next (`null` once it's closed and empty), `tryReceive` doesn't wait, `close` ends it and `forEach` receives every value until then.",
+    "AtomicInt": "An `Int` that tasks can change at the same time: `incrementAndGet()`, `addAndGet(n)`, `compareAndSet(expected, new)`, `get()` and `set(n)` each happen whole."
   }
 }
