@@ -1,0 +1,129 @@
+# Dates and times
+
+`std.time` has the clock, lengths of time, calendar dates and times of day. It works the same in every backend: the calendar math is Zyn's own, and only the clock and the computer's time zone come from the system.
+
+## The clock
+
+`now()` is the current moment as an `Instant`. `today()` is today's date where the program runs, and `localNow()` and `utcNow()` are the date and time of day there and in UTC:
+
+```zyn no-output
+import std.time.*
+
+println(now())
+println(today())
+println(localNow().format("HH:mm"))
+println(utcNow())
+```
+
+`measureTime { }` says how long its block took, and `sleep` waits:
+
+```zyn no-output
+import std.time.{measureTime, sleep, milliseconds}
+
+let took = measureTime {
+    sleep(50.milliseconds())
+}
+println("That took {took.format()}")
+```
+
+`measureTime` uses a clock that only ever goes forward, so it stays right even if the computer's clock is changed while it runs.
+
+## Lengths of time
+
+A `Duration` is a length of time, down to the nanosecond. Make one from a number with `seconds()`, `minutes()` and the other units, add them up with `plus` and `minus`, and turn them back into numbers:
+
+```zyn
+import std.time.*
+
+let timeout = 1.minutes().plus(30.seconds())
+println(timeout.format())
+println(timeout.inWholeSeconds())
+println(timeout.times(2).format())
+println(250.milliseconds().inSeconds())
+println(3.days().format())
+println(timeout.minus(2.minutes()).isNegative())
+```
+
+`format()` writes a duration the short way, like `1.5s`, `2h 5m 30s` or `250µs`.
+
+## Dates
+
+A `Date` is a day on the calendar, with no time of day:
+
+```zyn
+import std.time.*
+
+let launch = Date(2026, 12, 19)
+println(launch.dayOfWeek())
+println(launch.plusDays(13))
+println(launch.plusMonths(2))
+println(launch.daysUntil(Date(2027, 1, 1)))
+println(launch.isBefore(Date(2027, 1, 1)))
+println(isLeapYear(2028))
+println(daysInMonth(2028, 2))
+```
+
+`plusMonths` and `plusYears` keep the day when they can, and use the month's last day when they can't: a month after January 31 is February 28 (or 29).
+
+## Dates with times
+
+A `DateTime` is a date and a time of day at an offset from UTC (`offsetSeconds`, 0 for UTC). `date.at(hour, minute)` makes one in the computer's time zone; an `Instant`'s `toUtc()`, `toLocal()` and `atOffset(seconds)` show a moment wherever you want it:
+
+```zyn
+import std.time.*
+
+let moment = parseInstant("2026-12-19T10:15:30Z").unwrap()
+println(moment.toUtc().format())
+println(moment.atOffset(5 * 3600 + 1800).format())
+println(moment.toUtc().plus(90.minutes()).format())
+println(moment.toUtc().dayOfWeek())
+println(moment.toUtc().hour)
+println(moment.until(parseInstant("2026-12-19T12:00:00Z").unwrap()).format())
+```
+
+Two `DateTime`s at different offsets can be the same moment; compare their `toInstant()` to find out.
+
+## Formatting
+
+`format()` without a pattern writes the standard ISO 8601 form. A pattern spells out the parts you want:
+
+```zyn
+import std.time.*
+
+let t = DateTime(2026, 12, 19, 21, 5, 9, 42, 3600)
+println(t.format())
+println(t.format("EEEE d MMMM yyyy"))
+println(t.format("h:mm a"))
+println(t.format("yyyy-MM-dd HH:mm:ss.SSS Z"))
+println(t.format("'Week of' MMM d, ''yy"))
+println(t.date().format("dd.MM.yy"))
+```
+
+| In a pattern | Gives |
+|---|---|
+| `yyyy`, `yy` | The year, `2026`; its last two digits, `26` |
+| `M`, `MM`, `MMM`, `MMMM` | The month: `9`, `09`, `Sep`, `September` |
+| `d`, `dd` | The day of the month: `5`, `05` |
+| `E`, `EEEE` | The day of the week: `Sat`, `Saturday` |
+| `H`, `HH` | The hour from 0 to 23 |
+| `h`, `hh`, `a` | The hour from 1 to 12, and `AM` or `PM` |
+| `m`, `mm`, `s`, `ss` | Minutes and seconds |
+| `S`, `SS`, `SSS` | Tenths, hundredths, thousandths of a second |
+| `X`, `Z` | The offset: `Z` or `+01:00`; `+0100` |
+| `'text'` | That text as it is (`''` for a `'`) |
+
+## Parsing
+
+`parseDate`, `parseDateTime` and `parseInstant` read the ISO forms and give a `Result`, with what's wrong and where:
+
+```zyn
+import std.time.*
+
+println(parseDate("2026-12-19"))
+println(parseDate("2026-02-30"))
+println(parseDateTime("2026-12-19 10:15Z").map { t -> t.format() })
+println(parseDateTime("2026-12-19T10:15:30.5-08:00").map { t -> t.format("HH:mm:ss.SS X") })
+println(parseInstant("2026-12-19T10:15:30+01:00").map { i -> i.epochMillis })
+```
+
+The time can follow a `T` or a space, the seconds and their fraction can be left out, and the offset can be `Z`, `+01:00` or `+0100`. Without an offset, the time is taken to be in the computer's time zone.

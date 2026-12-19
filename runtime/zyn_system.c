@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1119,3 +1120,72 @@ ZynVal zs_fn___writeFile__ss(ZynString* path, ZynString* text, int line) {
     if (!ok) return zyn_v_str(message("Can't write '", path->data, "': ", reason(e), NULL));
     return ZYN_NULLV;
 }
+
+/* ---- Time ---- */
+
+#ifdef _WIN32
+/* Milliseconds since 1970-01-01 UTC */
+int64_t zs_fn___epochMillis__(int line) {
+    (void)line;
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    /* 100 ns steps since 1601 */
+    return (int64_t)((t - 116444736000000000ULL) / 10000);
+}
+
+/* Nanoseconds from a fixed point: only differences mean something */
+int64_t zs_fn___monotonicNanos__(int line) {
+    (void)line;
+    LARGE_INTEGER count, frequency;
+    QueryPerformanceCounter(&count);
+    QueryPerformanceFrequency(&frequency);
+    int64_t seconds = count.QuadPart / frequency.QuadPart;
+    int64_t rest = count.QuadPart % frequency.QuadPart;
+    return seconds * 1000000000LL + rest * 1000000000LL / frequency.QuadPart;
+}
+
+void zs_fn___sleepMillis__i(int64_t millis, int line) {
+    (void)line;
+    if (millis > 0) Sleep((DWORD)(millis > 0x7fffffff ? 0x7fffffff : millis));
+}
+
+/* How far the local time zone is ahead of UTC at that moment, in seconds */
+int64_t zs_fn___utcOffsetSeconds__i(int64_t epochSeconds, int line) {
+    (void)line;
+    __time64_t t = (__time64_t)epochSeconds;
+    struct tm local;
+    if (_localtime64_s(&local, &t) != 0) return 0;
+    return (int64_t)(_mkgmtime64(&local) - t);
+}
+#else
+int64_t zs_fn___epochMillis__(int line) {
+    (void)line;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+int64_t zs_fn___monotonicNanos__(int line) {
+    (void)line;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+void zs_fn___sleepMillis__i(int64_t millis, int line) {
+    (void)line;
+    if (millis <= 0) return;
+    struct timespec wanted = { (time_t)(millis / 1000), (long)(millis % 1000) * 1000000L };
+    struct timespec left;
+    while (nanosleep(&wanted, &left) != 0 && errno == EINTR) wanted = left;
+}
+
+int64_t zs_fn___utcOffsetSeconds__i(int64_t epochSeconds, int line) {
+    (void)line;
+    time_t t = (time_t)epochSeconds;
+    struct tm local;
+    if (localtime_r(&t, &local) == NULL) return 0;
+    return (int64_t)local.tm_gmtoff;
+}
+#endif

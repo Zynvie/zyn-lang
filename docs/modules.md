@@ -126,6 +126,7 @@ println(readFile("circle.txt").unwrap())
 | `std.fs` | `readFile`, `writeFile`, `listFiles`, `makeDirectory`, `deleteFile`, `fileExists`, `isDirectory` |
 | `std.json` | `parseJson`, `jsonOf`, `Json` |
 | `std.regex` | `Regex`, `parseRegex`, `escapeRegex`, `RegexMatch` |
+| `std.time` | `now`, `today`, `localNow`, `utcNow`, `sleep`, `measureTime`, `seconds` and the other units, `parseDate`, `parseDateTime`, `parseInstant`, `Duration`, `Instant`, `Date`, `DateTime`, `Weekday` ([guide](time.md)) |
 | `std.process` | `runCommand`, `runAttached`, `startProcess`, `Process`, `CommandResult` |
 | `std.system` | `args`, `exit`, `env`, `executablePath` |
 

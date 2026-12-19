@@ -51,6 +51,10 @@ ZynVal zs_fn_readLine__(int line);
 ZynString* zs_fn_readInput__(int line);
 ZynVal zs_fn_readInput__i(int64_t byteCount, int line);
 ZynVal zs_fn___catch__v(ZynVal action, int line);
+int64_t zs_fn___epochMillis__(int line);
+int64_t zs_fn___monotonicNanos__(int line);
+void zs_fn___sleepMillis__i(int64_t millis, int line);
+int64_t zs_fn___utcOffsetSeconds__i(int64_t epochSeconds, int line);
 
 int64_t zs_seq_count__(ZynVal seq, int line);
 bool zs_seq_any__(ZynVal seq, int line);

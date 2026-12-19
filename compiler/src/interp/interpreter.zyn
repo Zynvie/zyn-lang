@@ -2336,6 +2336,10 @@ class Interpreter(let loader: ModuleLoader) {
         function("__processReadLine", 1, 1)
         function("__processCloseInput", 1, 1)
         function("__processWait", 1, 1)
+        function("__epochMillis", 0, 0)
+        function("__monotonicNanos", 0, 0)
+        function("__sleepMillis", 1, 1)
+        function("__utcOffsetSeconds", 1, 1)
         function("panic", 1, 1)
         function("assert", 1, 2)
         function("assertEq", 2, 2)
@@ -3227,6 +3231,13 @@ class Interpreter(let loader: ModuleLoader) {
                 return UNIT
             }
             "__processWait" -> return __processWait(processArg(a[0], "wait", p))
+            "__epochMillis" -> return __epochMillis()
+            "__monotonicNanos" -> return __monotonicNanos()
+            "__sleepMillis" -> {
+                __sleepMillis(intArg(a[0], "sleep", p))
+                return UNIT
+            }
+            "__utcOffsetSeconds" -> return __utcOffsetSeconds(intArg(a[0], "utcOffset", p))
             "__catch" -> {
                 let action = fnArg(a[0], "runCatching", p)
                 let savedEnv = here
