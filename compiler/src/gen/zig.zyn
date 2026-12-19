@@ -5,6 +5,7 @@ import std.fs.{deleteFile, fileExists, makeDirectory, writeFile}
 import std.process.{runCommand}
 import std.system.{env}
 import gen.runtime.{RUNTIME_FILES, RuntimeFile}
+import gen.tlsfiles.{tlsFiles}
 
 // The Zig that Zyn downloads, and that the tests use
 let ZIG_VERSION = "0.17.1"
@@ -269,7 +270,16 @@ fn buildExecutable(c: String, dir: String, output: String, target: String?): Bui
         command.addAll(["-target", zigTarget(target)])
     }
     command.addAll(["-o", output])
-    for file in [RuntimeFile("program.c", c)] + RUNTIME_FILES {
+    var files = [RuntimeFile("program.c", c)] + RUNTIME_FILES
+    // A program that uses std.http gets TLS, from the copy of Mbed TLS in runtime/tls
+    if c.contains("zs_fn___netStartTls__is") {
+        command.addAll(["-DZYN_TLS", "-I{dir}/tls/include", "-I{dir}/tls/library"])
+        files = files + tlsFiles()
+        for folder in ["tls", "tls/include", "tls/include/mbedtls", "tls/include/psa", "tls/library"] {
+            makeDirectory("{dir}/{folder}")
+        }
+    }
+    for file in files {
         match writeFile("{dir}/{file.name}", file.text) {
             Err(message) -> return BuildProblem(message, 73)
             Ok(_) -> {}
@@ -279,6 +289,9 @@ fn buildExecutable(c: String, dir: String, output: String, target: String?): Bui
         }
     }
     command.add("-lm")
+    if buildsForWindows(target) {
+        command.addAll(["-lws2_32", "-lcrypt32"])
+    }
     match runCommand(command) {
         Ok(r) -> {
             if r.exitCode != 0 {

@@ -1,0 +1,23 @@
+import std.http.*
+import std.concurrent.*
+import std.time.*
+
+fn main() {
+    let count = AtomicInt(0)
+    let server = startServer(0, { req ->
+        count.incrementAndGet()
+        // Each one waits, so they only finish quickly if they're answered at the same time
+        sleep(200.milliseconds())
+        textResponse("answer {req.query["n"]}")
+    }).unwrap()
+
+    var bodies = listOf<String>()
+    let took = measureTime({
+        let tasks = (1..8).map({ n -> spawn({ httpGet("{server.url()}/?n={n}").unwrap().body }) })
+        bodies = awaitAll(tasks)
+    })
+    println(bodies)
+    println(count.get())
+    println(took.inWholeMilliseconds() < 1500)
+    server.stop()
+}

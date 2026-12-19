@@ -439,7 +439,8 @@ void zyn_safepoint(void) {
 }
 
 __attribute__((noinline)) bool zyn_park(void) {
-    if (!multi || self == NULL) return false;
+    /* Parking again while parked (a lock taken while waiting for the network, say) does nothing */
+    if (!multi || self == NULL || self->stopped) return false;
     raw_lock(&world);
     setjmp(self->registers);
     char here;

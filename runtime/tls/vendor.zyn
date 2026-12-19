@@ -1,0 +1,167 @@
+// Copies the part of Mbed TLS that Zyn uses into runtime/tls, from an unpacked release of it:
+//
+//     zyn run runtime/tls/vendor.zyn path/to/mbedtls-3.6.8
+//
+// Only the files that a TLS client with Zyn's configuration (include/mbedtls/mbedtls_config.h) needs are copied
+// (SOURCES, and the headers they include), without their comments: the compiler carries these files inside it, to
+// build native programs that use HTTPS. Each file keeps its copyright and license line, and LICENSE is copied with
+// them.
+
+import std.fs.{listFiles, makeDirectory, readFile, writeFile}
+import std.system.{args, exit}
+import std.math.{minOf}
+
+// The library's C files that Zyn's TLS client uses (found by leaving each out and seeing whether it still links)
+let SOURCES = ["aes", "asn1parse", "asn1write", "base64", "bignum", "bignum_core", "chacha20", "chachapoly", "cipher",
+    "cipher_wrap", "constant_time", "ctr_drbg", "ecdh", "ecdsa", "ecp", "ecp_curves", "entropy", "entropy_poll", "error",
+    "gcm", "md", "oid", "pem", "pk", "pk_ecc", "pk_wrap", "pkparse", "platform_util", "poly1305", "psa_crypto",
+    "psa_crypto_aead", "psa_crypto_cipher", "psa_crypto_client", "psa_crypto_driver_wrappers_no_static",
+    "psa_crypto_ecp", "psa_crypto_hash", "psa_crypto_mac", "psa_crypto_random", "psa_crypto_rsa",
+    "psa_crypto_slot_management", "psa_util", "rsa", "rsa_alt_helpers", "sha1", "sha256", "sha512", "ssl_ciphersuites",
+    "ssl_client", "ssl_msg", "ssl_tls", "ssl_tls12_client", "ssl_tls13_client", "ssl_tls13_generic", "ssl_tls13_keys",
+    "threading", "x509", "x509_crt"]
+
+let VERSION = "3.6.8"
+
+let NOTICE = "/* Copyright The Mbed TLS Contributors\n * SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later\n * Taken from Mbed TLS {VERSION} without its comments: see runtime/tls/README.md */\n"
+
+fn main() {
+    let a = args()
+    if a.size != 1 {
+        eprintln("Usage: zyn run runtime/tls/vendor.zyn path/to/mbedtls-{VERSION}")
+        exit(64)
+    }
+    let from = a[0]
+    let to = "runtime/tls"
+    // Headers are found by following the #include "..." lines from the sources
+    let queue = SOURCES.map({ s -> "library/{s}.c" }).toMutableList()
+    let seen = mutableMapOf<String, Bool>()
+    var i = 0
+    while i < queue.size {
+        let path = queue[i]
+        i += 1
+        if seen.containsKey(path) {
+            continue
+        }
+        seen[path] = true
+        let text = readFile("{from}/{path}").unwrap()
+        for line in text.lines() {
+            let include = includedFile(line)
+            if include != null {
+                let found = locate(from, path, include)
+                if found != null {
+                    queue.add(found)
+                }
+            }
+        }
+        makeFolders("{to}/{folderOf(path)}")
+        writeFile("{to}/{path}", NOTICE + stripComments(text)).unwrap()
+    }
+    writeFile("{to}/LICENSE", readFile("{from}/LICENSE").unwrap()).unwrap()
+    println("Copied {seen.size} files to {to}")
+}
+
+// The file in an `#include "file"` line, or null
+fn includedFile(line: String): String? {
+    let t = line.trim()
+    if !t.startsWith("#") {
+        return null
+    }
+    let rest = t.substring(1).trim()
+    if !rest.startsWith("include") {
+        return null
+    }
+    let parts = rest.split("\"")
+    return if parts.size < 3 { null } else { parts[1] }
+}
+
+// Where an included file is: next to the file that includes it, in library/ or in include/. Null for the ones the
+// release doesn't have (like the *_alt.h files a configuration can supply), and for Zyn's own configuration, which
+// replaces the release's
+fn locate(from: String, includer: String, name: String): String? {
+    let here = folderOf(includer)
+    if name == "mbedtls/mbedtls_config.h" {
+        return null
+    }
+    for candidate in ["{here}/{name}", "library/{name}", "include/{name}"] {
+        if readFile("{from}/{candidate}").isOk() {
+            return normalize(candidate)
+        }
+    }
+    return null
+}
+
+// a/b/../c as a/c
+fn normalize(path: String): String {
+    let parts = mutableListOf<String>()
+    for p in path.split("/") {
+        if p == ".." && parts.isNotEmpty() {
+            parts.removeAt(parts.size - 1)
+        } else if p != "." {
+            parts.add(p)
+        }
+    }
+    return parts.joinToString("/")
+}
+
+fn folderOf(path: String): String {
+    let parts = path.split("/")
+    return parts.take(parts.size - 1).joinToString("/")
+}
+
+fn makeFolders(path: String) {
+    var sofar = ""
+    for p in path.split("/") {
+        sofar = if sofar == "" { p } else { "{sofar}/{p}" }
+        makeDirectory(sofar)
+    }
+}
+
+// [text] without its comments and blank lines. Strings and character literals are kept as they are, and a comment
+// across lines leaves its line breaks, so preprocessor lines stay on lines of their own.
+fn stripComments(text: String): String {
+    let out = StringBuilder()
+    let n = text.length
+    var i = 0
+    while i < n {
+        let c = text[i]
+        if c == '/' && i + 1 < n && text[i + 1] == '*' {
+            // Its line breaks stay, with the backslash before one in a macro
+            var j = i + 2
+            let breaks = StringBuilder()
+            while j < n && !(text[j] == '*' && j + 1 < n && text[j + 1] == '/') {
+                if text[j] == '\n' {
+                    breaks.append(if text[j - 1] == '\\' { "\\\n" } else { "\n" })
+                }
+                j += 1
+            }
+            let kept = breaks.toString()
+            out.append(if kept.isEmpty() { " " } else { kept })
+            i = minOf(j + 2, n)
+        } else if c == '/' && i + 1 < n && text[i + 1] == '/' {
+            while i < n && text[i] != '\n' {
+                i += 1
+            }
+        } else if c == '"' || c == '\'' {
+            var j = i + 1
+            while j < n && text[j] != c {
+                j += if text[j] == '\\' { 2 } else { 1 }
+            }
+            out.append(text.substring(i, minOf(j + 1, n)))
+            i = j + 1
+        } else {
+            out.append(c)
+            i += 1
+        }
+    }
+    // A blank line after a line that ends in a backslash ends a macro, so it stays
+    let kept = mutableListOf<String>()
+    for line in out.toString().lines() {
+        let continued = kept.isNotEmpty() && kept[kept.size - 1].trim().endsWith("\\")
+        if line.trim().isNotEmpty() || continued {
+            kept.add(line)
+        }
+    }
+    return kept.joinToString("\n") + "\n"
+}
+

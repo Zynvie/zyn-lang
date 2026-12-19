@@ -1,0 +1,39 @@
+import std.http.*
+import std.time.*
+
+fn main() {
+    // URLs that can't be fetched
+    println(httpGet("ftp://example.com/file"))
+    println(httpGet("http://"))
+    println(httpGet("http://localhost:99999/"))
+    println(httpGet("http://[::1/"))
+
+    // Nothing listening
+    let server = startServer(0, { req ->
+        if req.path == "/slow" {
+            sleep(1.seconds())
+        }
+        textResponse("ok")
+    }).unwrap()
+    let port = server.port
+    println(httpGet("http://localhost:{port}/").unwrap().body)
+
+    // The port is taken
+    match startServer(port, { _ -> textResponse("") }) {
+        Ok(_) -> println("started twice?")
+        Err(e) -> println(e.replace("{port}", "PORT"))
+    }
+
+    // Too slow
+    println(httpGet("http://localhost:{port}/slow", timeout = 200.milliseconds()))
+
+    // HTTPS to a server that only speaks HTTP
+    println(httpGet("https://localhost:{port}/").isErr())
+    server.stop()
+
+    // The server is gone
+    match httpGet("http://127.0.0.1:{port}/") {
+        Ok(_) -> println("still there?")
+        Err(e) -> println(e.replace("{port}", "PORT"))
+    }
+}

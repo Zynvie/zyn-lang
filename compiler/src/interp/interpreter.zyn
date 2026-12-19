@@ -2480,6 +2480,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__conditionWait", 2, 2)
         function("__conditionNotify", 2, 2)
         function("__cpuCount", 0, 0)
+        function("__netConnect", 3, 3)
+        function("__netSetTimeout", 2, 2)
+        function("__netStartTls", 2, 2)
+        function("__netListen", 2, 2)
+        function("__netAccept", 2, 2)
+        function("__netReadLine", 1, 1)
+        function("__netRead", 2, 2)
+        function("__netReadChunked", 1, 1)
+        function("__netWrite", 2, 2)
+        function("__netClose", 1, 1)
         function("panic", 1, 1)
         function("assert", 1, 2)
         function("assertEq", 2, 2)
@@ -3481,6 +3491,63 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 return UNIT
             }
             "__cpuCount" -> return cpuCount()
+            "__netConnect" -> {
+                let host = strArg(a[0], "connect", p)
+                let port = intArg(a[1], "connect", p)
+                let millis = intArg(a[2], "connect", p)
+                return listOfStrings(waitingOn(turns, { __netConnect(host, port, millis) }))
+            }
+            "__netSetTimeout" -> {
+                let id = intArg(a[0], "setTimeout", p)
+                let millis = intArg(a[1], "setTimeout", p)
+                hostErrors(p, { __netSetTimeout(id, millis) })
+                return UNIT
+            }
+            "__netStartTls" -> {
+                let id = intArg(a[0], "startTls", p)
+                let host = strArg(a[1], "startTls", p)
+                var result: String? = null
+                hostErrors(p, { result = waitingOn(turns, { __netStartTls(id, host) }) })
+                return result
+            }
+            "__netListen" -> return listOfStrings(__netListen(strArg(a[0], "listen", p), intArg(a[1], "listen", p)))
+            "__netAccept" -> {
+                let id = intArg(a[0], "accept", p)
+                let millis = intArg(a[1], "accept", p)
+                var result = listOf<String>()
+                hostErrors(p, { result = waitingOn(turns, { __netAccept(id, millis) }) })
+                return listOfStrings(result)
+            }
+            "__netReadLine" -> {
+                let id = intArg(a[0], "readLine", p)
+                var result: String? = null
+                hostErrors(p, { result = waitingOn(turns, { __netReadLine(id) }) })
+                return result
+            }
+            "__netRead" -> {
+                let id = intArg(a[0], "read", p)
+                let count = intArg(a[1], "read", p)
+                var result = ""
+                hostErrors(p, { result = waitingOn(turns, { __netRead(id, count) }) })
+                return result
+            }
+            "__netReadChunked" -> {
+                let id = intArg(a[0], "readChunked", p)
+                var result = ""
+                hostErrors(p, { result = waitingOn(turns, { __netReadChunked(id) }) })
+                return result
+            }
+            "__netWrite" -> {
+                let id = intArg(a[0], "write", p)
+                let text = strArg(a[1], "write", p)
+                var result: String? = null
+                hostErrors(p, { result = waitingOn(turns, { __netWrite(id, text) }) })
+                return result
+            }
+            "__netClose" -> {
+                __netClose(intArg(a[0], "close", p))
+                return UNIT
+            }
             "__utcOffsetSeconds" -> return __utcOffsetSeconds(intArg(a[0], "utcOffset", p))
             "__randomSeed" -> return __randomSeed()
             "__splitMix" -> return __splitMix(intArg(a[0], "random", p), intArg(a[1], "random", p))

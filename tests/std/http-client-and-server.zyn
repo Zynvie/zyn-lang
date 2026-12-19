@@ -1,0 +1,73 @@
+import std.http.*
+
+fn route(req: HttpRequest): HttpResponse {
+    if req.path == "/hello" {
+        return textResponse("Hello, {req.query["name"] ?? "you"}!")
+    }
+    if req.path == "/echo" {
+        let kind = req.header("content-type") ?? "none"
+        return textResponse("{req.method} {req.body} ({kind}, {req.header("X-Test") ?? "no X-Test"})")
+    }
+    if req.path == "/page" {
+        return htmlResponse("<h1>Hi</h1>").withHeader("X-Served-By", "zyn")
+    }
+    if req.path == "/old" {
+        return HttpResponse(302, "", [HttpHeader("Location", "/hello?name=redirected")])
+    }
+    if req.path == "/form" {
+        return HttpResponse(303, "", [HttpHeader("Location", "echo")])
+    }
+    if req.path == "/loop" {
+        return HttpResponse(302, "", [HttpHeader("Location", "/loop")])
+    }
+    if req.path == "/created" {
+        return jsonResponse("\{\"id\": 7}", 201)
+    }
+    if req.path == "/fail" {
+        panic("the handler broke")
+    }
+    return textResponse("Nothing at {req.path}", 404)
+}
+
+fn main() {
+    let server = startServer(0, { req -> route(req) }).unwrap()
+    let base = server.url()
+    println(base.startsWith("http://localhost:"))
+
+    // Query values are decoded
+    let hello = httpGet("{base}/hello?name=Ada%20Lovelace").unwrap()
+    println("{hello.status} {hello.body} | {hello.header("CONTENT-TYPE")} | {hello.isSuccess()}")
+
+    // Bodies are UTF-8 both ways, and headers go along
+    let headers = mutableMapOf<String, String>()
+    headers["X-Test"] = "yes"
+    println(httpPost("{base}/echo", "héllo wörld ✓", headers = headers).unwrap().body)
+    println(httpPost("{base}/echo", "\{}", contentType = "application/json").unwrap().body)
+    println(httpRequest("PUT", "{base}/echo", "new").unwrap().body)
+    println(httpRequest("delete", "{base}/echo").unwrap().body)
+
+    // Headers set with withHeader, and other statuses
+    let page = httpGet("{base}/page").unwrap()
+    println("{page.body} {page.header("x-served-by")} {page.header("Content-Length")}")
+    let created = httpGet("{base}/created").unwrap()
+    println("{created.status} {created.body} {created.isSuccess()}")
+    let missing = httpGet("{base}/missing/a%2Fb").unwrap()
+    println("{missing.status} {missing.body} {missing.isSuccess()}")
+
+    // HEAD gets the headers only
+    let head = httpRequest("HEAD", "{base}/hello").unwrap()
+    println("{head.status} '{head.body}' {head.header("Content-Length")}")
+
+    // Redirects are followed: a 303 turns a POST into a GET
+    println(httpGet("{base}/old").unwrap().body)
+    println(httpPost("{base}/form", "sent").unwrap().body)
+    let notFollowed = httpRequest("GET", "{base}/old", followRedirects = false).unwrap()
+    println("{notFollowed.status} {notFollowed.header("location")}")
+    println(httpGet("{base}/loop").isErr())
+
+    // A handler that fails gives a 500, and the error goes to the error output
+    println(httpGet("{base}/fail").unwrap().status)
+
+    server.stop()
+    println("stopped")
+}

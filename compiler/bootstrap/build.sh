@@ -49,11 +49,17 @@ mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$runtime"/zyn.h "$runtime"/zyn_std.h "$runtime"/*.c "$work"/
+cp -R "$runtime/tls" "$work/tls"
 cp "$here/zyn.c" "$work/program.c"
+# zyn has TLS, for programs that zyn run runs, from the copy of Mbed TLS in runtime/tls
+libs="-lm"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) libs="-lm -lws2_32 -lcrypt32" ;;
+esac
 
 echo "Building zyn from zyn.c ..."
-(cd "$work" && "$@" cc -O2 -std=gnu11 -w -o "$zyn" \
-    program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c -lm)
+(cd "$work" && "$@" cc -O2 -std=gnu11 -w -DZYN_TLS -Itls/include -Itls/library -o "$zyn" \
+    program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c zyn_net.c zyn_tls.c tls/library/*.c $libs)
 
 # compiler/src/check/builtins.zyn and gen/runtime.zyn hold lib/ and runtime/: they must be up to date
 if $update; then

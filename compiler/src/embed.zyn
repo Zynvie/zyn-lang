@@ -22,7 +22,10 @@ let JVM_RUNTIME_NAMES = ["Fn.java", "Range.java", "Record.java", "RecordShape.ja
     "ZynException.java", "ZynExit.java"]
 
 // The C runtime's files, in the order they're compiled
-let RUNTIME_NAMES = ["zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c", "zyn_gc.c", "zyn_system.c"]
+let RUNTIME_NAMES = ["zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c", "zyn_gc.c", "zyn_system.c", "zyn_net.c"]
+
+// The folders of runtime/tls with the C files of Mbed TLS, for programs that use std.http
+let TLS_FOLDERS = ["tls/include", "tls/include/mbedtls", "tls/include/psa", "tls/library"]
 
 fn main(args: List<String>) {
     let check = args.contains("--check")
@@ -30,6 +33,7 @@ fn main(args: List<String>) {
     for file in [
         GeneratedFile("check/builtins.zyn", builtinSources()),
         GeneratedFile("gen/runtime.zyn", runtimeSources()),
+        GeneratedFile("gen/tlsfiles.zyn", tlsSources()),
         GeneratedFile("check/javahelper.zyn", javaHelperSource()),
         GeneratedFile("gen/jvmruntime.zyn", jvmRuntimeSources()),
         GeneratedFile("docsite/siteassets.zyn", siteAssetsSource()),
@@ -108,6 +112,26 @@ fn runtimeSources(): String {
         "// compiler/src/embed.zyn writes this file: change runtime/ instead.\n\n" +
         "data RuntimeFile(name: String, text: String)\n\n" +
         "let RUNTIME_FILES = [\n" + files.joinToString(",\n") + "\n]\n"
+}
+
+// gen/tlsfiles.zyn: Mbed TLS and zyn_tls.c, each file as one string, since there are many lines
+fn tlsSources(): String {
+    let names = mutableListOf("zyn_tls.c")
+    for folder in TLS_FOLDERS {
+        for f in listFiles("{ROOT}/runtime/{folder}").unwrap() {
+            if f.endsWith(".c") || f.endsWith(".h") {
+                names.add("{folder}/{f}")
+            }
+        }
+    }
+    let files = names.map({ name ->
+        let text = readFile("{ROOT}/runtime/{name}").unwrap()
+        "        RuntimeFile(\"{name}\", \"" + zynEscape(text).replace("\n", "\\n") + "\")"
+    })
+    return "// Zyn's TLS: runtime/zyn_tls.c and the copy of Mbed TLS in runtime/tls, which native builds of programs that use\n" +
+        "// std.http compile too. compiler/src/embed.zyn writes this file: change runtime/ instead.\n\n" +
+        "import gen.runtime.\{RuntimeFile}\n\n" +
+        "fn tlsFiles(): List<RuntimeFile> = [\n" + files.joinToString(",\n") + "\n]\n"
 }
 
 // gen/jvmruntime.zyn

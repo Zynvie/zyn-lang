@@ -182,9 +182,8 @@ fn walkStmt(s: Stmt, onExpr: (Expr) -> Unit, onStmt: (Stmt) -> Unit) {
         ExprStmt(e, _, _) -> onExpr(e)
         LetStmt(d) -> onExpr(d.value)
         AssignStmt(target, _, value, _, _) -> {
-            if !(target is Variable) {
-                onExpr(target)
-            }
+            // A plain `x = ...` visits `x` too, so an assignment inside an if or match branch counts as a use
+            onExpr(target)
             onExpr(value)
         }
         ReturnStmt(value, _, _) -> {

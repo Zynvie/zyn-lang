@@ -266,7 +266,21 @@
     "awaitAll": "Waits for every task and gives their values, in the tasks' order. Fails with the first failed task's error.",
     "List.mapConcurrently": "Applies `transform` to every item at the same time, in up to `maxTasks` tasks, and gives the results in the items' order. For work that takes a while for each item.",
     "cpuCount": "How many cores the computer has: how many tasks can run at once.",
-    "Lock.withLock": "Runs `action` while holding the lock, and gives its value. The lock is let go even if `action` fails."
+    "Lock.withLock": "Runs `action` while holding the lock, and gives its value. The lock is let go even if `action` fails.",
+    "httpGet": "Gets `url` (`http://` or `https://`) and gives `Ok` with the server's response, whatever its status, or `Err` saying why there was none: the server can't be reached, it took longer than `timeout`, its certificate isn't trusted, ... Redirects are followed, and `headers` are sent along with the request.",
+    "httpPost": "Posts `body` to `url`, with the Content-Type `contentType`, and gives the response as `httpGet` does.",
+    "httpRequest": "Sends a request with any `method` (GET, POST, PUT, DELETE, ...), and a `body` if it has one, and gives the response as `httpGet` does. Up to 10 redirects are followed, unless `followRedirects` is false.",
+    "urlEncode": "`text` made safe to put in a URL's path or query string: everything but letters, digits and `-_.~` is written as `%XX`.",
+    "urlDecode": "`text` with its `%XX` turned back into what they stand for, and `+` into spaces.",
+    "textResponse": "A response with a plain text body, for a server's handler to return.",
+    "htmlResponse": "A response with an HTML page, for a server's handler to return.",
+    "jsonResponse": "A response with JSON text (from `std.json`'s `stringify`, say), for a server's handler to return.",
+    "HttpResponse.header": "The value of the header `name`, whatever its case, or `null` if there's none.",
+    "HttpResponse.isSuccess": "True for a status from 200 to 299: the request worked.",
+    "HttpResponse.withHeader": "The same response, with the header `name` set to `value`.",
+    "HttpRequest.header": "The value of the header `name`, whatever its case, or `null` if there's none.",
+    "startServer": "Starts a server on `port` that answers each request with what `handler` returns, while the rest of the program goes on. Each request is answered in a task of its own, so `handler` can run in several at once. Port 0 picks a free port. It listens on `host`: `127.0.0.1` is for this computer only, `0.0.0.0` for other computers too. `Err` if it can't start, like when the port is in use.",
+    "serve": "Runs a server on `port` until the program is stopped (see `startServer`). `Err` if it can't start."
   },
   "properties": [
     {
@@ -335,6 +349,10 @@
     "Lock": "Lets one task at a time run the code that changes shared data. `withLock { ... }` holds it while the code runs and lets go even if it fails; `lock()`, `tryLock()` and `unlock()` do it by hand. A task can't lock a lock it holds already.",
     "Condition": "Lets tasks wait, holding its lock, until another task says something changed. `wait()` lets go of the lock while it waits (optionally for at most a `Duration`), `notify()` wakes one waiting task and `notifyAll()` all of them.",
     "Channel": "Passes values from tasks that send them to tasks that receive them, in order. `send` adds one (waiting while a channel with a `capacity` is full), `receive` waits for the next (`null` once it's closed and empty), `tryReceive` doesn't wait, `close` ends it and `forEach` receives every value until then.",
-    "AtomicInt": "An `Int` that tasks can change at the same time: `incrementAndGet()`, `addAndGet(n)`, `compareAndSet(expected, new)`, `get()` and `set(n)` each happen whole."
+    "AtomicInt": "An `Int` that tasks can change at the same time: `incrementAndGet()`, `addAndGet(n)`, `compareAndSet(expected, new)`, `get()` and `set(n)` each happen whole.",
+    "HttpResponse": "What a server answered: its `status` (200 for OK, 404 for Not Found, ...), its `body` and its `headers`. A server's handler returns one too, usually made with `textResponse`, `htmlResponse` or `jsonResponse`.",
+    "HttpRequest": "A request that came to a server: its `method`, its `path` (like `/users/7`), the values in its `query` string (`?page=2`), its `headers` and `body`, and the `remoteAddress` of the computer that sent it.",
+    "HttpHeader": "A header of a request or a response, like `Content-Type: text/html`.",
+    "HttpServer": "A server that `startServer` started. `port` is the port it listens on, `url()` its address on this computer, `stop()` stops it taking requests and waits for it, and `await()` waits until it's stopped."
   }
 }

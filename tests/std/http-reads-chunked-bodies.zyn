@@ -1,0 +1,19 @@
+import std.http.{httpGet}
+import std.concurrent.{spawn}
+
+// A server written with the connection built-ins, to send what std.http's own server doesn't: a chunked body
+fn main() {
+    let listening = __netListen("127.0.0.1", 0)
+    let listener = listening[1].toIntOrNull() ?? -1
+    let task = spawn({
+        let accepted = __netAccept(listener, 10000)
+        let connection = accepted[1].toIntOrNull() ?? -1
+        while (__netReadLine(connection) ?? "").isNotEmpty() {}
+        __netWrite(connection, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n9;note=x\r\n, chunks!\r\n0\r\nX-Trailer: 1\r\n\r\n")
+        __netClose(connection)
+    })
+    let response = httpGet("http://127.0.0.1:{listening[2]}/").unwrap()
+    println("{response.status} {response.body}")
+    task.await()
+    __netClose(listener)
+}

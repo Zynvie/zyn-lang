@@ -71,6 +71,16 @@ ZynVal zs_fn___conditionNew__v(ZynVal lock, int line);
 bool zs_fn___conditionWait__vi(ZynVal condition, int64_t millis, int line);
 void zs_fn___conditionNotify__vb(ZynVal condition, bool all, int line);
 int64_t zs_fn___cpuCount__(int line);
+ZynVal zs_fn___netConnect__sii(ZynString* host, int64_t port, int64_t millis, int line);
+void zs_fn___netSetTimeout__ii(int64_t id, int64_t millis, int line);
+ZynVal zs_fn___netStartTls__is(int64_t id, ZynString* host, int line);
+ZynVal zs_fn___netListen__si(ZynString* host, int64_t port, int line);
+ZynVal zs_fn___netAccept__ii(int64_t id, int64_t millis, int line);
+ZynVal zs_fn___netReadLine__i(int64_t id, int line);
+ZynString* zs_fn___netRead__ii(int64_t id, int64_t count, int line);
+ZynString* zs_fn___netReadChunked__i(int64_t id, int line);
+ZynVal zs_fn___netWrite__is(int64_t id, ZynString* text, int line);
+void zs_fn___netClose__i(int64_t id, int line);
 
 int64_t zs_seq_count__(ZynVal seq, int line);
 bool zs_seq_any__(ZynVal seq, int line);

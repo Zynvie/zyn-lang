@@ -34,6 +34,7 @@ version=$(tr -d '\r\n' < "$repo/lib/version.txt")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$repo"/runtime/zyn.h "$repo"/runtime/zyn_std.h "$repo"/runtime/*.c "$work"/
+cp -R "$repo/runtime/tls" "$work/tls"
 cp "$here/zyn.c" "$work/program.c"
 
 # Zyn's name for each system, and Zig's
@@ -44,11 +45,12 @@ echo "Building zyn $version for every system ..."
 pids=""
 for target in $targets; do
     system=${target%%:*}
-    case $system in windows-*) exe=zyn.exe ;; *) exe=zyn ;; esac
+    case $system in windows-*) exe=zyn.exe; libs="-lm -lws2_32 -lcrypt32" ;; *) exe=zyn; libs="-lm" ;; esac
     mkdir -p "$work/$system"
-    # Each in the background: a build takes a minute, on one core
-    (cd "$work" && "$@" cc -target "${target#*:}" -O2 -s -std=gnu11 -w -o "$system/$exe" \
-        program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c -lm && echo "  $system") &
+    # Each in the background: a build takes a minute, on one core. zyn has TLS (from runtime/tls) for zyn run.
+    (cd "$work" && "$@" cc -target "${target#*:}" -O2 -s -std=gnu11 -w -DZYN_TLS -Itls/include -Itls/library \
+        -o "$system/$exe" program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c zyn_net.c zyn_tls.c \
+        tls/library/*.c $libs && echo "  $system") &
     pids="$pids $!"
 done
 failed=false
