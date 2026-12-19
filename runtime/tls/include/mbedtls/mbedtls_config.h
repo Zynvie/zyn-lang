@@ -8,6 +8,9 @@
 #define MBEDTLS_HAVE_TIME
 #define MBEDTLS_HAVE_TIME_DATE
 #define MBEDTLS_PLATFORM_C
+/* The C library's own snprintf, also on Windows, where the C runtime Zig links (UCRT) has one that works */
+#define MBEDTLS_PLATFORM_SNPRINTF_MACRO snprintf
+#define MBEDTLS_PLATFORM_VSNPRINTF_MACRO vsnprintf
 #define MBEDTLS_THREADING_C
 #define MBEDTLS_THREADING_ALT
 

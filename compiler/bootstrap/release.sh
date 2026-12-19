@@ -45,7 +45,7 @@ echo "Building zyn $version for every system ..."
 pids=""
 for target in $targets; do
     system=${target%%:*}
-    case $system in windows-*) exe=zyn.exe; libs="-lm -lws2_32 -lcrypt32" ;; *) exe=zyn; libs="-lm" ;; esac
+    case $system in windows-*) exe=zyn.exe; libs="-lm -lws2_32 -lcrypt32 -lbcrypt" ;; *) exe=zyn; libs="-lm" ;; esac
     mkdir -p "$work/$system"
     # Each in the background: a build takes a minute, on one core. zyn has TLS (from runtime/tls) for zyn run.
     (cd "$work" && "$@" cc -target "${target#*:}" -O2 -s -std=gnu11 -w -DZYN_TLS -Itls/include -Itls/library \

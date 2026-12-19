@@ -54,7 +54,7 @@ cp "$here/zyn.c" "$work/program.c"
 # zyn has TLS, for programs that zyn run runs, from the copy of Mbed TLS in runtime/tls
 libs="-lm"
 case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) libs="-lm -lws2_32 -lcrypt32" ;;
+    MINGW*|MSYS*|CYGWIN*) libs="-lm -lws2_32 -lcrypt32 -lbcrypt" ;;
 esac
 
 echo "Building zyn from zyn.c ..."
