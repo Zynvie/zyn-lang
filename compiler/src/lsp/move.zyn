@@ -1,0 +1,460 @@
+// "Move to another file…": a top-level declaration moved to another file (made if it's missing), with the imports
+// fixed: the new file imports what the declaration uses, the files that imported it from the old file import it
+// from the new one, and the old file imports it if the rest of it still uses it
+
+import syntax.token.{Pos}
+import syntax.ast.{Stmt, Visibility, stmtId}
+import lsp.analysis.{Analysis}
+import lsp.imports.{TextChange, ImportLine, importLines, renderAnyImport, addImport, usesName, isMultiline}
+import lsp.index.{SymbolIndex}
+import lsp.intentions.{Source, before, utf16Count, charIndex}
+import lsp.refactorings.{FileEdits, nameAfter, onName, leadingSpacesOf}
+import lsp.uris.{fileOf, uriOf}
+
+// A declaration that can be moved: its statement, name, where its name is, and whether it's private
+data Movable(stmt: Stmt, name: String, namePos: Pos, start: Pos, isPrivate: Bool, what: String)
+
+// What moving gives: the file it goes to (and whether it has to be made), and the edits to every file
+class Moved(let targetUri: String, let create: Bool, let targetText: String, let files: List<FileEdits>)
+
+// The top-level declaration whose name is at [cursor]
+fn movableAt(a: Analysis, cursor: Pos): Movable? {
+    let program = a.program
+    if program == null || a.tokens == null {
+        return null
+    }
+    let src = Source(a)
+    for s in program {
+        let m = movableOf(src, s)
+        if m != null && onName(cursor, m.namePos, m.name) {
+            return m
+        }
+    }
+    return null
+}
+
+fn movableOf(src: Source, s: Stmt): Movable? {
+    // name, declaration keyword's place, the first annotation's place, private, what it is
+    let found: Movable? = match s {
+        FnDecl(f) -> if f.name == "main" { null } else { Movable(s, f.name, f.pos, firstOf(f.pos, f.annotations.map({ x -> x.pos })), f.visibility == Private, "function") }
+        ClassDecl(k) -> Movable(s, k.name, k.pos, firstOf(k.pos, k.annotations.map({ x -> x.pos })), k.visibility == Private, if k.isInterface { "interface" } else { "class" })
+        DataDecl(d) -> Movable(s, d.name, d.pos, d.pos, d.visibility == Private, "type")
+        EnumDecl(d) -> Movable(s, d.name, d.pos, d.pos, d.visibility == Private, "enum")
+        LetStmt(d) -> if d.name.startsWith("__") { null } else { Movable(s, d.name, d.pos, firstOf(d.pos, d.annotations.map({ x -> x.pos })), d.visibility == Private, "value") }
+        _ -> null
+    }
+    if found == null {
+        return null
+    }
+    let namePos = nameAfter(src, found.namePos, found.name)
+    if namePos == null {
+        return null
+    }
+    return Movable(found.stmt, found.name, namePos, found.start, found.isPrivate, found.what)
+}
+
+fn firstOf(p: Pos, others: List<Pos>): Pos {
+    var first = p
+    for o in others {
+        if before(o, first) {
+            first = o
+        }
+    }
+    return first
+}
+
+// The file to suggest: next to this one, named after the declaration (Shape → shape.zyn), written from where the
+// project's imports start ([base])
+fn suggestedTarget(file: String, base: String, name: String): String {
+    let dir = parentDir(file)
+    let rel = if dir.length > base.length && dir.startsWith(base) { dir.substring(base.length + 1) + "/" } else { "" }
+    let lower = if name.isEmpty() { name } else { name.substring(0, 1).lowercase() + name.substring(1) }
+    return rel + lower + ".zyn"
+}
+
+fn parentDir(file: String): String {
+    let i = file.replace("\\", "/").lastIndexOf("/")
+    return if i <= 0 { "/" } else { file.substring(0, i) }
+}
+
+// The file [typed] names: `util/shapes.zyn`, or the module `util.shapes`, from [base]
+fn targetFile(base: String, typed: String): String? {
+    var t = typed.trim().replace("\\", "/")
+    if t.isEmpty() {
+        return null
+    }
+    if !t.endsWith(".zyn") {
+        if t.contains("/") {
+            return null
+        }
+        t = t.replace(".", "/") + ".zyn"
+    }
+    if t.startsWith("/") {
+        return t
+    }
+    return base + "/" + t
+}
+
+// Moves the declaration at [cursor] to [target] (whose text is [targetText], null if there's no such file).
+// [moduleOf] gives the module a file is imported as (null if the project can't import it)
+fn moveDeclarationTo(a: Analysis, cursor: Pos, target: String, targetText: String?, moduleOf: (String) -> String?, index: () -> SymbolIndex, analysisOf: (String) -> Analysis?): Result<Moved, String> {
+    let m = movableAt(a, cursor)
+    if m == null {
+        return Err("Put the cursor on the name of a top-level function, class, type or value")
+    }
+    let program = a.program ?? []
+    let src = Source(a)
+    let sourceFile = fileOf(a.uri) ?? a.file
+    if target == sourceFile {
+        return Err("'{m.name}' is in that file already")
+    }
+    if !target.endsWith(".zyn") {
+        return Err("Zyn files end in .zyn")
+    }
+    let sourceModule = moduleOf(sourceFile)
+    let targetModule = moduleOf(target)
+    if sourceModule == null || targetModule == null {
+        return Err("The project can't import {target}: it has to be in the project's source folder")
+    }
+    let end = a.ends[stmtId(m.stmt)]
+    if end == null {
+        return Err("'{m.name}' isn't finished")
+    }
+    let lines = src.lines
+    let lead = lines[m.start.line - 1].substring(0, charIndex(lines[m.start.line - 1], m.start.col - 1))
+    if !lead.isBlank() || lines[end.line - 1].substring(charIndex(lines[end.line - 1], end.col - 1)).trim().isNotEmpty() {
+        return Err("'{m.name}' shares its lines with other code")
+    }
+    // Its lines, with the comment above it
+    var first = m.start.line
+    while first > 1 && lines[first - 2].trim().startsWith("//") {
+        first -= 1
+    }
+    let declText = lines.drop(first - 1).take(end.line - first + 1).joinToString("\n")
+    // The lines that go from this file: and a blank line around it
+    var last = end.line
+    if (first == 1 || lines[first - 2].isBlank()) && last < lines.size && lines[last].isBlank() {
+        last += 1
+    } else if last == lines.size {
+        while first > 1 && lines[first - 2].isBlank() {
+            first -= 1
+        }
+    }
+    let kept = mutableListOf<String>()
+    for i in 0..<lines.size {
+        if i < first - 1 || i >= last {
+            kept.add(lines[i])
+        }
+    }
+    var sourceText = kept.joinToString("\n")
+    let key = src.a.index().keyAt(a.uri, m.namePos.line, m.namePos.col)
+    if key == null {
+        return Err("'{m.name}' isn't known yet: save the file and try again")
+    }
+    let uses = index().of(key).filter({ o -> !o.isDeclaration })
+    let usedHere = uses.any({ o -> o.uri == a.uri && (o.line < first || o.line > end.line) && !isImportLine(lines, o.line) })
+    if m.isPrivate && usedHere {
+        return Err("'{m.name}' is private and the rest of this file uses it: make it public first")
+    }
+    // What it needs imported: what this file imports and it uses, and this file's other declarations it uses
+    let needed = mutableListOf<ImportLine>()
+    let declCode = codeOnly(declText)
+    for imp in importLines(a.text) {
+        let names = imp.names
+        if names == null {
+            if usesName(declCode, imp.aliases[imp.path.last()] ?? imp.path.last()) {
+                needed.add(imp)
+            }
+        } else if names.contains("*") {
+            if starUsed(imp, first, end.line, a, moduleOf) {
+                needed.add(imp)
+            }
+        } else {
+            let used = names.filter({ n -> usesName(declCode, imp.aliases[n] ?? n) })
+            if used.isNotEmpty() {
+                needed.add(ImportLine(imp.line, imp.path, used, imp.java, imp.aliases, imp.endLine))
+            }
+        }
+    }
+    for s in program {
+        let other = movableOf(src, s)
+        if other == null || other.name == m.name || stmtId(s) == stmtId(m.stmt) || !usesName(declCode, other.name) {
+            continue
+        }
+        if other.isPrivate {
+            return Err("'{m.name}' uses the private {other.what} '{other.name}', which stays here: make it public or move it first")
+        }
+        needed.add(ImportLine(-1, sourceModule.split("."), [other.name], false, mutableMapOf<String, String>(), -1))
+    }
+    // The other file
+    let targetUri = uriOf(target)
+    var newTarget = withoutImported(targetText ?? "", sourceModule, m.name)
+    newTarget = withoutTrailingBlankLines(newTarget)
+    newTarget = if newTarget.isBlank() { declText + "\n" } else { newTarget + "\n\n" + declText + "\n" }
+    for imp in needed {
+        if imp.path.joinToString(".") == targetModule && !imp.java {
+            continue
+        }
+        newTarget = withImport(newTarget, imp)
+    }
+    // This file: it imports the declaration if it still uses it, and stops importing what only the declaration used
+    if usedHere {
+        sourceText = applied(sourceText, addImport(sourceText, targetModule, m.name, false))
+    }
+    for imp in needed {
+        let names = imp.names
+        if imp.line < 0 || names == null || names.contains("*") {
+            continue
+        }
+        for n in names {
+            if !usesName(codeOnly(withoutImportLines(sourceText)), imp.aliases[n] ?? n) {
+                sourceText = withoutImported(sourceText, imp.path.joinToString("."), n, imp.java)
+            }
+        }
+    }
+    let files = mutableListOf<FileEdits>()
+    let sourceEdit = difference(a.text, sourceText)
+    files.add(FileEdits(a.uri, if sourceEdit != null { [sourceEdit] } else { [] }))
+    if targetText != null {
+        let e = difference(targetText, newTarget)
+        if e != null {
+            files.add(FileEdits(targetUri, [e]))
+        }
+    }
+    // The files that import it from here import it from the other file
+    let others = mutableListOf<String>()
+    for o in uses {
+        if o.uri != a.uri && o.uri != targetUri && !others.contains(o.uri) {
+            others.add(o.uri)
+        }
+    }
+    for uri in others {
+        let text = analysisOf(uri)?.text
+        if text == null {
+            continue
+        }
+        let path = sourceModule.split(".")
+        let imports = importLines(text)
+        let named = imports.find({ l -> !l.java && l.path == path && (l.names ?? []).contains(m.name) })
+        let star = imports.find({ l -> !l.java && l.path == path && (l.names ?? []).contains("*") })
+        let whole = imports.find({ l -> !l.java && l.path == path && l.names == null })
+        var updated = text
+        if named != null {
+            updated = withoutImported(updated, sourceModule, m.name)
+        } else if star == null && whole != null {
+            return Err("{nameOfFile(uri)} uses '{m.name}' through `import {sourceModule}`: import it by name there first")
+        }
+        if named != null || star != null {
+            updated = applied(updated, addImport(updated, targetModule, m.name, false))
+        }
+        let e = difference(text, updated)
+        if e != null {
+            files.add(FileEdits(uri, [e]))
+        }
+    }
+    return Ok(Moved(targetUri, targetText == null, newTarget, files))
+}
+
+fn nameOfFile(uri: String): String = uri.substring(uri.lastIndexOf("/") + 1)
+
+fn isImportLine(lines: List<String>, line: Int): Bool {
+    if line < 1 || line > lines.size {
+        return false
+    }
+    let t = lines[line - 1].trim()
+    return t.startsWith("import ") || t.startsWith("jimport ")
+}
+
+// Whether the declaration uses something that [imp] (`import a.b.*`) brings in: a name in it whose declaration is
+// in that module, or for a std module, anything (its names aren't in the index)
+fn starUsed(imp: ImportLine, first: Int, last: Int, a: Analysis, moduleOf: (String) -> String?): Bool {
+    let module = imp.path.joinToString(".")
+    if imp.java || imp.path.first() == "std" {
+        return true
+    }
+    for k, list in a.index().occurrences {
+        if k.uri == a.uri {
+            continue
+        }
+        let f = fileOf(k.uri)
+        if f == null || moduleOf(f) != module {
+            continue
+        }
+        if list.any({ o -> o.uri == a.uri && o.line >= first && o.line <= last }) {
+            return true
+        }
+    }
+    return false
+}
+
+// [text] without what's in strings and comments, so a name written there doesn't count as used
+fn codeOnly(text: String): String {
+    let out = StringBuilder()
+    var i = 0
+    let n = text.length
+    while i < n {
+        let ch = text[i]
+        if ch == '/' && i + 1 < n && text[i + 1] == '/' {
+            while i < n && text[i] != '\n' {
+                i += 1
+            }
+        } else if ch == '"' {
+            // A string: what's inside `{ }` is code
+            out.append(' ')
+            i += 1
+            var depth = 0
+            while i < n && (depth > 0 || text[i] != '"') {
+                let c = text[i]
+                if c == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if c == '{' {
+                    depth += 1
+                    out.append(' ')
+                } else if c == '}' && depth > 0 {
+                    depth -= 1
+                    out.append(' ')
+                } else if depth > 0 {
+                    out.append(c)
+                }
+                i += 1
+            }
+            i += 1
+        } else {
+            out.append(ch)
+            i += 1
+        }
+    }
+    return out.toString()
+}
+
+fn withoutImportLines(text: String): String {
+    let lines = text.lines()
+    let skip = mutableSetOf<Int>()
+    for l in importLines(text) {
+        for i in l.line..l.endLine {
+            skip.add(i)
+        }
+    }
+    let kept = mutableListOf<String>()
+    for i in 0..<lines.size {
+        if !skip.contains(i) {
+            kept.add(lines[i])
+        }
+    }
+    return kept.joinToString("\n")
+}
+
+// [text] without [name] in its import from [module] (the whole import line goes if that's all it imports)
+fn withoutImported(text: String, module: String, name: String, java: Bool = false): String {
+    let path = module.split(".")
+    let line = importLines(text).find({ l -> l.java == java && l.path == path && (l.names ?? []).contains(name) })
+    if line == null {
+        return text
+    }
+    let lines = text.lines()
+    let rest = (line.names ?? []).filter({ n -> n != name })
+    if rest.isEmpty() {
+        let without = applied(text, TextChange(line.line, 0, line.endLine + 1, 0, ""))
+        // The last import: the blank line after the imports goes too
+        if importLines(without).isEmpty() && line.line < lines.size - 1 && line.endLine + 1 < lines.size && lines[line.endLine + 1].isBlank() && (line.line == 0 || lines[line.line - 1].isBlank()) {
+            return applied(without, TextChange(line.line, 0, line.line + 1, 0, ""))
+        }
+        return without
+    }
+    let endText = lines[line.endLine]
+    return applied(text, TextChange(line.line, 0, line.endLine, utf16Count(endText), leadingSpacesOf(lines[line.line]) + renderAnyImport(line.path, rest, line.java, line.aliases, line.isMultiline())))
+}
+
+// [text] importing what [imp] imports
+fn withImport(text: String, imp: ImportLine): String {
+    let names = imp.names
+    let hasAlias = imp.aliases.isNotEmpty() && (names ?? [imp.path.last()]).any({ n -> imp.aliases.containsKey(n) })
+    if names != null && !names.contains("*") && !hasAlias {
+        var t = text
+        for n in names {
+            let path = imp.path.joinToString(".")
+            let already = importLines(t).any({ l -> l.java == imp.java && ((l.path == imp.path && (l.names ?? []).contains(n)) || (imp.java && l.names == null && l.path == imp.path + [n])) })
+            if !already {
+                t = applied(t, addImport(t, path, n, imp.java))
+            }
+        }
+        return t
+    }
+    // `import a.b`, `import a.b.*` or an import with `as`: the line as it's written, if it isn't there yet
+    let line = renderAnyImport(imp.path, names, imp.java, imp.aliases)
+    let lines = text.lines()
+    if lines.any({ l -> l.trim() == line }) {
+        return text
+    }
+    let imports = importLines(text)
+    if imports.isEmpty() {
+        var at = 0
+        while at < lines.size && (lines[at].trim().isEmpty() || lines[at].trim().startsWith("//")) {
+            at += 1
+        }
+        return applied(text, TextChange(at, 0, at, 0, line + "\n\n"))
+    }
+    let after = imports.last()
+    let endCol = utf16Count(lines[after.endLine])
+    return applied(text, TextChange(after.endLine, endCol, after.endLine, endCol, "\n" + line))
+}
+
+fn withoutTrailingBlankLines(text: String): String {
+    let lines = text.lines().toMutableList()
+    while lines.isNotEmpty() && lines.last().isBlank() {
+        lines.removeAt(lines.size - 1)
+    }
+    return lines.joinToString("\n")
+}
+
+// [text] with [change] made
+fn applied(text: String, change: TextChange): String {
+    let lines = text.lines()
+    let offset = { line: Int, col: Int ->
+        if line >= lines.size {
+            text.length
+        } else {
+            var n = 0
+            for i in 0..<line {
+                n += lines[i].length + 1
+            }
+            n + charIndex(lines[line], col)
+        }
+    }
+    let from = offset(change.startLine, change.startCol)
+    let to = offset(change.endLine, change.endCol)
+    return text.substring(0, from) + change.newText + text.substring(if to > text.length { text.length } else { to })
+}
+
+// One change from [old] to [new]: the lines between what they start and end with alike (null: they're the same)
+fn difference(old: String, new: String): TextChange? {
+    if old == new {
+        return null
+    }
+    let a = old.split("\n")
+    let b = new.split("\n")
+    var start = 0
+    while start < a.size && start < b.size && a[start] == b[start] {
+        start += 1
+    }
+    var endA = a.size
+    var endB = b.size
+    while endA > start && endB > start && a[endA - 1] == b[endB - 1] {
+        endA -= 1
+        endB -= 1
+    }
+    // Whole lines start..<endA become b's start..<endB
+    let replaced = b.drop(start).take(endB - start)
+    if endA < a.size {
+        let text = if replaced.isEmpty() { "" } else { replaced.joinToString("\n") + "\n" }
+        return TextChange(start, 0, endA, 0, text)
+    }
+    // To the end of the text
+    if start == 0 {
+        return TextChange(0, 0, a.size - 1, utf16Count(a[a.size - 1]), replaced.joinToString("\n"))
+    }
+    let prev = a[start - 1]
+    return TextChange(start - 1, utf16Count(prev), a.size - 1, utf16Count(a[a.size - 1]), if replaced.isEmpty() { "" } else { "\n" + replaced.joinToString("\n") })
+}

@@ -311,6 +311,10 @@ function activate(context) {
       runCommands: true,
       // and "Debug" next to them, for the zyn.debug commands
       debugCommands: true,
+      // and "Change signature…", which asks for the new parameters with zyn.changeSignature
+      changeSignatureCommand: true,
+      // and "Move to another file…", which asks for the file with zyn.moveDeclaration
+      moveDeclarationCommand: true,
     },
     synchronize: { configurationSection: 'zyn' },
   };
@@ -329,6 +333,50 @@ function activate(context) {
       const position = new vscode.Position(line, character);
       const locations = await vscode.commands.executeCommand('vscode.executeReferenceProvider', target, position);
       await vscode.commands.executeCommand('editor.action.showReferences', target, position, locations || []);
+    }),
+    // "Change signature…": asks for the new parameters (and return type), then the server works out the edits to the
+    // function and every call of it
+    vscode.commands.registerCommand('zyn.changeSignature', async (uri, line, character, current) => {
+      const typed = await vscode.window.showInputBox({
+        title: 'Change signature',
+        prompt: 'The new parameters (by name, in their new order), and the return type after them if it changes. New parameters need a default value.',
+        value: current,
+        valueSelection: [1, Math.max(1, current.indexOf(')'))],
+      });
+      if (typed === undefined || typed === current) {
+        return;
+      }
+      const result = await client.sendRequest('workspace/executeCommand', {
+        command: 'zyn.applyChangeSignature',
+        arguments: [uri, line, character, typed],
+      });
+      if (result && result.error) {
+        vscode.window.showErrorMessage(`Zyn: ${result.error}`);
+      } else if (result && result.edit) {
+        await vscode.workspace.applyEdit(await client.protocol2CodeConverter.asWorkspaceEdit(result.edit));
+      }
+    }),
+    // "Move to another file…": asks for the file (made if it's missing), then the server works out the edits, with
+    // the imports in every file fixed
+    vscode.commands.registerCommand('zyn.moveDeclaration', async (uri, line, character, suggested) => {
+      const typed = await vscode.window.showInputBox({
+        title: 'Move to another file',
+        prompt: "The file to move it to, from the project's source folder (util/shapes.zyn, or the module util.shapes). It's made if it's missing.",
+        value: suggested,
+        valueSelection: [Math.max(0, suggested.lastIndexOf('/') + 1), Math.max(0, suggested.length - 4)],
+      });
+      if (!typed) {
+        return;
+      }
+      const result = await client.sendRequest('workspace/executeCommand', {
+        command: 'zyn.applyMoveDeclaration',
+        arguments: [uri, line, character, typed],
+      });
+      if (result && result.error) {
+        vscode.window.showErrorMessage(`Zyn: ${result.error}`);
+      } else if (result && result.edit) {
+        await vscode.workspace.applyEdit(await client.protocol2CodeConverter.asWorkspaceEdit(result.edit));
+      }
     }),
     // The "N implementations" lens: the same view, for the classes and methods that implement it
     vscode.commands.registerCommand('zyn.showImplementations', async (uri, line, character) => {

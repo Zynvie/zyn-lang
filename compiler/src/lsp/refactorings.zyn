@@ -1470,3 +1470,365 @@ fn leadingSpacesOf(line: String): String {
     }
     return line.substring(0, i)
 }
+
+// ---- Change signature, with the new parameters typed in ----
+
+// A function whose signature "Change signature…" can change: where its parameter list's parentheses are, where its
+// return type is written (if it is), and the signature as one line, to start the prompt from
+class SignatureAt(let f: FnNode, let src: Source, let openParen: Pos, let closeParen: Pos, let returnSpan: Span?, let spans: List<Span>, let text: String)
+
+// The function whose name or parameters the cursor is on, if its signature can be changed: not an override, an open
+// or abstract method or an interface's (those would have to change together), and without a vararg
+fn signatureAt(a: Analysis, cursor: Pos): SignatureAt? {
+    let program = a.program
+    if program == null || a.tokens == null || a.checker == null {
+        return null
+    }
+    let src = Source(a)
+    for s in program {
+        match s {
+            FnDecl(f) -> {
+                let found = signatureOf(src, f, null, cursor)
+                if found != null {
+                    return found
+                }
+            }
+            ClassDecl(k) -> for m in k.members {
+                match m {
+                    FnDecl(f) -> {
+                        let found = signatureOf(src, f, k, cursor)
+                        if found != null {
+                            return found
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+    }
+    return null
+}
+
+fn signatureOf(src: Source, f: FnNode, klass: ClassNode?, cursor: Pos): SignatureAt? {
+    let namePos = nameAfter(src, f.pos, f.name)
+    if namePos == null {
+        return null
+    }
+    let onIt = onName(cursor, namePos, f.name) || f.params.any({ p -> onName(cursor, p.pos, p.name) })
+    if !onIt || f.isOverride || f.isOpen || f.isAbstract || (klass != null && klass.isInterface) || f.params.any({ p -> p.vararg }) || f.isOperator || f.isProperty {
+        return null
+    }
+    // The parentheses after the name
+    var i = src.indexAt(namePos)
+    while i >= 0 && i < src.tokens.size && src.tokens[i].type != LPAREN {
+        i += 1
+    }
+    if i < 0 || i >= src.tokens.size {
+        return null
+    }
+    let openParen = src.tokens[i].pos
+    var depth = 0
+    var closeIndex = -1
+    var j = i
+    while j < src.tokens.size {
+        let ty = src.tokens[j].type
+        if ty == LPAREN || ty == LBRACKET || ty == LBRACE {
+            depth += 1
+        } else if ty == RPAREN || ty == RBRACKET || ty == RBRACE {
+            depth -= 1
+            if depth == 0 {
+                closeIndex = j
+                break
+            }
+        }
+        j += 1
+    }
+    if closeIndex < 0 {
+        return null
+    }
+    let closeParen = src.tokens[closeIndex].pos
+    let spans = mutableListOf<Span>()
+    for p in f.params {
+        let end = paramEnd(src, p.pos)
+        if end == null {
+            return null
+        }
+        spans.add(Span(p.pos, end))
+    }
+    // `: Type` after the parentheses, up to the body
+    var returnSpan: Span? = null
+    let afterClose = src.nextAfter(closeIndex)
+    if afterClose >= 0 && src.tokens[afterClose].type == COLON {
+        var k = src.nextAfter(afterClose)
+        let start = if k >= 0 { src.tokens[k].pos } else { null }
+        var last: Token? = null
+        var d = 0
+        while k >= 0 && k < src.tokens.size {
+            let t = src.tokens[k]
+            if d == 0 && (t.type == LBRACE || t.type == EQ || t.type == NEWLINE || t.type == EOF) {
+                break
+            }
+            if t.type == LPAREN || t.type == LBRACKET || t.type == LT {
+                d += 1
+            } else if t.type == RPAREN || t.type == RBRACKET || t.type == GT {
+                d -= 1
+            }
+            last = t
+            k += 1
+        }
+        let l = last
+        if start != null && l != null {
+            returnSpan = Span(start, tokenEnd(l))
+        }
+    }
+    let params = spans.map({ s -> src.slice(s.start, s.end).replace("\n", " ") }).joinToString(", ")
+    let r = returnSpan
+    let text = "({params})" + if r != null { ": " + src.slice(r.start, r.end) } else { "" }
+    return SignatureAt(f, src, openParen, closeParen, returnSpan, spans, text)
+}
+
+// A parameter of the new signature: its name, how it's written, and whether it has a default value
+data NewParam(name: String, text: String, hasDefault: Bool)
+
+data NewSignature(params: List<NewParam>, returnType: String?)
+
+// Reads what was typed in the prompt: `(name: String, count: Int = 1): Bool`, the `: Bool` part optional
+fn parseSignature(typed: String): Result<NewSignature, String> {
+    let t = typed.trim()
+    let usage = "Write the parameters in parentheses, like (name: String, count: Int = 1), and the return type after them if it changes: (name: String): Bool"
+    if !t.startsWith("(") {
+        return Err(usage)
+    }
+    let chars = t.toList()
+    var depth = 0
+    var inString = false
+    var close = -1
+    var i = 0
+    // Where each parameter ends, at the commas between them
+    let cuts = mutableListOf<Int>()
+    while i < chars.size {
+        let ch = chars[i]
+        if inString {
+            if ch == '\\' {
+                i += 1
+            } else if ch == '"' {
+                inString = false
+            }
+        } else if ch == '"' {
+            inString = true
+        } else if ch == '(' || ch == '[' || ch == '{' || ch == '<' {
+            depth += 1
+        } else if ch == ')' || ch == ']' || ch == '}' || (ch == '>' && !(i > 0 && chars[i - 1] == '-')) {
+            depth -= 1
+            if depth == 0 && ch == ')' {
+                close = i
+                break
+            }
+        } else if ch == ',' && depth == 1 {
+            cuts.add(i)
+        }
+        i += 1
+    }
+    if close < 0 {
+        return Err("The parentheses aren't closed. " + usage)
+    }
+    let params = mutableListOf<NewParam>()
+    var from = 1
+    for cut in cuts + [close] {
+        let piece = t.substring(from, cut).trim()
+        from = cut + 1
+        if piece.isEmpty() {
+            if cuts.isEmpty() {
+                continue
+            }
+            return Err("There's an empty parameter between two commas")
+        }
+        if piece.startsWith("vararg ") {
+            return Err("A vararg parameter can't be added here; change the function by hand")
+        }
+        var n = 0
+        while n < piece.length && (piece[n].isLetter() || piece[n].isDigit() || piece[n] == '_') {
+            n += 1
+        }
+        let name = piece.substring(0, n)
+        let rest = piece.substring(n).trim()
+        if name.isEmpty() || name[0].isDigit() || !rest.startsWith(":") {
+            return Err("'{piece}' isn't a parameter: write it as name: Type, or name: Type = default")
+        }
+        params.add(NewParam(name, piece, hasDefaultValue(piece)))
+    }
+    let after = t.substring(close + 1).trim()
+    var returnType: String? = null
+    if after.isNotEmpty() {
+        if !after.startsWith(":") || after.substring(1).trim().isEmpty() {
+            return Err("After the parentheses, only the return type can come, like : Bool")
+        }
+        returnType = after.substring(1).trim()
+    }
+    for k in 0..<params.size {
+        for m in k + 1..<params.size {
+            if params[k].name == params[m].name {
+                return Err("There are two parameters named '{params[k].name}'")
+            }
+        }
+    }
+    return Ok(NewSignature(params, returnType))
+}
+
+// Whether a parameter written as [piece] has `= default` (an `=` that isn't part of `==`, `<=`, `>=`, `!=` or a
+// string)
+fn hasDefaultValue(piece: String): Bool {
+    var inString = false
+    var depth = 0
+    for i in 0..<piece.length {
+        let ch = piece[i]
+        if inString {
+            if ch == '"' && piece[i - 1] != '\\' {
+                inString = false
+            }
+            continue
+        }
+        if ch == '"' {
+            inString = true
+        } else if ch == '(' || ch == '[' || ch == '{' || ch == '<' {
+            depth += 1
+        } else if ch == ')' || ch == ']' || ch == '}' || (ch == '>' && piece[i - 1] != '-') {
+            depth -= 1
+        } else if ch == '=' && depth == 0 {
+            let prev = if i > 0 { piece[i - 1] } else { ' ' }
+            let next = if i + 1 < piece.length { piece[i + 1] } else { ' ' }
+            if next != '=' && next != '>' && prev != '=' && prev != '<' && prev != '>' && prev != '!' {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// The edits that give the function at [cursor] the signature [typed], with every call in the project changed to
+// match: arguments follow their parameters (by name) to their new places, the ones of removed parameters go, and new
+// parameters need a default value so the calls can stay as they are. Err says why it can't be done
+fn changeSignatureTo(a: Analysis, cursor: Pos, typed: String, index: () -> SymbolIndex, analysisOf: (String) -> Analysis?): Result<List<FileEdits>, String> {
+    let at = signatureAt(a, cursor)
+    let c = a.checker
+    if at == null || c == null {
+        return Err("Put the cursor on the name of a function to change its signature (not an override, an open or abstract method, or an interface's)")
+    }
+    let f = at.f
+    let src = at.src
+    let parsed = parseSignature(typed)
+    let signature = match parsed {
+        Ok(s) -> s
+        Err(e) -> return Err(e)
+    }
+    let oldNames = f.params.map({ p -> p.name })
+    for p in signature.params {
+        if !oldNames.contains(p.name) && !p.hasDefault {
+            return Err("The new parameter '{p.name}' needs a default value, like '{p.text} = ...', so the calls can stay as they are")
+        }
+    }
+    // A removed parameter the body still uses
+    let newNames = signature.params.map({ p -> p.name })
+    for p in f.params {
+        if !newNames.contains(p.name) {
+            let used = allExprs([FnDecl(f)]).any({ e -> match e {
+                Variable(_, vp, _) -> {
+                    let d = c.definitions[vp]
+                    d != null && same(d, p.pos)
+                }
+                _ -> false
+            } })
+            if used {
+                return Err("'{f.name}' still uses the parameter '{p.name}': change its body first")
+            }
+        }
+    }
+    let namePos = nameAfter(src, f.pos, f.name)
+    let key = if namePos != null { a.index().keyAt(a.uri, namePos.line, namePos.col) } else { null }
+    if key == null {
+        return Err("'{f.name}' couldn't be found in the project's index")
+    }
+    let sites = callSites(key, index(), analysisOf)
+    if sites == null {
+        return Err("'{f.name}' is used in a way that isn't a call (passed as a value, say), which can't be changed with it")
+    }
+    let edits = EditsByFile()
+    // The declaration
+    edits.add(a.uri, change(Pos(at.openParen.line, at.openParen.col + 1, at.openParen.file), at.closeParen, signature.params.map({ p -> p.text }).joinToString(", ")))
+    let newReturn = signature.returnType
+    let oldReturn = at.returnSpan
+    if newReturn != null {
+        if oldReturn != null {
+            edits.add(a.uri, change(oldReturn.start, oldReturn.end, newReturn))
+        } else {
+            let after = Pos(at.closeParen.line, at.closeParen.col + 1, at.closeParen.file)
+            edits.add(a.uri, change(after, after, ": {newReturn}"))
+        }
+    }
+    // Each call
+    for site in sites {
+        let byName = mutableMapOf<String, String>()
+        let namedBefore = mutableMapOf<String, Bool>()
+        var n = if site.piped { 1 } else { 0 }
+        for arg in site.args {
+            let text = site.src.slice(arg.start, arg.end)
+            let argName = arg.name
+            if argName != null {
+                // The value after `name = `
+                let eq = text.indexOf("=")
+                byName[argName] = if eq >= 0 { text.substring(eq + 1).trim() } else { text }
+                namedBefore[argName] = true
+            } else if n < f.params.size {
+                byName[f.params[n].name] = text
+                n += 1
+            }
+        }
+        let where = "{nameOf(site.uri)}:{site.call.pos.line}"
+        var first = 0
+        var last = signature.params.size
+        if site.piped {
+            if signature.params.isEmpty() || signature.params[0].name != f.params[0].name {
+                return Err("'{f.name}' is called with |> ({where}), so its first parameter has to stay first")
+            }
+            first = 1
+        }
+        if site.trailing {
+            let lambdaParam = f.params[site.positional - 1].name
+            if signature.params.isEmpty() || signature.params.last().name != lambdaParam {
+                return Err("'{f.name}' is called with a lambda after the parentheses ({where}), so '{lambdaParam}' has to stay last")
+            }
+            last = signature.params.size - 1
+        }
+        let parts = mutableListOf<String>()
+        var named = false
+        for k in first..<last {
+            let p = signature.params[k]
+            let value = byName[p.name]
+            if value == null {
+                // Left to its default: the arguments after it need their names
+                named = true
+                continue
+            }
+            if named || namedBefore[p.name] == true {
+                named = true
+                parts.add("{p.name} = {value}")
+            } else {
+                parts.add(value)
+            }
+        }
+        let close = callClose(site.src, site.call)
+        if close == null {
+            return Err("A call of '{f.name}' couldn't be read ({where})")
+        }
+        let text = parts.joinToString(", ")
+        if site.args.isNotEmpty() {
+            edits.add(site.uri, change(site.args.first().start, site.args.last().end, text))
+        } else if text.isNotEmpty() {
+            edits.add(site.uri, change(close, close, text))
+        }
+    }
+    return Ok(edits.files())
+}
+
+fn nameOf(uri: String): String = uri.substring(uri.lastIndexOf("/") + 1)

@@ -42,7 +42,8 @@ import lsp.rewrites.{moreIntentions}
 import lsp.introduce.{moreRefactorings}
 import lsp.fixes.{moreFixes}
 import lsp.completions.{keywordPlace, placeKeywords, placeTemplates}
-import lsp.refactorings.{refactoringsAt, projectRefactoringsAt, FileEdits}
+import lsp.refactorings.{refactoringsAt, projectRefactoringsAt, FileEdits, signatureAt, changeSignatureTo}
+import lsp.move.{movableAt, moveDeclarationTo, suggestedTarget, targetFile}
 import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, callSuffixOf, fnSignature}
 
 // ---- Messages ----
@@ -346,6 +347,10 @@ class LanguageServer(let output: (Json) -> Unit) {
     var previewEdits = false
     // Whether the editor shows progress the server reports
     var workDoneProgress = false
+    // The editor can ask for a new signature and send it back (zyn.changeSignature, then zyn.applyChangeSignature)
+    var changeSignatureCommand = false
+    // and the file to move a declaration to (zyn.moveDeclaration, then zyn.applyMoveDeclaration)
+    var moveDeclarationCommand = false
     // The editor asks for each open document's problems (textDocument/diagnostic) instead of being sent them
     var pullDiagnostics = false
     // ... and can be told to ask again (workspace/diagnostic/refresh)
@@ -720,8 +725,76 @@ class LanguageServer(let output: (Json) -> Unit) {
             "textDocument/linkedEditingRange" -> return linkedEditing(params)
             "workspace/willRenameFiles" -> return willRenameFiles(params)
             // A code lens clicked in an editor that sends its command here (IntelliJ): nothing to do
-            "workspace/executeCommand" -> return JsonNull
+            "workspace/executeCommand" -> return executeCommand(params)
             _ -> panic("Unknown method {method}")
+        }
+    }
+
+    // workspace/executeCommand: zyn.applyChangeSignature (uri, line, character, the new signature) and
+    // zyn.applyMoveDeclaration (uri, line, character, the file) give {"edit": WorkspaceEdit} for the editor to
+    // apply, or {"error": why it can't}
+    fn executeCommand(params: Json): Json {
+        let command = params.get("command")?.text() ?? ""
+        let args = params.get("arguments")?.items() ?? []
+        if command == "zyn.applyMoveDeclaration" && args.size >= 4 {
+            return moveDeclaration(args)
+        }
+        if command != "zyn.applyChangeSignature" || args.size < 4 {
+            return JsonNull
+        }
+        let uri = args[0].text() ?? ""
+        let a = current(uri)
+        if a == null {
+            return jobj(["error": jstr("The file isn't open")])
+        }
+        let cursor = Pos((args[1].int() ?? 0) + 1, (args[2].int() ?? 0) + 1, a.file)
+        return match changeSignatureTo(a, cursor, args[3].text() ?? "", { -> projectIndex(uri) }, { u -> analysisOf(u) }) {
+            Ok(files) -> {
+                let changes = mutableMapOf<String, Json>()
+                for f in files {
+                    changes[f.uri] = jarray(f.edits.map({ e -> textEdit(e) }))
+                }
+                jobj(["edit": jobj(["changes": jobj(changes)])])
+            }
+            Err(e) -> jobj(["error": jstr(e)])
+        }
+    }
+
+    fn moveDeclaration(args: List<Json>): Json {
+        let uri = args[0].text() ?? ""
+        let a = current(uri)
+        let file = fileOf(uri)
+        if a == null || file == null {
+            return jobj(["error": jstr("The file isn't open")])
+        }
+        let cursor = Pos((args[1].int() ?? 0) + 1, (args[2].int() ?? 0) + 1, a.file)
+        let target = targetFile(absolutePath(importBase(file)), args[3].text() ?? "")
+        if target == null {
+            return jobj(["error": jstr("Write the file as a path like util/shapes.zyn, or a module like util.shapes")])
+        }
+        let path = absolutePath(target)
+        let exists = fileExists(path) || docs.containsKey(uriOf(path))
+        let targetText = if exists { textOf(uriOf(path)) } else { null }
+        let moduleOf = { f: String ->
+            let rel = relativeTo(absolutePath(f), absolutePath(importBase(file)))
+            if rel == null || !rel.endsWith(".zyn") { null } else { moduleOfFile(rel) }
+        }
+        return match moveDeclarationTo(a, cursor, path, targetText, moduleOf, { -> projectIndex(uri) }, { u -> analysisOf(u) }) {
+            Ok(moved) -> {
+                let changes = mutableListOf<Json>()
+                if moved.create {
+                    changes.add(jobj(["kind": jstr("create"), "uri": jstr(moved.targetUri)]))
+                    changes.add(jobj(["textDocument": jobj(["uri": jstr(moved.targetUri), "version": JsonNull]),
+                        "edits": jarray([textEdit(TextChange(0, 0, 0, 0, moved.targetText))])]))
+                }
+                for f in moved.files {
+                    if f.edits.isNotEmpty() {
+                        changes.add(jobj(["textDocument": jobj(["uri": jstr(f.uri), "version": JsonNull]), "edits": jarray(f.edits.map({ e -> textEdit(e) }))]))
+                    }
+                }
+                jobj(["edit": jobj(["documentChanges": jarray(changes)])])
+            }
+            Err(e) -> jobj(["error": jstr(e)])
         }
     }
 
@@ -757,6 +830,8 @@ class LanguageServer(let output: (Json) -> Unit) {
             configure(options)
             runCommands = options.get("runCommands")?.bool() == true
             debugCommands = options.get("debugCommands")?.bool() == true
+            changeSignatureCommand = options.get("changeSignatureCommand")?.bool() == true
+            moveDeclarationCommand = options.get("moveDeclarationCommand")?.bool() == true
         }
         let capabilities = jobj([
             "textDocumentSync": jobj(["openClose": JsonBool(true), "change": jint(2), "save": JsonBool(true), "willSaveWaitUntil": JsonBool(true)]),
@@ -4682,6 +4757,21 @@ class LanguageServer(let output: (Json) -> Unit) {
                 if wanted(i.kind) {
                     actions.add(action(i.title, i.kind, uri, i.edits, null, false))
                 }
+            }
+            // "Change signature…": the editor asks for the new parameters, then sends them with zyn.applyChangeSignature
+            let signature = if changeSignatureCommand && wanted("refactor") { signatureAt(analysis, cursor) } else { null }
+            if signature != null {
+                let title = "Change signature…"
+                actions.add(jobj(["title": jstr(title), "kind": jstr("refactor"), "command": jobj(["title": jstr(title), "command": jstr("zyn.changeSignature"),
+                    "arguments": jarray([jstr(uri), jint(cursor.line - 1), jint(cursor.col - 1), jstr(signature.text)])])]))
+            }
+            // "Move to another file…": the editor asks for the file, then sends it with zyn.applyMoveDeclaration
+            let movable = if moveDeclarationCommand && wanted("refactor") { movableAt(analysis, cursor) } else { null }
+            let here = fileOf(uri)
+            if movable != null && here != null {
+                let title = "Move '{movable.name}' to another file…"
+                actions.add(jobj(["title": jstr(title), "kind": jstr("refactor"), "command": jobj(["title": jstr(title), "command": jstr("zyn.moveDeclaration"),
+                    "arguments": jarray([jstr(uri), jint(cursor.line - 1), jint(cursor.col - 1), jstr(suggestedTarget(absolutePath(here), absolutePath(importBase(here)), movable.name))])])]))
             }
             // Changing a signature or deleting a declaration: every file of the project
             for r in projectRefactoringsAt(analysis, cursor, { -> projectIndex(uri) }, { u -> analysisOf(u) }) {
