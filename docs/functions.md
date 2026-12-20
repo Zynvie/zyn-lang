@@ -203,7 +203,57 @@ println("pipes too" |> shout)
 
 A class's own methods win over extensions with the same name, and your extensions win over the built-in ones.
 
+An extension property works the same way, but is used without parentheses. It has nothing to store a value in, so its getter works the value out each time it's read:
+
+```zyn
+data Rect(width: Int, height: Int)
+
+let Rect.area: Int get() = width * height
+let String.shouted: String get() = uppercase() + "!"
+
+println(Rect(3, 4).area)
+println("hey".shouted)
+```
+
 Another file's extension functions are imported by name, like its other functions (`import text.{shout}`). The ones a module declares for its own types are the exception: they come with the type, like members, so `json.stringify()` works on any [std.json](stdlib.md) `Json` without importing `stringify`. Data types and enums have no bodies, so this is how they get methods.
+
+## Operator functions
+
+`operator fn` lets `+`, `<`, `[ ]` and the other operators work on your own types. Each operator calls a function with a fixed name:
+
+| Operator | Calls |
+|---|---|
+| `a + b`, `a - b`, `a * b`, `a / b`, `a % b` | `a.plus(b)`, `a.minus(b)`, `a.times(b)`, `a.div(b)`, `a.rem(b)` |
+| `a < b`, `a > b`, `a <= b`, `a >= b` | `a.compareTo(b)`, which gives a negative number, zero or a positive number |
+| `x in a`, `x !in a` | `a.contains(x)` |
+| `a[i]`, `a[i] = v` | `a.get(i)`, `a.set(i, v)` |
+| `-a`, `!a` | `a.unaryMinus()`, `a.not()` |
+
+They can be methods of a class, or extension functions (which is how data types get them):
+
+```zyn
+data Vec(x: Int, y: Int)
+
+operator fn Vec.plus(other: Vec): Vec = Vec(x + other.x, y + other.y)
+operator fn Vec.times(k: Int): Vec = Vec(x * k, y * k)
+operator fn Vec.unaryMinus(): Vec = Vec(-x, -y)
+
+class Money(let cents: Int) {
+    operator fn plus(other: Money): Money = Money(cents + other.cents)
+    operator fn compareTo(other: Money): Int = cents - other.cents
+}
+
+let a = Vec(1, 2)
+var total = a + Vec(10, 20)
+total += a
+println(total)
+println(-a * 3)
+println(Money(150) + Money(250) > Money(300))
+```
+
+`a += b` works too, as `a = a + b`. `==` isn't an operator fn: data types compare their fields, and classes compare identity.
+
+`in` also works on lists, sets, maps (their keys), strings and ranges: `3 in [1, 2, 3]`, `"ell" in "hello"`, `age in 18..65`.
 
 ## Generic functions
 

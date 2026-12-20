@@ -1583,7 +1583,15 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     declareWithValue(d.name, type, value, d.mutable)
                 }
             }
-            AssignStmt(target, op, value, at, id) -> assign(target, op, value, at, id)
+            AssignStmt(target, op, value, at, id) -> {
+                // `a += b` or `a[i] = v` with operator fns: what the checker made of it
+                let replaced = jc.checker.loader.operatorStmts[id]
+                if replaced != null && (op.type != EQ || replaced is ExprStmt) {
+                    statement(replaced)
+                } else {
+                    assign(target, op, value, at, id)
+                }
+            }
             ReturnStmt(value, _, _) -> {
                 if value == null {
                     emit(if boxedReturn { "if (true) return zyn.runtime.Unit.INSTANCE;" } else { "if (true) return;" })
@@ -1885,6 +1893,11 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn exprRaw(e: Expr, sam: Bool): JCode {
         let ch = jc.checker
         let id = e.id()
+        // `a + b` where a has an operator fn: the call the checker made of it
+        let rewritten = ch.loader.operatorCalls[id]
+        if rewritten != null {
+            return exprRaw(rewritten, sam)
+        }
         let v = ch.variantRefs[id]
         if v != null {
             return newRecord(variantKey(v), [], e.pos())

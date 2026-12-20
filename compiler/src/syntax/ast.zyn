@@ -291,7 +291,30 @@ data FnNode(
     annotations: List<Annotation>,
     id: Int,
     visibility: Visibility = Public,
+    // `operator fn plus(...)`: used by `+` (and the other operators: see OPERATOR_FUNCTIONS)
+    isOperator: Bool = false,
+    // `let Int.seconds: Duration get() = ...`: an extension property, used without parentheses
+    isProperty: Bool = false,
 )
+
+// The functions `operator fn` can declare, and the operators that use them
+let OPERATOR_FUNCTIONS = ["plus (+)", "minus (-)", "times (*)", "div (/)", "rem (%)", "compareTo (< > <= >=)", "contains (in)", "get (a[i])", "set (a[i] = v)", "unaryMinus (-a)", "not (!a)", "component1, component2, ... (let (a, b) = x)"]
+
+// How many parameters an operator fn takes, or null if [name] isn't one
+fn operatorArity(name: String): Int? = match name {
+    "plus" -> 1
+    "minus" -> 1
+    "times" -> 1
+    "div" -> 1
+    "rem" -> 1
+    "compareTo" -> 1
+    "contains" -> 1
+    "get" -> 1
+    "set" -> 2
+    "unaryMinus" -> 0
+    "not" -> 0
+    _ -> if name.startsWith("component") && name.length > 9 && name.substring(9).toIntOrNull() != null { 0 } else { null }
+}
 
 data DataNode(name: String, fields: List<Param>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public)
 

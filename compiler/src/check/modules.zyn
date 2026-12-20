@@ -4,7 +4,7 @@
 import std.fs.{fileExists, isDirectory, readFile}
 import std.math.{minOf}
 import syntax.token.{Pos}
-import syntax.ast.{Stmt}
+import syntax.ast.{Stmt, Expr}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, StopError}
@@ -101,6 +101,11 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     let syntaxErrors = mutableListOf<StopError>()
     // The text of each file read, by its name (like "utils/text.zyn")
     let loadedSources = mutableMapOf<String, String>()
+    // What the checker rewrote operators into, by the operator's node id: `a + b` into a.plus(b) when a has an
+    // `operator fn plus`, `x in items` into items.contains(x). The code generators use these instead
+    let operatorCalls = mutableMapOf<Int, Expr>()
+    // The same for assignments: `a += b` into `a = a.plus(b)`, `a[i] = v` into a.set(i, v)
+    let operatorStmts = mutableMapOf<Int, Stmt>()
 
     fn pathOf(file: String): String {
         let slash = file.indexOf("/")

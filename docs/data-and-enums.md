@@ -40,7 +40,7 @@ println(Config("example.com", debug = true))
 
 ### Methods for data types
 
-Data types have no body. Functions for them are [extension functions](functions.md#extension-functions):
+Data types have no body. Functions for them are [extension functions](functions.md#extension-functions), and [operator functions](functions.md#operator-functions) give them operators:
 
 ```zyn
 import std.math.{pow, sqrt}
@@ -48,21 +48,38 @@ import std.math.{pow, sqrt}
 data Point(x: Float, y: Float)
 
 fn Point.distanceTo(other: Point): Float = sqrt(pow(x - other.x, 2) + pow(y - other.y, 2))
-fn Point.plus(other: Point): Point = Point(x + other.x, y + other.y)
+operator fn Point.plus(other: Point): Point = Point(x + other.x, y + other.y)
 
 let a = Point(0.0, 0.0)
 let b = Point(3.0, 4.0)
 println(a.distanceTo(b))
-println(a.plus(b).plus(b))
+println(a + b + b)
 ```
+
+### Destructuring
+
+`let (a, b) = value` takes a data value apart into variables, one for each field, in order. `_` skips a field, and `for` loops can do it too:
+
+```zyn
+data User(name: String, age: Int)
+
+let (name, age) = User("Ada", 36)
+println("{name} is {age}")
+
+for (who, _) in [User("Bo", 5), User("Cy", 7)] {
+    println(who)
+}
+```
+
+Lists destructure into their first items (`let (first, second) = items`), and a class can take part by declaring `operator fn component1()`, `component2()` and so on.
 
 ### Generic data types
 
 ```zyn
-data Pair<A, B>(first: A, second: B)
+data Box<T>(value: T, label: String)
 
-let p = Pair("answer", 42)
-println(p.second + 1)
+let b = Box(42, "answer")
+println(b.value + 1)
 ```
 
 ## Enums

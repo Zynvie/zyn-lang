@@ -7,7 +7,7 @@
 import std.math.{maxOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
 import syntax.lexer.{Lexer}
-import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd}
+import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity}
 import report.{syntaxError, catchingErrors, StopError}
 
 // [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
@@ -46,6 +46,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         match catchingErrors({ statement() }) {
             Ok(stmt) -> return stmt
             Err(error) -> {
+                pending.clear()
                 note(error)
                 loopDepth = savedLoop
                 blockDepth = savedBlock
@@ -126,6 +127,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             let stmt = recoveringStatement()
             if stmt != null {
                 statements.add(stmt)
+                takePending(statements)
                 recoveringEnd()
             }
             skipNewlines()
@@ -181,6 +183,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if matches(FN) {
             return FnDecl(function(false, false, false, false))
         }
+        if isOperatorKeyword() {
+            advance()
+            advance()
+            return FnDecl(operatorChecked(function(false, false, false, false), false))
+        }
         if check(IMPORT) || check(JIMPORT) {
             return importStatement()
         }
@@ -223,6 +230,23 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         return expressionOrAssignment()
     }
+
+    // Marks [f] as an operator fn, after checking its name and parameters
+    fn operatorChecked(f: FnNode, inClass: Bool): FnNode {
+        let arity = operatorArity(f.name)
+        if arity == null {
+            problem("'{f.name}' isn't an operator. Operator functions are {OPERATOR_FUNCTIONS.joinToString(", ")}", f.pos)
+        } else if !inClass && f.receiver == null {
+            problem("An operator fn must be a method or an extension function, like 'operator fn Vec.plus(other: Vec)'", f.pos)
+        } else if f.params.size != arity {
+            let what = if arity == 0 { "no parameters" } else if arity == 1 { "one parameter" } else { "two parameters: the index and the value" }
+            problem("'operator fn {f.name}' takes {what}", f.pos)
+        }
+        return f.copy(isOperator = true)
+    }
+
+    // `operator fn`: operator is a word only there, so it can still be a name elsewhere
+    fn isOperatorKeyword(): Bool = check(IDENTIFIER) && peek().text == "operator" && tokens[current + 1].type == FN
 
     // The visibility that [modifier] (`private` or `protected`) gives to [decl]
     fn withVisibility(decl: Stmt, modifier: Token): Stmt {
@@ -282,6 +306,13 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     fn letStatement(mutable: Bool): Stmt {
         let keyword = previous()
+        if check(LPAREN) {
+            return destructuring(keyword, mutable)
+        }
+        let receiver = receiverType()
+        if receiver != null {
+            return extensionProperty(keyword, mutable, receiver)
+        }
         let name = consume(IDENTIFIER, "Expected a variable name after '{keyword.text}'")
         let type = if matches(COLON) { typeRef() } else { null }
         if !check(EQ) {
@@ -289,6 +320,97 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         advance()
         return LetStmt(LetDecl(name.text, mutable, type, expression(), keyword.pos, listOf(), nextId()))
+    }
+
+    // `let Int.seconds: Duration get() = Duration(this * 1_000_000_000)`: a property added to a type, worked out
+    // by its getter each time it's read. It's a fn without parameters that's used without parentheses
+    fn extensionProperty(keyword: Token, mutable: Bool, receiver: TypeRef): Stmt {
+        let name = consume(IDENTIFIER, "Expected a property name after the '.'")
+        let typeParams = typeParameters()
+        if mutable {
+            problem("An extension property can't be a 'var': it has nothing to store a value in", keyword.pos)
+        }
+        if blockDepth > 0 {
+            problem("Extension properties must be declared at the top level of a file", keyword.pos)
+        }
+        if !check(COLON) {
+            syntaxError("An extension property needs its type, like: let {name.text}: Int get() = ...", peek().pos)
+        }
+        advance()
+        let type = typeRef()
+        if !(check(IDENTIFIER) && peek().text == "get") {
+            syntaxError("An extension property has nothing to store a value in, so it needs a getter, like: get() = ...", peek().pos)
+        }
+        advance()
+        consume(LPAREN, "Expected '(' after 'get'")
+        consume(RPAREN, "Expected ')' after 'get('")
+        let wasInFunction = inFunction
+        let wasInLambda = inLambda
+        let outerLoopDepth = loopDepth
+        inFunction = true
+        inLambda = false
+        loopDepth = 0
+        let expressionBody = matches(EQ)
+        let body = if expressionBody {
+            skipNewlines()
+            let expr = expression()
+            Block(listOf(ExprStmt(expr, expr.pos(), nextId())), expr.pos())
+        } else {
+            block()
+        }
+        inFunction = wasInFunction
+        inLambda = wasInLambda
+        loopDepth = outerLoopDepth
+        return FnDecl(FnNode(name.text, [], type, body, expressionBody, keyword.pos, typeParams, receiver, false, false, false, listOf(), nextId(), isProperty = true))
+    }
+
+    // Statements a statement made that go after it: the variables of `let (a, b) = pair`
+    let pending = mutableListOf<Stmt>()
+
+    fn takePending(statements: MutableList<Stmt>) {
+        statements.addAll(pending)
+        pending.clear()
+    }
+
+    // `let (a, b) = pair`: a hidden variable holds the value, and each name gets its component1(), component2(), ...
+    // (a data type's fields in order, a list's items, or a class's `operator fn componentN`). `_` skips one
+    fn destructuring(keyword: Token, mutable: Bool): Stmt {
+        let openParen = advance()
+        let names = destructuredNames(openParen)
+        if !check(EQ) {
+            syntaxError("Destructuring needs a value, like: {keyword.text} (a, b) = pair", peek().pos)
+        }
+        advance()
+        let value = expression()
+        let hidden = "__destructured{nextId()}"
+        pending.addAll(componentLets(hidden, names, mutable, openParen.pos))
+        return LetStmt(LetDecl(hidden, false, null, value, keyword.pos, listOf(), nextId()))
+    }
+
+    // The names in `(a, b)`, after the `(`
+    fn destructuredNames(openParen: Token): List<Token> {
+        let names = mutableListOf(consume(IDENTIFIER, "Expected a variable name after '('"))
+        while matches(COMMA) {
+            names.add(consume(IDENTIFIER, "Expected a variable name after ','"))
+        }
+        consume(RPAREN, "Expected ')' after the names")
+        if names.size < 2 {
+            problem("Destructuring takes two names or more, like (a, b)", openParen.pos)
+        }
+        return names
+    }
+
+    // `let a = hidden.component1()` for each name. The calls are placed at the `(`, where no name is written
+    fn componentLets(hidden: String, names: List<Token>, mutable: Bool, at: Pos): List<Stmt> {
+        let lets = mutableListOf<Stmt>()
+        for i in 0..<names.size {
+            let n = names[i]
+            if n.text != "_" {
+                let component = Call(CallNode(Get(Variable(hidden, at, nextId()), "component{i + 1}", at, false, nextId()), [], at, [], [], [], nextId()))
+                lets.add(LetStmt(LetDecl(n.text, mutable, null, component, n.pos, listOf(), nextId())))
+            }
+        }
+        return lets
     }
 
     fn function(isOpen: Bool, isOverride: Bool, allowAbstract: Bool, inClass: Bool): FnNode {
@@ -554,21 +676,32 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
         }
         let token = peek()
+        var isOperator = isOperatorKeyword()
+        if isOperator {
+            advance()
+        }
         let isOpen = matches(OPEN)
         let isOverride = !isOpen && matches(OVERRIDE)
+        if !isOperator && isOperatorKeyword() {
+            isOperator = true
+            advance()
+        }
         // Class members are parsed like the inside of a function (types can't be declared in a class body)
         if matches(FN) {
             let outerDepth = blockDepth
             blockDepth = 1
             let f = function(isOpen, isOverride, isInterface, true)
             blockDepth = outerDepth
-            return FnDecl(f)
+            return FnDecl(if isOperator { operatorChecked(f, true) } else { f })
         }
         if isOpen || isOverride {
             syntaxError("Expected 'fn' after '{token.text}'", peek().pos)
         }
         if isInterface {
             syntaxError("Interfaces can only contain methods (fn)", token.pos)
+        }
+        if (check(LET) || check(VAR)) && tokens[current + 1].type == LPAREN {
+            syntaxError("Properties can't be destructured: declare each one", peek().pos)
         }
         if matches(LET) {
             return letStatement(false)
@@ -694,6 +827,16 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     fn forStatement(): Stmt {
         let keyword = previous()
+        if check(LPAREN) {
+            // `for (name, age) in people`
+            let openParen = advance()
+            let names = destructuredNames(openParen)
+            consume(IN, "Expected 'in' after the loop variables")
+            let iterable = headerExpression()
+            let hidden = "__destructured{nextId()}"
+            let body = loopBody()
+            return ForStmt([hidden], iterable, Block(componentLets(hidden, names, false, openParen.pos) + body.statements, body.pos), keyword.pos, nextId())
+        }
         let names = mutableListOf(consume(IDENTIFIER, "Expected a variable name after 'for'").text)
         if matches(COMMA) {
             names.add(consume(IDENTIFIER, "Expected a second variable name after ','").text)
@@ -776,6 +919,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             let stmt = recoveringStatement()
             if stmt != null {
                 statements.add(stmt)
+                takePending(statements)
                 if !check(RBRACE) {
                     recoveringEnd()
                 }
@@ -943,6 +1087,13 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // `value is String`, `result is Err` or `shape is Shape.Circle`
     fn isCheck(): Expr {
         let value = elvis()
+        // `x in items` (items.contains(x)), or `x !in items`
+        if check(IN) || (check(BANG) && tokens[current + 1].type == IN) {
+            let bang = if check(BANG) { advance() } else { null }
+            let op = advance()
+            let membership = Binary(value, op, elvis(), op.pos, nextId())
+            return if bang != null { Unary(bang, membership, bang.pos, nextId()) } else { membership }
+        }
         if !check(IS) {
             return value
         }

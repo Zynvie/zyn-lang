@@ -66,12 +66,12 @@ private fn findHeader(headers: List<HttpHeader>, name: String): String? {
 
 // Gets [url]: Ok with the server's response (whatever its status), or Err if there was none (the server can't be
 // reached, it took longer than [timeout], ...)
-fn httpGet(url: String, headers: Map<String, String> = mutableMapOf<String, String>(), timeout: Duration = 30.seconds()): Result<HttpResponse, String> =
+fn httpGet(url: String, headers: Map<String, String> = mutableMapOf<String, String>(), timeout: Duration = 30.seconds): Result<HttpResponse, String> =
     httpRequest("GET", url, null, headers, timeout)
 
 // Posts [body] to [url], as httpGet gets
 fn httpPost(url: String, body: String, contentType: String = "text/plain; charset=utf-8", headers: Map<String, String> = mutableMapOf<String, String>(),
-    timeout: Duration = 30.seconds()): Result<HttpResponse, String> {
+    timeout: Duration = 30.seconds): Result<HttpResponse, String> {
     let all = headers.toMutableMap()
     if !hasKey(all, "Content-Type") {
         all["Content-Type"] = contentType
@@ -82,7 +82,7 @@ fn httpPost(url: String, body: String, contentType: String = "text/plain; charse
 // Sends a request with any [method] (GET, POST, PUT, DELETE, ...), and a [body] if it has one. Redirects are
 // followed, up to 10 of them, unless [followRedirects] is false.
 fn httpRequest(method: String, url: String, body: String? = null, headers: Map<String, String> = mutableMapOf<String, String>(),
-    timeout: Duration = 30.seconds(), followRedirects: Bool = true): Result<HttpResponse, String> {
+    timeout: Duration = 30.seconds, followRedirects: Bool = true): Result<HttpResponse, String> {
     var currentMethod = method.uppercase()
     var currentUrl = url
     var currentBody = body

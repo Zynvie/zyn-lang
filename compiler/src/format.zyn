@@ -419,7 +419,7 @@ fn spaced(a: Token, b: Token, beforeA: Token?, aGeneric: Bool, bGeneric: Bool, c
         return false
     }
     if aGeneric {
-        return ai == GT && ![LPAREN, RPAREN, COMMA, DOT, QUESTION, GT, RBRACKET, QUESTION_DOT, LT].contains(bi)
+        return ai == GT && ![LPAREN, RPAREN, COMMA, DOT, QUESTION, GT, RBRACKET, QUESTION_DOT, LT].contains(bi) && (bi != COLON || classHeader)
     }
     if ai == AT {
         return false // @Annotation
@@ -451,17 +451,17 @@ fn spaced(a: Token, b: Token, beforeA: Token?, aGeneric: Bool, bGeneric: Bool, c
     if bi == RBRACE {
         return true
     }
+    if (ai == MINUS || ai == BANG) && (beforeA == null || startsOperand(beforeA)) {
+        return false // -x, !done, !(a == b)
+    }
+    if ai == BANG {
+        return false
+    }
     if bi == LPAREN {
         return ![IDENTIFIER, RPAREN, RBRACKET, THIS, SUPER, GT, QUESTION].contains(ai)
     }
     if bi == LBRACKET {
         return ![IDENTIFIER, RPAREN, RBRACKET, STRING, THIS].contains(ai)
-    }
-    if (ai == MINUS || ai == BANG) && (beforeA == null || startsOperand(beforeA)) {
-        return false // -x, !done
-    }
-    if ai == BANG {
-        return false
     }
     if ai == QUESTION {
         return ![RPAREN, COMMA, RBRACKET, GT].contains(bi)

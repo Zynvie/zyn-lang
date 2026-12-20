@@ -1,0 +1,74 @@
+data Vec(x: Int, y: Int)
+
+operator fn Vec.plus(other: Vec): Vec = Vec(x + other.x, y + other.y)
+operator fn Vec.minus(other: Vec): Vec = Vec(x - other.x, y - other.y)
+operator fn Vec.times(k: Int): Vec = Vec(x * k, y * k)
+operator fn Vec.unaryMinus(): Vec = Vec(-x, -y)
+operator fn Int.times(v: Vec): Vec = v * this
+
+class Money(let cents: Int) {
+    operator fn plus(other: Money): Money = Money(cents + other.cents)
+    operator fn div(n: Int): Money = Money(cents / n)
+    operator fn rem(n: Int): Int = cents % n
+    operator fn compareTo(other: Money): Int = cents - other.cents
+    fn toString(): String = "${cents / 100}.{(cents % 100).toString().padStart(2, '0')}"
+}
+
+class Grid(let width: Int, let height: Int) {
+    let cells = ".".repeat(width * height).toList().map({ c -> c.toString() }).toMutableList()
+    operator fn get(p: Vec): String = cells[p.y * width + p.x]
+    operator fn set(p: Vec, value: String) {
+        cells[p.y * width + p.x] = value
+    }
+    operator fn contains(p: Vec): Bool = p.x >= 0 && p.y >= 0 && p.x < width && p.y < height
+    fn toString(): String = cells.chunked(width).map({ row -> row.joinToString("") }).joinToString("\n")
+}
+
+class Flag(let on: Bool) {
+    operator fn not(): Flag = Flag(!on)
+}
+
+fn main() {
+    let a = Vec(1, 2)
+    let b = Vec(10, 20)
+    println(a + b)
+    println(b - a)
+    println(a * 3)
+    println(2 * a)
+    println(-a)
+    var total = Vec(0, 0)
+    for v in [a, b, a] {
+        total += v
+    }
+    println(total)
+
+    let price = Money(1999)
+    println(price + Money(1))
+    println(price / 2)
+    println(price % 100)
+    println(price < Money(2000))
+    println(price >= Money(2000))
+    let prices = [Money(500), Money(150), Money(999)]
+    println(prices.filter({ p -> p > Money(200) }))
+
+    let g = Grid(3, 2)
+    g[Vec(1, 0)] = "#"
+    g[Vec(2, 1)] = "@"
+    g[Vec(2, 1)] += "!"
+    println(g[Vec(1, 0)])
+    println(g)
+    println(Vec(2, 1) in g)
+    println(Vec(5, 5) in g)
+    println(Vec(5, 5) !in g)
+
+    println((!Flag(true)).on)
+
+    // `in` works on collections, strings and ranges too
+    println(3 in [1, 2, 3])
+    println("b" in setOf("a", "b"))
+    println("age" in ["age": 3])
+    println("ell" in "hello")
+    println('z' in "hello")
+    println(5 in 1..10)
+    println(0 !in 1..10)
+}

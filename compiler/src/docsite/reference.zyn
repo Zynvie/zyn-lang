@@ -32,7 +32,7 @@ let REF_GROUPS = [
     RefGroup("std.fs", "std.fs", "Files and folders. Paths are relative to the folder the program runs in, and files are read and written as UTF-8. Whatever can fail returns a `Result` whose error is a message saying what went wrong, like `'notes.txt' doesn't exist`.\n\n```zyn check\nimport std.fs.\{readFile, writeFile}\n```"),
     RefGroup("std.json", "std.json", "Reading and writing JSON. `parseJson` reads text into a `Json` value, whose parts are read with `get`, `at`, `text`, ... or with `match`; `stringify` and `pretty` write one back, and `jsonOf` makes one from lists, maps, strings and numbers. `Json`'s functions come with it: they need no import of their own.\n\n```zyn check\nimport std.json.\{Json, parseJson}\n```"),
     RefGroup("std.regex", "std.regex", "Regular expressions, matched by Zyn's own engine, so a pattern means the same on every backend. Make a `Regex` once and use it many times. [Strings](strings.md#regular-expressions) says what a pattern can have, and how to write one in a Zyn string.\n\n```zyn check\nimport std.regex.\{Regex}\n```"),
-    RefGroup("std.time", "std.time", "The clock, lengths of time, dates and times of day. An `Instant` is a moment, the same everywhere; a `Date` a day on the calendar; a `DateTime` a date and time as clocks show it somewhere; a `Duration` a length of time, made with `5.seconds()` and the like. Their functions come with them: they need no import of their own.\n\n```zyn check\nimport std.time.\{now, today, seconds}\n```"),
+    RefGroup("std.time", "std.time", "The clock, lengths of time, dates and times of day. An `Instant` is a moment, the same everywhere; a `Date` a day on the calendar; a `DateTime` a date and time as clocks show it somewhere; a `Duration` a length of time, made with `5.seconds` and the like. Their functions come with them: they need no import of their own.\n\n```zyn check\nimport std.time.\{now, today, seconds}\n```"),
     RefGroup("std.random", "std.random", "Random numbers, picks and shuffles. The functions use a shared generator, or the `Random` they're given: one made with a seed gives the same numbers every time, on every backend.\n\n```zyn check\nimport std.random.\{randomInt, Random}\n```"),
     RefGroup("std.concurrent", "std.concurrent", "Running code at the same time, on all of the computer's cores. `spawn` starts a `Task`; a `Lock`, a `Channel` or an `AtomicInt` keeps the data tasks share whole. [Concurrency](concurrent.md) shows how they fit together.\n\n```zyn check\nimport std.concurrent.\{spawn, Lock}\n```"),
     RefGroup("std.http", "std.http", "Talking to web servers, and being one: HTTP/1.1, with HTTPS for clients. The client functions give a `Result`, `Err` when there was no response; a server answers each request with what a handler function returns. [HTTP](http.md) shows both.\n\n```zyn check\nimport std.http.\{httpGet, startServer}\n```"),
@@ -166,12 +166,12 @@ fn refEntries(lib: String, docs: StdlibDocs): List<RefEntry> {
             lines.add([l, module])
         }
     }
-    for l in readFile("{lib}/prelude.zyn").unwrap().lines().filter({ l -> l.startsWith("fn ") }) {
+    for l in publicFunctions(readFile("{lib}/prelude.zyn").unwrap()) {
         lines.add([declaredSignature(l), ""])
     }
     for file in listFiles("{lib}/std").unwrap().filter({ f -> f.endsWith(".zyn") }) {
         let name = "std." + file.substring(0, file.length - 4)
-        for l in readFile("{lib}/std/{file}").unwrap().lines().filter({ l -> l.startsWith("fn ") }) {
+        for l in publicFunctions(readFile("{lib}/std/{file}").unwrap()) {
             lines.add([declaredSignature(l), name])
         }
     }
@@ -181,7 +181,7 @@ fn refEntries(lib: String, docs: StdlibDocs): List<RefEntry> {
     let names = mutableMapOf<String, String>()
     let modules = mutableMapOf<String, String>()
     // Names starting with __ are the runtime's helpers, not for programs
-    for entry in lines.filter({ e -> e[0].startsWith("fn ") && !e[0].startsWith("fn __") }) {
+    for entry in lines.filter({ e -> (e[0].startsWith("fn ") || e[0].startsWith("let ")) && !e[0].startsWith("fn __") }) {
         let line = entry[0]
         let parsed = readSignature(line) ?? panic("Can't read: {line}")
         let receiver = parsed[0]
@@ -204,7 +204,7 @@ fn refEntries(lib: String, docs: StdlibDocs): List<RefEntry> {
 // A signature's receiver (or null) and name: `fn Iterable<T>.map<T, R>(...)` gives Iterable and map
 fn readSignature(line: String): List<String?>? {
     let s = line.toList()
-    var i = 2
+    var i = if line.startsWith("let ") { 3 } else { 2 }
     if i >= s.size || !(s[i] == ' ' || s[i] == '\t') {
         return null
     }
@@ -284,3 +284,9 @@ fn beforeText(s: String, text: String): String {
     let at = s.indexOf(text)
     return if at >= 0 { s.substring(0, at) } else { s }
 }
+
+// The lines of [source] that declare a public top-level fn, as `fn ...` (an operator fn's `operator` left out), or an
+// extension property, as `let Int.seconds: Duration` (its getter left out)
+fn publicFunctions(source: String): List<String> =
+    source.lines().filter({ l -> l.startsWith("fn ") || l.startsWith("operator fn ") || (l.startsWith("let ") && l.contains(" get()")) })
+        .map({ l -> if l.startsWith("operator ") { l.substring(9) } else if l.startsWith("let ") { l.substring(0, l.indexOf(" get()")) } else { l } })

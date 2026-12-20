@@ -446,7 +446,15 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 returnValue = result
                 flow = FLOW_RETURN
             }
-            AssignStmt(target, op, value, pos, _) -> assign(target, op, value, pos)
+            AssignStmt(target, op, value, pos, assignId) -> {
+                // `a += b` or `a[i] = v` with operator fns: what the type checker made of it
+                let replaced = loader.operatorStmts[assignId]
+                if replaced != null && (op.type != EQ || replaced is ExprStmt) {
+                    execute(replaced)
+                } else {
+                    assign(target, op, value, pos)
+                }
+            }
             ExprStmt(e, _, _) -> evaluate(e)
             WhileStmt(condition, body, _, _) -> {
                 while true {
@@ -1519,8 +1527,15 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 v
             }
-            Unary(op, operand, pos, _) -> unary(op, operand, pos)
-            Binary(left, op, right, pos, _) -> binary(left, op, right, pos)
+            Unary(op, operand, pos, unaryId) -> {
+                let rewritten = loader.operatorCalls[unaryId]
+                if rewritten != null { evaluate(rewritten) } else { unary(op, operand, pos) }
+            }
+            Binary(left, op, right, pos, binId) -> {
+                // `a + b` where a has an operator fn, or `x in items`: the call the type checker made of it
+                let rewritten = loader.operatorCalls[binId]
+                if rewritten != null { evaluate(rewritten) } else { binary(left, op, right, pos) }
+            }
             Call(c) -> call(c)
             StringTemplate(parts, _, _) -> {
                 let sb = StringBuilder()
@@ -1572,14 +1587,23 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     ZRange(start, end - 1, 1)
                 }
             }
-            Get(objExpr, name, pos, safe, _) -> {
+            Get(objExpr, name, pos, safe, getId) -> {
+                // An extension property: the call to its getter the type checker made
+                let rewritten = loader.operatorCalls[getId]
+                if rewritten != null {
+                    return evaluate(rewritten)
+                }
                 let obj = evaluate(objExpr)
                 if flow != 0 {
                     return null
                 }
                 if safe && obj == null { null } else { getMember(obj, name, pos) }
             }
-            Index(objExpr, indexExpr, pos, _) -> {
+            Index(objExpr, indexExpr, pos, indexId) -> {
+                let rewritten = loader.operatorCalls[indexId]
+                if rewritten != null {
+                    return evaluate(rewritten)
+                }
                 let obj = evaluate(objExpr)
                 if flow != 0 {
                     return null
@@ -2256,6 +2280,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     fn call(c: CallNode): Any? {
+        // `x.component1()` for `let (a, b) = x`: the field or item the type checker found
+        let rewritten = loader.operatorCalls[c.id]
+        if rewritten != null {
+            return evaluate(rewritten)
+        }
         var callee: Any? = null
         match c.callee {
             Variable(name, pos, _) -> {

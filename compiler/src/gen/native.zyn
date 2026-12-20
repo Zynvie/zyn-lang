@@ -1258,7 +1258,15 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         match s {
             ExprStmt(e, _, _) -> sb.appendLine("{indent}(void)({expr(e)});")
             LetStmt(d) -> letStatement(d, sb, indent)
-            AssignStmt(target, op, value, at, id) -> assign(target, op, value, at, id, sb, indent)
+            AssignStmt(target, op, value, at, id) -> {
+                // `a += b` or `a[i] = v` with operator fns: what the checker made of it
+                let replaced = nc.checker.loader.operatorStmts[id]
+                if replaced != null && (op.type != EQ || replaced is ExprStmt) {
+                    statement(replaced, sb, indent)
+                } else {
+                    assign(target, op, value, at, id, sb, indent)
+                }
+            }
             ReturnStmt(value, _, _) -> returnStatement(value, sb, indent)
             WhileStmt(condition, body, _, _) -> {
                 let loop = Loop(fresh("cont"), fresh("brk"))
@@ -1507,6 +1515,11 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
 
     // C code for [e] and the C type it really has. Most expressions already have the wanted type
     fn raw(e: Expr): Code {
+        // `a + b` where a has an operator fn: the call the checker made of it
+        let rewritten = nc.checker.loader.operatorCalls[e.id()]
+        if rewritten != null {
+            return raw(rewritten)
+        }
         let v = nc.checker.variantRefs[e.id()]
         if v != null {
             return Code("zyn_record(&{nc.shape(variantKey(v), e.pos())}, NULL)", "ZynVal")
@@ -1567,6 +1580,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     }
 
     fn exprPlain(e: Expr): String {
+        let rewritten = nc.checker.loader.operatorCalls[e.id()]
+        if rewritten != null {
+            return expr(rewritten)
+        }
         match e {
             IntLit(value, _, _) -> return intLiteral(value)
             FloatLit(value, _, _) -> return floatLiteral(value)

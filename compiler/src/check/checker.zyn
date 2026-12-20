@@ -10,7 +10,7 @@
 // in maps keyed by the syntax tree's node ids, for the code generator.
 
 import std.math.{minOf}
-import syntax.token.{Pos, Token, TokenType}
+import syntax.token.{Pos, Token, TokenType, Literal}
 import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
@@ -204,6 +204,17 @@ fn isUpperChar(c: Char): Bool = c.isLetter() && c.uppercase() == c
 data EntryCheck(errors: List<Problem>, type: Type?)
 
 class Checker(let loader: ModuleLoader) {
+    // Expressions already checked, which a rewritten operator (`a + b` checked as `a.plus(b)`) uses again
+    let preChecked = mutableMapOf<Int, Bool>()
+    // The calls the checker made for reading extension properties (by CallNode id)
+    let getterCalls = mutableMapOf<Int, Bool>()
+    // Where operators that call operator fns are, and the fn each calls (for editors)
+    let operatorPositions = mutableMapOf<Pos, Bool>()
+    let operatorDefinitions = mutableMapOf<Pos, Pos>()
+    // The assignment being checked, for `a += b` with an operator fn
+    var assignTarget: Expr? = null
+    var assignId = 0
+    var assignPos: Pos? = null
     var errors = mutableListOf<Problem>()
 
     // Things that are probably mistakes but don't stop the program, like unused variables
@@ -586,6 +597,13 @@ class Checker(let loader: ModuleLoader) {
 
     // [at] uses [name], declared at [decl]
     fn define(at: Pos, decl: Pos?, name: String) {
+        // The `plus` that `+` calls isn't written there, so renaming it mustn't change the `+`
+        if operatorPositions.containsKey(at) {
+            if decl != null {
+                operatorDefinitions[at] = decl
+            }
+            return
+        }
         if decl != null {
             definitions[at] = decl
             useNames[at] = name
@@ -2546,6 +2564,9 @@ class Checker(let loader: ModuleLoader) {
     fn showValue(t: Type): String = if norm(t) == tNull { "null" } else { show(t) }
 
     fn checkAssign(target: Expr, op: Token, value: Expr, at: Pos, assignId: Int) {
+        this.assignTarget = target
+        this.assignId = assignId
+        this.assignPos = at
         match target {
             Get(obj, name, namePos, _, _) -> {
                 let objType = if obj is SuperExpr { ErrorType } else { checkExpr(obj) }
@@ -2627,7 +2648,16 @@ class Checker(let loader: ModuleLoader) {
                         requireType(checkExpr(index, tInt), tInt, "Array index", index.pos())
                         elementType = arrayItemType(o) ?? ErrorType
                     }
-                    _ -> error("Cannot assign to an index of a {show(o)}", indexPos)
+                    _ -> {
+                        let found = hasOperator(o, "set", "[ ] =", indexPos)
+                        if found == true {
+                            indexSet(obj, index, op, value, indexPos, at, assignId)
+                            return
+                        }
+                        if found == null {
+                            error("Cannot assign to an index of a {show(o)}", indexPos)
+                        }
+                    }
                 }
                 let newType = assignedType(op, value, elementType)
                 if !assignable(newType, elementType) {
@@ -2706,16 +2736,50 @@ class Checker(let loader: ModuleLoader) {
 
     // The type a variable gets from `=`, `+=`, ...
     fn assignedType(op: Token, valueExpr: Expr, current: Type): Type {
+        let target = assignTarget
+        let id = assignId
+        let at = assignPos ?? op.pos
         let value = checkExpr(valueExpr, if op.type == EQ { current } else { null })
-        let arithmetic = match op.type {
-            EQ -> return value
-            PLUS_EQ -> PLUS
-            MINUS_EQ -> MINUS
-            STAR_EQ -> STAR
-            SLASH_EQ -> SLASH
-            _ -> PERCENT
+        if op.type == EQ {
+            return value
+        }
+        let arithmetic = compoundOperator(op.type)
+        let a = norm(current)
+        let b = norm(value)
+        if target != null && !(a is VarType) && !(a is ErrorType) && !(b is ErrorType) && !builtinArithmetic(arithmetic, a, b) {
+            let name = operatorName(arithmetic)
+            let found = hasOperator(a, name, op.text, op.pos)
+            if found == false {
+                return ErrorType
+            }
+            if found == true {
+                // `a += b` is `a = a + b`, with a.plus(b)
+                let sum = Binary(target, arithmeticToken(op), valueExpr, op.pos, nextId())
+                loader.operatorStmts[id] = AssignStmt(target, Token(EQ, "=", NoValue, op.pos), sum, at, id)
+                return checkSynthetic(sum, [valueExpr])
+            }
         }
         return arithmeticType(arithmetic, current, value, op.pos)
+    }
+
+    fn compoundOperator(op: TokenType): TokenType = match op {
+        PLUS_EQ -> PLUS
+        MINUS_EQ -> MINUS
+        STAR_EQ -> STAR
+        SLASH_EQ -> SLASH
+        _ -> PERCENT
+    }
+
+    // The `+` in `+=`
+    fn arithmeticToken(op: Token): Token = Token(compoundOperator(op.type), op.text.substring(0, 1), NoValue, op.pos)
+
+    // `a[i] = v` is a.set(i, v), and `a[i] += v` is a.set(i, a.get(i) + v)
+    fn indexSet(obj: Expr, index: Expr, op: Token, value: Expr, indexPos: Pos, at: Pos, id: Int) {
+        checkExpr(index)
+        let newValue = if op.type == EQ { value } else { Binary(Index(obj, index, indexPos, nextId()), arithmeticToken(op), value, op.pos, nextId()) }
+        let call = Call(CallNode(Get(obj, "set", indexPos, false, nextId()), [index, newValue], indexPos, [], [], [], nextId()))
+        loader.operatorStmts[id] = ExprStmt(call, at, nextId())
+        checkSynthetic(call, [obj, index])
     }
 
     fn checkReturn(value: Expr?, at: Pos) {
@@ -2909,6 +2973,9 @@ class Checker(let loader: ModuleLoader) {
                 probedExpected = expected
             }
         }
+        if preChecked.containsKey(expr.id()) {
+            return exprTypes[expr.id()] ?? ErrorType
+        }
         var t = checkExprInner(expr, expected, used)
         // A Java object result may be null where null is fine (let x: T? = map.get(k)), or isn't used at all
         if !used || (expected != null && isNullable(expected)) {
@@ -2938,8 +3005,8 @@ class Checker(let loader: ModuleLoader) {
             }
             tString
         }
-        Unary(op, operand, at, _) -> unaryType(op, operand, at)
-        Binary(left, op, right, at, _) -> binaryType(left, op, right, at, expected)
+        Unary(op, operand, at, unaryId) -> unaryType(op, operand, at, unaryId)
+        Binary(left, op, right, at, binId) -> binaryType(left, op, right, at, expected, binId)
         RangeExpr(start, end, _, at, _) -> {
             let a = checkExpr(start, tInt)
             let b = checkExpr(end, tInt)
@@ -2952,7 +3019,7 @@ class Checker(let loader: ModuleLoader) {
         MatchExpr(subject, arms, at, _) -> matchType(subject, arms, at, expected, used)
         ListLit(items, at, _) -> listType(items, at, expected)
         MapLit(entries, at, _) -> mapType(entries, at, expected)
-        Index(obj, index, at, _) -> indexType(obj, index, at)
+        Index(obj, index, at, indexId) -> indexType(obj, index, at, indexId)
         Get(obj, name, at, safe, getId) -> {
             // For completion after the dot: which class's private members can be offered there
             let inside = enclosingClass()
@@ -3965,7 +4032,7 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
-    fn unaryType(op: Token, operand: Expr, at: Pos): Type {
+    fn unaryType(op: Token, operand: Expr, at: Pos, unaryId: Int): Type {
         let t = checkExpr(operand)
         let n = norm(t)
         if op.type == MINUS {
@@ -3979,8 +4046,23 @@ class Checker(let loader: ModuleLoader) {
             if n == tInt || n == tFloat {
                 return n
             }
-            error("Cannot negate a {show(n)}", at)
+            let found = hasOperator(n, "unaryMinus", "-", op.pos)
+            if found == true {
+                return operatorCall("unaryMinus", operand, [], op.pos, unaryId)
+            }
+            if found == null {
+                error("Cannot negate a {show(n)}", at)
+            }
             return ErrorType
+        }
+        if n is SimpleType && !assignable(t, tBool) {
+            let found = hasOperator(n, "not", "!", op.pos)
+            if found == true {
+                return operatorCall("not", operand, [], op.pos, unaryId)
+            }
+            if found == false {
+                return ErrorType
+            }
         }
         if !assignable(t, tBool) {
             error("'!' needs a Bool, but got {show(t)}", at)
@@ -4044,7 +4126,7 @@ class Checker(let loader: ModuleLoader) {
         return ErrorType
     }
 
-    fn binaryType(leftExpr: Expr, op: Token, rightExpr: Expr, at: Pos, expected: Type?): Type {
+    fn binaryType(leftExpr: Expr, op: Token, rightExpr: Expr, at: Pos, expected: Type?, binId: Int): Type {
         let opType = op.type
         if opType == AND_AND || opType == OR_OR {
             let left = checkExpr(leftExpr, tBool)
@@ -4079,7 +4161,22 @@ class Checker(let loader: ModuleLoader) {
         let left = checkExpr(leftExpr)
         let right = checkExpr(rightExpr)
         if opType == PLUS || opType == MINUS || opType == STAR || opType == SLASH || opType == PERCENT {
+            let a = norm(left)
+            let b = norm(right)
+            if !(a is VarType) && !(a is ErrorType) && !(b is ErrorType) && !builtinArithmetic(opType, a, b) {
+                let name = operatorName(opType)
+                let found = hasOperator(a, name, op.text, op.pos)
+                if found == true {
+                    return operatorCall(name, leftExpr, [rightExpr], op.pos, binId)
+                }
+                if found == false {
+                    return ErrorType
+                }
+            }
             return arithmeticType(opType, left, right, at)
+        }
+        if opType == IN {
+            return containsType(leftExpr, rightExpr, right, op, binId)
         }
         if isBitOperator(opType) {
             guessFrom(left, right)
@@ -4112,9 +4209,106 @@ class Checker(let loader: ModuleLoader) {
         let ok = a is ErrorType || b is ErrorType || (isNumber(a) && isNumber(b)) ||
             (a == b && (a == tString || a == tChar || a == tBool))
         if !ok {
-            error("Cannot compare {show(a)} and {show(b)} with '{op.text}'", op.pos)
+            // `a < b` is `a.compareTo(b) < 0`
+            let found = hasOperator(a, "compareTo", op.text, op.pos)
+            if found == true {
+                let compared = Call(CallNode(Get(leftExpr, "compareTo", op.pos, false, nextId()), [rightExpr], op.pos, [], [], [], nextId()))
+                let comparison = Binary(compared, op, IntLit(0, op.pos, nextId()), at, nextId())
+                loader.operatorCalls[binId] = comparison
+                checkSynthetic(comparison, [leftExpr, rightExpr])
+            } else if found == null {
+                error("Cannot compare {show(a)} and {show(b)} with '{op.text}'", op.pos)
+            }
         }
         return tBool
+    }
+
+    // ---- Operator functions ----
+
+    fn operatorName(op: TokenType): String = match op {
+        PLUS -> "plus"
+        MINUS -> "minus"
+        STAR -> "times"
+        SLASH -> "div"
+        _ -> "rem"
+    }
+
+    // Whether + - * / % already mean something for these types, without an operator fn
+    fn builtinArithmetic(op: TokenType, a: Type, b: Type): Bool =
+        (isNumber(a) && (isNumber(b) || b is VarType)) ||
+        (op == PLUS && (a == tString || (isListName(simpleName(a)) && isListName(simpleName(b)))))
+
+    // Whether [t] has the operator fn [name]: a method or extension function declared with `operator fn`. Null if it
+    // has none; false if a fn with that name isn't marked operator, which is an error at [at] (where [symbol] is)
+    fn hasOperator(t: Type, name: String, symbol: String, at: Pos): Bool? {
+        let n = norm(t)
+        if !(n is SimpleType) {
+            return null
+        }
+        var plain = false
+        let m = findMethod(n, name)
+        if m != null {
+            if m.method.decl().isOperator {
+                return true
+            }
+            plain = true
+        }
+        for sig in extensionsOn(n, name) {
+            if receiverFits(n, sig.receiver ?? tUnit, sig) {
+                let d = sig.decl
+                if d != null && d.isOperator {
+                    return true
+                }
+                plain = true
+            }
+        }
+        if plain {
+            error("'{name}' must be declared with 'operator fn' to be used as '{symbol}'", at)
+            return false
+        }
+        return null
+    }
+
+    // Checks `receiver.name(args)`, which the code generators use in place of the operator at node [nodeId]. The
+    // receiver (and with [argsChecked], the arguments) were already checked
+    fn operatorCall(name: String, receiver: Expr, args: List<Expr>, at: Pos, nodeId: Int, argsChecked: Bool = true): Type {
+        let call = Call(CallNode(Get(receiver, name, at, false, nextId()), args, at, [], [], [], nextId()))
+        loader.operatorCalls[nodeId] = call
+        return checkSynthetic(call, if argsChecked { [receiver] + args } else { [receiver] })
+    }
+
+    // Checks [e], made by the checker from code that was partly checked already: [done] isn't checked again
+    fn checkSynthetic(e: Expr, done: List<Expr>): Type {
+        operatorPositions[e.pos()] = true
+        for d in done {
+            preChecked[d.id()] = true
+        }
+        let t = checkExpr(e)
+        for d in done {
+            preChecked.remove(d.id())
+        }
+        return t
+    }
+
+    // `x in items` is `items.contains(x)`: for collections, strings, ranges, and types with `operator fn contains`
+    fn containsType(leftExpr: Expr, rightExpr: Expr, right: Type, op: Token, binId: Int): Type {
+        let b = norm(right)
+        if b is ErrorType {
+            return tBool
+        }
+        let name = simpleName(b)
+        let builtin = name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" ||
+            name == "Map" || name == "MutableMap" || name == "String" || name == "Range"
+        if !builtin {
+            let found = hasOperator(b, "contains", "in", op.pos)
+            if found == null {
+                error("Can't use 'in' on {aType(b)}: it has no 'operator fn contains'", op.pos)
+            }
+            if found != true {
+                return tBool
+            }
+        }
+        return operatorCall("contains", rightExpr, [leftExpr], op.pos, binId)
     }
 
     // The common type of several branches, or null if they don't fit together. Nothing (from return/break) is ignored
@@ -4422,7 +4616,7 @@ class Checker(let loader: ModuleLoader) {
         return n
     }
 
-    fn indexType(obj: Expr, index: Expr, at: Pos): Type {
+    fn indexType(obj: Expr, index: Expr, at: Pos, indexId: Int): Type {
         let o = norm(nonNullForAccess(checkExpr(obj), "[ ]", at))
         match o {
             ErrorType -> {
@@ -4454,7 +4648,13 @@ class Checker(let loader: ModuleLoader) {
                 return ErrorType
             }
             _ -> {
-                error("Cannot use [ ] on a {show(o)}", at)
+                let found = hasOperator(o, "get", "[ ]", at)
+                if found == true {
+                    return operatorCall("get", obj, [index], at, indexId, false)
+                }
+                if found == null {
+                    error("Cannot use [ ] on a {show(o)}", at)
+                }
                 checkExpr(index)
                 return ErrorType
             }
@@ -4638,6 +4838,10 @@ class Checker(let loader: ModuleLoader) {
         checkMemberAccess(o, name, at)
         let result = property(o, name, at)
         if result == null {
+            let viaGetter = extensionProperty(obj, o, name, at, safe, getId)
+            if viaGetter != null {
+                return viaGetter
+            }
             let isMethod = methods.containsKey(name) || (name == "copy" && isData(o)) ||
                 (o is SimpleType && findMethod(o, name) != null) || extensionsOn(o, name).isNotEmpty() ||
                 (o is SimpleType && javaMethods(o, name).isNotEmpty())
@@ -4649,6 +4853,24 @@ class Checker(let loader: ModuleLoader) {
             return ErrorType
         }
         return if safe { nullable(result) } else { result }
+    }
+
+    // `5.seconds`, where `let Int.seconds: Duration get() = ...` is an extension property: a call to its getter,
+    // which the code generators use instead
+    fn extensionProperty(obj: Expr, o: Type, name: String, at: Pos, safe: Bool, getId: Int): Type? {
+        let n = nonNull(o)
+        let found = extensionsOn(n, name).any({ sig -> sig.decl?.isProperty == true && receiverFits(n, sig.receiver ?? tUnit, sig) })
+        if !found {
+            return null
+        }
+        let call = CallNode(Get(obj, name, at, safe, nextId()), [], at, [], [], [], nextId())
+        getterCalls[call.id] = true
+        loader.operatorCalls[getId] = Call(call)
+        // The name is written here (unlike an operator's fn), so editors can go to the property from it
+        preChecked[obj.id()] = true
+        let t = checkExpr(Call(call))
+        preChecked.remove(obj.id())
+        return t
     }
 
     fn isData(t: Type): Bool {
@@ -4793,6 +5015,67 @@ class Checker(let loader: ModuleLoader) {
     // ---- Calls ----
 
     fn callType(call: CallNode, expected: Type?): Type {
+        match call.callee {
+            Get(obj, name, at, safe, _) -> {
+                let n = componentIndex(name)
+                if n > 0 && !safe && call.args.isEmpty() && call.named.isEmpty() {
+                    return componentType(call, obj, n, at, expected)
+                }
+            }
+            _ -> {}
+        }
+        return callTypeInner(call, expected)
+    }
+
+    // 2 for "component2", the names `let (a, b) = x` calls; 0 for other names
+    fn componentIndex(name: String): Int {
+        if !name.startsWith("component") || name.length == 9 {
+            return 0
+        }
+        return name.substring(9).toIntOrNull() ?? 0
+    }
+
+    // `x.component2()`: a data type's second field, or a list's second item. Other types need an `operator fn component2`
+    fn componentType(call: CallNode, obj: Expr, n: Int, at: Pos, expected: Type?): Type {
+        let o = norm(checkExpr(obj))
+        let name = simpleName(o)
+        let info = if name != null { dataOf(zynType(name)) } else { null }
+        var replacement: Expr? = null
+        if info != null {
+            if n > info.fields.size {
+                error("{show(o)} has {info.fields.size} fields, so it can't be destructured into {n} names", at)
+                return ErrorType
+            }
+            replacement = Get(obj, info.fields[n - 1].name, at, false, nextId())
+        } else if isListName(name) {
+            replacement = Index(obj, IntLit(n - 1, at, nextId()), at, nextId())
+        }
+        let r = replacement
+        if r != null {
+            loader.operatorCalls[call.id] = r
+            return checkSynthetic(r, [obj])
+        }
+        // `let (a, b) = x` needs component1() and component2() marked operator (a direct x.component1() call doesn't)
+        let destructuring = match obj {
+            Variable(n, _, _) -> n.startsWith("__destructured")
+            _ -> false
+        }
+        if destructuring && !(o is ErrorType) {
+            let found = hasOperator(o, "component{n}", "let (...)", at)
+            if found == null && n == 1 {
+                error("Can't destructure {aType(o)}: it isn't a data type or a list, and has no 'operator fn component1'", at)
+            }
+            if found != true {
+                return ErrorType
+            }
+        }
+        preChecked[obj.id()] = true
+        let t = callTypeInner(call, expected)
+        preChecked.remove(obj.id())
+        return t
+    }
+
+    fn callTypeInner(call: CallNode, expected: Type?): Type {
         callExpected = expected
         let callee = call.callee
         match callee {
@@ -5125,6 +5408,11 @@ class Checker(let loader: ModuleLoader) {
         } else {
             // User extension functions come before built-ins
             let candidates = extensionsOn(o, name) + (methods[name] ?? [])
+            if !getterCalls.containsKey(call.id) && candidates.any({ sig -> sig.decl?.isProperty == true && receiverFits(o, sig.receiver ?? tUnit, sig) }) {
+                error("'{name}' is a property, so it's used without parentheses: .{name}", namePos)
+                checkArgsLoosely(call)
+                return ErrorType
+            }
             if candidates.isEmpty() {
                 error("{show(o)} has no member '{name}'{didYouMean(name, memberNames(o))}", namePos)
                 checkArgsLoosely(call)

@@ -27,7 +27,7 @@ let headers = mutableMapOf<String, String>()
 headers["Authorization"] = "Bearer my-token"
 
 let created = httpPost("https://api.example.com/notes", "\{\"text\": \"hello\"}", contentType = "application/json", headers = headers)
-let removed = httpRequest("DELETE", "https://api.example.com/notes/7", headers = headers, timeout = 5.seconds())
+let removed = httpRequest("DELETE", "https://api.example.com/notes/7", headers = headers, timeout = 5.seconds)
 ```
 
 Bodies are text, sent and read as UTF-8. Redirects are followed (up to 10); `httpRequest(..., followRedirects = false)` gives the redirect itself instead. A request gives up after `timeout`, 30 seconds unless you say otherwise.

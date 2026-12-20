@@ -230,7 +230,16 @@ println(parts.first)
 println(parts.second)
 ```
 
-Functions that give two things often give a `Pair`, like `partition` and `unzip`. `Pair(a, b)` makes one too.
+Functions that give two things often give a `Pair`, like `partition` and `unzip`. `Pair(a, b)` makes one too. [Destructuring](data-and-enums.md#destructuring) takes one apart:
+
+```zyn
+let (small, big) = [1, 20, 3, 40].partition { it < 10 }
+println(big)
+
+for (name, score) in ["Ada": 9, "Bo": 7].toList() {
+    println("{name}: {score}")
+}
+```
 
 ## Ranges
 

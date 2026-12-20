@@ -8,7 +8,7 @@
 
 // ---- Durations ----
 
-// A length of time, in nanoseconds (up to about 292 years either way). Make one with 5.seconds(), 200.milliseconds(),
+// A length of time, in nanoseconds (up to about 292 years either way). Make one with 5.seconds, 200.milliseconds,
 // ...
 data Duration(nanos: Int)
 
@@ -21,37 +21,45 @@ private let NANOS_PER_DAY = 86_400_000_000_000
 private let MILLIS_PER_DAY = 86_400_000
 
 // This many nanoseconds
-fn Int.nanoseconds(): Duration = Duration(this)
+let Int.nanoseconds: Duration get() = Duration(this)
 
 // This many microseconds
-fn Int.microseconds(): Duration = Duration(this * NANOS_PER_MICRO)
+let Int.microseconds: Duration get() = Duration(this * NANOS_PER_MICRO)
 
 // This many milliseconds
-fn Int.milliseconds(): Duration = Duration(this * NANOS_PER_MILLI)
+let Int.milliseconds: Duration get() = Duration(this * NANOS_PER_MILLI)
 
 // This many seconds
-fn Int.seconds(): Duration = Duration(this * NANOS_PER_SECOND)
+let Int.seconds: Duration get() = Duration(this * NANOS_PER_SECOND)
 
 // This many minutes
-fn Int.minutes(): Duration = Duration(this * NANOS_PER_MINUTE)
+let Int.minutes: Duration get() = Duration(this * NANOS_PER_MINUTE)
 
 // This many hours
-fn Int.hours(): Duration = Duration(this * NANOS_PER_HOUR)
+let Int.hours: Duration get() = Duration(this * NANOS_PER_HOUR)
 
 // This many days of 24 hours
-fn Int.days(): Duration = Duration(this * NANOS_PER_DAY)
+let Int.days: Duration get() = Duration(this * NANOS_PER_DAY)
 
-// The two lengths added together
-fn Duration.plus(other: Duration): Duration = Duration(nanos + other.nanos)
+// The two lengths added together: `a + b`
+operator fn Duration.plus(other: Duration): Duration = Duration(nanos + other.nanos)
 
-// This length less [other]
-fn Duration.minus(other: Duration): Duration = Duration(nanos - other.nanos)
+// This length less [other]: `a - b`
+operator fn Duration.minus(other: Duration): Duration = Duration(nanos - other.nanos)
 
-// This length [n] times
-fn Duration.times(n: Int): Duration = Duration(nanos * n)
+// This length [n] times: `d * n`
+operator fn Duration.times(n: Int): Duration = Duration(nanos * n)
 
-// This length split in [n] parts: one part
-fn Duration.div(n: Int): Duration = Duration(nanos / n)
+// This length split in [n] parts, one part: `d / n`
+operator fn Duration.div(n: Int): Duration = Duration(nanos / n)
+
+// The same length, negative: `-d`
+operator fn Duration.unaryMinus(): Duration = Duration(-nanos)
+
+private fn compareInts(a: Int, b: Int): Int = if a < b { -1 } else if a > b { 1 } else { 0 }
+
+// Compares two lengths, so `<`, `>`, `<=` and `>=` work on them: negative if this one is shorter
+operator fn Duration.compareTo(other: Duration): Int = compareInts(nanos, other.nanos)
 
 // Whole milliseconds (the rest left out)
 fn Duration.inWholeMilliseconds(): Int = nanos / NANOS_PER_MILLI
@@ -162,11 +170,11 @@ fn measureTime(block: () -> Unit): Duration {
     return Duration(__monotonicNanos() - start)
 }
 
-// This moment and [duration] later (earlier for a negative one)
-fn Instant.plus(duration: Duration): Instant = Instant(epochMillis + duration.nanos / NANOS_PER_MILLI)
+// This moment and [duration] later (earlier for a negative one): `instant + duration`
+operator fn Instant.plus(duration: Duration): Instant = Instant(epochMillis + duration.nanos / NANOS_PER_MILLI)
 
-// This moment and [duration] earlier
-fn Instant.minus(duration: Duration): Instant = Instant(epochMillis - duration.nanos / NANOS_PER_MILLI)
+// This moment and [duration] earlier: `instant - duration`
+operator fn Instant.minus(duration: Duration): Instant = Instant(epochMillis - duration.nanos / NANOS_PER_MILLI)
 
 // How long it is from this moment to [other] (negative if [other] is earlier)
 fn Instant.until(other: Instant): Duration = Duration((other.epochMillis - epochMillis) * NANOS_PER_MILLI)
@@ -176,6 +184,9 @@ fn Instant.isBefore(other: Instant): Bool = epochMillis < other.epochMillis
 
 // True if this moment is later than [other]
 fn Instant.isAfter(other: Instant): Bool = epochMillis > other.epochMillis
+
+// Compares two moments, so `<`, `>`, `<=` and `>=` work on them: negative if this one is earlier
+operator fn Instant.compareTo(other: Instant): Int = compareInts(epochMillis, other.epochMillis)
 
 // The date and time this moment is in UTC
 fn Instant.toUtc(): DateTime = atOffset(0)
@@ -283,6 +294,9 @@ fn Date.isBefore(other: Date): Bool = epochDay() < other.epochDay()
 // True if this date is later than [other]
 fn Date.isAfter(other: Date): Bool = epochDay() > other.epochDay()
 
+// Compares two dates, so `<`, `>`, `<=` and `>=` work on them: negative if this one is earlier
+operator fn Date.compareTo(other: Date): Int = compareInts(epochDay(), other.epochDay())
+
 // This date at a time of day, as clocks show it where this computer is
 fn Date.at(hour: Int, minute: Int, second: Int = 0): DateTime {
     let asIfUtc = (epochDay() * 86_400 + hour * 3600 + minute * 60 + second)
@@ -340,11 +354,11 @@ fn DateTime.toInstant(): Instant {
     return Instant(seconds * 1000 + millis)
 }
 
-// The same moment [duration] later, at the same offset from UTC
-fn DateTime.plus(duration: Duration): DateTime = toInstant().plus(duration).atOffset(offsetSeconds)
+// The same moment [duration] later, at the same offset from UTC: `dateTime + duration`
+operator fn DateTime.plus(duration: Duration): DateTime = toInstant().plus(duration).atOffset(offsetSeconds)
 
-// The same moment [duration] earlier, at the same offset from UTC
-fn DateTime.minus(duration: Duration): DateTime = toInstant().minus(duration).atOffset(offsetSeconds)
+// The same moment [duration] earlier, at the same offset from UTC: `dateTime - duration`
+operator fn DateTime.minus(duration: Duration): DateTime = toInstant().minus(duration).atOffset(offsetSeconds)
 
 // The same moment as clocks show it [offsetSeconds] ahead of UTC
 fn DateTime.atOffset(offsetSeconds: Int): DateTime = toInstant().atOffset(offsetSeconds)

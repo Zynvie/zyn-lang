@@ -21,7 +21,7 @@ println(utcNow())
 import std.time.{measureTime, sleep, milliseconds}
 
 let took = measureTime {
-    sleep(50.milliseconds())
+    sleep(50.milliseconds)
 }
 println("That took {took.format()}")
 ```
@@ -30,18 +30,19 @@ println("That took {took.format()}")
 
 ## Lengths of time
 
-A `Duration` is a length of time, down to the nanosecond. Make one from a number with `seconds()`, `minutes()` and the other units, add them up with `plus` and `minus`, and turn them back into numbers:
+A `Duration` is a length of time, down to the nanosecond. Make one from a number with `seconds`, `minutes` and the other units (`90.seconds`), work with them using `+`, `-`, `*`, `/` and comparisons, and turn them back into numbers:
 
 ```zyn
 import std.time.*
 
-let timeout = 1.minutes().plus(30.seconds())
+let timeout = 1.minutes + 30.seconds
 println(timeout.format())
 println(timeout.inWholeSeconds())
-println(timeout.times(2).format())
-println(250.milliseconds().inSeconds())
-println(3.days().format())
-println(timeout.minus(2.minutes()).isNegative())
+println((timeout * 2).format())
+println(250.milliseconds.inSeconds())
+println(3.days.format())
+println((timeout - 2.minutes).isNegative())
+println(timeout > 1.minutes)
 ```
 
 `format()` writes a duration the short way, like `1.5s`, `2h 5m 30s` or `250µs`.
@@ -58,7 +59,7 @@ println(launch.dayOfWeek())
 println(launch.plusDays(13))
 println(launch.plusMonths(2))
 println(launch.daysUntil(Date(2027, 1, 1)))
-println(launch.isBefore(Date(2027, 1, 1)))
+println(launch < Date(2027, 1, 1))
 println(isLeapYear(2028))
 println(daysInMonth(2028, 2))
 ```
@@ -75,7 +76,7 @@ import std.time.*
 let moment = parseInstant("2026-12-19T10:15:30Z").unwrap()
 println(moment.toUtc().format())
 println(moment.atOffset(5 * 3600 + 1800).format())
-println(moment.toUtc().plus(90.minutes()).format())
+println((moment.toUtc() + 90.minutes).format())
 println(moment.toUtc().dayOfWeek())
 println(moment.toUtc().hour)
 println(moment.until(parseInstant("2026-12-19T12:00:00Z").unwrap()).format())
