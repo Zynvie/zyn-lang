@@ -537,6 +537,10 @@ class Checker(let loader: ModuleLoader) {
         if name == "toArray" && (typeName == "List" || typeName == "MutableList") {
             sigs.add(Sig("toArray", [], n, [], SimpleType("Array", simpleArgs(n)), KindMethod))
         }
+        // `let Int.seconds: Duration get() = ...`: shown as a property
+        if sigs.isNotEmpty() && sigs.all({ sig -> sig.decl?.isProperty == true }) {
+            return MemberInfo(name, sigs[0].ret)
+        }
         let d = dataOf(zynType(typeName))
         if d != null && name == "copy" {
             sigs.add(Sig("copy", [], null, d.fields.map({ f -> SigParam(f.name, f.type, true, false) }), n, KindMethod))
@@ -5121,7 +5125,7 @@ class Checker(let loader: ModuleLoader) {
     // A use of a declaration marked @Deprecated (Java's java.lang.Deprecated)
     fn deprecatedUse(declId: Int, name: String, at: Pos) {
         let found = annotationsOf[declId]?.find({ a -> a.c.name == "java.lang.Deprecated" })
-        if found != null && at.file != PRELUDE_FILE {
+        if found != null && at.file != PRELUDE_FILE && !warnings.any({ w -> w.code == "deprecated" && w.pos == at }) {
             warn("deprecated", "'{name}' is deprecated", at)
         }
     }
@@ -5994,6 +5998,17 @@ class Checker(let loader: ModuleLoader) {
 
     fn runOverload(sig: Sig, receiver: Type?, plainReceiverType: Type?, call: CallNode): Type {
         let recv = receiver ?? (if sig.receiver != null { plainReceiverType } else { null })
+        // `r.area()` or `5.seconds`, calling an extension: editors go from the name to its fn
+        let d = sig.decl
+        if receiver != null && d != null {
+            match call.callee {
+                Get(_, n, at, _, _) -> {
+                    define(at, d.pos, n)
+                    deprecatedUse(d.id, n, at)
+                }
+                _ -> {}
+            }
+        }
         return callSig(sig, recv, call, sig.receiver != null && receiver == null)
     }
 

@@ -16,7 +16,7 @@ import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader, javaClassesFor, stdBuiltinNames, stdModuleNames, isStdFile, stdModuleSource}
 import check.builtins.{STD_MODULES}
-import syntax.ast.{Stmt, Expr, Pattern, TypeRef, CallNode, ClassNode, Visibility, keyword, pos, id}
+import syntax.ast.{Stmt, Expr, Pattern, TypeRef, CallNode, ClassNode, FnNode, Visibility, keyword, pos, id}
 import check.checker.{Checker, checkInterrupt, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
 import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tInt, tUnit, tNothing}
@@ -31,7 +31,7 @@ import gen.zig.{zynHome}
 import check.java.{javaImportRank, JavaClass, JType}
 import lsp.javadoc.{JavaDoc, javaDocAt}
 import lsp.analysis.{Analysis, analyzeText, problemOf}
-import check.inspections.{inspectionNamed, lastLineOf}
+import check.inspections.{inspectionNamed, lastLineOf, NodeVisitor, Suppression, suppressionsIn, isSuppressed, hasRealAnnotations}
 import lsp.nodes.{Node, SourceIndex}
 import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains, isDeprecated}
 import lsp.uris.{fileOf, uriOf}
@@ -234,7 +234,11 @@ fn signature(name: String, sig: Sig, constructor: Bool = false, names: List<Stri
     let receiver = sig.receiver
     let r = if receiver != null { show(receiver) + "." } else { "" }
     let tps = if sig.typeParams.isEmpty() { "" } else { "<" + sig.typeParams.map({ tp -> tp.name }).joinToString(", ") + ">" }
-    return (if decl != null { modifier(decl.visibility) } else { "" }) + "fn {r}{name}{tps}({params}): {show(sig.ret)}"
+    if decl != null && decl.isProperty {
+        return modifier(decl.visibility) + "let {r}{name}: {show(sig.ret)}"
+    }
+    let op = if decl != null && decl.isOperator { "operator " } else { "" }
+    return (if decl != null { modifier(decl.visibility) } else { "" }) + "{op}fn {r}{name}{tps}({params}): {show(sig.ret)}"
 }
 
 // How a parameter's default value is shown: as written when it's short and simple, else "…"
@@ -316,6 +320,9 @@ class LanguageServer(let output: (Json) -> Unit) {
     let projects = mutableMapOf<String, ProjectState>()
     // The index of each project, by its folder ("" for files outside projects), kept until a document changes
     let projectIndexes = mutableMapOf<String, SymbolIndex>()
+    // The last whole index of each project, kept after a change (until the project is checked again) for the
+    // unused-public hints
+    let lastProjectIndexes = mutableMapOf<String, SymbolIndex>()
     // Sources jars already asked for (each is downloaded once at most)
     let triedSources = mutableMapOf<String, Bool>()
     let projectPrograms = mutableMapOf<String, Map<String, List<Stmt>>>()
@@ -339,6 +346,14 @@ class LanguageServer(let output: (Json) -> Unit) {
     var previewEdits = false
     // Whether the editor shows progress the server reports
     var workDoneProgress = false
+    // The editor asks for each open document's problems (textDocument/diagnostic) instead of being sent them
+    var pullDiagnostics = false
+    // ... and can be told to ask again (workspace/diagnostic/refresh)
+    var diagnosticRefresh = false
+    // The last problems an editor asked for, and the id they were given, by document
+    let pulled = mutableMapOf<String, String>()
+    let pulledIds = mutableMapOf<String, String>()
+    var pulls = 0
     // Jars for Java classes, from the "classpath" setting
     var classpath: List<String> = []
     // The version of the Java zyn runs Java programs with, once asked
@@ -455,6 +470,10 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let doc = params.get("textDocument")
                 let uri = doc?.get("uri")?.text() ?? ""
                 docs[uri] = doc?.get("text")?.text() ?? ""
+                // Problems sent while it was closed: the editor asks for them now
+                if pullDiagnostics && closedProblems.remove(uri) != null {
+                    sendDiagnostics(uri, [])
+                }
                 changed([uri])
                 return null
             }
@@ -483,6 +502,8 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let importers = importersOf([uri])
                 docs.remove(uri)
                 analyses.remove(uri)
+                pulled.remove(uri)
+                pulledIds.remove(uri)
                 lastGood.remove(uri)
                 for u in published.remove(uri) ?? [] {
                     publish(u, [])
@@ -570,6 +591,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 return null
             }
             "textDocument/hover" -> return hover(params)
+            "textDocument/diagnostic" -> return pulledDiagnostics(params)
             "textDocument/definition" -> return definition(params)
             "textDocument/documentSymbol" -> return symbols(params)
             "textDocument/documentHighlight" -> return highlights(params)
@@ -723,6 +745,8 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         watchFiles = params.get("capabilities")?.get("workspace")?.get("didChangeWatchedFiles")?.get("dynamicRegistration")?.bool() == true
         workDoneProgress = params.get("capabilities")?.get("window")?.get("workDoneProgress")?.bool() == true
+        pullDiagnostics = params.get("capabilities")?.get("textDocument")?.get("diagnostic") != null
+        diagnosticRefresh = params.get("capabilities")?.get("workspace")?.get("diagnostics")?.get("refreshSupport")?.bool() == true
         hierarchicalSymbols = params.get("capabilities")?.get("textDocument")?.get("documentSymbol")?.get("hierarchicalDocumentSymbolSupport")?.bool() == true
         let resolvable = params.get("capabilities")?.get("textDocument")?.get("codeAction")?.get("resolveSupport")?.get("properties")?.items() ?? []
         resolveEdits = resolvable.any({ p -> p.text() == "edit" })
@@ -770,7 +794,13 @@ class LanguageServer(let output: (Json) -> Unit) {
             "signatureHelpProvider": jobj(["triggerCharacters": jarray([jstr("("), jstr(",")]), "retriggerCharacters": jarray([jstr(",")])]),
             "codeActionProvider": jobj(["resolveProvider": JsonBool(true), "codeActionKinds": jarray([jstr("quickfix"), jstr("refactor"), jstr("refactor.extract"), jstr("refactor.inline"), jstr("refactor.rewrite"), jstr("source.organizeImports"), jstr("source.addMissingImports")])]),
         ])
-        return jobj(["capabilities": capabilities, "serverInfo": jobj(["name": jstr("zyn"), "version": jstr(ZYN_VERSION)])])
+        // Only for editors that ask for problems: the others are sent them
+        let offered = if pullDiagnostics {
+            withField(capabilities, "diagnosticProvider", jobj(["identifier": jstr("zyn"), "interFileDependencies": JsonBool(true), "workspaceDiagnostics": JsonBool(false)]))
+        } else {
+            capabilities
+        }
+        return jobj(["capabilities": offered, "serverInfo": jobj(["name": jstr("zyn"), "version": jstr(ZYN_VERSION)])])
     }
 
     // Settings: "classpath" (jars for Java classes, like zyn's --classpath, relative to the workspace), "inlayHints":
@@ -1145,6 +1175,11 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     fn publishFor(a: Analysis) {
         let byUri = diagnosticsByUri(a)
+        // An editor that asks for problems is told to ask again when the ones it has are out of date
+        let given = pulled[a.uri]
+        if pullDiagnostics && given != null && given != write(jarray(byUri[a.uri] ?? mutableListOf<Json>())) {
+            refreshDiagnostics()
+        }
         // Files that had problems before but don't now
         for u in published[a.uri] ?? [] {
             if !byUri.containsKey(u) && !docs.containsKey(u) && !hasOwnCheck(u) {
@@ -1231,10 +1266,136 @@ class LanguageServer(let output: (Json) -> Unit) {
         if !byUri.containsKey(a.uri) {
             byUri[a.uri] = mutableListOf<Json>()
         }
+        let hints = unusedPublic(a)
+        unusedPublicShown[a.uri] = write(jarray(hints))
+        byUri[a.uri]?.addAll(hints)
         return byUri
     }
 
+    // The unused-public hints last given with each document's problems
+    let unusedPublicShown = mutableMapOf<String, String>()
+
+    // Public functions, methods and types of a project file that no file of the project uses (unused-public), once
+    // the whole project has been checked. A library (a project without a main file) is left alone: its declarations
+    // are for other code. So are main, overrides, operator functions, members of interfaces and declarations with
+    // annotations (a framework may call them)
+    fn unusedPublic(a: Analysis): List<Json> {
+        let program = a.program
+        let checker = a.checker
+        let f = fileOf(a.uri)
+        if program == null || checker == null || f == null || nameOf(f) == BUILD_FILE {
+            return []
+        }
+        let project = projectOf(f)?.project
+        if project == null || !(fileExists(project.mainFile()) || docs.containsKey(uriOf(project.mainFile()))) {
+            return []
+        }
+        let level = checker.inspectionLevels["unused-public"] ?? "hint"
+        if level == "off" {
+            return []
+        }
+        let whole = projectIndexes[project.dir] ?? lastProjectIndexes[project.dir]
+        if whole == null {
+            return []
+        }
+        let suppressions = mutableListOf<Suppression>()
+        suppressionsIn(program, suppressions)
+        let own = a.index()
+        // Uses in other files, by the name they use from this one (the whole index may be from before an edit
+        // moved this file's lines)
+        let usedElsewhere = mutableMapOf<String, Bool>()
+        for k, list in whole.occurrences {
+            if k.uri == a.uri && list.any({ o -> !o.isDeclaration && o.uri != a.uri }) {
+                usedElsewhere[k.name] = true
+            }
+        }
+        let found = mutableListOf<Json>()
+        let check = { name: String, at: Pos, what: String ->
+            let k = SymbolKey(a.uri, at.line, at.col, name)
+            let declaration = own.of(k).find({ o -> o.isDeclaration })
+            if declaration != null {
+                let uses = own.of(k).count({ o -> !o.isDeclaration }) + if usedElsewhere.containsKey(name) { 1 } else { 0 }
+                let message = "{what} '{name}' isn't used anywhere in the project"
+                if uses == 0 && !isSuppressed(Problem("Hint", message, at, "unused-public"), suppressions) {
+                    let line = declaration.line - 1
+                    let col = declaration.col - 1
+                    found.add(jobj([
+                        "range": range(line, col, line, col + utf16Length(name)),
+                        "severity": jint(if level == "hint" { 4 } else { 2 }),
+                        "source": jstr("zyn"),
+                        "code": jstr("unused-public"),
+                        "message": jstr(message),
+                        "tags": jarray([jint(1)]),
+                    ]))
+                }
+            }
+        }
+        let candidate = { d: FnNode -> d.visibility == Public && d.name != "main" && !d.isOverride && !d.isOperator && !d.isOpen && !d.isAbstract && !hasRealAnnotations(d.annotations) }
+        for s in program {
+            match s {
+                FnDecl(d) -> if candidate(d) && !(d.receiver == null && d.name == "main") {
+                    check(d.name, d.pos, if d.isProperty { "Property" } else { "Function" })
+                }
+                ClassDecl(c) -> if c.visibility == Public && !hasRealAnnotations(c.annotations) {
+                    check(c.name, c.pos, if c.isInterface { "Interface" } else { "Class" })
+                    if !c.isInterface {
+                        for m in c.members {
+                            match m {
+                                FnDecl(d) -> if candidate(d) {
+                                    check(d.name, d.pos, "Method")
+                                }
+                                _ -> {}
+                            }
+                        }
+                    }
+                }
+                DataDecl(d) -> if d.visibility == Public {
+                    check(d.name, d.pos, "Data type")
+                }
+                EnumDecl(e) -> if e.visibility == Public {
+                    check(e.name, e.pos, "Enum")
+                }
+                _ -> {}
+            }
+        }
+        return found
+    }
+
     fn publish(uri: String, diagnostics: List<Json>) {
+        // An open document's problems are what the editor asks for, when it asks
+        if pullDiagnostics && docs.containsKey(uri) {
+            return
+        }
+        sendDiagnostics(uri, diagnostics)
+    }
+
+    // The problems of an open document, when the editor asks (textDocument/diagnostic). "unchanged" when they're
+    // the ones it was last given
+    fn pulledDiagnostics(params: Json): Json {
+        let uri = uriOfParams(params)
+        let a = analysisOf(uri)
+        let items = if a != null { diagnosticsByUri(a)[uri] ?? mutableListOf<Json>() } else { mutableListOf<Json>() }
+        let text = write(jarray(items))
+        let previous = params.get("previousResultId")?.text()
+        let known = pulledIds[uri]
+        if known != null && previous == known && pulled[uri] == text {
+            return jobj(["kind": jstr("unchanged"), "resultId": jstr(known)])
+        }
+        pulls += 1
+        let id = "{pulls}"
+        pulled[uri] = text
+        pulledIds[uri] = id
+        return jobj(["kind": jstr("full"), "resultId": jstr(id), "items": jarray(items)])
+    }
+
+    // Asks the editor to ask for open documents' problems again (when what other files use has changed)
+    fn refreshDiagnostics() {
+        if diagnosticRefresh {
+            send(jobj(["jsonrpc": jstr("2.0"), "id": jstr("zyn-refresh-{pulls}"), "method": jstr("workspace/diagnostic/refresh")]))
+        }
+    }
+
+    fn sendDiagnostics(uri: String, diagnostics: List<Json>) {
         send(jobj(["jsonrpc": jstr("2.0"), "method": jstr("textDocument/publishDiagnostics"),
             "params": jobj(["uri": jstr(uri), "diagnostics": jarray(diagnostics)])]))
     }
@@ -1274,6 +1435,45 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
         }
         return null
+    }
+
+    // An operator at the cursor that calls an `operator fn` (`a + b` calling `plus`): the call the checker made for it
+    fn operatorAt(a: Analysis, p: Pos): OperatorUse? {
+        let c = a.checker
+        if c == null {
+            return null
+        }
+        var found: OperatorUse? = null
+        NodeVisitor({ e ->
+            let opToken = match e {
+                Binary(_, op, _, _, _) -> op
+                Unary(op, _, _, _) -> op
+                _ -> null
+            }
+            if found == null && opToken != null && opToken.pos.line == p.line && p.col >= opToken.pos.col && p.col <= opToken.pos.col + utf16Length(opToken.text) {
+                // `a < b` is `a.compareTo(b) < 0`
+                let call = match a.loader.operatorCalls[e.id()] {
+                    Call(cn) -> cn
+                    Binary(left, _, _, _, _) -> match left {
+                        Call(cn) -> cn
+                        _ -> null
+                    }
+                    _ -> null
+                }
+                let sig = if call != null { c.callSigs[call.id] } else { null }
+                if sig != null {
+                    let at = opToken.pos
+                    var decl: Pos? = null
+                    for used, declared in c.operatorDefinitions {
+                        if used.line == at.line && used.col == at.col && (used.file.isEmpty() || used.file == a.file) {
+                            decl = declared
+                        }
+                    }
+                    found = OperatorUse(sig, decl)
+                }
+            }
+        }, { _ -> }).stmts(a.program ?? [])
+        return found
     }
 
     // What's at the cursor: a name used in an expression, a parameter, a pattern, or a declaration
@@ -1359,6 +1559,31 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             return signature(name, sig, sig.kind == KindConstructor, names)
         }
+        // `5.seconds`: the extension property's getter
+        let getter = match node {
+            ExprNode(e) -> match e {
+                Get(_, _, _, _, getId) -> match a.loader.operatorCalls[getId] {
+                    Call(cn) -> c.callSigs[cn.id]
+                    _ -> null
+                }
+                _ -> null
+            }
+            _ -> null
+        }
+        if getter != null {
+            return signature(getter.name, getter)
+        }
+        // `cm` in `cm.sqrt(2.0)`, after `cimport "math.h" as cm`
+        let header = match node {
+            ExprNode(e) -> match e {
+                Variable(n, _, _) -> cimportOf(a, n)
+                _ -> null
+            }
+            _ -> null
+        }
+        if header != null {
+            return header
+        }
         return match node {
             ExprNode(e) -> match e {
                 Variable(n, _, varId) -> typed(n, c.exprTypes[varId])
@@ -1391,12 +1616,30 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
     }
 
-    fn typed(name: String, t: Type?): String? = if t == null { null } else { "{name}: {show(t)}" }
+    // Nothing for a name the checker couldn't make sense of: "x: ?" says nothing
+    fn cimportOf(a: Analysis, name: String): String? {
+        for st in a.program ?? [] {
+            match st {
+                CImportStmt(header, alias, _, _, _) -> if alias == name {
+                    return "cimport \"{header}\" as {alias}"
+                }
+                _ -> {}
+            }
+        }
+        return null
+    }
+
+    fn typed(name: String, t: Type?): String? = if t == null || isError(t) || name.isEmpty() { null } else { "{name}: {show(t)}" }
 
     fn hover(params: Json): Json {
         let a = current(uriOfParams(params))
         if a == null || a.checker == null {
             return JsonNull
+        }
+        let operator = operatorAt(a, where(params))
+        if operator != null {
+            let sig = operator.sig
+            return jobj(["contents": jobj(["kind": jstr("markdown"), "value": jstr("```zyn\n{signature(sig.name, sig)}\n```")])])
         }
         let node = nodeAt(a, where(params))
         // A Java class's name in a jimport isn't a node
@@ -1518,6 +1761,13 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // What a name is for: the `//` comment lines right above its declaration (in Zyn files and the prelude), or a
     // built-in's description
+    // A built-in's key in STDLIB_DOCS: "println", or "List.map" for one with a receiver
+    fn stdlibKey(sig: Sig): String {
+        let receiver = sig.receiver
+        let receiverName = if receiver != null { simpleName(receiver) } else { null }
+        return if receiverName != null { "{receiverName}.{sig.name}" } else { sig.name }
+    }
+
     fn hoverDocs(a: Analysis, node: Node): String? {
         let c = a.checker
         if c == null {
@@ -1540,7 +1790,9 @@ class LanguageServer(let output: (Json) -> Unit) {
             VariantNode(v) -> v.pos
             _ -> c.definitions[node.pos()]
         }
-        if decl != null {
+        // The prelude's functions have fuller docs in STDLIB_DOCS than their comments
+        let preludeSig = if decl != null && decl.file == PRELUDE_FILE && call != null { c.callSigs[call.id] } else { null }
+        if decl != null && (preludeSig == null || STDLIB_DOCS[stdlibKey(preludeSig)] == null) {
             let comment = commentAbove(declSource(a, decl.file), decl.line)
             if comment != null {
                 return comment
@@ -1554,9 +1806,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if sig == null {
                 return null
             }
-            let receiver = sig.receiver
-            let receiverName = if receiver != null { simpleName(receiver) } else { null }
-            let doc = STDLIB_DOCS[if receiverName != null { "{receiverName}.{sig.name}" } else { sig.name }]
+            let doc = STDLIB_DOCS[stdlibKey(sig)]
             return if doc != null { plainLinks(doc) } else { null }
         }
         // A built-in property: text.length
@@ -1603,9 +1853,10 @@ class LanguageServer(let output: (Json) -> Unit) {
         if a == null || a.checker == null {
             return JsonNull
         }
-        let node = nodeAt(a, where(params))
         let c = a.checker
-        let target = if node != null { c.definitions[node.pos()] } else { null }
+        let operator = operatorAt(a, where(params))
+        let node = nodeAt(a, where(params))
+        let target = if operator != null { operator.decl } else if node != null { c.definitions[node.pos()] } else { null }
         if target == null {
             return javaDefinition(a, node, where(params)) ?? JsonNull
         }
@@ -1822,6 +2073,24 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         projectIndexes[key] = index
         projectPrograms[key] = programs
+        lastProjectIndexes[key] = index
+        // The open documents' unused-public hints, now that every file's uses are known
+        if project != null {
+            var refresh = false
+            for u, _ in docs {
+                let known = analyses[u]
+                if known != null && (findProjectDir(fileOf(u) ?? "") ?? "") == key && write(jarray(unusedPublic(known))) != (unusedPublicShown[u] ?? "[]") {
+                    if pullDiagnostics {
+                        refresh = true
+                    } else {
+                        publishFor(known)
+                    }
+                }
+            }
+            if refresh {
+                refreshDiagnostics()
+            }
+        }
         return index
     }
 
@@ -3297,7 +3566,8 @@ class LanguageServer(let output: (Json) -> Unit) {
         if items.containsKey(key) {
             return
         }
-        items[key] = jobj([
+        // A std module's declaration: completionItem/resolve finds its docs in the module's source
+        var item = jobj([
             "label": jstr(name),
             "kind": jint(kind),
             "detail": jstr(if signature != null { "{signature}  (import from {from})" } else { "import from {from}" }),
@@ -3306,6 +3576,11 @@ class LanguageServer(let output: (Json) -> Unit) {
             "filterText": jstr(name),
             "additionalTextEdits": jarray([textEdit(change)]),
         ])
+        // A std module's declaration: completionItem/resolve finds its docs in the module's source
+        if from.startsWith("std.") {
+            item = withField(item, "data", jobj(["stdModule": jstr(from.substring(4)), "name": jstr(name)]))
+        }
+        items[key] = item
     }
 
     // `value.match`: replaced with `match value {` and a branch for each case of value's type: an enum's variants
@@ -3403,7 +3678,15 @@ class LanguageServer(let output: (Json) -> Unit) {
             } else if ["List", "MutableList", "Array"].contains(typeName) {
                 templates.add(["fori", "for i in 0..<{subject}.size \{ \}", block("for $\{1:i\} in 0..<{s}.size")])
             }
+            // `n.forr` and `items.forr`: the same, counting down
+            if inner == tInt {
+                templates.add(["forr", "for i in (0..<{subject}).reversed() \{ \}", block("for $\{1:i\} in (0..<{s}).reversed()")])
+            } else if ["List", "MutableList", "Array"].contains(typeName) {
+                templates.add(["forr", "for i in {subject}.indices.reversed() \{ \}", block("for $\{1:i\} in {s}.indices.reversed()")])
+            }
         }
+        // `x.listOf`: a list holding the value
+        templates.add(["listOf", "listOf({subject})", "listOf({s})$0"])
         if statement && nullable {
             templates.add(["nn", "if {subject} != null \{ \}", block("if {s} != null")])
             templates.add(["null", "if {subject} == null \{ \}", block("if {s} == null")])
@@ -3524,6 +3807,60 @@ class LanguageServer(let output: (Json) -> Unit) {
     }
 
     // The source a declaration at [file] is in, as [a] sees it: the document itself, the prelude or a loaded file
+    // The comment above [name]'s declaration in [source]: `fn name(`, `class name`, `fn Type.name(`, ...
+    fn docInSource(source: String?, name: String): String? {
+        if source == null {
+            return null
+        }
+        let lines = source.lines()
+        var inEnum = false
+        var enumLine = 0
+        for i in 0..<lines.size {
+            var t = lines[i].trim()
+            // An enum's variants, one per line
+            if inEnum && startsWithName(t, name) {
+                // Or, without one of its own, the enum's
+                return commentAbove(source, i + 1) ?? commentAbove(source, enumLine)
+            }
+            if lines[i] == "}" {
+                inEnum = false
+            }
+            for prefix in ["private ", "protected ", "open ", "operator ", "override "] {
+                if t.startsWith(prefix) {
+                    t = t.substring(prefix.length)
+                }
+            }
+            var found = false
+            for keyword in ["fn ", "class ", "data ", "enum ", "interface ", "let ", "var "] {
+                if t.startsWith(keyword) {
+                    let rest = t.substring(keyword.length)
+                    let dot = rest.indexOf(".")
+                    let paren = rest.indexOf("(")
+                    // `fn Duration.plus(` or `let Int.seconds:`: the name after the receiver
+                    let afterReceiver = if dot >= 0 && (paren < 0 || dot < paren) { rest.substring(dot + 1) } else { rest }
+                    if startsWithName(afterReceiver, name) || startsWithName(rest, name) {
+                        found = true
+                    }
+                }
+            }
+            if found {
+                return commentAbove(source, i + 1)
+            }
+            if t.startsWith("enum ") {
+                inEnum = true
+                enumLine = i + 1
+            }
+        }
+        return null
+    }
+
+    fn startsWithName(text: String, name: String): Bool {
+        if !text.startsWith(name) {
+            return false
+        }
+        return text.length == name.length || !isWordPart(text[name.length])
+    }
+
     fn declSource(a: Analysis, file: String): String? =
         if file.isEmpty() || file == a.file { a.text } else if file == PRELUDE_FILE { PRELUDE } else { a.loader.loadedSources[file] }
 
@@ -3598,7 +3935,12 @@ class LanguageServer(let output: (Json) -> Unit) {
         let key = extra.get("doc")?.text()
         let property = extra.get("property")?.text()
         let javaClass = extra.get("javaClass")?.text()
-        if javaClass != null {
+        let stdModule = extra.get("stdModule")?.text()
+        if stdModule != null {
+            let name = extra.get("name")?.text() ?? ""
+            let d = STDLIB_DOCS[name]
+            doc = if d != null { plainLinks(d) } else { docInSource(stdModuleSource(stdModule), name) }
+        } else if javaClass != null {
             let uri = extra.get("uri")?.text() ?? ""
             let a = current(uri) ?? lastGood[uri]
             if a != null {
@@ -5302,7 +5644,7 @@ fn suppressions(a: Analysis, lines: List<String>, code: String, line: Int): List
 }
 
 // Inspections about code that does nothing, which editors gray out
-let UNNECESSARY_CODES = ["unused-variable", "unused-private", "unused-parameter", "unused-lambda-parameter", "unused-import", "unused-expression",
+let UNNECESSARY_CODES = ["unused-variable", "unused-private", "unused-public", "unused-parameter", "unused-lambda-parameter", "unused-import", "unused-expression",
     "assigned-never-read", "unreachable-code", "redundant-cast", "redundant-elvis", "redundant-safe-call", "redundant-return",
     "redundant-parentheses", "redundant-unit-return-type", "redundant-to-string", "unnecessary-local"]
 
@@ -5437,7 +5779,7 @@ let CANCELLABLE = ["textDocument/references", "textDocument/rename", "textDocume
     "textDocument/codeLens"]
 
 let KNOWN_METHODS = ["initialize", "initialized", "$/cancelRequest", "workspace/didChangeWatchedFiles", "workspace/didChangeWorkspaceFolders", "shutdown", "exit", "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
-    "textDocument/didSave", "workspace/didChangeConfiguration", "textDocument/hover", "textDocument/definition",
+    "textDocument/didSave", "workspace/didChangeConfiguration", "textDocument/hover", "textDocument/diagnostic", "textDocument/definition",
     "textDocument/documentSymbol", "textDocument/documentHighlight", "textDocument/references", "workspace/executeCommand",
     "textDocument/signatureHelp", "textDocument/inlayHint", "textDocument/codeLens", "textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta", "textDocument/semanticTokens/range",
     "textDocument/foldingRange", "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting", "textDocument/selectionRange", "workspace/symbol",
@@ -5545,3 +5887,6 @@ fn tokenIndexAt(tokens: List<Token>, at: Pos): Int {
 
 // A declaration's name and place, and where it's used
 data NamedPlace(name: String, pos: Pos, uses: List<Pos>)
+
+// An operator that calls an `operator fn`: its signature, and where it's declared (null: built in)
+data OperatorUse(sig: Sig, decl: Pos?)

@@ -14,6 +14,15 @@ code --install-extension zyn-*.vsix
 
 The extension starts the `zyn` it finds on your `PATH`; the `zyn.path` setting can point it elsewhere. See `editors/vscode/README.md`.
 
+| Setting | Default | What it does |
+|---|---|---|
+| `zyn.path` | `zyn` | The `zyn` command that runs the language server and the debugger |
+| `zyn.classpath` | | Jars with Java classes your programs import, like `--classpath` (`libs/*`), relative to the workspace folder. In a [project](projects.md), they come on top of its dependencies |
+| `zyn.inlayHints.types` | on | Types after names that don't spell theirs out (`let total: Int`) |
+| `zyn.inlayHints.parameterNames` | on | Parameter names before arguments whose meaning isn't clear from the call |
+| `zyn.organizeImportsOnSave` | off | Organize imports each time a `.zyn` file is saved: remove unused ones and sort them |
+| `zyn.referencesLens` | on | "N references" above functions, methods and types; click it to see them |
+
 ## IntelliJ IDEA
 
 The plugin in `editors/intellij/plugin` uses IntelliJ's built-in LSP support (IntelliJ IDEA 2026.1.4 or newer, any edition, and the other JetBrains IDEs) and adds highlighting of its own. Build it (with a JDK 25) and install it from disk:
@@ -39,8 +48,8 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 
 | Feature | What you get |
 |---|---|
-| Diagnostics | Errors and warnings while typing, also from files the open one imports, and in a project from its files that aren't open. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked. Unused names, code that's never reached and redundant `?.` and `??` are grayed out; uses of what's deprecated (marked `@Deprecated`, in Zyn or Java) are struck out, in completion too |
-| Hover | Types of variables and expressions, signatures of functions with their parameters' default values, where a name comes from (another module, a `std` module, built in, or a Java class), and what it's for: the `//` comment above a declaration, a built-in's description, and whether a Java method may return null. On Java classes, methods, constructors and fields: the Javadoc and the parameters' real names, when the JDK's sources or the library's `-sources.jar` are there |
+| Diagnostics | Errors and warnings while typing, also from files the open one imports, and in a project from its files that aren't open. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked. Unused names, code that's never reached and redundant `?.` and `??` are grayed out; uses of what's deprecated (marked `@Deprecated`, in Zyn or Java) are struck out, in completion too. In a project, public functions, methods and types that no file of the project uses are grayed out too, once the whole project is checked (not in a library, whose declarations are for other code; not `main`, overrides, operator functions or anything with an annotation a framework may call). Editors that ask for problems (pull diagnostics, `textDocument/diagnostic`) are given them when they ask, and told to ask again when another file's edit changes them |
+| Hover | Types of variables and expressions, signatures of functions with their parameters' default values, where a name comes from (another module, a `std` module, built in, or a Java class), and what it's for: the `//` comment above a declaration, a built-in's description, and whether a Java method may return null. On an operator like `+` used with an `operator fn`, the function it calls (and go to definition goes there). On Java classes, methods, constructors and fields: the Javadoc and the parameters' real names, when the JDK's sources or the library's `-sources.jar` are there |
 | Signature help | While typing a call: its parameters, the one you're on highlighted (also for named arguments), and the overloads |
 | Go to definition | Also into other files, and into Java: on a Java class, method, constructor or field it opens the Java source, from the JDK's sources or a library's `-sources.jar` (downloaded from the project's repositories the first time). A class with no sources opens as its signatures |
 | Go to type definition | From a value to the declaration of its type |
@@ -68,7 +77,7 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Document links | The module of an `import` line links to its file |
 | Linked editing | Renaming a local variable or parameter as you type edits its other uses in the function too. In VS Code it's off unless `"editor.linkedEditing": true` |
 | Inlay hints | Inferred types after `let x`, lambda parameters and loop variables (not where the value makes them obvious), `it: Int ->` in a lambda that uses `it`, the return type of a function with an expression body (`fn half(n: Int) = n / 2`), the type after each line of a call chain that goes on on the next line, and parameter names before literal arguments: `greet("Ada", times: 3)`. Settings `inlayHints.types` and `inlayHints.parameterNames` turn them off |
-| Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, `let` values as read-only, `var` ones as mutable (VS Code underlines them, as IntelliJ does for Kotlin), and deprecated ones as deprecated. After an edit, only what changed is sent, and editors can ask for just the lines on screen |
+| Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, `let` values as read-only, `var` ones as mutable (VS Code underlines them, as IntelliJ does for Kotlin), and deprecated ones as deprecated. Soft keywords (`operator`, `vararg`, `as`, `get`, `init`) are colored as keywords where they act as one, and stay plain names elsewhere. After an edit, only what changed is sent, and editors can ask for just the lines on screen |
 | Run and Run test | In VS Code, "▶ Run" above `fn main` (or a script's first line) and "▶ Run test" above each `test` block, run in a terminal, with "Debug" next to them (see [Debugging](#debugging)). VS Code's Testing view lists every file's tests: run or debug one, a file's, or all of them there, and see which passed, with a failure's message at its line; in IntelliJ, ▶ in the gutter next to them, with a Zyn run configuration |
 | Formatting | "Format document" in `zyn fmt`'s style (see [Formatting](command-line.md#formatting)), or only the selected lines. In VS Code, `"editor.formatOnSave": true` formats on every save |
 | Formatting as you type | Off unless you turn it on (`"editor.formatOnType": true` in VS Code, a checkbox in IntelliJ's Zyn settings): after `}`, the block it closes is formatted, and after Enter, the line it ended. A file with a syntax error is left as it is |
@@ -175,7 +184,7 @@ fn label(name: String): String {
 println(label("Ada"))
 ```
 
-`name` is a `String`, which is never null, so `?? "nobody"` never runs and `name == null` is always false; `?.` on a value that's never null is reported the same way. Statements after a `return`, `break`, `continue`, `throw` or a call to a function that never returns (like `panic`) are never reached. Using something marked `@Deprecated`, in Zyn or in Java, is reported too. Values that come from Java are left out of the null warnings: a Java method can return null whatever its type says.
+`name` is a `String`, which is never null, so `?? "nobody"` never runs and `name == null` is always false; `?.` on a value that's never null is reported the same way. Statements after a `return`, `break`, `continue` or a call to a function that never returns (like `panic`) are never reached. Using something marked `@Deprecated`, in Zyn or in Java, is reported too. Values that come from Java are left out of the null warnings: a Java method can return null whatever its type says.
 
 ## Inspections
 
@@ -206,6 +215,7 @@ Here the editor offers `return age >= 18`, `items.isEmpty()` and `"first: {items
 |---|---|---|
 | `unused-variable` | warning | A variable, loop variable or pattern name that's never used |
 | `unused-private` | warning | A private function, property or value that's never used |
+| `unused-public` | hint | A public function, method or type that no file of the project uses (shown in editors once the whole project is checked; not in libraries) |
 | `unused-parameter` | warning | A function parameter that's never used |
 | `unused-lambda-parameter` | hint | A lambda parameter that's never used: it can be named _ |
 | `unused-import` | warning | An import whose names aren't used |

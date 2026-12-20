@@ -17,11 +17,25 @@ import lsp.protocol.{jstr, jint, jarray, jobj, range, utf16Length, isUpper, star
 
 // Semantic token types and modifiers the server uses (LSP's standard names, so themes color them)
 let TOKEN_TYPES = ["namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property",
-    "enumMember", "function", "method"]
+    "enumMember", "function", "method", "keyword"]
 // "mutable" (a var) is Zyn's own: editors can underline it, as IntelliJ does for Kotlin's var
 let TOKEN_MODIFIERS = ["declaration", "readonly", "defaultLibrary", "deprecated", "mutable"]
 
 // ---- Semantic highlighting ----
+
+// Whether [name] is written at [at] in [lines], rather than made by the parser or checker (like the Pair of `a to b`)
+fn writtenAs(lines: List<String>, at: Pos, name: String): Bool {
+    if at.line < 1 || at.line > lines.size || at.col < 1 {
+        return false
+    }
+    let line = lines[at.line - 1]
+    let start = at.col - 1
+    if start + name.length > line.length || line.substring(start, start + name.length) != name {
+        return false
+    }
+    let after = start + name.length
+    return after >= line.length || !isWordPart(line[after])
+}
 
 data SemanticToken(line: Int, col: Int, length: Int, type: String, mods: List<String>)
 
@@ -83,11 +97,19 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
         }
     }
     let nodes = a.nodes()
+    let lines = a.text.lines()
     for node in nodes.all {
         match node {
             ExprNode(e) -> match e {
                 Variable(name, at, varId) -> {
                     if at.file.isNotEmpty() && at.file != a.file {
+                        continue
+                    }
+                    // Made by the parser, not written: `1 to "one"` is Pair(1, "one"), whose `to` is a function
+                    if !writtenAs(lines, at, name) {
+                        if name == "Pair" && writtenAs(lines, at, "to") {
+                            put(at.line, at.col, 2, "function", ["defaultLibrary"])
+                        }
                         continue
                     }
                     let isCall = nodes.callees.containsKey(varId)
@@ -104,7 +126,8 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
                     }
                 }
                 Get(_, name, at, _, getId) -> {
-                    if name.isEmpty() {
+                    // `component1` for `let (a, b) = ...` isn't written
+                    if name.isEmpty() || !writtenAs(lines, at, name) {
                         continue
                     }
                     let length = utf16Length(name)
@@ -158,6 +181,29 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
             put(t.pos.line, t.pos.col, length, "type", ["defaultLibrary"])
         } else {
             put(t.pos.line, t.pos.col, length, "class", [])
+        }
+    }
+    // Words that are keywords only where they're used as one: `operator fn`, `vararg xs: Int`, `x as Int`,
+    // `get() = ...` and `init { }`
+    let all = a.tokens ?? []
+    for i in 0..<all.size {
+        let t = all[i]
+        if t.type != IDENTIFIER {
+            continue
+        }
+        let next = if i + 1 < all.size { all[i + 1] } else { null }
+        let after = if i + 2 < all.size { all[i + 2] } else { null }
+        let before = if i > 0 { all[i - 1] } else { null }
+        let soft = match t.text {
+            "operator" -> next?.type == FN
+            "vararg" -> next?.type == IDENTIFIER && after?.type == COLON
+            "as" -> before != null && before.type != DOT && (next?.type == IDENTIFIER || next?.type == QUESTION)
+            "get" -> next?.type == LPAREN && after?.type == RPAREN && before?.type != DOT && (if i + 3 < all.size { all[i + 3].type == EQ || all[i + 3].type == LBRACE } else { false })
+            "init" -> next?.type == LBRACE
+            _ -> false
+        }
+        if soft {
+            put(t.pos.line, t.pos.col, utf16Length(t.text), "keyword", [])
         }
     }
     // LSP's encoding: five numbers per token, each position relative to the one before
@@ -598,7 +644,16 @@ fn inlayHintsOf(a: Analysis, params: Json, typeHints: Bool, parameterHints: Bool
         unwrittenTypeHints(a, c, tokens, hint)
     }
     if parameterHints {
+        let lines = a.text.lines()
         for _, call in a.nodes().callees {
+            // `1 to "one"` is a Pair: its parameter names aren't worth showing
+            let made = match call.callee {
+                Variable(n, at, _) -> !writtenAs(lines, at, n)
+                _ -> false
+            }
+            if made {
+                continue
+            }
             let sig = c.callSigs[call.id]
             // One argument: its meaning is clear
             if sig == null || sig.params.size < 2 {

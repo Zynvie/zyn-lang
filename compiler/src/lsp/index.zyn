@@ -181,9 +181,12 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
                     FnDecl(f) -> {
                         found.add(f.pos)
                         names.add(f.name)
-                        kind = SymbolKind(if methods.containsKey(f.id) { "method" } else { "function" }, false, isDeprecated(f.annotations))
+                        // `let Int.doubled: Int get() = ...` is used like a property
+                        let type = if f.isProperty { "property" } else if methods.containsKey(f.id) { "method" } else { "function" }
+                        kind = SymbolKind(type, f.isProperty, isDeprecated(f.annotations))
                     }
-                    LetStmt(l) -> {
+                    // The parser's hidden names, like the value of `let (a, b) = ...`
+                    LetStmt(l) -> if !l.name.startsWith("__") {
                         found.add(l.pos)
                         names.add(l.name)
                         kind = SymbolKind(if properties.containsKey(l.id) { "property" } else { "variable" }, !l.mutable, isDeprecated(l.annotations))
