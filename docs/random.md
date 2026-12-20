@@ -32,4 +32,14 @@ println((1..8).toList().shuffled(dice))
 The numbers come from Zyn's own generator (SplitMix64), so a seed gives the same ones on the JVM, natively and in `zyn run`. `Random()` without a seed starts from the system's random source.
 
 > [!WARNING]
-> These numbers are fine for games, tests and sampling, but someone who sees enough of them could work out the rest. Don't use them for passwords, tokens or keys.
+> These numbers are fine for games, tests and sampling, but someone who sees enough of them could work out the rest. Don't use them for passwords, tokens or keys: use `secureRandomBytes` from [std.crypto](encoding.md#random-bytes-for-secrets) for those.
+
+## IDs
+
+`randomUuid()` makes a random UUID (version 4), like `1b4e28ba-2fa1-4d2f-883f-0016d3cca427`, from the system's secure generator, so it's fine for IDs others shouldn't guess:
+
+```zyn no-output
+import std.random.{randomUuid}
+
+println(randomUuid())
+```

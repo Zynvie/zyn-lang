@@ -42,7 +42,10 @@ println("A set looks like \{1, 2, 3\}")
 |---|---|
 | `\n` | New line |
 | `\t` | Tab |
+| `\r` | Carriage return |
+| `\0` | The character with code 0 |
 | `\"` | `"` |
+| `\'` | `'` (mostly in a `Char`: `'\''`) |
 | `\\` | `\` |
 | `\{` and `\}` | `{` and `}` |
 
@@ -158,3 +161,19 @@ println("zyn" == "zy" + "n")
 println("apple" < "banana")
 println("Zebra" < "apple")
 ```
+
+## Building long strings
+
+Adding strings together in a loop copies the text each time. A `StringBuilder` collects the pieces and joins them once, at the end. `append` adds a value's text (as `"{value}"` shows it) and `appendLine` adds it with a line break; both give the builder back, so calls can be chained. `length` is how many characters it has so far, and `isEmpty()` and `clear()` do what they say:
+
+```zyn
+let sb = StringBuilder()
+for i in 1..3 {
+    sb.append("row ").append(i).appendLine(":")
+}
+sb.append("done")
+println(sb.toString())
+println(sb.length)
+```
+
+For a list, `joinToString` is often all it takes: `[1, 2, 3].joinToString(", ")` gives `"1, 2, 3"`.

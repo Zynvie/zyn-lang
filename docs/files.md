@@ -1,0 +1,168 @@
+# Files and programs
+
+Three `std` modules cover what a program does outside itself: `std.fs` reads and writes files and folders, `std.process` runs other programs, and `std.system` gives the command line, the environment and the exit code. They work the same in every backend.
+
+## Reading and writing files
+
+`readFile` gives a file's text and `writeFile` replaces it. Paths are relative to the folder the program runs in. Each returns a `Result`, so a missing file or a folder you can't write to is an `Err` with the reason, not a crash:
+
+```zyn
+import std.fs.{readFile, writeFile}
+
+writeFile("notes.txt", "milk\neggs\n").unwrap()
+let text = readFile("notes.txt").unwrap()
+println(text.lines())
+
+match readFile("missing.txt") {
+    Ok(t) -> println(t)
+    Err(e) -> println("Can't read it: {e}")
+}
+```
+
+Text is read and written as UTF-8. For other files, `readBytes` and `writeBytes` work with `Bytes`, exactly as they are on disk:
+
+```zyn
+import std.fs.{readBytes, writeBytes}
+
+writeBytes("data.bin", bytesOf(0, 1, 254, 255)).unwrap()
+let bytes = readBytes("data.bin").unwrap()
+println(bytes.size)
+println(bytes[3])
+```
+
+`fileExists` and `isDirectory` are built in and answer with a `Bool`. They still need an import from `std.fs` to be used:
+
+```zyn
+import std.fs.{fileExists, isDirectory, writeFile}
+
+writeFile("here.txt", "").unwrap()
+println(fileExists("here.txt"))
+println(fileExists("gone.txt"))
+println(isDirectory("."))
+```
+
+## Folders
+
+`makeDirectory` makes a folder, and the folders it's in if they're missing (it's fine if it's already there). `listFiles` gives the names in a folder, sorted. `copyFile` copies a file, `deleteFile` deletes a file or an empty folder, and `deleteRecursively` deletes a folder with everything in it:
+
+```zyn
+import std.fs.{makeDirectory, writeFile, listFiles, copyFile, deleteRecursively, fileExists}
+
+makeDirectory("out/logs").unwrap()
+writeFile("out/a.txt", "a").unwrap()
+copyFile("out/a.txt", "out/b.txt").unwrap()
+println(listFiles("out").unwrap())
+deleteRecursively("out").unwrap()
+println(fileExists("out"))
+```
+
+## Finding files
+
+`walkFiles` lists every file under a folder, in the folders inside it too, as paths relative to it, sorted. `glob` keeps the ones that match a pattern: `*` matches any characters but `/`, `**` any number of folders (or none), `?` one character, `[abc]` one of those characters and `{a,b}` either word (written `\{a,b\}` in a Zyn string, where `{` starts an interpolation). `globMatches` checks one path against a pattern:
+
+```zyn
+import std.fs.{makeDirectory, writeFile, walkFiles, glob, globMatches}
+
+makeDirectory("site/posts").unwrap()
+writeFile("site/index.md", "").unwrap()
+writeFile("site/posts/first.md", "").unwrap()
+writeFile("site/posts/photo.png", "").unwrap()
+
+println(walkFiles("site").unwrap())
+println(glob("**/*.md", "site").unwrap())
+println(glob("posts/*.\{png,jpg\}", "site").unwrap())
+println(globMatches("src/**/*.zyn", "src/app/main.zyn"))
+```
+
+## Paths
+
+These work on the text of a path, without looking at the disk. Every function here uses `/` between folders, and `normalizePath` turns `\` into `/`:
+
+```zyn
+import std.fs.{joinPath, fileName, fileExtension, fileNameWithoutExtension, parentPath, normalizePath}
+
+let path = joinPath("src", "app/", "main.zyn")
+println(path)
+println(fileName(path))
+println(fileExtension(path))
+println(fileNameWithoutExtension(path))
+println(parentPath(path))
+println(parentPath("main.zyn"))
+println(normalizePath("a/./b/../c"))
+```
+
+`parentPath` is `null` for a path with no folder in it.
+
+## Running other programs
+
+`runCommand` runs a program, waits for it to finish, and gives its exit code and what it printed. The command is a list (the program, then each argument), and no shell is involved, so spaces and quotes in arguments need no escaping. `folder` says where it runs:
+
+```zyn check
+import std.process.{runCommand}
+
+let result = runCommand(["git", "log", "--oneline", "-3"], folder = ".").unwrap()
+if result.exitCode == 0 {
+    println(result.output)
+} else {
+    eprintln(result.errorOutput)
+}
+```
+
+`runCommand` is an `Err` only when the program can't be started at all (it's not installed, say). A program that runs and fails is `Ok`, with its exit code.
+
+`runAttached` runs a program on the same terminal as yours, so what it prints shows as it goes and it can read what's typed. It gives the exit code:
+
+```zyn check
+import std.process.{runAttached}
+
+let code = runAttached(["npm", "install"]).unwrap()
+println("npm finished with {code}")
+```
+
+To talk to a program while it runs, `startProcess` starts it and gives a `Process`: `write` sends it text, `readLine` reads a line of its output (`null` once it ends), `closeInput` says there's nothing more to send, and `wait` waits for it to end and gives its exit code:
+
+```zyn check
+import std.process.{startProcess}
+
+let sort = startProcess(["sort"]).unwrap()
+sort.write("pear\napple\nfig\n").unwrap()
+sort.closeInput()
+var line = sort.readLine()
+while line != null {
+    println(line)
+    line = sort.readLine()
+}
+println("exit code {sort.wait()}")
+```
+
+## The program itself
+
+`std.system` has what the program was started with:
+
+- `args()`: the command-line arguments, without the program's name. For flags and options, see `CommandLine` in [Command line](command-line.md#reading-options).
+- `env(name)`: an environment variable, or `null` if it isn't set.
+- `exit(code)`: ends the program now, with that exit code. Without it, a program exits with 0, or 1 when it stops on an error.
+- `executablePath()`: the path of the running program, when the system says.
+
+```zyn check
+import std.system.{args, env, exit}
+
+let home = env("HOME") ?? "/tmp"
+if args().isEmpty() {
+    eprintln("usage: backup FOLDER")
+    exit(2)
+}
+println("Backing up {args()[0]} to {home}")
+```
+
+`eprintln` and `eprint` are like `println` and `print`, but they write to the error output, which stays apart from the output when it's sent to a file or another program. They need no import. To read what's typed or piped in, `std.io` has `readLine()` (a line, or `null` at the end), `readInput()` (everything) and `inputReady()` (whether there's input waiting, without waiting for it):
+
+```zyn input="Ada\nGrace"
+import std.io.{readLine}
+
+var name = readLine()
+while name != null {
+    println("Hello, {name}!")
+    name = readLine()
+}
+```

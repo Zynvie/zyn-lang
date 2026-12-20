@@ -28,7 +28,7 @@ zyn --version
 
 Running programs needs nothing more, and neither do native executables: the first `zyn build --native` downloads
 [Zig](https://ziglang.org), which Zyn compiles them with. Programs that use Java classes, and `zyn build` (which
-makes jars), need a **JDK 17 or newer** (any JDK, 25 included).
+makes jars), need a **JDK 21 or newer** (any JDK, 25 included).
 
 ### From the source
 
@@ -146,6 +146,8 @@ zyn> fn square(x: Int): Int = x * x
 zyn> square(12)
 144
 ```
+
+An expression shows its value; a declaration or statement shows nothing. Input that isn't finished yet (an open `{` or `(`, say) goes on to a `...>` line, so a function or a loop can be typed over several lines. `:reset` forgets everything typed so far, `:help` (or `:h`) lists the commands, and `:quit` (or `:q`, `:exit`, or Ctrl+D) leaves.
 
 ## Editors
 

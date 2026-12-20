@@ -130,6 +130,25 @@ println(percent(1, 0))
 
 Errors while running show the line they happened on, in every way of running a program: interpreted, as a jar and native. Other runtime errors work the same way: an index out of bounds, dividing an `Int` by zero, a too-big `Int`, a failed `assert`, endless recursion.
 
+## Catching runtime errors
+
+A bug stops the program, but sometimes one piece of work shouldn't take everything down with it: one bad request to a server, one plugin, one file of many. `runCatching { }` runs its block and gives `Ok` with its value, or `Err` with the message of the runtime error that stopped it: a `panic`, a failed `assert`, an index out of bounds, dividing by zero:
+
+```zyn
+fn risky(i: Int): Int = [10, 20, 30][i]
+
+println(runCatching { risky(1) })
+println(runCatching { risky(5) })
+
+let printed = runCatching { panic("out of paper") }
+match printed {
+    Ok(_) -> println("printed")
+    Err(e) -> println("didn't print: {e}")
+}
+```
+
+It needs no import and works the same interpreted, as a jar and native. `exit()` still ends the program: it isn't an error. Prefer `Result` for failures you expect; `runCatching` is the safety net for the ones you don't. Java exceptions are caught with `catching<E> { }` (see [Java interop](java-interop.md)).
+
 ## Assertions
 
 `assert(condition)` and `assertEq(actual, expected)` stop the program when something isn't as it should be. They're mostly used in [tests](testing.md), but work anywhere:

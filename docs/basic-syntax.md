@@ -27,6 +27,8 @@ println()
 println([1, 2, 3])
 ```
 
+`eprintln` and `eprint` write to the error output instead, for messages that shouldn't mix with the program's output when it's sent to a file or another program.
+
 ## Functions
 
 A function with a block body uses `return`. One that is a single expression can use `=`, and then its return type can be left out.

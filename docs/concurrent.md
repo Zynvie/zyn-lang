@@ -30,7 +30,7 @@ let high = spawn { countPrimes(50_000..<100_000) }
 println(low.await() + high.await())
 ```
 
-Both halves are counted at the same time, so on a computer with two free cores this takes about half as long. `awaitAll(tasks)` waits for a list of tasks and gives their values in order, and `cpuCount()` says how many cores there are.
+Both halves are counted at the same time, so on a computer with two free cores this takes about half as long. `awaitAll(tasks)` waits for a list of tasks and gives their values in order, and `cpuCount()` says how many cores there are. `isDone()` says whether a task has ended, without waiting for it.
 
 For the common case of doing the same work on every item of a list, `mapConcurrently` starts the tasks, shares out the items and puts the results back in order:
 
@@ -76,7 +76,7 @@ awaitAll(tasks)
 println(words.map { word, n -> "{word}: {n}" }.sorted())
 ```
 
-`withLock` lets go of the lock when its code ends, even if the code fails. Keep the code inside short: the other tasks wait for it.
+`withLock` lets go of the lock when its code ends, even if the code fails. Keep the code inside short: the other tasks wait for it. `tryLock()` takes the lock only if it's free, and says whether it did, for work that can be skipped or done later; call `unlock()` after it.
 
 For a single number there's `AtomicInt`, whose changes each happen whole:
 
@@ -87,6 +87,8 @@ let visits = AtomicInt()
 awaitAll((1..4).map { _ -> spawn { repeat(1000) { visits.incrementAndGet() } } })
 println(visits)
 ```
+
+Besides `incrementAndGet()`, it has `decrementAndGet()`, `get()`, `set(n)`, `addAndGet(n)` and `compareAndSet(expected, newValue)`, which sets the new value only if the number is still the expected one, and says whether it did.
 
 > [!WARNING]
 > Zyn doesn't stop two tasks from changing the same data without a lock, just as Go and Java don't. If tasks share something that changes, guard it with a `Lock`, pass it through a `Channel`, or give each task its own data and combine the results after `await()`.

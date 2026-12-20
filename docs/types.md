@@ -127,7 +127,7 @@ println(1234567.format())
 println(1234567.format(" "))
 ```
 
-[Math functions](stdlib.md#functions) like `sqrt`, `pow`, `abs`, `minOf` and `maxOf` are built in, as is `PI`.
+Math functions like `sqrt`, `pow`, `abs`, `minOf` and `maxOf`, and `PI`, are in `std.math`: `import std.math.{sqrt, PI}` (see [Modules](modules.md)).
 
 ## Booleans
 

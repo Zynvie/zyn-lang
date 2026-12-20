@@ -228,6 +228,8 @@ Another file's extension functions are imported by name, like its other function
 | `x in a`, `x !in a` | `a.contains(x)` |
 | `a[i]`, `a[i] = v` | `a.get(i)`, `a.set(i, v)` |
 | `-a`, `!a` | `a.unaryMinus()`, `a.not()` |
+| `let (x, y) = a` | `a.component1()`, `a.component2()`, ... (see [destructuring](data-and-enums.md)) |
+| `for x in a` | `a.iterator()`, then `hasNext()` and `next()` on what it gives (see [collections](collections.md)) |
 
 They can be methods of a class, or extension functions (which is how data types get them):
 

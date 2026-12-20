@@ -179,7 +179,7 @@ println(sizes)
 println(sizes.toList())
 ```
 
-Looking up a key that isn't there gives `null`, so the result's type is nullable (`String?` here). Use `??` for a default: `capitals["Peru"] ?? "unknown"`. See [Null safety](null-safety.md).
+Looking up a key that isn't there gives `null`, so the result's type is nullable (`String?` here). Use `??` for a default: `capitals["Peru"] ?? "unknown"`, or `capitals.getOrDefault("Peru", "unknown")`. See [Null safety](null-safety.md).
 
 ### Maps that change
 
@@ -190,6 +190,8 @@ stock["apples"] = (stock["apples"] ?? 0) - 3
 stock.remove("pears")
 println(stock)
 ```
+
+`toMutableMap()` makes a changeable copy of any map.
 
 ### Going through a map
 

@@ -30,7 +30,7 @@ println("That took {took.format()}")
 
 ## Lengths of time
 
-A `Duration` is a length of time, down to the nanosecond. Make one from a number with `seconds`, `minutes` and the other units (`90.seconds`), work with them using `+`, `-`, `*`, `/` and comparisons, and turn them back into numbers:
+A `Duration` is a length of time, down to the nanosecond. Make one from a number with a unit (`90.seconds`): `nanoseconds`, `microseconds`, `milliseconds`, `seconds`, `minutes`, `hours` or `days`; work with them using `+`, `-`, `*`, `/` and comparisons, and turn them back into numbers:
 
 ```zyn
 import std.time.*
@@ -64,7 +64,7 @@ println(isLeapYear(2028))
 println(daysInMonth(2028, 2))
 ```
 
-`plusMonths` and `plusYears` keep the day when they can, and use the month's last day when they can't: a month after January 31 is February 28 (or 29).
+`dayOfWeek()` gives a `Weekday` (`Monday` to `Sunday`), `dayOfYear()` the day's number in its year (from 1), and `epochDay()` the number of days since 1970-01-01, handy for storing or comparing dates. `plusMonths` and `plusYears` keep the day when they can, and use the month's last day when they can't: a month after January 31 is February 28 (or 29).
 
 ## Dates with times
 

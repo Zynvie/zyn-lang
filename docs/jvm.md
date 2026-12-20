@@ -1,6 +1,6 @@
 # The JVM
 
-`zyn build` compiles a program to JVM bytecode, in a jar that runs anywhere Java 17 or newer does. Compiled programs are much faster than interpreted ones, about as fast as the same program in Java or Kotlin, and they can use any [Java library](java-interop.md). Zyn writes the program as Java source and compiles it with the JDK's `javac`, so building needs a JDK 17 or newer (running the jar only needs Java).
+`zyn build` compiles a program to JVM bytecode, in a jar that runs on the Java it was built with, or a newer one. Compiled programs are much faster than interpreted ones, about as fast as the same program in Java or Kotlin, and they can use any [Java library](java-interop.md). Zyn writes the program as Java source and compiles it with the JDK's `javac`, so building needs a JDK 21 or newer (running the jar only needs Java).
 
 ## Building a jar
 
@@ -65,4 +65,4 @@ Knowing this helps when Java code uses Zyn classes, as a plugin's server does.
 | `data` types and enum cases | Objects of `zyn.runtime.Record` |
 | Generics | Erased to `Object`, as in Java |
 
-The bytecode targets Java 17.
+The bytecode targets the JDK that builds it, or the Java version a project's [java block](projects.md#java) names (`javac --release`), so a project can build on a new JDK for an older Java.

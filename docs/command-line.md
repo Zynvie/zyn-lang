@@ -17,9 +17,16 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 | `zyn doc` | In a project: writes its [API pages](projects.md#api-pages) to `build/doc` |
 | `zyn deps` | In a project: resolves its dependencies and shows them as a tree |
 | `zyn publish [--local]` | In a project: uploads its library to the repositories of its [publishing block](projects.md#publishing-a-library) |
+| `zyn clean` | In a project: deletes its `build/` folder |
+| `zyn prepare [--again]` | In a project: makes the files of its [prepare block](projects.md#preparing-files) (with `--again`, even if they're there) |
+| `zyn task NAME` | In a project: runs one of its [tasks](projects.md#tasks) |
+| `zyn tasks` | In a project: lists its tasks |
+| `zyn project [FOLDER]` | Shows the project as its `build.zyn` describes it: name, version, main file, modules, repositories (credentials hidden) and dependencies |
 | `zyn fmt [files...]` | Formats `.zyn` files in Zyn's style (see [Formatting](#formatting)) |
 | `zyn repl` | Type Zyn and see results at once |
 | `zyn lsp` | Runs the language server, for editors (over stdin and stdout) |
+| `zyn dap` | Runs the [debugger](editors.md#debugging), for editors (over stdin and stdout) |
+| `zyn -C FOLDER ...` | Runs the rest of the command as if started in `FOLDER` |
 | `zyn --version` | Shows Zyn's version |
 | `zyn upgrade [version]` | Replaces `zyn` with the newest [release](https://github.com/Zynvie/zyn-lang/releases), or the version given (`0.2.0`) |
 
@@ -44,6 +51,7 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | `--classpath <jars>` | `run`, `test`, `build` | Java libraries to use, separated by `:` (`;` on Windows). `libs/*` means every jar in `libs`, `libs/**` also those in its subfolders |
 | `-o <file>` | `build` | Where to write the jar or executable (by default next to the `.zyn` file) |
 | `--no-runtime` | `build` | Leave Zyn's runtime out of the jar (for when something else provides it) |
+| `--debug` | `build --native` | An executable for a C debugger like lldb or gdb, whose breakpoints and stack traces use your `.zyn` files and lines: see [Native programs](native.md) |
 | `--target <system>` | `build --native` | Build for another system: `linux`, `windows`, `macos`, `linux-arm` or `macos-arm`. Several, separated by commas (or `all`), build an executable for each, named after it (`app-linux`, `app-windows.exe`) |
 | `--offline` | `run`, `test`, `build`, `deps` | In a project: don't download anything, use what's already there |
 | `--update` | `deps` | Check the repositories for newer snapshots |
@@ -51,6 +59,8 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | `--why <library>` | `deps` | Show how a library comes into the project, and which version is used |
 | `--ref <ref>` | `init --from` | The tag, branch or commit of a git template |
 | `-Pkey=value` | `init --from` | A template's placeholder, instead of being asked for it |
+| `-Pkey=value` | `run`, `test`, `build`, `deps`, `publish`, `prepare`, `task`, `project` | In a project: sets a [property](projects.md#properties) |
+| `--again` | `prepare` | Make the prepared files again, even if they're there |
 | `-o <folder>` | `doc` | Where to write the API pages (by default `build/doc`) |
 
 Programs that use [Java classes](java-interop.md) always run through the JVM compiler, also with a plain `zyn run`.
@@ -150,7 +160,7 @@ something to read.
 | 70 | The program stopped with an error while running (`panic`, a failed `assert`, an index out of bounds, ...) |
 | 71 | A bug in Zyn itself |
 
-Programs see these too: a program that panics ends with 70, whether interpreted, a jar or native.
+Programs see these too: a program that panics ends with 70, whether interpreted, a jar or native. A program chooses its own exit code with `exit(code)` from `std.system` (see [Files and programs](files.md#the-program-itself)).
 
 ## Where imports are found
 
@@ -227,3 +237,5 @@ Editors format with the same rules through the language server: see [Editors](ed
 | `ZYN_NO_ZIG_DOWNLOAD=1` | Never download Zig; native builds need one installed |
 | `ZYN_GC_STATS=1` | Native programs print what their garbage collector did |
 | `ZYN_GC_THRESHOLD=<bytes>` | Native programs collect garbage after this many bytes (for testing) |
+| `ZYN_RELEASES` | Where `zyn upgrade` looks for releases instead of GitHub: a mirror laid out the same way, or a folder as a `file:` URL |
+| `ZYN_LSP_QUIET_MS` | How long the language server waits for the editor to be quiet before checking, in milliseconds (250 unless set) |
