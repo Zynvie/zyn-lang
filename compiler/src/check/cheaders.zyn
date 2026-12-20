@@ -1,8 +1,9 @@
 // cimport "x.h" as name: what a C header declares, read through Zig's translate-c (which turns C declarations into
 // Zig ones, one per line, easy to read). Only native programs can call C
-import std.fs.{makeDirectory, writeFile}
+import std.fs.{deleteFile, makeDirectory, readFile, writeFile}
+import std.random.{randomInt}
 import std.process.{runCommand, CommandResult}
-import gen.zig.{zigOrDownload, zynHome, hashName, zigTarget}
+import gen.zig.{zigOrDownload, zynHome, hashName, zigTarget, onWindows}
 
 // What a value is on the C side, as far as Zyn is concerned
 enum CKind {
@@ -101,7 +102,19 @@ fn translate(zig: List<String>, file: String, includeDirs: List<String>, target:
         command.addAll(["-I", d])
     }
     command.add(file)
-    return runCommand(command)
+    if onWindows() {
+        return runCommand(command)
+    }
+    // On macOS, Zig copies its output to a pipe with fcopyfile, which never ends: so the shell writes it to a file
+    let out = "{file}.{randomInt(1000000000)}.zig"
+    let shell = ["sh", "-c", "out=\"$1\"; shift; exec \"$@\" > \"$out\"", "sh", out] + command
+    let r = match runCommand(shell) {
+        Ok(result) -> result
+        Err(message) -> return Err(message)
+    }
+    let output = readFile(out).getOrElse("")
+    deleteFile(out)
+    return Ok(CommandResult(r.exitCode, output, r.errorOutput))
 }
 
 // The names an empty header has, by target

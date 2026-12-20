@@ -165,6 +165,14 @@ static void* region_alloc(size_t size) {
     void* p = NULL;
 #ifdef _WIN32
     p = _aligned_malloc(size, CHUNK_SIZE);
+#elif defined(__wasi__)
+    /* WebAssembly's posix_memalign doesn't align this far: the region starts at an aligned address in a bigger
+       block, whose start is kept just before the region, for region_free */
+    void* raw = malloc(size + CHUNK_SIZE);
+    if (raw != NULL) {
+        p = (void*)(((uintptr_t)raw + sizeof(void*) + CHUNK_SIZE - 1) & ~(CHUNK_SIZE - 1));
+        ((void**)p)[-1] = raw;
+    }
 #else
     if (posix_memalign(&p, CHUNK_SIZE, size) != 0) p = NULL;
 #endif
@@ -178,6 +186,8 @@ static void* region_alloc(size_t size) {
 static void region_free(void* p) {
 #ifdef _WIN32
     _aligned_free(p);
+#elif defined(__wasi__)
+    free(((void**)p)[-1]);
 #else
     free(p);
 #endif

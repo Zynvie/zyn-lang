@@ -1,4 +1,5 @@
-// Zyn docs: theme switch, the page list on phones, copy buttons, the "On this page" highlight, and search.
+// Zyn docs: theme switch, the page list on phones, copy buttons, the "On this page" highlight, search, and the
+// playground (Run buttons on examples).
 (function () {
   var root = document.documentElement;
 
@@ -165,4 +166,82 @@
       input.select();
     }
   });
+  // The playground: with zyn.wasm on the site (body data-playground), the examples that can run in a browser
+  // (data-run) can be edited, and Run runs them in playground-worker.js. Ctrl+Enter runs too.
+  var wasm = document.body.getAttribute("data-playground");
+  var worker = null, running = null;
+  function stop() {
+    if (worker) { worker.terminate(); worker = null; }
+    if (running) { running.finish(null); running = null; }
+  }
+  function runExample(example, button) {
+    if (running && running.example === example) { stop(); return; }
+    stop();
+    var code = example.querySelector("code");
+    var result = example.querySelector(".result");
+    if (!result) {
+      result = document.createElement("div");
+      example.appendChild(result);
+    }
+    result.className = "result output live";
+    result.innerHTML = '<div class="result-label"><span>Output</span><code class="command"></code></div><pre></pre>';
+    var label = result.querySelector(".result-label span"), status = result.querySelector(".command");
+    var pre = result.querySelector("pre");
+    status.textContent = "running…";
+    button.textContent = "Stop";
+    button.classList.add("running");
+    var sawOutput = false;
+    function add(text, isError) {
+      var span = document.createElement("span");
+      if (isError) span.className = "stderr";
+      span.textContent = text;
+      pre.appendChild(span);
+      sawOutput = true;
+    }
+    running = {
+      example: example,
+      finish: function (end) {
+        button.textContent = "Run";
+        button.classList.remove("running");
+        if (!end) { status.textContent = "stopped"; return; }
+        if (end.exit !== 0) {
+          result.className = "result error live";
+          label.textContent = end.exit === 1 ? "Tests failed" : "Error";
+        }
+        status.textContent = (end.exit === 0 ? "" : "exit code " + end.exit + " · ") + end.millis + " ms";
+        if (!sawOutput) add("(no output)", false);
+      }
+    };
+    worker = new Worker("assets/playground-worker.js");
+    worker.onmessage = function (e) {
+      var m = e.data;
+      if (m.out) add(m.out, false);
+      if (m.err) add(m.err, true);
+      if (m.exit !== undefined) {
+        var r = running;
+        running = null;
+        if (r) r.finish(m);
+      }
+    };
+    worker.postMessage({ wasm: new URL(wasm, document.baseURI).href, source: code.innerText.replace(/\u00a0/g, " "), mode: example.getAttribute("data-run"), input: "" });
+  }
+  if (wasm && window.Worker && window.WebAssembly) {
+    document.querySelectorAll(".example[data-run]").forEach(function (example) {
+      var code = example.querySelector("code");
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "run";
+      button.textContent = "Run";
+      button.title = "Run this example in your browser (Ctrl+Enter). You can edit it first.";
+      example.querySelector(".code").appendChild(button);
+      button.addEventListener("click", function () { runExample(example, button); });
+      try { code.contentEditable = "plaintext-only"; } catch (e) { }
+      if (code.contentEditable !== "plaintext-only") code.contentEditable = "true";
+      code.spellcheck = false;
+      code.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runExample(example, button); }
+        else if (e.key === "Tab" && !e.shiftKey) { e.preventDefault(); document.execCommand("insertText", false, "    "); }
+      });
+    });
+  }
 })();

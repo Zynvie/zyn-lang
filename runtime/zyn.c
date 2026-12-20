@@ -273,6 +273,9 @@ void zyn_print(ZynString* s) {
 #ifdef _WIN32
 #define lock_output() _lock_file(stdout)
 #define unlock_output() _unlock_file(stdout)
+#elif defined(__wasi__)
+#define lock_output()
+#define unlock_output()
 #else
 #define lock_output() flockfile(stdout)
 #define unlock_output() funlockfile(stdout)

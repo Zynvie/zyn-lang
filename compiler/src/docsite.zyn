@@ -3,9 +3,11 @@
 // link between pages is checked; if anything is wrong, nothing is written and the problems are listed. Run it in
 // the repository's folder, with the compiler that compiler/bootstrap/build.sh builds:
 //
-//     compiler/build/zyn run compiler/src/docsite.zyn [DOCS] [OUT] [--compiler PATH]
+//     compiler/build/zyn run compiler/src/docsite.zyn [DOCS] [OUT] [--compiler PATH] [--playground PATH]
 //
 // Examples run with --compiler (compiler/build/zyn by default); the ones that use Java classes need a JDK.
+// --playground is zyn.wasm, which compiler/playground/build.sh builds (compiler/build/zyn.wasm, if it's there, by
+// default): with it, examples get a Run button that runs them in the browser.
 
 import std.fs.{fileExists, listFiles, readFile, writeFile}
 import std.system.{env, exit}
@@ -26,7 +28,7 @@ class Page(let slug: String, let section: String, let source: String, let label:
     fn name(): String = label ?? markdown.title
 }
 
-class Site(let docs: String, let work: String, let compiler: String) {
+class Site(let docs: String, let work: String, let compiler: String, let playground: String?) {
     let problems = mutableListOf<String>()
     let lib = "{docs}/../lib"
     let version = readFile("{docs}/../lib/version.txt").unwrap().trim()
@@ -83,6 +85,10 @@ class Site(let docs: String, let work: String, let compiler: String) {
             return pages
         }
         shell("rm -rf {quote(out)} && mkdir -p {quote(out)} && cp -R {quote(docs + "/assets")} {quote(out + "/assets")}")
+        let wasm = playground
+        if wasm != null {
+            shell("cp {quote(wasm)} {quote(out + "/assets/zyn.wasm")}")
+        }
         for i in pages.indices {
             let prev = if i > 0 { pages[i - 1] } else { null }
             let next = if i + 1 < pages.size { pages[i + 1] } else { null }
@@ -181,7 +187,7 @@ class Site(let docs: String, let work: String, let compiler: String) {
             "<link rel=\"stylesheet\" href=\"assets/style.css\">",
             "<script>try\{var t=localStorage.getItem(\"zyn-theme\");if(t)document.documentElement.setAttribute(\"data-theme\",t)}catch(e)\{}</script>",
             "</head>",
-            "<body>",
+            if playground != null { "<body data-playground=\"assets/zyn.wasm\">" } else { "<body>" },
             "<header class=\"topbar\">",
             "  <button class=\"menu-button\" type=\"button\" aria-label=\"Show the list of pages\" aria-expanded=\"false\"><span></span></button>",
             "  <a class=\"brand\" href=\"index.html\"><img src=\"assets/logo.svg\" alt=\"\" width=\"26\" height=\"26\">Zyn<span class=\"version\">{version}</span></a>",
@@ -270,10 +276,14 @@ fn absolute(path: String): String {
 fn main(args: List<String>) {
     let plain = mutableListOf<String>()
     var compiler = "compiler/build/zyn"
+    var playground: String? = if fileExists("compiler/build/zyn.wasm") { "compiler/build/zyn.wasm" } else { null }
     var i = 0
     while i < args.size {
         if args[i] == "--compiler" && i + 1 < args.size {
             compiler = args[i + 1]
+            i += 2
+        } else if args[i] == "--playground" && i + 1 < args.size {
+            playground = args[i + 1]
             i += 2
         } else {
             plain.add(args[i])
@@ -282,7 +292,7 @@ fn main(args: List<String>) {
     }
     let docs = if plain.size > 0 { plain[0] } else { "docs" }
     let out = if plain.size > 1 { plain[1] } else { "build/docs" }
-    let site = Site(docs, out + "-examples", absolute(compiler))
+    let site = Site(docs, out + "-examples", absolute(compiler), playground)
     let pages = site.build(out)
     if site.problems.isNotEmpty() {
         let n = site.problems.size

@@ -24,12 +24,14 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
-#include <poll.h>
+#include <unistd.h>
 #include <pthread.h>
+#ifndef __wasi__
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
-#include <unistd.h>
+#endif
 extern char** environ;
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -264,6 +266,8 @@ bool zs_fn_inputReady__(int line) {
         default:
             return true;
     }
+#elif defined(__wasi__)
+    return true;
 #else
     struct pollfd fd = {0, POLLIN, 0};
     int n;
@@ -779,6 +783,50 @@ ZynVal zs_fn___deleteFile__s(ZynString* path, int line) {
 
 /* ---- POSIX: running programs ---- */
 
+#ifdef __wasi__
+/* WebAssembly (the docs site's playground) has no other programs to run */
+
+#define NO_PROCESSES "The playground can't run other programs: run this with zyn on your computer"
+
+static bool is_folder(ZynString* folder) {
+    struct stat st;
+    return folder->len == 0 || (stat(folder->data, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
+    (void)command; (void)folder; (void)line;
+    return err_list(str(NO_PROCESSES));
+}
+
+ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
+    (void)command; (void)folder; (void)line;
+    return err_list(str(NO_PROCESSES));
+}
+
+typedef struct {
+    int in;
+    char* name;
+    char* buf;
+    size_t start, len, cap;
+    bool ended;
+    bool waited;
+    long code;
+} Proc;
+
+static ZynString* start_proc(ZynList* items, ZynString* folder, Proc* proc) {
+    (void)items; (void)folder; (void)proc;
+    return str(NO_PROCESSES);
+}
+
+static long proc_read(Proc* p, char* into, size_t n) { (void)p; (void)into; (void)n; return 0; }
+static const char* proc_write(Proc* p, const char* data, size_t n) { (void)p; (void)data; (void)n; return NO_PROCESSES; }
+static void proc_close_input(Proc* p) { p->in = -1; }
+static void proc_close_output(Proc* p) { (void)p; }
+static long proc_wait(Proc* p) { (void)p; return -1; }
+
+#define PROC_INPUT_CLOSED(p) ((p)->in < 0)
+
+#else
 /* posix_spawnp, in [folder] ("" for this program's): the folder is changed around it, as nothing else runs meanwhile */
 static int spawn_in(ZynString* folder, pid_t* pid, const char* name, posix_spawn_file_actions_t* actions, char** argv) {
     char* here = NULL;
@@ -1035,6 +1083,7 @@ static long proc_wait(Proc* p) {
 }
 
 #define PROC_INPUT_CLOSED(p) ((p)->in < 0)
+#endif /* __wasi__ */
 
 #endif
 
@@ -1209,13 +1258,16 @@ ZynVal zs_fn___secureRandomBytes__i(int64_t count, int line) {
     zyn_sb_init(&sb);
     unsigned char chunk[256];
     int64_t left = count;
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasi__)
     FILE* f = fopen("/dev/urandom", "rb");
     if (f == NULL) zyn_error("Runtime error", "Can't read /dev/urandom for secure random bytes", line);
 #endif
     while (left > 0) {
         size_t n = left < (int64_t)sizeof chunk ? (size_t)left : sizeof chunk;
-#ifdef _WIN32
+#if defined(__wasi__)
+        /* WebAssembly: the browser's crypto.getRandomValues */
+        if (getentropy(chunk, n) != 0) zyn_error("Runtime error", "The system's secure random generator failed", line);
+#elif defined(_WIN32)
         for (size_t i = 0; i < n; i += 4) {
             unsigned int r;
             if (rand_s(&r) != 0) zyn_error("Runtime error", "The system's secure random generator failed", line);
@@ -1230,7 +1282,7 @@ ZynVal zs_fn___secureRandomBytes__i(int64_t count, int line) {
         zyn_sb_add_bytes(&sb, (const char*)chunk, (int64_t)n);
         left -= (int64_t)n;
     }
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasi__)
     fclose(f);
 #endif
     return zyn_v_bytes(zyn_sb_done(&sb));
@@ -1319,6 +1371,9 @@ int64_t zs_fn___randomSeed__(int line) {
     unsigned int high, low;
     if (rand_s(&high) == 0 && rand_s(&low) == 0) return (int64_t)(((uint64_t)high << 32) | low);
     seed = (uint64_t)GetCurrentProcessId();
+#elif defined(__wasi__)
+    if (getentropy(&seed, sizeof seed) == 0) return (int64_t)seed;
+    seed = 1;
 #else
     FILE* f = fopen("/dev/urandom", "rb");
     if (f != NULL) {
@@ -1443,7 +1498,13 @@ static bool start_thread(TaskStart* start) {
     for (int i = 0; i < 3; i++) {
         /* A smaller stack has room for fewer calls: start the count higher, so too deep is still an error */
         start->depth = i == 0 ? 0 : ZYN_MAX_DEPTH - (int64_t)((double)sizes[i] / (double)sizes[0] * ZYN_MAX_DEPTH);
-#ifdef _WIN32
+#if defined(__wasi__)
+        /* No threads in WebAssembly: the task runs now, to its end */
+        (void)sizes;
+        start->depth = 0;
+        task_thread(start);
+        return true;
+#elif defined(_WIN32)
         HANDLE h = CreateThread(NULL, sizes[i], task_thread, start, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (h != NULL) {
             CloseHandle(h);

@@ -1,0 +1,69 @@
+// The playground on Zyn's docs site. Zig compiles this to WebAssembly (compiler/playground/build.sh), and the page runs
+// it in the browser: it checks a program and runs it with the interpreter, showing what `zyn run` (or `zyn test`)
+// shows. There's no file system, network, process or thread there, so programs that need one get an error.
+//
+//     playground run <program>     the program is the argument's text
+//     playground test <program>
+
+import std.system.{exit}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import syntax.token.{Pos}
+import report.{sources, formatError, catchingErrors, formatted}
+import check.checker.{Checker}
+import check.modules.{ModuleLoader}
+import check.builtins.{PRELUDE, PRELUDE_FILE}
+import check.symbols.{Problem}
+import interp.run.{interpret}
+
+let FILE = "main.zyn"
+let MAX_ERRORS = 20
+
+fn main(args: List<String>) {
+    if args.size != 2 || (args[0] != "run" && args[0] != "test") {
+        eprintln("Usage: playground run|test <program>")
+        exit(64)
+    }
+    exit(play(args[1], args[0] == "test"))
+}
+
+// Checks and runs [text], giving the exit code zyn would
+fn play(text: String, testMode: Bool): Int {
+    sources[FILE] = text
+    sources[PRELUDE_FILE] = PRELUDE
+    let program = match catchingErrors({ Parser(Lexer(text, FILE).tokenize()).parseProgram() }) {
+        Ok(p) -> p
+        Err(error) -> {
+            eprintln(error.formatted())
+            return 65
+        }
+    }
+    let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
+    let checker = Checker(ModuleLoader(""))
+    checker.mainFile = FILE
+    let errors = match catchingErrors({ checker.check(program, prelude) }) {
+        Ok(e) -> e
+        Err(error) -> {
+            eprintln(error.formatted())
+            return 65
+        }
+    }
+    if errors.isNotEmpty() {
+        eprintln(errors.take(MAX_ERRORS).joinToString("\n\n", { e -> show(e) }))
+        if errors.size > MAX_ERRORS {
+            eprintln("\n... and {errors.size - MAX_ERRORS} more errors")
+        }
+        return 65
+    }
+    if checker.warnings.isNotEmpty() {
+        let sorted = checker.warnings.distinct().sortedBy({ w -> w.pos.col }).sortedBy({ w -> w.pos.line })
+        eprintln(sorted.joinToString("\n\n", { w -> show(w) }) + "\n")
+    }
+    if checker.usesJava || checker.usesC {
+        eprintln("Error: the playground can't use {if checker.usesJava { "Java classes" } else { "C headers" }}: run this with zyn on your computer")
+        return 64
+    }
+    return interpret(checker.loader, program, prelude, FILE, testMode, [], false).exitCode
+}
+
+fn show(problem: Problem): String = formatError(problem.kind, problem.message, problem.pos)

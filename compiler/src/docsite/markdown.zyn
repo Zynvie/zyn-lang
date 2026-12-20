@@ -243,7 +243,11 @@ class Markdown(let page: String, let runner: ExampleRunner, let reference: Refer
         let outcome = runner.run(block, line)
         let lang = if block.language == "" { "text" } else { block.language }
         let sb = StringBuilder()
-        sb.append("<div class=\"example\">")
+        sb.append("<div class=\"example\"")
+        if runnable(block) {
+            sb.append(" data-run=\"").append(if block.mode == "test" { "test" } else { "run" }).append("\"")
+        }
+        sb.append(">")
         let fileName = block.file ?? (if block.mode.startsWith("build") { "build.zyn" } else { null })
         if fileName != null {
             sb.append("<div class=\"file-name\">").append(escapeHtml(fileName)).append("</div>")
@@ -682,4 +686,27 @@ fn withoutTags(line: String): String {
         i += 1
     }
     return sb.toString()
+}
+
+// Whether the playground can run the example (site.js adds a Run button): a whole program, with no arguments or
+// input, that uses no files, network, processes, tasks, Java or C (the browser has none of them)
+fn runnable(block: CodeBlock): Bool {
+    if block.language != "zyn" || block.file != null || block.args.isNotEmpty() || block.input != "" {
+        return false
+    }
+    if !["run", "test", "check", "error", "warning"].contains(block.mode) {
+        return false
+    }
+    for line in block.code.lines() {
+        let t = line.trim()
+        if t.startsWith("jimport ") || t.startsWith("cimport ") {
+            return false
+        }
+        // Other files (from other examples) aren't there, and the browser has no files, network, processes or threads
+        if t.startsWith("import ") && (!t.startsWith("import std.") ||
+            ["std.fs", "std.process", "std.http", "std.concurrent"].any({ m -> t.startsWith("import {m}") })) {
+            return false
+        }
+    }
+    return true
 }

@@ -1,6 +1,6 @@
 # Zyn by example
 
-Short programs, one idea each, with what they print. Each one is a whole program: copy it into a file and `zyn run` it. The other pages explain each idea in more depth.
+Short programs, one idea each, with what they print. Each one is a whole program: press Run to run it in your browser (you can edit it first), or copy it into a file and `zyn run` it. The other pages explain each idea in more depth.
 
 ## Hello, world
 

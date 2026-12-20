@@ -16,6 +16,35 @@
 #endif
 #include "zyn.h"
 
+#ifdef __wasi__
+/* WebAssembly (the docs site's playground) has no network: connecting gives an error, like being offline */
+#include <string.h>
+
+#define NO_NETWORK "The playground has no network: run this with zyn on your computer"
+
+static ZynVal no_network(void) {
+    ZynList* l = zyn_list_new(2);
+    zyn_list_push(l, zyn_v_str(zyn_string("err", 3)));
+    zyn_list_push(l, zyn_v_str(zyn_string(NO_NETWORK, (int64_t)strlen(NO_NETWORK))));
+    return zyn_v_list(l);
+}
+
+ZynVal zs_fn___netConnect__sii(ZynString* host, int64_t port, int64_t millis, int line) { (void)host; (void)port; (void)millis; (void)line; return no_network(); }
+ZynVal zs_fn___netListen__si(ZynString* host, int64_t port, int line) { (void)host; (void)port; (void)line; return no_network(); }
+void zs_fn___netSetTimeout__ii(int64_t id, int64_t millis, int line) { (void)id; (void)millis; zyn_error("Runtime error", NO_NETWORK, line); }
+ZynVal zs_fn___netStartTls__is(int64_t id, ZynString* host, int line) { (void)id; (void)host; (void)line; return no_network(); }
+ZynVal zs_fn___netAccept__ii(int64_t id, int64_t millis, int line) { (void)id; (void)millis; zyn_error("Runtime error", NO_NETWORK, line); }
+ZynVal zs_fn___netReadLine__i(int64_t id, int line) { (void)id; zyn_error("Runtime error", NO_NETWORK, line); }
+ZynString* zs_fn___netRead__ii(int64_t id, int64_t count, int line) { (void)id; (void)count; zyn_error("Runtime error", NO_NETWORK, line); }
+ZynString* zs_fn___netReadChunked__i(int64_t id, int line) { (void)id; zyn_error("Runtime error", NO_NETWORK, line); }
+ZynVal zs_fn___netWrite__is(int64_t id, ZynString* text, int line) { (void)id; (void)text; zyn_error("Runtime error", NO_NETWORK, line); }
+ZynVal zs_fn___netReadBytes__ii(int64_t id, int64_t count, int line) { (void)id; (void)count; zyn_error("Runtime error", NO_NETWORK, line); }
+ZynVal zs_fn___netReadChunkedBytes__i(int64_t id, int line) { (void)id; zyn_error("Runtime error", NO_NETWORK, line); }
+ZynVal zs_fn___netWriteBytes__iv(int64_t id, ZynVal bytes, int line) { (void)id; (void)bytes; zyn_error("Runtime error", NO_NETWORK, line); }
+void zs_fn___netClose__i(int64_t id, int line) { (void)id; (void)line; }
+
+#else
+
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -664,3 +693,5 @@ void zs_fn___netClose__i(int64_t id, int line) {
     free(c->buf);
     free(c);
 }
+
+#endif /* __wasi__ */
