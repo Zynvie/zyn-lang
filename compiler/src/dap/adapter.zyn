@@ -55,11 +55,20 @@ class Breakpoint(let id: Int, let line: Int, let condition: String?, let hitCond
     var hits = 0
 }
 
-// Something with variables in it, for the editor to open: a scope's, or a value's (a list's items, ...)
+// Something with variables in it, for the editor to open: a scope's (with its scopes, innermost first, where a
+// variable is changed), or a value's (a list's items, ...)
 enum Handle {
-    ScopeHandle(items: List<Variable>)
+    ScopeHandle(items: List<Variable>, envs: List<Env>)
     ValueHandle(value: Any?)
 }
+
+// A function to stop in when it's called: by its name (or a method's, `area` or `Square.area`)
+class FunctionBreakpoint(let id: Int, let name: String, let condition: String?, let hitCondition: String?) {
+    var hits = 0
+}
+
+// A frame of the program's or a task's calls
+data FrameAt(i: Interpreter, frame: Frame)
 
 data Variable(name: String, value: Any?)
 
@@ -77,6 +86,9 @@ let PRELUDE_REFERENCE = 1
 
 // How many statements run between looks at the editor's messages
 let POLL_EVERY = 100
+
+// A frame's id for the editor: its thread's id times this, plus its place in the call stack (1 is the innermost)
+let FRAME_IDS = 100000
 
 // Runs the adapter until the editor disconnects. [prepare] checks the program a launch request names, saying its
 // errors and warnings with the function it's given
@@ -100,6 +112,14 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     var inputEnded = false
     var target: DebugTarget? = null
     var interpreter: Interpreter? = null
+    // The tasks running (std.concurrent), each a thread for the editor; the program's own is thread 1
+    let tasks = mutableListOf<Interpreter>()
+    // The interpreter that ran the last statement: the program's, or a task's
+    var current: Interpreter? = null
+    // Where the program stopped, and the thread a step is in
+    var stoppedIn: Interpreter? = null
+    var stepping: Interpreter? = null
+    let functionBreakpoints = mutableListOf<FunctionBreakpoint>()
     var configured = false
     var started = false
     var ended = false
@@ -241,6 +261,8 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             "launch" -> launch(m, args)
             "attach" -> attachTo(m, args)
             "setBreakpoints" -> setBreakpoints(m, args)
+            "setFunctionBreakpoints" -> setFunctionBreakpoints(m, args)
+            "setVariable" -> setVariable(m, args)
             "setExceptionBreakpoints" -> {
                 let filters = args.get("filters")?.items()?.map({ f -> f.text() ?? "" }) ?? []
                 breakOnUncaught = filters.contains("uncaught")
@@ -252,7 +274,13 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                 configured = true
                 start()
             }
-            "threads" -> respond(m, jobj(["threads": jarray([jobj(["id": jint(1), "name": jstr("main")])])]))
+            "threads" -> {
+                let threads = mutableListOf<Json>(jobj(["id": jint(1), "name": jstr("main")]))
+                for t in tasks {
+                    threads.add(jobj(["id": jint(t.taskId), "name": jstr("task {t.taskId}")]))
+                }
+                respond(m, jobj(["threads": jarray(threads)]))
+            }
             "stackTrace" -> stackTrace(m, args)
             "scopes" -> scopes(m, args)
             "variables" -> variables(m, args)
@@ -318,6 +346,8 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             "supportsLogPoints": JsonBool(true),
             "supportsExceptionInfoRequest": JsonBool(true),
             "supportsTerminateRequest": JsonBool(true),
+            "supportsFunctionBreakpoints": JsonBool(true),
+            "supportsSetVariable": JsonBool(true),
             "exceptionBreakpointFilters": jarray([
                 jobj([
                     "filter": jstr("uncaught"),
@@ -464,6 +494,19 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         respond(m, jobj(["breakpoints": jarray(result)]))
     }
 
+    fn setFunctionBreakpoints(m: Json, args: Json) {
+        functionBreakpoints.clear()
+        let result = mutableListOf<Json>()
+        for b in args.get("breakpoints")?.items() ?? [] {
+            let name = b.get("name")?.text()?.trim() ?? ""
+            let breakpoint = FunctionBreakpoint(nextBreakpointId, name, nonBlank(b.get("condition")?.text()), nonBlank(b.get("hitCondition")?.text()))
+            nextBreakpointId += 1
+            functionBreakpoints.add(breakpoint)
+            result.add(jobj(["id": jint(breakpoint.id), "verified": JsonBool(name.isNotEmpty())]))
+        }
+        respond(m, jobj(["breakpoints": jarray(result)]))
+    }
+
     // ---- Running ----
 
     // Runs the program once it's launched and the editor has set its breakpoints, until it ends
@@ -481,6 +524,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     fn attach(i: Interpreter, t: DebugTarget) {
         interpreter = i
+        current = i
         i.debugger = this
         setDebugHooks(this)
         i.frames.add(Frame(t.name, i.globals, Pos(1, 1, t.name)))
@@ -511,24 +555,36 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         }
     }
 
-    override fn loop() {
-        let i = interpreter
-        if i != null && i.frames.isNotEmpty() {
+    override fn taskStarted(i: Interpreter) {
+        tasks.add(i)
+        event("thread", jobj(["reason": jstr("started"), "threadId": jint(i.taskId)]))
+    }
+
+    override fn taskEnded(i: Interpreter) {
+        tasks.remove(i)
+        if current == i {
+            current = interpreter
+        }
+        event("thread", jobj(["reason": jstr("exited"), "threadId": jint(i.taskId)]))
+    }
+
+    override fn loop(i: Interpreter) {
+        if i.frames.isNotEmpty() {
             // Each round, its first line counts as a new one (to stop at it again)
             i.frames[i.frames.size - 1].line = -1
         }
     }
 
-    override fn statement(pos: Pos) {
+    override fn statement(i: Interpreter, pos: Pos) {
         if evaluating {
             return
         }
+        current = i
         statements += 1
         if statements % POLL_EVERY == 0 {
             takeMessages()
         }
-        let i = interpreter
-        if i == null || i.frames.isEmpty() || noDebug {
+        if i.frames.isEmpty() || noDebug {
             return
         }
         let frame = i.frames[i.frames.size - 1]
@@ -542,9 +598,13 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             return
         }
         let depth = i.frames.size
+        // A step goes on in the thread it started in
+        let stepsHere = stepping == null || stepping == i
         var reason: String? = null
         if pauseRequested {
             reason = "pause"
+        } else if !stepsHere {
+            reason = null
         } else if mode == STEP_IN && newLine {
             reason = if stopOnEntry { "entry" } else { "step" }
         } else if mode == STEP_OVER && newLine && depth <= stepDepth {
@@ -555,13 +615,25 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         let hit = mutableListOf<Json>()
         if newLine {
             for b in breakpoints[pathKey(fileOf(pos.file))] ?? [] {
-                if b.line == pos.line && reached(b, frame) {
+                if b.line == pos.line && reached(b, FrameAt(i, frame)) {
                     hit.add(jint(b.id))
                 }
             }
         }
         if reason == null && hit.isNotEmpty() {
             reason = "breakpoint"
+        }
+        // The first statement of a call of a function with a breakpoint
+        if !frame.entered {
+            frame.entered = true
+            for b in functionBreakpoints {
+                if b.name.isNotEmpty() && (frame.name == b.name || frame.name.endsWith(".{b.name}")) && calledFits(b, FrameAt(i, frame)) {
+                    hit.add(jint(b.id))
+                    if reason == null {
+                        reason = "function breakpoint"
+                    }
+                }
+            }
         }
         let why = reason
         if why != null {
@@ -572,7 +644,23 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     // True if the program stops at [b], reached now: its condition holds and it's the right time. A logpoint prints
     // instead
-    fn reached(b: Breakpoint, frame: Frame): Bool {
+    // True if the program stops in a call of [b]'s function now: its condition holds and it's the right time
+    fn calledFits(b: FunctionBreakpoint, at: FrameAt): Bool {
+        let condition = b.condition
+        if condition != null {
+            match valueOf(condition, at) {
+                Ok(v) -> if v != true {
+                    return false
+                }
+                Err(message) -> output("Couldn't check the breakpoint's condition '{condition}': {message}\n", true)
+            }
+        }
+        b.hits += 1
+        let hits = b.hitCondition
+        return hits == null || hitFits(hits, b.hits)
+    }
+
+    fn reached(b: Breakpoint, frame: FrameAt): Bool {
         let condition = b.condition
         if condition != null {
             match valueOf(condition, frame) {
@@ -606,7 +694,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     override fn error(kind: String, message: String, pos: Pos) {
-        let i = interpreter
+        let i = current ?? interpreter
         if evaluating || noDebug || i == null || i.frames.isEmpty() {
             return
         }
@@ -629,10 +717,12 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         resume = false
         pauseRequested = false
         mode = RUN
+        stepping = null
         handles.clear()
+        stoppedIn = current ?? interpreter
         let body = mutableMapOf<String, Json>()
         body["reason"] = jstr(reason)
-        body["threadId"] = jint(1)
+        body["threadId"] = jint(stoppedIn?.taskId ?? 1)
         body["allThreadsStopped"] = JsonBool(true)
         if description != null {
             body["description"] = jstr(description)
@@ -655,12 +745,14 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     fn goOn(m: Json, how: Int, body: Json) {
-        let i = interpreter
+        let threadId = m.get("arguments")?.get("threadId")?.int()
+        let i = if threadId != null { threadOf(threadId) ?? stoppedIn } else { stoppedIn }
         if !stopped || i == null {
             refuse(m, "The program isn't paused")
             return
         }
         mode = how
+        stepping = if how == RUN { null } else { i }
         stepDepth = i.frames.size
         resume = true
         respond(m, body)
@@ -668,21 +760,24 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     // ---- Looking at the paused program ----
 
-    // The frame with the editor's [id] (1 is the innermost), or null
-    fn frameOf(id: Int?): Frame? {
-        let i = interpreter
+    // The program's interpreter (thread 1) or a task's
+    fn threadOf(id: Int): Interpreter? = if id == 1 { interpreter } else { tasks.find({ t -> t.taskId == id }) }
+
+    // The frame with the editor's [id] (see FRAME_IDS), or null. Without one, the innermost where it stopped
+    fn frameOf(id: Int?): FrameAt? {
+        let i = if id != null && id >= FRAME_IDS { threadOf(id / FRAME_IDS) } else { stoppedIn }
         if i == null || !stopped || i.frames.isEmpty() {
             return null
         }
-        let n = id ?? 1
+        let n = if id == null { 1 } else { id % FRAME_IDS }
         if n < 1 || n > i.frames.size {
             return null
         }
-        return i.frames[i.frames.size - n]
+        return FrameAt(i, i.frames[i.frames.size - n])
     }
 
     fn stackTrace(m: Json, args: Json) {
-        let i = interpreter
+        let i = threadOf(args.get("threadId")?.int() ?? 1)
         if i == null || !stopped {
             refuse(m, "The program isn't paused")
             return
@@ -694,7 +789,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         while k < i.frames.size && (levels <= 0 || k < first + levels) {
             let f = i.frames[i.frames.size - 1 - k]
             let fields = mutableMapOf<String, Json>()
-            fields["id"] = jint(k + 1)
+            fields["id"] = jint(i.taskId * FRAME_IDS + k + 1)
             fields["name"] = jstr(if f.name == "<lambda>" { "lambda" } else { f.name })
             fields["source"] = sourceOf(f.pos.file)
             fields["line"] = jint(f.pos.line)
@@ -717,12 +812,13 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     fn scopes(m: Json, args: Json) {
-        let i = interpreter
-        let frame = frameOf(args.get("frameId")?.int())
-        if i == null || frame == null {
+        let at = frameOf(args.get("frameId")?.int())
+        if at == null {
             refuse(m, "The program isn't paused")
             return
         }
+        let i = at.i
+        let frame = at.frame
         // Blocks and calls, out to the file's own scope
         let chain = mutableListOf<Env>()
         var env: Env? = frame.scope
@@ -764,7 +860,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             }
         }
         let result = mutableListOf<Json>()
-        result.add(jobj(["name": jstr("Locals"), "presentationHint": jstr("locals"), "variablesReference": jint(remember(ScopeHandle(locals))), "expensive": JsonBool(false)]))
+        result.add(jobj(["name": jstr("Locals"), "presentationHint": jstr("locals"), "variablesReference": jint(remember(ScopeHandle(locals, chain))), "expensive": JsonBool(false)]))
         let file = top
         if file != null && file != i.prelude && file != i.builtins {
             let globals = mutableListOf<Variable>()
@@ -774,7 +870,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                 }
             }
             if globals.isNotEmpty() {
-                result.add(jobj(["name": jstr("Globals"), "variablesReference": jint(remember(ScopeHandle(globals))), "expensive": JsonBool(false)]))
+                result.add(jobj(["name": jstr("Globals"), "variablesReference": jint(remember(ScopeHandle(globals, [file]))), "expensive": JsonBool(false)]))
             }
         }
         respond(m, jobj(["scopes": jarray(result)]))
@@ -819,10 +915,75 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             return
         }
         let items = match handles[ref - 1] {
-            ScopeHandle(list) -> list
+            // As they are now: setVariable may have changed them
+            ScopeHandle(list, envs) -> list.map({ v -> Variable(v.name, currentValue(v, envs)) })
             ValueHandle(value) -> childrenOf(value)
         }
         respond(m, jobj(["variables": jarray(items.map({ v -> variableJson(v) }))]))
+    }
+
+    // [v]'s value now, from the innermost of [envs] that has it ("this" isn't in them)
+    fn currentValue(v: Variable, envs: List<Env>): Any? {
+        for e in envs {
+            let slot = e.values[v.name]
+            if slot != null {
+                return slot.value
+            }
+        }
+        return v.value
+    }
+
+    // Changes a variable, a list's item or an object's field to the value of the expression the editor gives
+    fn setVariable(m: Json, args: Json) {
+        let ref = args.get("variablesReference")?.int() ?? 0
+        let name = args.get("name")?.text() ?? ""
+        let at = frameOf(null)
+        if !stopped || ref < 1 || ref > handles.size || at == null {
+            refuse(m, "Those variables are gone (the program went on)")
+            return
+        }
+        let value = match valueOf(args.get("value")?.text() ?? "", at) {
+            Ok(v) -> v
+            Err(message) -> {
+                refuse(m, message)
+                return
+            }
+        }
+        var changed = false
+        match handles[ref - 1] {
+            ScopeHandle(_, envs) -> for e in envs {
+                let slot = e.values[name]
+                if slot != null {
+                    slot.value = value
+                    changed = true
+                    break
+                }
+            }
+            ValueHandle(container) -> {
+                if container is MutableList<Any?> && name.startsWith("[") && name.endsWith("]") {
+                    let k = name.substring(1, name.length - 1).toIntOrNull()
+                    if k != null && k >= 0 && k < container.size {
+                        container[k] = value
+                        changed = true
+                    }
+                } else if container is ZObject {
+                    let slot = container.fields[name]
+                    if slot != null {
+                        slot.value = value
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed {
+            refuse(m, "'{name}' can't be changed here")
+            return
+        }
+        respond(m, jobj([
+            "value": jstr(preview(value)),
+            "type": jstr(typeName(value)),
+            "variablesReference": jint(if hasChildren(value) { remember(ValueHandle(value)) } else { 0 }),
+        ]))
     }
 
     fn variableJson(v: Variable): Json {
@@ -905,11 +1066,9 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     // What [code] (an expression, or statements) gives in [frame]'s scope
-    fn valueOf(code: String, frame: Frame): Result<Any?, String> {
-        let i = interpreter
-        if i == null {
-            return Err("The program isn't running")
-        }
+    fn valueOf(code: String, at: FrameAt): Result<Any?, String> {
+        let i = at.i
+        let frame = at.frame
         let parsed = catchingErrors({ Parser(Lexer(code, "<debug console>").tokenize()).parseProgram() })
         let statements = match parsed {
             Ok(s) -> s

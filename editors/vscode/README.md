@@ -15,9 +15,12 @@ Support for [Zyn](../../README.md) (`.zyn` files):
   The [docs' editor page](../../docs/editors.md) lists everything.
 - **Run and Run test** above `fn main` (or a script's first line) and each `test` block, and the commands
   *Zyn: Run file* and *Zyn: Run the file's tests*: they run `zyn run` and `zyn test --only "..."` in a terminal
+- **The Testing view**: every file's `test` blocks, to run or debug one, a file's or all of them, with failures
+  shown at their lines
 - **A debugger** (`zyn dap`): "Debug" and "Debug test" next to them, F5 in a `.zyn` file, or a `launch.json`
-  configuration of type `zyn`. Breakpoints (with conditions, hit counts and logpoints), stepping, pausing, the
-  call stack and variables, the debug console, and stopping on errors. Programs that use Java are debugged on
+  configuration of type `zyn`. Breakpoints (with conditions, hit counts and logpoints), function breakpoints,
+  stepping, pausing, the call stack and variables (with Set Value), a thread for each task, the debug console, and
+  stopping on errors. Programs that use Java are debugged on
   the JVM, and an `attach` configuration debugs a JVM that's already running (a server with a Zyn plugin). See the
   [docs' debugging section](../../docs/editors.md#debugging)
 - **Format Document** and **Format Selection** in `zyn fmt`'s style; add

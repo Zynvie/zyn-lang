@@ -69,7 +69,7 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Linked editing | Renaming a local variable or parameter as you type edits its other uses in the function too. In VS Code it's off unless `"editor.linkedEditing": true` |
 | Inlay hints | Inferred types after `let x`, lambda parameters and loop variables (not where the value makes them obvious), `it: Int ->` in a lambda that uses `it`, the return type of a function with an expression body (`fn half(n: Int) = n / 2`), the type after each line of a call chain that goes on on the next line, and parameter names before literal arguments: `greet("Ada", times: 3)`. Settings `inlayHints.types` and `inlayHints.parameterNames` turn them off |
 | Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, `let` values as read-only, `var` ones as mutable (VS Code underlines them, as IntelliJ does for Kotlin), and deprecated ones as deprecated. After an edit, only what changed is sent, and editors can ask for just the lines on screen |
-| Run and Run test | In VS Code, "▶ Run" above `fn main` (or a script's first line) and "▶ Run test" above each `test` block, run in a terminal, with "Debug" next to them (see [Debugging](#debugging)); in IntelliJ, ▶ in the gutter next to them, with a Zyn run configuration |
+| Run and Run test | In VS Code, "▶ Run" above `fn main` (or a script's first line) and "▶ Run test" above each `test` block, run in a terminal, with "Debug" next to them (see [Debugging](#debugging)). VS Code's Testing view lists every file's tests: run or debug one, a file's, or all of them there, and see which passed, with a failure's message at its line; in IntelliJ, ▶ in the gutter next to them, with a Zyn run configuration |
 | Formatting | "Format document" in `zyn fmt`'s style (see [Formatting](command-line.md#formatting)), or only the selected lines. In VS Code, `"editor.formatOnSave": true` formats on every save |
 | Formatting as you type | Off unless you turn it on (`"editor.formatOnType": true` in VS Code, a checkbox in IntelliJ's Zyn settings): after `}`, the block it closes is formatted, and after Enter, the line it ended. A file with a syntax error is left as it is |
 | Folding, expand selection | Fold blocks, multi-line argument lists and strings, comment runs and imports; expand the selection from a word through the brackets around it, its line and its blocks |
@@ -88,9 +88,11 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 `zyn dap` is a debugger for editors that speak the Debug Adapter Protocol, like VS Code. It runs the program in Zyn's interpreter, so it needs nothing else installed; programs that use Java classes run on the JVM instead (see below). You can:
 
 - stop at breakpoints, also with a condition (`total > 100`), a hit count (`5` or `>= 5` stops from the fifth time on, `% 3` every third time), or as a logpoint that prints a message instead (`sum is {sum}`, with Zyn's string templates)
+- stop when a function is called: a function breakpoint with its name (`square`, or a method's: `area` or `Box.area`), also with a condition or a hit count
 - step over, into and out of functions, and pause a program that's running (in a loop that never ends, say)
 - see the call stack, each frame's local variables and the module's top-level values, and look inside lists, maps, data values and objects
-- evaluate Zyn in the debug console, and hover over a name to see its value. The console can also change a variable: `count = 0`
+- see each task the program started (`spawn` in [std.concurrent](concurrent.md)) as a thread of its own, with its own call stack, and step in it
+- evaluate Zyn in the debug console, and hover over a name to see its value. The console can also change a variable: `count = 0`; so can "Set Value" on a variable, a list's item or an object's field, which takes any Zyn expression
 - stop when an error is about to end the program (on by default), or when `runCatching` is about to catch one
 - debug a file's tests, or one test
 - attach to a JVM that's already running, such as a server with a Zyn plugin
@@ -114,7 +116,7 @@ While debugging, the program's output goes to the debug console, and its input r
 
 ### On the JVM
 
-A program that uses Java classes (with `jimport`, or a project with Maven dependencies) is debugged on the JVM, the way `zyn run` runs it; `"jvm": true` does that for any program. Everything above works there too, with Java objects shown by their `toString()`. The debug console understands less than in the interpreter: names, fields, Java getters and methods without arguments (`queue.size()`), indexing, arithmetic, comparisons, `&&`, `||`, `!` and `name = value`. Conditions and logpoints use the same. After a pause (rather than a breakpoint or a step), Java methods can't be called, so step once to see a Java object's `toString()`.
+A program that uses Java classes (with `jimport`, or a project with Maven dependencies) is debugged on the JVM, the way `zyn run` runs it; `"jvm": true` does that for any program. Everything above works there too (but function breakpoints and "Set Value", which are the interpreter's), with Java objects shown by their `toString()`. The debug console understands less than in the interpreter: names, fields, Java getters and methods without arguments (`queue.size()`), indexing, arithmetic, comparisons, `&&`, `||`, `!` and `name = value`. Conditions and logpoints use the same. After a pause (rather than a breakpoint or a step), Java methods can't be called, so step once to see a Java object's `toString()`.
 
 To debug a program that's already running, start its JVM with a debug port:
 

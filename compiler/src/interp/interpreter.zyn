@@ -31,10 +31,13 @@ fn err(message: String, pos: Pos): Nothing = fail("Runtime error", message, pos)
 
 // What a debugger is told while it runs a program. These do nothing: a debugger overrides them
 open class DebugHooks {
-    // Before each statement runs, at [pos]
-    open fn statement(pos: Pos) {}
+    // Before each statement runs, at [pos], in the program or one of its tasks ([i] says which)
+    open fn statement(i: Interpreter, pos: Pos) {}
     // Before each round of a loop
-    open fn loop() {}
+    open fn loop(i: Interpreter) {}
+    // A task (std.concurrent's spawn) started, or ended: it has an interpreter of its own
+    open fn taskStarted(i: Interpreter) {}
+    open fn taskEnded(i: Interpreter) {}
     // What the program prints ([error]: to stderr), instead of printing it. The program's input then reads as ended
     open fn output(text: String, error: Bool) {}
     // The program called exit()
@@ -61,6 +64,8 @@ fn fail(kind: String, message: String, pos: Pos): Nothing {
 class Frame(let name: String, var scope: Env, var pos: Pos) {
     var line = -1
     var file = ""
+    // Set once its first statement runs (for breakpoints on a function)
+    var entered = false
 }
 
 // The result of one test block. [error] is the failure, or null if it passed
@@ -98,6 +103,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     let turns: Turns = parent?.turns ?? Turns()
     // Steps (calls and loop rounds) since this thread last let other tasks run
     var steps = 0
+    // 1 for the program, then 2, 3, ... for the tasks it starts, in order (a debugger's thread ids)
+    var taskId = 1
     var callDepth = 0
     // Set by break, continue and return (FLOW_...), until the loop or function they leave sees it
     var flow = 0
@@ -145,6 +152,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn runTask(action: Any?, pos: Pos): StopError? {
         turns.take()
         let ran = runCatching({ catchingErrors({ callValue(action, [], pos, []) }) })
+        debugger?.taskEnded(this)
         turns.give()
         return match ran {
             Ok(result) -> match result {
@@ -393,7 +401,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     CImportStmt(_, _, _, _, _) -> {}
                     FileAnnotation(_, _) -> {}
                     TestDecl(_, _, _, _) -> {}
-                    _ -> hook.statement(s.pos())
+                    _ -> hook.statement(this, s.pos())
                 }
             }
             last = match s {
@@ -471,7 +479,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     if !requireBool(c, "while", condition.pos()) {
                         return
                     }
-                    debugger?.loop()
+                    debugger?.loop(this)
                     tick()
                     executeBlock(body, newEnv(here))
                     if flow == FLOW_BREAK {
@@ -1089,7 +1097,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         for i in 0..<minOf(names.size, row.size) {
             define(scope, names[i], row[i], false, pos, null)
         }
-        debugger?.loop()
+        debugger?.loop(this)
         tick()
         executeBlock(body, scope)
         if flow == FLOW_BREAK {
@@ -3718,6 +3726,13 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     turns.take()
                 }
                 let child = Interpreter(loader, this)
+                turns.lastId += 1
+                child.taskId = turns.lastId
+                let hook = debugger
+                if hook != null {
+                    child.debugger = hook
+                    hook.taskStarted(child)
+                }
                 let task = InterpTask(spawn({ child.runTask(action, p) }))
                 turns.tasks.add(task)
                 return task
