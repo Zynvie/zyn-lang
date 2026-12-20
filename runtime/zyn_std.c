@@ -649,9 +649,16 @@ static int64_t find(ZynString* s, ZynString* text, int64_t from) {
     return -1;
 }
 
+/* The character index of byte [byte] (where a character starts). It counts from the last lookup when that's
+   before it (see zyn_utf8_offset), so searching a long string piece by piece stays quick */
 static int64_t char_index_of_byte(ZynString* s, int64_t byte) {
-    int64_t n = 0;
-    for (int64_t i = 0; i < byte; i++) if (((unsigned char)s->data[i] & 0xC0) != 0x80) n++;
+    if (zyn_str_length(s) == s->len) return byte;
+    int64_t n = 0, i = 0;
+    uint64_t seen = __atomic_load_n(&s->seen, __ATOMIC_RELAXED);
+    int64_t seen_index = (int64_t)(seen >> 32), seen_pos = (int64_t)(seen & 0xFFFFFFFF);
+    if (seen_pos <= byte) { n = seen_index; i = seen_pos; }
+    for (; i < byte; i++) if (((unsigned char)s->data[i] & 0xC0) != 0x80) n++;
+    if (n <= 0xFFFFFFFF && byte <= 0xFFFFFFFF) __atomic_store_n(&s->seen, (uint64_t)n << 32 | (uint64_t)byte, __ATOMIC_RELAXED);
     return n;
 }
 

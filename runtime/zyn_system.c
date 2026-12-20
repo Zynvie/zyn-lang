@@ -248,6 +248,8 @@ ZynVal zs_fn_readInput__i(int64_t byteCount, int line) {
 /* True if reading the input won't wait: some of it is there, or it has ended */
 bool zs_fn_inputReady__(int line) {
     (void)line;
+    /* A program asking is waiting for an answer to what it wrote: send that first */
+    fflush(stdout);
     zyn_mutex_lock(&in_lock);
     bool ready = in_pos < in_len || in_ended;
     zyn_mutex_unlock(&in_lock);

@@ -224,18 +224,27 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
         }
         // `import a.*` ends there: the * isn't a multiplication that goes on
         let starImport = last == STAR && tokens.size > 1 && tokens[tokens.size - 2].type == DOT
+        // The indent of the line the expression started on, for one going on over several lines
+        let startIndent = if continuedIndent >= 0 { continuedIndent } else { endedLineIndent }
         if continuesOnNextLine(last) && !starImport {
             // In tolerant mode, `let a = user.` followed by the next statement is unfinished code, not one
-            // expression over two lines: a line only continues on a next line that's indented deeper
-            if !tolerant || indentAt(nextLineStart()) > endedLineIndent {
+            // expression over two lines: a line only continues on a next line that's indented deeper (than the
+            // expression's first line)
+            if !tolerant || indentAt(nextLineStart()) > startIndent {
+                continuedIndent = startIndent
                 return
             }
         }
         if nextLineContinues() {
+            continuedIndent = startIndent
             return
         }
+        continuedIndent = -1
         tokens.add(Token(NEWLINE, "\n", NoValue, pos))
     }
+
+    // While an expression goes on over several lines: the indent of its first line (-1 otherwise)
+    var continuedIndent = -1
 
     fn innermostIsParen(): Bool = brackets.isNotEmpty() && (brackets.last() == '(' || brackets.last() == '[')
 
@@ -468,7 +477,17 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
                 raw.clear()
                 pieces.add(Code(code, codePos))
             } else {
-                raw.append(advance())
+                // Ordinary characters up to the next one that means something, added at once
+                let runStart = current
+                advance()
+                while !atEnd() {
+                    let d = peek()
+                    if d == '"' || d == '\n' || d == '\\' || d == '{' {
+                        break
+                    }
+                    advance()
+                }
+                raw.append(source.substring(runStart, current))
             }
         }
         pieces.add(Raw(raw.toString()))
@@ -587,19 +606,14 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
             return raw
         }
         let sb = StringBuilder()
-        let cs = raw.toList()
-        var i = 0
-        while i < cs.size {
-            let c = cs[i]
-            i += 1
-            if c != '\\' {
-                sb.append(c)
-                continue
-            }
-            sb.append(escapeChar(cs[i]))
-            i += 1
+        var from = 0
+        var at = raw.indexOf("\\")
+        while at >= 0 {
+            sb.append(raw.substring(from, at)).append(escapeChar(raw[at + 1]))
+            from = at + 2
+            at = raw.indexOf("\\", from)
         }
-        return sb.toString()
+        return sb.append(raw.substring(from)).toString()
     }
 
     fn escapeChar(c: Char): Char = match c {

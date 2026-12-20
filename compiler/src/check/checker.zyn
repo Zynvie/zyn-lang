@@ -205,6 +205,15 @@ fn isUpperChar(c: Char): Bool = c.isLetter() && c.uppercase() == c
 // What checking a REPL entry found: its errors, and the type of the value to show (null to show none)
 data EntryCheck(errors: List<Problem>, type: Type?)
 
+// The language server sets this to stop a check nobody waits for any more (it panics): it's called before each
+// function body is checked
+var checkInterrupt: () -> Unit = { -> }
+
+fn interruptPoint() {
+    let interrupt = checkInterrupt
+    interrupt()
+}
+
 class Checker(let loader: ModuleLoader) {
     // Expressions already checked, which a rewritten operator (`a + b` checked as `a.plus(b)`) uses again
     let preChecked = mutableMapOf<Int, Bool>()
@@ -3115,6 +3124,7 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn checkFunctionBodyWith(sym: FnInfo, sig: Sig, inferred: Bool): Type {
+        interruptPoint()
         sym.bodyChecked = true
         let decl = sym.decl
         let bodyScope = Scope(sym.declScope)

@@ -36,14 +36,27 @@ uint32_t zyn_utf8_next(ZynString* s, int64_t* pos) {
 }
 
 /**
- * The byte offset of character number [index]. Quick for ASCII strings (character = byte), and when going
- * forward from the last lookup: it starts from there.
+ * The byte offset of character number [index]. Quick for ASCII strings (character = byte), and near the last
+ * lookup: it starts from there, going forward or back (a lexer's substring(start, here) looks back a little).
  */
 int64_t zyn_utf8_offset(ZynString* s, int64_t index) {
     if (zyn_str_length(s) == s->len) return index < s->len ? index : s->len;
     int64_t i = 0, pos = 0;
     uint64_t seen = __atomic_load_n(&s->seen, __ATOMIC_RELAXED);
-    if ((int64_t)(seen >> 32) <= index) { i = (int64_t)(seen >> 32); pos = (int64_t)(seen & 0xFFFFFFFF); }
+    int64_t seen_index = (int64_t)(seen >> 32), seen_pos = (int64_t)(seen & 0xFFFFFFFF);
+    if (seen_index <= index) {
+        i = seen_index;
+        pos = seen_pos;
+    } else if (seen_index - index < index) {
+        /* Back from the last lookup: a character starts at each byte that isn't 10xxxxxx */
+        i = seen_index;
+        pos = seen_pos;
+        while (i > index && pos > 0) {
+            pos--;
+            while (pos > 0 && ((unsigned char)s->data[pos] & 0xC0) == 0x80) pos--;
+            i--;
+        }
+    }
     for (; i < index && pos < s->len; i++) zyn_utf8_next(s, &pos);
     if (i <= 0xFFFFFFFF && pos <= 0xFFFFFFFF) __atomic_store_n(&s->seen, (uint64_t)i << 32 | (uint64_t)pos, __ATOMIC_RELAXED);
     return pos;

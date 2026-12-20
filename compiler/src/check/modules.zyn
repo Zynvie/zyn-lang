@@ -88,6 +88,13 @@ fn isStdFile(file: String): Bool = file.startsWith("std/")
 // A parsed file that other files can import. [file] is its path from the program's folder, like "utils/text.zyn"
 data Module(name: String, file: String, program: List<Stmt>)
 
+// A file the tolerant parser read (for editors), with what it found: kept to reuse while the file doesn't change
+data ParsedFile(source: String, program: List<Stmt>, errors: List<StopError>)
+
+// By project folder and file
+let parsedFiles = mutableMapOf<String, ParsedFile>()
+let stdPrograms = mutableMapOf<String, List<Stmt>>()
+
 // [baseDir] is the program's folder ("" for the current folder). [virtualFiles] are read instead of what's on disk
 // (in editors: open documents, by path from the program's folder). [tolerant] reads imported files with the
 // tolerant parser (for editors): their syntax errors go to [syntaxErrors]. [classpath] has the jars and folders
@@ -165,13 +172,22 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
         let program = if !tolerant {
             Parser(Lexer(source, file).tokenize()).parseProgram()
         } else {
-            // In editors: what parses is used, and the syntax errors are kept for the file's own diagnostics
-            let lexer = Lexer(source, file, 1, 1, true)
-            let parser = Parser(lexer.tokenize(), false, true)
-            let parsed = parser.parseProgram()
-            syntaxErrors.addAll(lexer.errors)
-            syntaxErrors.addAll(parser.errors)
-            parsed
+            // In editors: what parses is used, and the syntax errors are kept for the file's own diagnostics. A
+            // file that hasn't changed since it was last read isn't parsed again
+            let key = "{baseDir}|{file}"
+            let known = parsedFiles[key]
+            if known != null && known.source == source {
+                syntaxErrors.addAll(known.errors)
+                known.program
+            } else {
+                let lexer = Lexer(source, file, 1, 1, true)
+                let parser = Parser(lexer.tokenize(), false, true)
+                let parsed = parser.parseProgram()
+                let errors = lexer.errors + parser.errors
+                syntaxErrors.addAll(errors)
+                parsedFiles[key] = ParsedFile(source, parsed, errors)
+                parsed
+            }
         }
         let module = Module(dotted, file, program)
         cache[file] = module
@@ -188,7 +204,10 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
         }
         sources[file] = source
         loadedSources[file] = source
-        let module = Module(dotted, file, Parser(Lexer(source, file).tokenize()).parseProgram())
+        // The standard library never changes while zyn runs: each module is parsed once
+        let program = stdPrograms[file] ?? Parser(Lexer(source, file).tokenize()).parseProgram()
+        stdPrograms[file] = program
+        let module = Module(dotted, file, program)
         cache[file] = module
         return Ok(module)
     }

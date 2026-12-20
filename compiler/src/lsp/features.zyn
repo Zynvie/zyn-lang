@@ -24,7 +24,8 @@ data SemanticToken(line: Int, col: Int, length: Int, type: String, mods: List<St
 
 // Every name in the file, classified by the type checker: what it is (function, parameter, class, enum case, ...),
 // whether it's being declared, whether it can't change, and whether it's built in
-fn semanticTokensOf(a: Analysis, uri: String): Json {
+// The tokens of lines [fromLine] to [toLine] (counting from 1), all of them unless given
+fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2147483647): Json {
     let c = a.checker
     if c == null {
         return jobj(["data": jarray([])])
@@ -157,6 +158,9 @@ fn semanticTokensOf(a: Analysis, uri: String): Json {
     var prevCol = 0
     let sorted = tokens.map({ _, t -> t }).sortedBy({ t -> t.col }).sortedBy({ t -> t.line })
     for t in sorted {
+        if t.line < fromLine || t.line > toLine {
+            continue
+        }
         let line = t.line - 1
         let col = t.col - 1
         numbers.add(jint(line - prevLine))

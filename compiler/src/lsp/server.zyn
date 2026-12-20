@@ -2,19 +2,22 @@
 // speak the Language Server Protocol (VS Code, Neovim, IntelliJ, Helix, ...) live errors, types on hover, go to
 // definition, completion and an outline.
 //
-// It runs the real parser and type checker on every change, so editors see exactly what `zyn run` would. Messages
-// are JSON-RPC over stdin/stdout, each with a Content-Length header. It checks every change right
-// away (it has no background threads).
+// It runs the real parser and type checker, so editors see exactly what `zyn run` would. Messages are JSON-RPC over
+// stdin/stdout, each with a Content-Length header. A request (hover, completion, ...) checks the file it's about
+// if it changed; the other changed files, and the files that import them, are checked once the editor has been
+// quiet for a moment (typing sends a change for every key), and that check stops as soon as another message comes.
 
 import std.fs.{fileExists, isDirectory, listFiles, makeDirectory, readFile, writeFile}
-import std.io.{readInput, readLine}
+import std.io.{inputReady, readInput, readLine}
+import std.system.{env}
+import std.time.{sleep, milliseconds}
 import std.math.{maxOf, minOf}
 import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader, javaClassesFor, stdBuiltinNames, stdModuleNames, isStdFile, stdModuleSource}
 import check.builtins.{STD_MODULES}
 import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, Visibility, keyword, pos, id}
-import check.checker.{Checker, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
+import check.checker.{Checker, checkInterrupt, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
 import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tUnit, tNothing}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
@@ -45,13 +48,53 @@ fn runLanguageServer(): Int {
         let body = message.write()
         print("Content-Length: {body.utf8Size()}\r\n\r\n{body}")
     })
+    let quiet = env("ZYN_LSP_QUIET_MS")?.toIntOrNull() ?? QUIET_MILLIS
+    while true {
+        if inbox.isEmpty() && !inputEnded {
+            // Checks wait until the editor has been quiet for a moment
+            if server.hasPendingWork() && !waitForInput(quiet) {
+                server.doPendingWork()
+                continue
+            }
+            let message = readMessage()
+            if message == null {
+                inputEnded = true
+            } else {
+                inbox.add(message)
+            }
+        }
+        if inbox.isEmpty() {
+            // The input ended: finish what's waiting, then stop
+            while server.hasPendingWork() {
+                server.doPendingWork()
+            }
+            return 1
+        }
+        server.handle(inbox.removeAt(0))
+        let code = server.exitCode
+        if code != null {
+            return code
+        }
+    }
+    return 1
+}
+
+// How long the editor must be quiet (no message coming) before changed files are checked
+let QUIET_MILLIS = 250
+
+// Messages read but not handled yet: they're read early to see whether one cancels the work being done
+let inbox = mutableListOf<Json>()
+var inputEnded = false
+
+// Reads one message, waiting for it, or gives null at the end of the input
+fn readMessage(): Json? {
     while true {
         var length = -1
         var reading = true
         while reading {
             let line = readLine()
             if line == null {
-                return 1
+                return null
             }
             let header = line
             if header.isEmpty() {
@@ -65,18 +108,39 @@ fn runLanguageServer(): Int {
         }
         let body = readInput(length)
         if body == null {
-            return 1
+            return null
         }
         match parseJson(body) {
-            Ok(message) -> server.handle(message)
+            Ok(message) -> return message
             Err(_) -> {}
         }
-        let code = server.exitCode
-        if code != null {
-            return code
+    }
+    return null
+}
+
+// Puts the messages already sent in the inbox, without waiting for more
+fn readWaiting() {
+    while !inputEnded && inputReady() {
+        let message = readMessage()
+        if message == null {
+            inputEnded = true
+        } else {
+            inbox.add(message)
         }
     }
-    return 1
+}
+
+// True if a message comes within [millis]
+fn waitForInput(millis: Int): Bool {
+    var waited = 0
+    while waited < millis {
+        if inputReady() {
+            return true
+        }
+        sleep(5.milliseconds)
+        waited += 5
+    }
+    return inputReady()
 }
 
 // A request that can't be done; the message tells the user why
@@ -223,6 +287,8 @@ class ProjectState(let dir: String, let project: Project?, let error: StopError?
 
 // ---- The server ----
 
+data SentTokens(id: String, numbers: List<Int>)
+
 class LanguageServer(let output: (Json) -> Unit) {
     fn send(message: Json) {
         let out = output
@@ -243,8 +309,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     // Sources jars already asked for (each is downloaded once at most)
     let triedSources = mutableMapOf<String, Bool>()
     let projectPrograms = mutableMapOf<String, Map<String, List<Stmt>>>()
-    // The analyses of the project's files that aren't open, made with its index
-    let projectAnalyses = mutableMapOf<String, Map<String, Analysis>>()
+    // The analyses of the project's files that aren't open, kept until the file (or a file it imports) changes
+    let projectAnalyses = mutableMapOf<String, MutableMap<String, Analysis>>()
 
     // Settings
     var runCommands = false
@@ -255,6 +321,10 @@ class LanguageServer(let output: (Json) -> Unit) {
     var parameterHints = true
     // True if the editor can tell of files changed on disk (it says so when starting)
     var watchFiles = false
+    // Whether the editor asks for a code action's edit when it's chosen (codeAction/resolve)
+    var resolveEdits = false
+    // Whether the editor shows progress the server reports
+    var workDoneProgress = false
     // Jars for Java classes, from the "classpath" setting
     var classpath: List<String> = []
     // The version of the Java zyn runs Java programs with, once asked
@@ -271,7 +341,11 @@ class LanguageServer(let output: (Json) -> Unit) {
     fn handle(message: Json) {
         let method = message.get("method")?.text()
         if method == null {
-            // A response to something we sent
+            // A response to something we sent: a progress token the editor accepted can be used
+            let answered = message.get("id")?.text() ?? ""
+            if answered.startsWith("zyn-progress-") && message.get("error") == null {
+                progressToken = answered
+            }
             return
         }
         let id = message.get("id")
@@ -283,14 +357,29 @@ class LanguageServer(let output: (Json) -> Unit) {
             return
         }
         requestFailure = null
-        match runCatching({ dispatch(method, params) }) {
+        cancelled = false
+        // A long request stops if the editor cancels it ($/cancelRequest), say because the text changed
+        if id != null && CANCELLABLE.contains(method) {
+            checkInterrupt = { -> stopIfCancelled(id) }
+        }
+        let outcome = runCatching({
+            // These look through every open document, so first check the ones waiting for it
+            if CANCELLABLE.contains(method) {
+                checkPending()
+            }
+            dispatch(method, params)
+        })
+        checkInterrupt = { -> }
+        match outcome {
             Ok(result) -> {
                 if id != null && result != null {
                     respond(id, result)
                 }
             }
             Err(error) -> {
-                if id != null {
+                if id != null && cancelled {
+                    respondError(id, -32800, "Cancelled")
+                } else if id != null {
                     let failure = requestFailure
                     if failure != null {
                         respondError(id, -32803, failure)
@@ -302,10 +391,44 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
     }
 
+    // Set when the request being handled is stopped because the editor cancelled it
+    var cancelled = false
+
+    // The semantic tokens last sent for each document, for sending only what changed next time
+    let sentTokens = mutableMapOf<String, SentTokens>()
+    var tokenResults = 0
+
+    fn keepTokens(uri: String, numbers: List<Int>): String {
+        tokenResults += 1
+        let id = "{tokenResults}"
+        sentTokens[uri] = SentTokens(id, numbers)
+        return id
+    }
+
+    fn withResultId(uri: String, tokens: Json): Json {
+        let numbers = (tokens.get("data")?.items() ?? []).map({ n -> n.int() ?? 0 })
+        return jobj(["resultId": jstr(keepTokens(uri, numbers)), "data": tokens.get("data") ?? jarray([])])
+    }
+
+    // Stops the request [id] (by panicking) if a $/cancelRequest for it has come
+    fn stopIfCancelled(id: Json) {
+        readWaiting()
+        for i in 0..<inbox.size {
+            let m = inbox[i]
+            if m.get("method")?.text() == "$/cancelRequest" && m.get("params")?.get("id")?.write() == id.write() {
+                inbox.removeAt(i)
+                cancelled = true
+                requestFailed("cancelled")
+            }
+        }
+    }
+
     // The result of request [method] (JsonNull for none), or null for a notification (nothing is sent back)
     fn dispatch(method: String, params: Json): Json? {
         match method {
             "initialize" -> return initialize(params)
+            // A request that's already answered (or never was)
+            "$/cancelRequest" -> return null
             "shutdown" -> {
                 shutdownRequested = true
                 return JsonNull
@@ -358,13 +481,16 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let file = fileOf(params.get("textDocument")?.get("uri")?.text() ?? "")
                 if file != null && nameOf(file) == BUILD_FILE {
                     projects.remove(parentOf(absolutePath(file)) ?? "/")
+                    projectAnalyses.clear()
                     changed(docs.keys)
                 } else if file != null && file.endsWith(".java") && forgetProjectOf(file) {
+                    projectAnalyses.clear()
                     changed(docs.keys)
                 }
                 return null
             }
             "initialized" -> {
+                askForProgressToken()
                 // Ask to hear of .zyn files changed outside the editor (by git, or another program), and of a
                 // project's Java files (compiled again when they change)
                 if watchFiles {
@@ -398,6 +524,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                         uris.add(u)
                     }
                 }
+                if buildChanged {
+                    projectAnalyses.clear()
+                }
                 changed(if buildChanged { docs.keys } else { uris })
                 return null
             }
@@ -406,6 +535,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 if zyn != null {
                     configure(zyn)
                 }
+                projectAnalyses.clear()
                 changed(docs.keys)
                 return null
             }
@@ -429,7 +559,48 @@ class LanguageServer(let output: (Json) -> Unit) {
                 if a == null || a.checker == null {
                     return jobj(["data": jarray([])])
                 }
-                return semanticTokensOf(a, uri)
+                return withResultId(uri, semanticTokensOf(a, uri))
+            }
+            // What changed since the tokens sent before, as edits of their numbers
+            "textDocument/semanticTokens/full/delta" -> {
+                let uri = uriOfParams(params)
+                let a = current(uri)
+                if a == null || a.checker == null {
+                    return jobj(["data": jarray([])])
+                }
+                let before = sentTokens[uri]
+                let tokens = semanticTokensOf(a, uri)
+                if before == null || before.id != (params.get("previousResultId")?.text() ?? "") {
+                    return withResultId(uri, tokens)
+                }
+                let old = before.numbers
+                let new = (tokens.get("data")?.items() ?? []).map({ n -> n.int() ?? 0 })
+                var start = 0
+                while start < old.size && start < new.size && old[start] == new[start] {
+                    start += 1
+                }
+                var endOld = old.size
+                var endNew = new.size
+                while endOld > start && endNew > start && old[endOld - 1] == new[endNew - 1] {
+                    endOld -= 1
+                    endNew -= 1
+                }
+                let id = keepTokens(uri, new)
+                let edits = if start == endOld && start == endNew { [] } else {
+                    [jobj(["start": jint(start), "deleteCount": jint(endOld - start), "data": jarray(new.drop(start).take(endNew - start).map({ n -> jint(n) }))])]
+                }
+                return jobj(["resultId": jstr(id), "edits": jarray(edits)])
+            }
+            "textDocument/semanticTokens/range" -> {
+                let uri = uriOfParams(params)
+                let a = current(uri)
+                if a == null || a.checker == null {
+                    return jobj(["data": jarray([])])
+                }
+                let r = params.get("range")
+                let from = (r?.get("start")?.get("line")?.int() ?? 0) + 1
+                let to = (r?.get("end")?.get("line")?.int() ?? 0) + 1
+                return semanticTokensOf(a, uri, from, to)
             }
             "textDocument/foldingRange" -> {
                 let uri = uriOfParams(params)
@@ -485,6 +656,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             "textDocument/completion" -> return completion(params)
             "completionItem/resolve" -> return resolveCompletion(params)
             "textDocument/codeAction" -> return codeActions(params)
+            "codeAction/resolve" -> return resolveCodeAction(params)
             "textDocument/willSaveWaitUntil" -> return willSave(params)
             "textDocument/rename" -> return rename(params)
             "textDocument/typeDefinition" -> return typeDefinition(params)
@@ -507,6 +679,9 @@ class LanguageServer(let output: (Json) -> Unit) {
             root = fileOf(rootUri)
         }
         watchFiles = params.get("capabilities")?.get("workspace")?.get("didChangeWatchedFiles")?.get("dynamicRegistration")?.bool() == true
+        workDoneProgress = params.get("capabilities")?.get("window")?.get("workDoneProgress")?.bool() == true
+        let resolvable = params.get("capabilities")?.get("textDocument")?.get("codeAction")?.get("resolveSupport")?.get("properties")?.items() ?? []
+        resolveEdits = resolvable.any({ p -> p.text() == "edit" })
         let options = params.get("initializationOptions")
         if options != null {
             configure(options)
@@ -525,7 +700,8 @@ class LanguageServer(let output: (Json) -> Unit) {
             "codeLensProvider": jobj(["resolveProvider": JsonBool(false)]),
             "semanticTokensProvider": jobj([
                 "legend": jobj(["tokenTypes": jarray(TOKEN_TYPES.map({ t -> jstr(t) })), "tokenModifiers": jarray(TOKEN_MODIFIERS.map({ t -> jstr(t) }))]),
-                "full": JsonBool(true),
+                "full": jobj(["delta": JsonBool(true)]),
+                "range": JsonBool(true),
             ]),
             "foldingRangeProvider": JsonBool(true),
             "documentFormattingProvider": JsonBool(true),
@@ -546,7 +722,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             "documentLinkProvider": jobj(["resolveProvider": JsonBool(false)]),
             "linkedEditingRangeProvider": JsonBool(true),
             "signatureHelpProvider": jobj(["triggerCharacters": jarray([jstr("("), jstr(",")]), "retriggerCharacters": jarray([jstr(",")])]),
-            "codeActionProvider": jobj(["codeActionKinds": jarray([jstr("quickfix"), jstr("refactor"), jstr("refactor.extract"), jstr("refactor.inline"), jstr("refactor.rewrite"), jstr("source.organizeImports"), jstr("source.addMissingImports")])]),
+            "codeActionProvider": jobj(["resolveProvider": JsonBool(true), "codeActionKinds": jarray([jstr("quickfix"), jstr("refactor"), jstr("refactor.extract"), jstr("refactor.inline"), jstr("refactor.rewrite"), jstr("source.organizeImports"), jstr("source.addMissingImports")])]),
         ])
         return jobj(["capabilities": capabilities, "serverInfo": jobj(["name": jstr("zyn"), "version": jstr(ZYN_VERSION)])])
     }
@@ -584,21 +760,160 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // [uris] changed: check them again, and the open documents that import them (an edit in one file can fix or
     // break the files importing it)
+    // Open documents to check again (after a change to them or to a file they import), once the editor is quiet
+    let pending = mutableListOf<String>()
+    // Set when a background check is stopped because a message came
+    var interrupted = false
+
     fn changed(uris: List<String>) {
+        // The project indexes are made again when next needed, from the analyses still known
         projectIndexes.clear()
-        let dirty = mutableListOf<String>()
-        for u in uris + importersOf(uris) {
-            if docs.containsKey(u) && !dirty.contains(u) {
-                dirty.add(u)
+        failedChecks.clear()
+        let files = absoluteFiles(uris)
+        for _, closed in projectAnalyses {
+            let stale = mutableListOf<String>()
+            for u, a in closed {
+                if uris.contains(u) || imports(a, files) {
+                    stale.add(u)
+                }
+            }
+            for u in stale {
+                closed.remove(u)
             }
         }
-        for u in dirty {
-            store(analyze(u))
+        for u in uris + importersOf(uris) {
+            if docs.containsKey(u) && !pending.contains(u) {
+                pending.add(u)
+            }
+        }
+    }
+
+    fn hasPendingWork(): Bool = pending.isNotEmpty() || uncheckedProject() != null
+
+    // An open document in a project whose other files haven't been checked since the last change (null if there's
+    // none)
+    fn uncheckedProject(): String? {
+        for u, _ in docs {
+            let f = fileOf(u)
+            if f == null || nameOf(f) == BUILD_FILE {
+                continue
+            }
+            let dir = findProjectDir(f)
+            if dir != null && !projectIndexes.containsKey(dir) && !failedChecks.containsKey(dir) && projectOf(f)?.project != null {
+                return u
+            }
+        }
+        return null
+    }
+
+    // Projects whose check failed (it's tried again after the next change)
+    let failedChecks = mutableMapOf<String, Bool>()
+
+    // Checks the files of [uri]'s project that aren't open, which shows their problems too, unless a message comes
+    // first (then it goes on later, from where it stopped)
+    fn checkProject(uri: String) {
+        let dir = projectOf(fileOf(uri))?.project?.dir ?? ""
+        interrupted = false
+        checkInterrupt = { ->
+            if !inputEnded && inputReady() {
+                interrupted = true
+                panic("Zyn: a message came")
+            }
+        }
+        let token = progressToken
+        if token != null {
+            progress(token, jobj(["kind": jstr("begin"), "title": jstr("Checking {nameOf(dir)}"), "percentage": jint(0)]))
+            progressFile = { done, total ->
+                progress(token, jobj(["kind": jstr("report"), "message": jstr("{done}/{total} files"), "percentage": jint(done * 100 / maxOf(total, 1))]))
+            }
+        }
+        let result = runCatching({ projectIndex(uri) })
+        checkInterrupt = { -> }
+        progressFile = { _, _ -> }
+        if token != null {
+            progress(token, jobj(["kind": jstr("end")]))
+            // A token is used once: ask for the next one
+            progressToken = null
+            askForProgressToken()
+        }
+        if !interrupted && result.isErr() {
+            failedChecks[dir] = true
+        }
+    }
+
+    // A token for reporting progress, once the editor has accepted it (when it shows progress)
+    var progressToken: String? = null
+    var progressTokens = 0
+    var progressFile: (Int, Int) -> Unit = { _, _ -> }
+
+    fn askForProgressToken() {
+        if !workDoneProgress {
+            return
+        }
+        progressTokens += 1
+        send(jobj(["jsonrpc": jstr("2.0"), "id": jstr("zyn-progress-{progressTokens}"), "method": jstr("window/workDoneProgress/create"),
+            "params": jobj(["token": jstr("zyn-progress-{progressTokens}")])]))
+    }
+
+    fn progress(token: String, value: Json) {
+        send(jobj(["jsonrpc": jstr("2.0"), "method": jstr("$/progress"), "params": jobj(["token": jstr(token), "value": value])]))
+    }
+
+    // Checks every document waiting for it now
+    fn checkPending() {
+        for u in pending.toList() {
+            if docs.containsKey(u) {
+                store(analyze(u))
+            }
+        }
+        pending.clear()
+    }
+
+    // Checks the next document waiting for it, unless a message comes first (then it's checked later)
+    fn doPendingWork() {
+        if pending.isEmpty() {
+            let unchecked = uncheckedProject()
+            if unchecked != null {
+                checkProject(unchecked)
+            }
+            return
+        }
+        let uri = pending.removeAt(0)
+        if !docs.containsKey(uri) {
+            return
+        }
+        interrupted = false
+        checkInterrupt = { ->
+            if !inputEnded && inputReady() {
+                interrupted = true
+                panic("Zyn: a message came")
+            }
+        }
+        let result = runCatching({ analyze(uri) })
+        checkInterrupt = { -> }
+        if interrupted {
+            pending.insert(0, uri)
+            return
+        }
+        match result {
+            Ok(a) -> store(a)
+            Err(_) -> {}
         }
     }
 
     // The open documents whose last check read any of [uris] as an imported file
     fn importersOf(uris: List<String>): List<String> {
+        let files = absoluteFiles(uris)
+        let result = mutableListOf<String>()
+        for _, a in analyses {
+            if !uris.contains(a.uri) && imports(a, files) {
+                result.add(a.uri)
+            }
+        }
+        return result
+    }
+
+    fn absoluteFiles(uris: List<String>): List<String> {
         let files = mutableListOf<String>()
         for u in uris {
             let f = fileOf(u)
@@ -606,23 +921,23 @@ class LanguageServer(let output: (Json) -> Unit) {
                 files.add(absolutePath(f))
             }
         }
-        let result = mutableListOf<String>()
-        for _, a in analyses {
-            if a.baseDir.isEmpty() || uris.contains(a.uri) {
-                continue
-            }
-            let base = absolutePath(a.baseDir)
-            let imported = a.loader.cache
-            if files.any({ f -> imported.containsKey(relativeTo(f, base) ?? "") }) {
-                result.add(a.uri)
-            }
+        return files
+    }
+
+    // Whether [a]'s check read any of [files] (absolute paths) as an imported file
+    fn imports(a: Analysis, files: List<String>): Bool {
+        if a.baseDir.isEmpty() {
+            return false
         }
-        return result
+        let base = absolutePath(a.baseDir)
+        let imported = a.loader.cache
+        return files.any({ f -> imported.containsKey(relativeTo(f, base) ?? "") })
     }
 
     // Keeps a check's result and publishes its diagnostics
     fn store(a: Analysis) {
         analyses[a.uri] = a
+        pending.remove(a.uri)
         if a.checker != null && a.program != null {
             lastGood[a.uri] = a
         }
@@ -779,6 +1094,51 @@ class LanguageServer(let output: (Json) -> Unit) {
     }
 
     fn publishFor(a: Analysis) {
+        let byUri = diagnosticsByUri(a)
+        // Files that had problems before but don't now
+        for u in published[a.uri] ?? [] {
+            if !byUri.containsKey(u) && !docs.containsKey(u) && !hasOwnCheck(u) {
+                publish(u, [])
+            }
+        }
+        let keys = mutableListOf<String>()
+        for u, list in byUri {
+            keys.add(u)
+            // Another open document's own check reports its problems, and so does a project file's that isn't open
+            if u != a.uri && (docs.containsKey(u) || hasOwnCheck(u)) {
+                continue
+            }
+            publish(u, list)
+        }
+        published[a.uri] = keys
+    }
+
+    // The problems of a project file that isn't open, from its own check (only when it has some, or had)
+    fn publishClosed(a: Analysis) {
+        let list = diagnosticsByUri(a)[a.uri] ?? mutableListOf<Json>()
+        if list.isNotEmpty() {
+            closedProblems[a.uri] = true
+            publish(a.uri, list)
+        } else if closedProblems.remove(a.uri) != null {
+            publish(a.uri, [])
+        }
+    }
+
+    // Project files that aren't open whose problems are shown
+    let closedProblems = mutableMapOf<String, Bool>()
+
+    // Whether [uri] is a project file that isn't open with a check of its own
+    fn hasOwnCheck(uri: String): Bool {
+        for _, closed in projectAnalyses {
+            if closed.containsKey(uri) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // [a]'s problems, by the file they're in
+    fn diagnosticsByUri(a: Analysis): MutableMap<String, MutableList<Json>> {
         let byUri = mutableMapOf<String, MutableList<Json>>()
         // In a strict project, warnings are errors
         let strict = a.file != BUILD_FILE && projectOf(fileOf(a.uri))?.project?.strict == true
@@ -817,22 +1177,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if !byUri.containsKey(a.uri) {
             byUri[a.uri] = mutableListOf<Json>()
         }
-        // Files that had problems before but don't now
-        for u in published[a.uri] ?? [] {
-            if !byUri.containsKey(u) && !docs.containsKey(u) {
-                publish(u, [])
-            }
-        }
-        let keys = mutableListOf<String>()
-        for u, list in byUri {
-            keys.add(u)
-            // Another open document's own check reports its problems
-            if u != a.uri && docs.containsKey(u) {
-                continue
-            }
-            publish(u, list)
-        }
-        published[a.uri] = keys
+        return byUri
     }
 
     fn publish(uri: String, diagnostics: List<Json>) {
@@ -1349,33 +1694,68 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let index = SymbolIndex()
         let programs = mutableMapOf<String, List<Stmt>>()
-        let analyses = mutableMapOf<String, Analysis>()
+        let closed = projectAnalyses[key] ?? mutableMapOf<String, Analysis>()
+        // Kept from the start: a check stopped part way goes on from there
+        projectAnalyses[key] = closed
         for u, _ in docs {
             let f = fileOf(u)
             if f == null || nameOf(f) == BUILD_FILE || (findProjectDir(f) ?? "") != key {
                 continue
             }
-            let a = current(u)
+            // A document waiting to be checked again is indexed as it was last checked (it's checked first if the
+            // request needs it exact)
+            let a = analyses[u] ?? current(u)
             if a != null {
                 index.addAll(a.index())
                 programs[u] = a.program ?? []
             }
         }
         if project != null {
-            for f in project.sourceFiles() {
+            let files = project.sourceFiles()
+            let present = mutableMapOf<String, Bool>()
+            var done = 0
+            for f in files {
                 let u = uriOf(f)
-                if docs.containsKey(u) {
+                present[u] = true
+                done += 1
+                if docs.containsKey(u) || nameOf(f) == BUILD_FILE {
+                    closed.remove(u)
                     continue
                 }
-                let a = analyzeDocument(u, readFile(f).getOrElse(""), docs, null)
-                index.addAll(a.index())
-                programs[u] = a.program ?? []
-                analyses[u] = a
+                var a = closed[u]
+                if a == null {
+                    let report = progressFile
+                    report(done, files.size)
+                    let made = analyzeDocument(u, readFile(f).getOrElse(""), docs, null)
+                    closed[u] = made
+                    publishClosed(made)
+                    a = made
+                }
+                let known = a ?? panic("unreachable")
+                index.addAll(known.index())
+                programs[u] = known.program ?? []
+            }
+            // Files deleted since: their problems go too
+            let gone = mutableListOf<String>()
+            for u, _ in closed {
+                if !present.containsKey(u) {
+                    gone.add(u)
+                }
+            }
+            for u, _ in closedProblems {
+                if !present.containsKey(u) && !gone.contains(u) && (findProjectDir(fileOf(u) ?? "") ?? "") == key {
+                    gone.add(u)
+                }
+            }
+            for u in gone {
+                closed.remove(u)
+                if closedProblems.remove(u) != null && !docs.containsKey(u) {
+                    publish(u, [])
+                }
             }
         }
         projectIndexes[key] = index
         projectPrograms[key] = programs
-        projectAnalyses[key] = analyses
         return index
     }
 
@@ -3426,7 +3806,13 @@ class LanguageServer(let output: (Json) -> Unit) {
                     for f in r.files {
                         changes[f.uri] = jarray(f.edits.map({ e -> textEdit(e) }))
                     }
-                    actions.add(jobj(["title": jstr(r.title), "kind": jstr(r.kind), "edit": jobj(["changes": jobj(changes)])]))
+                    if resolveEdits {
+                        // Edits to many files are sent once it's chosen
+                        actions.add(jobj(["title": jstr(r.title), "kind": jstr(r.kind), "data": jobj(["uri": jstr(uri),
+                            "range": params.get("range") ?? JsonNull])]))
+                    } else {
+                        actions.add(jobj(["title": jstr(r.title), "kind": jstr(r.kind), "edit": jobj(["changes": jobj(changes)])]))
+                    }
                 }
             }
         }
@@ -3460,6 +3846,26 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
         }
         return jarray(actions)
+    }
+
+    // A code action sent without its edit, with the edit: worked out again where it was offered
+    fn resolveCodeAction(params: Json): Json {
+        let stored = params.get("data")
+        let title = params.get("title")?.text() ?? ""
+        if stored == null || stored.isNull() {
+            return params
+        }
+        let request = jobj(["textDocument": jobj(["uri": stored.get("uri") ?? jstr("")]), "range": stored.get("range") ?? JsonNull,
+            "context": jobj(["diagnostics": jarray([]), "only": jarray([jstr("refactor")])])])
+        let was = resolveEdits
+        resolveEdits = false
+        let found = runCatching({ codeActions(request).items().filter({ x -> x.get("title")?.text() == title }) })
+        resolveEdits = was
+        let matching = found.getOrElse([])
+        if matching.isEmpty() {
+            requestFailed("'{title}' can't be done any more: the code changed")
+        }
+        return matching[0]
     }
 
     // Quick fixes for one diagnostic (other than imports)
@@ -4273,16 +4679,21 @@ fn declaredNameAt(line: String, from: Int): Int {
 }
 
 // The requests and notifications the server knows
-let KNOWN_METHODS = ["initialize", "initialized", "workspace/didChangeWatchedFiles", "shutdown", "exit", "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
+// The requests that can take long (they look through the whole project), which the editor can cancel
+let CANCELLABLE = ["textDocument/references", "textDocument/rename", "textDocument/prepareRename", "workspace/symbol",
+    "callHierarchy/incomingCalls", "textDocument/implementation", "typeHierarchy/subtypes", "workspace/willRenameFiles",
+    "textDocument/codeLens"]
+
+let KNOWN_METHODS = ["initialize", "initialized", "$/cancelRequest", "workspace/didChangeWatchedFiles", "shutdown", "exit", "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
     "textDocument/didSave", "workspace/didChangeConfiguration", "textDocument/hover", "textDocument/definition",
     "textDocument/documentSymbol", "textDocument/documentHighlight", "textDocument/references", "workspace/executeCommand",
-    "textDocument/signatureHelp", "textDocument/inlayHint", "textDocument/codeLens", "textDocument/semanticTokens/full",
+    "textDocument/signatureHelp", "textDocument/inlayHint", "textDocument/codeLens", "textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta", "textDocument/semanticTokens/range",
     "textDocument/foldingRange", "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting", "textDocument/selectionRange", "workspace/symbol",
     "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
     "textDocument/prepareRename", "textDocument/rename", "textDocument/typeDefinition", "textDocument/implementation",
     "textDocument/completion", "textDocument/codeAction", "textDocument/willSaveWaitUntil", "textDocument/prepareTypeHierarchy",
     "typeHierarchy/supertypes", "typeHierarchy/subtypes", "textDocument/documentLink", "textDocument/linkedEditingRange", "workspace/willRenameFiles",
-    "completionItem/resolve"]
+    "completionItem/resolve", "codeAction/resolve"]
 
 // What completion and signature help put at the cursor, to find what's visible there
 let COMPLETION_MARKER = "zynCompletionMarker"

@@ -77,8 +77,16 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
         if file == PRELUDE_FILE || isStdFile(file) || baseDir.isEmpty() {
             return null
         }
-        return uriOf(baseDir + "/" + file)
+        let known = fileUris[file]
+        if known != null {
+            return known
+        }
+        let made = uriOf(baseDir + "/" + file)
+        fileUris[file] = made
+        return made
     }
+
+    let fileUris = mutableMapOf<String, String>()
 
     fn tokensOf(file: String): List<Token> {
         let cached = tokens[file]
@@ -92,9 +100,28 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
     }
 
     // Where [name] is written, at or after [from] (a declaration's position is its keyword's)
-    fn nameAt(from: Pos, name: String): Pos? = tokensOf(from.file).find({ t ->
-        t.type == IDENTIFIER && t.text == name && (t.pos.line > from.line || (t.pos.line == from.line && t.pos.col >= from.col))
-    })?.pos
+    fn nameAt(from: Pos, name: String): Pos? {
+        let ts = tokensOf(from.file)
+        // The first token at or after [from] (the tokens are in order)
+        var lo = 0
+        var hi = ts.size
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let p = ts[mid].pos
+            if p.line < from.line || (p.line == from.line && p.col < from.col) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        for i in lo..<ts.size {
+            let t = ts[i]
+            if t.type == IDENTIFIER && t.text == name {
+                return t.pos
+            }
+        }
+        return null
+    }
 
     fn key(decl: Pos, name: String): SymbolKey? {
         let uri = uriOfFile(decl.file)

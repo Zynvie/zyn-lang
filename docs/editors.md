@@ -39,7 +39,7 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 
 | Feature | What you get |
 |---|---|
-| Diagnostics | Errors and warnings while typing, also from files the open one imports. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked. Unused names, code that's never reached and redundant `?.` and `??` are grayed out; uses of deprecated Java classes and methods are struck out |
+| Diagnostics | Errors and warnings while typing, also from files the open one imports, and in a project from its files that aren't open. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked. Unused names, code that's never reached and redundant `?.` and `??` are grayed out; uses of deprecated Java classes and methods are struck out |
 | Hover | Types of variables and expressions, signatures of functions with their parameters' default values, where a name comes from (another module, a `std` module, built in, or a Java class), and what it's for: the `//` comment above a declaration, a built-in's description, and whether a Java method may return null. On Java classes, methods, constructors and fields: the Javadoc and the parameters' real names, when the JDK's sources or the library's `-sources.jar` are there |
 | Signature help | While typing a call: its parameters, the one you're on highlighted (also for named arguments), and the overloads |
 | Go to definition | Also into other files, and into Java: on a Java class, method, constructor or field it opens the Java source, from the JDK's sources or a library's `-sources.jar` (downloaded from the project's repositories the first time). A class with no sources opens as its signatures |
@@ -66,13 +66,20 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Document links | The module of an `import` line links to its file |
 | Linked editing | Renaming a local variable or parameter as you type edits its other uses in the function too. In VS Code it's off unless `"editor.linkedEditing": true` |
 | Inlay hints | Inferred types after `let x`, lambda parameters and loop variables (not where the value makes them obvious), and parameter names before literal arguments: `greet("Ada", times: 3)`. Settings `inlayHints.types` and `inlayHints.parameterNames` turn them off |
-| Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, and `let` values as read-only |
+| Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, and `let` values as read-only. After an edit, only what changed is sent, and editors can ask for just the lines on screen |
 | Run and Run test | In VS Code, "▶ Run" above `fn main` (or a script's first line) and "▶ Run test" above each `test` block, run in a terminal, with "Debug" next to them (see [Debugging](#debugging)); in IntelliJ, ▶ in the gutter next to them, with a Zyn run configuration |
 | Formatting | "Format document" in `zyn fmt`'s style (see [Formatting](command-line.md#formatting)), or only the selected lines. In VS Code, `"editor.formatOnSave": true` formats on every save |
 | Formatting as you type | Off unless you turn it on (`"editor.formatOnType": true` in VS Code, a checkbox in IntelliJ's Zyn settings): after `}`, the block it closes is formatted, and after Enter, the line it ended. A file with a syntax error is left as it is |
 | Folding, expand selection | Fold blocks, multi-line argument lists, comment runs and imports; expand the selection from a word through the brackets around it, its line and its blocks |
 
-Checking happens in the background once you pause typing, and only for the files an edit affects (the edited one, and the open files that import it), so typing stays smooth in big projects. Editors send only the part of a file that changed, and say when files change outside the editor (a `git checkout`, another program), so the open files importing them are checked again.
+### How checking works
+
+- **When you pause.** An edit doesn't start a check right away. The server waits until the editor has been quiet for a quarter of a second, then checks the files the edit affects: the edited one, and the open files that import it. If you start typing again (or the editor asks for something, like completion) while a check runs, the check stops and starts over at the next pause, so the server never makes you wait for a check of text that's already out of date.
+- **Requests use the newest text.** Hover, completion, go to definition and the like check the file first if it changed since its last check. Requests that look through the whole project (find references, rename, workspace symbols, call and type hierarchies, change signature, the reference counts) first check every open file that's waiting. They can take a while in a big project, so the editor can cancel them when it no longer needs the answer.
+- **Files that aren't open.** In a [project](projects.md), once the open files are checked, the server checks the project's other files too, so their errors show in the Problems view (VS Code) or the Problems tool window (IntelliJ) without opening them. Editors that show progress show "Checking *project*" while it runs. Each file is checked once, and again only when it or a file it imports changes, so after the first time this takes moments. Outside projects, only the open files and the files they import are checked.
+- **What's read again.** Imported files are parsed once and kept while their text stays the same, and so are the `std` modules. Editors send only the part of a file that changed, and say when files change outside the editor (a `git checkout`, another program), so the files importing them are checked again.
+
+`ZYN_LSP_QUIET_MS` sets how long the server waits for the editor to be quiet, in milliseconds (250 unless set).
 
 ## Debugging
 
