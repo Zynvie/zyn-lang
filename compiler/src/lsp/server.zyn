@@ -1185,7 +1185,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let node = nodeAt(a, where(params))
         let c = a.checker
-        let target = if c != null && node != null { c.definitions[node.pos()] } else { null }
+        let target = if node != null { c.definitions[node.pos()] } else { null }
         if target == null {
             return javaDefinition(a, node, where(params)) ?? JsonNull
         }
@@ -1839,7 +1839,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if a == null || a.program == null {
             return jarray([])
         }
-        let program = a.program ?? []
+        let program = a.program
         let lenses = mutableListOf<Json>()
         let lens = { line: Int, title: String, command: String, args: List<Json> ->
             lenses.add(jobj([
@@ -2379,7 +2379,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let lines = a.text.lines()
         let links = mutableListOf<Json>()
-        for stmt in a.program ?? [] {
+        for stmt in a.program {
             match stmt {
                 ImportStmt(path, _, p, _, java, _) -> {
                     let std = if path[0] == "std" { stdSourceFile(path.joinToString("/") + ".zyn") } else { null }
@@ -2420,7 +2420,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             return JsonNull
         }
         // Declared inside a function
-        if !fnSpans(a.program ?? [], a.text).any({ span -> span.holds(k.line, k.col) }) {
+        if !fnSpans(a.program, a.text).any({ span -> span.holds(k.line, k.col) }) {
             return JsonNull
         }
         let uses = index.of(k)
@@ -3527,7 +3527,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         // "'match' doesn't cover every case. Missing: ..."
         if msg.contains("'match' doesn't cover every case") && c != null {
             let cases = atCursor(c.missingCases, line0, col16, a.file)
-            let close = if a.tokens != null { closingBrace(a.tokens ?? [], line0 + 1, col16 + 1) } else { null }
+            let close = if a.tokens != null { closingBrace(a.tokens, line0 + 1, col16 + 1) } else { null }
             if cases != null && close != null {
                 let cl = close.line
                 let cc = close.col

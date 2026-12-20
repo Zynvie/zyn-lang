@@ -25,6 +25,9 @@ import report.{stop}
 // A narrowed type for a name, from a check like `x != null`
 data Fact(name: String, type: Type, original: VarInfo?)
 
+// A smart-castable property chain like "a.b", and the variable it starts from (null for this)
+data StablePath(key: String, root: VarInfo?)
+
 // What we learn from a condition being true or false
 data Facts(whenTrue: List<Fact>, whenFalse: List<Fact>)
 
@@ -2956,7 +2959,8 @@ class Checker(let loader: ModuleLoader) {
             if inside != null {
                 classAtNode[getId] = inside
             }
-            getType(obj, name, at, safe, getId)
+            let t = getType(obj, name, at, safe, getId)
+            narrowedPath(expr) ?? t
         }
         Call(call) -> callType(call, expected)
         Lambda(params, body, at, _) -> lambdaType(params, body, at, expected)
@@ -4186,8 +4190,69 @@ class Checker(let loader: ModuleLoader) {
                 }
                 return [Fact(name, nonNull(v.type), v)]
             }
+            Get(_, _, _, _, getId) -> {
+                let path = stablePath(e)
+                let t = exprTypes[getId]
+                if path == null || t == null || !isNullable(t) {
+                    return []
+                }
+                return [Fact(path.key, nonNull(t), path.root)]
+            }
             _ -> return []
         }
+    }
+
+    // `a.b.c` where a is a `let` (or this) and each property is immutable: its value can't change, so smart casts can narrow it
+    fn stablePath(e: Expr): StablePath? {
+        match e {
+            Variable(name, _, _) -> {
+                let v = varOf(scope.lookup(name))
+                if v == null || v.mutable {
+                    return null
+                }
+                return StablePath(name, v.original())
+            }
+            ThisExpr(_, _) -> return StablePath("this", null)
+            Get(obj, name, _, safe, _) -> {
+                if safe || name.isEmpty() {
+                    return null
+                }
+                let base = stablePath(obj)
+                let o = exprTypes[obj.id()]
+                if base == null || o == null || !immutableProperty(o, name) {
+                    return null
+                }
+                return StablePath("{base.key}.{name}", base.root)
+            }
+            _ -> return null
+        }
+    }
+
+    fn immutableProperty(o: Type, name: String): Bool {
+        let t = nonNull(o)
+        let n = simpleName(t)
+        if n == null {
+            return false
+        }
+        let info = dataOf(zynType(n))
+        if info != null {
+            return info.fields.any({ f -> f.name == name })
+        }
+        let found = findProperty(t, name)
+        return found != null && !found.prop.mutable
+    }
+
+    // The narrowed type of a stable property path, if a smart cast applies to it here
+    fn narrowedPath(e: Expr): Type? {
+        let path = stablePath(e)
+        if path == null {
+            return null
+        }
+        let v = varOf(scope.lookup(path.key))
+        if v == null || v.origin != path.root {
+            return null
+        }
+        return v.type
     }
 
     // What we learn from a condition being true or false, e.g. `x != null` means x isn't null
@@ -4228,6 +4293,14 @@ class Checker(let loader: ModuleLoader) {
                     return Facts([], [])
                 }
                 return Facts([Fact(name, targetType, v)], [])
+            }
+            IsExpr(value, target, _, _) if value is Get -> {
+                let path = stablePath(value)
+                let targetType = isTargetType(target)
+                if path == null || targetType == null {
+                    return Facts([], [])
+                }
+                return Facts([Fact(path.key, targetType, path.root)], [])
             }
             _ -> return Facts([], [])
         }

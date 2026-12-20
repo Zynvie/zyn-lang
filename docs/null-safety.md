@@ -60,8 +60,22 @@ println(shout(null))
 println(isLong("wonderful"))
 ```
 
+They also work on properties that can't change: fields of `data` types and `let` properties of classes, reached from a `let` variable, a parameter or `this`:
+
+```zyn
+data Contact(name: String, email: String?)
+
+fn mailTo(c: Contact): String {
+    if c.email == null { return "{c.name} has no email" }
+    return "mailto:{c.email.lowercase()}"   // c.email is a String here
+}
+
+println(mailTo(Contact("Ana", "ANA@example.com")))
+println(mailTo(Contact("Bo", null)))
+```
+
 > [!NOTE]
-> Smart casts work for `let` variables and parameters. A `var` could have changed since the check, so copy it into a `let` first.
+> Smart casts work for `let` variables, parameters and properties that can't change. A `var`, or a `var` property, could have changed since the check, so copy it into a `let` first.
 
 ## Safe calls: `?.`
 
