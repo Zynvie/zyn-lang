@@ -39,7 +39,7 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 
 | Feature | What you get |
 |---|---|
-| Diagnostics | Errors and warnings while typing, also from files the open one imports, and in a project from its files that aren't open. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked. Unused names, code that's never reached and redundant `?.` and `??` are grayed out; uses of deprecated Java classes and methods are struck out |
+| Diagnostics | Errors and warnings while typing, also from files the open one imports, and in a project from its files that aren't open. Unfinished code doesn't hide the rest: every syntax error is shown, and the rest of the file is still checked. Unused names, code that's never reached and redundant `?.` and `??` are grayed out; uses of what's deprecated (marked `@Deprecated`, in Zyn or Java) are struck out, in completion too |
 | Hover | Types of variables and expressions, signatures of functions with their parameters' default values, where a name comes from (another module, a `std` module, built in, or a Java class), and what it's for: the `//` comment above a declaration, a built-in's description, and whether a Java method may return null. On Java classes, methods, constructors and fields: the Javadoc and the parameters' real names, when the JDK's sources or the library's `-sources.jar` are there |
 | Signature help | While typing a call: its parameters, the one you're on highlighted (also for named arguments), and the overloads |
 | Go to definition | Also into other files, and into Java: on a Java class, method, constructor or field it opens the Java source, from the JDK's sources or a library's `-sources.jar` (downloaded from the project's repositories the first time). A class with no sources opens as its signatures |
@@ -57,21 +57,22 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Renaming files | Renaming or moving a `.zyn` file or a folder in an editor that tells the server first (VS Code does) changes the imports of it, and the moved files' own imports, to match |
 | Source actions | "Import all missing names" (those with one possible import) and "Organize imports" (remove unused, sort, put a package's classes on one line) |
 | Organize imports on save | Off unless you turn it on: the `organizeImportsOnSave` setting (`zyn.organizeImportsOnSave` in VS Code). Note that it also removes an import you've added but not used yet. Adding an import never needs it: completion and quick fixes already put the new import in order, on its package's line if there is one |
-| References | "3 references" above functions, methods and types, counting uses in the whole project (an `import` of the name counts too); click it to see them. The counts are worked out in the background, so typing isn't slowed down: after an edit, the last counts stay until the new ones are ready. Setting `referencesLens` turns them off |
+| References | "3 references" above functions, methods and types, counting uses in the whole project (an `import` of the name counts too); click it to see them. The counts are worked out in the background, so typing isn't slowed down: after an edit, the last counts stay until the new ones are ready. Above interfaces, open classes and the methods they let you override, "2 implementations" counts the classes and overrides; click it to see them. Setting `referencesLens` turns both off |
+| Multi-root workspaces | Each folder of the workspace is its own project: workspace symbols look through all of them, and folders added or removed while the editor is open are followed |
 | Find references | Every use of a name in the whole project, including files that aren't open |
-| Highlight | The other uses of the name under the cursor, in the same file |
-| Document symbols | An outline of the file's functions, types and members |
+| Highlight | The other uses of the name under the cursor, in the same file. On a function's `fn` or a `return`, the function's exit points: its `fn` and each of its `return`s. On `for`, `while`, `break` or `continue`, the loop and each `break` and `continue` of it |
+| Document symbols | An outline of the file, nested: types with their properties and methods, enums with their variants, data types with their fields, functions and tests with the functions and types declared inside them; with signatures, and deprecated ones struck out |
 | Project symbols | "Go to symbol in workspace": every declaration of the project, by name (letters in order: `hlpr` finds `helper`) |
 | Call hierarchy | Who calls a function (grouped by the function they're in), and what it calls |
-| Type hierarchy | The classes and interfaces a class extends or implements, and the ones that extend or implement it, across the project |
+| Type hierarchy | The classes and interfaces a class extends or implements, and the ones that extend or implement it, across the project. Java classes and interfaces are in it too, with their own supertypes, opening at their sources |
 | Document links | The module of an `import` line links to its file |
 | Linked editing | Renaming a local variable or parameter as you type edits its other uses in the function too. In VS Code it's off unless `"editor.linkedEditing": true` |
-| Inlay hints | Inferred types after `let x`, lambda parameters and loop variables (not where the value makes them obvious), and parameter names before literal arguments: `greet("Ada", times: 3)`. Settings `inlayHints.types` and `inlayHints.parameterNames` turn them off |
-| Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, and `let` values as read-only. After an edit, only what changed is sent, and editors can ask for just the lines on screen |
+| Inlay hints | Inferred types after `let x`, lambda parameters and loop variables (not where the value makes them obvious), `it: Int ->` in a lambda that uses `it`, the return type of a function with an expression body (`fn half(n: Int) = n / 2`), the type after each line of a call chain that goes on on the next line, and parameter names before literal arguments: `greet("Ada", times: 3)`. Settings `inlayHints.types` and `inlayHints.parameterNames` turn them off |
+| Semantic highlighting | Colors from the type checker: functions, methods, parameters, local variables, properties, classes, data types, interfaces, enums and their cases, type parameters, modules; built-ins marked as such, `let` values as read-only, `var` ones as mutable (VS Code underlines them, as IntelliJ does for Kotlin), and deprecated ones as deprecated. After an edit, only what changed is sent, and editors can ask for just the lines on screen |
 | Run and Run test | In VS Code, "▶ Run" above `fn main` (or a script's first line) and "▶ Run test" above each `test` block, run in a terminal, with "Debug" next to them (see [Debugging](#debugging)); in IntelliJ, ▶ in the gutter next to them, with a Zyn run configuration |
 | Formatting | "Format document" in `zyn fmt`'s style (see [Formatting](command-line.md#formatting)), or only the selected lines. In VS Code, `"editor.formatOnSave": true` formats on every save |
 | Formatting as you type | Off unless you turn it on (`"editor.formatOnType": true` in VS Code, a checkbox in IntelliJ's Zyn settings): after `}`, the block it closes is formatted, and after Enter, the line it ended. A file with a syntax error is left as it is |
-| Folding, expand selection | Fold blocks, multi-line argument lists, comment runs and imports; expand the selection from a word through the brackets around it, its line and its blocks |
+| Folding, expand selection | Fold blocks, multi-line argument lists and strings, comment runs and imports; expand the selection from a word through the brackets around it, its line and its blocks |
 
 ### How checking works
 
@@ -172,7 +173,7 @@ fn label(name: String): String {
 println(label("Ada"))
 ```
 
-`name` is a `String`, which is never null, so `?? "nobody"` never runs and `name == null` is always false; `?.` on a value that's never null is reported the same way. Statements after a `return`, `break`, `continue`, `throw` or a call to a function that never returns (like `panic`) are never reached. Using a Java class or method marked `@Deprecated` is reported too. Values that come from Java are left out of the null warnings: a Java method can return null whatever its type says.
+`name` is a `String`, which is never null, so `?? "nobody"` never runs and `name == null` is always false; `?.` on a value that's never null is reported the same way. Statements after a `return`, `break`, `continue`, `throw` or a call to a function that never returns (like `panic`) are never reached. Using something marked `@Deprecated`, in Zyn or in Java, is reported too. Values that come from Java are left out of the null warnings: a Java method can return null whatever its type says.
 
 ## Inspections
 
@@ -220,7 +221,7 @@ Here the editor offers `return age >= 18`, `items.isEmpty()` and `"first: {items
 | `self-assignment` | warning | `x = x`, which does nothing |
 | `self-comparison` | warning | `x == x` and the like, which always give the same answer |
 | `duplicate-condition` | warning | A condition already checked by an earlier branch, or written twice |
-| `deprecated` | warning | A use of something deprecated |
+| `deprecated` | warning | A use of something marked `@Deprecated` (see [Deprecating](functions.md#deprecating)) |
 | `unnecessary-local` | hint | A value that's only returned right after it's made |
 | `redundant-return` | hint | `return` at the end of a function that returns nothing |
 | `redundant-else` | hint | `else` after an if branch that always leaves |

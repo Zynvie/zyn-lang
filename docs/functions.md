@@ -267,3 +267,18 @@ fn firstOrDefault<T>(items: List<T>, default: T): T =
 println(firstOrDefault([3, 4], 0))
 println(firstOrDefault(listOf<String>(), "none"))
 ```
+
+## Deprecating
+
+`@Deprecated` marks a function, class or property that's on its way out, with a message saying what to use instead. Using it still works, but gets a warning, and editors strike it out:
+
+```zyn warning
+@Deprecated("use total instead")
+fn sum(a: Int, b: Int): Int = a + b
+
+fn total(a: Int, b: Int): Int = a + b
+
+println(sum(1, 2))
+```
+
+The message is optional: `@Deprecated` alone works too. The warning is the `deprecated` [inspection](editors.md#inspections), so `@Suppress("deprecated")` turns it off where an old name still has to be used.

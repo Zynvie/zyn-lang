@@ -322,6 +322,8 @@ class Checker(let loader: ModuleLoader) {
     let javaOverrides = mutableMapOf<Int, JMethod>()
     // The annotations of fn, class and let declarations, by their node's id
     let annotationsOf = mutableMapOf<Int, List<ResolvedAnnotation>>()
+    // Declarations marked with Zyn's @Deprecated, by their position: the message, or ""
+    let deprecatedDecls = mutableMapOf<Pos, String>()
 
     // ---- For editors (the language server), by the position of the node ----
 
@@ -844,6 +846,16 @@ class Checker(let loader: ModuleLoader) {
                 inspectionFixes[key] = f
             }
         }
+        // Uses of declarations marked @Deprecated
+        if deprecatedDecls.isNotEmpty() {
+            for at, decl in definitions {
+                let message = deprecatedDecls[decl]
+                if message != null && at != decl && at.file != PRELUDE_FILE && !isStdFile(at.file) {
+                    let name = useNames[at] ?? "it"
+                    found.add(Problem("Warning", if message.isEmpty() { "'{name}' is deprecated" } else { "'{name}' is deprecated: {message}" }, at, "deprecated"))
+                }
+            }
+        }
         let kept = mutableListOf<Problem>()
         for w in warnings + found {
             if isSuppressed(w, suppressions) {
@@ -1349,8 +1361,8 @@ class Checker(let loader: ModuleLoader) {
         checkInheritanceCycles(classes)
         for stmt in statements {
             match stmt {
-                FnDecl(f) -> checkAnnotations(f.id, f.annotations, "METHOD")
-                LetStmt(l) -> checkAnnotations(l.id, l.annotations, "FIELD")
+                FnDecl(f) -> checkAnnotations(f.id, f.pos, f.annotations, "METHOD")
+                LetStmt(l) -> checkAnnotations(l.id, l.pos, l.annotations, "FIELD")
                 _ -> {}
             }
         }
@@ -2141,7 +2153,7 @@ class Checker(let loader: ModuleLoader) {
     // ---- Annotations ----
 
     // [target] is where they are: "TYPE" (a class), "METHOD" (a method or function) or "FIELD" (a property)
-    fn checkAnnotations(declId: Int, annotations: List<Annotation>, target: String) {
+    fn checkAnnotations(declId: Int, at: Pos, annotations: List<Annotation>, target: String) {
         if annotations.isEmpty() {
             return
         }
@@ -2150,6 +2162,11 @@ class Checker(let loader: ModuleLoader) {
             // @Suppress("unused-parameter") is for zyn's inspections, not a Java annotation
             if a.name == "Suppress" && !(scope.lookup(a.name) is JavaClassSym) {
                 checkSuppress(a)
+                continue
+            }
+            // @Deprecated("use sum instead") is Zyn's own, unless java.lang.Deprecated is imported
+            if a.name == "Deprecated" && !(scope.lookup(a.name) is JavaClassSym) {
+                deprecatedDecls[at] = deprecationMessage(a)
                 continue
             }
             let c = match scope.lookup(a.name) {
@@ -2198,6 +2215,21 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // @Suppress("id", ...): each id names an inspection
+    // The message of @Deprecated("..."), or "" without one
+    fn deprecationMessage(a: Annotation): String {
+        if a.args.isEmpty() {
+            return ""
+        }
+        if a.args.size == 1 && a.args[0].name == "value" {
+            match a.args[0].value {
+                StringLit(text, _, _) -> return text
+                _ -> {}
+            }
+        }
+        error("@Deprecated takes a message, like @Deprecated(\"use sum instead\")", a.pos)
+        return ""
+    }
+
     fn checkSuppress(a: Annotation) {
         if a.args.isEmpty() || a.args.any({ x -> x.name != "value" }) {
             error("@Suppress takes the ids of inspections, like @Suppress(\"unused-parameter\")", a.pos)
@@ -4058,11 +4090,11 @@ class Checker(let loader: ModuleLoader) {
             checkFunctionBody(m.sym)
         }
         checkOverrides(info)
-        checkAnnotations(decl.id, decl.annotations, "TYPE")
+        checkAnnotations(decl.id, decl.pos, decl.annotations, "TYPE")
         for member in decl.members {
             match member {
-                FnDecl(f) -> checkAnnotations(f.id, f.annotations, "METHOD")
-                LetStmt(l) -> checkAnnotations(l.id, l.annotations, "FIELD")
+                FnDecl(f) -> checkAnnotations(f.id, f.pos, f.annotations, "METHOD")
+                LetStmt(l) -> checkAnnotations(l.id, l.pos, l.annotations, "FIELD")
                 _ -> {}
             }
         }

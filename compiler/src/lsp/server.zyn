@@ -33,16 +33,16 @@ import lsp.javadoc.{JavaDoc, javaDocAt}
 import lsp.analysis.{Analysis, analyzeText, problemOf}
 import check.inspections.{inspectionNamed, lastLineOf}
 import lsp.nodes.{Node, SourceIndex}
-import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains}
+import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains, isDeprecated}
 import lsp.uris.{fileOf, uriOf}
 import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, isUpper}
-import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
-import lsp.intentions.{Intention, intentionsAt, createFromUsage}
+import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, FnSpan, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
+import lsp.intentions.{Intention, intentionsAt, createFromUsage, before}
 import lsp.rewrites.{moreIntentions}
 import lsp.fixes.{moreFixes}
 import lsp.completions.{keywordPlace, placeKeywords, placeTemplates}
 import lsp.refactorings.{refactoringsAt, projectRefactoringsAt}
-import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, callSuffixOf}
+import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, callSuffixOf, fnSignature}
 
 // ---- Messages ----
 
@@ -304,6 +304,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     let lastGood = mutableMapOf<String, Analysis>()
     let published = mutableMapOf<String, List<String>>()
     var root: String? = null
+    // The workspace's folders (more than one in a multi-root workspace); [root] is the first
+    let roots = mutableListOf<String>()
     var shutdownRequested = false
     // Set when the editor sends exit: 0 after a shutdown request, 1 otherwise
     var exitCode: Int? = null
@@ -325,6 +327,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     var parameterHints = true
     // True if the editor can tell of files changed on disk (it says so when starting)
     var watchFiles = false
+    // The editor shows declarations nested: types hold their members
+    var hierarchicalSymbols = false
     // Whether the editor asks for a code action's edit when it's chosen (codeAction/resolve)
     var resolveEdits = false
     // Whether the editor shows progress the server reports
@@ -506,6 +510,22 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
                 return null
             }
+            // Folders added to or removed from a multi-root workspace
+            "workspace/didChangeWorkspaceFolders" -> {
+                for folder in params.get("event")?.get("removed")?.items() ?? [] {
+                    let f = fileOf(folder.get("uri")?.text() ?? "")
+                    if f != null {
+                        roots.remove(f)
+                    }
+                }
+                for folder in params.get("event")?.get("added")?.items() ?? [] {
+                    let f = fileOf(folder.get("uri")?.text() ?? "")
+                    if f != null && !roots.contains(f) {
+                        roots.add(f)
+                    }
+                }
+                return null
+            }
             "workspace/didChangeWatchedFiles" -> {
                 let uris = mutableListOf<String>()
                 var buildChanged = false
@@ -682,8 +702,22 @@ class LanguageServer(let output: (Json) -> Unit) {
         if rootUri != null {
             root = fileOf(rootUri)
         }
+        for folder in params.get("workspaceFolders")?.items() ?? [] {
+            let f = fileOf(folder.get("uri")?.text() ?? "")
+            if f != null && !roots.contains(f) {
+                roots.add(f)
+            }
+        }
+        let first = root
+        if roots.isEmpty() && first != null {
+            roots.add(first)
+        }
+        if root == null && roots.isNotEmpty() {
+            root = roots[0]
+        }
         watchFiles = params.get("capabilities")?.get("workspace")?.get("didChangeWatchedFiles")?.get("dynamicRegistration")?.bool() == true
         workDoneProgress = params.get("capabilities")?.get("window")?.get("workDoneProgress")?.bool() == true
+        hierarchicalSymbols = params.get("capabilities")?.get("textDocument")?.get("documentSymbol")?.get("hierarchicalDocumentSymbolSupport")?.bool() == true
         let resolvable = params.get("capabilities")?.get("textDocument")?.get("codeAction")?.get("resolveSupport")?.get("properties")?.items() ?? []
         resolveEdits = resolvable.any({ p -> p.text() == "edit" })
         let options = params.get("initializationOptions")
@@ -714,7 +748,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             "selectionRangeProvider": JsonBool(true),
             "workspaceSymbolProvider": JsonBool(true),
             // Renaming or moving .zyn files and folders: imports of them are changed too
-            "workspace": jobj(["fileOperations": jobj(["willRename": jobj(["filters": jarray([
+            "workspace": jobj(["workspaceFolders": jobj(["supported": JsonBool(true), "changeNotifications": JsonBool(true)]), "fileOperations": jobj(["willRename": jobj(["filters": jarray([
                 jobj(["pattern": jobj(["glob": jstr("**/*.zyn"), "matches": jstr("file")])]),
                 jobj(["pattern": jobj(["glob": jstr("**"), "matches": jstr("folder")])]),
             ])])])]),
@@ -1366,6 +1400,18 @@ class LanguageServer(let output: (Json) -> Unit) {
         if origin != null {
             value += "\n\n{origin}"
         }
+        // Marked @Deprecated: say so, with its message
+        let c = a.checker
+        if node != null {
+            let declared = match node {
+                StmtNode(st) -> st.pos()
+                _ -> c.definitions[node.pos()]
+            }
+            let message = if declared != null { c.deprecatedDecls[declared] } else { null }
+            if message != null {
+                value += if message.isEmpty() { "\n\n**Deprecated**" } else { "\n\n**Deprecated:** {message}" }
+            }
+        }
         if docs != null {
             value += "\n\n---\n\n{docs}"
         }
@@ -1833,7 +1879,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                         addCandidate("{d}/{name}")
                     }
                 }
-                dir = if root != null && relativeTo(d, root ?? "/") == null { null } else { parentOf(d) }
+                dir = if roots.isNotEmpty() && roots.all({ r -> relativeTo(d, r) == null }) { null } else { parentOf(d) }
             }
         }
         for u, _ in docs {
@@ -1919,6 +1965,13 @@ class LanguageServer(let output: (Json) -> Unit) {
     // The other places in this file where the name at the cursor is written
     fn highlights(params: Json): Json {
         let uri = uriOfParams(params)
+        let a0 = current(uri)
+        if a0 != null {
+            let flow = flowHighlights(a0, where(params))
+            if flow != null {
+                return flow
+            }
+        }
         let key = symbolAt(uri, where(params))
         if key == null {
             return JsonNull
@@ -1928,6 +1981,89 @@ class LanguageServer(let output: (Json) -> Unit) {
         return jarray(found.map({ o -> jobj([
             "range": range(o.line - 1, o.col - 1, o.line - 1, o.col - 1 + utf16Length(o.name)),
             "kind": jint(if o.isDeclaration { 3 } else { 2 }),
+        ]) }))
+    }
+
+    // On a function's `fn` or a `return`: the function's exit points (its `fn` and each `return` of it). On `for`,
+    // `while`, `break` or `continue`: the loop's keyword and each `break` and `continue` of it
+    fn flowHighlights(a: Analysis, p: Pos): Json? {
+        let tokens = a.tokens ?? []
+        var at = -1
+        for i in 0..<tokens.size {
+            let t = tokens[i]
+            if t.pos.line == p.line && t.pos.col <= p.col && p.col <= t.pos.col + utf16Length(t.text) && [FN, RETURN, FOR, WHILE, BREAK, CONTINUE].contains(t.type) {
+                at = i
+                break
+            }
+            if t.pos.line > p.line {
+                break
+            }
+        }
+        if at < 0 {
+            return null
+        }
+        let t = tokens[at]
+        let found = mutableListOf<Token>()
+        if t.type == FN || t.type == RETURN {
+            let spans = fnSpans(a.program ?? [], a.text)
+            // The innermost function around a place
+            let around = { place: Pos ->
+                var best: FnSpan? = null
+                for span in spans {
+                    let b = best
+                    if span.holds(place.line, place.col) && (b == null || before(b.start, span.start)) {
+                        best = span
+                    }
+                }
+                best
+            }
+            let target = if t.type == FN { spans.find({ span -> span.decl.pos == t.pos }) } else { around(t.pos) }
+            if target == null {
+                return null
+            }
+            found.add(tokens[maxOf(tokenIndexAt(tokens, target.decl.pos), 0)])
+            for other in tokens {
+                if other.type == RETURN && around(other.pos) == target {
+                    found.add(other)
+                }
+            }
+        } else {
+            // Each loop: its keyword, and the `}` that ends its body
+            let loops = mutableListOf<Int>()
+            let ends = mutableListOf<Pos>()
+            for i in 0..<tokens.size {
+                if tokens[i].type == FOR || tokens[i].type == WHILE {
+                    let close = closingBrace(tokens, tokens[i].pos.line, tokens[i].pos.col)
+                    if close != null {
+                        loops.add(i)
+                        ends.add(close)
+                    }
+                }
+            }
+            let around = { place: Pos ->
+                var best = -1
+                for j in 0..<loops.size {
+                    let start = tokens[loops[j]].pos
+                    if before(start, place) && before(place, ends[j]) && (best < 0 || before(tokens[loops[best]].pos, start)) {
+                        best = j
+                    }
+                }
+                best
+            }
+            let target = if t.type == FOR || t.type == WHILE { loops.indexOf(at) } else { around(t.pos) }
+            if target < 0 {
+                return null
+            }
+            found.add(tokens[loops[target]])
+            for other in tokens {
+                if (other.type == BREAK || other.type == CONTINUE) && around(other.pos) == target {
+                    found.add(other)
+                }
+            }
+        }
+        return jarray(found.map({ k -> jobj([
+            "range": range(k.pos.line - 1, k.pos.col - 1, k.pos.line - 1, k.pos.col - 1 + utf16Length(k.text)),
+            "kind": jint(1),
         ]) }))
     }
 
@@ -1952,7 +2088,143 @@ class LanguageServer(let output: (Json) -> Unit) {
         if found == null {
             return jarray([])
         }
+        if hierarchicalSymbols {
+            return jarray(documentSymbols(found, found.program ?? []))
+        }
         return jarray(programSymbols(uri, found.program ?? []))
+    }
+
+    // A file's declarations as LSP DocumentSymbols, nested: types hold their members, functions and tests their
+    // local functions and types
+    fn documentSymbols(a: Analysis, program: List<Stmt>): List<Json> {
+        let out = mutableListOf<Json>()
+        for s in program {
+            let symbol = documentSymbol(a, s, false)
+            if symbol != null {
+                out.add(symbol)
+            }
+        }
+        return out
+    }
+
+    fn documentSymbol(a: Analysis, s: Stmt, inClass: Bool): Json? {
+        let c = a.checker
+        return match s {
+            FnDecl(f) -> {
+                let signature = fnSignature(f)
+                let detail = signature.substring(minOf(signature.length, signature.indexOf("(")))
+                let receiver = f.receiver
+                let name = if receiver != null { showRef(receiver) + "." + f.name } else { f.name }
+                declSymbol(a, f.name, name, if inClass { 6 } else { 12 }, f.pos, f.id, detail, isDeprecated(f.annotations), localSymbols(a, f.body.statements))
+            }
+            LetStmt(d) -> {
+                let written = d.type
+                let t = if c != null { c.letTypes[d.id] } else { null }
+                let detail = if written != null { showRef(written) } else if t != null && !isError(t) { show(t) } else { "" }
+                declSymbol(a, d.name, d.name, if inClass { 7 } else if d.mutable { 13 } else { 14 }, d.pos, d.id, detail, isDeprecated(d.annotations), [])
+            }
+            DataDecl(d) -> {
+                let fields = mutableListOf<Json>()
+                for f in d.fields {
+                    let t = f.type
+                    fields.add(nameSymbol(f.name, 8, f.pos, if t != null { showRef(t) } else { "" }))
+                }
+                declSymbol(a, d.name, d.name, 23, d.pos, d.id, "data", false, fields)
+            }
+            EnumDecl(e) -> declSymbol(a, e.name, e.name, 10, e.pos, e.id, "enum", false, e.variants.map({ v -> nameSymbol(v.name, 22, v.pos, "") }))
+            ClassDecl(k) -> {
+                let children = mutableListOf<Json>()
+                for cp in k.params {
+                    if cp.property {
+                        let t = cp.param.type
+                        children.add(nameSymbol(cp.param.name, 7, cp.param.pos, if t != null { showRef(t) } else { "" }))
+                    }
+                }
+                for m in k.members {
+                    let symbol = documentSymbol(a, m, true)
+                    if symbol != null {
+                        children.add(symbol)
+                    }
+                }
+                let supers = k.supers.map({ sr -> showRef(sr.type) }).joinToString(", ")
+                declSymbol(a, k.name, k.name, if k.isInterface { 11 } else { 5 }, k.pos, k.id, if supers.isEmpty() { "" } else { ": {supers}" }, isDeprecated(k.annotations), children)
+            }
+            TestDecl(name, body, at, id) -> declSymbol(a, "test", "test \"{name}\"", 24, at, id, "", false, localSymbols(a, body.statements))
+            _ -> null
+        }
+    }
+
+    // The functions and types declared in a body
+    fn localSymbols(a: Analysis, statements: List<Stmt>): List<Json> {
+        let out = mutableListOf<Json>()
+        for s in statements {
+            let local = match s {
+                FnDecl(_) -> documentSymbol(a, s, false)
+                ClassDecl(_) -> documentSymbol(a, s, false)
+                DataDecl(_) -> documentSymbol(a, s, false)
+                EnumDecl(_) -> documentSymbol(a, s, false)
+                _ -> null
+            }
+            if local != null {
+                out.add(local)
+            }
+        }
+        return out
+    }
+
+    // A declaration from its keyword at [at] (and the modifiers before it) to where node [id] ends; its name, [word],
+    // is what's selected
+    fn declSymbol(a: Analysis, word: String, name: String, kind: Int, at: Pos, id: Int, detail: String, deprecated: Bool, children: List<Json>): Json {
+        let tokens = a.tokens ?? []
+        let k = tokenIndexAt(tokens, at)
+        var start = at
+        // The modifiers and annotations before it, on its line
+        if k >= 0 {
+            var i = k - 1
+            while i >= 0 && tokens[i].pos.line == at.line && tokens[i].type != NEWLINE && tokens[i].type != LBRACE && tokens[i].type != RBRACE {
+                start = tokens[i].pos
+                i -= 1
+            }
+        }
+        var nameAt = at
+        if k >= 0 {
+            var i = k
+            while i < tokens.size && tokens[i].pos.line == at.line {
+                if tokens[i].type == IDENTIFIER && tokens[i].text == word {
+                    nameAt = tokens[i].pos
+                    break
+                }
+                i += 1
+            }
+        }
+        let end = a.ends[id] ?? Pos(nameAt.line, nameAt.col + utf16Length(word), nameAt.file)
+        let symbol = mutableMapOf<String, Json>()
+        symbol["name"] = jstr(name)
+        if detail.isNotEmpty() {
+            symbol["detail"] = jstr(detail)
+        }
+        symbol["kind"] = jint(kind)
+        if deprecated {
+            symbol["tags"] = jarray([jint(1)])
+        }
+        symbol["range"] = range(start.line - 1, start.col - 1, end.line - 1, end.col - 1)
+        symbol["selectionRange"] = range(nameAt.line - 1, nameAt.col - 1, nameAt.line - 1, nameAt.col - 1 + utf16Length(word))
+        symbol["children"] = jarray(children)
+        return jobj(symbol)
+    }
+
+    // Something that's only a name: an enum variant, a data field, a constructor property
+    fn nameSymbol(name: String, kind: Int, at: Pos, detail: String): Json {
+        let r = range(at.line - 1, at.col - 1, at.line - 1, at.col - 1 + utf16Length(name))
+        let symbol = mutableMapOf<String, Json>()
+        symbol["name"] = jstr(name)
+        if detail.isNotEmpty() {
+            symbol["detail"] = jstr(detail)
+        }
+        symbol["kind"] = jint(kind)
+        symbol["range"] = r
+        symbol["selectionRange"] = r
+        return jobj(symbol)
     }
 
     // A file's declarations, as LSP SymbolInformation: top-level ones, and the members of its types
@@ -2028,6 +2300,12 @@ class LanguageServer(let output: (Json) -> Unit) {
         for u, _ in docs {
             if !uris.contains(u) {
                 uris.add(u)
+            }
+        }
+        // Each folder of the workspace that's a project, opened or not
+        for r in roots {
+            if fileExists("{r}/{BUILD_FILE}") {
+                projectOf("{r}/{BUILD_FILE}")
             }
         }
         for _, state in projects {
@@ -2268,6 +2546,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                     lens(declaration.line, title, "zyn.showReferences", [jstr(uri), jint(declaration.line - 1), jint(declaration.col - 1)])
                 }
             }
+            implementationLenses(uri, program, lens)
         }
         if !runCommands {
             return jarray(lenses)
@@ -2671,6 +2950,58 @@ class LanguageServer(let output: (Json) -> Unit) {
         }))
     }
 
+    // "N implementations" above the file's interfaces and open classes, and their methods that can be overridden.
+    // Clicking runs zyn.showImplementations (uri, line, character)
+    fn implementationLenses(uri: String, program: List<Stmt>, lens: (Int, String, String, List<Json>) -> Unit) {
+        let extendable = program.filter({ s -> match s {
+            ClassDecl(k) -> k.isInterface || k.isOpen
+            _ -> false
+        } })
+        if extendable.isEmpty() {
+            return
+        }
+        let classes = projectClasses(uri)
+        let lines = (textOf(uri) ?? "").lines()
+        let show = { at: Pos, name: String, count: Int ->
+            let line = if at.line - 1 < lines.size { lines[at.line - 1] } else { "" }
+            var col = wordAt(line, name, maxOf(at.col - 1, 0), false)
+            if col < 0 {
+                col = at.col - 1
+            }
+            let title = if count == 1 { "1 implementation" } else { "{count} implementations" }
+            lens(at.line, title, "zyn.showImplementations", [jstr(uri), jint(at.line - 1), jint(col)])
+        }
+        for s in extendable {
+            match s {
+                ClassDecl(k) -> {
+                    let subs = subclassesOf(classes, k.name, mutableListOf<String>())
+                    if subs.isEmpty() {
+                        continue
+                    }
+                    show(k.pos, k.name, subs.map({ f -> "{f.uri} {f.decl.pos.line}:{f.decl.pos.col}" }).distinct().size)
+                    for m in k.members {
+                        match m {
+                            FnDecl(d) -> if k.isInterface || d.isOpen || d.isAbstract {
+                                var count = 0
+                                for sub in subs {
+                                    count += sub.decl.members.count({ sm -> match sm {
+                                        FnDecl(o) -> o.name == d.name && o.isOverride
+                                        _ -> false
+                                    } })
+                                }
+                                if count > 0 {
+                                    show(d.pos, d.name, count)
+                                }
+                            }
+                            _ -> {}
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+
     // The classes and interfaces of [uri]'s project (or the files near it), with [uri] as the editor has it
     fn projectClasses(uri: String): List<FoundClass> {
         projectIndex(uri)
@@ -2724,6 +3055,14 @@ class LanguageServer(let output: (Json) -> Unit) {
         let uri = uriOfParams(params)
         let key = symbolAt(uri, where(params))
         if key == null {
+            // A Java class's name
+            let a = current(uri)
+            if a != null && a.checker != null {
+                let target = javaTargetAt(a, nodeAt(a, where(params)), where(params))
+                if target != null && target.kind == "class" {
+                    return jarray([javaTypeItem(a, uri, target.className)])
+                }
+            }
             return JsonNull
         }
         let k = key
@@ -2731,9 +3070,33 @@ class LanguageServer(let output: (Json) -> Unit) {
         return if found == null { JsonNull } else { jarray([typeItem(found)]) }
     }
 
-    // The classes and interfaces the item's class extends or implements (the ones declared in Zyn files)
+    // The classes and interfaces the item's class extends or implements: Zyn ones, and Java ones (from their sources
+    // when there are any)
     fn supertypes(params: Json): Json {
-        let k = keyOf(params.get("item"))
+        let item = params.get("item")
+        let k = keyOf(item)
+        let javaName = item?.get("data")?.get("java")?.text()
+        let a = current(k.uri) ?? analyses[k.uri]
+        if javaName != null {
+            // A Java class: its own superclass and interfaces
+            if a == null {
+                return jarray([])
+            }
+            let c = a.loader.java.find(javaName)
+            if c == null {
+                return jarray([])
+            }
+            let result = mutableListOf<Json>()
+            for sup in c.supers {
+                match sup {
+                    JClass(n, _, _) -> if n != "java.lang.Object" {
+                        result.add(javaTypeItem(a, k.uri, n))
+                    }
+                    _ -> {}
+                }
+            }
+            return jarray(result)
+        }
         let classes = projectClasses(k.uri)
         let found = classes.find({ f -> f.uri == k.uri && f.decl.pos.line == k.line && f.decl.pos.col == k.col })
         if found == null {
@@ -2742,19 +3105,42 @@ class LanguageServer(let output: (Json) -> Unit) {
         let result = mutableListOf<Json>()
         for s in found.decl.supers {
             match s.type {
-                NamedType(n, _, _, _) -> {
+                NamedType(n, _, _, at) -> {
                     // A class of that name, from the same file first
                     let matching = classes.filter({ f -> f.decl.name == n })
                     let same = matching.find({ f -> f.uri == k.uri })
                     let parent = if same != null { same } else { matching.firstOrNull() }
                     if parent != null {
                         result.add(typeItem(parent))
+                    } else if a != null && found.uri == a.uri {
+                        // A Java class or interface
+                        let checker = a.checker
+                        let used = if checker != null { checker.javaClassUses[at] } else { null }
+                        if used != null {
+                            result.add(javaTypeItem(a, k.uri, used))
+                        }
                     }
                 }
                 _ -> {}
             }
         }
         return jarray(result)
+    }
+
+    // A Java class or interface, for the type hierarchy: at its source if there is one
+    fn javaTypeItem(a: Analysis, from: String, name: String): Json {
+        let found = a.loader.java.source(name, "class", "", "", "{zynHome()}/java-sources")
+        let uri = if found != null { uriOf(found.file) } else { from }
+        let line = if found != null { found.line - 1 } else { 0 }
+        let col = if found != null { found.col - 1 } else { 0 }
+        let simple = classSimpleName(name)
+        let r = range(line, col, line, col + utf16Length(simple))
+        let isInterface = a.loader.java.find(name)?.isInterface ?? false
+        return jobj([
+            "name": jstr(simple), "detail": jstr(classPackage(name)), "kind": jint(if isInterface { 11 } else { 5 }), "uri": jstr(uri),
+            "range": r, "selectionRange": r,
+            "data": jobj(["uri": jstr(from), "line": jint(0), "col": jint(0), "name": jstr(simple), "java": jstr(name)]),
+        ])
     }
 
     // The classes and interfaces that extend or implement the item's class directly
@@ -3322,6 +3708,8 @@ class LanguageServer(let output: (Json) -> Unit) {
         let cut = charIndex(lineText, maxOf(p.col - 1, 0))
         let before = lineText.substring(0, cut)
         let items = mutableMapOf<String, Json>()
+        // Items for declarations marked @Deprecated: editors strike them out
+        let deprecatedLabels = mutableMapOf<String, Bool>()
         let item = { label: String, kind: Int, detail: String? ->
             if label.isNotEmpty() && !label.startsWith("$") && !label.startsWith("__") && !label.contains(COMPLETION_MARKER) && !items.containsKey(label) {
                 items[label] = jobj(["label": jstr(label), "kind": jint(kind), "detail": jstrOrNull(detail)])
@@ -3485,6 +3873,10 @@ class LanguageServer(let output: (Json) -> Unit) {
             let memType = mem.type
             let sig = mem.sigs.firstOrNull()
             let checker = c
+            let memberDecl = sig?.decl
+            if memberDecl != null && checker != null && checker.deprecatedDecls.containsKey(memberDecl.pos) {
+                deprecatedLabels[mem.name] = true
+            }
             note(mem.name, memType ?? sig?.ret, if memType == null && sig != null { callSuffix(mem.sigs) } else { null },
                 if owner != null { memberData(uri, owner, mem) ?? (if checker != null { javaMemberData(checker, uri, owner, mem) } else { null }) } else { null })
         }
@@ -3515,6 +3907,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let extra = itemData[key]
                 if extra != null {
                     v = withField(v, "data", extra)
+                }
+                if deprecatedLabels.containsKey(key) {
+                    v = withField(v, "tags", jarray([jint(1)]))
                 }
                 let call = callables[key]
                 if call != null && !callFollows && !wantsFunction && v.get("insertText") == null && v.get("textEdit") == null {
@@ -3684,6 +4079,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
                 let declaredAt = c.declPos(sym)
                 let declared = declData(uri, declaredAt)
+                if declaredAt != null && c.deprecatedDecls.containsKey(declaredAt) {
+                    deprecatedLabels[name] = true
+                }
                 let here = declaredAt != null && (declaredAt.file.isEmpty() || declaredAt.file == m.file)
                 let inFn = enclosing != null && declaredAt != null && enclosing.holds(declaredAt.line, declaredAt.col)
                 rank(name, match sym {
@@ -4918,7 +5316,7 @@ let CANCELLABLE = ["textDocument/references", "textDocument/rename", "textDocume
     "callHierarchy/incomingCalls", "textDocument/implementation", "typeHierarchy/subtypes", "workspace/willRenameFiles",
     "textDocument/codeLens"]
 
-let KNOWN_METHODS = ["initialize", "initialized", "$/cancelRequest", "workspace/didChangeWatchedFiles", "shutdown", "exit", "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
+let KNOWN_METHODS = ["initialize", "initialized", "$/cancelRequest", "workspace/didChangeWatchedFiles", "workspace/didChangeWorkspaceFolders", "shutdown", "exit", "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
     "textDocument/didSave", "workspace/didChangeConfiguration", "textDocument/hover", "textDocument/definition",
     "textDocument/documentSymbol", "textDocument/documentHighlight", "textDocument/references", "workspace/executeCommand",
     "textDocument/signatureHelp", "textDocument/inlayHint", "textDocument/codeLens", "textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta", "textDocument/semanticTokens/range",
@@ -5004,4 +5402,23 @@ fn stdSourceFile(file: String): String? {
         }
     }
     return path
+}
+
+// The index of the token at [at] in [tokens], or -1
+fn tokenIndexAt(tokens: List<Token>, at: Pos): Int {
+    var lo = 0
+    var hi = tokens.size - 1
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let p = tokens[mid].pos
+        if p.line == at.line && p.col == at.col {
+            return mid
+        }
+        if p.line < at.line || (p.line == at.line && p.col < at.col) {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return -1
 }

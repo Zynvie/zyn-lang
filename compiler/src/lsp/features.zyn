@@ -6,6 +6,8 @@ import syntax.token.{Pos, Token, TokenType}
 import syntax.lexer.{Lexer}
 import syntax.ast.{Stmt, Expr, FnNode, pos, exprStart}
 import check.types.{Type, show}
+import check.checker.{Checker}
+import check.inspections.{NodeVisitor}
 import json.{Json, get, int}
 import format.{format}
 import report.{catchingErrors}
@@ -16,7 +18,8 @@ import lsp.protocol.{jstr, jint, jarray, jobj, range, utf16Length, isUpper, star
 // Semantic token types and modifiers the server uses (LSP's standard names, so themes color them)
 let TOKEN_TYPES = ["namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property",
     "enumMember", "function", "method"]
-let TOKEN_MODIFIERS = ["declaration", "readonly", "defaultLibrary"]
+// "mutable" (a var) is Zyn's own: editors can underline it, as IntelliJ does for Kotlin's var
+let TOKEN_MODIFIERS = ["declaration", "readonly", "defaultLibrary", "deprecated", "mutable"]
 
 // ---- Semantic highlighting ----
 
@@ -55,6 +58,11 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
             }
             if kind.readonly {
                 mods.add("readonly")
+            } else if kind.type == "variable" || kind.type == "property" {
+                mods.add("mutable")
+            }
+            if kind.deprecated {
+                mods.add("deprecated")
             }
             put(o.line, o.col, utf16Length(o.name), kind.type, mods)
         }
@@ -357,6 +365,9 @@ fn foldingRangesOf(text: String, a: Analysis?): Json {
         } else if isClosing(t) && opened.isNotEmpty() {
             let o = opened.removeAt(opened.size - 1)
             fold(o.pos.line - 1, t.pos.line - 2, null)
+        } else if t.type == STRING && t.text.contains("\n") {
+            // A string over several lines: up to its last line
+            fold(t.pos.line - 1, t.pos.line - 1 + t.text.split("\n").size - 1, null)
         }
     }
     // Comments: runs of // lines, and /* */ over several lines
@@ -583,6 +594,9 @@ fn inlayHintsOf(a: Analysis, params: Json, typeHints: Bool, parameterHints: Bool
             _ -> {}
         }
     }
+    if typeHints {
+        unwrittenTypeHints(a, c, tokens, hint)
+    }
     if parameterHints {
         for _, call in a.nodes().callees {
             let sig = c.callSigs[call.id]
@@ -612,6 +626,112 @@ fn inlayHintsOf(a: Analysis, params: Json, typeHints: Bool, parameterHints: Bool
         "paddingLeft": JsonBool(false), "paddingRight": JsonBool(h.kind == 2),
     ]) }))
 }
+
+// Types the code doesn't write: `it: T ->` in a lambda that uses `it`, the return type of a function with an
+// expression body, and the type at the end of each line of a call chain that goes on on the next line
+fn unwrittenTypeHints(a: Analysis, c: Checker, tokens: List<Token>, hint: (Int, Int, String, Int) -> Unit) {
+    let lines = a.text.lines()
+    // For each line a chain goes on from: the outermost expression ending there
+    let chainEnds = mutableMapOf<Int, Expr>()
+    NodeVisitor({ e ->
+        match e {
+            Lambda(params, _, at, id) -> if params == null {
+                match c.exprTypes[id] {
+                    FnType(ps, _) -> if ps.size == 1 && !isError(ps[0]) && usesIt(tokens, at, a.ends[id]) {
+                        hint(at.line, at.col + 1, " it: {show(ps[0])} ->", 1)
+                    }
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+        let end = a.ends[e.id()]
+        if end != null && chainGoesOn(lines, end) {
+            let earlier = chainEnds[end.line]
+            if earlier == null || isBefore(exprStart(e), exprStart(earlier)) {
+                chainEnds[end.line] = e
+            }
+        }
+    }, { _ -> }, { st ->
+        match st {
+            FnDecl(f) -> if f.returnType == null && f.expressionBody && f.name != "main" {
+                let ret = c.fnSigs[f.id]?.ret
+                let close = paramsEnd(tokens, f.pos)
+                if ret != null && close != null && !isError(ret) && show(ret) != "Unit" {
+                    hint(close.line, close.col, ": {show(ret)}", 1)
+                }
+            }
+            _ -> {}
+        }
+    }).stmts(a.program ?? [])
+    for line, e in chainEnds {
+        let isLink = match e {
+            Call(_) -> true
+            Get(_, _, _, _, _) -> true
+            _ -> false
+        }
+        let t = c.exprTypes[e.id()]
+        let end = a.ends[e.id()]
+        if isLink && t != null && end != null && !isError(t) {
+            hint(line, end.col, " {show(t)}", 1)
+        }
+    }
+}
+
+// True if the lambda from [start] to [end] uses `it`
+fn usesIt(tokens: List<Token>, start: Pos, end: Pos?): Bool {
+    if end == null {
+        return false
+    }
+    return tokens.any({ t -> t.type == IDENTIFIER && t.text == "it" && isBefore(start, t.pos) && isBefore(t.pos, end) })
+}
+
+// True if nothing but a comment follows [end] on its line, and the next line with code starts with `.` or `?.`
+fn chainGoesOn(lines: List<String>, end: Pos): Bool {
+    if end.line < 1 || end.line > lines.size {
+        return false
+    }
+    let line = lines[end.line - 1]
+    let rest = if end.col - 1 <= line.length { line.substring(end.col - 1).trim() } else { "" }
+    if rest.isNotEmpty() && !rest.startsWith("//") {
+        return false
+    }
+    var n = end.line
+    while n < lines.size {
+        let next = lines[n].trim()
+        if next.isNotEmpty() && !next.startsWith("//") {
+            return next.startsWith(".") || next.startsWith("?.")
+        }
+        n += 1
+    }
+    return false
+}
+
+// Just after the `)` that ends the parameters of the function whose `fn` is at [at]
+fn paramsEnd(tokens: List<Token>, at: Pos): Pos? {
+    var i = 0
+    while i < tokens.size && isBefore(tokens[i].pos, at) && tokens[i].pos != at {
+        i += 1
+    }
+    var depth = 0
+    while i < tokens.size {
+        let t = tokens[i]
+        if t.type == LPAREN {
+            depth += 1
+        } else if t.type == RPAREN {
+            depth -= 1
+            if depth == 0 {
+                return Pos(t.pos.line, t.pos.col + 1, t.pos.file)
+            }
+        } else if (t.type == EQ || t.type == LBRACE) && depth == 0 {
+            return null
+        }
+        i += 1
+    }
+    return null
+}
+
+fn isBefore(a: Pos, b: Pos): Bool = a.line < b.line || (a.line == b.line && a.col <= b.col)
 
 // ---- Where functions are ----
 

@@ -2,7 +2,8 @@
 // hover, navigation, rename, quick fixes and more. Highlighting comes from the grammar in syntaxes/ and, with a
 // theme that supports it, from the server (semantic highlighting).
 //
-// "N references" above declarations opens VS Code's references view (zyn.showReferences).
+// "N references" above declarations opens VS Code's references view (zyn.showReferences), and "N implementations"
+// the same view for implementations (zyn.showImplementations).
 //
 // It also runs programs and tests: the server shows "Run" and "Run test" above main and test blocks (because this
 // extension tells it it can run them), and the commands below run `zyn` in a terminal.
@@ -128,6 +129,13 @@ function activate(context) {
       const target = vscode.Uri.parse(uri);
       const position = new vscode.Position(line, character);
       const locations = await vscode.commands.executeCommand('vscode.executeReferenceProvider', target, position);
+      await vscode.commands.executeCommand('editor.action.showReferences', target, position, locations || []);
+    }),
+    // The "N implementations" lens: the same view, for the classes and methods that implement it
+    vscode.commands.registerCommand('zyn.showImplementations', async (uri, line, character) => {
+      const target = vscode.Uri.parse(uri);
+      const position = new vscode.Position(line, character);
+      const locations = await vscode.commands.executeCommand('vscode.executeImplementationProvider', target, position);
       await vscode.commands.executeCommand('editor.action.showReferences', target, position, locations || []);
     }),
   );

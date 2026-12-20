@@ -6,7 +6,7 @@
 
 import syntax.token.{Pos, Token, TokenType}
 import syntax.lexer.{Lexer}
-import syntax.ast.{Stmt, Param, Expr, Pattern, CallNode, DataNode, pos, id}
+import syntax.ast.{Stmt, Param, Expr, Pattern, CallNode, DataNode, Annotation, pos, id}
 import check.checker.{Checker}
 import check.builtins.{PRELUDE_FILE}
 import check.modules.{isStdFile}
@@ -23,7 +23,7 @@ fn Occurrence.contains(uri: String, line: Int, col: Int): Bool =
     this.uri == uri && this.line == line && col >= this.col && col <= this.col + name.length
 
 // What a declaration is, for highlighting and symbol lists: an LSP semantic token type, and whether it can't change
-data SymbolKind(type: String, readonly: Bool)
+data SymbolKind(type: String, readonly: Bool, deprecated: Bool = false)
 
 class SymbolIndex {
     let occurrences = mutableMapOf<SymbolKey, MutableList<Occurrence>>()
@@ -161,12 +161,13 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
                     }
                     for p in d.params {
                         if p.property {
-                            propertyParams[p.param.pos] = true
+                            // true for a `var` one, which can change
+                            propertyParams[p.param.pos] = p.mutable
                         }
                     }
                 }
                 DataDecl(d) -> for f in d.fields {
-                    propertyParams[f.pos] = true
+                    propertyParams[f.pos] = false
                 }
                 _ -> {}
             }
@@ -180,17 +181,17 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
                     FnDecl(f) -> {
                         found.add(f.pos)
                         names.add(f.name)
-                        kind = SymbolKind(if methods.containsKey(f.id) { "method" } else { "function" }, false)
+                        kind = SymbolKind(if methods.containsKey(f.id) { "method" } else { "function" }, false, isDeprecated(f.annotations))
                     }
                     LetStmt(l) -> {
                         found.add(l.pos)
                         names.add(l.name)
-                        kind = SymbolKind(if properties.containsKey(l.id) { "property" } else { "variable" }, !l.mutable)
+                        kind = SymbolKind(if properties.containsKey(l.id) { "property" } else { "variable" }, !l.mutable, isDeprecated(l.annotations))
                     }
                     ClassDecl(c) -> {
                         found.add(c.pos)
                         names.add(c.name)
-                        kind = SymbolKind(if c.isInterface { "interface" } else { "class" }, false)
+                        kind = SymbolKind(if c.isInterface { "interface" } else { "class" }, false, isDeprecated(c.annotations))
                     }
                     DataDecl(d) -> {
                         found.add(d.pos)
@@ -214,7 +215,7 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
                 ParamNode(p) -> {
                     found.add(p.pos)
                     names.add(p.name)
-                    kind = SymbolKind(if propertyParams.containsKey(p.pos) { "property" } else { "parameter" }, true)
+                    kind = SymbolKind(if propertyParams.containsKey(p.pos) { "property" } else { "parameter" }, !(propertyParams[p.pos] ?? false))
                 }
                 VariantNode(v) -> {
                     found.add(v.pos)
@@ -396,3 +397,6 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
         }
     }
 }
+
+// True if [annotations] mark a declaration deprecated: Zyn's @Deprecated or Java's
+fn isDeprecated(annotations: List<Annotation>): Bool = annotations.any({ a -> a.name == "Deprecated" })

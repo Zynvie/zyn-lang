@@ -56,17 +56,23 @@ class ZynLspClientDescriptor(project: Project) : ProjectWideLspClientDescriptor(
             get() = if (ZynSettings.getInstance().state.formatOnType) LspOnTypeFormattingSupport() else LspOnTypeFormattingDisabled
 
         override val codeLensCustomizer: LspCodeLensCustomizer = object : LspCodeLensSupport() {
-            // "N references" above a declaration: IntelliJ's usages popup, on the declaration's name
+            // "N references" above a declaration: IntelliJ's usages popup, on the declaration's name; "N implementations":
+            // its implementations popup
             override fun codeLensClicked(lspClient: LspClient, contextFile: VirtualFile, command: Command, mouseEvent: MouseEvent?) {
                 val args = command.arguments.orEmpty().map { (it as? JsonPrimitive) }
-                if (command.command != "zyn.showReferences" || args.size < 3) {
+                val actionId = when (command.command) {
+                    "zyn.showReferences" -> "ShowUsages"
+                    "zyn.showImplementations" -> "GotoImplementation"
+                    else -> null
+                }
+                if (actionId == null || args.size < 3) {
                     super.codeLensClicked(lspClient, contextFile, command, mouseEvent)
                     return
                 }
                 val target = lspClient.descriptor.findFileByUri(args[0]?.asString ?: return) ?: return
                 OpenFileDescriptor(project, target, args[1]?.asInt ?: 0, args[2]?.asInt ?: 0).navigate(true)
                 val editor = FileEditorManager.getInstance(project).selectedTextEditor ?: return
-                val action = ActionManager.getInstance().getAction("ShowUsages") ?: return
+                val action = ActionManager.getInstance().getAction(actionId) ?: return
                 ActionManager.getInstance().tryToExecute(action, mouseEvent, editor.contentComponent, ActionPlaces.EDITOR_INLAY, true)
             }
         }
