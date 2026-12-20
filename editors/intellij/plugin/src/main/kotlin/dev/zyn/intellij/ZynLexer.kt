@@ -146,6 +146,10 @@ class ZynLexer : LexerBase() {
                         i++
                         while (i < to && (buffer[i].isDigit() || buffer[i] == '_')) i++
                     }
+                    if ((at(i) == 'e' || at(i) == 'E') && (at(i + 1).isDigit() || ((at(i + 1) == '+' || at(i + 1) == '-') && at(i + 2).isDigit()))) {
+                        i += if (at(i + 1).isDigit()) 1 else 2
+                        while (i < to && (buffer[i].isDigit() || buffer[i] == '_')) i++
+                    }
                     emit(ZynTokens.NUMBER, start, i)
                 }
                 c.isLetter() || c == '_' -> {

@@ -480,7 +480,15 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     }
                 }
             }
-            ForStmt(names, iterable, body, pos, _) -> forLoop(names, iterable, body, pos)
+            ForStmt(names, iterable, body, pos, forId) -> {
+                // A loop over a type with `operator fn iterator()`: what the checker made of it
+                let replaced = loader.operatorStmts[forId]
+                if replaced != null {
+                    execute(replaced)
+                } else {
+                    forLoop(names, iterable, body, pos)
+                }
+            }
             BreakStmt(_, _) -> flow = FLOW_BREAK
             ContinueStmt(_, _) -> flow = FLOW_CONTINUE
             _ -> {}
@@ -968,12 +976,27 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             let here = e.values[name]
             let group = if here != null { groupOf(here.value) } else { null }
             if group != null {
+                // One on the receiver's own type wins over one on a supertype: Range.asSequence over Iterable's
+                var chosen: ExtFn? = null
                 for f in group.functions {
                     let r = f.decl.receiver
                     if r != null && matchesType(r, receiver, f.env) {
-                        let d = f.decl
-                        return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(receiver, f.env, null)))
+                        let exact = match r {
+                            NamedType(n, _, _, _) -> n == typeName(receiver)
+                            _ -> false
+                        }
+                        if exact || chosen == null {
+                            chosen = f
+                        }
+                        if exact {
+                            break
+                        }
                     }
+                }
+                let picked = chosen
+                if picked != null {
+                    let d = picked.decl
+                    return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(receiver, picked.env, null)))
                 }
             }
             current = e.parent

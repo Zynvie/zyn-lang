@@ -1,0 +1,20 @@
+class Box<T>(let value: T) {
+    fn map<R>(transform: (T) -> R): Box<R> = Box(transform(value))
+}
+
+// The method's R isn't this function's R
+fn unwrap<R>(box: Box<R?>): R = box.map({ v -> v ?? panic("empty") }).value
+
+fn main() {
+    // A lambda's return type comes from all its branches, not the first
+    println(listOf(1, 2, 3).map({ n -> if n == 2 { null } else { n } }))
+    println(Box(5).map({ n -> if n > 3 { null } else { "small" } }).value)
+    println(unwrap(Box<Int?>(7)))
+
+    // A vararg's type comes from all its values
+    let xs = listOf(1, null, 3)
+    println(xs)
+    println(xs.filterNotNull())
+    println(listOf("a", "b").mapNotNull({ s -> if s == "a" { null } else { s.uppercase() } }))
+    println(setOf(null, "x"))
+}

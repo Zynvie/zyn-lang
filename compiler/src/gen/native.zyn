@@ -1280,7 +1280,15 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 sb.appendLine("{indent}\}")
                 sb.appendLine("{indent}{loop.breakLabel}: ;")
             }
-            ForStmt(names, iterable, body, at, _) -> forLoop(names, iterable, body, at, sb, indent)
+            ForStmt(names, iterable, body, at, forId) -> {
+                // A loop over a type with `operator fn iterator()`: what the checker made of it
+                let replaced = nc.checker.loader.operatorStmts[forId]
+                if replaced != null {
+                    statement(replaced, sb, indent)
+                } else {
+                    forLoop(names, iterable, body, at, sb, indent)
+                }
+            }
             BreakStmt(_, _) -> sb.appendLine("{indent}goto {loops[loops.size - 1].breakLabel};")
             ContinueStmt(_, _) -> sb.appendLine("{indent}goto {loops[loops.size - 1].continueLabel};")
             FnDecl(_) -> {} // handled by statements()

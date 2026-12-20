@@ -254,6 +254,54 @@ println((1..4).sum())
 println((1..10).contains(11))
 ```
 
+## Sequences
+
+A list holds all its items at once, and `map` or `filter` on it makes a whole new list. A sequence works out its values
+one at a time, only when they're asked for, so it can be long, or even go on forever:
+
+```zyn
+let squares = generateSequence(1) { it + 1 }.map { it * it }
+println(squares.take(5).toList())
+println(squares.find { it > 50 })
+println(squares.takeWhile { it < 30 }.toList())
+```
+
+`map`, `filter`, `mapNotNull`, `take`, `takeWhile`, `drop` and `dropWhile` give a new sequence without doing any work
+yet. `toList`, `first`, `firstOrNull`, `find`, `forEach`, `count`, `any`, `all` and `joinToString` go through it.
+`asSequence()` turns a list, set or range into one, and `sequenceOf` makes one from values. A `for` loop goes over a
+sequence like over a list:
+
+```zyn
+for n in (1..1_000_000_000).asSequence().filter({ it % 7 == 0 }).take(3) {
+    println(n)
+}
+```
+
+This only checks the first 21 numbers: a list would have made a billion first.
+
+### Looping over your own types
+
+A `for` loop works on any type with an `operator fn iterator()` that gives an `Iterator`, made from two functions:
+one that says whether there's another value and one that gives it:
+
+```zyn
+class Countdown(let from: Int) {
+    operator fn iterator(): Iterator<Int> {
+        var n = from
+        return Iterator({ n > 0 }, {
+            n -= 1
+            n + 1
+        })
+    }
+}
+
+for n in Countdown(3) {
+    println(n)
+}
+```
+
+The iterator can also be a class of your own, with `operator fn hasNext(): Bool` and `operator fn next()` methods.
+
 ## Strings as collections
 
 A string's characters can be looped over, indexed and turned into a list:

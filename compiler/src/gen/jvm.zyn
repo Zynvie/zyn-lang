@@ -1610,7 +1610,15 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 indent = saved
                 emit("\}")
             }
-            ForStmt(names, iterable, body, at, _) -> forLoop(names, iterable, body, at)
+            ForStmt(names, iterable, body, at, forId) -> {
+                // A loop over a type with `operator fn iterator()`: what the checker made of it
+                let replaced = jc.checker.loader.operatorStmts[forId]
+                if replaced != null {
+                    statement(replaced)
+                } else {
+                    forLoop(names, iterable, body, at)
+                }
+            }
             BreakStmt(_, _) -> emit("if (true) break {loops[loops.size - 1].breakLabel};")
             ContinueStmt(_, _) -> emit("if (true) break {loops[loops.size - 1].continueLabel};")
             FnDecl(_) -> {} // done by statements()

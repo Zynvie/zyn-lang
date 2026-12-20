@@ -74,6 +74,64 @@ fn String.padStart(length: Int, padChar: Char = ' '): String =
 fn String.padEnd(length: Int, padChar: Char = ' '): String =
     if this.length >= length { this } else { this + padChar.toString().repeat(length - this.length) }
 
+// ---- Numbers ----
+
+// The number with [decimals] digits after the point, rounded half away from zero: `3.14159.format(2)` is "3.14".
+// With [thousands], it goes between each group of three digits before the point: `1234567.891.format(2, ",")` is
+// "1,234,567.89". Numbers too large to show that many decimals of come out as toString() does
+fn Float.format(decimals: Int = 2, thousands: String = ""): String {
+    if this != this {
+        return "NaN"
+    }
+    if this - this != 0.0 {
+        return if this > 0.0 { "Infinity" } else { "-Infinity" }
+    }
+    if decimals < 0 || decimals > 18 {
+        panic("format() takes 0 to 18 decimals, not {decimals}")
+    }
+    var scale = 1
+    for _ in 0..<decimals {
+        scale *= 10
+    }
+    let size = if this < 0.0 { -this * scale.toFloat() } else { this * scale.toFloat() }
+    if size >= 9000000000000000000.0 {
+        return toString()
+    }
+    let rounded = (size + 0.5).toInt()
+    let sign = if this < 0.0 && rounded != 0 { "-" } else { "" }
+    let whole = groupDigits((rounded / scale).toString(), thousands)
+    if decimals == 0 {
+        return sign + whole
+    }
+    return "{sign}{whole}.{(rounded % scale).toString().padStart(decimals, '0')}"
+}
+
+// The number with [thousands] between each group of three digits: `1234567.format()` is "1,234,567"
+fn Int.format(thousands: String = ","): String {
+    let digits = toString()
+    return if digits.startsWith("-") { "-" + groupDigits(digits.substring(1), thousands) } else { groupDigits(digits, thousands) }
+}
+
+private fn groupDigits(digits: String, separator: String): String {
+    if separator.isEmpty() || digits.length <= 3 {
+        return digits
+    }
+    let out = StringBuilder()
+    let first = digits.length % 3
+    if first > 0 {
+        out.append(digits.substring(0, first))
+    }
+    var i = first
+    while i < digits.length {
+        if i > 0 {
+            out.append(separator)
+        }
+        out.append(digits.substring(i, i + 3))
+        i += 3
+    }
+    return out.toString()
+}
+
 // ---- Pairs ----
 
 // Two values together. `a to b` makes one, and it prints as `(a, b)`
@@ -199,6 +257,21 @@ fn Iterable<T>.windowed<T>(size: Int, step: Int = 1, partial: Bool = false): Lis
     return result
 }
 
+// The results of [transform] that aren't null
+fn Iterable<T>.mapNotNull<T, R>(transform: (T) -> R?): List<R> {
+    let out = mutableListOf<R>()
+    for item in this {
+        let result = transform(item)
+        if result != null {
+            out.add(result)
+        }
+    }
+    return out
+}
+
+// The items that aren't null
+fn Iterable<T?>.filterNotNull<T>(): List<T> = mapNotNull({ item -> item })
+
 // The items that don't match [predicate]
 fn Iterable<T>.filterNot<T>(predicate: (T) -> Bool): List<T> = this.filter({ item -> !predicate(item) })
 
@@ -292,3 +365,285 @@ class StringBuilder {
         return if parts.isEmpty() { "" } else { parts[0] }
     }
 }
+
+// ---- Sequences ----
+
+// Gives values one at a time: `hasNext()` says whether there's another, and `next()` gives it. A for loop goes over
+// anything with an `operator fn iterator()` that gives one
+class Iterator<T>(private let more: () -> Bool, private let following: () -> T) {
+    // True if `next()` has another value to give
+    operator fn hasNext(): Bool = more()
+
+    // The next value. Stops the program if there isn't one
+    operator fn next(): T = following()
+}
+
+// Values worked out one at a time, only when they're needed, so a sequence can even go on forever. map, filter and
+// the others that give a sequence do no work yet: toList, first, forEach and the others that give an answer do it
+class Sequence<T>(private let start: () -> Iterator<T>) {
+    // A new iterator over the values, from the first one
+    operator fn iterator(): Iterator<T> = start()
+
+    // The sequence with [transform] applied to each value
+    fn map<R>(transform: (T) -> R): Sequence<R> {
+        let source = start
+        return Sequence({
+            let values = source()
+            Iterator({ values.hasNext() }, { transform(values.next()) })
+        })
+    }
+
+    // The sequence of just the values that [predicate] is true for
+    fn filter(predicate: (T) -> Bool): Sequence<T> {
+        let source = start
+        return Sequence({
+            let values = source()
+            let ahead = mutableListOf<T>()
+            let fill = {
+                while ahead.isEmpty() && values.hasNext() {
+                    let value = values.next()
+                    if predicate(value) {
+                        ahead.add(value)
+                    }
+                }
+            }
+            Iterator({
+                fill()
+                ahead.isNotEmpty()
+            }, {
+                fill()
+                if ahead.isEmpty() {
+                    panic("This sequence has no more values")
+                }
+                ahead.removeAt(0)
+            })
+        })
+    }
+
+    // The sequence of the values that [transform] doesn't turn into null
+    fn mapNotNull<R>(transform: (T) -> R?): Sequence<R> =
+        map(transform).filter({ value -> value != null }).map({ value -> value ?? panic("Can't happen: null was left out") })
+
+    // The first [count] values
+    fn take(count: Int): Sequence<T> {
+        let source = start
+        return Sequence({
+            let values = source()
+            var left = count
+            Iterator({ left > 0 && values.hasNext() }, {
+                if left <= 0 {
+                    panic("This sequence has no more values")
+                }
+                left -= 1
+                values.next()
+            })
+        })
+    }
+
+    // The values up to the first one that [predicate] is false for
+    fn takeWhile(predicate: (T) -> Bool): Sequence<T> {
+        let source = start
+        return Sequence({
+            let values = source()
+            let ahead = mutableListOf<T>()
+            var done = false
+            let fill = {
+                if !done && ahead.isEmpty() && values.hasNext() {
+                    let value = values.next()
+                    if predicate(value) {
+                        ahead.add(value)
+                    } else {
+                        done = true
+                    }
+                }
+            }
+            Iterator({
+                fill()
+                ahead.isNotEmpty()
+            }, {
+                fill()
+                if ahead.isEmpty() {
+                    panic("This sequence has no more values")
+                }
+                ahead.removeAt(0)
+            })
+        })
+    }
+
+    // The values after the first [count]
+    fn drop(count: Int): Sequence<T> {
+        let source = start
+        return Sequence({
+            let values = source()
+            var skipped = false
+            let skip = {
+                if !skipped {
+                    skipped = true
+                    var left = count
+                    while left > 0 && values.hasNext() {
+                        values.next()
+                        left -= 1
+                    }
+                }
+            }
+            Iterator({
+                skip()
+                values.hasNext()
+            }, {
+                skip()
+                values.next()
+            })
+        })
+    }
+
+    // The values from the first one that [predicate] is false for
+    fn dropWhile(predicate: (T) -> Bool): Sequence<T> {
+        let source = start
+        return Sequence({
+            let values = source()
+            let ahead = mutableListOf<T>()
+            var skipped = false
+            let skip = {
+                if !skipped {
+                    skipped = true
+                    while values.hasNext() {
+                        let value = values.next()
+                        if !predicate(value) {
+                            ahead.add(value)
+                            break
+                        }
+                    }
+                }
+            }
+            Iterator({
+                skip()
+                ahead.isNotEmpty() || values.hasNext()
+            }, {
+                skip()
+                if ahead.isNotEmpty() { ahead.removeAt(0) } else { values.next() }
+            })
+        })
+    }
+
+    // Every value, in a list. Never finishes for a sequence that goes on forever: take() some first
+    fn toList(): List<T> {
+        let out = mutableListOf<T>()
+        let values = start()
+        while values.hasNext() {
+            out.add(values.next())
+        }
+        return out
+    }
+
+    // Runs [action] on each value
+    fn forEach(action: (T) -> Unit) {
+        let values = start()
+        while values.hasNext() {
+            action(values.next())
+        }
+    }
+
+    // The first value. Stops the program if there are none
+    fn first(): T {
+        let values = start()
+        if !values.hasNext() {
+            panic("first() was called on an empty sequence")
+        }
+        return values.next()
+    }
+
+    // The first value that [predicate] is true for, or null if none is
+    fn find(predicate: (T) -> Bool): T? {
+        let values = start()
+        while values.hasNext() {
+            let value = values.next()
+            if predicate(value) {
+                return value
+            }
+        }
+        return null
+    }
+
+    // The first value, or null if there are none
+    fn firstOrNull(): T? {
+        let values = start()
+        return if values.hasNext() { values.next() } else { null }
+    }
+
+    // How many values there are
+    fn count(): Int {
+        var n = 0
+        let values = start()
+        while values.hasNext() {
+            values.next()
+            n += 1
+        }
+        return n
+    }
+
+    // True if [predicate] is true for any value. Stops at the first one
+    fn any(predicate: (T) -> Bool): Bool {
+        let values = start()
+        while values.hasNext() {
+            if predicate(values.next()) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // True if [predicate] is true for every value. Stops at the first one it's false for
+    fn all(predicate: (T) -> Bool): Bool = !any({ value -> !predicate(value) })
+
+    // The values as text, with [separator] between them
+    fn joinToString(separator: String = ", "): String = toList().joinToString(separator)
+}
+
+// The values of a list, a set or another collection, one at a time
+fn Iterable<T>.asSequence<T>(): Sequence<T> {
+    let items = toList()
+    return Sequence({
+        var i = 0
+        Iterator({ i < items.size }, {
+            i += 1
+            items[i - 1]
+        })
+    })
+}
+
+// The numbers of the range, one at a time, without making a list of them
+fn Range.asSequence(): Sequence<Int> {
+    let first = __rangeFirst(this)
+    let last = __rangeLast(this)
+    let step = __rangeStep(this)
+    return Sequence({
+        var current = first
+        var finished = if step > 0 { first > last } else { first < last }
+        Iterator({ !finished }, {
+            if finished {
+                panic("This sequence has no more values")
+            }
+            let value = current
+            if value == last || (step > 0 && last - value < step) || (step < 0 && last - value > step) {
+                finished = true
+            } else {
+                current += step
+            }
+            value
+        })
+    })
+}
+
+// A sequence of the given values
+fn sequenceOf<T>(vararg values: T): Sequence<T> = values.asSequence()
+
+// [seed], then [next] of it, then [next] of that, and so on until [next] gives null (or forever if it never does):
+// `generateSequence(1, { n -> n * 2 })` is 1, 2, 4, 8, ...
+fn generateSequence<T>(seed: T, next: (T) -> T?): Sequence<T> = Sequence({
+    var current: T? = seed
+    Iterator({ current != null }, {
+        let value = current ?? panic("This sequence has no more values")
+        current = next(value)
+        value
+    })
+})

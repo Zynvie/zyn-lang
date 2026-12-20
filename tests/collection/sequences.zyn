@@ -1,0 +1,88 @@
+class Countdown(let from: Int) {
+    operator fn iterator(): Iterator<Int> {
+        var n = from
+        return Iterator({ n > 0 }, {
+            n -= 1
+            n + 1
+        })
+    }
+}
+
+// An iterator that's a class of its own
+class Letters(let text: String) {
+    operator fn iterator(): LetterIterator = LetterIterator(text)
+}
+
+class LetterIterator(let text: String) {
+    var at = 0
+    operator fn hasNext(): Bool = at < text.length
+    operator fn next(): Char {
+        at += 1
+        return text[at - 1]
+    }
+}
+
+fn main() {
+    for n in Countdown(3) {
+        println(n)
+    }
+    for c in Letters("hi") {
+        println(c)
+    }
+    var seen = 0
+    for _ in Countdown(4) {
+        seen += 1
+    }
+    println(seen)
+    for n in Countdown(10) {
+        if n == 8 {
+            continue
+        }
+        if n < 6 {
+            break
+        }
+        println("countdown {n}")
+    }
+
+    let squares = generateSequence(1, { n -> n + 1 }).map({ n -> n * n })
+    println(squares.take(5).toList())
+    println(squares.filter({ n -> n % 2 == 0 }).first())
+    println(squares.takeWhile({ n -> n < 50 }).toList())
+    println(squares.find({ n -> n > 50 }))
+    println(squares.any({ n -> n > 100 }))
+    println(squares.take(3).all({ n -> n < 10 }))
+    println(squares.drop(2).take(2).toList())
+    println(squares.dropWhile({ n -> n < 20 }).firstOrNull())
+    println(squares.take(4).joinToString(" + "))
+    println(generateSequence(1, { n -> if n < 5 { n + 1 } else { null } }).count())
+
+    println((1..10).asSequence().drop(7).toList())
+    println((1..10).step(3).reversed().asSequence().toList())
+    println((0..<0).asSequence().firstOrNull())
+    println(sequenceOf("a", "b", "c").dropWhile({ s -> s != "b" }).joinToString("-"))
+    println(listOf(1, 2, 3).asSequence().mapNotNull({ n -> if n == 2 { null } else { n * 10 } }).toList())
+    println(setOf("x", "y").asSequence().map({ s -> s.uppercase() }).toList())
+
+    // Nothing is worked out until it's needed
+    var calls = 0
+    let lazy = sequenceOf(1, 2, 3, 4).map({ n ->
+        calls += 1
+        n * 2
+    })
+    println(calls)
+    println(lazy.first())
+    println(calls)
+
+    // A huge range isn't made into a list
+    var total = 0
+    for n in (1..1_000_000_000).asSequence().filter({ n -> n % 7 == 0 }).take(3) {
+        total += n
+    }
+    println(total)
+
+    // A sequence can be gone through again
+    let twice = sequenceOf(1, 2)
+    println(twice.toList() + twice.toList())
+
+    sequenceOf("done").forEach({ s -> println(s) })
+}

@@ -2518,7 +2518,7 @@ class Checker(let loader: ModuleLoader) {
                 requireBool(cond, "The condition of 'while'", condition.pos())
                 checkBlock(body, null, false, narrowedScope(factsOf(condition).whenTrue))
             }
-            ForStmt(names, iterable, body, at, _) -> checkFor(names, iterable, body, at)
+            ForStmt(names, iterable, body, at, forId) -> checkFor(names, iterable, body, at, forId)
             // Declarations are handled by hoist, init blocks with their class
             _ -> {}
         }
@@ -2803,9 +2803,28 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
-    fn checkFor(names: List<String>, iterable: Expr, body: Block, at: Pos) {
+    fn checkFor(names: List<String>, iterable: Expr, body: Block, at: Pos, forId: Int) {
         let t = norm(checkExpr(iterable))
         let two = names.size == 2
+        if t is SimpleType && !builtinLoop(t) {
+            let found = hasOperator(t, "iterator", "for", iterable.pos())
+            if found == true && !two {
+                iteratorLoop(names, iterable, body, at, forId)
+                return
+            }
+            if found == true {
+                error("Only lists, strings, arrays and maps can be looped over with two names: use one, like: for item in ...", at)
+            } else if found == null {
+                error("Cannot loop over {aType(t)}: it isn't a collection and has no 'operator fn iterator()'", iterable.pos())
+            }
+            forTypes[at] = names.map({ n -> ErrorType })
+            let loopScope = Scope(scope)
+            for n in names {
+                loopScope.symbols[n] = VarSym(VarInfo(ErrorType, false, false, null, UnusedLoop, n, at))
+            }
+            checkBlock(body, null, false, loopScope)
+            return
+        }
         let errorTypes = names.map({ n -> ErrorType })
         let types = match t {
             ErrorType -> errorTypes
@@ -2846,6 +2865,44 @@ class Checker(let loader: ModuleLoader) {
         }
         checkBlock(body, null, false, loopScope)
         warnUnused(loopScope)
+    }
+
+    // Whether a for loop goes over [t] without an `operator fn iterator()`
+    fn builtinLoop(t: Type): Bool {
+        let name = simpleName(t)
+        return name == "Map" || name == "MutableMap" || name == "List" || name == "MutableList" || name == "Set" ||
+            name == "MutableSet" || name == "Iterable" || name == "Range" || name == "String" || isArrayName(name)
+    }
+
+    // `for x in things` where things has `operator fn iterator()`. It becomes:
+    //
+    //     if true {
+    //         let hidden = things.iterator()
+    //         while hidden.hasNext() {
+    //             let x = hidden.next()
+    //             ...
+    //         }
+    //     }
+    //
+    // which the code generators use in place of the loop
+    fn iteratorLoop(names: List<String>, iterable: Expr, body: Block, at: Pos, forId: Int) {
+        let p = iterable.pos()
+        let hidden = "__iterator{forId}"
+        let makeIterator = Call(CallNode(Get(iterable, "iterator", p, false, nextId()), [], p, [], [], [], nextId()))
+        let hasNext = Call(CallNode(Get(Variable(hidden, p, nextId()), "hasNext", p, false, nextId()), [], p, [], [], [], nextId()))
+        let next = Call(CallNode(Get(Variable(hidden, p, nextId()), "next", p, false, nextId()), [], p, [], [], [], nextId()))
+        let first = if names[0] == "_" { ExprStmt(next, p, nextId()) } else { LetStmt(LetDecl(names[0], false, null, next, at, listOf(), nextId())) }
+        let loop = WhileStmt(hasNext, Block([first] + body.statements, body.pos), at, nextId())
+        let start = LetStmt(LetDecl(hidden, false, null, makeIterator, p, listOf(), nextId()))
+        let wrapper = ExprStmt(IfExpr(BoolLit(true, at, nextId()), Block([start, loop], at), null, at, nextId()), at, nextId())
+        loader.operatorStmts[forId] = wrapper
+        for sym in [makeIterator, hasNext, next] {
+            operatorPositions[sym.pos()] = true
+        }
+        preChecked[iterable.id()] = true
+        checkStatements([wrapper], null, false)
+        preChecked.remove(iterable.id())
+        forTypes[at] = [exprTypes[next.id()] ?? ErrorType]
     }
 
     // ---- Functions ----
@@ -3363,8 +3420,29 @@ class Checker(let loader: ModuleLoader) {
 
     fn methodSig(m: MethodInfo, map: Map<String, Type>): Sig {
         let sig = sigOf(m.sym)
-        return Sig(sig.name, sig.typeParams, null, sig.params.map({ p -> SigParam(p.name, substitute(p.type, map), p.hasDefault, p.vararg) }),
-            substitute(sig.ret, map), KindMethod)
+        // The method's own type parameters are renamed when the class's are given types that name them: inside
+        // fn f<R>(s: Sequence<R>), calling s.map<R>(...) mustn't mix up map's R with f's
+        var typeParams = sig.typeParams
+        var full = map
+        if sig.typeParams.any({ tp -> map.values.any({ v -> mentionsParam(v, tp.name) }) }) {
+            let renamed = map.toMutableMap()
+            for tp in sig.typeParams {
+                renamed[tp.name] = ParamType("{tp.name}'")
+            }
+            typeParams = sig.typeParams.map({ tp -> TypeParam("{tp.name}'", tp.bound, tp.pos) })
+            full = renamed
+        }
+        return Sig(sig.name, typeParams, null, sig.params.map({ p -> SigParam(p.name, substitute(p.type, full), p.hasDefault, p.vararg) }),
+            substitute(sig.ret, full), KindMethod)
+    }
+
+    // Whether [t] has the type parameter [name] in it
+    fn mentionsParam(t: Type, name: String): Bool = match norm(t) {
+        ParamType(n) -> n == name
+        SimpleType(_, args) -> args.any({ a -> mentionsParam(a, name) })
+        FnType(params, ret) -> params.any({ p -> mentionsParam(p, name) }) || mentionsParam(ret, name)
+        NullableType(inner) -> mentionsParam(inner, name)
+        _ -> false
     }
 
     fn propertyType(info: ClassInfo, p: PropInfo): Type {
@@ -5418,7 +5496,12 @@ class Checker(let loader: ModuleLoader) {
                 checkArgsLoosely(call)
                 result = ErrorType
             } else {
-                result = callOverloads(candidates, name, o, call)
+                // Ones on the receiver's own type win over ones on a supertype: Range.asSequence over Iterable's
+                let fitting = candidates.filter({ sig -> receiverFits(o, sig.receiver ?? tUnit, sig) })
+                let exact = fitting.filter({ sig ->
+                    simpleName(sig.receiver ?? tUnit) == simpleName(o) && sig.params.size >= call.args.size + call.named.size
+                })
+                result = callOverloads(if exact.isNotEmpty() && exact.size < fitting.size { exact } else { candidates }, name, o, call)
             }
         }
         return if safe { nullable(result) } else { result }
@@ -5661,6 +5744,24 @@ class Checker(let loader: ModuleLoader) {
             return substitute(sig.ret, map)
         }
 
+        // A vararg T given several values, like listOf(1, null, 3): T is what they have in common (Int?), not the
+        // first one's type
+        let joined = mutableListOf<Expr>()
+        let last = sig.params.size - 1
+        if last >= 0 && sig.params[last].vararg && isVar(substitute(sig.params[last].type, map)) {
+            let rest = binding.args[last] ?? listOf<Expr>()
+            if rest.size > 1 && !rest.any({ a -> isLambda(a) }) {
+                let common = join(rest.map({ a -> checkExpr(a) }))
+                if common != null {
+                    assignable(common, substitute(sig.params[last].type, map))
+                }
+                for a in rest {
+                    preChecked[a.id()] = true
+                    joined.add(a)
+                }
+            }
+        }
+
         // Plain arguments first, so lambdas know their parameter types: fold(0) \{ acc, x -> ... \}
         let entries = mutableListOf<BoundArg>()
         for i, args in binding.args {
@@ -5695,6 +5796,9 @@ class Checker(let loader: ModuleLoader) {
                     error("Argument '{param.name}' of '{sig.name}' must be {show(expected)}, but got {showValue(t)}{arrayHint(t, expected)}", entry.arg.pos())
                 }
             }
+        }
+        for a in joined {
+            preChecked.remove(a.id())
         }
 
         // Bounds like <N: Number>
@@ -5804,7 +5908,10 @@ class Checker(let loader: ModuleLoader) {
         let retExpected = expRet
         let returnsValue = retExpected == null || norm(retExpected) != tUnit
         fnStack.add(FnContext("lambda", ErrorType, true, false))
-        let bodyType = checkBlock(body, if returnsValue { retExpected } else { null }, returnsValue, lambdaScope)
+        // A return type still to be worked out (R in map) is settled by the whole body, not by its first branch: so
+        // `{ n -> if n > 0 { null } else { n } }` returns Int?, not null
+        let settled = retExpected != null && !isVar(retExpected)
+        let bodyType = checkBlock(body, if returnsValue && settled { retExpected } else { null }, returnsValue, lambdaScope)
         fnStack.removeAt(fnStack.size - 1)
         if retExpected != null && returnsValue && !assignable(bodyType, retExpected) {
             error("This lambda must return {show(retExpected)}, but returns {showValue(bodyType)}", at)

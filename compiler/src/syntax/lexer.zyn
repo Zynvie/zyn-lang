@@ -358,9 +358,28 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
                 advance()
             }
         }
+        // An exponent: `1.5e3` is 1500.0, `2e-3` is 0.002
+        if peek() == 'e' || peek() == 'E' {
+            let sign = peekNext() == '+' || peekNext() == '-'
+            let digitAt = if sign { current + 2 } else { current + 1 }
+            if digitAt < chars.size && chars[digitAt].isDigit() {
+                isFloat = true
+                advance()
+                if sign {
+                    advance()
+                }
+                while peek().isDigit() || peek() == '_' {
+                    advance()
+                }
+            }
+        }
         let text = source.substring(start, current).replace("_", "")
         if isFloat {
-            add(FLOAT, FloatValue(text.toFloatOrNull() ?? 0.0))
+            let value = text.toFloatOrNull() ?? 0.0
+            if value - value != 0.0 {
+                syntaxError("Number {text} is too large for a Float", startPos)
+            }
+            add(FLOAT, FloatValue(value))
         } else {
             let value = text.toIntOrNull() ?? syntaxError("Number {text} is too large for an Int", startPos)
             add(INT, IntValue(value))

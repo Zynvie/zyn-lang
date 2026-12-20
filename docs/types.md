@@ -18,9 +18,9 @@ Zyn has two number types:
 | Type | What it holds | Examples |
 |---|---|---|
 | `Int` | A 64-bit whole number | `0`, `42`, `-7`, `1_000_000` |
-| `Float` | A 64-bit floating point number | `3.14`, `-0.5`, `2.0` |
+| `Float` | A 64-bit floating point number | `3.14`, `-0.5`, `2.0`, `1.5e3` |
 
-Underscores in numbers are only for reading: `1_000_000` is a million. Whole numbers can also be written in hexadecimal (`0xFF`), binary (`0b1010`) or octal (`0o17`).
+Underscores in numbers are only for reading: `1_000_000` is a million. Whole numbers can also be written in hexadecimal (`0xFF`), binary (`0b1010`) or octal (`0o17`). A Float can have an exponent: `1.5e3` is `1500.0` and `2e-3` is `0.002`.
 
 ### Arithmetic
 
@@ -111,6 +111,20 @@ println(f.toInt())       // drops the fraction
 println(round(3.6))
 println(floor(3.6))
 println("42".toIntOrNull())
+```
+
+### Formatting
+
+`format` shows a Float with a set number of decimals, rounded, and can put a separator between thousands. An Int's
+`format` puts commas between thousands, or any other separator:
+
+```zyn
+println(3.14159.format(2))
+println(2.5.format(0))
+println(1234567.891.format(2, ","))
+println((-0.001).format(2))
+println(1234567.format())
+println(1234567.format(" "))
 ```
 
 [Math functions](stdlib.md#functions) like `sqrt`, `pow`, `abs`, `minOf` and `maxOf` are built in, as is `PI`.
