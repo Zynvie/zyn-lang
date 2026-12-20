@@ -39,9 +39,10 @@ import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, i
 import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, FnSpan, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
 import lsp.intentions.{Intention, intentionsAt, createFromUsage, before}
 import lsp.rewrites.{moreIntentions}
+import lsp.introduce.{moreRefactorings}
 import lsp.fixes.{moreFixes}
 import lsp.completions.{keywordPlace, placeKeywords, placeTemplates}
-import lsp.refactorings.{refactoringsAt, projectRefactoringsAt}
+import lsp.refactorings.{refactoringsAt, projectRefactoringsAt, FileEdits}
 import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, callSuffixOf, fnSignature}
 
 // ---- Messages ----
@@ -302,6 +303,9 @@ class LanguageServer(let output: (Json) -> Unit) {
     let docs = mutableMapOf<String, String>()
     let analyses = mutableMapOf<String, Analysis>()
     let lastGood = mutableMapOf<String, Analysis>()
+    // Each file's declarations and their uses, as of its latest check without unknown names: when a declaration's
+    // name is edited, its uses can be renamed to match
+    let namedBefore = mutableMapOf<String, List<NamedPlace>>()
     let published = mutableMapOf<String, List<String>>()
     var root: String? = null
     // The workspace's folders (more than one in a multi-root workspace); [root] is the first
@@ -331,6 +335,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     var hierarchicalSymbols = false
     // Whether the editor asks for a code action's edit when it's chosen (codeAction/resolve)
     var resolveEdits = false
+    // Whether the editor can show edits to other files for a look before they're made (change annotations)
+    var previewEdits = false
     // Whether the editor shows progress the server reports
     var workDoneProgress = false
     // Jars for Java classes, from the "classpath" setting
@@ -720,6 +726,8 @@ class LanguageServer(let output: (Json) -> Unit) {
         hierarchicalSymbols = params.get("capabilities")?.get("textDocument")?.get("documentSymbol")?.get("hierarchicalDocumentSymbolSupport")?.bool() == true
         let resolvable = params.get("capabilities")?.get("textDocument")?.get("codeAction")?.get("resolveSupport")?.get("properties")?.items() ?? []
         resolveEdits = resolvable.any({ p -> p.text() == "edit" })
+        let workspaceEdit = params.get("capabilities")?.get("workspace")?.get("workspaceEdit")
+        previewEdits = workspaceEdit?.get("documentChanges")?.bool() == true && workspaceEdit?.get("changeAnnotationSupport") != null
         let options = params.get("initializationOptions")
         if options != null {
             configure(options)
@@ -978,6 +986,9 @@ class LanguageServer(let output: (Json) -> Unit) {
         pending.remove(a.uri)
         if a.checker != null && a.program != null {
             lastGood[a.uri] = a
+            if !a.diagnostics.any({ d -> d.message.contains("Unknown ") }) {
+                namedBefore[a.uri] = namedPlaces(a)
+            }
         }
         publishFor(a)
     }
@@ -4310,6 +4321,14 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             actions.addAll(creates)
         }
+        // A declaration's name was just edited: its uses can follow
+        if wanted("quickfix") {
+            let start = params.get("range")?.get("start")
+            let renamed = renameUsesOf(analysis, Pos((start?.get("line")?.int() ?? 0) + 1, (start?.get("character")?.int() ?? 0) + 1, analysis.file))
+            if renamed != null {
+                actions.add(action(renamed.title, renamed.kind, uri, renamed.edits, null, true))
+            }
+        }
         // `only: ["refactor.extract"]` asks for some of the refactorings
         if wanted("refactor") || (only != null && only.any({ o -> o.startsWith("refactor.") })) {
             // Rewrites where the cursor is: add a type, invert an if, override a method, ...
@@ -4317,7 +4336,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             let cursor = Pos((start?.get("line")?.int() ?? 0) + 1, (start?.get("character")?.int() ?? 0) + 1, analysis.file)
             let end = params.get("range")?.get("end")
             let to = Pos((end?.get("line")?.int() ?? 0) + 1, (end?.get("character")?.int() ?? 0) + 1, analysis.file)
-            for i in refactoringsAt(analysis, cursor, to) + intentionsAt(analysis, cursor) + moreIntentions(analysis, cursor) {
+            for i in refactoringsAt(analysis, cursor, to) + intentionsAt(analysis, cursor) + moreIntentions(analysis, cursor) + moreRefactorings(analysis, cursor, to) {
                 if wanted(i.kind) {
                     actions.add(action(i.title, i.kind, uri, i.edits, null, false))
                 }
@@ -4329,7 +4348,10 @@ class LanguageServer(let output: (Json) -> Unit) {
                     for f in r.files {
                         changes[f.uri] = jarray(f.edits.map({ e -> textEdit(e) }))
                     }
-                    if resolveEdits {
+                    let others = r.files.filter({ f -> f.uri != uri && f.edits.isNotEmpty() })
+                    if previewEdits && others.isNotEmpty() && !resolveEdits {
+                        actions.add(jobj(["title": jstr(r.title), "kind": jstr(r.kind), "edit": previewed(uri, r.files)]))
+                    } else if resolveEdits {
                         // Edits to many files are sent once it's chosen
                         actions.add(jobj(["title": jstr(r.title), "kind": jstr(r.kind), "data": jobj(["uri": jstr(uri),
                             "range": params.get("range") ?? JsonNull])]))
@@ -4369,6 +4391,104 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
         }
         return jarray(actions)
+    }
+
+    // The file's declarations that are used, each with where it's used
+    fn namedPlaces(a: Analysis): List<NamedPlace> {
+        let c = a.checker
+        let tokens = a.tokens
+        if c == null || tokens == null {
+            return []
+        }
+        let uses = mutableMapOf<String, MutableList<Pos>>()
+        let declared = mutableMapOf<String, Pos>()
+        for at, decl in c.definitions {
+            if decl.file != a.file || at.file != a.file || (at.line == decl.line && at.col == decl.col) {
+                continue
+            }
+            let key = "{decl.line}:{decl.col}"
+            declared[key] = decl
+            let list = uses[key] ?? mutableListOf<Pos>()
+            list.add(at)
+            uses[key] = list
+        }
+        let out = mutableListOf<NamedPlace>()
+        for key, decl in declared {
+            // A function or a class is found at its keyword: its name comes after
+            var i = tokenIndexAt(tokens, decl)
+            while i >= 0 && i < tokens.size && tokens[i].type != IDENTIFIER && tokens[i].pos.line == decl.line {
+                i += 1
+            }
+            if i >= 0 && i < tokens.size && tokens[i].type == IDENTIFIER && tokens[i].pos.line == decl.line {
+                out.add(NamedPlace(tokens[i].text, tokens[i].pos, uses[key] ?? []))
+            }
+        }
+        return out
+    }
+
+    // With the cursor on a declaration whose name was just edited, and its uses now unknown names: rename them too
+    fn renameUsesOf(a: Analysis, cursor: Pos): Intention? {
+        let tokens = a.tokens
+        let before = namedBefore[a.uri]
+        if tokens == null || before == null {
+            return null
+        }
+        let at = tokens.find({ t -> t.type == IDENTIFIER && t.pos.line == cursor.line && cursor.col >= t.pos.col && cursor.col <= t.pos.col + utf16Length(t.text) })
+        if at == null {
+            return null
+        }
+        // On the declaration, or on one of its uses (now an unknown name)
+        let declared = before.find({ p -> p.pos.line == at.pos.line && p.pos.col == at.pos.col })
+        let place = declared ?? before.find({ p -> p.name == at.text && p.uses.any({ u -> u.line == at.pos.line && u.col == at.pos.col }) })
+        var newName = at.text
+        if declared == null && place != null {
+            let i = tokenIndexAt(tokens, place.pos)
+            newName = if i >= 0 && tokens[i].type == IDENTIFIER { tokens[i].text } else { "" }
+        }
+        if place == null || newName.isEmpty() || place.name == newName || !a.diagnostics.any({ d -> d.message.contains("Unknown ") && d.message.contains("'{place.name}'") }) {
+            return null
+        }
+        let shift = utf16Length(newName) - utf16Length(place.name)
+        let edits = mutableListOf<TextChange>()
+        for use in place.uses {
+            let col = if use.line == place.pos.line && use.col > place.pos.col { use.col + shift } else { use.col }
+            let i = tokenIndexAt(tokens, Pos(use.line, col, use.file))
+            if i >= 0 && tokens[i].text == place.name {
+                edits.add(TextChange(use.line - 1, col - 1, use.line - 1, col - 1 + utf16Length(place.name), newName))
+            }
+        }
+        if edits.isEmpty() {
+            return null
+        }
+        return Intention("Rename {if edits.size == 1 { "the use" } else { "{edits.size} uses" }} of '{place.name}' to '{newName}'", "quickfix", edits)
+    }
+
+    // Edits to several files, with those outside [uri] marked to be looked at first: the editor shows them all
+    // before anything changes
+    fn previewed(uri: String, files: List<FileEdits>): Json {
+        let changes = mutableListOf<Json>()
+        var count = 0
+        for f in files {
+            if f.edits.isEmpty() {
+                continue
+            }
+            let id = if f.uri == uri { "here" } else { "elsewhere" }
+            if f.uri != uri {
+                count += 1
+            }
+            changes.add(jobj([
+                "textDocument": jobj(["uri": jstr(f.uri), "version": JsonNull]),
+                "edits": jarray(f.edits.map({ e -> jobj(["range": textEdit(e).get("range") ?? JsonNull, "newText": jstr(e.newText), "annotationId": jstr(id)]) })),
+            ]))
+        }
+        return jobj([
+            "documentChanges": jarray(changes),
+            "changeAnnotations": jobj([
+                "here": jobj(["label": jstr("This file"), "needsConfirmation": JsonBool(false)]),
+                "elsewhere": jobj(["label": jstr("Other files"), "needsConfirmation": JsonBool(true),
+                    "description": jstr("{count} other {if count == 1 { "file" } else { "files" }} of the project")]),
+            ]),
+        ])
     }
 
     // A code action sent without its edit, with the edit: worked out again where it was offered
@@ -5422,3 +5542,6 @@ fn tokenIndexAt(tokens: List<Token>, at: Pos): Int {
     }
     return -1
 }
+
+// A declaration's name and place, and where it's used
+data NamedPlace(name: String, pos: Pos, uses: List<Pos>)

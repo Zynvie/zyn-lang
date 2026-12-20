@@ -1,0 +1,974 @@
+// More refactorings: introduce a constant, a parameter or a property for a selected expression, extract an interface
+// from a class, pull a method up into the class or interface it comes from or push it down into the classes that
+// extend it, and inline a call to a function whose body has several statements. Like the others, each is only
+// offered where it keeps the program meaning the same.
+
+import syntax.token.{Pos, TokenType, keywords}
+import syntax.ast.{Stmt, Expr, FnNode, ClassNode, TypeRef, Visibility, pos, id, stmtId, stmtStart, tokenEnd}
+import check.checker.{Checker}
+import check.types.{Type, show, norm, nonNull, simpleName, isError, tUnit}
+import lsp.analysis.{Analysis}
+import lsp.imports.{TextChange}
+import lsp.intentions.{Intention, Source, change, before, utf16Count}
+import lsp.features.{startOf, paramsEnd}
+import lsp.refactorings.{Refactoring, same, within, suggestedName, lowerFirst, binding}
+
+fn moreRefactorings(a: Analysis, from: Pos, to: Pos): List<Intention> {
+    let c = a.checker
+    let program = a.program
+    if c == null || program == null || a.tokens == null {
+        return []
+    }
+    let m = More(Refactoring(Source(a), c, program), c, program)
+    let out = mutableListOf<Intention>()
+    let span = m.r.trimmed(from, to)
+    if span != null {
+        let e = m.r.exprAt(span)
+        if e != null && !(m.r.notValues[e.id()] ?? false) && m.r.typeOf(e) != null {
+            m.introduceConstant(e, out)
+            m.introduceParameter(e, out)
+            m.introduceProperty(e, out)
+        }
+    }
+    m.extractInterface(from, out)
+    m.pullUp(from, out)
+    m.pushDown(from, out)
+    m.inlineFunction(from, out)
+    return out
+}
+
+// A method and the class it's in
+data Member(f: FnNode, klass: ClassNode)
+
+class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
+    let src = r.src
+    // Where the file's top-level declarations are
+    let topLevel = mutableMapOf<Pos, Stmt>()
+
+    init {
+        for s in program {
+            topLevel[s.pos()] = s
+        }
+    }
+
+    fn endOf(e: Expr): Pos? = src.a.ends[e.id()]
+
+    // Every expression inside [e], [e] included
+    fn inside(e: Expr): List<Expr> {
+        let start = startOf(e)
+        let end = endOf(e) ?? start
+        return r.exprs.filter({ x -> within(startOf(x), start, end) || same(startOf(x), start) })
+    }
+
+    // True if every name [e] uses is declared where [allowed] says (or is built in), and it doesn't use `this`
+    fn usesOnly(e: Expr, allowed: (Pos) -> Bool, thisAllowed: Bool): Bool {
+        for x in inside(e) {
+            match x {
+                Variable(_, p, _) -> {
+                    let decl = c.definitions[p]
+                    if decl != null && !allowed(decl) {
+                        return false
+                    }
+                }
+                ThisExpr(_, _) -> if !thisAllowed {
+                    return false
+                }
+                _ -> {}
+            }
+            if !thisAllowed && c.implicitThis.containsKey(x.id()) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // Declared at the top level of a file: this one's, or another's (an import)
+    fn isTopLevel(decl: Pos): Bool = topLevel.containsKey(decl) || (decl.file.isNotEmpty() && decl.file != src.a.file)
+
+    // A value that's the same every time: literals, and operators on them and on the top-level `let` values
+    fn isConstant(e: Expr): Bool = match e {
+        IntLit(_, _, _) -> true
+        FloatLit(_, _, _) -> true
+        StringLit(_, _, _) -> true
+        BoolLit(_, _, _) -> true
+        CharLit(_, _, _) -> true
+        Binary(left, _, right, _, _) -> isConstant(left) && isConstant(right)
+        Unary(_, operand, _, _) -> isConstant(operand)
+        Variable(_, p, _) -> {
+            let decl = c.definitions[p]
+            if decl == null {
+                false
+            } else {
+                match topLevel[decl] {
+                    LetStmt(d) -> !d.mutable
+                    _ -> false
+                }
+            }
+        }
+        _ -> false
+    }
+
+    // The name the place of [e] suggests: the parameter it's passed to, or the variable it's the value of
+    fn contextName(e: Expr): String? {
+        for x in r.exprs {
+            match x {
+                Call(call) -> {
+                    let sig = c.callSigs[call.id]
+                    for i in 0..<call.args.size {
+                        if call.args[i].id() == e.id() && sig != null && i < sig.params.size {
+                            return sig.params[i].name
+                        }
+                    }
+                    for n in call.named {
+                        if n.value.id() == e.id() {
+                            return n.name
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+        for p in r.places {
+            for s in p.block.statements {
+                match s {
+                    LetStmt(d) -> if d.value.id() == e.id() {
+                        return d.name
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        return null
+    }
+
+    // The top-level statement [e] is in
+    fn topStatementOf(at: Pos): Stmt? {
+        for s in program {
+            let end = src.a.ends[stmtId(s)]
+            if end != null && before(stmtStart(s), at) && before(at, end) {
+                return s
+            }
+        }
+        return null
+    }
+
+    // Where a new declaration goes before [s]: the start of its line, above the comments and annotations over it
+    fn lineAbove(s: Stmt): Pos {
+        var line = stmtStart(s).line
+        while line > 1 {
+            let above = src.lines[line - 2].trim()
+            if !above.startsWith("//") && !above.startsWith("@") {
+                break
+            }
+            line -= 1
+        }
+        return Pos(line, 1, src.a.file)
+    }
+
+    // ---- Introduce constant ----
+
+    // `delay(300)` -> `let DELAY = 300` at the top level, and `delay(DELAY)`; also for every other place with the
+    // same constant
+    fn introduceConstant(e: Expr, out: MutableList<Intention>) {
+        let text = src.textOf(e)
+        let end = endOf(e)
+        let top = topStatementOf(startOf(e))
+        let type = r.typeOf(e)
+        // Something that's already just a name of a constant isn't worth another
+        if text == null || end == null || top == null || type == null || e is Variable || !isConstant(e) {
+            return
+        }
+        match top {
+            LetStmt(d) -> if d.value.id() == e.id() {
+                return
+            }
+            _ -> {}
+        }
+        // A string says best what it's for; otherwise the parameter it's passed to does
+        let base = if e is StringLit { constantBase(e, type) } else { contextName(e) ?? constantBase(e, type) }
+        let name = r.freshName(upperSnake(base))
+        let at = lineAbove(top)
+        let declaration = change(at, at, "let {name} = {text}\n\n")
+        out.add(Intention("Introduce constant '{name}'", "refactor.extract", [declaration, change(startOf(e), end, name)]))
+        // The same constant elsewhere in the file
+        let others = r.exprs.filter({ x -> x.id() != e.id() && src.textOf(x) == text && isConstant(x) && !(r.notValues[x.id()] ?? false) && !inside(e).any({ y -> y.id() == x.id() }) })
+        if others.isNotEmpty() {
+            let all = (others + [e]).sortedBy({ x -> startOf(x).col }).sortedBy({ x -> startOf(x).line })
+            // The constant goes above the first place
+            let first = topStatementOf(startOf(all[0]))
+            if first == null {
+                return
+            }
+            let firstAt = lineAbove(first)
+            let edits = mutableListOf<TextChange>(change(firstAt, firstAt, "let {name} = {text}\n\n"))
+            for x in all {
+                let xEnd = endOf(x)
+                if xEnd != null {
+                    edits.add(change(startOf(x), xEnd, name))
+                }
+            }
+            out.add(Intention("Introduce constant '{name}' for all {all.size} places", "refactor.extract", edits))
+        }
+    }
+
+    // ---- Introduce parameter ----
+
+    // In `fn area(): Int = 3 * side`, `3` -> `fn area(factor: Int = 3): Int = factor * side`: callers stay the same
+    fn introduceParameter(e: Expr, out: MutableList<Intention>) {
+        let found = fnAround(startOf(e))
+        let text = src.textOf(e)
+        let end = endOf(e)
+        let type = r.typeOf(e)
+        if found == null || text == null || end == null || type == null {
+            return
+        }
+        let f = found.f
+        let klass = found.klass
+        if f.name == "main" || f.isOverride || f.isOpen || f.isAbstract || (klass != null && klass.isInterface) || f.params.any({ p -> p.vararg }) {
+            return
+        }
+        if !usesOnly(e, { d -> isTopLevel(d) }, false) {
+            return
+        }
+        let close = paramsEnd(src.tokens, f.pos)
+        if close == null {
+            return
+        }
+        let names = r.taken()
+        var name = lowerFirst(contextName(e) ?? suggestedName(e, type))
+        var n = 1
+        let base = name
+        while f.params.any({ p -> p.name == name }) || keywords.containsKey(name) || (names.containsKey(name) && n == 1 && usesName(f, name)) {
+            n += 1
+            name = "{base}{n}"
+        }
+        let param = "{name}: {show(type)} = {text}"
+        // Before a last parameter that's a function, so trailing lambdas still work
+        let last = f.params.lastOrNull()
+        let insert = if last != null && last.type is FunctionType {
+            change(last.pos, last.pos, "{param}, ")
+        } else {
+            let at = Pos(close.line, close.col - 1, close.file)
+            change(at, at, if f.params.isEmpty() { param } else { ", {param}" })
+        }
+        out.add(Intention("Introduce parameter '{name}'", "refactor.extract", [insert, change(startOf(e), end, name)]))
+    }
+
+    // True if [name] is written anywhere in [f]
+    fn usesName(f: FnNode, name: String): Bool {
+        let end = src.a.ends[f.id]
+        if end == null {
+            return true
+        }
+        return src.tokens.any({ t -> t.type == IDENTIFIER && t.text == name && before(f.pos, t.pos) && before(t.pos, end) })
+    }
+
+    // The innermost function (or method) around [at]
+    fn fnAround(at: Pos): FnIn? {
+        var best: FnIn? = null
+        let consider = { f: FnNode, klass: ClassNode? ->
+            let end = src.a.ends[f.id]
+            let b = best
+            if end != null && before(f.pos, at) && before(at, end) && (b == null || before(b.f.pos, f.pos)) {
+                best = FnIn(f, klass)
+            }
+        }
+        for s in program {
+            match s {
+                FnDecl(f) -> consider(f, null)
+                ClassDecl(k) -> for m in k.members {
+                    match m {
+                        FnDecl(f) -> consider(f, k)
+                        _ -> {}
+                    }
+                }
+                _ -> {}
+            }
+        }
+        return best
+    }
+
+    // ---- Introduce property ----
+
+    // In a method, `width * height` -> `let area = width * height` in the class, used by name
+    fn introduceProperty(e: Expr, out: MutableList<Intention>) {
+        let found = fnAround(startOf(e))
+        let text = src.textOf(e)
+        let end = endOf(e)
+        let type = r.typeOf(e)
+        if found == null || text == null || end == null || type == null {
+            return
+        }
+        let klass = found.klass
+        if klass == null || klass.isInterface || e is Variable {
+            return
+        }
+        let k = klass
+        let method = found.f
+        // What it uses: constructor `let` properties, `let` properties declared before the method, and top-level
+        // declarations. Not methods: they may do something else each time
+        let allowedProps = mutableMapOf<Pos, Bool>()
+        for p in k.params {
+            if p.property && !p.mutable {
+                allowedProps[p.param.pos] = true
+            }
+        }
+        for m in k.members {
+            match m {
+                LetStmt(d) -> if !d.mutable && before(d.pos, method.pos) {
+                    allowedProps[d.pos] = true
+                }
+                _ -> {}
+            }
+        }
+        let calls = inside(e).any({ x -> match x {
+            Call(call) -> match call.callee {
+                Variable(_, p, _) -> {
+                    let d = c.definitions[p]
+                    d != null && !isTopLevel(d)
+                }
+                _ -> true
+            }
+            _ -> false
+        } })
+        if calls || !usesOnly(e, { d -> isTopLevel(d) || allowedProps.containsKey(d) }, true) {
+            return
+        }
+        // Worth it only if it uses the class's properties: otherwise it's a constant
+        if usesOnly(e, { d -> isTopLevel(d) }, false) {
+            return
+        }
+        let start = methodStart(method)
+        let indent = src.indentOf(start.line)
+        let name = r.freshName(lowerFirst(contextName(e) ?? suggestedName(e, type)))
+        let at = Pos(start.line, 1, start.file)
+        out.add(Intention("Introduce property '{name}'", "refactor.extract", [
+            change(at, at, "{indent}let {name} = {text}\n\n"), change(startOf(e), end, name),
+        ]))
+    }
+
+    // Where a method's text starts: its modifiers, and the comments and annotations above it (the start of the line)
+    fn methodStart(f: FnNode): Pos {
+        var line = f.pos.line
+        while line > 1 {
+            let above = src.lines[line - 2].trim()
+            if !above.startsWith("//") && !above.startsWith("@") {
+                break
+            }
+            line -= 1
+        }
+        return Pos(line, 1, src.a.file)
+    }
+
+    // The whole lines of a method, comments above included, and where they end (the start of the next line)
+    fn methodLines(f: FnNode): MethodText? {
+        let end = src.a.ends[f.id]
+        if end == null {
+            return null
+        }
+        let start = methodStart(f)
+        let after = Pos(end.line + 1, 1, src.a.file)
+        let text = src.lines.drop(start.line - 1).take(end.line - start.line + 1).joinToString("\n")
+        return MethodText(start, after, text)
+    }
+
+    // ---- Extract interface ----
+
+    // On a class's name: `interface IShape` with the signatures of its public methods, which the class then
+    // implements
+    fn extractInterface(cursor: Pos, out: MutableList<Intention>) {
+        for s in program {
+            match s {
+                ClassDecl(k) -> if !k.isInterface && onName(k.pos, k.name, cursor) {
+                    let methods = k.members.filter({ m -> match m {
+                        FnDecl(f) -> f.visibility == Public && !f.isOverride && !f.isOpen && f.receiver == null && f.params.all({ p -> p.default == null && !p.vararg })
+                        _ -> false
+                    } })
+                    if methods.isEmpty() {
+                        return
+                    }
+                    let name = r.freshName("I{k.name}")
+                    let indent = src.indentOf(k.pos.line)
+                    let lines = mutableListOf<String>()
+                    let edits = mutableListOf<TextChange>()
+                    for m in methods {
+                        match m {
+                            FnDecl(f) -> {
+                                let sig = signatureOf(f)
+                                if sig == null {
+                                    return
+                                }
+                                lines.add("{indent}    {sig}")
+                                edits.add(change(f.pos, f.pos, "override "))
+                            }
+                            _ -> {}
+                        }
+                    }
+                    let at = lineAbove(s)
+                    edits.add(change(at, at, "{indent}interface {name} \{\n{lines.joinToString("\n")}\n{indent}}\n\n"))
+                    let header = headerEnd(k)
+                    if header == null {
+                        return
+                    }
+                    edits.add(change(header, header, if k.supers.isEmpty() { " : {name}" } else { ", {name}" }))
+                    out.add(Intention("Extract interface '{name}'", "refactor.extract", edits.sortedBy({ t -> t.startCol }).sortedBy({ t -> t.startLine })))
+                    return
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    // `fn area(): Int`, as an interface declares it: with its return type, written or worked out
+    fn signatureOf(f: FnNode): String? {
+        let params = mutableListOf<String>()
+        for p in f.params {
+            let t = p.type
+            if t == null {
+                return null
+            }
+            params.add("{p.name}: {src.slice(t.pos(), typeEnd(t.pos()) ?? t.pos())}")
+        }
+        let tps = if f.typeParams.isEmpty() { "" } else { "<{f.typeParams.map({ tp -> tp.name }).joinToString(", ")}>" }
+        let written = f.returnType
+        var ret = ""
+        if written != null {
+            ret = ": " + src.slice(written.pos(), typeEnd(written.pos()) ?? written.pos())
+        } else {
+            let t = c.fnSigs[f.id]?.ret
+            if t == null || isError(t) {
+                return null
+            }
+            if norm(t) != tUnit {
+                ret = ": {show(t)}"
+            }
+        }
+        return "fn {f.name}{tps}({params.joinToString(", ")}){ret}"
+    }
+
+    // Where a written type starting at [start] ends: after its name, its `<...>` and a `?`
+    fn typeEnd(start: Pos): Pos? {
+        var i = src.indexAt(start)
+        if i < 0 {
+            return null
+        }
+        var depth = 0
+        var last = i
+        while i < src.tokens.size {
+            let t = src.tokens[i]
+            if t.type == LT || t.type == LPAREN {
+                depth += 1
+            } else if t.type == GT || t.type == RPAREN {
+                if depth == 0 {
+                    break
+                }
+                depth -= 1
+            } else if depth == 0 && t.type != IDENTIFIER && t.type != DOT && t.type != QUESTION && t.type != ARROW {
+                break
+            } else if t.type == NEWLINE {
+                break
+            }
+            last = i
+            i += 1
+        }
+        return tokenEnd(src.tokens[last])
+    }
+
+    // Just after the last token of a class's header (its name, type parameters, constructor and supertypes), before
+    // its `{`
+    fn headerEnd(k: ClassNode): Pos? {
+        var i = src.indexAt(k.pos)
+        if i < 0 {
+            return null
+        }
+        var depth = 0
+        var last = i
+        while i < src.tokens.size {
+            let t = src.tokens[i]
+            if depth == 0 && (t.type == LBRACE || t.type == NEWLINE || t.type == EOF) {
+                break
+            }
+            if t.type == LPAREN || t.type == LT {
+                depth += 1
+            } else if t.type == RPAREN || t.type == GT {
+                depth -= 1
+            }
+            last = i
+            i += 1
+        }
+        return tokenEnd(src.tokens[last])
+    }
+
+    fn onName(at: Pos, name: String, cursor: Pos): Bool {
+        var i = src.indexAt(at)
+        if i < 0 {
+            return false
+        }
+        while i < src.tokens.size && src.tokens[i].pos.line == at.line {
+            let t = src.tokens[i]
+            if t.type == IDENTIFIER && t.text == name {
+                return t.pos.line == cursor.line && cursor.col >= t.pos.col && cursor.col <= t.pos.col + utf16Count(name)
+            }
+            i += 1
+        }
+        return false
+    }
+
+    // ---- Pull up and push down ----
+
+    // The method whose name the cursor is on
+    fn methodAt(cursor: Pos): Member? {
+        for s in program {
+            match s {
+                ClassDecl(k) -> for m in k.members {
+                    match m {
+                        FnDecl(f) -> if onName(f.pos, f.name, cursor) {
+                            return Member(f, k)
+                        }
+                        _ -> {}
+                    }
+                }
+                _ -> {}
+            }
+        }
+        return null
+    }
+
+    fn classNamed(name: String): ClassNode? {
+        for s in program {
+            match s {
+                ClassDecl(k) -> if k.name == name {
+                    return k
+                }
+                _ -> {}
+            }
+        }
+        return null
+    }
+
+    // The file's classes that extend or implement [k] directly
+    fn subclassesOf(k: ClassNode): List<ClassNode> {
+        let found = mutableListOf<ClassNode>()
+        for s in program {
+            match s {
+                ClassDecl(sub) -> if sub.supers.any({ sr -> match sr.type {
+                    NamedType(n, _, _, _) -> n == k.name
+                    _ -> false
+                } }) {
+                    found.add(sub)
+                }
+                _ -> {}
+            }
+        }
+        return found
+    }
+
+    fn methodNamed(k: ClassNode, name: String): FnNode? {
+        for m in k.members {
+            match m {
+                FnDecl(f) -> if f.name == name {
+                    return f
+                }
+                _ -> {}
+            }
+        }
+        return null
+    }
+
+    // True if [f]'s body uses something declared in [k] (other than [f] itself)
+    fn usesMembersOf(f: FnNode, k: ClassNode, target: ClassNode): Bool {
+        let kEnd = src.a.ends[k.id]
+        let fEnd = src.a.ends[f.id]
+        let tEnd = src.a.ends[target.id]
+        if kEnd == null || fEnd == null || tEnd == null {
+            return true
+        }
+        for at, decl in c.definitions {
+            if at.file != src.a.file || decl.file != src.a.file {
+                continue
+            }
+            if within(at, f.pos, fEnd) && within(decl, k.pos, kEnd) && !within(decl, f.pos, fEnd) {
+                return true
+            }
+        }
+        // `n` without `this.` is fine where it's [target]'s own
+        for x in r.exprs {
+            if c.implicitThis.containsKey(x.id()) && within(startOf(x), f.pos, fEnd) {
+                let decl = implicitDecl(x)
+                if decl == null || !within(decl, target.pos, tEnd) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // True if the use of [name] at [at] is on a value whose type is one of [subs], like `square.describe()`
+    fn onSubclass(at: Pos, name: String, subs: List<ClassNode>): Bool {
+        for x in r.exprs {
+            match x {
+                Get(obj, n, _, _, _) -> if n == name {
+                    let end = endOf(x)
+                    let t = r.typeOf(obj)
+                    if end != null && t != null && within(at, startOf(x), end) {
+                        let shown = simpleName(nonNull(t)) ?? ""
+                        return subs.any({ sub -> sub.name == shown })
+                    }
+                }
+                _ -> {}
+            }
+        }
+        return false
+    }
+
+    // Where the member that [x] (used without `this.`) names is declared
+    fn implicitDecl(x: Expr): Pos? = match x {
+        Variable(_, p, _) -> c.definitions[p]
+        Call(node) -> match node.callee {
+            Variable(_, p, _) -> c.definitions[p]
+            _ -> null
+        }
+        _ -> null
+    }
+
+    // True if [f] uses something private to [k], which a class extending [k] couldn't
+    fn usesPrivateOf(f: FnNode, k: ClassNode): Bool {
+        let fEnd = src.a.ends[f.id]
+        if fEnd == null {
+            return true
+        }
+        for at, decl in c.definitions {
+            if at.file != src.a.file || decl.file != src.a.file {
+                continue
+            }
+            if !within(at, f.pos, fEnd) || within(decl, f.pos, fEnd) {
+                continue
+            }
+            for m in k.members {
+                let hidden = match m {
+                    FnDecl(g) -> same(g.pos, decl) && g.visibility == Private
+                    LetStmt(d) -> same(d.pos, decl) && d.visibility == Private
+                    _ -> false
+                }
+                if hidden {
+                    return true
+                }
+            }
+            if k.params.any({ p -> same(p.param.pos, decl) && p.visibility == Private }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Where a new member goes at the end of class [k]: the start of the line of its closing `}`, and the indent of
+    // its members; null if it has no `{ }`
+    fn classEnd(k: ClassNode): Pos? {
+        let end = src.a.ends[k.id]
+        if end == null {
+            return null
+        }
+        let close = src.indexAt(Pos(end.line, end.col - 1, end.file))
+        if close < 0 || src.tokens[close].type != RBRACE {
+            return null
+        }
+        return Pos(end.line, 1, end.file)
+    }
+
+    // A method of a class that comes from a class or interface of the file -> moved up into it (an open class), or
+    // declared there (an interface)
+    fn pullUp(cursor: Pos, out: MutableList<Intention>) {
+        let found = methodAt(cursor)
+        if found == null || found.f.isOverride || found.klass.isInterface || found.f.visibility == Private {
+            return
+        }
+        let f = found.f
+        let k = found.klass
+        for sr in k.supers {
+            let superName = match sr.type {
+                NamedType(n, _, _, _) -> n
+                _ -> ""
+            }
+            let target = classNamed(superName)
+            if target == null || methodNamed(target, f.name) != null {
+                continue
+            }
+            let t = target
+            let at = classEnd(t)
+            if at == null {
+                continue
+            }
+            let indent = src.indentOf(t.pos.line) + "    "
+            if t.isInterface {
+                let sig = signatureOf(f)
+                if sig == null || f.params.any({ p -> p.default != null }) {
+                    continue
+                }
+                out.add(Intention("Pull '{f.name}' up into '{t.name}'", "refactor.rewrite", [
+                    change(at, at, "{indent}{sig}\n"), change(f.pos, f.pos, "override "),
+                ]))
+            } else if t.isOpen {
+                // Other classes that extend it mustn't have a method of that name already, and the body mustn't
+                // use what's only in this class
+                if subclassesOf(t).any({ sub -> sub.name != k.name && methodNamed(sub, f.name) != null }) || usesMembersOf(f, k, t) {
+                    continue
+                }
+                let moved = methodLines(f)
+                if moved == null {
+                    continue
+                }
+                let text = moved.text
+                out.add(Intention("Pull '{f.name}' up into '{t.name}'", "refactor.rewrite", [
+                    change(at, at, "{reindent(text, src.indentOf(f.pos.line), indent)}\n"), change(moved.start, moved.end, ""),
+                ]))
+            }
+        }
+    }
+
+    // A method of an open class or an interface -> into each class of the file that extends it, and out of it.
+    // Only when nothing calls it on the supertype itself
+    fn pushDown(cursor: Pos, out: MutableList<Intention>) {
+        let found = methodAt(cursor)
+        if found == null || found.f.isOverride {
+            return
+        }
+        let f = found.f
+        let k = found.klass
+        if !k.isInterface && !k.isOpen {
+            return
+        }
+        let subs = subclassesOf(k)
+        if subs.isEmpty() {
+            return
+        }
+        // Uses of it outside the classes it goes to
+        let fEnd = src.a.ends[f.id]
+        if fEnd == null {
+            return
+        }
+        for at, decl in c.definitions {
+            if at.file != src.a.file || decl.file != src.a.file {
+                continue
+            }
+            if same(decl, f.pos) && !same(at, f.pos) && !subs.any({ sub -> within(at, sub.pos, src.a.ends[sub.id] ?? sub.pos) }) && !onSubclass(at, f.name, subs) {
+                return
+            }
+        }
+        let moved = methodLines(f)
+        if moved == null {
+            return
+        }
+        let hasBody = !f.isAbstract
+        if hasBody && usesPrivateOf(f, k) {
+            return
+        }
+        let edits = mutableListOf<TextChange>(change(moved.start, moved.end, ""))
+        let plain = removeWord(moved.text, f, "open")
+        for sub in subs {
+            let own = methodNamed(sub, f.name)
+            if own != null {
+                // It stops overriding: no `override`
+                let i = src.indexAt(own.pos)
+                var j = i - 1
+                while j >= 0 && src.tokens[j].pos.line == own.pos.line {
+                    if src.tokens[j].type == OVERRIDE {
+                        let t = src.tokens[j]
+                        edits.add(change(t.pos, Pos(t.pos.line, t.pos.col + 9, t.pos.file), ""))
+                    }
+                    j -= 1
+                }
+            } else if hasBody {
+                let at = classEnd(sub)
+                if at == null {
+                    return
+                }
+                edits.add(change(at, at, "{reindent(plain, src.indentOf(f.pos.line), src.indentOf(sub.pos.line) + "    ")}\n"))
+            } else {
+                // An interface's method that a class doesn't have would leave it without one
+                return
+            }
+        }
+        out.add(Intention("Push '{f.name}' down into {if subs.size == 1 { "'{subs[0].name}'" } else { "the classes that extend '{k.name}'" }}", "refactor.rewrite", edits.sortedBy({ t -> t.startCol }).sortedBy({ t -> t.startLine })))
+    }
+
+    // [text] (the lines of [f]) without the modifier [word] before its `fn`
+    fn removeWord(text: String, f: FnNode, word: String): String {
+        let start = methodStart(f)
+        let lines = text.lines().toMutableList()
+        let k = f.pos.line - start.line
+        lines[k] = lines[k].replace("{word} fn ", "fn ")
+        return lines.joinToString("\n")
+    }
+
+    // ---- Inline a function with a block body ----
+
+    // `greet(name)` on a line of its own, calling `fn greet(who: String) { ... }` -> the statements of greet, with
+    // the arguments for its parameters
+    fn inlineFunction(cursor: Pos, out: MutableList<Intention>) {
+        for p in r.places {
+            if !p.braced {
+                continue
+            }
+            for s in p.block.statements {
+                let call = match s {
+                    ExprStmt(e, _, _) -> match e {
+                        Call(node) -> node
+                        _ -> null
+                    }
+                    _ -> null
+                }
+                if call == null {
+                    continue
+                }
+                let name = match call.callee {
+                    Variable(n, at, _) -> if at.line == cursor.line && cursor.col >= at.col && cursor.col <= at.col + utf16Count(n) { n } else { "" }
+                    _ -> ""
+                }
+                if name.isEmpty() {
+                    continue
+                }
+                let callee = match call.callee {
+                    Variable(_, at, _) -> c.definitions[at]
+                    _ -> null
+                }
+                let decl = if callee != null { topLevel[callee] } else { null }
+                let f = match decl {
+                    FnDecl(fn_) -> fn_
+                    _ -> null
+                }
+                if f == null {
+                    return
+                }
+                inlineInto(s, f, call.args.map({ x -> x }), call.named.map({ n -> NamedValue(n.name, n.value) }), out)
+                return
+            }
+        }
+    }
+
+    fn inlineInto(s: Stmt, f: FnNode, args: List<Expr>, named: List<NamedValue>, out: MutableList<Intention>) {
+        let body = f.body.statements
+        let fEnd = src.a.ends[f.id]
+        let sEnd = src.a.ends[stmtId(s)]
+        if f.expressionBody || body.isEmpty() || f.receiver != null || f.params.any({ p -> p.vararg }) || fEnd == null || sEnd == null {
+            return
+        }
+        // No `return` in it (but a last `return` without a value), and it doesn't call itself
+        let returns = src.tokens.filter({ t -> t.type == RETURN && within(t.pos, f.pos, fEnd) })
+        if returns.isNotEmpty() || src.tokens.any({ t -> t.type == IDENTIFIER && t.text == f.name && within(t.pos, f.body.pos, fEnd) }) {
+            return
+        }
+        // The argument (or default) for each parameter
+        let values = mutableListOf<String>()
+        for i in 0..<f.params.size {
+            let p = f.params[i]
+            let byName = named.find({ n -> n.name == p.name })
+            let given = if byName != null { byName.value } else if i < args.size { args[i] } else { p.default }
+            if given == null {
+                return
+            }
+            let text = src.textOf(given)
+            if text == null {
+                return
+            }
+            values.add(if binding(given) < 12 { "({text})" } else { text })
+        }
+        // The names the body declares mustn't be taken where it goes
+        let host = topStatementOf(stmtStart(s))
+        let hostEnd = if host != null { src.a.ends[stmtId(host)] } else { null }
+        if host == null || hostEnd == null {
+            return
+        }
+        let hostNames = src.tokens.filter({ t -> t.type == IDENTIFIER && within(t.pos, stmtStart(host), hostEnd) }).map({ t -> t.text })
+        for st in body {
+            match st {
+                LetStmt(d) -> if hostNames.contains(d.name) {
+                    return
+                }
+                _ -> {}
+            }
+        }
+        // The body's text, with each use of a parameter replaced
+        let first = stmtStart(body[0])
+        let last = src.a.ends[stmtId(body[body.size - 1])]
+        if last == null {
+            return
+        }
+        let replaced = mutableListOf<Replacement>()
+        for at, decl in c.definitions {
+            if at.file != src.a.file || decl.file != src.a.file {
+                continue
+            }
+            if within(at, first, last) {
+                for i in 0..<f.params.size {
+                    if same(decl, f.params[i].pos) {
+                        replaced.add(Replacement(at, Pos(at.line, at.col + utf16Count(f.params[i].name), at.file), i))
+                    }
+                }
+            }
+        }
+        // A parameter used more than once whose argument isn't simple would be worked out again each time
+        for i in 0..<f.params.size {
+            if replaced.count({ x -> x.param == i }) > 1 && !isPlain(values[i]) {
+                return
+            }
+        }
+        let parts = StringBuilder()
+        var from = first
+        for x in replaced.sortedBy({ x -> x.from.col }).sortedBy({ x -> x.from.line }) {
+            let value = values[x.param]
+            // `"Hi, {name}"` with "Ann" -> `"Hi, Ann"`
+            let openAt = Pos(x.from.line, x.from.col - 1, x.from.file)
+            let closeAt = Pos(x.to.line, x.to.col + 1, x.to.file)
+            let inner = if value.length >= 2 && value.startsWith("\"") && value.endsWith("\"") { value.substring(1, value.length - 1) } else { "" }
+            if inner.isNotEmpty() && !inner.contains("\"") && !inner.contains("\\") && !inner.contains("\{") && !inner.contains("}") && src.slice(openAt, x.from) == "\{" && src.slice(x.to, closeAt) == "}" {
+                parts.append(src.slice(from, openAt)).append(inner)
+                from = closeAt
+                continue
+            }
+            parts.append(src.slice(from, x.from)).append(value)
+            from = x.to
+        }
+        parts.append(src.slice(from, last))
+        let text = parts.toString()
+        let target = src.indentOf(stmtStart(s).line)
+        let inlined = reindent(text, src.indentOf(first.line), target).trimStart()
+        out.add(Intention("Inline call to '{f.name}'", "refactor.inline", [change(stmtStart(s), sEnd, inlined)]))
+    }
+}
+
+data FnIn(f: FnNode, klass: ClassNode?)
+data MethodText(start: Pos, end: Pos, text: String)
+data NamedValue(name: String, value: Expr)
+data Replacement(from: Pos, to: Pos, param: Int)
+
+// A name or a literal: fine to write more than once
+fn isPlain(text: String): Bool = text.toList().all({ ch -> ch.isLetter() || ch.isDigit() || ch == '_' || ch == '.' || ch == '"' })
+
+// `delay` -> `DELAY`, `maxSize` -> `MAX_SIZE`
+fn upperSnake(name: String): String {
+    let out = StringBuilder()
+    var previous = ' '
+    for ch in name {
+        if ch.isLetter() && ch == ch.uppercase() && previous.isLetter() && previous == previous.lowercase() {
+            out.append('_')
+        }
+        out.append(if ch.isLetter() || ch.isDigit() { ch.uppercase() } else { '_' })
+        previous = ch
+    }
+    let s = out.toString()
+    return if s.isEmpty() || s[0].isDigit() { "VALUE_{s}" } else { s }
+}
+
+// What to call a constant: from a string's words, or from its type
+fn constantBase(e: Expr, t: Type): String = match e {
+    StringLit(value, _, _) -> {
+        let words = value.split(" ").map({ w -> w.toList().filter({ ch -> ch.isLetter() || ch.isDigit() }).joinToString("") }).filter({ w -> w.isNotEmpty() }).take(3)
+        if words.isEmpty() { "text" } else { words.joinToString("_") }
+    }
+    _ -> suggestedName(e, t)
+}
+
+// [text]'s lines moved from indent [from] to indent [to]
+fn reindent(text: String, from: String, to: String): String = text.lines().map({ line ->
+    if line.startsWith(from) { to + line.substring(from.length) } else if line.trim().isEmpty() { "" } else { line }
+}).joinToString("\n")
