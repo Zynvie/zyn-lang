@@ -33,6 +33,7 @@ public final class Record {
     @Override
     public String toString() {
         if (values.length == 0 && shape.isVariant) return shape.name;
+        if (shape.typeName.equals("Pair") && values.length == 2) return "(" + Zyn.str(values[0]) + ", " + Zyn.str(values[1]) + ")";
         if (shape.typeName.equals("Result") && values.length == 1) return shape.name + "(" + Zyn.str(values[0]) + ")";
         StringBuilder sb = new StringBuilder(shape.name).append("(");
         for (int i = 0; i < values.length; i++) {

@@ -1192,8 +1192,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             for i in 0..<minOf(params.size, args.size) {
                 let p = params[i]
                 let t = p.type
-                if t != null {
+                if t != null && !p.vararg {
                     checkType(t, args[i], pos, "Argument '{p.name}' of '{name}' must be ", closure)
+                }
+                let given = args[i]
+                if t != null && p.vararg && given is MutableList<Any?> {
+                    for item in given {
+                        checkType(t, item, pos, "Argument '{p.name}' of '{name}' must be ", closure)
+                    }
                 }
                 define(scope, p.name, args[i], false, p.pos, null)
             }
@@ -1278,6 +1284,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         return null
     }
 
+    // True for a fn whose last parameter is vararg
+    fn hasVararg(callee: Any?): Bool {
+        if callee is Fn {
+            return match callee.kind {
+                UserFn(_, params, _, _, _, _, _) -> params.isNotEmpty() && params[params.size - 1].vararg
+                _ -> false
+            }
+        }
+        return false
+    }
+
     fn arityOf(callee: Any?): Arity {
         if callee is ZClass {
             return Arity(callee.ctorParams.size, callee.ctorParams.size)
@@ -1286,7 +1303,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             return match callee.kind {
                 Builtin(_, min, max) -> Arity(min, max)
                 Method(_, _, min, max) -> Arity(min, max)
-                UserFn(_, params, usesIt, _, _, _, _) -> if usesIt { Arity(0, 1) } else { Arity(params.size, params.size) }
+                UserFn(_, params, usesIt, _, _, _, _) -> if usesIt { Arity(0, 1) } else if hasVararg(callee) { Arity(params.size - 1, -1) } else { Arity(params.size, params.size) }
                 Constructor(shape, _) -> Arity(shape.fields.size, shape.fields.size)
                 Extensions(_) -> Arity(1, -1)
                 CopyOf(record) -> Arity(record.values.size, record.values.size)
@@ -1319,8 +1336,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     // Puts positional and named arguments in parameter order, filling in defaults
-    fn resolveArgs(callee: Any?, names: List<String>, positional: List<Any?>, named: List<NamedValue>, pos: Pos): List<Any?> {
+    fn resolveArgs(callee: Any?, names: List<String>, given0: List<Any?>, named: List<NamedValue>, pos: Pos): List<Any?> {
         let name = calleeName(callee)
+        let vararg = hasVararg(callee)
+        var positional = given0
+        // The arguments for a vararg parameter go into one list
+        if vararg && positional.size >= names.size - 1 {
+            let packed = positional.take(names.size - 1).toMutableList()
+            packed.add(positional.drop(names.size - 1).toMutableList())
+            positional = packed
+        }
         if positional.size > names.size {
             let noun = if names.size == 1 { "argument" } else { "arguments" }
             err("'{name}' takes {names.size} {noun}, but got {positional.size}", pos)
@@ -1343,6 +1368,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             given[i] = true
         }
         for i in 0..<names.size {
+            if !given[i] && vararg && i == names.size - 1 {
+                slots[i] = mutableListOf<Any?>()
+                given[i] = true
+            }
             if !given[i] {
                 let d = defaultArg(callee, i)
                 if d is Absent {
@@ -2311,6 +2340,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             if shape.typeName == "Result" && value.values.size == 1 {
                 return "{shape.name}({stringify(value.values[0])})"
             }
+            if shape.typeName == "Pair" && value.values.size == 2 {
+                return "({stringify(value.values[0])}, {stringify(value.values[1])})"
+            }
             let parts = mutableListOf<String>()
             for i in 0..<minOf(shape.fieldNames.size, value.values.size) {
                 parts.add("{shape.fieldNames[i]}={stringify(value.values[i])}")
@@ -2515,7 +2547,6 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("assertEq", 2, 2)
         function("listOf", 0, -1)
         function("mutableListOf", 0, -1)
-        function("mutableMapOf", 0, 0)
         function("setOf", 0, -1)
         function("mutableSetOf", 0, -1)
 
@@ -3690,7 +3721,6 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             "listOf" -> return a.toMutableList()
             "mutableListOf" -> return a.toMutableList()
-            "mutableMapOf" -> return mutableMapOf<Any?, Any?>()
             "setOf" -> return newSet(a)
             "mutableSetOf" -> return newSet(a)
             _ -> err("Unknown function '{name}'", p)

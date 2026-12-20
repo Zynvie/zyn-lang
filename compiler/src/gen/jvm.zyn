@@ -25,7 +25,7 @@ import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{TypeRef, Param, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, NamedArg, pos, id}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
-import check.symbols.{Sig, SigParam, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
+import check.symbols.{Sig, SigParam, varargsAsLists, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, ResolvedAnnotation, AnnotationValue, AnnValue}
 import check.java.{JavaClass, JMethod, JConstructor, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
@@ -264,7 +264,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         return "{name}${counter}"
     }
 
-    fn fnSig(f: FnNode): Sig = checker.fnSigs[f.id] ?? compileError("'{f.name}' was never type-checked", f.pos)
+    fn fnSig(f: FnNode): Sig = (checker.fnSigs[f.id] ?? compileError("'{f.name}' was never type-checked", f.pos)).varargsAsLists()
 
     fn functionTypeOf(f: FnNode): Type {
         let sig = fnSig(f)
@@ -482,7 +482,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
 
     // A method's Java parameter and result types: its root's
     fn methodParams(m: MethodInfo): List<JT> {
-        let sig = checker.methodSigOf(rootOf(m))
+        let sig = checker.methodSigOf(rootOf(m)).varargsAsLists()
         return sig.params.map({ p -> valueJT(p.type, m.decl().pos) })
     }
 
@@ -501,7 +501,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
             }
             return base
         }
-        let sig = checker.methodSigOf(root)
+        let sig = checker.methodSigOf(root).varargsAsLists()
         let typed = typedBridgeParams(decl, sig.params.map({ p -> p.type }), sig.ret)
         if typed != null && typed == params {
             return base + "$z"
@@ -1149,7 +1149,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         let rootParams = jc.methodParams(m)
         let ret = jc.methodReturn(m)
         let name = jc.methodName(m)
-        let sig = checker.methodSigOf(m)
+        let sig = checker.methodSigOf(m).varargsAsLists()
         let jm = checker.javaOverrides[d.id]
         var bridged = false
         if jm != null && jc.javaDescriptorDiffers(m, jm) {
@@ -2668,10 +2668,11 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let name = jc.methodName(m)
         let names = ch.methodSigOf(m).params.map({ p -> p.name })
         let defaults = m.decl().params.map({ p -> p.default })
+        let positional = ch.packVarargs(ch.methodSigOf(m), c, c.args)
         match c.callee {
             Get(obj, _, _, safe, _) -> {
                 if obj is SuperExpr {
-                    let values = callValues([], names, c.args, c.named, defaults, params, c.pos)
+                    let values = callValues([], names, positional, c.named, defaults, params, c.pos)
                     return result("{superPrefix(m.owner)}.{name}({texts(values)})", ret)
                 }
                 let receiverType = nonNull(typeOf(obj))
@@ -2679,11 +2680,11 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 let cls = jc.javaClassName(receiverInfo)
                 if safe {
                     return nullSafe(expr(obj), { r ->
-                        let values = callValues([], names, c.args, c.named, defaults, params, c.pos)
+                        let values = callValues([], names, positional, c.named, defaults, params, c.pos)
                         result("(({cls}) ({r.text})).{name}({texts(values)})", ret)
                     })
                 }
-                let values = callValues([{ coerce(expr(obj), TObj) }], names, c.args, c.named, defaults, params, c.pos)
+                let values = callValues([{ coerce(expr(obj), TObj) }], names, positional, c.named, defaults, params, c.pos)
                 return result("(({cls}) ({values[0].text})).{name}({texts(values.drop(1))})", ret)
             }
             _ -> {
@@ -2691,7 +2692,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 let receiver = thisCode(c.pos)
                 let thisInfo = ch.classInfo(simpleName(nonNull(ch.implicitThis[c.id] ?? thisType ?? tAny)) ?? "") ?? m.owner
                 let r = if isThisCode(receiver) { receiver.text } else { "(({jc.javaClassName(thisInfo)}) ({receiver.text}))" }
-                let values = callValues([], names, c.args, c.named, defaults, params, c.pos)
+                let values = callValues([], names, positional, c.named, defaults, params, c.pos)
                 return result("{r}.{name}({texts(values)})", ret)
             }
         }
@@ -2722,24 +2723,25 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let types = sig.params.map({ p -> valueJT(p.type, c.pos) })
         let names = sig.params.map({ p -> p.name })
         let defaults = decl.params.map({ p -> p.default })
+        let positional = jc.checker.packVarargs(sig, c, c.args)
         if jc.checker.implicitThis[c.id] != null {
-            let values = callValues([{ coerce(thisCode(c.pos), recvJT) }], names, c.args, c.named, defaults, types, c.pos)
+            let values = callValues([{ coerce(thisCode(c.pos), recvJT) }], names, positional, c.named, defaults, types, c.pos)
             return result("{method}({texts(values)})", ret)
         }
         match c.callee {
             Get(obj, _, _, safe, _) -> {
                 if safe {
                     return nullSafe(expr(obj), { r ->
-                        let values = callValues([{ coerce(r, recvJT) }], names, c.args, c.named, defaults, types, c.pos)
+                        let values = callValues([{ coerce(r, recvJT) }], names, positional, c.named, defaults, types, c.pos)
                         result("{method}({texts(values)})", ret)
                     })
                 }
-                let values = callValues([{ coerce(expr(obj), recvJT) }], names, c.args, c.named, defaults, types, c.pos)
+                let values = callValues([{ coerce(expr(obj), recvJT) }], names, positional, c.named, defaults, types, c.pos)
                 return result("{method}({texts(values)})", ret)
             }
             _ -> {
                 let first = c.args[0]
-                let values = callValues([{ coerce(expr(first), recvJT) }], names, c.args.drop(1), c.named, defaults, types, c.pos)
+                let values = callValues([{ coerce(expr(first), recvJT) }], names, jc.checker.packVarargs(sig, c, c.args.drop(1)), c.named, defaults, types, c.pos)
                 return result("{method}({texts(values)})", ret)
             }
         }
@@ -2749,7 +2751,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn topCall(c: CallNode, f: FnNode): JCode {
         let sig = jc.fnSig(f)
         let types = sig.params.map({ p -> valueJT(p.type, c.pos) })
-        let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, f.params.map({ p -> p.default }), types, c.pos)
+        let values = callValues([], sig.params.map({ p -> p.name }), jc.checker.packVarargs(sig, c, c.args), c.named, f.params.map({ p -> p.default }), types, c.pos)
         return result("{jc.fnOwners[f.id] ?? fg.className}.{jc.methodNames[f.id] ?? f.name}({texts(values)})", returnJT(sig.ret, c.pos))
     }
 
@@ -2758,7 +2760,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let f = v.nested ?? compileError("Not a nested fn", c.pos)
         let sig = jc.fnSig(f)
         let types = sig.params.map({ p -> TObj })
-        let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, f.params.map({ p -> p.default }), types, c.pos)
+        let values = callValues([], sig.params.map({ p -> p.name }), jc.checker.packVarargs(sig, c, c.args), c.named, f.params.map({ p -> p.default }), types, c.pos)
         let callee = "((zyn.runtime.Fn) ({v.code}.value))"
         let text = if values.size <= 3 { "{callee}.call{values.size}({texts(values)})" } else { "{callee}.callN(new java.lang.Object[]\{{texts(values)}\})" }
         let code = callCode(text, TObj)

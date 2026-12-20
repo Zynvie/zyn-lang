@@ -13,7 +13,7 @@ import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{TypeRef, Param, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, NamedArg, pos, id}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
-import check.symbols.{Sig, SigParam, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
+import check.symbols.{Sig, SigParam, varargsAsLists, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import gen.freevars.{usedNames, usedNamesIn, capturedInside}
@@ -317,6 +317,7 @@ fn loopTypes(iterable: Type, names: Int): List<Type> {
         "MutableList" -> if names == 2 { [tInt, args[0]] } else { [args[0]] }
         "Set" -> [args[0]]
         "MutableSet" -> [args[0]]
+        "Iterable" -> [args[0]]
         "String" -> if names == 2 { [tInt, tChar] } else { [tChar] }
         _ -> if names == 2 { [tInt, tInt] } else { [tInt] } // Range
     }
@@ -454,7 +455,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
     // The prefix for a file's C names: none for the main file, m1_, m2_, ... for the others
     fn prefix(fileKey: String): String = if fileKey == "" { "" } else { "m{fileNumbers[fileKey] ?? 0}_" }
 
-    fn fnSig(f: FnNode): Sig = checker.fnSigs[f.id] ?? compileError("'{f.name}' was never type-checked", f.pos)
+    fn fnSig(f: FnNode): Sig = (checker.fnSigs[f.id] ?? compileError("'{f.name}' was never type-checked", f.pos)).varargsAsLists()
 
     fn newGen(name: String, topLevel: Bool = false, returnCType: String = "void", cellNames: Map<String, Bool> = mutableMapOf<String, Bool>(), boxedReturn: Bool = false, unitReturn: Bool = false): FnGen =
         FnGen(this, name, topLevel, returnCType, cellNames, boxedReturn, unitReturn, currentFile)
@@ -966,7 +967,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
     // A method: `this` and boxed arguments in, a boxed result out
     fn method(info: ClassInfo, m: MethodInfo) {
         let decl = m.decl()
-        let sig = checker.methodSigOf(m)
+        let sig = checker.methodSigOf(m).varargsAsLists()
         let unit = isUnitType(sig.ret)
         let gen = newGen(decl.name, returnCType = "ZynVal", cellNames = capturedInside(decl.body.statements), boxedReturn = true, unitReturn = unit)
         gen.thisVar = NVar("self", info.type(), "ZynVal")
@@ -2028,8 +2029,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
 
     // obj.method(...), method(...) on this, or super.method(...)
     fn methodCall(c: CallNode, m: MethodInfo): Code {
-        let names = nc.checker.methodSigOf(m).params.map({ p -> p.name })
+        let msig = nc.checker.methodSigOf(m)
+        let names = msig.params.map({ p -> p.name })
         let defaults = m.decl().params.map({ p -> p.default })
+        let positional = nc.checker.packVarargs(msig, c, c.args)
         let r = fresh("recv")
         var safe = false
         var receiver = ""
@@ -2037,14 +2040,14 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             Get(obj, _, _, isSafe, _) -> {
                 safe = isSafe
                 if obj is SuperExpr {
-                    let args = orderedArgs(names, c.args, c.named, defaults, c.pos)
+                    let args = orderedArgs(names, positional, c.named, defaults, c.pos)
                     return Code("(\{ {args.text}zyn_invoke({nc.methodFn(m)}, {thisBoxed(c.pos)}, {args.ctype}, {ln(c.pos)}); \})", "ZynVal")
                 }
                 receiver = boxed(obj)
             }
             _ -> receiver = thisBoxed(c.pos)
         }
-        let args = orderedArgs(names, c.args, c.named, defaults, c.pos)
+        let args = orderedArgs(names, positional, c.named, defaults, c.pos)
         let callText = "zyn_method({r}, {nc.slots[m.decl().name] ?? 0}, {args.ctype}, {ln(c.pos)})"
         if !safe {
             return Code("(\{ ZynVal {r} = {receiver}; {args.text}{callText}; \})", "ZynVal")
@@ -2079,6 +2082,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 }
             }
         }
+        args = nc.checker.packVarargs(sig, c, args)
         let setup = StringBuilder()
         let temps = mutableMapOf<Int, String>()
         for i in 0..<args.size {
@@ -2142,8 +2146,9 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let sig = nc.fnSig(f)
         let setup = StringBuilder()
         let temps = mutableMapOf<Int, String>()
-        for i in 0..<c.args.size {
-            bindBoxed(i, c.args[i], temps, setup)
+        let positional = nc.checker.packVarargs(sig, c, c.args)
+        for i in 0..<positional.size {
+            bindBoxed(i, positional[i], temps, setup)
         }
         for a in c.named {
             bindBoxed(sig.params.map({ p -> p.name }).indexOf(a.name), a.value, temps, setup)
@@ -2535,8 +2540,9 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let sig = nc.fnSig(f)
         let temps = mutableMapOf<Int, String>()
         let setup = StringBuilder()
-        for i in 0..<c.args.size {
-            bindTyped(sig, i, c.args[i], temps, setup)
+        let positional = nc.checker.packVarargs(sig, c, c.args)
+        for i in 0..<positional.size {
+            bindTyped(sig, i, positional[i], temps, setup)
         }
         for a in c.named {
             bindTyped(sig, sig.params.map({ p -> p.name }).indexOf(a.name), a.value, temps, setup)

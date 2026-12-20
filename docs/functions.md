@@ -40,6 +40,25 @@ println(greet(greeting = "Hi", name = "Grace"))
 
 Unnamed arguments come before named ones.
 
+## Any number of arguments
+
+A `vararg` parameter takes any number of arguments, none included. Inside the function it's a `List`:
+
+```zyn
+fn average(vararg values: Float): Float =
+    if values.isEmpty() { 0.0 } else { values.sum() / values.size }
+
+println(average(1.0, 2.0, 4.5))
+println(average())
+
+fn tag(name: String, vararg classes: String): String =
+    "<{name} class=\"{classes.joinToString(" ")}\">"
+
+println(tag("div", "card", "wide"))
+```
+
+Only the last parameter can be `vararg`, and its arguments are given without a name.
+
 ## Calling before declaring
 
 Functions can be used before the line that declares them, so a file can be ordered however reads best:

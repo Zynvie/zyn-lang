@@ -74,6 +74,161 @@ fn String.padStart(length: Int, padChar: Char = ' '): String =
 fn String.padEnd(length: Int, padChar: Char = ' '): String =
     if this.length >= length { this } else { this + padChar.toString().repeat(length - this.length) }
 
+// ---- Pairs ----
+
+// Two values together. `a to b` makes one, and it prints as `(a, b)`
+data Pair<A, B>(first: A, second: B)
+
+// A map that can change, with the keys and values of [pairs]. A later pair with the same key wins
+fn mutableMapOf<K, V>(vararg pairs: Pair<K, V>): MutableMap<K, V> {
+    let empty: Map<K, V> = [:]
+    let result = empty.toMutableMap()
+    for p in pairs {
+        result[p.first] = p.second
+    }
+    return result
+}
+
+// A read-only map with the keys and values of [pairs]: mapOf("a" to 1, "b" to 2). A later pair with the same key wins
+fn mapOf<K, V>(vararg pairs: Pair<K, V>): Map<K, V> {
+    let result = mutableMapOf<K, V>()
+    for p in pairs {
+        result[p.first] = p.second
+    }
+    return result
+}
+
+// The map's entries as pairs of key and value, in order
+fn Map<K, V>.toList<K, V>(): List<Pair<K, V>> {
+    let result = mutableListOf<Pair<K, V>>()
+    for k, v in this {
+        result.add(Pair(k, v))
+    }
+    return result
+}
+
+// A map with the keys and values of the pairs. A later pair with the same key wins
+fn List<Pair<K, V>>.toMap<K, V>(): Map<K, V> {
+    let result = mutableMapOf<K, V>()
+    for p in this {
+        result[p.first] = p.second
+    }
+    return result
+}
+
+// ---- More collection functions ----
+
+// Pairs of the items at the same place in this and [other], as many as the shorter one has
+fn Iterable<T>.zip<T, R>(other: Iterable<R>): List<Pair<T, R>> {
+    let a = this.toList()
+    let b = other.toList()
+    let result = mutableListOf<Pair<T, R>>()
+    let n = if a.size < b.size { a.size } else { b.size }
+    for i in 0..<n {
+        result.add(Pair(a[i], b[i]))
+    }
+    return result
+}
+
+// The first values of the pairs, and the second ones
+fn List<Pair<A, B>>.unzip<A, B>(): Pair<List<A>, List<B>> {
+    let firsts = mutableListOf<A>()
+    let seconds = mutableListOf<B>()
+    for p in this {
+        firsts.add(p.first)
+        seconds.add(p.second)
+    }
+    return Pair(firsts, seconds)
+}
+
+// The items that match [predicate], and those that don't
+fn Iterable<T>.partition<T>(predicate: (T) -> Bool): Pair<List<T>, List<T>> {
+    let yes = mutableListOf<T>()
+    let no = mutableListOf<T>()
+    for item in this {
+        if predicate(item) {
+            yes.add(item)
+        } else {
+            no.add(item)
+        }
+    }
+    return Pair(yes, no)
+}
+
+// A map of the key and value pairs that [transform] makes from each item. A later pair with the same key wins
+fn Iterable<T>.associate<T, K, V>(transform: (T) -> Pair<K, V>): Map<K, V> {
+    let result = mutableMapOf<K, V>()
+    for item in this {
+        let p = transform(item)
+        result[p.first] = p.second
+    }
+    return result
+}
+
+// A map from the key [keySelector] gives each item to the item. A later item with the same key wins
+fn Iterable<T>.associateBy<T, K>(keySelector: (T) -> K): Map<K, T> {
+    let result = mutableMapOf<K, T>()
+    for item in this {
+        result[keySelector(item)] = item
+    }
+    return result
+}
+
+// A map from each item to the value [valueSelector] gives it
+fn Iterable<T>.associateWith<T, V>(valueSelector: (T) -> V): Map<T, V> {
+    let result = mutableMapOf<T, V>()
+    for item in this {
+        result[item] = valueSelector(item)
+    }
+    return result
+}
+
+// Lists of [size] items next to each other, starting [step] items apart: `[1, 2, 3].windowed(2)` is
+// `[[1, 2], [2, 3]]`. With [partial], shorter lists at the end are kept too
+fn Iterable<T>.windowed<T>(size: Int, step: Int = 1, partial: Bool = false): List<List<T>> {
+    if size <= 0 || step <= 0 {
+        panic("windowed needs a size and step above 0, but got {size} and {step}")
+    }
+    let items = this.toList()
+    let result = mutableListOf<List<T>>()
+    var start = 0
+    while start < items.size && (partial || start + size <= items.size) {
+        result.add(items.drop(start).take(size))
+        start += step
+    }
+    return result
+}
+
+// The items that don't match [predicate]
+fn Iterable<T>.filterNot<T>(predicate: (T) -> Bool): List<T> = this.filter({ item -> !predicate(item) })
+
+// The items from the start, up to the first that doesn't match [predicate]
+fn Iterable<T>.takeWhile<T>(predicate: (T) -> Bool): List<T> {
+    let result = mutableListOf<T>()
+    for item in this {
+        if !predicate(item) {
+            return result
+        }
+        result.add(item)
+    }
+    return result
+}
+
+// The items after those at the start that match [predicate]
+fn Iterable<T>.dropWhile<T>(predicate: (T) -> Bool): List<T> {
+    let result = mutableListOf<T>()
+    var dropping = true
+    for item in this {
+        if dropping && !predicate(item) {
+            dropping = false
+        }
+        if !dropping {
+            result.add(item)
+        }
+    }
+    return result
+}
+
 // ---- Error output ----
 
 // Prints a value to the error output (stderr), without a line break

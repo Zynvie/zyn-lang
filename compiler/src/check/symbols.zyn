@@ -2,7 +2,7 @@
 
 import syntax.token.{Pos}
 import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, Expr, Block, LetDecl, Stmt, Visibility}
-import check.types.{Type}
+import check.types.{Type, SimpleType}
 import check.java.{JavaClass}
 
 // ---- Function signatures ----
@@ -21,6 +21,17 @@ class Sig(let name: String, let typeParams: List<TypeParam>, let receiver: Type?
     var isBuiltin = false
     // The fn it's the signature of, if it's a fn's (for the code generator)
     var decl: FnNode? = null
+}
+
+// A fn's signature as its code sees it: a vararg parameter is a List of the arguments it was given
+fn Sig.varargsAsLists(): Sig {
+    if this.isBuiltin || !this.params.any({ p -> p.vararg }) {
+        return this
+    }
+    let params = this.params.map({ p -> if p.vararg { SigParam(p.name, SimpleType("List", [p.type]), p.hasDefault, true) } else { p } })
+    let s = Sig(this.name, this.typeParams, this.receiver, params, this.ret, this.kind)
+    s.decl = this.decl
+    return s
 }
 
 // A member offered by completion: a property with its [type], or a method with its signatures

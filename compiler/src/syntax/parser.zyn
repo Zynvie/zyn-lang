@@ -378,9 +378,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 if check(RPAREN) {
                     break // trailing comma
                 }
-                let vararg = signatures && check(IDENTIFIER) && peek().text == "vararg" && tokens[current + 1].type == IDENTIFIER
-                if vararg {
-                    advance()
+                let vararg = check(IDENTIFIER) && peek().text == "vararg" && tokens[current + 1].type == IDENTIFIER
+                let varargToken = if vararg { advance() } else { null }
+                if varargToken != null && (what != "parameter" || stopAfterOne) {
+                    syntaxError("Only function parameters can be vararg", varargToken.pos)
                 }
                 let name = consume(IDENTIFIER, "Expected a {what} name")
                 if !check(COLON) {
@@ -392,7 +393,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 }
                 let type = typeRef()
                 let default = if matches(EQ) { expression() } else { null }
-                params.add(Param(name.text, type, name.pos, default, vararg))
+                if varargToken != null && default != null {
+                    syntaxError("A vararg parameter can't have a default: it's an empty list when no arguments are given", default.pos())
+                }
+                if params.any({ p -> p.vararg }) {
+                    syntaxError("Only the last parameter can be vararg", name.pos)
+                }
+                // With no arguments for it, a vararg parameter is an empty list
+                let given = if varargToken != null && !signatures { ListLit(listOf(), name.pos, nextId()) } else { default }
+                params.add(Param(name.text, type, name.pos, given, vararg))
                 if stopAfterOne {
                     return params
                 }
@@ -966,11 +975,18 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return left
     }
 
-    // Kotlin's infix bit operators: `flags and MASK`, `x shl 3`. They're soft keywords, so `and` and the others still
-    // work as names, and all six bind the same, from the left
+    // Kotlin's infix bit operators: `flags and MASK`, `x shl 3`, and `a to b`, which makes a Pair. They're soft
+    // keywords, so `and` and the others still work as names, and all seven bind the same, from the left
     fn bitwise(): Expr {
         var left = range()
         while true {
+            if peek().type == IDENTIFIER && peek().text == "to" {
+                let word = advance()
+                skipNewlines()
+                let pair = Variable("Pair", word.pos, nextId())
+                left = Call(CallNode(pair, listOf(left, range()), word.pos, listOf(), listOf(), listOf(), nextId()))
+                continue
+            }
             let type = bitOperator(peek())
             if type == null {
                 return left

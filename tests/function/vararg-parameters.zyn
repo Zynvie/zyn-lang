@@ -1,0 +1,30 @@
+// A vararg parameter takes any number of arguments, and is a List inside the fn
+fn total(vararg xs: Int): Int {
+    var t = 0
+    for x in xs { t += x }
+    return t
+}
+fn labeled(label: String, vararg items: String): String = "{label}: {items.joinToString(", ")} ({items.size})"
+fn String.wrap(vararg sides: String): String = sides.joinToString("") + this + sides.reversed().joinToString("")
+fn firstOf<T>(fallback: T, vararg xs: T): T = if xs.isEmpty() { fallback } else { xs[0] }
+class Bag {
+    let items = mutableListOf<Int>()
+    fn put(vararg xs: Int) { items.addAll(xs) }
+}
+fn main() {
+    fn inner(vararg ns: Int): Int = ns.size
+    println(total(1, 2, 3))
+    println(total())
+    println(labeled("fruit", "apple", "pear"))
+    println(labeled("none"))
+    println(labeled(label = "named"))
+    println("x".wrap("(", "["))
+    println(firstOf(0, 5, 6))
+    println(firstOf("none"))
+    let b = Bag()
+    b.put(1, 2)
+    b.put()
+    b.put(3)
+    println(b.items)
+    println(inner(1, 1, 1, 1))
+}

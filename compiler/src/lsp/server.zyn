@@ -155,8 +155,8 @@ fn signature(name: String, sig: Sig, constructor: Bool = false, names: List<Stri
     let decl = sig.decl
     let params = sig.params.mapIndexed({ i, p ->
         let shown = if names != null && i < names.size { names[i] } else { p.name }
-        let given = if decl != null && i < decl.params.size { decl.params[i].default } else { null }
-        let fallback = if p.hasDefault { " = …" } else { "" }
+        let given = if decl != null && i < decl.params.size && !p.vararg { decl.params[i].default } else { null }
+        let fallback = if p.hasDefault && !p.vararg { " = …" } else { "" }
         (if p.vararg { "vararg " } else { "" }) + "{shown}: {show(p.type)}" + if given != null { " = " + defaultText(given) } else { fallback }
     }).joinToString(", ")
     if constructor {

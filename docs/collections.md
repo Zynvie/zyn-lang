@@ -101,6 +101,11 @@ println([[1, 2], [3]].flatten())
 println(["a b", "c"].flatMap { it.split(" ") })
 println([1, 1, 2, 3, 3].distinct())
 println(["x", "y"].mapIndexed { i, s -> "{i}{s}" })
+println(people.associateBy { it.name }.keys)
+println(people.partition { it.age > 40 }.first.map { it.name })
+println([1, 2, 3].zip(["a", "b", "c"]))
+println((1..5).windowed(2))
+println([3, 4, 1, 5].takeWhile { it > 2 })
 ```
 
 ### Pipes
@@ -166,13 +171,20 @@ println(capitals.values)
 println(capitals.containsKey("France"))
 ```
 
+`mapOf` makes the same kind of map from pairs, written `key to value`:
+
+```zyn
+let sizes = mapOf("S" to 36, "M" to 40)
+println(sizes)
+println(sizes.toList())
+```
+
 Looking up a key that isn't there gives `null`, so the result's type is nullable (`String?` here). Use `??` for a default: `capitals["Peru"] ?? "unknown"`. See [Null safety](null-safety.md).
 
 ### Maps that change
 
 ```zyn
-let stock = mutableMapOf<String, Int>()
-stock["apples"] = 10
+let stock = mutableMapOf("apples" to 10)
 stock["pears"] = 4
 stock["apples"] = (stock["apples"] ?? 0) - 3
 stock.remove("pears")
@@ -203,6 +215,22 @@ for word in text.split(" ") {
 }
 println(counts)
 ```
+
+## Pairs
+
+`a to b` makes a `Pair` of two values, which may have different types. Its parts are `first` and `second`:
+
+```zyn
+let point = 3 to 4
+println(point)
+println(point.first + point.second)
+
+let parts = [1, 20, 3, 40].partition { it < 10 }
+println(parts.first)
+println(parts.second)
+```
+
+Functions that give two things often give a `Pair`, like `partition` and `unzip`. `Pair(a, b)` makes one too.
 
 ## Ranges
 

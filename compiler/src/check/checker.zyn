@@ -229,6 +229,8 @@ class Checker(let loader: ModuleLoader) {
 
     // The type of every expression
     let exprTypes = mutableMapOf<Int, Type>()
+    // The lists packVarargs made, by call (and how many arguments it had)
+    let varargLists = mutableMapOf<String, Expr>()
     // The type of every `let`/`var` (by its LetDecl's id)
     let letTypes = mutableMapOf<Int, Type>()
     // The signature of every fn (by its FnNode's id)
@@ -605,6 +607,16 @@ class Checker(let loader: ModuleLoader) {
     // Each file's imports: "" (the main file) or a module's file -> the files it imports, in order
     let importsOf = mutableMapOf<String, MutableList<String>>()
 
+    // True while checking the prelude, which can use Iterable<T> (a List, Set or Range) like the built-ins do
+    fn inPrelude(): Bool = preludeAbove(scope)
+
+    fn preludeAbove(s: Scope?): Bool {
+        if s == null || s.fileLevel {
+            return false
+        }
+        return s == preludeScope || preludeAbove(s.parent)
+    }
+
     fn isTopLevel(): Bool = scope.fileLevel || scope == preludeScope
 
     // ---- For the code generator, once the program is checked ----
@@ -875,7 +887,10 @@ class Checker(let loader: ModuleLoader) {
         if generic != null {
             return expectArgs(name, args, generic, if generic == 1 { "{name}<Int>" } else { "{name}<String, Int>" }, at)
         }
-        if allowBounds && name == "Iterable" {
+        if (allowBounds || inPrelude()) && name == "Iterable" {
+            if args.size != 1 {
+                error("'Iterable' takes 1 type argument, like: Iterable<Int>", at)
+            }
             return SimpleType(name, args)
         }
         if scope.isTypeParam(name) {
@@ -2734,9 +2749,9 @@ class Checker(let loader: ModuleLoader) {
                 args
             }
             SimpleType(name, args) if name == "List" || name == "MutableList" -> if two { [tInt, args[0]] } else { [args[0]] }
-            SimpleType(name, args) if name == "Set" || name == "MutableSet" -> {
+            SimpleType(name, args) if name == "Set" || name == "MutableSet" || name == "Iterable" -> {
                 if two {
-                    error("A Set has no indices: loop over it with one name, like: for item in ...", at)
+                    error("A {name} has no indices: loop over it with one name, like: for item in ...", at)
                     errorTypes
                 } else {
                     [args[0]]
@@ -2777,7 +2792,7 @@ class Checker(let loader: ModuleLoader) {
         let saved = scope
         scope = sym.declScope
         scope = withTypeParams(decl.typeParams.map({ tp -> tp.name }))
-        let params = decl.params.map({ p -> SigParam(p.name, resolveType(typeRef(p.type)), p.default != null, false) })
+        let params = decl.params.map({ p -> SigParam(p.name, resolveType(typeRef(p.type)), p.default != null, p.vararg) })
         let receiverRef = decl.receiver
         let receiver = if receiverRef != null { resolveType(receiverRef) } else { null }
         let kind = if receiver != null { KindMethod } else { KindFunction }
@@ -2840,14 +2855,15 @@ class Checker(let loader: ModuleLoader) {
             let p = decl.params[i]
             let sp = sig.params[i]
             let d = p.default
+            let inside = if p.vararg { listOfType(sp.type) } else { sp.type }
             if d != null {
-                let t = checkExpr(d, sp.type)
-                if !assignable(t, sp.type) {
-                    error("The default for '{p.name}' must be {show(sp.type)}, but got {show(t)}", d.pos())
+                let t = checkExpr(d, inside)
+                if !assignable(t, inside) {
+                    error("The default for '{p.name}' must be {show(inside)}, but got {show(t)}", d.pos())
                 }
             }
-            scope.symbols[p.name] = VarSym(VarInfo(sp.type, false, true, null, null, p.name, p.pos))
-            paramTypes[p.pos] = sp.type
+            scope.symbols[p.name] = VarSym(VarInfo(inside, false, true, null, null, p.name, p.pos))
+            paramTypes[p.pos] = inside
         }
         fnStack.add(FnContext(decl.name, if inferred { ErrorType } else { sig.ret }, false, inferred))
         var result = tUnit
@@ -3275,7 +3291,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn methodSig(m: MethodInfo, map: Map<String, Type>): Sig {
         let sig = sigOf(m.sym)
-        return Sig(sig.name, sig.typeParams, null, sig.params.map({ p -> SigParam(p.name, substitute(p.type, map), p.hasDefault, false) }),
+        return Sig(sig.name, sig.typeParams, null, sig.params.map({ p -> SigParam(p.name, substitute(p.type, map), p.hasDefault, p.vararg) }),
             substitute(sig.ret, map), KindMethod)
     }
 
@@ -4916,7 +4932,7 @@ class Checker(let loader: ModuleLoader) {
         let oName = simpleName(n)
         let isList = oName == "List" || oName == "MutableList"
         let fits = (item != null && name == "toList") || (isList && name == "toArray")
-        if !fits || extensionsOn(o, name).isNotEmpty() {
+        if !fits || extensionsOn(n, name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }) {
             return null
         }
         if call.args.isNotEmpty() || call.named.isNotEmpty() {
@@ -4961,7 +4977,7 @@ class Checker(let loader: ModuleLoader) {
         // A field that holds a function: config.handler(x). An enum's fields can't be read like that, so on an enum
         // `shape.area()` calls the extension function even if some variant has a field named `area`
         let oName = simpleName(o)
-        let enumWithExtension = oName != null && zynType(oName) is IsEnum && extensionsOn(o, name).isNotEmpty()
+        let enumWithExtension = oName != null && zynType(oName) is IsEnum && extensionsOn(o, name).any({ sig -> receiverFits(o, sig.receiver ?? tUnit, sig) })
         // ex.shutdown() on a Java object with isShutdown() too: the call means the method, not the getter's value
         let javaMethodToo = o is SimpleType && javaMethods(o, name).isNotEmpty()
         var methodNotProperty = false
@@ -5068,6 +5084,21 @@ class Checker(let loader: ModuleLoader) {
         return ret
     }
 
+    // The positional arguments of a call to a fn, with those for its vararg parameter (if any) gathered into one
+    // list, for the code generators
+    fn packVarargs(sig: Sig, call: CallNode, args: List<Expr>): List<Expr> {
+        let n = sig.params.size
+        if sig.isBuiltin || n == 0 || !sig.params[n - 1].vararg || args.size < n - 1 {
+            return args
+        }
+        let rest = args.drop(n - 1)
+        let key = "{call.id} {args.size}"
+        let list = varargLists[key] ?? ListLit(rest, if rest.isEmpty() { call.pos } else { rest[0].pos() }, nextId())
+        varargLists[key] = list
+        exprTypes[list.id()] = listOfType(sig.params[n - 1].type)
+        return args.take(n - 1) + [list]
+    }
+
     fn bindArgs(sig: Sig, call: CallNode, positional: List<Expr>): Binding {
         let result = mutableMapOf<Int, MutableList<Expr>>()
         let params = sig.params
@@ -5099,6 +5130,9 @@ class Checker(let loader: ModuleLoader) {
             }
             if result.containsKey(i) {
                 return Binding(result, "'{named.name}' is given twice")
+            }
+            if params[i].vararg {
+                return Binding(result, "'{named.name}' is vararg: give its values without a name")
             }
             result[i] = mutableListOf(named.value)
         }
