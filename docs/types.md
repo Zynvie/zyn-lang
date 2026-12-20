@@ -197,6 +197,18 @@ println(describe("hello"))
 println(describe(2.5))
 ```
 
+`as` casts a value to a type when you know more than the type checker. If the value isn't of that type, the program stops with an error. `as?` gives `null` instead:
+
+```zyn
+let settings: Map<String, Any> = ["name": "zyn", "port": 8080]
+let port = settings["port"] as Int
+println(port + 1)
+println(settings["name"] as? Int)
+println((settings["name"] as? String)?.uppercase())
+```
+
+A cast can't check type arguments, so `x as List<String>` only checks that `x` is a list. Prefer `is` or `match` where you can: they can't fail.
+
 ## Type inference
 
 Types of variables, of lambdas' parameters (where the function they're passed to says what they are) and of expression-bodied functions are inferred. Function parameters always have their types written, and so do the return types of block-bodied functions that return something.

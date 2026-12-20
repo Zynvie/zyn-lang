@@ -549,6 +549,13 @@ const char* zyn_type_name(ZynVal v) {
     return "?";
 }
 
+/** `value as Type` when the value isn't one */
+_Noreturn void zyn_cast_failed(ZynVal v, const char* type, int line) {
+    char msg[300];
+    snprintf(msg, sizeof msg, "Can't cast %s to %s", v.tag == ZYN_NULL ? "null" : zyn_type_name(v), type);
+    zyn_error("Runtime error", msg, line);
+}
+
 /** Compares numbers, strings, chars and bools: used by sorting, min and max. */
 int zyn_compare(ZynVal a, ZynVal b, int line) {
     if (a.tag == ZYN_INT && b.tag == ZYN_INT) return a.i < b.i ? -1 : (a.i > b.i ? 1 : 0);

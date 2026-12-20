@@ -2005,6 +2005,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
             MatchExpr(subject, arms, at, _) -> return matchExpr(e, subject, arms, at)
             IsExpr(value, _, at, isId) -> return isCheck(value, at, isId)
+            AsExpr(value, _, safe, at, asId) -> return castValue(value, safe, at, asId)
             TryExpr(value, at, _) -> return tryValue(value, at)
             _ -> {}
         }
@@ -2970,6 +2971,25 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     }
 
     // `value is T`
+    // `value as T` and `value as? T`
+    fn castValue(value: Expr, safe: Bool, at: Pos, asId: Int): JCode {
+        let v = coerce(expr(value), TObj).text
+        let t = match jc.checker.patternTargets[asId] {
+            TypeTarget(tt) -> tt
+            _ -> compileError("This type was never declared", at)
+        }
+        let n = simpleName(nonNull(t)) ?? ""
+        let rest = "{isNullable(t)}, {safe}, {javaString(show(t))}"
+        let info = jc.checker.classInfo(n)
+        if info != null {
+            return callCode("zyn.runtime.Zyn.castClass({v}, {jc.javaClassName(info)}.class, {rest})", TObj)
+        }
+        if isJavaType(nonNull(t)) {
+            return callCode("zyn.runtime.Zyn.castClass({v}, {canon(n)}.class, {rest})", TObj)
+        }
+        return callCode("zyn.runtime.Zyn.castType({v}, {javaString(n)}, {rest})", TObj)
+    }
+
     fn isCheck(value: Expr, at: Pos, isId: Int): JCode {
         let v = coerce(expr(value), TObj).text
         match jc.checker.patternTargets[isId] {

@@ -947,7 +947,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             return value
         }
         let keyword = advance()
-        let name = consume(IDENTIFIER, "Expected a type or variant name after 'is'")
+        return IsExpr(value, checkedType("is"), keyword.pos, nextId())
+    }
+
+    // The type after `is` or `as`: a type, or a variant like Shape.Circle
+    fn checkedType(keyword: String): TypeRef {
+        if check(LPAREN) {
+            return typeRef()
+        }
+        let name = consume(IDENTIFIER, "Expected a type or variant name after '{keyword}'")
         var fullName = name.text
         while matches(DOT) {
             fullName = fullName + "." + consume(IDENTIFIER, "Expected a name after '.'").text
@@ -961,7 +969,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             consume(GT, "Expected '>'")
         }
         let nullable = matches(QUESTION)
-        return IsExpr(value, NamedType(fullName, args, nullable, name.pos), keyword.pos, nextId())
+        return NamedType(fullName, args, nullable, name.pos)
     }
 
     // `a ?? b`: a, or b if a is null. Groups to the right: `a ?? b ?? c`
@@ -1018,12 +1026,23 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     }
 
     fn multiplicative(): Expr {
-        var left = unary()
+        var left = cast()
         while check(STAR) || check(SLASH) || check(PERCENT) {
             let op = advance()
-            left = Binary(left, op, unary(), op.pos, nextId())
+            left = Binary(left, op, cast(), op.pos, nextId())
         }
         return left
+    }
+
+    // `value as Type` or `value as? Type`. `as` is a soft keyword, so it still works as a name
+    fn cast(): Expr {
+        var value = unary()
+        while peek().type == IDENTIFIER && peek().text == "as" {
+            let keyword = advance()
+            let safe = matches(QUESTION)
+            value = AsExpr(value, checkedType("as"), safe, keyword.pos, nextId())
+        }
+        return value
     }
 
     fn unary(): Expr {

@@ -92,6 +92,8 @@ enum Expr {
     Call(call: CallNode)
     // `value is String` or `result is Err`. A qualified variant is written with a dot in the type's name
     IsExpr(value: Expr, target: TypeRef, pos: Pos, id: Int)
+    // `value as String`, which stops the program if it isn't one, or `value as? String`, which gives null then
+    AsExpr(value: Expr, target: TypeRef, safe: Bool, pos: Pos, id: Int)
     // `"Hi {name}!"`
     StringTemplate(parts: List<TemplatePart>, pos: Pos, id: Int)
     // `obj.name` or `obj?.name`
@@ -144,6 +146,7 @@ fn Expr.pos(): Pos = match this {
     Binary(_, _, _, p, _) -> p
     Call(c) -> c.pos
     IsExpr(_, _, p, _) -> p
+    AsExpr(_, _, _, p, _) -> p
     StringTemplate(_, p, _) -> p
     Get(_, _, p, _, _) -> p
     Index(_, _, p, _) -> p
@@ -170,6 +173,7 @@ fn Expr.id(): Int = match this {
     Binary(_, _, _, _, i) -> i
     Call(c) -> c.id
     IsExpr(_, _, _, i) -> i
+    AsExpr(_, _, _, _, i) -> i
     StringTemplate(_, _, i) -> i
     Get(_, _, _, _, i) -> i
     Index(_, _, _, i) -> i
@@ -376,6 +380,7 @@ fn exprStart(e: Expr): Pos = match e {
     Binary(left, _, _, _, _) -> exprStart(left)
     RangeExpr(start, _, _, _, _) -> exprStart(start)
     IsExpr(value, _, _, _) -> exprStart(value)
+    AsExpr(value, _, _, _, _) -> exprStart(value)
     _ -> e.pos()
 }
 

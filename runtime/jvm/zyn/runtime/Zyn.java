@@ -159,6 +159,22 @@ public final class Zyn {
     }
 
     /** `value is Int`, `value is String?`, `value is User`, ... by Zyn type name. */
+    // `value as T`: the value if it's a T; otherwise null for `as?`, or an error
+    public static Object castType(Object v, String type, boolean nullable, boolean safe, String shown) {
+        if (isType(v, type, nullable)) return v;
+        return castFailed(v, safe, shown);
+    }
+
+    public static Object castClass(Object v, Class<?> c, boolean nullable, boolean safe, String shown) {
+        if (v == null ? nullable : c.isInstance(v)) return v;
+        return castFailed(v, safe, shown);
+    }
+
+    private static Object castFailed(Object v, boolean safe, String shown) {
+        if (safe) return null;
+        throw new ZynException("Can't cast " + (v == null ? "null" : typeName(v)) + " to " + shown);
+    }
+
     public static boolean isType(Object v, String type, boolean nullable) {
         if (v == null) return nullable;
         return switch (type) {

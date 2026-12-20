@@ -1623,6 +1623,17 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 return closure("<lambda>", names, type, body, null)
             }
             MatchExpr(subject, arms, at, _) -> return matchExpr(e, subject, arms, at)
+            AsExpr(value, _, safe, at, asId) -> {
+                let t = match nc.checker.patternTargets[asId] {
+                    TypeTarget(tt) -> tt
+                    _ -> compileError("This type was never declared", at)
+                }
+                let v = fresh("cast")
+                let name = show(t)
+                let fail = if safe { "ZYN_NULLV" } else { "(zyn_cast_failed({v}, {cString(name)}, {ln(at)}), ZYN_NULLV)" }
+                let check = "zyn_is_type({v}, {cString(simpleName(nonNull(t)) ?? "")}, {isNullable(t)})"
+                return adapt("(\{ ZynVal {v} = {boxed(value)}; {check} ? {v} : {fail}; \})", "ZynVal", wanted(e))
+            }
             IsExpr(value, _, at, isId) -> {
                 match nc.checker.patternTargets[isId] {
                     VariantTarget(v) -> return "zyn_has_shape({boxed(value)}, &{nc.shape(variantKey(v), at)})"

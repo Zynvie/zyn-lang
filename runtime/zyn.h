@@ -322,6 +322,7 @@ ZynString* zyn_to_str(ZynVal v);
 bool zyn_eq(ZynVal a, ZynVal b);
 int zyn_compare(ZynVal a, ZynVal b, int line);
 const char* zyn_type_name(ZynVal v);
+_Noreturn void zyn_cast_failed(ZynVal v, const char* type, int line);
 
 ZynList* zyn_list_new(int64_t cap);
 void zyn_list_push(ZynList* l, ZynVal v);

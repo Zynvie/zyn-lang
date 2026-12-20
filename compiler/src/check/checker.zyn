@@ -2965,6 +2965,7 @@ class Checker(let loader: ModuleLoader) {
             resolveIsTarget(target, isId)
             tBool
         }
+        AsExpr(value, target, safe, at, asId) -> castType(value, target, safe, at, asId)
         TryExpr(value, at, _) -> tryType(value, at)
         ThisExpr(at, _) -> {
             let t = thisType()
@@ -4627,6 +4628,37 @@ class Checker(let loader: ModuleLoader) {
                 patternTargets[isId] = TypeTarget(resolveType(target))
             }
         }
+    }
+
+    // `value as T` and `value as? T`: T, or T? for `as?`
+    fn castType(value: Expr, target: TypeRef, safe: Bool, at: Pos, asId: Int): Type {
+        let from = norm(checkExpr(value))
+        let name = match target {
+            NamedType(n, _, _, _) -> n
+            FunctionType(_, _, _) -> ""
+        }
+        if name == "" {
+            error("A value can't be cast to a function type: functions can't be checked for their parameters at run time", at)
+            return ErrorType
+        }
+        let sym = scope.lookup(name)
+        if name.contains(".") || sym is UnitVariantSym || sym is AmbiguousSym || isVariantConstructor(sym) {
+            error("'as' needs a type, not an enum variant. Use match, or 'is', to look at a variant", at)
+            return ErrorType
+        }
+        if scope.isTypeParam(name) {
+            error("Can't cast to the generic type parameter '{name}': it isn't known at run time", at)
+            return ErrorType
+        }
+        let t = resolveType(target)
+        if norm(t) is ErrorType {
+            return ErrorType
+        }
+        patternTargets[asId] = TypeTarget(t)
+        if !(from is ErrorType) && !(from is VarType) && assignable(from, t) && at.file != PRELUDE_FILE {
+            warn("This cast isn't needed: the value is already {aType(from)}", at)
+        }
+        return if safe { nullable(t) } else { t }
     }
 
     fn isVariantConstructor(sym: Sym?): Bool = match sym {

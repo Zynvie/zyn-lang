@@ -1633,6 +1633,19 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 isCheck(v, target, pos)
             }
+            AsExpr(valueExpr, target, safe, pos, _) -> {
+                let v = evaluate(valueExpr)
+                if flow != 0 {
+                    return null
+                }
+                if isCheck(v, target, pos) {
+                    v
+                } else if safe {
+                    null
+                } else {
+                    err("Can't cast {if v == null { "null" } else { typeName(v) }} to {typeRefText(target)}", pos)
+                }
+            }
             TryExpr(valueExpr, pos, _) -> {
                 let result = evaluate(valueExpr)
                 if flow != 0 {
@@ -3757,4 +3770,13 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         return v.map({ x -> strArg(x, name, pos) })
     }
+}
+
+// A type as it's written, for messages
+fn typeRefText(t: TypeRef): String = match t {
+    NamedType(name, args, nullable, _) -> {
+        let argText = if args.isEmpty() { "" } else { "<" + args.map({ a -> typeRefText(a) }).joinToString(", ") + ">" }
+        name + argText + if nullable { "?" } else { "" }
+    }
+    FunctionType(ps, returns, _) -> "(" + ps.map({ a -> typeRefText(a) }).joinToString(", ") + ") -> " + typeRefText(returns)
 }
