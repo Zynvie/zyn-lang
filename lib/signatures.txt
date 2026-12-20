@@ -2,7 +2,7 @@
 // runtime. Names starting with __ are the prelude's helpers (it gives them a friendlier form), not for programs.
 //
 // Extra syntax used only here:
-//   fn Iterable<T>.map<T, R>(...)   a method on a receiver (Iterable covers List, MutableList and Range)
+//   fn Iterable<T>.map<T, R>(...)   a method on a receiver (Iterable covers List, MutableList, Set, MutableSet and Range)
 //   vararg items: T                any number of arguments
 //   <N: Number>                    N must be Int or Float;  <T: Comparable>  T must be Int, Float, String, Char or Bool
 //   Several lines with the same name are overloads; the first that fits is used.
@@ -19,6 +19,8 @@ fn println(value: Any?): Unit
 fn listOf<T>(vararg items: T): List<T>
 fn mutableListOf<T>(vararg items: T): MutableList<T>
 fn mutableMapOf<K, V>(): MutableMap<K, V>
+fn setOf<T>(vararg items: T): Set<T>
+fn mutableSetOf<T>(vararg items: T): MutableSet<T>
 fn __eprint(text: String): Unit
 fn __readFile(path: String): List<String>
 fn __writeFile(path: String, text: String): String?
@@ -119,6 +121,8 @@ fn Iterable<T>.reduce<T>(operation: (T, T) -> T): T
 fn Iterable<T>.groupBy<T, K>(key: (T) -> K): Map<K, List<T>>
 fn Iterable<T>.toList<T>(): List<T>
 fn Iterable<T>.toMutableList<T>(): MutableList<T>
+fn Iterable<T>.toSet<T>(): Set<T>
+fn Iterable<T>.toMutableSet<T>(): MutableSet<T>
 fn String.toList(): List<Char>
 fn String.toMutableList(): MutableList<Char>
 
@@ -128,6 +132,15 @@ fn MutableList<T>.insert<T>(index: Int, item: T): Unit
 fn MutableList<T>.removeAt<T>(index: Int): T
 fn MutableList<T>.remove<T>(item: T): Bool
 fn MutableList<T>.clear<T>(): Unit
+
+fn Set<T>.contains<T>(item: T): Bool
+fn Set<T>.union<T>(other: Iterable<T>): Set<T>
+fn Set<T>.intersect<T>(other: Iterable<T>): Set<T>
+fn Set<T>.subtract<T>(other: Iterable<T>): Set<T>
+fn MutableSet<T>.add<T>(item: T): Bool
+fn MutableSet<T>.addAll<T>(items: Iterable<T>): Unit
+fn MutableSet<T>.remove<T>(item: T): Bool
+fn MutableSet<T>.clear<T>(): Unit
 
 fn Map<K, V>.containsKey<K, V>(key: K): Bool
 fn Map<K, V>.contains<K, V>(key: K): Bool
@@ -148,6 +161,8 @@ fn MutableMap<K, V>.clear<K, V>(): Unit
 fn String.uppercase(): String
 fn String.lowercase(): String
 fn String.trim(): String
+fn String.trimStart(): String
+fn String.trimEnd(): String
 fn String.isEmpty(): Bool
 fn String.isNotEmpty(): Bool
 fn String.isBlank(): Bool
@@ -157,6 +172,8 @@ fn String.contains(char: Char): Bool
 fn String.startsWith(prefix: String): Bool
 fn String.endsWith(suffix: String): Bool
 fn String.indexOf(text: String): Int
+fn String.indexOf(text: String, from: Int): Int
+fn String.lastIndexOf(text: String): Int
 fn String.split(separator: String): List<String>
 fn String.lines(): List<String>
 fn String.replace(old: String, new: String): String

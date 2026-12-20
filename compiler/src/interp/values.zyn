@@ -32,6 +32,18 @@ fn ZRange.holds(x: Int): Bool {
     return inBounds && (x - first) % step == 0
 }
 
+// A Set: its items are the keys of [items] (the values don't matter), which keeps them in the order they were added
+data ZSet(items: MutableMap<Any?, Bool>)
+
+// A set of [xs], in order, without repeats
+fn newSet(xs: List<Any?>): ZSet {
+    let m = mutableMapOf<Any?, Bool>()
+    for x in xs {
+        m[x] = true
+    }
+    return ZSet(m)
+}
+
 // The layout of a data type, or of one enum variant: its type name (`Shape`), its own name (`Circle`) and fields.
 // Records with the same shape object are the same kind of value. [env] is the scope it's declared in, where its
 // fields' types are looked up
@@ -204,6 +216,9 @@ fn typeName(value: Any?): String {
     }
     if value is MutableMap<Any?, Any?> {
         return "Map"
+    }
+    if value is ZSet {
+        return "Set"
     }
     if value is Record {
         return value.shape.typeName

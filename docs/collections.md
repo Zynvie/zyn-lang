@@ -1,6 +1,6 @@
 # Collections
 
-Zyn has lists, maps and ranges, with a rich set of functions to work with them.
+Zyn has lists, sets, maps and ranges, with a rich set of functions to work with them.
 
 ## Lists
 
@@ -118,6 +118,39 @@ println(result)
 ```
 
 The full list is in the [standard library](stdlib.md#lists-and-ranges).
+
+## Sets
+
+A set holds each item once, in the order it was first added. `setOf(...)` makes a read-only set, and `mutableSetOf()` one that can change:
+
+```zyn
+let tags = setOf("zyn", "fast", "zyn")
+println(tags)
+println(tags.size)
+println(tags.contains("fast"))
+
+let seen = mutableSetOf<Int>()
+for n in [3, 1, 3, 2, 1] {
+    if seen.add(n) {
+        println("first time: {n}")
+    }
+}
+seen.remove(1)
+println(seen)
+```
+
+`add` gives `true` if the item is new. Any list or range becomes a set with `toSet()`, and sets work with the list functions that don't need an index, like `map`, `filter`, `sorted` and `count`. `union`, `intersect` and `subtract` combine two sets:
+
+```zyn
+let a = setOf(1, 2, 3, 4)
+let b = setOf(3, 4, 5)
+println(a.union(b))
+println(a.intersect(b))
+println(a.subtract(b))
+println([5, 5, 6].toSet() == setOf(6, 5))
+```
+
+Two sets are equal when they have the same items, in any order.
 
 ## Maps
 

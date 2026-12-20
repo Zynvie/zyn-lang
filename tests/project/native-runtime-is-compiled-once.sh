@@ -2,8 +2,8 @@
 export ZYN_HOME="$PWD/home"
 echo 'fn main() { println("one") }' > one.zyn
 echo 'fn main() { println("two") }' > two.zyn
-$ZYN build --native one.zyn
-$ZYN build --native two.zyn
+$ZYN build --native one.zyn | sed "s/\.exe$//"
+$ZYN build --native two.zyn | sed "s/\.exe$//"
 ./one
 ./two
 ls home/cache/native/*/ | grep -c '\.a$'

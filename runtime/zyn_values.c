@@ -172,6 +172,31 @@ void zyn_map_clear(ZynVal map) {
     map_reindex(m);
 }
 
+/* ---- Sets ---- */
+
+ZynVal zyn_set_new(void) { return zyn_v_set(map_new()); }
+
+/** Adds [item]: false if it was already there. */
+bool zyn_set_add(ZynVal set, ZynVal item) {
+    ZynMap* m = set.p;
+    if (map_find(m, item) >= 0) return false;
+    map_put(m, item, zyn_v_bool(true));
+    return true;
+}
+
+bool zyn_set_has(ZynVal set, ZynVal item) { return map_find(set.p, item) >= 0; }
+
+/** Removes [item]: false if it wasn't there. */
+bool zyn_set_remove(ZynVal set, ZynVal item) {
+    ZynMap* m = set.p;
+    int64_t found = map_find(m, item);
+    if (found < 0) return false;
+    m->entries[found].removed = true;
+    m->count--;
+    map_reindex(m);
+    return true;
+}
+
 ZynVal zyn_map_copy(ZynVal map) {
     ZynMap* src = map.p;
     ZynMap* m = map_new();
@@ -250,6 +275,7 @@ bool zyn_is_type(ZynVal v, const char* type, bool nullable) {
         case ZYN_UNIT: return strcmp(type, "Unit") == 0;
         case ZYN_LIST: return strcmp(type, "List") == 0 || strcmp(type, "MutableList") == 0;
         case ZYN_MAP: return strcmp(type, "Map") == 0 || strcmp(type, "MutableMap") == 0;
+        case ZYN_SET: return strcmp(type, "Set") == 0 || strcmp(type, "MutableSet") == 0;
         case ZYN_RANGE: return strcmp(type, "Range") == 0;
         case ZYN_RECORD: return strcmp(((ZynRecord*)v.p)->shape->type_name, type) == 0;
         case ZYN_OBJECT: {
@@ -351,7 +377,7 @@ ZynVal zyn_map_get_existing(ZynVal map, ZynVal key, int line) {
 /* ---- Properties ---- */
 
 int64_t zyn_size(ZynVal c) {
-    if (c.tag == ZYN_MAP) return ((ZynMap*)c.p)->count;
+    if (c.tag == ZYN_MAP || c.tag == ZYN_SET) return ((ZynMap*)c.p)->count;
     return ((ZynList*)c.p)->len;
 }
 
@@ -411,6 +437,15 @@ static bool key_eq(ZynVal a, ZynVal b) {
             }
             return true;
         }
+        case ZYN_SET: {
+            ZynMap* x = a.p;
+            ZynMap* y = b.p;
+            if (x->count != y->count) return false;
+            for (int64_t i = 0; i < x->len; i++) {
+                if (!x->entries[i].removed && map_find(y, x->entries[i].key) < 0) return false;
+            }
+            return true;
+        }
         case ZYN_RANGE: {
             ZynRange* x = a.p;
             ZynRange* y = b.p;
@@ -461,6 +496,13 @@ static uint64_t hash_val(ZynVal v) {
             for (int64_t i = 0; i < l->len; i++) h = h * 31 + hash_val(l->items[i]);
             return mix(h);
         }
+        case ZYN_SET: {
+            /* The same for the same items in any order */
+            ZynMap* m = v.p;
+            uint64_t h = 0;
+            for (int64_t i = 0; i < m->len; i++) if (!m->entries[i].removed) h += hash_val(m->entries[i].key);
+            return mix(h);
+        }
         case ZYN_RANGE: {
             ZynRange* r = v.p;
             return mix((uint64_t)r->first * 31 + (uint64_t)r->last * 7 + (uint64_t)r->step);
@@ -497,6 +539,7 @@ const char* zyn_type_name(ZynVal v) {
         case ZYN_STRING: return "String";
         case ZYN_LIST: return "List";
         case ZYN_MAP: return "Map";
+        case ZYN_SET: return "Set";
         case ZYN_RANGE: return "Range";
         case ZYN_FN: return "Function";
         case ZYN_CELL: return "Cell";
@@ -558,6 +601,19 @@ static void add_val(ZynBuilder* sb, ZynVal v) {
                 add_val(sb, m->entries[i].key);
                 zyn_sb_add_bytes(sb, ": ", 2);
                 add_val(sb, m->entries[i].value);
+            }
+            zyn_sb_add_bytes(sb, "]", 1);
+            return;
+        }
+        case ZYN_SET: {
+            ZynMap* m = v.p;
+            zyn_sb_add_bytes(sb, "[", 1);
+            bool first = true;
+            for (int64_t i = 0; i < m->len; i++) {
+                if (m->entries[i].removed) continue;
+                if (!first) zyn_sb_add_bytes(sb, ", ", 2);
+                first = false;
+                add_val(sb, m->entries[i].key);
             }
             zyn_sb_add_bytes(sb, "]", 1);
             return;
@@ -656,6 +712,15 @@ void zyn_iter_init(ZynIter* it, ZynVal v, int line) {
                 it->keys[it->len] = m->entries[i].key;
                 it->values[it->len] = m->entries[i].value;
                 it->len++;
+            }
+            return;
+        }
+        case ZYN_SET: {
+            /* The items as they are now, so changing the set inside the loop is safe */
+            ZynMap* m = v.p;
+            it->values = zyn_alloc(sizeof(ZynVal) * (size_t)(m->count + 1));
+            for (int64_t i = 0; i < m->len; i++) {
+                if (!m->entries[i].removed) it->values[it->len++] = m->entries[i].key;
             }
             return;
         }

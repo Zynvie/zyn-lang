@@ -9,12 +9,12 @@ import report.{stop, catchingErrors, StopError}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory}
 import std.io.{inputReady, readInput, readLine}
-import std.math.{abs, acos, asin, atan, atan2, ceil, cos, exp, floor, log, log10, minOf, pow, round, sin, sqrt, tan}
+import std.math.{abs, acos, asin, atan, atan2, ceil, cos, exp, floor, log, log10, maxOf, minOf, pow, round, sin, sqrt, tan}
 import std.system.{env, executablePath, exit}
 import std.concurrent.{Condition, Lock, cpuCount, spawn}
 import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
-import interp.values.{ZRange, after, empty, holds, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, typeName, showRef}
+import interp.values.{ZRange, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, typeName, showRef}
 
 let FLOW_BREAK = 1
 let FLOW_CONTINUE = 2
@@ -22,7 +22,7 @@ let FLOW_RETURN = 3
 
 let MAX_CALL_DEPTH = 10000
 
-let KNOWN_TYPES = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any", "List", "MutableList", "Map", "MutableMap"]
+let KNOWN_TYPES = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any", "List", "MutableList", "Set", "MutableSet", "Map", "MutableMap"]
 
 // How many arguments a built-in method takes (besides its receiver). [max] -1: no limit
 data Arity(min: Int, max: Int)
@@ -1028,6 +1028,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         let items: List<Any?> = if iterable is MutableList<Any?> {
             // A copy, so changing the list in the loop is safe
             iterable.toList()
+        } else if iterable is ZSet {
+            if twoNames {
+                err("A Set has no indices: loop over it with one name, like: for item in ...", at)
+            }
+            iterable.items.keys.toList()
         } else if iterable is String {
             anyList(iterable.toList())
         } else {
@@ -1393,7 +1398,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             NamedType(name, args, _, pos) -> {
                 // Other names (like the T of a generic function) were checked by the type checker
-                let expected = if name == "List" || name == "MutableList" { 1 } else if name == "Map" || name == "MutableMap" { 2 } else { 0 }
+                let expected = if name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" { 1 } else if name == "Map" || name == "MutableMap" { 2 } else { 0 }
                 if expected > 0 && args.isNotEmpty() && args.size != expected {
                     let example = if expected == 2 { "{name}<String, Int>" } else { "{name}<Int>" }
                     err("'{name}' takes {expected} type argument(s), like {example}", pos)
@@ -1412,7 +1417,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         NamedType(name, _, nullable, _) -> {
             if value == null {
                 // A type parameter can stand for a nullable type: Ok(null) is fine for a Result<String?, E>
-                nullable || !(name == "Any" || name == "List" || name == "MutableList" || name == "Map" || name == "MutableMap" ||
+                nullable || !(name == "Any" || name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" || name == "Map" || name == "MutableMap" ||
                     userTypes.containsKey(name) || KNOWN_TYPES.contains(name))
             } else if name == "Any" {
                 true
@@ -1420,6 +1425,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 value is MutableList<Any?>
             } else if name == "Map" || name == "MutableMap" {
                 value is MutableMap<Any?, Any?>
+            } else if name == "Set" || name == "MutableSet" {
+                value is ZSet
             } else if userTypes.containsKey(name) {
                 isUserType(value, name, scope ?? here)
             } else if KNOWN_TYPES.contains(name) {
@@ -1901,6 +1908,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             return ABSENT
         }
+        if obj is ZSet {
+            return if name == "size" { obj.items.size } else { ABSENT }
+        }
         if obj is Char {
             return if name == "code" { obj.code } else { ABSENT }
         }
@@ -2287,6 +2297,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             return "[" + parts.joinToString(", ") + "]"
         }
+        if value is ZSet {
+            return "[" + value.items.keys.map({ v -> stringify(v) }).joinToString(", ") + "]"
+        }
         if value is ZRange {
             return if value.step == 1 { "{value.first}..{value.last}" } else { "{value.first}..{value.last} step {value.step}" }
         }
@@ -2352,7 +2365,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     fn installBuiltins() {
-        let seq = ["List", "Range"]
+        let seq = ["List", "Range", "Set"]
         for name in ["map", "mapIndexed", "flatMap", "filter", "forEach", "all", "find", "sumOf", "minBy", "maxBy", "minByOrNull", "maxByOrNull", "sortedBy", "sortedByDescending", "take", "drop", "chunked", "reduce", "groupBy"] {
             method(name, seq, 1, 1)
         }
@@ -2369,8 +2382,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         method("flatten", ["List"], 0, 0)
         method("joinToString", seq, 0, 2)
         method("fold", seq, 2, 2)
-        method("toList", ["List", "Range", "String"], 0, 0)
-        method("toMutableList", ["List", "Range", "String"], 0, 0)
+        method("toList", ["List", "Range", "String", "Set"], 0, 0)
+        method("toMutableList", ["List", "Range", "String", "Set"], 0, 0)
+        method("toSet", seq, 0, 0)
+        method("toMutableSet", seq, 0, 0)
+        for name in ["contains", "union", "intersect", "subtract", "add", "addAll", "remove"] {
+            method(name, ["Set"], 1, 1)
+        }
+        method("clear", ["Set"], 0, 0)
 
         method("add", ["List"], 1, 1)
         method("addAll", ["List"], 1, 1)
@@ -2392,12 +2411,13 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         method("count", ["Map"], 0, 1)
 
-        for name in ["uppercase", "lowercase", "trim", "isEmpty", "isNotEmpty", "isBlank", "utf8Size", "lines", "reversed", "toIntOrNull", "toFloatOrNull"] {
+        for name in ["uppercase", "lowercase", "trim", "trimStart", "trimEnd", "isEmpty", "isNotEmpty", "isBlank", "utf8Size", "lines", "reversed", "toIntOrNull", "toFloatOrNull"] {
             method(name, ["String"], 0, 0)
         }
-        for name in ["contains", "startsWith", "endsWith", "indexOf", "split", "repeat"] {
+        for name in ["contains", "startsWith", "endsWith", "lastIndexOf", "split", "repeat"] {
             method(name, ["String"], 1, 1)
         }
+        method("indexOf", ["String"], 1, 2)
         method("replace", ["String"], 2, 2)
         method("substring", ["String"], 1, 2)
         for name in ["isDigit", "isLetter", "isWhitespace", "uppercase", "lowercase"] {
@@ -2496,6 +2516,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("listOf", 0, -1)
         function("mutableListOf", 0, -1)
         function("mutableMapOf", 0, 0)
+        function("setOf", 0, -1)
+        function("mutableSetOf", 0, -1)
 
         let noPos = Pos(0, 0, "")
         define(builtins, "print", Fn(Builtin("print", 1, 1)), false, noPos, null)
@@ -2623,6 +2645,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn items(v: Any?): List<Any?> {
         if v is MutableList<Any?> {
             return v
+        }
+        if v is ZSet {
+            return v.items.keys.toList()
         }
         if v is String {
             return anyList(v.toList())
@@ -2756,6 +2781,42 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn callMethod(name: String, r: Any?, a: List<Any?>, p: Pos): Any? {
         if r is MutableMap<Any?, Any?> {
             return mapMethod(name, r, a, p)
+        }
+        if r is ZSet {
+            let m = r.items
+            match name {
+                "contains" -> return m.containsKey(a[0])
+                "add" -> {
+                    if m.containsKey(a[0]) {
+                        return false
+                    }
+                    m[a[0]] = true
+                    return true
+                }
+                "addAll" -> {
+                    for x in items(a[0]) {
+                        m[x] = true
+                    }
+                    return UNIT
+                }
+                "remove" -> return m.remove(a[0]) != null
+                "clear" -> {
+                    m.clear()
+                    return UNIT
+                }
+                "union" -> return newSet(m.keys.toList() + items(a[0]))
+                "intersect" -> {
+                    let other = newSet(items(a[0])).items
+                    return newSet(m.keys.filter({ x -> other.containsKey(x) }))
+                }
+                "subtract" -> {
+                    let other = newSet(items(a[0])).items
+                    return newSet(m.keys.filter({ x -> !other.containsKey(x) }))
+                }
+                "isEmpty" -> return m.isEmpty()
+                "isNotEmpty" -> return m.isNotEmpty()
+                _ -> {}
+            }
         }
         if r is String {
             return stringMethod(name, r, a, p)
@@ -3147,6 +3208,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             "toList" -> return list.toMutableList()
             "toMutableList" -> return list.toMutableList()
+            "toSet" -> return newSet(list)
+            "toMutableSet" -> return newSet(list)
             _ -> {}
         }
         if r is MutableList<Any?> {
@@ -3275,10 +3338,36 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
     }
 
+    // Where [text] last appears in [s], or -1
+    fn lastIndexIn(s: String, text: String): Int {
+        if text.isEmpty() {
+            return s.length
+        }
+        var found = -1
+        var from = 0
+        while from <= s.length - text.length {
+            let at = s.substring(from).indexOf(text)
+            if at < 0 {
+                break
+            }
+            found = from + at
+            from = found + 1
+        }
+        return found
+    }
+
     fn stringMethod(name: String, s: String, a: List<Any?>, p: Pos): Any? = match name {
         "uppercase" -> s.uppercase()
         "lowercase" -> s.lowercase()
         "trim" -> s.trim()
+        "trimStart" -> {
+            let t = s.trim()
+            if t.isEmpty() { "" } else { s.substring(s.indexOf(t)) }
+        }
+        "trimEnd" -> {
+            let t = s.trim()
+            if t.isEmpty() { "" } else { s.substring(0, s.indexOf(t) + t.length) }
+        }
         "isEmpty" -> s.isEmpty()
         "isNotEmpty" -> s.isNotEmpty()
         "isBlank" -> s.isBlank()
@@ -3289,7 +3378,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         "startsWith" -> s.startsWith(strArg(a[0], "startsWith", p))
         "endsWith" -> s.endsWith(strArg(a[0], "endsWith", p))
-        "indexOf" -> s.indexOf(strArg(a[0], "indexOf", p))
+        "indexOf" -> {
+            let text = strArg(a[0], "indexOf", p)
+            if a.size == 1 {
+                s.indexOf(text)
+            } else {
+                let from = minOf(maxOf(intArg(a[1], "indexOf", p), 0), s.length)
+                let at = s.substring(from).indexOf(text)
+                if at < 0 { -1 } else { from + at }
+            }
+        }
+        "lastIndexOf" -> lastIndexIn(s, strArg(a[0], "lastIndexOf", p))
         "split" -> anyList(s.split(strArg(a[0], "split", p)))
         "lines" -> anyList(s.lines())
         "replace" -> s.replace(strArg(a[0], "replace", p), strArg(a[1], "replace", p))
@@ -3592,6 +3691,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "listOf" -> return a.toMutableList()
             "mutableListOf" -> return a.toMutableList()
             "mutableMapOf" -> return mutableMapOf<Any?, Any?>()
+            "setOf" -> return newSet(a)
+            "mutableSetOf" -> return newSet(a)
             _ -> err("Unknown function '{name}'", p)
         }
     }

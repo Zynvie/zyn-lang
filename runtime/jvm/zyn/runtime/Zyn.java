@@ -42,6 +42,16 @@ public final class Zyn {
             }
             return sb.append("]").toString();
         }
+        if (value instanceof java.util.Set<?> set) {
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (Object x : set) {
+                if (!first) sb.append(", ");
+                first = false;
+                sb.append(str(x));
+            }
+            return sb.append("]").toString();
+        }
         if (value instanceof java.util.Map<?, ?> map) {
             if (map.isEmpty()) return "[:]";
             StringBuilder sb = new StringBuilder("[");
@@ -130,6 +140,7 @@ public final class Zyn {
         if (v instanceof Character) return "Char";
         if (v instanceof java.util.List) return "List";
         if (v instanceof java.util.Map) return "Map";
+        if (v instanceof java.util.Set) return "Set";
         if (v instanceof Range) return "Range";
         // Point, also for the Point another file declares (its name is Point@grid)
         if (v instanceof Record r) return r.shape.typeName.split("@")[0];
@@ -162,6 +173,8 @@ public final class Zyn {
             case "MutableList" -> v instanceof java.util.ArrayList;
             case "Map" -> v instanceof java.util.Map;
             case "MutableMap" -> v instanceof java.util.LinkedHashMap;
+            case "Set" -> v instanceof java.util.Set;
+            case "MutableSet" -> v instanceof java.util.LinkedHashSet;
             case "Range" -> v instanceof Range;
             default -> v instanceof Record r && r.shape.typeName.equals(type);
         };
@@ -267,6 +280,7 @@ public final class Zyn {
         if (value instanceof Range r) return r.iterator();
         if (value instanceof String s) return s.chars().mapToObj(c -> (Object) (char) c).iterator();
         if (value instanceof java.util.Map<?, ?> m) return new java.util.ArrayList<>(m.entrySet()).iterator();
+        if (value instanceof java.util.Set<?> s) return new java.util.ArrayList<>(s).iterator();
         if (value != null && value.getClass().isArray()) return ((java.util.List<?>) arrayToList(value)).iterator();
         throw new ZynException("Cannot loop over a " + typeName(value));
     }

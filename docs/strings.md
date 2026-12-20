@@ -91,6 +91,12 @@ println("ab".repeat(3))
 println("Zyn".reversed())
 println("hello world".substring(6))
 println("hello".indexOf("l"))
+println("hello".indexOf("l", 3))
+println("hello".lastIndexOf("l"))
+println("[" + s.trimStart() + "]")
+println("[" + s.trimEnd() + "]")
+println("7".padStart(3, '0'))
+println("ab".padEnd(4) + "|")
 ```
 
 The full list is in the [standard library](stdlib.md#strings).

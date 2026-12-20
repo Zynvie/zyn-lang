@@ -171,6 +171,7 @@ fn javaClassType(name: String, typeParamCount: Int): Type = match name {
     "java.lang.Object" -> tAny
     "java.util.List" -> SimpleType("MutableList", [tAny])
     "java.util.Map" -> SimpleType("MutableMap", [tAny, tAny])
+    "java.util.Set" -> SimpleType("MutableSet", [tAny])
     _ -> SimpleType(name, (0..<typeParamCount).map({ _ -> tAny }))
 }
 
@@ -190,6 +191,7 @@ fn javaType(t: JType, vars: Map<String, Type>): Type = match t {
             match name {
                 "java.util.List" -> SimpleType("MutableList", [zynArgs[0]])
                 "java.util.Map" -> SimpleType("MutableMap", zynArgs)
+                "java.util.Set" -> SimpleType("MutableSet", [zynArgs[0]])
                 _ -> if hasZynType(name) { javaClassType(name, n) } else { SimpleType(name, zynArgs) }
             }
         }
@@ -216,7 +218,12 @@ fn javaParamType(p: JParam, vars: Map<String, Type>, vararg: Bool): Type {
         javaType(p.type, vars)
     }
     let t = match declared {
-        SimpleType(name, args) -> if name == "MutableList" { SimpleType("List", args) } else if name == "MutableMap" { SimpleType("Map", args) } else { declared }
+        SimpleType(name, args) -> match name {
+            "MutableList" -> SimpleType("List", args)
+            "MutableMap" -> SimpleType("Map", args)
+            "MutableSet" -> SimpleType("Set", args)
+            _ -> declared
+        }
         _ -> declared
     }
     let raw = if vararg && p.raw.endsWith("[]") { p.raw.substring(0, p.raw.length - 2) } else { p.raw }
@@ -305,6 +312,8 @@ fn javaCost(param: String, arg: Type?, classes: JavaClasses): Int {
         "String" -> ["java.lang.String", "java.lang.CharSequence"]
         "List" -> ["java.util.List", "java.util.Collection", "java.lang.Iterable"]
         "MutableList" -> ["java.util.List", "java.util.Collection", "java.lang.Iterable"]
+        "Set" -> ["java.util.Set", "java.util.Collection", "java.lang.Iterable"]
+        "MutableSet" -> ["java.util.Set", "java.util.Collection", "java.lang.Iterable"]
         _ -> null
     }
     if ranks != null {

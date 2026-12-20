@@ -69,6 +69,8 @@ public final class Std {
     public static Object fn_args() { return Zyn.argsList(); }
     public static Object fn_mutableListOf(Object[] items) { return new ArrayList<>(List.of(items).isEmpty() ? List.of() : java.util.Arrays.asList(items)); }
     public static Object fn_mutableMapOf() { return new LinkedHashMap<>(); }
+    public static Object fn_setOf(Object[] items) { return Collections.unmodifiableSet(new LinkedHashSet<>(java.util.Arrays.asList(items))); }
+    public static Object fn_mutableSetOf(Object[] items) { return new LinkedHashSet<>(java.util.Arrays.asList(items)); }
 
     public static double fn_sqrt(Object x) { return Math.sqrt(num(x)); }
     public static double fn_pow(Object base, Object exponent) { return Math.pow(num(base), num(exponent)); }
@@ -235,6 +237,31 @@ public final class Std {
 
     public static Object seq_toList(Object seq) { return readOnly(new ArrayList<>(items(seq))); }
     public static Object seq_toMutableList(Object seq) { return new ArrayList<>(items(seq)); }
+    public static Object seq_toSet(Object seq) { return Collections.unmodifiableSet(new LinkedHashSet<>(items(seq))); }
+    public static Object seq_toMutableSet(Object seq) { return new LinkedHashSet<>(items(seq)); }
+
+    // ---- Sets ----------------------------------------------------------------
+
+    public static boolean set_contains(Object set, Object item) { return ((java.util.Set<?>) set).contains(item); }
+    public static Object set_union(Object set, Object other) {
+        var result = new LinkedHashSet<Object>((java.util.Set<?>) set);
+        result.addAll(items(other));
+        return Collections.unmodifiableSet(result);
+    }
+    public static Object set_intersect(Object set, Object other) {
+        var result = new LinkedHashSet<Object>((java.util.Set<?>) set);
+        result.retainAll(new java.util.HashSet<>(items(other)));
+        return Collections.unmodifiableSet(result);
+    }
+    public static Object set_subtract(Object set, Object other) {
+        var result = new LinkedHashSet<Object>((java.util.Set<?>) set);
+        result.removeAll(new java.util.HashSet<>(items(other)));
+        return Collections.unmodifiableSet(result);
+    }
+    public static boolean set_add(Object set, Object item) { return ((java.util.Set<Object>) set).add(item); }
+    public static void set_addAll(Object set, Object items) { ((java.util.Set<Object>) set).addAll(items(items)); }
+    public static boolean set_remove(Object set, Object item) { return ((java.util.Set<?>) set).remove(item); }
+    public static void set_clear(Object set) { ((java.util.Set<?>) set).clear(); }
 
     public static long list_indexOf(Object list, Object item) { return ((List<?>) list).indexOf(item); }
     public static boolean list_contains(Object list, Object item) { return ((List<?>) list).contains(item); }
@@ -499,6 +526,16 @@ public final class Std {
     public static String string_uppercase(String s) { return s.toUpperCase(); }
     public static String string_lowercase(String s) { return s.toLowerCase(); }
     public static String string_trim(String s) { return s.trim(); }
+    public static String string_trimStart(String s) {
+        int a = 0;
+        while (a < s.length() && s.charAt(a) <= ' ') a++;
+        return s.substring(a);
+    }
+    public static String string_trimEnd(String s) {
+        int b = s.length();
+        while (b > 0 && s.charAt(b - 1) <= ' ') b--;
+        return s.substring(0, b);
+    }
     public static boolean string_isEmpty(String s) { return s.isEmpty(); }
     public static boolean string_isNotEmpty(String s) { return !s.isEmpty(); }
     public static boolean string_isBlank(String s) { return s.isBlank(); }
@@ -508,6 +545,8 @@ public final class Std {
     public static boolean string_startsWith(String s, String prefix) { return s.startsWith(prefix); }
     public static boolean string_endsWith(String s, String suffix) { return s.endsWith(suffix); }
     public static long string_indexOf(String s, String text) { return s.indexOf(text); }
+    public static long string_indexOf(String s, String text, long from) { return s.indexOf(text, (int) Math.max(0, Math.min(from, s.length()))); }
+    public static long string_lastIndexOf(String s, String text) { return s.lastIndexOf(text); }
 
     public static Object string_split(String s, String separator) {
         List<Object> parts = new ArrayList<>();

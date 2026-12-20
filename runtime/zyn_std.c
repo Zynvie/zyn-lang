@@ -206,6 +206,15 @@ ZynVal zs_fn_args__(int line) {
 }
 ZynVal zs_fn_mutableListOf__V(int64_t n, ZynVal* xs, int line) { (void)line; return zyn_list_lit(n, xs); }
 ZynVal zs_fn_mutableMapOf__(int line) { (void)line; return zyn_map_new_value(); }
+
+ZynVal zs_fn_setOf__V(int64_t n, ZynVal* xs, int line) {
+    (void)line;
+    ZynVal s = zyn_set_new();
+    for (int64_t i = 0; i < n; i++) zyn_set_add(s, xs[i]);
+    return s;
+}
+
+ZynVal zs_fn_mutableSetOf__V(int64_t n, ZynVal* xs, int line) { return zs_fn_setOf__V(n, xs, line); }
 double zs_fn_sqrt__v(ZynVal x, int line) { (void)line; return sqrt(zyn_as_float(x)); }
 double zs_fn_pow__vv(ZynVal b, ZynVal e, int line) { (void)line; return pow(zyn_as_float(b), zyn_as_float(e)); }
 double zs_fn_sin__v(ZynVal x, int line) { (void)line; return sin(zyn_as_float(x)); }
@@ -373,6 +382,51 @@ ZynString* zs_seq_joinToString__s(ZynVal s, ZynString* separator, int line) {
 ZynString* zs_seq_joinToString__(ZynVal s, int line) { return zs_seq_joinToString__s(s, cstr(", "), line); }
 ZynVal zs_seq_toList__(ZynVal s, int line) { (void)line; return zyn_v_list(copy(items(s))); }
 ZynVal zs_seq_toMutableList__(ZynVal s, int line) { (void)line; return zyn_v_list(copy(items(s))); }
+
+ZynVal zs_seq_toSet__(ZynVal s, int line) {
+    ZynList* l = items(s);
+    return zs_fn_setOf__V(l->len, l->items, line);
+}
+
+ZynVal zs_seq_toMutableSet__(ZynVal s, int line) { return zs_seq_toSet__(s, line); }
+
+/* ---- Sets ---- */
+
+bool zs_set_contains__v(ZynVal set, ZynVal item, int line) { (void)line; return zyn_set_has(set, item); }
+
+ZynVal zs_set_union__v(ZynVal set, ZynVal other, int line) {
+    ZynVal result = zs_seq_toSet__(set, line);
+    ZynList* l = items(other);
+    for (int64_t i = 0; i < l->len; i++) zyn_set_add(result, l->items[i]);
+    return result;
+}
+
+ZynVal zs_set_intersect__v(ZynVal set, ZynVal other, int line) {
+    ZynVal keep = zs_seq_toSet__(other, line);
+    ZynVal result = zyn_set_new();
+    ZynList* l = items(set);
+    for (int64_t i = 0; i < l->len; i++) if (zyn_set_has(keep, l->items[i])) zyn_set_add(result, l->items[i]);
+    return result;
+}
+
+ZynVal zs_set_subtract__v(ZynVal set, ZynVal other, int line) {
+    ZynVal drop = zs_seq_toSet__(other, line);
+    ZynVal result = zyn_set_new();
+    ZynList* l = items(set);
+    for (int64_t i = 0; i < l->len; i++) if (!zyn_set_has(drop, l->items[i])) zyn_set_add(result, l->items[i]);
+    return result;
+}
+
+bool zs_set_add__v(ZynVal set, ZynVal item, int line) { (void)line; return zyn_set_add(set, item); }
+
+void zs_set_addAll__v(ZynVal set, ZynVal xs, int line) {
+    (void)line;
+    ZynList* l = items(xs);
+    for (int64_t i = 0; i < l->len; i++) zyn_set_add(set, l->items[i]);
+}
+
+bool zs_set_remove__v(ZynVal set, ZynVal item, int line) { (void)line; return zyn_set_remove(set, item); }
+void zs_set_clear__(ZynVal set, int line) { (void)line; zyn_map_clear(set); }
 
 int64_t zs_list_indexOf__v(ZynVal list, ZynVal item, int line) {
     (void)line;
@@ -558,6 +612,20 @@ ZynString* zs_string_trim__(ZynString* s, int line) {
     return zyn_string(s->data + a, b - a);
 }
 
+ZynString* zs_string_trimStart__(ZynString* s, int line) {
+    (void)line;
+    int64_t a = 0;
+    while (a < s->len && (unsigned char)s->data[a] <= ' ') a++;
+    return zyn_string(s->data + a, s->len - a);
+}
+
+ZynString* zs_string_trimEnd__(ZynString* s, int line) {
+    (void)line;
+    int64_t b = s->len;
+    while (b > 0 && (unsigned char)s->data[b - 1] <= ' ') b--;
+    return zyn_string(s->data, b);
+}
+
 bool zs_string_isEmpty__(ZynString* s, int line) { (void)line; return s->len == 0; }
 bool zs_string_isNotEmpty__(ZynString* s, int line) { (void)line; return s->len > 0; }
 
@@ -604,6 +672,25 @@ int64_t zs_string_indexOf__s(ZynString* s, ZynString* t, int line) {
     (void)line;
     int64_t b = find(s, t, 0);
     return b < 0 ? -1 : char_index_of_byte(s, b);
+}
+
+/* Like Java's indexOf(text, from): a [from] before the start searches from the start, one past the end finds nothing */
+int64_t zs_string_indexOf__si(ZynString* s, ZynString* t, int64_t from, int line) {
+    (void)line;
+    int64_t length = zyn_str_length(s);
+    if (from < 0) from = 0;
+    if (from > length) from = length;
+    int64_t b = find(s, t, zyn_utf8_offset(s, from));
+    return b < 0 ? -1 : char_index_of_byte(s, b);
+}
+
+int64_t zs_string_lastIndexOf__s(ZynString* s, ZynString* t, int line) {
+    (void)line;
+    for (int64_t i = s->len - t->len; i >= 0; i--) {
+        if (((unsigned char)s->data[i] & 0xC0) == 0x80) continue;
+        if (memcmp(s->data + i, t->data, (size_t)t->len) == 0) return char_index_of_byte(s, i);
+    }
+    return -1;
 }
 
 ZynVal zs_string_split__s(ZynString* s, ZynString* sep, int line) {

@@ -55,7 +55,7 @@ let CATCHING_DOC = "Runs a block and gives its value as `Ok`, or `Err` with the 
 
 let builtinTypes = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any", "Nothing", "ByteArray", "ShortArray",
     "IntArray", "LongArray", "FloatArray", "DoubleArray", "CharArray", "BoolArray"]
-let genericBuiltins = ["List": 1, "MutableList": 1, "Map": 2, "MutableMap": 2, "Array": 1]
+let genericBuiltins = ["List": 1, "MutableList": 1, "Set": 1, "MutableSet": 1, "Map": 2, "MutableMap": 2, "Array": 1]
 
 // Adds [item] to a list used as a set (keeping the order things were first added in). True if it's new
 fn addNew(set: MutableList<String>, item: String): Bool {
@@ -1257,6 +1257,8 @@ class Checker(let loader: ModuleLoader) {
             "String" -> addAllNew(names, ["length", "indices"])
             "List" -> addAllNew(names, ["size", "indices"])
             "MutableList" -> addAllNew(names, ["size", "indices"])
+            "Set" -> addNew(names, "size")
+            "MutableSet" -> addNew(names, "size")
             "Map" -> addAllNew(names, ["size", "keys", "values"])
             "MutableMap" -> addAllNew(names, ["size", "keys", "values"])
             "Char" -> addAllNew(names, ["code"])
@@ -1412,6 +1414,8 @@ class Checker(let loader: ModuleLoader) {
             "Float" -> [SimpleType("java.lang.Number", []), SimpleType("java.lang.Comparable", [n])]
             "List" -> [SimpleType("java.util.Collection", simpleArgs(n)), SimpleType("java.lang.Iterable", simpleArgs(n))]
             "MutableList" -> [SimpleType("java.util.Collection", simpleArgs(n)), SimpleType("java.lang.Iterable", simpleArgs(n))]
+            "Set" -> [SimpleType("java.util.Collection", simpleArgs(n)), SimpleType("java.lang.Iterable", simpleArgs(n))]
+            "MutableSet" -> [SimpleType("java.util.Set", simpleArgs(n)), SimpleType("java.util.Collection", simpleArgs(n)), SimpleType("java.lang.Iterable", simpleArgs(n))]
             _ -> []
         }
     }
@@ -2730,6 +2734,14 @@ class Checker(let loader: ModuleLoader) {
                 args
             }
             SimpleType(name, args) if name == "List" || name == "MutableList" -> if two { [tInt, args[0]] } else { [args[0]] }
+            SimpleType(name, args) if name == "Set" || name == "MutableSet" -> {
+                if two {
+                    error("A Set has no indices: loop over it with one name, like: for item in ...", at)
+                    errorTypes
+                } else {
+                    [args[0]]
+                }
+            }
             SimpleType("Range", _) -> if two { [tInt, tInt] } else { [tInt] }
             SimpleType("String", _) -> if two { [tInt, tChar] } else { [tChar] }
             SimpleType(name, _) if isArrayName(name) -> {
@@ -4436,6 +4448,8 @@ class Checker(let loader: ModuleLoader) {
             }
             "List" -> listProperty(name)
             "MutableList" -> listProperty(name)
+            "Set" -> if name == "size" { tInt } else { null }
+            "MutableSet" -> if name == "size" { tInt } else { null }
             "Map" -> mapProperty(name, args)
             "MutableMap" -> mapProperty(name, args)
             "Char" -> if name == "code" { tInt } else { null }
@@ -5144,8 +5158,12 @@ class Checker(let loader: ModuleLoader) {
             let r = norm(receiver)
             let rName = simpleName(r)
             let hasMutableVersion = sigs.any({ sig -> (simpleName(sig.receiver ?? tUnit) ?? "").startsWith("Mutable") })
-            if hasMutableVersion && (rName == "List" || rName == "Map") {
-                let make = if rName == "List" { "mutableListOf() or call .toMutableList()" } else { "mutableMapOf() or call .toMutableMap()" }
+            if hasMutableVersion && (rName == "List" || rName == "Map" || rName == "Set") {
+                let make = match rName {
+                    "List" -> "mutableListOf() or call .toMutableList()"
+                    "Set" -> "mutableSetOf() or call .toMutableSet()"
+                    _ -> "mutableMapOf() or call .toMutableMap()"
+                }
                 error("Can't {name}: this {rName ?? ""} is read-only. Create it with {make}", call.pos)
             } else {
                 error("{show(receiver)} has no member '{name}'{didYouMean(name, memberNames(receiver))}", call.pos)

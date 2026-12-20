@@ -288,6 +288,7 @@ fn simpleSub(a: Type, aName: String, aArgs: List<Type>, bName: String, bArgs: Li
         }
         return match aName {
             "MutableList" -> invariant(aArgs[0], bArgs[0])
+            "MutableSet" -> invariant(aArgs[0], bArgs[0])
             "MutableMap" -> invariant(aArgs[0], bArgs[0]) && invariant(aArgs[1], bArgs[1])
             "Map" -> invariant(aArgs[0], bArgs[0]) && sub(aArgs[1], bArgs[1])
             // Read-only lists and records can't be changed, so List<Int> fits List<Int?>, Box<Nothing> fits Box<Int>
@@ -296,10 +297,13 @@ fn simpleSub(a: Type, aName: String, aArgs: List<Type>, bName: String, bArgs: Li
     }
     return match bName {
         "List" -> aName == "MutableList" && sub(aArgs[0], bArgs[0])
+        "Set" -> aName == "MutableSet" && sub(aArgs[0], bArgs[0])
         "Map" -> aName == "MutableMap" && invariant(aArgs[0], bArgs[0]) && sub(aArgs[1], bArgs[1])
         "Iterable" -> match aName {
             "List" -> sub(aArgs[0], bArgs[0])
             "MutableList" -> sub(aArgs[0], bArgs[0])
+            "Set" -> sub(aArgs[0], bArgs[0])
+            "MutableSet" -> sub(aArgs[0], bArgs[0])
             "Range" -> sub(tInt, bArgs[0])
             _ -> false
         }

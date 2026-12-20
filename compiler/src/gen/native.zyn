@@ -284,6 +284,8 @@ fn stdPrefix(receiver: Type?): String {
         "Iterable" -> "seq"
         "List" -> "list"
         "MutableList" -> "list"
+        "Set" -> "set"
+        "MutableSet" -> "set"
         "Map" -> "map"
         "MutableMap" -> "map"
         "Range" -> "range"
@@ -313,6 +315,8 @@ fn loopTypes(iterable: Type, names: Int): List<Type> {
         "MutableMap" -> args
         "List" -> if names == 2 { [tInt, args[0]] } else { [args[0]] }
         "MutableList" -> if names == 2 { [tInt, args[0]] } else { [args[0]] }
+        "Set" -> [args[0]]
+        "MutableSet" -> [args[0]]
         "String" -> if names == 2 { [tInt, tChar] } else { [tChar] }
         _ -> if names == 2 { [tInt, tInt] } else { [tInt] } // Range
     }
@@ -652,7 +656,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
             ParamType(_) -> return "ZynVal"
             FnType(_, _) -> return "ZynVal"
             SimpleType(name, _) -> {
-                if name == "Any" || name == "List" || name == "MutableList" || name == "Map" || name == "MutableMap" || name == "Range" || name == "Iterable" {
+                if name == "Any" || name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" || name == "Map" || name == "MutableMap" || name == "Range" || name == "Iterable" {
                     return "ZynVal"
                 }
                 if checker.dataInfo(name) != null || checker.enumInfo(name) != null || checker.classInfo(name) != null {
@@ -1722,6 +1726,8 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             "MutableList.size" -> Code("zyn_size({obj})", "int64_t")
             "Map.size" -> Code("zyn_size({obj})", "int64_t")
             "MutableMap.size" -> Code("zyn_size({obj})", "int64_t")
+            "Set.size" -> Code("zyn_size({obj})", "int64_t")
+            "MutableSet.size" -> Code("zyn_size({obj})", "int64_t")
             "Map.keys" -> Code("zyn_keys({obj})", "ZynVal")
             "MutableMap.keys" -> Code("zyn_keys({obj})", "ZynVal")
             "Map.values" -> Code("zyn_values({obj})", "ZynVal")
