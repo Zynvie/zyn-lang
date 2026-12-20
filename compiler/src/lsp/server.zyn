@@ -19,7 +19,7 @@ import check.builtins.{STD_MODULES}
 import syntax.ast.{Stmt, Expr, Pattern, TypeRef, CallNode, ClassNode, Visibility, keyword, pos, id}
 import check.checker.{Checker, checkInterrupt, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
-import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tUnit, tNothing}
+import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tInt, tUnit, tNothing}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
 import json.{Json, parseJson, write, get, text, int, bool, items, isNull}
 import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
@@ -38,6 +38,7 @@ import lsp.uris.{fileOf, uriOf}
 import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, isUpper}
 import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
 import lsp.intentions.{Intention, intentionsAt, createFromUsage}
+import lsp.completions.{keywordPlace, placeKeywords, placeTemplates}
 import lsp.refactorings.{refactoringsAt, projectRefactoringsAt}
 import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, callSuffixOf}
 
@@ -2986,6 +2987,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             templates.add(["not", "!{subject}", if simple { "!{s}" } else { "!({s})" }])
             if statement {
                 templates.add(["if", "if {subject} \{ \}", block("if {s}")])
+                templates.add(["else", "if !{subject} \{ \}", block(if simple { "if !{s}" } else { "if !({s})" })])
                 templates.add(["while", "while {subject} \{ \}", block("while {s}")])
             }
         }
@@ -2996,10 +2998,22 @@ class LanguageServer(let output: (Json) -> Unit) {
             } else if ["List", "MutableList", "Set", "MutableSet", "Range", "String", "Array"].contains(typeName) {
                 templates.add(["for", "for item in {subject} \{ \}", block("for $\{1:item\} in {s}")])
             }
+            // `n.fori` and `items.fori`: a loop over the numbers below n, or the indexes of items
+            if inner == tInt {
+                templates.add(["fori", "for i in 0..<{subject} \{ \}", block("for $\{1:i\} in 0..<{s}")])
+            } else if ["List", "MutableList", "Array"].contains(typeName) {
+                templates.add(["fori", "for i in 0..<{subject}.size \{ \}", block("for $\{1:i\} in 0..<{s}.size")])
+            }
         }
         if statement && nullable {
             templates.add(["nn", "if {subject} != null \{ \}", block("if {s} != null")])
             templates.add(["null", "if {subject} == null \{ \}", block("if {s} == null")])
+        }
+        // `value.par` and `value.arg`: the value in parentheses, or as a call's argument; `result.try`
+        templates.add(["par", "({subject})", "({s})"])
+        templates.add(["arg", "f({subject})", "$\{1:f\}({s})"])
+        if simpleName(inner) == "Result" && !nullable {
+            templates.add(["try", "try {subject}", "try {s}"])
         }
         if statement {
             templates.add(["let", "let name = {subject}", "let $\{1:name\} = {s}"])
@@ -3147,7 +3161,35 @@ class LanguageServer(let output: (Json) -> Unit) {
         return if STDLIB_DOCS.containsKey(key) { jobj(["doc": jstr(key)]) } else { null }
     }
 
-    // A completion item with its docs: the comment above its declaration, or a built-in's description
+    // What completionItem/resolve needs to find a Java member's Javadoc: its class, kind, name and descriptor
+    fn javaMemberData(c: Checker, uri: String, owner: Type, mem: MemberInfo): Json? {
+        let n = norm(nonNull(owner))
+        var ref: JavaTargetRef? = null
+        if mem.type != null {
+            let f = c.javaFieldOf(n, mem.name)
+            if f != null {
+                ref = JavaTargetRef(f.declaring, "field", f.name, "")
+            } else {
+                let g = c.javaGetterOf(n, mem.name)
+                if g != null {
+                    ref = JavaTargetRef(g.declaring, "method", g.name, g.descriptor)
+                }
+            }
+        } else {
+            let m = c.javaMethods(n, mem.name).firstOrNull()
+            if m != null {
+                ref = JavaTargetRef(m.declaring, "method", m.name, m.descriptor)
+            }
+        }
+        let r = ref
+        if r == null {
+            return null
+        }
+        return jobj(["uri": jstr(uri), "javaClass": jstr(r.className), "javaKind": jstr(r.kind), "javaMember": jstr(r.member), "javaDescriptor": jstr(r.descriptor)])
+    }
+
+    // A completion item with its docs: the comment above its declaration, a built-in's description, or a Java
+    // thing's Javadoc
     fn resolveCompletion(item: Json): Json {
         let extra = item.get("data")
         if extra == null {
@@ -3156,7 +3198,16 @@ class LanguageServer(let output: (Json) -> Unit) {
         var doc: String? = null
         let key = extra.get("doc")?.text()
         let property = extra.get("property")?.text()
-        if key != null {
+        let javaClass = extra.get("javaClass")?.text()
+        if javaClass != null {
+            let uri = extra.get("uri")?.text() ?? ""
+            let a = current(uri) ?? lastGood[uri]
+            if a != null {
+                let wanted = JavaTargetRef(javaClass, extra.get("javaKind")?.text() ?? "class", extra.get("javaMember")?.text() ?? "",
+                    extra.get("javaDescriptor")?.text() ?? "")
+                doc = javaDocOf(a, wanted)?.markdown
+            }
+        } else if key != null {
             let d = STDLIB_DOCS[key]
             doc = if d != null { plainLinks(d) } else { null }
         } else if property != null {
@@ -3431,8 +3482,18 @@ class LanguageServer(let output: (Json) -> Unit) {
         let noteMember = { owner: Type?, mem: MemberInfo ->
             let memType = mem.type
             let sig = mem.sigs.firstOrNull()
+            let checker = c
             note(mem.name, memType ?? sig?.ret, if memType == null && sig != null { callSuffix(mem.sigs) } else { null },
-                if owner != null { memberData(uri, owner, mem) } else { null })
+                if owner != null { memberData(uri, owner, mem) ?? (if checker != null { javaMemberData(checker, uri, owner, mem) } else { null }) } else { null })
+        }
+        // How items rank when nothing else says: what's wanted at the cursor first, then locals and parameters (1),
+        // members of `this` (2), this file's declarations (3), imported ones and built-ins (4), keywords and
+        // templates (5), and then what needs an import
+        let ranks = mutableMapOf<String, String>()
+        let rank = { label: String, group: String ->
+            if !ranks.containsKey(label) {
+                ranks[label] = group
+            }
         }
         // Values of the type wanted at the cursor come first. Functions get their parentheses, unless they're there
         // already or a function itself is wanted
@@ -3460,6 +3521,10 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let t = itemTypes[key]
                 if expected != null && t != null && v.get("sortText") == null && fitsExpected(t, expected) {
                     v = withField(v, "sortText", jstr("!~{key}"))
+                }
+                let group = ranks[key]
+                if group != null && v.get("sortText") == null {
+                    v = withField(v, "sortText", jstr("{group}{key}"))
                 }
                 out.add(v)
             }
@@ -3530,6 +3595,28 @@ class LanguageServer(let output: (Json) -> Unit) {
         if endsWithMemberAccess(before) {
             return jarray([])
         }
+        // After a value (`x i|`), `for x` or `else`: only the keywords that can come there
+        let place = keywordPlace(source, p)
+        if place.afterValue || place.afterFor || place.afterElse {
+            for k in placeKeywords(place, false) {
+                item(k, 14, null)
+            }
+            return jarray(items.map({ _, v -> v }))
+        }
+        // Where a class body's declaration starts: what can be declared there
+        if place.start && place.braces.lastOrNull() == "class" {
+            let indent = leadingIndent(lineText)
+            for k in placeKeywords(place, true) {
+                item(k, 14, null)
+            }
+            for template in placeTemplates(place) {
+                items[template.name] = jobj([
+                    "label": jstr(template.name), "kind": jint(15), "detail": jstr(template.shown),
+                    "insertText": jstr(template.body.replace("\n", "\n{indent}")), "insertTextFormat": jint(2),
+                ])
+            }
+            return jarray(items.map({ _, v -> v }))
+        }
 
         // Inside a call's parentheses: its parameters' names, for named arguments
         if c != null && t != null && t is Variable {
@@ -3557,9 +3644,12 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
             }
         }
+        // The keywords that fit where the cursor is (statements where one starts, declarations at the top level and
+        // in class bodies, break and continue in loops...), and live templates like `fori` and `main`
         let indent = leadingIndent(lineText)
-        for k in completionKeywords() {
-            let snippet = SNIPPETS[k]
+        for k in placeKeywords(place, c?.probedThis != null) {
+            let snippet = if place.start { SNIPPETS[k] } else { null }
+            rank(k, "5")
             if snippet == null {
                 item(k, 14, null)
             } else if !items.containsKey(k) {
@@ -3569,11 +3659,35 @@ class LanguageServer(let output: (Json) -> Unit) {
                 ])
             }
         }
+        for template in placeTemplates(place) {
+            rank(template.name, "5")
+            items[template.name] = jobj([
+                "label": jstr(template.name), "kind": jint(15), "detail": jstr(template.shown),
+                "insertText": jstr(template.body.replace("\n", "\n{indent}")), "insertTextFormat": jint(2),
+            ])
+        }
+        // The function the cursor is in, to tell its locals from the file's declarations
+        let program = m.program ?? []
+        let enclosing = fnSpans(program, marked).filter({ span -> span.holds(p.line, p.col) }).lastOrNull()
         let visible = c?.probedScope
         if c != null && visible != null {
             // What's visible at the cursor: locals, parameters, this file's and imported declarations, built-ins
             for name, sym in visible {
-                let declared = declData(uri, c.declPos(sym))
+                // Not built-ins that are only methods (`add`, `filter`): they're offered after a value and its dot
+                match sym {
+                    BuiltinSym(sigs) -> if sigs.isNotEmpty() && sigs.all({ sig -> sig.receiver != null }) {
+                        continue
+                    }
+                    _ -> {}
+                }
+                let declaredAt = c.declPos(sym)
+                let declared = declData(uri, declaredAt)
+                let here = declaredAt != null && (declaredAt.file.isEmpty() || declaredAt.file == m.file)
+                let inFn = enclosing != null && declaredAt != null && enclosing.holds(declaredAt.line, declaredAt.col)
+                rank(name, match sym {
+                    BuiltinSym(_) -> "4"
+                    _ -> if !here { "4" } else if inFn { "1" } else { "3" }
+                })
                 match sym {
                     VarSym(v) -> note(name, v.type, null, declared)
                     FnSym(f) -> {
@@ -3612,6 +3726,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if thisType != null {
                 for mem in c.memberDetails(thisType) {
                     noteMember(thisType, mem)
+                    rank(mem.name, "2")
                     let memType = mem.type
                     item(mem.name, if memType != null { 10 } else { 2 }, if memType != null { show(memType) } else { null })
                 }
@@ -3690,6 +3805,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let simple = classSimpleName(full)
                 let pkg = classPackage(full)
                 importItem(items, simple, 7, pkg, addImport(source, pkg, simple, true), "2{javaImportRank(full)}", full)
+                note(full, null, null, jobj(["uri": jstr(uri), "javaClass": jstr(full), "javaKind": jstr("class"), "javaMember": jstr(""), "javaDescriptor": jstr("")]))
             }
         }
         note("true", tBool, null, null)

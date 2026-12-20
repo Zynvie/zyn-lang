@@ -1,0 +1,317 @@
+// Which keywords and templates completion offers where. Worked out from the tokens before the cursor, since the
+// code being written often doesn't parse: what the braces around the cursor are (a function's body, a class's, a
+// loop's, a lambda), and whether a statement starts there, a value, or something that goes after one
+
+import std.math.{maxOf}
+import syntax.token.{Pos, Token, TokenType}
+import syntax.lexer.{Lexer}
+
+// Where the cursor is. [braces] are the `{ }` around it, innermost last: "fn", "class", "loop", "match", "lambda" or
+// "block". [start] is true where a statement starts; [afterValue] where an operator could come next (`x i|` → is,
+// in); [afterBrace] right after a `}` (for else); [afterFor] after `for x` (for in); [topImports] before anything
+// but imports at the top of the file
+data KeywordPlace(braces: List<String>, start: Bool, afterValue: Bool, afterBrace: Bool, afterFor: Bool, modifiers: Bool, topImports: Bool, afterElse: Bool, afterArrow: Bool)
+
+fn KeywordPlace.top(): String = if braces.isEmpty() { "" } else { braces[braces.size - 1] }
+
+fn KeywordPlace.inFunction(): Bool = braces.any({ b -> b == "fn" || b == "lambda" })
+
+// Inside a loop, and not in a function or lambda inside that loop
+fn KeywordPlace.inLoop(): Bool {
+    var i = braces.size - 1
+    while i >= 0 {
+        let b = braces[i]
+        if b == "loop" {
+            return true
+        }
+        if b == "fn" || b == "lambda" || b == "class" {
+            return false
+        }
+        i -= 1
+    }
+    return false
+}
+
+fn KeywordPlace.inClass(): Bool = braces.contains("class")
+
+let MODIFIER_TYPES = [OPEN, OVERRIDE, PRIVATE, PROTECTED]
+
+fn keywordPlace(text: String, cursor: Pos): KeywordPlace {
+    let tokens = mutableListOf<Token>()
+    for t in Lexer(text, "", 1, 1, true).tokenize() {
+        if t.type == EOF || t.pos.line > cursor.line || (t.pos.line == cursor.line && t.pos.col >= cursor.col) {
+            break
+        }
+        tokens.add(t)
+    }
+    // The word being typed isn't part of what comes before it
+    if tokens.isNotEmpty() {
+        let last = tokens[tokens.size - 1]
+        let word = last.type == IDENTIFIER || keywordToken(last.type)
+        if word && last.pos.line == cursor.line && last.pos.col + last.text.length == cursor.col {
+            tokens.removeAt(tokens.size - 1)
+        }
+    }
+    let braces = mutableListOf<String>()
+    // The tokens of the statement so far: since the last `{`, `}`, `;` or line break outside ( ) and [ ]
+    var segment = mutableListOf<Token>()
+    var depth = 0
+    var sawCode = false
+    var topImports = true
+    for t in tokens {
+        match t.type {
+            LPAREN -> depth += 1
+            LBRACKET -> depth += 1
+            RPAREN -> depth = maxOf(depth - 1, 0)
+            RBRACKET -> depth = maxOf(depth - 1, 0)
+            _ -> {}
+        }
+        // `import a.{B, C}`: those braces don't open anything
+        let inImport = segment.isNotEmpty() && [IMPORT, JIMPORT, CIMPORT].contains(segment[0].type)
+        if inImport && (t.type == LBRACE || t.type == RBRACE) {
+            segment.add(t)
+            continue
+        }
+        if t.type == LBRACE {
+            braces.add(braceKind(segment))
+            segment = mutableListOf<Token>()
+            depth = 0
+            continue
+        }
+        if t.type == RBRACE {
+            if braces.isNotEmpty() {
+                braces.removeAt(braces.size - 1)
+            }
+            segment = mutableListOf<Token>()
+            segment.add(t)
+            depth = 0
+            continue
+        }
+        if t.type == NEWLINE && depth == 0 && !continues(segment) {
+            if segment.isNotEmpty() && braces.isEmpty() && ![IMPORT, JIMPORT, CIMPORT].contains(segment[0].type) {
+                sawCode = true
+            }
+            segment = mutableListOf<Token>()
+            continue
+        }
+        if t.type == NEWLINE {
+            continue
+        }
+        if braces.isEmpty() && segment.isEmpty() && ![IMPORT, JIMPORT, CIMPORT, AT].contains(t.type) {
+            sawCode = true
+        }
+        segment.add(t)
+    }
+    if sawCode {
+        topImports = false
+    }
+    let real = segment.filter({ t -> t.type != RBRACE })
+    let afterBrace = segment.isNotEmpty() && segment[0].type == RBRACE && real.isEmpty()
+    let modifiers = real.isNotEmpty() && real.all({ t -> MODIFIER_TYPES.contains(t.type) })
+    let start = real.isEmpty()
+    let afterElse = real.size == 1 && real[0].type == ELSE
+    let afterArrow = real.isNotEmpty() && real[real.size - 1].type == ARROW
+    let last = if real.isEmpty() { null } else { real[real.size - 1] }
+    let afterValue = last != null && endsValue(last)
+    let afterFor = real.size >= 2 && real[0].type == FOR && !real.any({ t -> t.type == IN })
+    return KeywordPlace(braces, start, afterValue && !afterFor, afterBrace, afterFor, modifiers, topImports, afterElse, afterArrow)
+}
+
+fn keywordToken(t: TokenType): Bool = match t {
+    LET -> true
+    VAR -> true
+    FN -> true
+    RETURN -> true
+    IF -> true
+    ELSE -> true
+    WHILE -> true
+    FOR -> true
+    IN -> true
+    BREAK -> true
+    CONTINUE -> true
+    MATCH -> true
+    ENUM -> true
+    DATA -> true
+    CLASS -> true
+    INTERFACE -> true
+    OPEN -> true
+    OVERRIDE -> true
+    PRIVATE -> true
+    PROTECTED -> true
+    IMPORT -> true
+    JIMPORT -> true
+    CIMPORT -> true
+    TEST -> true
+    TRY -> true
+    TRUE -> true
+    FALSE -> true
+    NULL -> true
+    IS -> true
+    THIS -> true
+    SUPER -> true
+    _ -> false
+}
+
+// True if a statement whose tokens so far are [segment] goes on on the next line: it ends with an operator, `=`,
+// `,`, `.` or `->`
+fn continues(segment: List<Token>): Bool {
+    if segment.isEmpty() {
+        return false
+    }
+    let t = segment[segment.size - 1].type
+    return [EQ, PLUS, MINUS, STAR, SLASH, PERCENT, AND_AND, OR_OR, COMMA, DOT, QUESTION_DOT, ARROW, PIPE, COLON,
+        EQ_EQ, BANG_EQ, LT_EQ, GT_EQ, QUESTION_QUESTION, PLUS_EQ, MINUS_EQ, STAR_EQ, SLASH_EQ, PERCENT_EQ].contains(t)
+}
+
+// True if [t] can end a value, so that an operator could come after it
+fn endsValue(t: Token): Bool = [IDENTIFIER, INT, FLOAT, STRING, CHAR, RPAREN, RBRACKET, TRUE, FALSE, NULL, THIS].contains(t.type)
+
+// What a `{` opens, from the tokens of the statement before it
+fn braceKind(segment: List<Token>): String {
+    var i = 0
+    // `} else {`, annotations and modifiers come before what the statement is
+    while i < segment.size {
+        let t = segment[i].type
+        if t == RBRACE || MODIFIER_TYPES.contains(t) {
+            i += 1
+        } else if t == AT {
+            i += 2
+            if i < segment.size && segment[i].type == LPAREN {
+                var d = 0
+                while i < segment.size {
+                    if segment[i].type == LPAREN {
+                        d += 1
+                    } else if segment[i].type == RPAREN {
+                        d -= 1
+                        if d == 0 {
+                            i += 1
+                            break
+                        }
+                    }
+                    i += 1
+                }
+            }
+        } else {
+            break
+        }
+    }
+    if i >= segment.size {
+        return "block"
+    }
+    let head = segment[i].type
+    let last = segment[segment.size - 1].type
+    // `= {`, `({`, `, {` and `-> {` (outside a match) start a lambda wherever they are
+    if [EQ, LPAREN, COMMA].contains(last) {
+        return "lambda"
+    }
+    if segment.size == i + 1 && segment[i].text == "init" {
+        return "fn"
+    }
+    let assigned = segment.drop(i + 1).any({ t -> t.type == EQ })
+    return match head {
+        FN -> if assigned { "lambda" } else { "fn" }
+        TEST -> "fn"
+        CLASS -> "class"
+        INTERFACE -> "class"
+        ENUM -> "class"
+        DATA -> "class"
+        FOR -> "loop"
+        WHILE -> "loop"
+        MATCH -> "match"
+        IF -> "block"
+        ELSE -> "block"
+        _ -> if last == ARROW { "block" } else if segment.drop(i).any({ t -> t.type == MATCH }) { "match" } else if head == IDENTIFIER && segment.size == 1 { "lambda" } else if last == IDENTIFIER || last == RPAREN { "lambda" } else { "block" }
+    }
+}
+
+// Keywords that make sense at [place], each with whether it's written as a snippet
+fn placeKeywords(place: KeywordPlace, hasThis: Bool): List<String> {
+    let out = mutableListOf<String>()
+    let top = place.top()
+    if place.afterFor {
+        return ["in"]
+    }
+    if place.afterElse {
+        return ["if"]
+    }
+    if place.modifiers {
+        // After `private`, `open` or `override`: what they can go on
+        return if top == "class" { ["fn", "let", "var", "open", "override", "private", "protected"] } else { ["fn", "let", "var", "class", "data", "enum", "interface", "open", "private", "protected"] }
+    }
+    if place.afterValue {
+        return ["is", "in", "and", "or", "xor", "shl", "shr", "ushr"]
+    }
+    if place.afterBrace {
+        out.add("else")
+    }
+    if place.start && top == "match" {
+        return ["is", "null", "true", "false"]
+    }
+    if place.afterArrow && top == "match" {
+        // A match arm's result: a value, or return, break and continue
+        if place.inFunction() {
+            out.add("return")
+        }
+        if place.inLoop() {
+            out.addAll(["break", "continue"])
+        }
+    }
+    if place.start {
+        if top == "class" {
+            out.addAll(["fn", "let", "var", "init", "open", "override", "private", "protected"])
+            return out
+        }
+        if place.braces.isEmpty() {
+            if place.topImports {
+                out.addAll(["import", "jimport", "cimport"])
+            }
+            out.addAll(["fn", "class", "data", "enum", "interface", "test", "open", "private", "protected"])
+        } else {
+            out.add("fn")
+        }
+        out.addAll(["let", "var", "if", "for", "while", "match"])
+        if place.inFunction() {
+            out.add("return")
+        }
+        if place.inLoop() {
+            out.addAll(["break", "continue"])
+        }
+    }
+    // What a value can start with
+    out.addAll(["if", "match", "true", "false", "null"])
+    if place.inFunction() {
+        out.add("try")
+    }
+    if hasThis || place.inClass() {
+        out.addAll(["this", "super"])
+    }
+    return out.distinct()
+}
+
+// Live templates: snippets offered by name, as IntelliJ's. Each is what it's called, what it shows, what it writes,
+// and where it's offered ("statement", "top" or "class")
+data LiveTemplate(name: String, shown: String, body: String, place: String)
+
+let LIVE_TEMPLATES = [
+    LiveTemplate("main", "fn main() \{ \}", "fn main() \{\n    $0\n\}", "top"),
+    LiveTemplate("fori", "for i in 0..<n \{ \}", "for $\{1:i\} in 0..<$\{2:n\} \{\n    $0\n\}", "statement"),
+    LiveTemplate("iter", "for item in items \{ \}", "for $\{1:item\} in $\{2:items\} \{\n    $0\n\}", "statement"),
+    LiveTemplate("ifn", "if x == null \{ \}", "if $\{1:x\} == null \{\n    $0\n\}", "statement"),
+    LiveTemplate("inn", "if x != null \{ \}", "if $\{1:x\} != null \{\n    $0\n\}", "statement"),
+    LiveTemplate("soutv", "println(\"x = \{x\}\")", "println(\"$\{1:x\} = \{$\{1:x\}\}\")", "statement"),
+    LiveTemplate("todo", "panic(\"Not done yet\")", "panic(\"$\{1:Not done yet\}\")", "statement"),
+    LiveTemplate("data", "data Name(...)", "data $\{1:Name\}($0)", "top"),
+    LiveTemplate("enum", "enum Name \{ \}", "enum $\{1:Name\} \{\n    $0\n\}", "top"),
+    LiveTemplate("interface", "interface Name \{ \}", "interface $\{1:Name\} \{\n    $0\n\}", "top"),
+    LiveTemplate("init", "init \{ \}", "init \{\n    $0\n\}", "class"),
+    LiveTemplate("match", "match value \{ \}", "match $\{1:value\} \{\n    $\{2:_\} -> $0\n\}", "statement"),
+]
+
+// The live templates that fit at [place]
+fn placeTemplates(place: KeywordPlace): List<LiveTemplate> = LIVE_TEMPLATES.filter({ t ->
+    match t.place {
+        "top" -> place.start && place.braces.isEmpty() && !place.modifiers
+        "class" -> place.start && place.top() == "class"
+        _ -> place.start && place.top() != "class" && place.top() != "match" && !place.modifiers && !place.afterFor
+    }
+})
