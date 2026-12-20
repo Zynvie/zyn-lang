@@ -38,6 +38,8 @@ import lsp.uris.{fileOf, uriOf}
 import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, isUpper}
 import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
 import lsp.intentions.{Intention, intentionsAt, createFromUsage}
+import lsp.rewrites.{moreIntentions}
+import lsp.fixes.{moreFixes}
 import lsp.completions.{keywordPlace, placeKeywords, placeTemplates}
 import lsp.refactorings.{refactoringsAt, projectRefactoringsAt}
 import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, callSuffixOf}
@@ -3917,7 +3919,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             let cursor = Pos((start?.get("line")?.int() ?? 0) + 1, (start?.get("character")?.int() ?? 0) + 1, analysis.file)
             let end = params.get("range")?.get("end")
             let to = Pos((end?.get("line")?.int() ?? 0) + 1, (end?.get("character")?.int() ?? 0) + 1, analysis.file)
-            for i in refactoringsAt(analysis, cursor, to) + intentionsAt(analysis, cursor) {
+            for i in refactoringsAt(analysis, cursor, to) + intentionsAt(analysis, cursor) + moreIntentions(analysis, cursor) {
                 if wanted(i.kind) {
                     actions.add(action(i.title, i.kind, uri, i.edits, null, false))
                 }
@@ -4041,6 +4043,10 @@ class LanguageServer(let output: (Json) -> Unit) {
                     out.add(action(s.title, "quickfix", uri, s.edits, d, false))
                 }
             }
+        }
+        // Fixes for type errors and declarations (lsp/fixes.zyn)
+        for f in moreFixes(a, msg, line0, col16) {
+            fix(f.title, f.edits)
         }
         // "'x' never changes, so it can be 'let' instead of 'var'"
         if msg.contains("can be 'let' instead of 'var'") && line.substring(col0).startsWith("var") {

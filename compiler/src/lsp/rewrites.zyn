@@ -1,0 +1,1101 @@
+// More intentions: rewrites offered where the cursor is, as IntelliJ's for Kotlin. Flip a comparison, swap between
+// an expression body and a block body, add or remove argument names, merge and split `if`s, De Morgan's law, number
+// bases, visibility and `open`, `it` and named lambda parameters, `for` and `forEach`, unwrap an `if`, `??` for a
+// null check, and arguments on one line or several
+
+import syntax.token.{Pos, Token, TokenType}
+import syntax.ast.{Stmt, Expr, Block, FnNode, ClassNode, Param, NamedArg, TemplatePart, Visibility, pos, id, tokenEnd, parenthesized}
+import check.checker.{Checker}
+import check.types.{Type, norm, nonNull, simpleName, tInt, tFloat}
+import lsp.analysis.{Analysis}
+import lsp.imports.{TextChange}
+import lsp.features.{startOf}
+import lsp.intentions.{Intention, Source, change, before, allExprs, walkExpr}
+
+fn moreIntentions(a: Analysis, cursor: Pos): List<Intention> {
+    let checker = a.checker
+    let program = a.program
+    if checker == null || program == null || a.tokens == null {
+        return []
+    }
+    let c = checker
+    let src = Source(a)
+    let out = mutableListOf<Intention>()
+    let exprs = allExprs(program)
+    // The innermost call around the cursor (the last one found, since outer ones come first)
+    var call: Expr? = null
+    for e in exprs {
+        match e {
+            Binary(l, op, r, _, _) -> if onToken(op, cursor) {
+                flipBinary(src, c, l, op, r, out)
+                deMorganOut(src, e, l, op, r, out)
+            }
+            Unary(op, operand, _, _) -> if onToken(op, cursor) {
+                deMorganIn(src, e, operand, out)
+            }
+            IntLit(value, at, _) -> if onSpan(src, at, cursor) {
+                numberBases(src, at, value, out)
+            }
+            Call(_) -> if spans(src, e, cursor) {
+                call = e
+            }
+            IfExpr(condition, thenBlock, elseBlock, at, _) -> {
+                if at.line == cursor.line {
+                    ifRewrites(src, e, condition, thenBlock, elseBlock, at, out)
+                }
+                if elseBlock != null && elseBlock.pos.line == cursor.line {
+                    elseIfRewrite(src, elseBlock, out)
+                }
+            }
+            Lambda(params, body, at, _) -> if at.line == cursor.line {
+                lambdaRewrites(src, c, e, params, body, at, out)
+            }
+            _ -> {}
+        }
+    }
+    let found = call
+    if found != null {
+        match found {
+            Call(cn) -> {
+                namedArgRewrites(c, cn.id, cn.args, cn.named, cn.namedPos, out)
+                argumentLines(src, cn.args, cn.named, cn.namedPos, out)
+            }
+            _ -> {}
+        }
+    }
+    stmtRewrites(src, program, cursor, out)
+    declRewrites(src, program, cursor, false, out)
+    return out
+}
+
+// ---- Positions ----
+
+fn onToken(t: Token, cursor: Pos): Bool = t.pos.line == cursor.line && cursor.col >= t.pos.col && cursor.col <= t.pos.col + t.text.length
+
+// True if the cursor is on the token at [at]
+fn onSpan(src: Source, at: Pos, cursor: Pos): Bool {
+    let k = src.indexAt(at)
+    return k >= 0 && onToken(src.tokens[k], cursor)
+}
+
+// True if the cursor is inside [e]
+fn spans(src: Source, e: Expr, cursor: Pos): Bool {
+    let end = src.endOf(e)
+    return end != null && before(startOf(e), cursor) && before(cursor, end)
+}
+
+// Where [e] starts, with its parentheses
+fn outerStart(e: Expr): Pos {
+    let p = parenthesized[e.id()]
+    return if p != null { p.left } else { startOf(e) }
+}
+
+// Where [e] ends, with its parentheses
+fn outerEnd(src: Source, e: Expr): Pos? {
+    let p = parenthesized[e.id()]
+    return if p != null { Pos(p.right.line, p.right.col + 1, p.right.file) } else { src.endOf(e) }
+}
+
+// The text of [e] with its parentheses
+fn outerText(src: Source, e: Expr): String? {
+    let end = outerEnd(src, e)
+    return if end != null { src.slice(outerStart(e), end) } else { null }
+}
+
+// The text of [e], in parentheses unless it's a single term
+fn asOperand(src: Source, e: Expr): String? {
+    let t = outerText(src, e)
+    if t == null {
+        return null
+    }
+    return if parenthesized.containsKey(e.id()) || isTerm(e) { t } else { "({t})" }
+}
+
+fn isTerm(e: Expr): Bool = match e {
+    Variable(_, _, _) -> true
+    IntLit(_, _, _) -> true
+    FloatLit(_, _, _) -> true
+    StringLit(_, _, _) -> true
+    StringTemplate(_, _, _) -> true
+    CharLit(_, _, _) -> true
+    BoolLit(_, _, _) -> true
+    NullLit(_, _) -> true
+    ThisExpr(_, _) -> true
+    Call(_) -> true
+    Get(_, _, _, _, _) -> true
+    Index(_, _, _, _) -> true
+    ListLit(_, _, _) -> true
+    MapLit(_, _, _) -> true
+    _ -> false
+}
+
+// The `{ ... }` of [b]: from its `{` to just after its `}`
+fn blockSpan(src: Source, b: Block): BlockText? {
+    let k = src.indexAt(b.pos)
+    if k < 0 || src.tokens[k].type != LBRACE {
+        return null
+    }
+    let span = src.braces(b.pos)
+    if span == null {
+        return null
+    }
+    return BlockText(span.start, span.end, span.text)
+}
+
+data BlockText(start: Pos, end: Pos, text: String)
+
+// [text] with [n] spaces more at the start of each line but the first
+fn indentMore(text: String, n: Int): String {
+    let pad = " ".repeat(n)
+    let lines = text.split("\n")
+    return lines.mapIndexed({ i, l -> if i == 0 || l.isBlank() { l } else { pad + l } }).joinToString("\n")
+}
+
+// [text] with up to [n] spaces fewer at the start of each line but the first
+fn indentLess(text: String, n: Int): String {
+    let lines = text.split("\n")
+    return lines.mapIndexed({ i, l ->
+        if i == 0 {
+            l
+        } else {
+            var k = 0
+            while k < n && k < l.length && l[k] == ' ' {
+                k += 1
+            }
+            l.substring(k)
+        }
+    }).joinToString("\n")
+}
+
+// The statements inside a `{ ... }` text, without the braces and the line breaks right inside them, one level less
+// indented
+fn innerOf(braces: String): String {
+    var inner = braces.substring(1, braces.length - 1)
+    if inner.startsWith("\n") {
+        inner = inner.substring(1)
+    }
+    inner = trimEndSpaces(inner)
+    if inner.endsWith("\n") {
+        inner = inner.substring(0, inner.length - 1)
+    }
+    return inner.trim()
+}
+
+fn trimEndSpaces(s: String): String {
+    var end = s.length
+    while end > 0 && (s[end - 1] == ' ' || s[end - 1] == '\t') {
+        end -= 1
+    }
+    return s.substring(0, end)
+}
+
+// ---- Binary operators ----
+
+// `a == b` → `b == a`; `a < b` → `b > a`; `a && b` → `b && a`; `+` and `*` on numbers
+fn flipBinary(src: Source, c: Checker, l: Expr, op: Token, r: Expr, out: MutableList<Intention>) {
+    let flipped = match op.type {
+        EQ_EQ -> "=="
+        BANG_EQ -> "!="
+        AND_AND -> "&&"
+        OR_OR -> "||"
+        LT -> ">"
+        GT -> "<"
+        LT_EQ -> ">="
+        GT_EQ -> "<="
+        PLUS -> if isNumber(c, l) && isNumber(c, r) { "+" } else { "" }
+        STAR -> if isNumber(c, l) && isNumber(c, r) { "*" } else { "" }
+        _ -> ""
+    }
+    let lt = outerText(src, l)
+    let rt = outerText(src, r)
+    let end = outerEnd(src, r)
+    if flipped.isEmpty() || lt == null || rt == null || end == null {
+        return
+    }
+    let title = if flipped == op.text { "Flip '{op.text}'" } else { "Flip '{op.text}' to '{flipped}'" }
+    out.add(Intention(title, "refactor.rewrite", [change(outerStart(l), end, "{rt} {flipped} {lt}")]))
+}
+
+fn isNumber(c: Checker, e: Expr): Bool {
+    let t = c.exprTypes[e.id()]
+    if t == null {
+        return false
+    }
+    let n = norm(t)
+    return n == tInt || n == tFloat
+}
+
+// The opposite of a comparison operator, or ""
+fn inverse(type: TokenType): String = match type {
+    EQ_EQ -> "!="
+    BANG_EQ -> "=="
+    LT -> ">="
+    GT -> "<="
+    LT_EQ -> ">"
+    GT_EQ -> "<"
+    _ -> ""
+}
+
+// `!x` for [e], simplified: `!!a` → `a`, `!(a < b)` → `a >= b`
+fn negated(src: Source, e: Expr): String? {
+    if !parenthesized.containsKey(e.id()) {
+        match e {
+            Unary(op, x, _, _) -> if op.type == BANG {
+                return outerText(src, x)
+            }
+            Binary(l, op, r, _, _) -> {
+                let inv = inverse(op.type)
+                let lt = outerText(src, l)
+                let rt = outerText(src, r)
+                if inv.isNotEmpty() && lt != null && rt != null {
+                    return "{lt} {inv} {rt}"
+                }
+            }
+            BoolLit(value, _, _) -> return if value { "false" } else { "true" }
+            _ -> {}
+        }
+    }
+    let t = asOperand(src, e)
+    return if t != null { "!{t}" } else { null }
+}
+
+// `!(a && b)` → `!a || !b`, with the cursor on the `!`
+fn deMorganIn(src: Source, whole: Expr, operand: Expr, out: MutableList<Intention>) {
+    if !parenthesized.containsKey(operand.id()) {
+        return
+    }
+    match operand {
+        Binary(l, op, r, _, _) -> {
+            if op.type != AND_AND && op.type != OR_OR {
+                return
+            }
+            let nl = negated(src, l)
+            let nr = negated(src, r)
+            let end = outerEnd(src, whole)
+            if nl == null || nr == null || end == null {
+                return
+            }
+            let other = if op.type == AND_AND { "||" } else { "&&" }
+            out.add(Intention("Replace '!(a {op.text} b)' with '!a {other} !b'", "refactor.rewrite", [change(outerStart(whole), end, "{nl} {other} {nr}")]))
+        }
+        _ -> {}
+    }
+}
+
+// `a || b` → `!(!a && !b)`, with the cursor on the operator
+fn deMorganOut(src: Source, whole: Expr, l: Expr, op: Token, r: Expr, out: MutableList<Intention>) {
+    if op.type != AND_AND && op.type != OR_OR {
+        return
+    }
+    let nl = negated(src, l)
+    let nr = negated(src, r)
+    let end = outerEnd(src, whole)
+    if nl == null || nr == null || end == null {
+        return
+    }
+    let other = if op.type == AND_AND { "||" } else { "&&" }
+    out.add(Intention("Replace '{op.text}' with '{other}'", "refactor.rewrite", [change(outerStart(whole), end, "!({nl} {other} {nr})")]))
+}
+
+// ---- Numbers ----
+
+// 255 → 0xFF and 0b11111111; 0xFF and 0b... → 255
+fn numberBases(src: Source, at: Pos, value: Int, out: MutableList<Intention>) {
+    let k = src.indexAt(at)
+    if k < 0 || value < 0 {
+        return
+    }
+    let t = src.tokens[k]
+    let text = t.text.lowercase()
+    let end = Pos(at.line, at.col + t.text.length, at.file)
+    if text.startsWith("0x") || text.startsWith("0b") || text.startsWith("0o") {
+        out.add(Intention("Convert to decimal", "refactor.rewrite", [change(at, end, "{value}")]))
+        return
+    }
+    out.add(Intention("Convert to hexadecimal", "refactor.rewrite", [change(at, end, "0x" + inBase(value, 16))]))
+    out.add(Intention("Convert to binary", "refactor.rewrite", [change(at, end, "0b" + inBase(value, 2))]))
+}
+
+fn inBase(value: Int, base: Int): String {
+    if value == 0 {
+        return "0"
+    }
+    let digits = "0123456789ABCDEF"
+    var n = value
+    var s = ""
+    while n > 0 {
+        s = digits.substring(n % base, n % base + 1) + s
+        n /= base
+    }
+    return s
+}
+
+// ---- if ----
+
+fn ifRewrites(src: Source, e: Expr, condition: Expr, thenBlock: Block, elseBlock: Block?, at: Pos, out: MutableList<Intention>) {
+    let thenSpan = blockSpan(src, thenBlock)
+    let ifEnd = src.endOf(e)
+    if thenSpan == null || ifEnd == null {
+        return
+    }
+    let indent = src.indentOf(at.line)
+    // `if x != null { x } else { y }` → `x ?? y`
+    if elseBlock != null {
+        nullCheckRewrite(src, e, condition, thenBlock, elseBlock, out)
+        return
+    }
+    // `if a { if b { ... } }` → `if a && b { ... }`
+    if thenBlock.statements.size == 1 {
+        match thenBlock.statements[0] {
+            ExprStmt(inner, _, _) -> match inner {
+                IfExpr(c2, then2, else2, _, _) -> {
+                    let span2 = blockSpan(src, then2)
+                    let a1 = andOperand(src, condition)
+                    let a2 = andOperand(src, c2)
+                    if else2 == null && span2 != null && a1 != null && a2 != null {
+                        out.add(Intention("Merge the nested 'if's", "refactor.rewrite", [change(at, ifEnd, "if {a1} && {a2} " + indentLess(span2.text, 4))]))
+                    }
+                }
+                _ -> {}
+            }
+            _ -> {}
+        }
+    }
+    // `if a && b { ... }` → `if a { if b { ... } }`
+    if !parenthesized.containsKey(condition.id()) {
+        match condition {
+            Binary(l, op, r, _, _) -> if op.type == AND_AND {
+                let lt = outerText(src, l)
+                let rt = outerText(src, r)
+                if lt != null && rt != null {
+                    out.add(Intention("Split into nested 'if's", "refactor.rewrite",
+                        [change(at, ifEnd, "if {lt} \{\n{indent}    if {rt} " + indentMore(thenSpan.text, 4) + "\n{indent}\}")]))
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+// [e] as one side of `&&`: in parentheses if it's an `||`
+fn andOperand(src: Source, e: Expr): String? {
+    let t = outerText(src, e)
+    if t == null {
+        return null
+    }
+    if !parenthesized.containsKey(e.id()) {
+        match e {
+            Binary(_, op, _, _, _) -> if op.type == OR_OR {
+                return "({t})"
+            }
+            _ -> {}
+        }
+    }
+    return t
+}
+
+// The single expression a block holds, or null
+fn onlyExpr(b: Block): Expr? = if b.statements.size == 1 {
+    match b.statements[0] {
+        ExprStmt(e, _, _) -> e
+        _ -> null
+    }
+} else {
+    null
+}
+
+// `if x != null { x } else { other }` (or `== null` with the branches the other way) → `x ?? other`
+fn nullCheckRewrite(src: Source, e: Expr, condition: Expr, thenBlock: Block, elseBlock: Block, out: MutableList<Intention>) {
+    let thenValue = onlyExpr(thenBlock)
+    let elseValue = onlyExpr(elseBlock)
+    let end = src.endOf(e)
+    if thenValue == null || elseValue == null || end == null {
+        return
+    }
+    match condition {
+        Binary(l, op, r, _, _) -> {
+            if !(r is NullLit) || (op.type != BANG_EQ && op.type != EQ_EQ) {
+                return
+            }
+            let name = match l {
+                Variable(n, _, _) -> n
+                _ -> ""
+            }
+            let kept = if op.type == BANG_EQ { thenValue } else { elseValue }
+            let other = if op.type == BANG_EQ { elseValue } else { thenValue }
+            let keptName = match kept {
+                Variable(n, _, _) -> n
+                _ -> "-"
+            }
+            let otherText = outerText(src, other)
+            if name.isEmpty() || keptName != name || otherText == null || otherText.contains("\n") {
+                return
+            }
+            out.add(Intention("Replace with '??'", "refactor.rewrite", [change(startOf(e), end, "{name} ?? {otherText}")]))
+        }
+        _ -> {}
+    }
+}
+
+// `} else { if x { ... } }` → `} else if x { ... }`
+fn elseIfRewrite(src: Source, elseBlock: Block, out: MutableList<Intention>) {
+    let span = blockSpan(src, elseBlock)
+    let inner = onlyExpr(elseBlock)
+    if span == null || inner == null || !(inner is IfExpr) {
+        return
+    }
+    let innerText = src.textOf(inner)
+    if innerText == null {
+        return
+    }
+    out.add(Intention("Replace with 'else if'", "refactor.rewrite", [change(span.start, span.end, indentLess(innerText, 4))]))
+}
+
+// ---- Statements: if, for and forEach ----
+
+fn stmtRewrites(src: Source, program: List<Stmt>, cursor: Pos, out: MutableList<Intention>) {
+    for s in allStmts(program) {
+        match s {
+            ExprStmt(e, at, _) -> match e {
+                IfExpr(_, thenBlock, elseBlock, ifAt, _) -> if ifAt.line == cursor.line && elseBlock == null {
+                    let span = blockSpan(src, thenBlock)
+                    let end = src.endOf(e)
+                    if span != null && end != null {
+                        let indent = src.indentOf(ifAt.line)
+                        out.add(Intention("Remove the 'if' and keep its body", "refactor.rewrite", [change(ifAt, end, indentLess(innerOf(span.text), 4))]))
+                        out.add(Intention("Add 'else'", "refactor.rewrite", [change(end, end, " else \{\n{indent}    \n{indent}\}")]))
+                    }
+                }
+                Call(cn) -> if at.line == cursor.line {
+                    forEachToFor(src, cn.callee, cn.args, out)
+                }
+                _ -> {}
+            }
+            ForStmt(names, iterable, body, at, _) -> if at.line == cursor.line && names.size == 1 && !jumps(body.statements) {
+                let span = blockSpan(src, body)
+                let iter = asOperand(src, iterable)
+                if span != null && iter != null {
+                    out.add(Intention("Replace 'for' with 'forEach'", "refactor.rewrite",
+                        [change(at, span.end, "{iter}.forEach \{ {names[0]} ->" + span.text.substring(1))]))
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+// Every statement of [program], in blocks and bodies too
+fn allStmts(program: List<Stmt>): List<Stmt> {
+    let out = mutableListOf<Stmt>()
+    for s in program {
+        stmtsOf(s, out)
+    }
+    for e in allExprs(program) {
+        match e {
+            IfExpr(_, thenBlock, elseBlock, _, _) -> {
+                out.addAll(thenBlock.statements)
+                if elseBlock != null {
+                    out.addAll(elseBlock.statements)
+                }
+            }
+            Lambda(_, body, _, _) -> out.addAll(body.statements)
+            MatchExpr(_, arms, _, _) -> for arm in arms {
+                out.addAll(arm.body.statements)
+            }
+            _ -> {}
+        }
+    }
+    return out
+}
+
+fn stmtsOf(s: Stmt, out: MutableList<Stmt>) {
+    out.add(s)
+    let inner = match s {
+        FnDecl(d) -> d.body.statements
+        ClassDecl(d) -> d.members
+        TestDecl(_, body, _, _) -> body.statements
+        InitBlock(body, _, _) -> body.statements
+        WhileStmt(_, body, _, _) -> body.statements
+        ForStmt(_, _, body, _, _) -> body.statements
+        _ -> []
+    }
+    for x in inner {
+        stmtsOf(x, out)
+    }
+}
+
+// True if [statements] break, continue or return, which a lambda can't do for the loop
+fn jumps(statements: List<Stmt>): Bool {
+    for s in statements {
+        let found = match s {
+            BreakStmt(_, _) -> true
+            ContinueStmt(_, _) -> true
+            ReturnStmt(_, _, _) -> true
+            WhileStmt(_, body, _, _) -> jumps(body.statements)
+            ForStmt(_, _, body, _, _) -> jumps(body.statements)
+            ExprStmt(e, _, _) -> exprJumps(e)
+            LetStmt(d) -> exprJumps(d.value)
+            _ -> false
+        }
+        if found {
+            return true
+        }
+    }
+    return false
+}
+
+fn exprJumps(e: Expr): Bool {
+    let all = mutableListOf<Expr>()
+    walkExpr(e, all)
+    return all.any({ x -> match x {
+        IfExpr(_, thenBlock, elseBlock, _, _) -> jumps(thenBlock.statements) || (elseBlock != null && jumps(elseBlock.statements))
+        MatchExpr(_, arms, _, _) -> arms.any({ arm -> jumps(arm.body.statements) })
+        _ -> false
+    } })
+}
+
+// `items.forEach { x -> ... }` → `for x in items { ... }`
+fn forEachToFor(src: Source, callee: Expr, args: List<Expr>, out: MutableList<Intention>) {
+    if args.size != 1 {
+        return
+    }
+    let obj = match callee {
+        Get(o, name, _, safe, _) -> if name == "forEach" && !safe { o } else { null }
+        _ -> null
+    }
+    let objText = if obj != null { outerText(src, obj) } else { null }
+    match args[0] {
+        Lambda(params, body, at, _) -> {
+            let lambdaEnd = src.endOf(args[0])
+            if obj == null || objText == null || lambdaEnd == null || jumps(body.statements) {
+                return
+            }
+            let start = outerStart(obj)
+            if params == null {
+                // `it` becomes `item`
+                let edits = mutableListOf<TextChange>()
+                edits.add(change(start, Pos(at.line, at.col + 1, at.file), "for item in {objText} \{"))
+                for use in itUses(body) {
+                    edits.add(change(use, Pos(use.line, use.col + 2, use.file), "item"))
+                }
+                out.add(Intention("Replace 'forEach' with 'for'", "refactor.rewrite", edits))
+            } else if params.size == 1 && params[0].type == null {
+                let arrow = arrowAfter(src, params[0].pos)
+                if arrow == null {
+                    return
+                }
+                out.add(Intention("Replace 'forEach' with 'for'", "refactor.rewrite",
+                    [change(start, arrow, "for {params[0].name} in {objText} \{")]))
+            }
+        }
+        _ -> {}
+    }
+}
+
+// Where the `->` after [from] ends
+fn arrowAfter(src: Source, from: Pos): Pos? {
+    let k = src.indexFrom(from)
+    if k < 0 {
+        return null
+    }
+    for i in k..<src.tokens.size {
+        let t = src.tokens[i]
+        if t.type == ARROW {
+            return tokenEnd(t)
+        }
+        if t.type == LBRACE || t.type == RBRACE {
+            return null
+        }
+    }
+    return null
+}
+
+// Where `it` is used in a lambda's [body], not counting lambdas inside it that have their own `it`
+fn itUses(body: Block): List<Pos> {
+    let out = mutableListOf<Pos>()
+    for s in body.statements {
+        itInStmt(s, out)
+    }
+    return out
+}
+
+fn itInStmt(s: Stmt, out: MutableList<Pos>) {
+    let exprs = mutableListOf<Expr>()
+    match s {
+        ExprStmt(e, _, _) -> exprs.add(e)
+        LetStmt(d) -> exprs.add(d.value)
+        AssignStmt(target, _, value, _, _) -> {
+            exprs.add(target)
+            exprs.add(value)
+        }
+        ReturnStmt(value, _, _) -> if value != null {
+            exprs.add(value)
+        }
+        WhileStmt(condition, body, _, _) -> {
+            exprs.add(condition)
+            for x in body.statements {
+                itInStmt(x, out)
+            }
+        }
+        ForStmt(_, iterable, body, _, _) -> {
+            exprs.add(iterable)
+            for x in body.statements {
+                itInStmt(x, out)
+            }
+        }
+        _ -> {}
+    }
+    for e in exprs {
+        itInExpr(e, out)
+    }
+}
+
+fn itInExpr(e: Expr, out: MutableList<Pos>) {
+    match e {
+        Variable(name, at, _) -> if name == "it" {
+            out.add(at)
+        }
+        // A lambda without `->` has its own `it`
+        Lambda(params, body, _, _) -> if params != null {
+            for s in body.statements {
+                itInStmt(s, out)
+            }
+        }
+        IfExpr(condition, thenBlock, elseBlock, _, _) -> {
+            itInExpr(condition, out)
+            for s in thenBlock.statements {
+                itInStmt(s, out)
+            }
+            if elseBlock != null {
+                for s in elseBlock.statements {
+                    itInStmt(s, out)
+                }
+            }
+        }
+        MatchExpr(subject, arms, _, _) -> {
+            if subject != null {
+                itInExpr(subject, out)
+            }
+            for arm in arms {
+                let cond = arm.condition
+                if cond != null {
+                    itInExpr(cond, out)
+                }
+                let guard = arm.guard
+                if guard != null {
+                    itInExpr(guard, out)
+                }
+                for s in arm.body.statements {
+                    itInStmt(s, out)
+                }
+            }
+        }
+        Get(obj, _, _, _, _) -> itInExpr(obj, out)
+        Call(cn) -> {
+            itInExpr(cn.callee, out)
+            for x in cn.args {
+                itInExpr(x, out)
+            }
+            for n in cn.named {
+                itInExpr(n.value, out)
+            }
+        }
+        Unary(_, x, _, _) -> itInExpr(x, out)
+        Binary(l, _, r, _, _) -> {
+            itInExpr(l, out)
+            itInExpr(r, out)
+        }
+        Index(obj, index, _, _) -> {
+            itInExpr(obj, out)
+            itInExpr(index, out)
+        }
+        RangeExpr(a, b, _, _, _) -> {
+            itInExpr(a, out)
+            itInExpr(b, out)
+        }
+        ListLit(items, _, _) -> for x in items {
+            itInExpr(x, out)
+        }
+        MapLit(entries, _, _) -> for entry in entries {
+            itInExpr(entry.key, out)
+            itInExpr(entry.value, out)
+        }
+        StringTemplate(parts, _, _) -> for part in parts {
+            match part {
+                ExprChunk(x) -> itInExpr(x, out)
+                _ -> {}
+            }
+        }
+        TryExpr(x, _, _) -> itInExpr(x, out)
+        IsExpr(x, _, _, _) -> itInExpr(x, out)
+        AsExpr(x, _, _, _, _) -> itInExpr(x, out)
+        _ -> {}
+    }
+}
+
+// ---- Lambdas ----
+
+// `{ it.name }` → `{ user -> user.name }`, and back for a single parameter without a type
+fn lambdaRewrites(src: Source, c: Checker, e: Expr, params: List<Param>?, body: Block, at: Pos, out: MutableList<Intention>) {
+    let afterBrace = Pos(at.line, at.col + 1, at.file)
+    if params == null {
+        let uses = itUses(body)
+        if uses.isEmpty() {
+            return
+        }
+        let name = paramName(c, e)
+        let edits = mutableListOf<TextChange>()
+        edits.add(change(afterBrace, afterBrace, " {name} ->"))
+        for use in uses {
+            edits.add(change(use, Pos(use.line, use.col + 2, use.file), name))
+        }
+        out.add(Intention("Replace 'it' with '{name}'", "refactor.rewrite", edits))
+        return
+    }
+    if params.size != 1 || params[0].type != null || params[0].name == "it" {
+        return
+    }
+    let name = params[0].name
+    let arrow = arrowAfter(src, params[0].pos)
+    if arrow == null {
+        return
+    }
+    // Its uses: the variables with its name, unless a lambda inside has its own `it` (which would change meaning)
+    let all = mutableListOf<Expr>()
+    for s in body.statements {
+        match s {
+            ExprStmt(x, _, _) -> walkExpr(x, all)
+            LetStmt(d) -> {
+                if d.name == name {
+                    return
+                }
+                walkExpr(d.value, all)
+            }
+            ReturnStmt(x, _, _) -> if x != null {
+                walkExpr(x, all)
+            }
+            _ -> return
+        }
+    }
+    let edits = mutableListOf<TextChange>()
+    // `{ user -> ` → `{ `
+    let k = src.indexAt(params[0].pos)
+    if k < 0 {
+        return
+    }
+    edits.add(change(params[0].pos, nextCodeAfter(src, arrow), ""))
+    for x in all {
+        match x {
+            Variable(n, p, _) -> if n == name {
+                edits.add(change(p, Pos(p.line, p.col + n.length, p.file), "it"))
+            }
+            Lambda(ps, _, _, _) -> if ps == null || ps.any({ p -> p.name == name }) {
+                return
+            }
+            _ -> {}
+        }
+    }
+    out.add(Intention("Replace '{name}' with 'it'", "refactor.rewrite", edits))
+}
+
+// Where the code after [p] starts on its line (past spaces), or [p] at the end of a line
+fn nextCodeAfter(src: Source, p: Pos): Pos {
+    if p.line < 1 || p.line > src.lines.size {
+        return p
+    }
+    let line = src.lines[p.line - 1]
+    var col = p.col
+    while col - 1 < line.length && line[col - 1] == ' ' {
+        col += 1
+    }
+    return Pos(p.line, col, p.file)
+}
+
+// A name for a lambda's parameter, from its type: `user` for a User, `item` when it isn't known
+fn paramName(c: Checker, lambda: Expr): String {
+    let t = c.exprTypes[lambda.id()]
+    if t != null {
+        match norm(t) {
+            FnType(params, _) -> if params.size == 1 {
+                let name = simpleName(nonNull(norm(params[0])))
+                if name != null && name.isNotEmpty() && name[0].isLetter() && !["Int", "Float", "Bool", "Char", "Any"].contains(name) {
+                    let n = name.substring(0, 1).lowercase() + name.substring(1)
+                    return if n == "string" { "text" } else { n }
+                }
+            }
+            _ -> {}
+        }
+    }
+    return "item"
+}
+
+// ---- Calls ----
+
+// `move(1, 2)` → `move(x = 1, y = 2)`, and back when the names are in order
+fn namedArgRewrites(c: Checker, callId: Int, args: List<Expr>, named: List<NamedArg>, namedPos: List<Pos>, out: MutableList<Intention>) {
+    let sig = c.callSigs[callId]
+    if sig == null || sig.isBuiltin || c.javaCalls.containsKey(callId) || args.any({ x -> x is Lambda }) {
+        return
+    }
+    let params = sig.params
+    if args.isNotEmpty() && args.size <= params.size && !params.take(args.size).any({ p -> p.vararg }) {
+        let edits = mutableListOf<TextChange>()
+        for i in 0..<args.size {
+            let p = outerStart(args[i])
+            edits.add(change(p, p, "{params[i].name} = "))
+        }
+        out.add(Intention("Add names to the arguments", "refactor.rewrite", edits))
+    }
+    if args.isEmpty() && named.isNotEmpty() && named.size == namedPos.size {
+        // Only when they're in the parameters' order, so leaving the names out keeps their meaning
+        for i in 0..<named.size {
+            if i >= params.size || params[i].name != named[i].name {
+                return
+            }
+        }
+        let edits = mutableListOf<TextChange>()
+        for i in 0..<named.size {
+            edits.add(change(namedPos[i], outerStart(named[i].value), ""))
+        }
+        out.add(Intention("Remove the argument names", "refactor.rewrite", edits))
+    }
+}
+
+// `f(a, b, c)` → each argument on a line of its own, and back
+fn argumentLines(src: Source, args: List<Expr>, named: List<NamedArg>, namedPos: List<Pos>, out: MutableList<Intention>) {
+    // Each argument: where it starts (a named one at its name) and ends
+    let starts = mutableListOf<Pos>()
+    let ends = mutableListOf<Pos>()
+    for x in args {
+        let end = outerEnd(src, x)
+        if end == null || x is Lambda {
+            return
+        }
+        starts.add(outerStart(x))
+        ends.add(end)
+    }
+    for i in 0..<named.size {
+        let end = outerEnd(src, named[i].value)
+        if end == null || i >= namedPos.size {
+            return
+        }
+        starts.add(namedPos[i])
+        ends.add(end)
+    }
+    if starts.size < 2 {
+        return
+    }
+    // In the order they're written
+    let order = (0..<starts.size).toList().sortedBy({ i -> starts[i].line * 100000 + starts[i].col })
+    let first = starts[order[0]]
+    let last = ends[order[order.size - 1]]
+    let openIndex = src.indexFrom(first) - 1
+    if openIndex < 0 || src.tokens[openIndex].type != LPAREN {
+        return
+    }
+    let closeIndex = src.indexFrom(last)
+    if closeIndex < 0 {
+        return
+    }
+    var close = closeIndex
+    // A trailing comma
+    if src.tokens[close].type == COMMA {
+        close = src.nextAfter(close)
+    }
+    if close < 0 || src.tokens[close].type != RPAREN {
+        return
+    }
+    let openPos = tokenEnd(src.tokens[openIndex])
+    let closePos = src.tokens[close].pos
+    let indent = src.indentOf(src.tokens[openIndex].pos.line)
+    if openPos.line == closePos.line {
+        let edits = mutableListOf<TextChange>()
+        edits.add(change(openPos, first, "\n{indent}    "))
+        for k in 1..<order.size {
+            edits.add(change(ends[order[k - 1]], starts[order[k]], ",\n{indent}    "))
+        }
+        edits.add(change(last, closePos, "\n{indent}"))
+        out.add(Intention("Put arguments on separate lines", "refactor.rewrite", edits))
+    } else {
+        let edits = mutableListOf<TextChange>()
+        edits.add(change(openPos, first, ""))
+        for k in 1..<order.size {
+            edits.add(change(ends[order[k - 1]], starts[order[k]], ", "))
+        }
+        edits.add(change(last, closePos, ""))
+        out.add(Intention("Put arguments on one line", "refactor.rewrite", edits))
+    }
+}
+
+// ---- Declarations: visibility, open, let and var, bodies ----
+
+fn declRewrites(src: Source, program: List<Stmt>, cursor: Pos, inClass: Bool, out: MutableList<Intention>) {
+    for s in program {
+        match s {
+            FnDecl(d) -> if d.pos.line == cursor.line {
+                bodyRewrites(src, d, out)
+                if !d.isOverride && d.receiver == null || !inClass {
+                    if onHeader(src, d.name, d.pos, cursor) {
+                        visibilityRewrites(src, d.name, d.pos, d.visibility, out)
+                    }
+                }
+            }
+            LetStmt(d) -> if d.pos.line == cursor.line && onHeader(src, d.name, d.pos, cursor) {
+                visibilityRewrites(src, d.name, d.pos, d.visibility, out)
+            }
+            ClassDecl(d) -> {
+                if d.pos.line == cursor.line && onHeader(src, d.name, d.pos, cursor) {
+                    visibilityRewrites(src, d.name, d.pos, d.visibility, out)
+                    if !d.isInterface {
+                        openRewrite(src, d, out)
+                    }
+                }
+                declRewrites(src, d.members, cursor, true, out)
+            }
+            _ -> {}
+        }
+    }
+    if !inClass {
+        letToVar(src, program, cursor, out)
+    }
+}
+
+// `let x` → `var x`, with the cursor on `let`
+fn letToVar(src: Source, program: List<Stmt>, cursor: Pos, out: MutableList<Intention>) {
+    for s in allStmts(program) {
+        match s {
+            LetStmt(d) -> if !d.mutable && onSpan(src, d.pos, cursor) && src.tokens[src.indexAt(d.pos)].type == LET {
+                out.add(Intention("Change 'let' to 'var'", "refactor.rewrite", [change(d.pos, Pos(d.pos.line, d.pos.col + 3, d.pos.file), "var")]))
+            }
+            _ -> {}
+        }
+    }
+}
+
+// The modifiers before the keyword at [at] (`private open fn`): the index of the first, and of `private` or
+// `protected` if there is one
+fn modifiersBefore(src: Source, at: Pos): List<Int> {
+    let k = src.indexAt(at)
+    if k < 0 {
+        return []
+    }
+    var first = k
+    var visibility = -1
+    var i = k - 1
+    while i >= 0 && src.tokens[i].pos.line == at.line && [OPEN, OVERRIDE, PRIVATE, PROTECTED].contains(src.tokens[i].type) {
+        first = i
+        if src.tokens[i].type == PRIVATE || src.tokens[i].type == PROTECTED {
+            visibility = i
+        }
+        i -= 1
+    }
+    return [first, visibility]
+}
+
+// True if the cursor is on the modifiers, keyword or name of the declaration whose keyword is at [at]
+fn onHeader(src: Source, name: String, at: Pos, cursor: Pos): Bool {
+    let found = modifiersBefore(src, at)
+    if found.isEmpty() || !before(src.tokens[found[0]].pos, cursor) {
+        return false
+    }
+    var i = src.indexAt(at) + 1
+    while i < src.tokens.size && src.tokens[i].pos.line == at.line {
+        if src.tokens[i].text == name {
+            return before(cursor, tokenEnd(src.tokens[i]))
+        }
+        i += 1
+    }
+    return false
+}
+
+// Make a declaration private, protected or public
+fn visibilityRewrites(src: Source, name: String, at: Pos, current: Visibility, out: MutableList<Intention>) {
+    let found = modifiersBefore(src, at)
+    if found.isEmpty() {
+        return
+    }
+    let firstPos = src.tokens[found[0]].pos
+    let v = found[1]
+    for wanted in ["private", "protected", "public"] {
+        let now = match current {
+            Public -> "public"
+            Private -> "private"
+            Protected -> "protected"
+        }
+        if wanted == now {
+            continue
+        }
+        let edit = if v >= 0 {
+            let t = src.tokens[v]
+            let next = nextCodeAfter(src, tokenEnd(t))
+            if wanted == "public" { change(t.pos, next, "") } else { change(t.pos, tokenEnd(t), wanted) }
+        } else {
+            change(firstPos, firstPos, "{wanted} ")
+        }
+        out.add(Intention("Make '{name}' {wanted}", "refactor.rewrite", [edit]))
+    }
+}
+
+// `class Box` → `open class Box`, and back
+fn openRewrite(src: Source, d: ClassNode, out: MutableList<Intention>) {
+    let k = src.indexAt(d.pos)
+    if k < 0 {
+        return
+    }
+    if !d.isOpen {
+        out.add(Intention("Make '{d.name}' open", "refactor.rewrite", [change(d.pos, d.pos, "open ")]))
+        return
+    }
+    var i = k - 1
+    while i >= 0 && src.tokens[i].pos.line == d.pos.line {
+        if src.tokens[i].type == OPEN {
+            let t = src.tokens[i]
+            out.add(Intention("Make '{d.name}' final", "refactor.rewrite", [change(t.pos, nextCodeAfter(src, tokenEnd(t)), "")]))
+            return
+        }
+        i -= 1
+    }
+}
+
+// `fn f(): Int = x` ↔ `fn f(): Int { return x }`
+fn bodyRewrites(src: Source, d: FnNode, out: MutableList<Intention>) {
+    if d.isAbstract {
+        return
+    }
+    let indent = src.indentOf(d.pos.line)
+    if d.expressionBody {
+        let value = onlyExpr(d.body)
+        if value == null {
+            return
+        }
+        let start = outerStart(value)
+        let end = outerEnd(src, value)
+        let text = outerText(src, value)
+        let eq = src.indexFrom(start) - 1
+        if end == null || text == null || eq < 0 || src.tokens[eq].type != EQ {
+            return
+        }
+        let unit = d.returnType == null
+        let body = if unit { text } else { "return {text}" }
+        out.add(Intention("Convert to block body", "refactor.rewrite",
+            [change(src.tokens[eq].pos, end, "\{\n{indent}    " + indentMore(body, 4) + "\n{indent}\}")]))
+        return
+    }
+    if d.body.statements.size != 1 {
+        return
+    }
+    let value = match d.body.statements[0] {
+        ReturnStmt(v, _, _) -> v
+        ExprStmt(v, _, _) -> if d.returnType == null { v } else { null }
+        _ -> null
+    }
+    let span = blockSpan(src, d.body)
+    if value == null || span == null {
+        return
+    }
+    let text = outerText(src, value)
+    if text == null {
+        return
+    }
+    out.add(Intention("Convert to expression body", "refactor.rewrite", [change(span.start, span.end, "= " + indentLess(text, 4))]))
+}

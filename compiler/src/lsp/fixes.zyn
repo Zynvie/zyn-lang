@@ -1,0 +1,491 @@
+// More quick fixes, for the checker's errors: convert a value to the type wanted, change a declared type or return
+// type to the value's, `var` for a `let` that changes, fill in a missing argument, make a class or method open,
+// remove `override` or `open` where it can't be, make a member public, add a return type, and remove `( )` after an
+// interface
+
+import syntax.token.{Pos, TokenType}
+import syntax.ast.{Stmt, Expr, FnNode, ClassNode, pos, tokenEnd}
+import lsp.analysis.{Analysis}
+import lsp.intentions.{Intention, Source, change, allExprs, allDecls}
+import lsp.rewrites.{asOperand, outerStart, outerEnd, modifiersBefore, nextCodeAfter}
+
+// The quick fixes for the diagnostic [msg] at line [line0] and UTF-16 column [col16] (both from 0)
+fn moreFixes(a: Analysis, message: String, line0: Int, col16: Int): List<Intention> {
+    // Without its kind: "Type error: ..."
+    let colon = message.indexOf(": ")
+    let msg = if colon > 0 && message.substring(0, colon).lowercase().endsWith("error") { message.substring(colon + 2) } else { message }
+    let program = a.program
+    if program == null || a.tokens == null || a.checker == null {
+        return []
+    }
+    let src = Source(a)
+    let at = Pos(line0 + 1, col16 + 1, a.file)
+    let out = mutableListOf<Intention>()
+    // "Expected a value of type String, but got Int", and the same for arguments and returns
+    let wanted = between(msg, " of type ", ", but got ") ?? between(msg, " must be ", ", but got ") ?? between(msg, " must return ", ", but got ")
+    let got = valueType(msg)
+    if wanted != null && got != null {
+        let e = exprAt(program, at)
+        if e != null {
+            conversions(src, e, wanted, got, out)
+        }
+        if msg.startsWith("Expected a value of type ") {
+            declaredType(src, program, at, got, out)
+        }
+        if msg.contains(" must return ") && !msg.startsWith("Argument ") {
+            let name = quoted(msg)
+            if name != null {
+                returnType(src, program, name, got, "Change the return type of '{name}' to '{got}'", out)
+            }
+        }
+    }
+    // "Cannot change 'x' because it was declared with 'let'"
+    if msg.startsWith("Cannot change '") && msg.contains("declared with 'let'") {
+        let name = quoted(msg)
+        if name != null {
+            letToVar(src, program, name, at, out)
+        }
+    }
+    // "'f' has no return type, so it can't return a value. Add one: fn f(...): Int"
+    if msg.contains("has no return type, so it can't return a value") {
+        let name = quoted(msg)
+        let type = after(msg, "(...): ")
+        if name != null && type != null {
+            returnType(src, program, name, type, "Add the return type ': {type}'", out)
+        }
+    }
+    // "'f' is missing the argument 'p'"
+    if msg.contains(" is missing the argument '") {
+        let fnName = quoted(msg)
+        let param = between(msg, "missing the argument '", "'")
+        if fnName != null && param != null {
+            missingArgument(src, program, at, fnName, param, out)
+        }
+    }
+    // "'Base' isn't open, so it can't be extended. Declare it as 'open class Base'"
+    if msg.contains("isn't open, so it can't be extended") {
+        let name = quoted(msg)
+        if name != null {
+            for d in classes(program) {
+                if d.name == name && src.indexAt(d.pos) >= 0 {
+                    out.add(Intention("Make '{name}' open", "quickfix", [change(d.pos, d.pos, "open ")]))
+                }
+            }
+        }
+    }
+    // "'speak' in Animal isn't open, so it can't be overridden. Declare it 'open fn speak'"
+    if msg.contains("isn't open, so it can't be overridden") {
+        let name = quoted(msg)
+        let owner = between(msg, "' in ", " isn't open")
+        if name != null && owner != null {
+            for d in classes(program) {
+                if d.name == owner {
+                    for m in d.members {
+                        match m {
+                            FnDecl(f) -> if f.name == name {
+                                out.add(Intention("Make '{owner}.{name}' open", "quickfix", [change(f.pos, f.pos, "open ")]))
+                            }
+                            _ -> {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // "'speak' doesn't override anything. Remove 'override'"; "A private method can't be open"
+    if msg.contains("doesn't override anything. Remove 'override'") {
+        removeModifier(src, at, OVERRIDE, "Remove 'override'", out)
+    }
+    if msg.startsWith("A private method can't be open") {
+        removeModifier(src, at, OPEN, "Remove 'open'", out)
+    }
+    // "'speak' overrides a public method, so it can't be private"
+    if msg.contains("overrides a ") && msg.contains("method, so it can't be") {
+        removeModifier(src, at, PRIVATE, "Make it public", out)
+        removeModifier(src, at, PROTECTED, "Make it public", out)
+    }
+    // "The method 'secret' is private in Box: only Box itself can use it"
+    if msg.startsWith("The property '") || msg.startsWith("The method '") {
+        let name = quoted(msg)
+        let owner = between(msg, " in ", ":")
+        if name != null && owner != null {
+            makePublic(src, program, owner, name, out)
+        }
+    }
+    // "'Speaker' is an interface, so it has no constructor. Remove the ( )"
+    if msg.contains("is an interface, so it has no constructor. Remove the ( )") {
+        let k = src.indexAt(at)
+        if k >= 0 {
+            let lp = src.nextAfter(k)
+            let rp = if lp >= 0 { src.nextAfter(lp) } else { -1 }
+            if lp >= 0 && rp >= 0 && src.tokens[lp].type == LPAREN && src.tokens[rp].type == RPAREN {
+                out.add(Intention("Remove the ( )", "quickfix", [change(src.tokens[lp].pos, tokenEnd(src.tokens[rp]), "")]))
+            }
+        }
+    }
+    // "'List' needs type arguments, like List<Int>"
+    if msg.contains(" needs type arguments, like ") {
+        let name = quoted(msg)
+        let example = after(msg, ", like ")
+        let k = src.indexAt(at)
+        if name != null && example != null && k >= 0 && src.tokens[k].text == name {
+            out.add(Intention("Change to '{example}'", "quickfix", [change(at, tokenEnd(src.tokens[k]), example)]))
+        }
+    }
+    return out
+}
+
+// ---- Reading messages ----
+
+// The first '...' in [msg]
+fn quoted(msg: String): String? = between(msg, "'", "'")
+
+// The text between [from] and the next [to] in [msg]
+fn between(msg: String, from: String, to: String): String? {
+    let start = msg.indexOf(from)
+    if start < 0 {
+        return null
+    }
+    let rest = msg.substring(start + from.length)
+    let end = rest.indexOf(to)
+    return if end < 0 { null } else { rest.substring(0, end) }
+}
+
+// What follows [from] in [msg], to its end
+fn after(msg: String, from: String): String? {
+    let start = msg.indexOf(from)
+    return if start < 0 { null } else { msg.substring(start + from.length).trim() }
+}
+
+// The type after "but got " (without any hint after it)
+fn valueType(msg: String): String? {
+    let t = after(msg, ", but got ")
+    if t == null {
+        return null
+    }
+    var s = t
+    for stop in [". ", " (", ": "] {
+        let i = s.indexOf(stop)
+        if i >= 0 {
+            s = s.substring(0, i)
+        }
+    }
+    return s
+}
+
+// ---- Finding code ----
+
+// The outermost expression whose position is [at]
+fn exprAt(program: List<Stmt>, at: Pos): Expr? {
+    for e in allExprs(program) {
+        let p = e.pos()
+        if p.line == at.line && p.col == at.col {
+            return e
+        }
+    }
+    return null
+}
+
+fn classes(program: List<Stmt>): List<ClassNode> {
+    let out = mutableListOf<ClassNode>()
+    let decls = mutableListOf<Stmt>()
+    allDecls(program, decls)
+    for d in decls {
+        match d {
+            ClassDecl(c) -> out.add(c)
+            _ -> {}
+        }
+    }
+    return out
+}
+
+// ---- Fixes ----
+
+// What a value of type [type] can be when nothing better is known, as code: "" for a String, 0 for an Int...
+fn zeroValue(type: String): String? = if type.endsWith("?") { "null" } else {
+    match type {
+        "String" -> "\"\""
+        "Int" -> "0"
+        "Float" -> "0.0"
+        "Bool" -> "false"
+        "Char" -> "' '"
+        _ -> if type.startsWith("List<") || type.startsWith("MutableList<") { "[]" } else if type.startsWith("Map<") || type.startsWith("MutableMap<") { "[:]" } else { null }
+    }
+}
+
+// An Int where a String is wanted: `.toString()`; Int and Float the other way; `?? default` for a nullable value
+fn conversions(src: Source, e: Expr, wanted: String, got: String, out: MutableList<Intention>) {
+    let text = asOperand(src, e)
+    let end = outerEnd(src, e)
+    if text == null || end == null {
+        return
+    }
+    let start = outerStart(e)
+    if wanted == "String" && got != "String" && got != "null" && !got.endsWith("?") {
+        out.add(Intention("Convert to String with toString()", "quickfix", [change(start, end, "{text}.toString()")]))
+    }
+    if wanted == "Float" && got == "Int" {
+        out.add(Intention("Convert to Float with toFloat()", "quickfix", [change(start, end, "{text}.toFloat()")]))
+    }
+    if wanted == "Int" && got == "Float" {
+        out.add(Intention("Convert to Int with toInt()", "quickfix", [change(start, end, "{text}.toInt()")]))
+    }
+    if got == wanted + "?" {
+        let zero = zeroValue(wanted)
+        if zero != null {
+            out.add(Intention("Use '?? {zero}' when it's null", "quickfix", [change(end, end, " ?? {zero}")]))
+        }
+    }
+}
+
+// `let x: String = 5` → `let x: Int = 5`
+fn declaredType(src: Source, program: List<Stmt>, at: Pos, got: String, out: MutableList<Intention>) {
+    if got == "null" {
+        return
+    }
+    let decls = mutableListOf<Stmt>()
+    allDecls(program, decls)
+    for d in decls {
+        match d {
+            LetStmt(l) -> {
+                let type = l.type
+                let valueAt = l.value.pos()
+                if type != null && valueAt.line == at.line && valueAt.col == at.col {
+                    let end = typeEnd(src, type.pos())
+                    if end != null {
+                        out.add(Intention("Change the type of '{l.name}' to '{got}'", "quickfix", [change(type.pos(), end, got)]))
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+// Where a written type that starts at [start] ends: before the `=`, `{` or line break after it
+fn typeEnd(src: Source, start: Pos): Pos? {
+    let k = src.indexAt(start)
+    if k < 0 {
+        return null
+    }
+    var depth = 0
+    var last = k
+    var i = k
+    while i < src.tokens.size {
+        let t = src.tokens[i]
+        if t.type == LT || t.type == LPAREN {
+            depth += 1
+        } else if (t.type == GT || t.type == RPAREN) && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && (t.type == EQ || t.type == LBRACE || t.type == NEWLINE || t.type == COMMA || t.type == RPAREN || t.type == EOF) {
+            break
+        }
+        last = i
+        i += 1
+    }
+    return tokenEnd(src.tokens[last])
+}
+
+// The return type of the function [name]: changed to [type], or added after its parameters
+fn returnType(src: Source, program: List<Stmt>, name: String, type: String, title: String, out: MutableList<Intention>) {
+    let decls = mutableListOf<Stmt>()
+    allDecls(program, decls)
+    for d in decls {
+        match d {
+            FnDecl(f) -> if f.name == name {
+                let written = f.returnType
+                if written != null {
+                    let end = typeEnd(src, written.pos())
+                    if end != null {
+                        out.add(Intention(title, "quickfix", [change(written.pos(), end, type)]))
+                    }
+                } else {
+                    let close = paramsEnd(src, f)
+                    if close != null {
+                        out.add(Intention(title, "quickfix", [change(close, close, ": {type}")]))
+                    }
+                }
+                return
+            }
+            _ -> {}
+        }
+    }
+}
+
+// Just after the `)` that ends [f]'s parameters
+fn paramsEnd(src: Source, f: FnNode): Pos? {
+    let k = src.indexAt(f.pos)
+    if k < 0 {
+        return null
+    }
+    var depth = 0
+    var i = k
+    while i < src.tokens.size {
+        let t = src.tokens[i]
+        if t.type == LPAREN {
+            depth += 1
+        } else if t.type == RPAREN {
+            depth -= 1
+            if depth == 0 {
+                return tokenEnd(t)
+            }
+        } else if t.type == LBRACE || (t.type == EQ && depth == 0) {
+            return null
+        }
+        i += 1
+    }
+    return null
+}
+
+// `let count = 0` → `var count = 0`: the nearest `let` of that name before [at]
+fn letToVar(src: Source, program: List<Stmt>, name: String, at: Pos, out: MutableList<Intention>) {
+    let decls = mutableListOf<Stmt>()
+    allDecls(program, decls)
+    var best: Pos? = null
+    for d in decls {
+        match d {
+            LetStmt(l) -> if l.name == name && !l.mutable && (l.pos.line < at.line || (l.pos.line == at.line && l.pos.col < at.col)) {
+                let k = src.indexAt(l.pos)
+                if k >= 0 && src.tokens[k].type == LET {
+                    best = l.pos
+                }
+            }
+            _ -> {}
+        }
+    }
+    let p = best
+    if p != null {
+        out.add(Intention("Change 'let' to 'var'", "quickfix", [change(p, Pos(p.line, p.col + 3, p.file), "var")]))
+    }
+}
+
+// `move(1)` → `move(1, y = 0)`, when the missing parameter's type has an obvious value
+fn missingArgument(src: Source, program: List<Stmt>, at: Pos, fnName: String, param: String, out: MutableList<Intention>) {
+    // The parameter's written type, from the function's declaration in this file
+    var typeText: String? = null
+    let decls = mutableListOf<Stmt>()
+    allDecls(program, decls)
+    for d in decls {
+        match d {
+            FnDecl(f) -> if f.name == fnName {
+                for p in f.params {
+                    let t = p.type
+                    if p.name == param && t != null {
+                        let end = typeEnd(src, t.pos())
+                        if end != null {
+                            typeText = src.slice(t.pos(), end)
+                        }
+                    }
+                }
+            }
+            DataDecl(dn) -> if dn.name == fnName {
+                for p in dn.fields {
+                    let t = p.type
+                    if p.name == param && t != null {
+                        let end = typeEnd(src, t.pos())
+                        if end != null {
+                            typeText = src.slice(t.pos(), end)
+                        }
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+    let zero = zeroValue(typeText ?? "")
+    if zero == null {
+        return
+    }
+    // The call's `)`: the first one at the call's depth after its `(`
+    let k = src.indexFrom(at)
+    if k < 0 {
+        return
+    }
+    var i = k
+    while i < src.tokens.size && src.tokens[i].type != LPAREN {
+        if src.tokens[i].type == NEWLINE {
+            return
+        }
+        i += 1
+    }
+    let openIndex = i
+    var depth = 0
+    while i < src.tokens.size {
+        let t = src.tokens[i]
+        if t.type == LPAREN || t.type == LBRACKET || t.type == LBRACE {
+            depth += 1
+        } else if t.type == RPAREN || t.type == RBRACKET || t.type == RBRACE {
+            depth -= 1
+            if depth == 0 {
+                let empty = i == src.nextAfter(openIndex)
+                out.add(Intention("Add the argument '{param} = {zero}'", "quickfix", [change(t.pos, t.pos, (if empty { "" } else { ", " }) + "{param} = {zero}")]))
+                return
+            }
+        }
+        i += 1
+    }
+}
+
+// Removes the modifier [type] (`override`, `open`, ...) before the declaration keyword at [at]
+fn removeModifier(src: Source, at: Pos, type: TokenType, title: String, out: MutableList<Intention>) {
+    let k = src.indexAt(at)
+    if k < 0 {
+        return
+    }
+    var i = k - 1
+    while i >= 0 && src.tokens[i].pos.line == at.line {
+        let t = src.tokens[i]
+        if t.type == type {
+            out.add(Intention(title, "quickfix", [change(t.pos, nextCodeAfter(src, tokenEnd(t)), "")]))
+            return
+        }
+        i -= 1
+    }
+}
+
+// Takes `private` or `protected` off the member [name] of the class [owner] in this file
+fn makePublic(src: Source, program: List<Stmt>, owner: String, name: String, out: MutableList<Intention>) {
+    for d in classes(program) {
+        if d.name != owner {
+            continue
+        }
+        var at: Pos? = null
+        for m in d.members {
+            match m {
+                FnDecl(f) -> if f.name == name {
+                    at = f.pos
+                }
+                LetStmt(l) -> if l.name == name {
+                    at = l.pos
+                }
+                _ -> {}
+            }
+        }
+        for cp in d.params {
+            if cp.param.name == name {
+                at = cp.param.pos
+            }
+        }
+        let p = at
+        if p == null {
+            continue
+        }
+        let found = modifiersBefore(src, p)
+        if found.size == 2 && found[1] >= 0 {
+            let t = src.tokens[found[1]]
+            out.add(Intention("Make '{name}' public", "quickfix", [change(t.pos, nextCodeAfter(src, tokenEnd(t)), "")]))
+        } else {
+            // A constructor property: `private let x` before the name
+            let k = src.indexAt(p)
+            var i = k - 1
+            while i >= 0 && i >= k - 3 {
+                let t = src.tokens[i]
+                if t.type == PRIVATE || t.type == PROTECTED {
+                    out.add(Intention("Make '{name}' public", "quickfix", [change(t.pos, nextCodeAfter(src, tokenEnd(t)), "")]))
+                    return
+                }
+                i -= 1
+            }
+        }
+    }
+}
