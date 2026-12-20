@@ -156,7 +156,8 @@ fn runCases(cases: List<Case>, mine: (Int) -> Bool, native: Bool, jvm: Bool, upd
                 problem = compare("{c.path} ({mode} --native)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
                     Ran(built.exitCode, withoutCode(built.output, mode), ""), false)
             }
-            if problem == null && jvm && expected.exitCode != 65 && c.kind != COMMAND && c.kind != SCRIPT {
+            // Programs that use C headers can only be native
+            if problem == null && jvm && expected.exitCode != 65 && c.kind != COMMAND && c.kind != SCRIPT && !usesC(c) {
                 let ran = runCase(c, prepare(c), jvmCompiler, [mode, "--jvm"])
                 problem = compare("{c.path} ({mode} --jvm)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
                     Ran(ran.exitCode, withoutCode(ran.output, mode), ""), false)
@@ -300,6 +301,15 @@ fn usesJava(c: Case): Bool {
     let path = if c.kind == FOLDER { "tests/{c.path}/main.zyn" } else { "tests/{c.path}.zyn" }
     return match readFile(path) {
         Ok(text) -> text.lines().any({ line -> line.startsWith("jimport ") })
+        Err(_) -> false
+    }
+}
+
+// True if the case's program imports C headers
+fn usesC(c: Case): Bool {
+    let path = if c.kind == FOLDER { "tests/{c.path}/main.zyn" } else { "tests/{c.path}.zyn" }
+    return match readFile(path) {
+        Ok(text) -> text.lines().any({ line -> line.startsWith("cimport ") })
         Err(_) -> false
     }
 }

@@ -803,7 +803,7 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         members.add("    public static void zyn$init() \{", 0)
         members.add("        if (zyn$started) return;", 0)
         members.add("        zyn$started = true;", 0)
-        let code = file.statements.filter({ s -> !(s is FnDecl) && !(s is TestDecl) && !(s is ClassDecl) && !(s is ImportStmt) })
+        let code = file.statements.filter({ s -> !(s is FnDecl) && !(s is TestDecl) && !(s is ClassDecl) && !(s is ImportStmt) && !(s is CImportStmt) })
         let gen = newGen("zyn$init", true, TVoid, capturedInside(code), "        ")
         gen.curLine = 0
         initImports(gen)
@@ -1627,6 +1627,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             EnumDecl(_) -> {}
             ClassDecl(_) -> {}
             ImportStmt(_, _, _, _, _, _) -> {}
+            CImportStmt(_, _, _, _, _) -> {}
             _ -> jvmNotYet("this statement", s.pos())
         }
     }

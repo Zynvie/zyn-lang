@@ -123,13 +123,15 @@ public class Server {
         server.createContext("/", exchange -> {
             String auth = exchange.getRequestHeaders().getFirst("Authorization");
             File file = new File("served" + exchange.getRequestURI().getPath());
+            // Read what's sent first, even when it's refused: answering first can break the client's upload
+            byte[] sent = exchange.getRequestBody().readAllBytes();
             int status;
             byte[] body = new byte[0];
             if (auth == null) status = 401;
             else if (!auth.equals(basic) && !auth.equals("Bearer t0ken")) status = 403;
             else if (exchange.getRequestMethod().equals("PUT")) {
                 file.getParentFile().mkdirs();
-                Files.write(file.toPath(), exchange.getRequestBody().readAllBytes());
+                Files.write(file.toPath(), sent);
                 status = 201;
             } else if (file.isFile()) {
                 body = Files.readAllBytes(file.toPath());

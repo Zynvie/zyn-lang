@@ -250,6 +250,8 @@ enum Stmt {
     // With [java], it's `jimport java.util.UUID` or `jimport java.util.{List as JList, UUID}`: Java classes.
     // [aliases] maps an imported class's name (the last part of [path], or one of [names]) to the name it's used by
     ImportStmt(path: List<String>, names: List<ImportName>?, pos: Pos, id: Int, java: Bool, aliases: Map<String, ImportName>)
+    // `cimport "sqlite3.h" as sql`: a C header's functions and constants, used as sql.sqlite3_open(...) (native only)
+    CImportStmt(header: String, alias: String, pos: Pos, aliasPos: Pos, id: Int)
     // `test "name" { ... }`
     TestDecl(name: String, body: Block, pos: Pos, id: Int)
 }
@@ -364,6 +366,7 @@ fn Stmt.pos(): Pos = match this {
     ClassDecl(d) -> d.pos
     InitBlock(_, p, _) -> p
     ImportStmt(_, _, p, _, _, _) -> p
+    CImportStmt(_, _, p, _, _) -> p
     TestDecl(_, _, p, _) -> p
 }
 
@@ -383,6 +386,7 @@ fn stmtId(s: Stmt): Int = match s {
     ClassDecl(d) -> d.id
     InitBlock(_, _, i) -> i
     ImportStmt(_, _, _, i, _, _) -> i
+    CImportStmt(_, _, _, _, i) -> i
     TestDecl(_, _, _, i) -> i
 }
 
@@ -393,6 +397,7 @@ fn isDeclaration(s: Stmt): Bool = match s {
     EnumDecl(_) -> true
     ClassDecl(_) -> true
     ImportStmt(_, _, _, _, _, _) -> true
+    CImportStmt(_, _, _, _, _) -> true
     TestDecl(_, _, _, _) -> true
     _ -> false
 }

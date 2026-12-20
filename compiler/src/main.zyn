@@ -46,6 +46,7 @@ import apidoc.{writeApiDocs}
 import publish.{pomOf, artifactMetadata, snapshotMetadata, snapshotBuildNumber, PublishedFile}
 import debug.{dumpTokens, dumpTree, dumpJavaClass}
 import check.java.{JavaClasses}
+import check.cheaders.{cIncludeDirs}
 import check.checker.{Checker}
 import check.modules.{ModuleLoader, javaClassesFor}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION}
@@ -57,7 +58,7 @@ import gen.jvm.{JvmCompiler, jvmClassName}
 import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText}
 import check.java.{jdkCommand}
 import format.{format}
-import gen.zig.{buildExecutable, nativeDebug, buildsForWindows, zynHome, hashName, onWindows}
+import gen.zig.{buildExecutable, nativeDebug, nativeFlags, buildsForWindows, zynHome, hashName, onWindows}
 import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize, givenFolder, relativeTo}
 import json.{parseJson, write}
 import lsp.analysis.{analyzeText, dumpAnalysis}
@@ -1120,6 +1121,10 @@ fn makeFolderFor(file: String) {
 // of resources/ (the project's, or next to the file), and the libraries it runs with (a "fat jar")
 fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, extra: List<String>) {
     let checked = check(program, true) ?? exit(65)
+    if checked.checker.usesC {
+        eprintln("Error: {program.name} uses C (cimport), so it can't be a jar: build it with zyn build --native")
+        exit(64)
+    }
     let built = compileForJvm(program, checked)
     let java = checked.checker.loader.java
     let project = ws.project
@@ -1477,6 +1482,9 @@ fn debugTarget(launch: Launch, say: (String) -> Unit): Result<Prepared, String> 
     if checked == null {
         return Err("{program.name} has errors: see the debug console")
     }
+    if checked.checker.usesC {
+        return Err("{program.name} uses C (cimport), which the debugger can't run: build it with zyn build --native --debug and use lldb or gdb")
+    }
     if checked.checker.usesJava || launch.jvm {
         // On the JVM, as zyn run runs it: Zyn's debugger for the JVM takes over
         let built = compileForJvm(program, checked)
@@ -1587,11 +1595,18 @@ fn run(args: List<String>, testMode: Bool) {
     }
     if backend != "native" {
         let checked = check(program, true) ?? exit(65)
-        if backend == "jvm" || checked.checker.usesJava {
+        // A program that uses C (cimport) runs natively, whatever runs the others
+        if checked.checker.usesC {
+            if backend == "jvm" {
+                eprintln(cOnlyNative(program.name))
+                exit(64)
+            }
+        } else if backend == "jvm" || checked.checker.usesJava {
             exit(runOnJvm(program, checked, testMode, programArgs, false).exitCode)
+        } else {
+            // With the interpreter, as zyn run does
+            exit(interpret(checked.checker.loader, checked.program, checked.prelude, program.name, testMode, programArgs, false).exitCode)
         }
-        // With the interpreter, as zyn run does
-        exit(interpret(checked.checker.loader, checked.program, checked.prelude, program.name, testMode, programArgs, false).exitCode)
     }
     let c = compileToC(program, testMode) ?? exit(65)
     let exe = builtProgram(c, file, testMode)
@@ -1731,11 +1746,17 @@ fn testFile(target: Program, backend: String, say: (String) -> Unit): CommandRes
         if checked == null {
             return null
         }
-        if backend == "jvm" || checked.checker.usesJava {
+        if checked.checker.usesC {
+            if backend == "jvm" {
+                say(cOnlyNative(target.name))
+                return null
+            }
+        } else if backend == "jvm" || checked.checker.usesJava {
             return runOnJvm(target, checked, true, [], true)
+        } else {
+            let r = interpret(checked.checker.loader, checked.program, checked.prelude, target.name, true, [], true)
+            return CommandResult(r.exitCode, r.output, "")
         }
-        let r = interpret(checked.checker.loader, checked.program, checked.prelude, target.name, true, [], true)
-        return CommandResult(r.exitCode, r.output, "")
     }
     let c = compileToC(target, true, say)
     if c == null {
@@ -1858,6 +1879,8 @@ data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
 // Type-checks a program, and shows its errors (or, if there are none and [showWarnings], its warnings) like `zyn run`
 // does ([say] shows them: by default on stderr). Null if it has errors
 fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> eprintln(text) }): Checked? {
+    // A project's folders of C headers, for cimport
+    cIncludeDirs = target.project?.native?.includeDirs ?? []
     let text = if target.modules.isNotEmpty() { "" } else { read(target.path, target.name) }
     let parsed = catchingErrors({ Parser(Lexer(text, target.name).tokenize()).parseProgram() })
     let at = Pos(1, 1, target.name)
@@ -2070,8 +2093,30 @@ fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text ->
         return null
     }
     let files = programFiles(checked.checker, checked.program, checked.prelude, target.name)
-    return NativeCompiler(checked.checker, target.name).compile(files, testMode)
+    let c = NativeCompiler(checked.checker, target.name).compile(files, testMode)
+    if !checked.checker.usesC {
+        nativeFlags = []
+        return c
+    }
+    // cimport: the headers' folders, and the project's libraries
+    let native = target.project?.native
+    let flags = mutableListOf<String>()
+    for d in checked.checker.cFolders + (native?.includeDirs ?? []) {
+        flags.addAll(["-I", d])
+    }
+    for d in native?.libraryDirs ?? [] {
+        flags.addAll(["-L", d])
+    }
+    for l in native?.libraries ?? [] {
+        flags.add("-l{l}")
+    }
+    nativeFlags = flags
+    // In the C too, so a change of libraries builds the program again
+    return c + "\n// C compiler flags: {flags.joinToString(" ")}\n"
 }
+
+// What zyn says when a program that uses C (cimport) is to run on the JVM
+fn cOnlyNative(name: String): String = "Error: {name} uses C (cimport), so it only runs natively: use --native, or leave out --jvm"
 
 fn show(problem: Problem): String = formatError(problem.kind, problem.message, problem.pos)
 

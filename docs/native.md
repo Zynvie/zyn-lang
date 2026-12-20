@@ -38,6 +38,81 @@ zyn build --native --target all app.zyn        # one for each system below
 | `macos-arm` | macOS, Apple silicon |
 | `windows` | Windows, x86-64 |
 
+## C libraries
+
+`cimport` reads a C header, and its functions and constants are then used through the name after `as`:
+
+```zyn
+cimport "math.h" as m
+cimport "string.h" as s
+
+println(m.sqrt(2.0))
+println(m.pow(2.0, 10.0))
+println(s.strlen("hello"))
+```
+
+A program with `cimport` is native only: `zyn run` and `zyn test` build it natively by themselves, and `--jvm` or a jar gives an error. The header is looked for next to the file, in the project's `includeDir`s, and in the C library's headers (Zig has them for every system), so `stdio.h`, `stdlib.h`, `math.h` and the rest work without installing anything.
+
+C's types become Zyn's:
+
+| C | Zyn |
+|---|---|
+| `char`, `short`, `int`, `long`, `size_t`, `int64_t`, ... | `Int` |
+| `float`, `double` | `Float` |
+| `bool` | `Bool` |
+| `char *`, `const char *` | `String?` (`NULL` is `null`) |
+| any other pointer | `CPointer?` |
+| `void` (as a result) | `Unit` |
+
+Strings are copied each way: a Zyn string is passed as a `NUL`-ended `const char *`, and a `char *` that comes back is copied into a Zyn string. `#define` constants that are numbers or strings work too, like `libc.EXIT_FAILURE`. Functions that take a struct by value, a function pointer or a variable number of arguments (like `printf`) can't be called; using one says why.
+
+### Pointers
+
+A `CPointer` is memory that C gave you. Its methods read and write it, at an offset in bytes:
+
+```zyn
+cimport "stdlib.h" as libc
+
+let p = libc.calloc(2, 8)
+if p != null {
+    p.writeInt64(42)
+    p.writeFloat64(1.5, 8)
+    println(p.readInt64())
+    println(p.readFloat64(8))
+    libc.free(p)
+}
+```
+
+| Method | Does |
+|---|---|
+| `readByte(offset)`, `readInt32`, `readInt64`, `readFloat32`, `readFloat64` | Reads a number |
+| `readPointer(offset)` | Reads a pointer, giving `CPointer?` |
+| `readString(offset)` | Reads a `NUL`-ended string |
+| `writeByte(value, offset)`, `writeInt32`, `writeInt64`, `writeFloat32`, `writeFloat64`, `writePointer` | Writes one |
+| `offset(bytes)` | A pointer further on |
+
+The offset is 0 when it's left out. Nothing checks these: like in C, reading past the memory, or after `free`, is undefined. A C function that gives back a value through a pointer (like `sqlite3_open(path, &db)`) takes memory from `calloc`, and `readPointer()` gets the value out of it.
+
+### Libraries
+
+A C library's functions are in its own library file, so a project names it in the build file's `native` block:
+
+```zyn build
+native {
+    library("sqlite3")
+    includeDir("include")
+    libraryDir("lib")
+}
+```
+
+```zyn ignore
+cimport "sqlite3.h" as sql
+
+println(sql.sqlite3_libversion())
+```
+
+`library("sqlite3")` links `libsqlite3`, found in the `libraryDir`s and the system's usual places. `includeDir` adds a folder for headers. Both are relative to the project's folder. A header with only `static inline` functions needs no library.
+
 ## Debugging
 
 `--debug` builds an executable for a C debugger like lldb or gdb. Their breakpoints, steps and stack traces then use your Zyn files and lines, and so does a crash:
@@ -65,6 +140,6 @@ Deep recursion works (programs get a large stack), and endless recursion gives a
 
 The language is the same; only a few things differ from the JVM:
 
-- Native programs can't use [Java libraries](java-interop.md).
+- Native programs can't use [Java libraries](java-interop.md), and JVM programs can't use [C headers](#c-libraries).
 - `uppercase()`, `lowercase()` and `isLetter()` know ASCII and Latin-1 letters (é → É), not yet every alphabet.
 - Errors show the line they happened on, but not the column.

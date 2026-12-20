@@ -1025,6 +1025,12 @@ class LanguageServer(let output: (Json) -> Unit) {
             return null
         }
         let call = callOf(a, node)
+        if call != null {
+            let header = c.cCallHeaders[call.id]
+            if header != null {
+                return "*From the C header* `{header}`"
+            }
+        }
         let sig = if call != null { c.callSigs[call.id] } else { null }
         let declared = match node {
             StmtNode(s) -> s.pos()
@@ -1107,6 +1113,9 @@ class LanguageServer(let output: (Json) -> Unit) {
             return null
         }
         let call = callOf(a, node)
+        if call != null && c.cCallHeaders.containsKey(call.id) {
+            return null
+        }
         // Declared in Zyn code: its comment
         let decl = match node {
             StmtNode(s) -> match s {
@@ -1886,10 +1895,11 @@ class LanguageServer(let output: (Json) -> Unit) {
             EnumDecl(_) -> false
             ClassDecl(_) -> false
             ImportStmt(_, _, _, _, _, _) -> false
+            CImportStmt(_, _, _, _, _) -> false
             TestDecl(_, _, _, _) -> false
             _ -> true
         } })
-        let runAt = if main != null { main } else if script != null { program.find({ s -> !(s is ImportStmt) }) } else { null }
+        let runAt = if main != null { main } else if script != null { program.find({ s -> !(s is ImportStmt) && !(s is CImportStmt) }) } else { null }
         if runAt != null {
             lens(runAt.pos().line, "▶ Run", "zyn.run", [jstr(uri)])
             if debugCommands {

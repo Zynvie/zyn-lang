@@ -18,6 +18,8 @@ import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tA
 import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader, stdHint}
 import check.suggest.{didYouMean}
+import check.cheaders.{CHeader, CFunction, CConstant, CKind, readHeader, cIncludeDirs}
+import paths.{absolutePath, parentOf}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
 import check.java.{PRIMITIVE_ARRAYS, isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, JavaClasses, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop}
@@ -56,7 +58,7 @@ data BoundArg(index: Int, arg: Expr)
 // exception's class)
 let CATCHING_DOC = "Runs a block and gives its value as `Ok`, or `Err` with the Java exception that stopped it, if it's of the class between `< >` (or a subclass). Other exceptions go on as if it weren't there. `catching<IOException> \{ readConfig() \}` gives a `Result<Config, IOException>`."
 
-let builtinTypes = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Bytes", "Any", "Nothing", "ByteArray", "ShortArray",
+let builtinTypes = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Bytes", "CPointer", "Any", "Nothing", "ByteArray", "ShortArray",
     "IntArray", "LongArray", "FloatArray", "DoubleArray", "CharArray", "BoolArray"]
 let genericBuiltins = ["List": 1, "MutableList": 1, "Set": 1, "MutableSet": 1, "Map": 2, "MutableMap": 2, "Array": 1]
 
@@ -272,6 +274,17 @@ class Checker(let loader: ModuleLoader) {
 
     // True if the program uses Java classes (then it needs the JVM)
     var usesJava = false
+    // cimport: true if the program uses C (then it only runs natively), the headers it uses, what each C call and
+    // constant is (by the call's and the Get's id), and the CPointer methods called (by the call's id)
+    var usesC = false
+    let cHeaders = mutableListOf<CHeader>()
+    let cCalls = mutableMapOf<Int, CFunction>()
+    let cConstants = mutableMapOf<Int, CConstant>()
+    // The header of each C function call, by call id (for hover)
+    let cCallHeaders = mutableMapOf<Int, String>()
+    let cPointerCalls = mutableMapOf<Int, String>()
+    // The folders of the files with a cimport, where their own headers are
+    let cFolders = mutableListOf<String>()
     // Where the latest jimport is (for errors about classes missing from the classpath)
     var javaPos = Pos(0, 0, "")
     // Calls of Java methods and constructors (by the CallNode's id)
@@ -562,6 +575,20 @@ class Checker(let loader: ModuleLoader) {
                     FnSym(f) -> result.add(MemberInfo(n, null, [sigOf(f)]))
                     ConstructorSym(sig, _, _, _) -> result.add(MemberInfo(n, null, [sig]))
                     _ -> {}
+                }
+            }
+            result
+        }
+        // math.: the header's callable functions and its constants
+        CHeaderSym(h) -> {
+            let result = mutableListOf<MemberInfo>()
+            for n in h.names() {
+                let f = h.functions[n]
+                let c = h.constants[n]
+                if f != null && f.problem == null {
+                    result.add(MemberInfo(n, null, [Sig(n, [], null, f.params.map({ p -> SigParam(p.name, cType(p.kind), false, false) }), cType(f.returns), KindFunction)]))
+                } else if c != null {
+                    result.add(MemberInfo(n, constantType(c.kind)))
                 }
             }
             result
@@ -1124,6 +1151,7 @@ class Checker(let loader: ModuleLoader) {
                 } else {
                     importModule(path, names, at)
                 }
+                CImportStmt(header, alias, at, aliasPos, _) -> importC(header, alias, at, aliasPos)
                 _ -> {}
             }
         }
@@ -2165,6 +2193,120 @@ class Checker(let loader: ModuleLoader) {
         }
         error(failure, e.pos())
         return null
+    }
+
+    // ---- C headers (cimport) ----
+
+    // `cimport "math.h" as math`: reads the header (from the file's folder, the project's include folders or the
+    // system's) and names it
+    fn importC(header: String, alias: String, at: Pos, aliasPos: Pos) {
+        usesC = true
+        let dirs = mutableListOf<String>()
+        let folder = parentOf(absolutePath(at.file))
+        if folder != null {
+            dirs.add(folder)
+            if !cFolders.contains(folder) {
+                cFolders.add(folder)
+            }
+        }
+        dirs.addAll(cIncludeDirs)
+        match readHeader(header, dirs, null) {
+            Ok(h) -> {
+                if !cHeaders.any({ other -> other.header == h.header }) {
+                    cHeaders.add(h)
+                }
+                defineSymbol(scope, alias, CHeaderSym(h), aliasPos)
+            }
+            Err(message) -> error(message, at)
+        }
+    }
+
+    fn cType(kind: CKind): Type = match kind {
+        IntKind -> tInt
+        FloatKind -> tFloat
+        BoolKind -> tBool
+        StringKind -> nullable(tString)
+        PointerKind -> nullable(SimpleType("CPointer", []))
+        VoidKind -> tUnit
+    }
+
+    // A constant's type: a string constant is never NULL
+    fn constantType(kind: CKind): Type = if kind == StringKind { tString } else { cType(kind) }
+
+    // math.cos(x): a C function
+    fn cCall(h: CHeader, name: String, at: Pos, call: CallNode): Type {
+        let f = h.functions[name]
+        if f == null {
+            let message = if h.constants.containsKey(name) {
+                "'{name}' is a C constant, not a function: use it without ( )"
+            } else {
+                "'{h.header}' has no function '{name}'{didYouMean(name, h.functions.keys.toList())}"
+            }
+            error(message, at)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        let problem = f.problem
+        if problem != null {
+            error("Zyn can't call the C function '{name}': {problem}", at)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        if call.named.isNotEmpty() {
+            error("C functions have no parameter names: pass the arguments in order", call.named[0].value.pos())
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        let sig = Sig(name, [], null, f.params.map({ p -> SigParam(p.name, cType(p.kind), false, false) }), cType(f.returns), KindFunction)
+        let t = callSig(sig, null, call, false)
+        cCalls[call.id] = f
+        cCallHeaders[call.id] = h.header
+        return t
+    }
+
+    // math.M_PI: a C constant
+    fn cConstant(h: CHeader, name: String, at: Pos, getId: Int): Type {
+        let c = h.constants[name]
+        if c == null {
+            let message = if h.functions.containsKey(name) {
+                "'{name}' is a C function: call it, like {name}(...)"
+            } else {
+                "'{h.header}' has no constant '{name}'{didYouMean(name, h.constants.keys.toList())}"
+            }
+            error(message, at)
+            return ErrorType
+        }
+        cConstants[getId] = c
+        return constantType(c.kind)
+    }
+
+    // A CPointer's methods, for memory that C functions read or write: what each takes, and gives
+    fn cPointerMethod(o: Type, name: String, call: CallNode): Type? {
+        if simpleName(o) != "CPointer" || isNullable(o) {
+            return null
+        }
+        let pointer = SimpleType("CPointer", [])
+        let offset = SigParam("offset", tInt, true, false)
+        let sig = match name {
+            "readByte" -> Sig(name, [], null, [offset], tInt, KindMethod)
+            "readInt32" -> Sig(name, [], null, [offset], tInt, KindMethod)
+            "readInt64" -> Sig(name, [], null, [offset], tInt, KindMethod)
+            "readFloat32" -> Sig(name, [], null, [offset], tFloat, KindMethod)
+            "readFloat64" -> Sig(name, [], null, [offset], tFloat, KindMethod)
+            "readPointer" -> Sig(name, [], null, [offset], nullable(pointer), KindMethod)
+            "readString" -> Sig(name, [], null, [offset], tString, KindMethod)
+            "writeByte" -> Sig(name, [], null, [SigParam("value", tInt, false, false), offset], tUnit, KindMethod)
+            "writeInt32" -> Sig(name, [], null, [SigParam("value", tInt, false, false), offset], tUnit, KindMethod)
+            "writeInt64" -> Sig(name, [], null, [SigParam("value", tInt, false, false), offset], tUnit, KindMethod)
+            "writeFloat32" -> Sig(name, [], null, [SigParam("value", tFloat, false, false), offset], tUnit, KindMethod)
+            "writeFloat64" -> Sig(name, [], null, [SigParam("value", tFloat, false, false), offset], tUnit, KindMethod)
+            "writePointer" -> Sig(name, [], null, [SigParam("value", nullable(pointer), false, false), offset], tUnit, KindMethod)
+            "offset" -> Sig(name, [], null, [SigParam("bytes", tInt, false, false)], pointer, KindMethod)
+            _ -> return null
+        }
+        let t = callSig(sig, null, call, false)
+        cPointerCalls[call.id] = name
+        return t
     }
 
     // ---- Modules ----
@@ -4070,6 +4212,10 @@ class Checker(let loader: ModuleLoader) {
             error("'{name}' is a Java class. Create one with {name}(...), or use its static members like {name}.something", at)
             ErrorType
         }
+        CHeaderSym(_) -> {
+            error("'{name}' is a C header. Use its functions and constants, like {name}.something", at)
+            ErrorType
+        }
         VarSym(v) -> {
             v.markUsed()
             v.type
@@ -4922,6 +5068,8 @@ class Checker(let loader: ModuleLoader) {
                     }
                     // Integer.MAX_VALUE, EventPriority.HIGH
                     JavaClassSym(c) -> return javaStaticField(c, name, at, getId)
+                    // math.M_PI
+                    CHeaderSym(h) -> return cConstant(h, name, at, getId)
                     _ -> {}
                 }
             }
@@ -5184,6 +5332,8 @@ class Checker(let loader: ModuleLoader) {
                 match objSym {
                     // UUID.randomUUID()
                     JavaClassSym(c) -> return javaStaticCall(c, name, namePos, call)
+                    // math.cos(x)
+                    CHeaderSym(h) -> return cCall(h, name, namePos, call)
                     ModuleSym(moduleName, moduleScope) -> {
                         let member = moduleScope.symbols[name]
                         if member == null {
@@ -5347,6 +5497,11 @@ class Checker(let loader: ModuleLoader) {
             // A variable holding a function: handled by the caller
             VarSym(_) -> return null
             JavaClassSym(c) -> return javaConstructorCall(c, call)
+            CHeaderSym(_) -> {
+                error("'{name}' is a C header and can't be called. Call its functions, like {name}.something()", call.pos)
+                checkArgsLoosely(call)
+                return ErrorType
+            }
         }
     }
 
@@ -5464,6 +5619,10 @@ class Checker(let loader: ModuleLoader) {
         let arrayResult = arrayMethod(o, name, call)
         if arrayResult != null {
             return if safe { nullable(arrayResult) } else { arrayResult }
+        }
+        let cResult = cPointerMethod(nonNull(o), name, call)
+        if cResult != null {
+            return if safe { nullable(cResult) } else { cResult }
         }
 
         // A field that holds a function: config.handler(x). An enum's fields can't be read like that, so on an enum

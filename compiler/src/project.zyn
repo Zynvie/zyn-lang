@@ -91,6 +91,10 @@ data TemplatePlaceholder(key: String, default: String?)
 
 data JarOptions(excludes: List<String>, manifest: List<KeyValue>, sourcesJar: Bool, relocations: List<KeyValue> = [])
 
+// What native builds of a program that uses C (cimport) need, from build.zyn's native block: the [libraries] to link
+// (like "sqlite3" for libsqlite3), and absolute folders for headers ([includeDirs]) and libraries ([libraryDirs])
+data NativeOptions(libraries: List<String>, includeDirs: List<String>, libraryDirs: List<String>)
+
 // A `let` of the buildInfo block: a value the program can import from the module buildinfo
 data BuildInfoField(name: String, value: BuildValue, pos: Pos)
 
@@ -111,7 +115,7 @@ data Project(dir: String, name: String, version: String, main: String, repositor
     javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions,
     prepares: List<Prepare>, tasks: List<Task>, modules: List<String> = [], rootDir: String? = null, moduleName: String? = null,
     substitutions: List<Substitution> = [], exclusions: List<String> = [], publishing: Publishing? = null, strict: Bool = false,
-    template: Template? = null, javaVersionPos: Pos? = null)
+    template: Template? = null, javaVersionPos: Pos? = null, native: NativeOptions = NativeOptions([], [], []))
 
 // A project's modules are folders with projects of their own, which it lists with modules("core", "app"). A module
 // knows its root project ([rootDir]) and its name there ([moduleName]): they share the root's zyn.lock, its
@@ -244,13 +248,15 @@ fn BuildValue.show(): String = match this {
     Bom(c) -> "platform({c.text()})"
 }
 
-let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar", "publishing", "template", "prepare", "task"]
+let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar", "native", "publishing", "template", "prepare", "task"]
 let PROJECT_PROPERTIES = ["name", "version", "main", "group", "strict"]
 let JAVA_PROPERTIES = ["version"]
 let RESOURCES_PROPERTIES = ["placeholders"]
 let RESOURCES_FUNCTIONS = ["placeholder"]
 let JAR_PROPERTIES = ["sourcesJar"]
 let JAR_FUNCTIONS = ["exclude", "manifest", "relocate"]
+// For C (cimport): libraries to link, and folders of headers and of libraries, from the project's folder
+let NATIVE_FUNCTIONS = ["library", "includeDir", "libraryDir"]
 let PUBLISHING_PROPERTIES = ["artifactId", "description", "url"]
 let PUBLISHING_FUNCTIONS = ["repository", "snapshotRepository", "mavenLocal", "license", "developer"]
 let TEMPLATE_PROPERTIES = ["description"]
@@ -353,6 +359,9 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     let manifest = mutableListOf<KeyValue>()
     var sourcesJar = false
     let relocations = mutableListOf<KeyValue>()
+    let nativeLibraries = mutableListOf<String>()
+    let nativeIncludeDirs = mutableListOf<String>()
+    let nativeLibraryDirs = mutableListOf<String>()
     let publishSettings = mutableMapOf<String, String>()
     let licenses = mutableListOf<KeyValue>()
     let developers = mutableListOf<KeyValue>()
@@ -490,7 +499,8 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
             (exclusions + (r?.project?.exclusions ?? [])).distinct(), publishing,
             // A module is strict when its root project is, unless it says otherwise
             if properties.containsKey("strict") { properties["strict"] == "true" } else { r?.project?.strict ?? false },
-            if seenBlocks.contains("template") { Template(templateDescription, templatePlaceholders) } else { null }, javaVersionPos)
+            if seenBlocks.contains("template") { Template(templateDescription, templatePlaceholders) } else { null }, javaVersionPos,
+            NativeOptions(nativeLibraries, nativeIncludeDirs, nativeLibraryDirs))
     }
 
     // modules("core", "app"): the folders of the project's modules, each with a build.zyn
@@ -568,6 +578,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
                 "buildInfo" -> buildInfoField(stmt)
                 "publishing" -> publishingSetting(stmt)
                 "template" -> templateSetting(stmt)
+                "native" -> nativeSetting(stmt)
                 _ -> jarSetting(stmt)
             }
         }
@@ -883,6 +894,33 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
         let block = c.block
         let repo = Repository(c.name, trimmed + "/", if block != null { credentials(block, "{c.name}(...)", c.pos) } else { null })
         if c.name == "repository" { publishRepositories.add(repo) } else { snapshotRepositories.add(repo) }
+    }
+
+    // library("sqlite3"), includeDir("include"), libraryDir("lib")
+    fn nativeSetting(stmt: Stmt) {
+        let c = call(stmt, "native", NATIVE_FUNCTIONS)
+        let usage = match c.name {
+            "library" -> "library(...) takes the names of C libraries to link, like library(\"sqlite3\") for libsqlite3"
+            "includeDir" -> "includeDir(...) takes folders with C headers, like includeDir(\"include\")"
+            _ -> "libraryDir(...) takes folders with C libraries, like libraryDir(\"lib\")"
+        }
+        if c.args.isEmpty() {
+            buildError(usage, c.pos)
+        }
+        for a in c.args {
+            let text = match a.value {
+                Text(t) -> t
+                _ -> buildError(usage, a.pos)
+            }
+            if text.isBlank() || text.contains("\n") || (c.name == "library" && (text.contains("/") || text.contains("\\") || text.startsWith("-"))) {
+                buildError(usage, a.pos)
+            }
+            match c.name {
+                "library" -> nativeLibraries.add(text)
+                "includeDir" -> nativeIncludeDirs.add(normalize(if isAbsolute(text) { text } else { "{dir}/{text}" }))
+                _ -> nativeLibraryDirs.add(normalize(if isAbsolute(text) { text } else { "{dir}/{text}" }))
+            }
+        }
     }
 
     fn jarSetting(stmt: Stmt) {

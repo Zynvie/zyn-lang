@@ -1,0 +1,413 @@
+// cimport "x.h" as name: what a C header declares, read through Zig's translate-c (which turns C declarations into
+// Zig ones, one per line, easy to read). Only native programs can call C
+import std.fs.{makeDirectory, writeFile}
+import std.process.{runCommand, CommandResult}
+import gen.zig.{zigOrDownload, zynHome, hashName, zigTarget}
+
+// What a value is on the C side, as far as Zyn is concerned
+enum CKind {
+    IntKind,
+    FloatKind,
+    BoolKind,
+    StringKind,
+    PointerKind,
+    VoidKind,
+}
+
+data CParam(name: String, kind: CKind)
+
+// A C function. [problem] says why Zyn can't call it (like a struct passed by value), or is null
+data CFunction(name: String, params: List<CParam>, returns: CKind, problem: String?)
+
+// A #define or enum constant: an Int, Float or String, written as its value
+data CConstant(name: String, kind: CKind, value: String)
+
+class CHeader(let header: String, let functions: Map<String, CFunction>, let constants: Map<String, CConstant>) {
+    // Everything that can be used after `name.`, sorted
+    fn names(): List<String> = (functions.keys.toList() + constants.keys.toList()).sorted()
+}
+
+// The project's folders for C headers (from build.zyn's native block), besides the importing file's folder
+var cIncludeDirs: List<String> = []
+
+// Headers already read, by header, folders and target: a program (or the language server) reads each once
+let headerCache = mutableMapOf<String, CHeader>()
+
+// Reads [header] (like "math.h", or "mylib.h" from one of [includeDirs]) for [target] (or this system)
+fn readHeader(header: String, includeDirs: List<String>, target: String?): Result<CHeader, String> {
+    let key = "{header}|{includeDirs.joinToString(";")}|{target ?? ""}"
+    let known = headerCache[key]
+    if known != null {
+        return Ok(known)
+    }
+    let zig = match zigOrDownload() {
+        Ok(command) -> command
+        Err(message) -> return Err(message)
+    }
+    // A file that includes the header: so <math.h> and "mylib.h" are found the way the program's C finds them
+    let dir = "{zynHome()}/cimport"
+    match makeDirectory(dir) {
+        Err(message) -> return Err(message)
+        Ok(_) -> {}
+    }
+    let wrapper = "{dir}/{hashName(header + includeDirs.joinToString(";"))}.h"
+    let written = writeFile(wrapper, "#include \"{header}\"\n")
+    match written {
+        Err(message) -> return Err(message)
+        Ok(_) -> {}
+    }
+    let r = match translate(zig, wrapper, includeDirs, target) {
+        Ok(result) -> result
+        Err(message) -> return Err(message)
+    }
+    if r.exitCode != 0 {
+        let output = r.errorOutput + r.output
+        if output.contains("'{header}' file not found") || output.contains("'{header}' not found") {
+            return Err("Can't find the C header '{header}': it isn't next to the file, in one of build.zyn's includeDirs, or in the C library")
+        }
+        let lines = output.lines().filter({ l -> l.contains("error") && !l.contains("translation failure") }).take(3)
+        let why = if lines.isEmpty() { "Zig couldn't read it" } else { lines.map({ l -> cleanError(l, wrapper) }).joinToString("\n") }
+        return Err("Can't read the C header '{header}': {why}")
+    }
+    let parsed = parseTranslation(header, r.output)
+    // Leave out what every header has: the C compiler's own macros, like `linux`
+    let base = predefinedNames(zig, dir, target)
+    let functions = mutableMapOf<String, CFunction>()
+    for name, f in parsed.functions {
+        if !base.contains(name) {
+            functions[name] = f
+        }
+    }
+    let constants = mutableMapOf<String, CConstant>()
+    for name, c in parsed.constants {
+        if !base.contains(name) {
+            constants[name] = c
+        }
+    }
+    let h = CHeader(header, functions, constants)
+    headerCache[key] = h
+    return Ok(h)
+}
+
+// Runs `zig translate-c` on [file]
+fn translate(zig: List<String>, file: String, includeDirs: List<String>, target: String?): Result<CommandResult, String> {
+    let command = mutableListOf<String>()
+    command.addAll(zig)
+    command.addAll(["translate-c", "-lc"])
+    if target != null {
+        command.addAll(["-target", zigTarget(target)])
+    }
+    for d in includeDirs {
+        command.addAll(["-I", d])
+    }
+    command.add(file)
+    return runCommand(command)
+}
+
+// The names an empty header has, by target
+let predefinedCache = mutableMapOf<String, Set<String>>()
+
+fn predefinedNames(zig: List<String>, dir: String, target: String?): Set<String> {
+    let known = predefinedCache[target ?? ""]
+    if known != null {
+        return known
+    }
+    let names = mutableSetOf<String>()
+    let empty = "{dir}/empty.h"
+    if writeFile(empty, "\n").isOk() {
+        match translate(zig, empty, [], target) {
+            Ok(r) -> if r.exitCode == 0 {
+                let h = parseTranslation("", r.output)
+                names.addAll(h.names())
+            }
+            Err(_) -> {}
+        }
+    }
+    predefinedCache[target ?? ""] = names
+    return names
+}
+
+// A Zig error line without the wrapper file's name
+fn cleanError(line: String, wrapper: String): String {
+    let at = line.indexOf("error: ")
+    return if at >= 0 { line.substring(at + 7).trim() } else { line.replace(wrapper, "").trim() }
+}
+
+// The declarations of translate-c's output that Zyn can use
+fn parseTranslation(header: String, zig: String): CHeader {
+    let aliases = mutableMapOf<String, String>()
+    let structs = mutableSetOf<String>()
+    let externs = mutableListOf<String>()
+    let constants = mutableMapOf<String, CConstant>()
+    for raw in zig.lines() {
+        let line = raw.trim()
+        if line.startsWith("pub extern fn ") {
+            externs.add(line)
+            continue
+        }
+        // A function defined in the header (static inline): `pub fn area(arg_w: c_int) callconv(.c) c_int {`
+        if raw.startsWith("pub fn ") && line.endsWith("\{") {
+            let signature = line.substring(7, line.length - 1).trim().replace(" callconv(.c)", "")
+            externs.add("pub extern fn {signature};")
+            continue
+        }
+        if !line.startsWith("pub const ") {
+            continue
+        }
+        let rest = line.substring(10)
+        let eq = rest.indexOf(" = ")
+        if eq < 0 {
+            continue
+        }
+        var name = rest.substring(0, eq)
+        var declaredType: String? = null
+        let colon = name.indexOf(": ")
+        if colon >= 0 {
+            declaredType = name.substring(colon + 2)
+            name = name.substring(0, colon)
+        }
+        let value = rest.substring(eq + 3)
+        if !isCName(name) {
+            continue
+        }
+        if value.startsWith("opaque") || value.startsWith("extern struct") || value.startsWith("extern union") || value.startsWith("struct") || value.startsWith("union") {
+            structs.add(name)
+            continue
+        }
+        if !value.endsWith(";") {
+            continue
+        }
+        let v = value.substring(0, value.length - 1).trim()
+        let constant = constantOf(name, declaredType, v)
+        if constant != null {
+            if !name.startsWith("_") && !name.endsWith("__") {
+                constants[name] = constant
+            }
+        } else if declaredType == null && isTypeText(v) {
+            aliases[name] = v
+        }
+    }
+    let functions = mutableMapOf<String, CFunction>()
+    for line in externs {
+        let f = functionOf(line, aliases, structs)
+        if f != null && !f.name.startsWith("_") {
+            functions[f.name] = f
+        }
+    }
+    // A function and a constant can't share a name in C, but translate-c sometimes gives a macro for a function
+    for name in functions.keys {
+        constants.remove(name)
+    }
+    return CHeader(header, functions, constants)
+}
+
+fn isCName(name: String): Bool = name.isNotEmpty() && name.toList().all({ ch -> ch == '_' || ch.isLetter() || ch.isDigit() }) && !name[0].isDigit()
+
+fn isTypeText(text: String): Bool = isCName(text) || text.startsWith("?*") || text.startsWith("[*c]") || text.startsWith("*") || text.startsWith("[*")
+
+let INT_TYPES = ["c_char", "c_short", "c_ushort", "c_int", "c_uint", "c_long", "c_ulong", "c_longlong", "c_ulonglong", "i8", "u8",
+    "i16", "u16", "i32", "u32", "i64", "u64", "isize", "usize", "u1", "i128", "u128"]
+let FLOAT_TYPES = ["f16", "f32", "f64", "f80", "f128", "c_longdouble"]
+
+// `@as(c_int, 3)`, `0x10`, `-1`, `"text"` or `@as(f64, 2.5)` as a constant; null for anything else
+fn constantOf(name: String, declaredType: String?, value: String): CConstant? {
+    var v = value
+    var kindHint: CKind? = null
+    if declaredType != null {
+        kindHint = if INT_TYPES.contains(declaredType) { IntKind } else if FLOAT_TYPES.contains(declaredType) { FloatKind } else { null }
+        if kindHint == null {
+            return null
+        }
+    }
+    var negative = false
+    if v.startsWith("-") {
+        negative = true
+        v = v.substring(1).trim()
+    }
+    if v.startsWith("@as(") && v.endsWith(")") {
+        let inner = v.substring(4, v.length - 1)
+        let comma = inner.indexOf(", ")
+        if comma < 0 {
+            return null
+        }
+        let t = inner.substring(0, comma)
+        kindHint = if INT_TYPES.contains(t) { IntKind } else if FLOAT_TYPES.contains(t) { FloatKind } else { return null }
+        v = inner.substring(comma + 2).trim()
+    }
+    // (Zig's \u{...} escapes aren't C's, and are rare in headers)
+    if v.startsWith("\"") && v.endsWith("\"") && !negative && kindHint == null && !v.contains("\\u\{") {
+        return CConstant(name, StringKind, v)
+    }
+    let sign = if negative { "-" } else { "" }
+    if isIntLiteral(v) && kindHint != FloatKind {
+        return CConstant(name, IntKind, sign + v.replace("_", ""))
+    }
+    if isFloatLiteral(v) && kindHint != IntKind {
+        return CConstant(name, FloatKind, sign + v.replace("_", ""))
+    }
+    return null
+}
+
+fn isIntLiteral(v: String): Bool {
+    if v.startsWith("0x") || v.startsWith("0X") {
+        return v.length > 2 && v.substring(2).toList().all({ ch -> ch.isDigit() || "abcdefABCDEF_".contains(ch) })
+    }
+    // Zyn's Int is 64 bits: bigger numbers (like an unsigned 64-bit maximum) aren't offered
+    return v.isNotEmpty() && v.toList().all({ ch -> ch.isDigit() || ch == '_' }) && v.replace("_", "").toIntOrNull() != null
+}
+
+fn isFloatLiteral(v: String): Bool = v.contains(".") && v.toFloatOrNull() != null
+
+// `pub extern fn name(a: c_int, b: [*c]const u8) c_int;` as a function
+fn functionOf(line: String, aliases: Map<String, String>, structs: Set<String>): CFunction? {
+    let rest = line.substring(14)
+    let paren = rest.indexOf("(")
+    if paren < 0 {
+        return null
+    }
+    let name = rest.substring(0, paren)
+    if !isCName(name) {
+        return null
+    }
+    // The parameters' closing parenthesis (they can hold function types, with parentheses of their own)
+    var depth = 0
+    var close = -1
+    let chars = rest.toList()
+    for i in paren..<chars.size {
+        if chars[i] == '(' {
+            depth += 1
+        } else if chars[i] == ')' {
+            depth -= 1
+            if depth == 0 {
+                close = i
+                break
+            }
+        }
+    }
+    if close < 0 {
+        return null
+    }
+    var retText = rest.substring(close + 1).trim()
+    if retText.endsWith(";") {
+        retText = retText.substring(0, retText.length - 1).trim()
+    }
+    if retText.startsWith("callconv(") {
+        let end = retText.indexOf(")")
+        retText = retText.substring(end + 1).trim()
+    }
+    var problem: String? = null
+    let params = mutableListOf<CParam>()
+    let parts = splitTopLevel(rest.substring(paren + 1, close))
+    for i in 0..<parts.size {
+        var p = parts[i].trim()
+        if p == "..." {
+            problem = problem ?? "it takes a variable number of arguments"
+            continue
+        }
+        if p.startsWith("noalias ") {
+            p = p.substring(8)
+        }
+        let colon = p.indexOf(": ")
+        var pName = if colon >= 0 { p.substring(0, colon) } else { "arg{i}" }
+        if pName.startsWith("arg_") {
+            pName = pName.substring(4)
+        }
+        // glibc's names start with __: they're shown without
+        while pName.startsWith("_") && pName.length > 1 {
+            pName = pName.substring(1)
+        }
+        let pType = if colon >= 0 { p.substring(colon + 2) } else { p }
+        let kind = kindOf(pType, aliases, structs, 0)
+        if kind == null || kind == VoidKind {
+            problem = problem ?? "its parameter '{pName}' is {describe(pType, aliases, structs)}"
+            params.add(CParam(pName, PointerKind))
+        } else {
+            params.add(CParam(pName, kind))
+        }
+    }
+    let returns = kindOf(retText, aliases, structs, 0)
+    if returns == null {
+        problem = problem ?? "it returns {describe(retText, aliases, structs)}"
+    }
+    return CFunction(name, params, returns ?? VoidKind, problem)
+}
+
+// [text] split at the commas that aren't inside parentheses
+fn splitTopLevel(text: String): List<String> {
+    let out = mutableListOf<String>()
+    var depth = 0
+    var start = 0
+    let chars = text.toList()
+    for i in 0..<chars.size {
+        let ch = chars[i]
+        if ch == '(' || ch == '[' {
+            depth += 1
+        } else if ch == ')' || ch == ']' {
+            depth -= 1
+        } else if ch == ',' && depth == 0 {
+            out.add(text.substring(start, i))
+            start = i + 1
+        }
+    }
+    if text.substring(start).trim().isNotEmpty() {
+        out.add(text.substring(start))
+    }
+    return out
+}
+
+// What a Zig type is to Zyn; null if Zyn can't pass it (a struct by value, a function, an array)
+fn kindOf(text: String, aliases: Map<String, String>, structs: Set<String>, depth: Int): CKind? {
+    let t = text.trim()
+    if t.contains("fn (") || t.contains("fn(") {
+        return null
+    }
+    if INT_TYPES.contains(t) {
+        return IntKind
+    }
+    if FLOAT_TYPES.contains(t) {
+        return FloatKind
+    }
+    if t == "bool" {
+        return BoolKind
+    }
+    if t == "void" || t == "anyopaque" {
+        return VoidKind
+    }
+    if ["[*c]const u8", "[*c]u8", "[*:0]const u8", "[*:0]u8", "[*c]const c_char", "[*c]c_char"].contains(t) {
+        return StringKind
+    }
+    if t.startsWith("?*") || t.startsWith("[*c]") || t.startsWith("*") || t.startsWith("[*]") {
+        return PointerKind
+    }
+    let alias = aliases[t]
+    if alias != null && depth < 20 {
+        return kindOf(alias, aliases, structs, depth + 1)
+    }
+    return null
+}
+
+// A type Zyn can't pass, in words
+fn describe(text: String, aliases: Map<String, String>, structs: Set<String>): String {
+    var t = text.trim()
+    var depth = 0
+    while aliases.containsKey(t) && depth < 20 {
+        if structs.contains(t) {
+            break
+        }
+        t = aliases[t] ?? t
+        depth += 1
+    }
+    if t.contains("fn (") || t.contains("fn(") {
+        let named = text.trim()
+        return if named.contains("fn") { "a function pointer" } else { "a function pointer ({named})" }
+    }
+    if structs.contains(t) || structs.contains(text.trim()) {
+        let named = text.trim()
+        let shown = if named.startsWith("struct_") { "struct {named.substring(7)}" } else if named.startsWith("union_") { "union {named.substring(6)}" } else { named }
+        return "a struct passed by value ({shown}): only pointers to structs can be passed"
+    }
+    if t == "void" {
+        return "void"
+    }
+    return "a C type Zyn can't pass ({text.trim()})"
+}

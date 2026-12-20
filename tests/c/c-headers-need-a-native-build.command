@@ -1,0 +1,3 @@
+run
+--jvm
+main.zyn

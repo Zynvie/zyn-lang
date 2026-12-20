@@ -36,7 +36,7 @@ object ZynTokens {
     /** Zyn's keywords (the same as the compiler's lexer). `init` is one only before `{`. */
     val KEYWORDS = setOf(
         "let", "var", "fn", "return", "if", "else", "while", "for", "in", "break", "continue", "match", "enum",
-        "data", "class", "interface", "open", "override", "private", "protected", "import", "jimport", "test", "try", "true", "false", "null", "is",
+        "data", "class", "interface", "open", "override", "private", "protected", "import", "jimport", "cimport", "test", "try", "true", "false", "null", "is",
         "this", "super",
     )
 

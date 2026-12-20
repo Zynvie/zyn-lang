@@ -250,6 +250,20 @@ When the program runs on the JVM, or is built into a jar, Zyn checks the JDK it 
 
 Without a `java` block, the jar is compiled for the JDK that builds it.
 
+### native
+
+C libraries for programs that use [`cimport`](native.md#c-libraries):
+
+```zyn build
+native {
+    library("sqlite3")
+    includeDir("include")
+    libraryDir("lib")
+}
+```
+
+`library` links a C library by name (`-lsqlite3`), `includeDir` is a folder with headers, and `libraryDir` a folder with library files. Folders are relative to the project's folder.
+
 ### resources
 
 The files in `resources/` go into the jar as they are, except that `${key}` in a text file is replaced by the key's value. The keys are `name`, `version` and `group` (the project's), and the ones `placeholder` adds:

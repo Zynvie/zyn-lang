@@ -121,7 +121,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let statements = mutableListOf<Stmt>()
         skipNewlines()
         while !check(EOF) {
-            if (check(IMPORT) || check(JIMPORT)) && statements.any({ s -> !isImport(s) }) {
+            if (check(IMPORT) || check(JIMPORT) || check(CIMPORT)) && statements.any({ s -> !isImport(s) }) {
                 problem("Imports must come at the top of the file", peek().pos)
             }
             let stmt = recoveringStatement()
@@ -190,6 +190,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         if check(IMPORT) || check(JIMPORT) {
             return importStatement()
+        }
+        if check(CIMPORT) {
+            return cImportStatement()
         }
         if check(TEST) {
             return testDeclaration()
@@ -780,6 +783,29 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     }
 
     // `as JList` after a Java class in a `jimport`: the name it's used by
+    // `cimport "sqlite3.h" as sql`
+    fn cImportStatement(): Stmt {
+        let keyword = advance()
+        if blockDepth > 0 {
+            problem("Imports must be at the top level of a file", keyword.pos)
+        }
+        let usage = "Write a C header and a name for it: cimport \"math.h\" as math"
+        let headerToken = consume(STRING, usage)
+        let header = match stringLiteral(headerToken) {
+            StringLit(value, _, _) -> value
+            _ -> syntaxError("A header's name can't contain \{interpolation\}", headerToken.pos)
+        }
+        if header.isBlank() {
+            syntaxError(usage, headerToken.pos)
+        }
+        if !(check(IDENTIFIER) && peek().text == "as") {
+            syntaxError(usage, peek().pos)
+        }
+        advance()
+        let name = consume(IDENTIFIER, "Expected the name to use for the header after 'as', like: cimport \"math.h\" as math")
+        return CImportStmt(header, name.text, keyword.pos, name.pos, nextId())
+    }
+
     fn alias(java: Bool): ImportName? {
         if !(check(IDENTIFIER) && peek().text == "as") {
             return null
@@ -1780,6 +1806,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
 fn isImport(s: Stmt): Bool = match s {
     ImportStmt(_, _, _, _, _, _) -> true
+    CImportStmt(_, _, _, _, _) -> true
     _ -> false
 }
 
