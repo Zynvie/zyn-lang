@@ -1,0 +1,148 @@
+// std.encoding: binary items as text, in Base64 and hex
+
+private let BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+private let BASE64_URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+private let HEX = "0123456789abcdef"
+private let HEX_UPPER = "0123456789ABCDEF"
+
+// [bytes] as Base64 text. With [urlSafe], `-` and `_` stand in for `+` and `/`, so the text fits in a URL or a file
+// name; without [padding], the `=` at the end are left out
+fn encodeBase64(bytes: Bytes, urlSafe: Bool = false, padding: Bool = true): String {
+    let alphabet = if urlSafe { BASE64_URL } else { BASE64 }
+    let items = bytes.toList()
+    let out = StringBuilder()
+    var i = 0
+    while i + 2 < items.size {
+        let n = (items[i] shl 16) or (items[i + 1] shl 8) or items[i + 2]
+        out.append(alphabet[n shr 18]).append(alphabet[(n shr 12) and 63]).append(alphabet[(n shr 6) and 63]).append(alphabet[n and 63])
+        i += 3
+    }
+    let left = items.size - i
+    if left == 1 {
+        let n = items[i] shl 16
+        out.append(alphabet[n shr 18]).append(alphabet[(n shr 12) and 63])
+        if padding {
+            out.append("==")
+        }
+    } else if left == 2 {
+        let n = (items[i] shl 16) or (items[i + 1] shl 8)
+        out.append(alphabet[n shr 18]).append(alphabet[(n shr 12) and 63]).append(alphabet[(n shr 6) and 63])
+        if padding {
+            out.append("=")
+        }
+    }
+    return out.toString()
+}
+
+// The bytes that Base64 [text] stands for. Both alphabets are read (`+/` and the URL-safe `-_`), the `=` at the end
+// may be left out, and spaces and line breaks are skipped. `Err` says what's wrong with the text
+fn decodeBase64(text: String): Result<Bytes, String> {
+    let values = mutableListOf<Int>()
+    var padding = 0
+    var at = 0
+    for c in text.toList() {
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            at += 1
+            continue
+        }
+        if c == '=' {
+            padding += 1
+        } else {
+            let v = base64Value(c)
+            if v < 0 || padding > 0 {
+                let what = if v < 0 { "'{c}' isn't a Base64 character" } else { "'{c}' comes after the = at the end" }
+                return Err("{what} (at index {at})")
+            }
+            values.add(v)
+        }
+        at += 1
+    }
+    if values.size % 4 == 1 {
+        return Err("Base64 text can't have {values.size} characters: one is missing or there's one too many")
+    }
+    if padding > 0 && (values.size + padding) % 4 != 0 {
+        return Err("Base64 text has the wrong number of = at the end")
+    }
+    let out = mutableListOf<Int>()
+    var i = 0
+    while i + 3 < values.size {
+        let n = (values[i] shl 18) or (values[i + 1] shl 12) or (values[i + 2] shl 6) or values[i + 3]
+        out.add(n shr 16)
+        out.add((n shr 8) and 255)
+        out.add(n and 255)
+        i += 4
+    }
+    let left = values.size - i
+    if left == 2 {
+        out.add(((values[i] shl 18) or (values[i + 1] shl 12)) shr 16)
+    } else if left == 3 {
+        let n = (values[i] shl 18) or (values[i + 1] shl 12) or (values[i + 2] shl 6)
+        out.add(n shr 16)
+        out.add((n shr 8) and 255)
+    }
+    return Ok(__bytesOf(out))
+}
+
+private fn base64Value(c: Char): Int {
+    let k = c.code
+    if k >= 65 && k <= 90 {
+        return k - 65
+    }
+    if k >= 97 && k <= 122 {
+        return k - 71
+    }
+    if k >= 48 && k <= 57 {
+        return k + 4
+    }
+    if c == '+' || c == '-' {
+        return 62
+    }
+    if c == '/' || c == '_' {
+        return 63
+    }
+    return -1
+}
+
+// [bytes] as hex digits, two for each byte: `encodeHex(bytesOf(1, 171))` is "01ab"
+fn encodeHex(bytes: Bytes, upperCase: Bool = false): String {
+    let digits = if upperCase { HEX_UPPER } else { HEX }
+    let out = StringBuilder()
+    for b in bytes.toList() {
+        out.append(digits[b shr 4]).append(digits[b and 15])
+    }
+    return out.toString()
+}
+
+// The bytes that hex [text] stands for, two digits for each byte, in either case
+fn decodeHex(text: String): Result<Bytes, String> {
+    let chars = text.toList()
+    if chars.size % 2 != 0 {
+        return Err("Hex text needs two digits for each byte, but it has {chars.size} digits")
+    }
+    let out = mutableListOf<Int>()
+    var i = 0
+    while i < chars.size {
+        let high = hexValue(chars[i])
+        let low = hexValue(chars[i + 1])
+        if high < 0 || low < 0 {
+            let bad = if high < 0 { i } else { i + 1 }
+            return Err("'{chars[bad]}' isn't a hex digit (at index {bad})")
+        }
+        out.add((high shl 4) or low)
+        i += 2
+    }
+    return Ok(__bytesOf(out))
+}
+
+private fn hexValue(c: Char): Int {
+    if c >= '0' && c <= '9' {
+        return c.code - 48
+    }
+    if c >= 'a' && c <= 'f' {
+        return c.code - 87
+    }
+    if c >= 'A' && c <= 'F' {
+        return c.code - 55
+    }
+    return -1
+}

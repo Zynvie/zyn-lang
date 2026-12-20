@@ -1,0 +1,32 @@
+import std.log.*
+import std.concurrent.{spawn, awaitAll}
+
+fn main() {
+    setLogTime(false)
+    logDebug("hidden")
+    logInfo("info")
+    logWarn("warn")
+    logError("error")
+    setLogLevel(LogLevel.Debug)
+    println(logLevel())
+    logDebug("debug now")
+    let db = Logger("db")
+    db.info("connected")
+    let lines = mutableListOf<String>()
+    setLogOutput({ line -> lines.add(line) })
+    setLogLevel(LogLevel.Warn)
+    db.info("hidden")
+    db.warn("captured")
+    logError("captured too")
+    setLogOutput({ line -> eprintln(line) })
+    println(lines)
+    setLogLevel(LogLevel.Off)
+    logError("nothing")
+    setLogLevel(LogLevel.Info)
+    // Lines from tasks running at once are written one at a time
+    let fromTasks = mutableListOf<String>()
+    setLogOutput({ line -> fromTasks.add(line) })
+    let tasks = (1..4).map({ i -> spawn({ logInfo("task {i}") }) })
+    awaitAll(tasks)
+    println(fromTasks.sorted())
+}

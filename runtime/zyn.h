@@ -193,7 +193,7 @@ int zyn_start_tests(void (*init)(void), int64_t count, const char* const* names,
  * (Like the JVM's boxed objects, but without allocating for numbers.)
  */
 
-typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, ZYN_STRING, ZYN_LIST, ZYN_MAP, ZYN_RANGE, ZYN_FN, ZYN_CELL, ZYN_RECORD, ZYN_OBJECT, ZYN_SET } ZynTag;
+typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, ZYN_STRING, ZYN_LIST, ZYN_MAP, ZYN_RANGE, ZYN_FN, ZYN_CELL, ZYN_RECORD, ZYN_OBJECT, ZYN_SET, ZYN_BYTES } ZynTag;
 
 typedef struct ZynVal {
     uint8_t tag;
@@ -235,6 +235,8 @@ static inline ZynVal zyn_v_list(ZynList* x) { ZynVal v = {.tag = ZYN_LIST}; v.p 
 static inline ZynVal zyn_v_map(ZynMap* x) { ZynVal v = {.tag = ZYN_MAP}; v.p = x; return v; }
 /** A set is a map whose values don't matter, with its own tag. */
 static inline ZynVal zyn_v_set(ZynMap* x) { ZynVal v = {.tag = ZYN_SET}; v.p = x; return v; }
+/** Bytes are kept like a string (length and data), with their own tag. They never change. */
+static inline ZynVal zyn_v_bytes(ZynString* x) { ZynVal v = {.tag = ZYN_BYTES}; v.p = x; return v; }
 static inline ZynVal zyn_v_range(ZynRange* x) { ZynVal v = {.tag = ZYN_RANGE}; v.p = x; return v; }
 static inline ZynVal zyn_v_cell(ZynVal* x) { ZynVal v = {.tag = ZYN_CELL}; v.p = x; return v; }
 

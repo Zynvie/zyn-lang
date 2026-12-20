@@ -253,6 +253,10 @@ fn unpackZig(wheel: ZigWheel, zip: String, partial: String, dir: String): Result
     return Ok(exe)
 }
 
+// zyn build --native --debug: the C gets a #line for each Zyn line (see NativeCompiler), and it's compiled with debug
+// information and without optimizations, for lldb and gdb
+var nativeDebug = false
+
 // Builds [c] with the runtime into the executable [output]. The program's C goes in [dir] (made if it isn't there).
 // The runtime itself is compiled once and kept (see runtimeLibrary), so a build only compiles the program. Null if it
 // worked.
@@ -281,7 +285,7 @@ fn buildExecutable(c: String, dir: String, output: String, target: String?): Bui
     }
     let command = mutableListOf<String>()
     command.addAll(zig)
-    command.addAll(["cc", "-O2", "-std=gnu11", "-w"])
+    command.addAll(["cc"] + (if nativeDebug { ["-g", "-O0"] } else { ["-O2"] }) + ["-std=gnu11", "-w"])
     command.addAll(targetFlags)
     command.addAll(["-o", output, "{dir}/program.c", runtime, "-lm"])
     if buildsForWindows(target) {

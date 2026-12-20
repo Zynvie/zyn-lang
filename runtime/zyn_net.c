@@ -637,6 +637,19 @@ ZynVal zs_fn___netWrite__is(int64_t id, ZynString* text, int line) {
     return zyn_v_str(zyn_string(m, (int64_t)strlen(m)));
 }
 
+/* The same, with Bytes: a ZynString's struct with another tag */
+ZynVal zs_fn___netReadBytes__ii(int64_t id, int64_t count, int line) {
+    return zyn_v_bytes(zs_fn___netRead__ii(id, count, line));
+}
+
+ZynVal zs_fn___netReadChunkedBytes__i(int64_t id, int line) {
+    return zyn_v_bytes(zs_fn___netReadChunked__i(id, line));
+}
+
+ZynVal zs_fn___netWriteBytes__iv(int64_t id, ZynVal bytes, int line) {
+    return zs_fn___netWrite__is(id, bytes.p, line);
+}
+
 void zs_fn___netClose__i(int64_t id, int line) {
     (void)line;
     zyn_mutex_lock(&conns_lock);

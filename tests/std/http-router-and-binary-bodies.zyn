@@ -1,0 +1,77 @@
+import std.fs.{deleteFile, makeDirectory, writeBytes, writeFile}
+import std.http.*
+import std.json.{stringify}
+
+fn main() {
+    makeDirectory("site-root").unwrap()
+    makeDirectory("site-root/docs").unwrap()
+    writeFile("site-root/index.html", "<h1>Home page</h1>").unwrap()
+    writeFile("site-root/docs/index.html", "<h1>Docs</h1>").unwrap()
+    writeFile("site-root/style.css", "body \{ color: red }").unwrap()
+    writeBytes("site-root/logo.png", bytesOf(0x89, 0x50, 0x4e, 0x47, 0, 255)).unwrap()
+    writeFile("secret.txt", "don't serve me").unwrap()
+
+    let router = Router()
+        .get("/", { _ -> htmlResponse("<h1>Root</h1>") })
+        .get("/users/:id", { request -> textResponse("user {request.params["id"]}") })
+        .get("/users/:id/posts/:post", { request -> textResponse("post {request.params["post"]} of {request.params["id"]}") })
+        .post("/users", { request ->
+            match request.json() {
+                Ok(json) -> jsonResponse(stringify(json), 201)
+                Err(problem) -> textResponse("Bad JSON: {problem}", 400)
+            }
+        })
+        .delete("/users/:id", { request -> textResponse("deleted {request.params["id"]}") })
+        .post("/upload", { request -> textResponse("got {request.bytes.size} bytes, first {request.bytes[0]}") })
+        .get("/download", { _ -> bytesResponse(bytesOf(0, 1, 2, 200, 255), "application/x-test") })
+        .get("/old", { _ -> redirectResponse("/users/1") })
+        .get("/rest/*", { request -> textResponse("rest '{request.params["*"]}'") })
+        .files("/static", "site-root")
+        .notFound({ request -> textResponse("No page at {request.path}", 404) })
+    let server = startServer(0, router.handler()).unwrap()
+    let base = server.url()
+
+    println(httpGet("{base}/").unwrap().body)
+    println(httpGet("{base}/users/42").unwrap().body)
+    println(httpGet("{base}/users/42/").unwrap().body)
+    println(httpGet("{base}/users/7/posts/3").unwrap().body)
+    let created = httpPost("{base}/users", "\{\"name\": \"Ada\", \"admin\": false}", contentType = "application/json").unwrap()
+    println("{created.status} {created.body} {created.json().unwrap().get("name")?.text()}")
+    println(httpPost("{base}/users", "\{nope", contentType = "application/json").unwrap().status)
+    println(httpRequest("DELETE", "{base}/users/9").unwrap().body)
+
+    // Methods a path has, but not this one
+    let wrong = httpRequest("PUT", "{base}/users/9").unwrap()
+    println("{wrong.status} {wrong.header("Allow")}")
+
+    // Binary bodies both ways
+    println(httpRequest("POST", "{base}/upload", bytes = bytesOf(255, 0, 7)).unwrap().body)
+    let download = httpGet("{base}/download").unwrap()
+    println("{download.status} {download.header("Content-Type")} {download.header("Content-Length")} {download.bytes}")
+
+    println(httpGet("{base}/old").unwrap().body)
+    println(httpGet("{base}/rest/a/b/c").unwrap().body)
+    println(httpGet("{base}/rest").unwrap().body)
+    println(httpGet("{base}/nothing/here").unwrap().body)
+
+    // Static files
+    let page = httpGet("{base}/static/").unwrap()
+    println("{page.body} {page.header("Content-Type")}")
+    println(httpGet("{base}/static/docs").unwrap().body)
+    println(httpGet("{base}/static/style.css").unwrap().header("Content-Type"))
+    let logo = httpGet("{base}/static/logo.png").unwrap()
+    println("{logo.header("Content-Type")} {logo.bytes}")
+    println(httpGet("{base}/static/missing.txt").unwrap().status)
+    println(httpGet("{base}/static/../secret.txt").unwrap().status)
+    println(httpGet("{base}/static/%2E%2E/secret.txt").unwrap().status)
+    let head = httpRequest("HEAD", "{base}/static/logo.png").unwrap()
+    println("{head.status} {head.header("Content-Length")} {head.bytes}")
+
+    println(contentTypeOf("photo.JPG"))
+    println(contentTypeOf("archive"))
+    server.stop()
+
+    for f in ["site-root/index.html", "site-root/docs/index.html", "site-root/docs", "site-root/style.css", "site-root/logo.png", "site-root", "secret.txt"] {
+        deleteFile(f).unwrap()
+    }
+}

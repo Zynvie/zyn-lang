@@ -56,7 +56,7 @@ data BoundArg(index: Int, arg: Expr)
 // exception's class)
 let CATCHING_DOC = "Runs a block and gives its value as `Ok`, or `Err` with the Java exception that stopped it, if it's of the class between `< >` (or a subclass). Other exceptions go on as if it weren't there. `catching<IOException> \{ readConfig() \}` gives a `Result<Config, IOException>`."
 
-let builtinTypes = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any", "Nothing", "ByteArray", "ShortArray",
+let builtinTypes = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Bytes", "Any", "Nothing", "ByteArray", "ShortArray",
     "IntArray", "LongArray", "FloatArray", "DoubleArray", "CharArray", "BoolArray"]
 let genericBuiltins = ["List": 1, "MutableList": 1, "Set": 1, "MutableSet": 1, "Map": 2, "MutableMap": 2, "Array": 1]
 
@@ -1239,12 +1239,19 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // Every name that can be used here: variables, functions, types, and members of `this`
-    fn visibleNames(): List<String> {
+    // (with [withExtensions] false, without extension functions and properties, for where no call could be meant)
+    fn visibleNames(withExtensions: Bool = true): List<String> {
         let names = mutableListOf<String>()
         var s: Scope? = scope
         while s != null {
             let current = s ?? scope
-            addAllNew(names, current.symbols.keys)
+            for key, symbol in current.symbols {
+                if withExtensions || !(symbol is ExtensionSym) {
+                    if !names.contains(key) {
+                        names.add(key)
+                    }
+                }
+            }
             let t = current.thisType
             if t != null {
                 addAllNew(names, memberNames(t))
@@ -1804,7 +1811,8 @@ class Checker(let loader: ModuleLoader) {
         let c = if isPrimitiveName(paramClass) || paramClass.endsWith("[]") { null } else { javaClass(paramClass) }
         let sam = if c != null { javaSamMethod(c) } else { null }
         if sam == null {
-            return 6
+            // Worse than an interface that takes another number of parameters, so its error is the one shown
+            return 8
         }
         let arity = sam.params.size
         let explicit = match lam {
@@ -2593,7 +2601,7 @@ class Checker(let loader: ModuleLoader) {
                 }
                 match sym {
                     null -> {
-                        error("Unknown variable '{name}'{unknownHint(name, didYouMean(name, visibleNames()))}", namePos)
+                        error("Unknown variable '{name}'{unknownHint(name, didYouMean(name, visibleNames(false)))}", namePos)
                         checkExpr(value)
                     }
                     VarSym(v) -> {
@@ -3988,7 +3996,12 @@ class Checker(let loader: ModuleLoader) {
             while s != null {
                 let current = s ?? scope
                 for n, sym in current.symbols {
-                    if !visible.containsKey(n) {
+                    // A private function of another file (like a helper of the prelude) can't be used here
+                    let usable = match sym {
+                        FnSym(f) -> allowedHere(f.decl.visibility, f.decl.pos.file)
+                        _ -> true
+                    }
+                    if usable && !visible.containsKey(n) {
                         visible[n] = sym
                     }
                 }
@@ -4009,6 +4022,13 @@ class Checker(let loader: ModuleLoader) {
                 checkMemberAccess(thisType, name, at)
                 let p = memberProperty(thisType, name, at)
                 if p == null {
+                    // An extension property of `this`, like `size` in another extension of the same type
+                    let self = ThisExpr(at, nextId())
+                    checkExpr(self)
+                    let viaGetter = extensionProperty(self, thisType, name, at, false, varId)
+                    if viaGetter != null {
+                        return viaGetter
+                    }
                     error("'{name}' is a method, so it needs parentheses: {name}()", at)
                     return ErrorType
                 }
@@ -4031,7 +4051,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn symbolType(sym: Sym?, name: String, at: Pos, nodeId: Int): Type = match sym {
         null -> {
-            error("Unknown variable '{name}'{unknownHint(name, didYouMean(name, visibleNames()))}", at)
+            error("Unknown variable '{name}'{unknownHint(name, didYouMean(name, visibleNames(false)))}", at)
             ErrorType
         }
         InterfaceSym(_) -> {
@@ -5397,7 +5417,8 @@ class Checker(let loader: ModuleLoader) {
         let item = arrayItemType(n)
         let oName = simpleName(n)
         let isList = oName == "List" || oName == "MutableList"
-        let fits = (item != null && name == "toList") || (isList && name == "toArray")
+        let bytesCall = (oName == "Bytes" && name == "toByteArray") || (oName == "ByteArray" && name == "toBytes")
+        let fits = (item != null && name == "toList") || (isList && name == "toArray") || bytesCall
         if !fits || extensionsOn(n, name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }) {
             return null
         }
@@ -5406,6 +5427,11 @@ class Checker(let loader: ModuleLoader) {
             checkArgsLoosely(call)
         }
         arrayCalls[call.id] = name
+        if bytesCall {
+            // Java's byte[] and Zyn's Bytes, copied each way so the Bytes never change
+            usesJava = true
+            return SimpleType(if name == "toBytes" { "Bytes" } else { "ByteArray" }, [])
+        }
         if item != null {
             return listOfType(item)
         }

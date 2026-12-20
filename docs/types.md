@@ -168,6 +168,45 @@ println('7'.isDigit())
 
 `String`s are text, in double quotes. They have their own page: [Strings](strings.md).
 
+## Bytes
+
+`Bytes` is binary data: what an image file holds, or text as UTF-8. Like strings, `Bytes` never change. Each byte reads as an `Int` from 0 to 255:
+
+```zyn
+let text = "hé".toBytes()
+println(text)
+println(text.size)
+println(text[1])
+println(text + bytesOf(33))
+println((text + bytesOf(33)).decodeToString())
+for b in bytesOf(1, 2, 255) {
+    print("{b} ")
+}
+println()
+```
+
+To put many pieces together, use a `ByteBuilder`, which joins them once at the end:
+
+```zyn
+let out = ByteBuilder()
+out.addByte(0x89)
+out.appendString("PNG")
+out.append(bytesOf(13, 10))
+println(out.toBytes())
+```
+
+`readBytes` and `writeBytes` from [`std.fs`](stdlib.md#std-fs) read and write files as `Bytes`; [`std.encoding`](stdlib.md#std-encoding) turns them into Base64 or hex text and back, and [`std.crypto`](stdlib.md#std-crypto) hashes them:
+
+```zyn
+import std.encoding.{encodeBase64, encodeHex}
+import std.crypto.{sha256}
+
+println(encodeBase64("Zyn!".toBytes()))
+println(encodeHex(sha256("abc".toBytes())))
+```
+
+On the JVM, `bytes.toByteArray()` gives Java a `byte[]` and `array.toBytes()` turns one back into `Bytes`; both copy, so the `Bytes` never change. The full list is in the [standard library](stdlib.md#bytes).
+
 ## Any, Unit and Nothing
 
 A few types appear in special places:

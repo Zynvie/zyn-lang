@@ -1161,3 +1161,129 @@ bool zs_map_all__v(ZynVal map, ZynVal f, int line) {
 void zs_int_repeat__v(int64_t times, ZynVal f, int line) {
     for (int64_t i = 0; i < times; i++) call1(f, zyn_v_int(i), line);
 }
+
+/* ---- Bytes ---- */
+
+static ZynString* bytes_new(int64_t len) {
+    ZynString* b = zyn_alloc_atomic(sizeof(ZynString) + (size_t)len + 1);
+    b->len = len;
+    b->chars = -1;
+    b->seen = 0;
+    b->data[len] = '\0';
+    return b;
+}
+
+ZynVal zs_fn___bytesOf__v(ZynVal values, int line) {
+    ZynList* l = items(values);
+    ZynString* b = bytes_new(l->len);
+    for (int64_t i = 0; i < l->len; i++) {
+        int64_t x = zyn_as_int(l->items[i]);
+        if (x < -128 || x > 255) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "%lld doesn't fit in a byte (0 to 255, or -128 to 127)", (long long)x);
+            zyn_error("Runtime error", msg, line);
+        }
+        b->data[i] = (char)(uint8_t)x;
+    }
+    return zyn_v_bytes(b);
+}
+
+ZynVal zs_fn___bytesFromString__s(ZynString* text, int line) {
+    (void)line;
+    ZynString* b = bytes_new(text->len);
+    memcpy(b->data, text->data, (size_t)text->len);
+    return zyn_v_bytes(b);
+}
+
+int64_t zs_fn___bytesSize__v(ZynVal bytes, int line) {
+    (void)line;
+    return ((ZynString*)bytes.p)->len;
+}
+
+int64_t zs_fn___bytesGet__vi(ZynVal bytes, int64_t index, int line) {
+    ZynString* b = bytes.p;
+    if (index < 0 || index >= b->len) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "Index %lld is out of bounds for Bytes of size %lld", (long long)index, (long long)b->len);
+        zyn_error("Runtime error", msg, line);
+    }
+    return (uint8_t)b->data[index];
+}
+
+ZynVal zs_fn___bytesSlice__vii(ZynVal bytes, int64_t from, int64_t to, int line) {
+    ZynString* b = bytes.p;
+    if (from < 0 || to > b->len || from > to) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "slice(%lld, %lld) is out of bounds for Bytes of size %lld", (long long)from, (long long)to, (long long)b->len);
+        zyn_error("Runtime error", msg, line);
+    }
+    ZynString* out = bytes_new(to - from);
+    memcpy(out->data, b->data + from, (size_t)(to - from));
+    return zyn_v_bytes(out);
+}
+
+ZynVal zs_fn___bytesJoin__v(ZynVal parts, int line) {
+    (void)line;
+    ZynList* l = items(parts);
+    int64_t total = 0;
+    for (int64_t i = 0; i < l->len; i++) total += ((ZynString*)l->items[i].p)->len;
+    ZynString* out = bytes_new(total);
+    int64_t at = 0;
+    for (int64_t i = 0; i < l->len; i++) {
+        ZynString* part = l->items[i].p;
+        memcpy(out->data + at, part->data, (size_t)part->len);
+        at += part->len;
+    }
+    return zyn_v_bytes(out);
+}
+
+/* The length of the valid UTF-8 sequence at [p] (n bytes left), or 0 if it isn't one */
+static int utf8_valid_at(const uint8_t* p, int64_t n) {
+    uint8_t c = p[0];
+    if (c < 0x80) return 1;
+    int len;
+    uint32_t cp;
+    if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; }
+    else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; }
+    else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; }
+    else return 0;
+    if (n < len) return 0;
+    for (int i = 1; i < len; i++) {
+        if ((p[i] & 0xC0) != 0x80) return 0;
+        cp = (cp << 6) | (p[i] & 0x3F);
+    }
+    if ((len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    return len;
+}
+
+/* The bytes as UTF-8 text. A byte that isn't part of valid UTF-8 becomes U+FFFD, like the JVM does */
+ZynString* zs_fn___bytesToString__v(ZynVal bytes, int line) {
+    (void)line;
+    ZynString* b = bytes.p;
+    const uint8_t* p = (const uint8_t*)b->data;
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    int64_t start = 0;
+    int64_t i = 0;
+    while (i < b->len) {
+        int len = utf8_valid_at(p + i, b->len - i);
+        if (len > 0) {
+            i += len;
+            continue;
+        }
+        zyn_sb_add_bytes(&sb, b->data + start, i - start);
+        zyn_sb_add_bytes(&sb, "\xEF\xBF\xBD", 3);
+        i++;
+        start = i;
+    }
+    zyn_sb_add_bytes(&sb, b->data + start, b->len - start);
+    return zyn_sb_done(&sb);
+}
+
+ZynVal zs_fn___bytesToList__v(ZynVal bytes, int line) {
+    (void)line;
+    ZynString* b = bytes.p;
+    ZynList* l = zyn_list_new(b->len);
+    for (int64_t i = 0; i < b->len; i++) zyn_list_push(l, zyn_v_int((uint8_t)b->data[i]));
+    return zyn_v_list(l);
+}

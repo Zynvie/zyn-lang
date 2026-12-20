@@ -1,0 +1,46 @@
+import std.crypto.{constantTimeEquals, hmacSha1, hmacSha256, secureRandomBytes, sha1, sha256}
+import std.encoding.{encodeHex}
+import std.random.{randomUuid}
+
+fn hex(b: Bytes): String = encodeHex(b)
+
+fn main() {
+    println(hex(sha256("".toBytes())))
+    println(hex(sha256("abc".toBytes())))
+    println(hex(sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".toBytes())))
+    // Exactly one block of padding after 55 and 56 bytes
+    println(hex(sha256("a".repeat(55).toBytes())))
+    println(hex(sha256("a".repeat(56).toBytes())))
+    println(hex(sha256("a".repeat(1000).toBytes())))
+
+    println(hex(sha1("".toBytes())))
+    println(hex(sha1("abc".toBytes())))
+    println(hex(sha1("The quick brown fox jumps over the lazy dog".toBytes())))
+
+    // RFC 4231 test case 2, and a key longer than a block (test case 6)
+    println(hex(hmacSha256("Jefe".toBytes(), "what do ya want for nothing?".toBytes())))
+    let longKey = ByteBuilder()
+    for _ in 0..<131 {
+        longKey.addByte(0xaa)
+    }
+    println(hex(hmacSha256(longKey.toBytes(), "Test Using Larger Than Block-Size Key - Hash Key First".toBytes())))
+    // RFC 2202 test case 2
+    println(hex(hmacSha1("Jefe".toBytes(), "what do ya want for nothing?".toBytes())))
+
+    let mac = hmacSha256("k".toBytes(), "m".toBytes())
+    println(constantTimeEquals(mac, hmacSha256("k".toBytes(), "m".toBytes())))
+    println(constantTimeEquals(mac, hmacSha256("k".toBytes(), "n".toBytes())))
+    println(constantTimeEquals(mac, mac.take(5)))
+
+    let random = secureRandomBytes(32)
+    println(random.size)
+    println(random != secureRandomBytes(32))
+    println(secureRandomBytes(0).size)
+
+    let uuid = randomUuid()
+    println(uuid.length)
+    println(uuid[14])
+    println("89ab".contains(uuid[19]))
+    println(uuid.split("-").map({ p -> p.length }))
+    println(uuid != randomUuid())
+}

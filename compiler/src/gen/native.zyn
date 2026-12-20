@@ -18,6 +18,9 @@ import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import gen.freevars.{usedNames, usedNamesIn, capturedInside}
 import report.{formatError}
+import paths.{absolutePath}
+import std.fs.{fileExists}
+import gen.zig.{nativeDebug}
 
 // Where `continue` and `break` jump to in a loop
 data Loop(continueLabel: String, breakLabel: String)
@@ -657,7 +660,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
             ParamType(_) -> return "ZynVal"
             FnType(_, _) -> return "ZynVal"
             SimpleType(name, _) -> {
-                if name == "Any" || name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" || name == "Map" || name == "MutableMap" || name == "Range" || name == "Iterable" {
+                if name == "Any" || name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" || name == "Map" || name == "MutableMap" || name == "Range" || name == "Iterable" || name == "Bytes" {
                     return "ZynVal"
                 }
                 if checker.dataInfo(name) != null || checker.enumInfo(name) != null || checker.classInfo(name) != null {
@@ -1255,6 +1258,13 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     }
 
     fn statement(s: Stmt, sb: StringBuilder, indent: String) {
+        if nativeDebug {
+            // zyn build --native --debug: lldb and gdb step through the Zyn lines, and show them in a crash
+            let at = s.pos()
+            if at.line > 0 {
+                sb.appendLine("#line {at.line} \"{debugFileName(at.file)}\"")
+            }
+        }
         match s {
             ExprStmt(e, _, _) -> sb.appendLine("{indent}(void)({expr(e)});")
             LetStmt(d) -> letStatement(d, sb, indent)
@@ -2591,4 +2601,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let ret = nc.cReturn(sig.ret, c.pos)
         return Code(if setup.isEmpty() { callText } else { "(\{ {setup.toString()}{callText}; \})" }, ret)
     }
+}
+
+// The file a #line names: the full path of a program's file, so debuggers find it from anywhere
+fn debugFileName(file: String): String {
+    let path = if fileExists(file) { absolutePath(file) } else { file }
+    return path.replace("\\", "/").replace("\"", "")
 }

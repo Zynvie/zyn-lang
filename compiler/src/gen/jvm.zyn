@@ -2241,7 +2241,11 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         }
         match c.callee {
             Get(obj, _, _, safe, _) -> {
-                let make = { r: JCode -> if kind == "toList" {
+                let make = { r: JCode -> if kind == "toByteArray" {
+                    callCode("((zyn.runtime.Bytes) {r.text}).toByteArray()", TObj)
+                } else if kind == "toBytes" {
+                    callCode("new zyn.runtime.Bytes(((byte[]) {r.text}).clone())", TObj)
+                } else if kind == "toList" {
                     callCode("zyn.runtime.Zyn.arrayToList({r.text})", TObj)
                 } else {
                     let item = arrayItemType(nonNull(callType)) ?? tAny

@@ -647,3 +647,106 @@ fn generateSequence<T>(seed: T, next: (T) -> T?): Sequence<T> = Sequence({
         value
     })
 })
+
+// ---- Bytes ----
+
+// The text as UTF-8 bytes
+fn String.toBytes(): Bytes = __bytesFromString(this)
+
+// Bytes with the given values, each 0 to 255 (or -128 to 127, read as a signed byte)
+fn bytesOf(vararg values: Int): Bytes = __bytesOf(values)
+
+// How many bytes there are
+let Bytes.size: Int get() = __bytesSize(this)
+
+// The byte at [index], 0 to 255
+operator fn Bytes.get(index: Int): Int = __bytesGet(this, index)
+
+// These bytes, then [other]'s
+operator fn Bytes.plus(other: Bytes): Bytes = __bytesJoin([this, other])
+
+// Goes through the bytes, each 0 to 255
+operator fn Bytes.iterator(): Iterator<Int> {
+    var i = 0
+    let bytes = this
+    return Iterator({ i < __bytesSize(bytes) }, {
+        i += 1
+        bytes[i - 1]
+    })
+}
+
+fn Bytes.isEmpty(): Bool = __bytesSize(this) == 0
+
+fn Bytes.isNotEmpty(): Bool = __bytesSize(this) > 0
+
+// The bytes from [from] up to (not including) [to]
+fn Bytes.slice(from: Int, to: Int): Bytes = __bytesSlice(this, from, to)
+
+// The first [count] bytes, or all of them if there are fewer
+fn Bytes.take(count: Int): Bytes = __bytesSlice(this, 0, clampTo(count, __bytesSize(this)))
+
+// The bytes after the first [count]
+fn Bytes.drop(count: Int): Bytes = __bytesSlice(this, clampTo(count, __bytesSize(this)), __bytesSize(this))
+
+private fn clampTo(n: Int, max: Int): Int = if n < 0 { 0 } else if n > max { max } else { n }
+
+// The bytes as numbers from 0 to 255
+fn Bytes.toList(): List<Int> = __bytesToList(this)
+
+// The bytes read as UTF-8 text. Bytes that aren't valid UTF-8 become the character U+FFFD
+fn Bytes.decodeToString(): String = __bytesToString(this)
+
+// Collects bytes and joins them once at the end, like StringBuilder does for text
+class ByteBuilder {
+    var parts = mutableListOf<Bytes>()
+    var pending = mutableListOf<Int>()
+    // The number of bytes so far
+    var size = 0
+
+    // Adds one byte, 0 to 255 (or -128 to 127)
+    fn addByte(value: Int): ByteBuilder {
+        if value < -128 || value > 255 {
+            panic("{value} doesn't fit in a byte (0 to 255, or -128 to 127)")
+        }
+        pending.add(value)
+        size += 1
+        return this
+    }
+
+    // Adds [bytes]
+    fn append(bytes: Bytes): ByteBuilder {
+        flush()
+        parts.add(bytes)
+        size += bytes.size
+        return this
+    }
+
+    // Adds [text] as UTF-8 bytes
+    fn appendString(text: String): ByteBuilder = append(text.toBytes())
+
+    fn isEmpty(): Bool = size == 0
+
+    fn clear() {
+        parts.clear()
+        pending.clear()
+        size = 0
+    }
+
+    // Everything added, as Bytes
+    fn toBytes(): Bytes {
+        flush()
+        if parts.size != 1 {
+            let whole = __bytesJoin(parts)
+            parts.clear()
+            parts.add(whole)
+        }
+        return parts[0]
+    }
+
+    private fn flush() {
+        if pending.isNotEmpty() {
+            parts.add(__bytesOf(pending))
+            pending.clear()
+        }
+    }
+}

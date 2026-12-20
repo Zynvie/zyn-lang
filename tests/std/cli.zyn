@@ -1,0 +1,36 @@
+import std.cli.{CommandLine}
+
+fn show(cli: CommandLine, a: List<String>) {
+    match cli.parse(a) {
+        Ok(p) -> println("ok loud={p.flag("loud")} name={p.option("name")} tags={p.values("tag")} out={p.argument("output")} files={p.arguments("files")}")
+        Err(e) -> println("err: {e}")
+    }
+}
+
+fn main() {
+    let cli = CommandLine("greet", "Says hello.")
+        .flag("loud", short = "l", help = "Shout it")
+        .flag("verbose", short = "v")
+        .option("name", short = "n", help = "Who to greet", default = "world")
+        .option("tag", short = "t", help = "A tag", repeatable = true, valueName = "tag")
+        .argument("output", help = "Where to write")
+        .argument("files", help = "Files to read", required = false, many = true)
+    show(cli, ["out.txt"])
+    show(cli, ["-lv", "--name", "Ada", "out.txt", "a", "b"])
+    show(cli, ["--name=Grace", "-tx", "-t", "y", "--tag=z", "o"])
+    show(cli, ["-nBob", "o", "--", "-x", "--loud"])
+    show(cli, ["-n=Al", "o"])
+    show(cli, [])
+    show(cli, ["--nmae", "x"])
+    show(cli, ["--loud=yes", "o"])
+    show(cli, ["--name"])
+    show(cli, ["-q"])
+    show(cli, ["--name", "a", "--name", "b", "o"])
+    show(cli, ["--help"])
+    let small = CommandLine("tool").argument("input")
+    match small.parse(["a", "b"]) {
+        Ok(_) -> println("?")
+        Err(e) -> println("err: {e}")
+    }
+    println(small.help())
+}

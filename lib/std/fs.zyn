@@ -25,6 +25,24 @@ fn writeFile(path: String, text: String): Result<Unit, String> {
     return Ok(done())
 }
 
+// A file's bytes, as they are
+fn readBytes(path: String): Result<Bytes, String> {
+    let r = __readBytes(path)
+    if r[0] == "ok" {
+        return Ok(r[1] as Bytes)
+    }
+    return Err(r[1] as String)
+}
+
+// Writes [bytes] to a file, replacing what it had
+fn writeBytes(path: String, bytes: Bytes): Result<Unit, String> {
+    let error = __writeBytes(path, bytes)
+    if error != null {
+        return Err(error)
+    }
+    return Ok(done())
+}
+
 // The names of the files and folders in a folder, sorted
 fn listFiles(path: String): Result<List<String>, String> {
     let r = __listFiles(path)
@@ -51,3 +69,303 @@ fn deleteFile(path: String): Result<Unit, String> {
     }
     return Ok(done())
 }
+
+// ---- Walking folders and matching names ----
+
+// The paths of all the files in the folder [path] and the folders in it, and theirs, and so on: relative to [path],
+// with / between folders, sorted
+fn walkFiles(path: String): Result<List<String>, String> {
+    if !isDirectory(path) {
+        return Err(if fileExists(path) { "'{path}' is a file, not a folder" } else { "'{path}' doesn't exist" })
+    }
+    let out = mutableListOf<String>()
+    let problem = walkInto(path, "", out)
+    if problem != null {
+        return Err(problem)
+    }
+    return Ok(out.sorted())
+}
+
+private fn walkInto(root: String, relative: String, out: MutableList<String>): String? {
+    let folder = if relative.isEmpty() { root } else { joinPath(root, relative) }
+    let names = match listFiles(folder) {
+        Ok(n) -> n
+        Err(e) -> return e
+    }
+    for name in names {
+        let child = if relative.isEmpty() { name } else { "{relative}/{name}" }
+        if isDirectory(joinPath(root, child)) {
+            let problem = walkInto(root, child, out)
+            if problem != null {
+                return problem
+            }
+        } else {
+            out.add(child)
+        }
+    }
+    return null
+}
+
+// The files under the folder [path] whose paths (relative to it, like walkFiles gives) match the glob [pattern]:
+// `*` matches any characters but /, `**` any folders (or none), `?` one character, `[abc]` one of those characters
+// and `{a,b}` either word. `glob("**/*.zyn")` finds every Zyn file under the current folder
+fn glob(pattern: String, path: String = "."): Result<List<String>, String> {
+    return match walkFiles(path) {
+        Ok(files) -> Ok(files.filter({ f -> globMatches(pattern, f) }))
+        Err(e) -> Err(e)
+    }
+}
+
+// True if [path] matches the glob [pattern] (see glob)
+fn globMatches(pattern: String, path: String): Bool {
+    let alternatives = expandBraces(pattern)
+    return alternatives.any({ p -> matchParts(p.split("/"), 0, path.split("/"), 0) })
+}
+
+// {a,b}c as ac and bc (nested braces too)
+private fn expandBraces(pattern: String): List<String> {
+    let brace = pattern.indexOf("\{")
+    if brace < 0 {
+        return [pattern]
+    }
+    var depth = 0
+    var close = -1
+    var i = brace
+    while i < pattern.length && close < 0 {
+        let c = pattern[i]
+        if c == '\{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                close = i
+            }
+        }
+        i += 1
+    }
+    if close < 0 {
+        return [pattern]
+    }
+    // The choices, split at the commas that aren't in nested braces
+    let inside = pattern.substring(brace + 1, close)
+    let choices = mutableListOf<String>()
+    var start = 0
+    depth = 0
+    for j in 0..<inside.length {
+        let c = inside[j]
+        if c == '\{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+        } else if c == ',' && depth == 0 {
+            choices.add(inside.substring(start, j))
+            start = j + 1
+        }
+    }
+    choices.add(inside.substring(start))
+    let before = pattern.substring(0, brace)
+    let after = pattern.substring(close + 1)
+    let out = mutableListOf<String>()
+    for choice in choices {
+        out.addAll(expandBraces(before + choice + after))
+    }
+    return out
+}
+
+private fn matchParts(pattern: List<String>, pi: Int, path: List<String>, si: Int): Bool {
+    if pi == pattern.size {
+        return si == path.size
+    }
+    if pattern[pi] == "**" {
+        // Any number of folders, none too
+        var k = si
+        while k <= path.size {
+            if matchParts(pattern, pi + 1, path, k) {
+                return true
+            }
+            k += 1
+        }
+        return false
+    }
+    if si == path.size {
+        return false
+    }
+    return matchName(pattern[pi].toList(), 0, path[si].toList(), 0) && matchParts(pattern, pi + 1, path, si + 1)
+}
+
+private fn matchName(p: List<Char>, pi: Int, s: List<Char>, si: Int): Bool {
+    if pi == p.size {
+        return si == s.size
+    }
+    let c = p[pi]
+    if c == '*' {
+        var k = si
+        while k <= s.size {
+            if matchName(p, pi + 1, s, k) {
+                return true
+            }
+            k += 1
+        }
+        return false
+    }
+    if si == s.size {
+        return false
+    }
+    if c == '?' {
+        return matchName(p, pi + 1, s, si + 1)
+    }
+    if c == '[' {
+        var close = pi + 1
+        while close < p.size && p[close] != ']' {
+            close += 1
+        }
+        if close < p.size {
+            var negate = false
+            var k = pi + 1
+            if k < close && (p[k] == '!' || p[k] == '^') {
+                negate = true
+                k += 1
+            }
+            var found = false
+            while k < close {
+                if k + 2 < close && p[k + 1] == '-' {
+                    if s[si] >= p[k] && s[si] <= p[k + 2] {
+                        found = true
+                    }
+                    k += 3
+                } else {
+                    if s[si] == p[k] {
+                        found = true
+                    }
+                    k += 1
+                }
+            }
+            return found != negate && matchName(p, close + 1, s, si + 1)
+        }
+    }
+    return c == s[si] && matchName(p, pi + 1, s, si + 1)
+}
+
+// Copies the file [from] to [to], replacing what [to] had
+fn copyFile(from: String, to: String): Result<Unit, String> {
+    return match readBytes(from) {
+        Ok(bytes) -> writeBytes(to, bytes)
+        Err(e) -> Err(e)
+    }
+}
+
+// Deletes [path]: a file, or a folder with everything in it
+fn deleteRecursively(path: String): Result<Unit, String> {
+    if isDirectory(path) {
+        let names = match listFiles(path) {
+            Ok(n) -> n
+            Err(e) -> return Err(e)
+        }
+        for name in names {
+            match deleteRecursively(joinPath(path, name)) {
+                Ok(_) -> {}
+                Err(e) -> return Err(e)
+            }
+        }
+    }
+    return deleteFile(path)
+}
+
+// ---- Paths ----
+
+// The parts joined with /, without doubling the / between them: joinPath("src", "main.zyn") is "src/main.zyn"
+fn joinPath(vararg parts: String): String {
+    let out = StringBuilder()
+    for part in parts {
+        if part.isEmpty() {
+            continue
+        }
+        let text = out.toString()
+        if text.isNotEmpty() && !text.endsWith("/") && !text.endsWith("\\") {
+            out.append("/")
+            out.append(trimLeadingSlashes(part))
+        } else if text.isNotEmpty() {
+            out.append(trimLeadingSlashes(part))
+        } else {
+            out.append(part)
+        }
+    }
+    return out.toString()
+}
+
+private fn trimLeadingSlashes(text: String): String {
+    var i = 0
+    while i < text.length && (text[i] == '/' || text[i] == '\\') {
+        i += 1
+    }
+    return text.substring(i)
+}
+
+// The last part of [path]: fileName("src/app/main.zyn") is "main.zyn"
+fn fileName(path: String): String {
+    let trimmed = trimTrailingSlashes(path)
+    let slash = lastSeparator(trimmed)
+    return trimmed.substring(slash + 1)
+}
+
+// The extension of [path]'s file name, without the dot: fileExtension("notes.txt") is "txt", and "" for a name
+// without one (and for one like .gitignore, whose only dot starts it)
+fn fileExtension(path: String): String {
+    let name = fileName(path)
+    let dot = name.lastIndexOf(".")
+    return if dot <= 0 { "" } else { name.substring(dot + 1) }
+}
+
+// [path]'s file name without its extension: fileNameWithoutExtension("docs/notes.txt") is "notes"
+fn fileNameWithoutExtension(path: String): String {
+    let name = fileName(path)
+    let dot = name.lastIndexOf(".")
+    return if dot <= 0 { name } else { name.substring(0, dot) }
+}
+
+// The folder [path] is in, or null if it has none: parentPath("src/app/main.zyn") is "src/app"
+fn parentPath(path: String): String? {
+    let trimmed = trimTrailingSlashes(path)
+    let slash = lastSeparator(trimmed)
+    if slash < 0 {
+        return null
+    }
+    if slash == 0 {
+        return trimmed.substring(0, 1)
+    }
+    return trimmed.substring(0, slash)
+}
+
+// [path] with . parts taken out and each .. taking out the part before it: normalizePath("a/./b/../c") is "a/c".
+// Backslashes become /
+fn normalizePath(path: String): String {
+    let unified = path.replace("\\", "/")
+    let absolute = unified.startsWith("/")
+    let out = mutableListOf<String>()
+    for part in unified.split("/") {
+        if part.isEmpty() || part == "." {
+            continue
+        }
+        if part == ".." && out.isNotEmpty() && out.last() != ".." {
+            out.removeAt(out.size - 1)
+        } else if part == ".." && absolute {
+            continue
+        } else {
+            out.add(part)
+        }
+    }
+    let joined = out.joinToString("/")
+    return if absolute { "/" + joined } else if joined.isEmpty() { "." } else { joined }
+}
+
+private fn trimTrailingSlashes(path: String): String {
+    var end = path.length
+    while end > 1 && (path[end - 1] == '/' || path[end - 1] == '\\') {
+        end -= 1
+    }
+    return path.substring(0, end)
+}
+
+private fn lastSeparator(path: String): Int = maxOfInts(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+
+private fn maxOfInts(a: Int, b: Int): Int = if a > b { a } else { b }

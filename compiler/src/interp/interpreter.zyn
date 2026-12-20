@@ -14,7 +14,7 @@ import std.system.{env, executablePath, exit}
 import std.concurrent.{Condition, Lock, cpuCount, spawn}
 import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
-import interp.values.{ZRange, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, typeName, showRef}
+import interp.values.{ZRange, ZBytes, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, typeName, showRef}
 
 let FLOW_BREAK = 1
 let FLOW_CONTINUE = 2
@@ -22,7 +22,7 @@ let FLOW_RETURN = 3
 
 let MAX_CALL_DEPTH = 10000
 
-let KNOWN_TYPES = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Any", "List", "MutableList", "Set", "MutableSet", "Map", "MutableMap"]
+let KNOWN_TYPES = ["Int", "Float", "Bool", "String", "Char", "Unit", "Range", "Bytes", "Any", "List", "MutableList", "Set", "MutableSet", "Map", "MutableMap"]
 
 // How many arguments a built-in method takes (besides its receiver). [max] -1: no limit
 data Arity(min: Int, max: Int)
@@ -1539,7 +1539,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             CharLit(v, _, _) -> v
             BoolLit(v, _, _) -> v
             NullLit(_, _) -> null
-            Variable(name, pos, _) -> {
+            Variable(name, pos, varId) -> {
+                // An extension property of `this`: the call to its getter the type checker made
+                let rewritten = loader.operatorCalls[varId]
+                if rewritten != null {
+                    return evaluate(rewritten)
+                }
                 let b = lookup(here, name)
                 if b == null {
                     err("Unknown variable '{name}'", pos)
@@ -2394,6 +2399,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         if value is ZSet {
             return "[" + value.items.keys.map({ v -> stringify(v) }).joinToString(", ") + "]"
         }
+        if value is ZBytes {
+            let digits = "0123456789abcdef"
+            return "Bytes(" + value.items.map({ b -> "{digits[b / 16]}{digits[b % 16]}" }).joinToString(" ") + ")"
+        }
         if value is ZRange {
             return if value.step == 1 { "{value.first}..{value.last}" } else { "{value.first}..{value.last} step {value.step}" }
         }
@@ -2565,6 +2574,20 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("fileExists", 1, 1)
         function("isDirectory", 1, 1)
         function("__readFile", 1, 1)
+        function("__readBytes", 1, 1)
+        function("__writeBytes", 2, 2)
+        function("__secureRandomBytes", 1, 1)
+        function("__netReadBytes", 2, 2)
+        function("__netReadChunkedBytes", 1, 1)
+        function("__netWriteBytes", 2, 2)
+        function("__bytesOf", 1, 1)
+        function("__bytesFromString", 1, 1)
+        function("__bytesSize", 1, 1)
+        function("__bytesGet", 2, 2)
+        function("__bytesSlice", 3, 3)
+        function("__bytesJoin", 1, 1)
+        function("__bytesToString", 1, 1)
+        function("__bytesToList", 1, 1)
         function("__writeFile", 2, 2)
         function("__listFiles", 1, 1)
         function("__makeDirectory", 1, 1)
@@ -3587,6 +3610,55 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "fileExists" -> return fileExists(strArg(a[0], "fileExists", p))
             "isDirectory" -> return isDirectory(strArg(a[0], "isDirectory", p))
             "__readFile" -> return listOfStrings(__readFile(strArg(a[0], "readFile", p)))
+            "__readBytes" -> {
+                let r = __readBytes(strArg(a[0], "readBytes", p))
+                if r[0] == "ok" {
+                    return anyList(["ok", ZBytes(__bytesToList(r[1] as Bytes))])
+                }
+                return anyList(r)
+            }
+            "__writeBytes" -> return __writeBytes(strArg(a[0], "writeBytes", p), __bytesOf(bytesArg(a[1], p).items))
+            "__secureRandomBytes" -> return ZBytes(__bytesToList(__secureRandomBytes(intArg(a[0], "secureRandomBytes", p))))
+
+            "__bytesOf" -> {
+                let values = mutableListOf<Int>()
+                for v in listArg(a[0], "bytesOf", p) {
+                    let x = intArg(v, "bytesOf", p)
+                    if x < -128 || x > 255 {
+                        err("{x} doesn't fit in a byte (0 to 255, or -128 to 127)", p)
+                    }
+                    values.add(if x < 0 { x + 256 } else { x })
+                }
+                return ZBytes(values)
+            }
+            "__bytesFromString" -> return ZBytes(utf8Encode(strArg(a[0], "toBytes", p)))
+            "__bytesSize" -> return bytesArg(a[0], p).items.size
+            "__bytesGet" -> {
+                let b = bytesArg(a[0], p).items
+                let i = intArg(a[1], "get", p)
+                if i < 0 || i >= b.size {
+                    err("Index {i} is out of bounds for Bytes of size {b.size}", p)
+                }
+                return b[i]
+            }
+            "__bytesSlice" -> {
+                let b = bytesArg(a[0], p).items
+                let from = intArg(a[1], "slice", p)
+                let to = intArg(a[2], "slice", p)
+                if from < 0 || to > b.size || from > to {
+                    err("slice({from}, {to}) is out of bounds for Bytes of size {b.size}", p)
+                }
+                return ZBytes(b.drop(from).take(to - from))
+            }
+            "__bytesJoin" -> {
+                let out = mutableListOf<Int>()
+                for part in listArg(a[0], "join", p) {
+                    out.addAll(bytesArg(part, p).items)
+                }
+                return ZBytes(out)
+            }
+            "__bytesToString" -> return utf8Decode(bytesArg(a[0], p).items)
+            "__bytesToList" -> return bytesArg(a[0], p).items.toMutableList()
             "__writeFile" -> return __writeFile(strArg(a[0], "writeFile", p), strArg(a[1], "writeFile", p))
             "__listFiles" -> return listOfStrings(__listFiles(strArg(a[0], "listFiles", p)))
             "__makeDirectory" -> return __makeDirectory(strArg(a[0], "makeDirectory", p))
@@ -3739,6 +3811,26 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 hostErrors(p, { result = waitingOn(turns, { __netWrite(id, text) }) })
                 return result
             }
+            "__netReadBytes" -> {
+                let id = intArg(a[0], "read", p)
+                let count = intArg(a[1], "read", p)
+                var result: List<Int> = []
+                hostErrors(p, { result = waitingOn(turns, { __bytesToList(__netReadBytes(id, count)) }) })
+                return ZBytes(result)
+            }
+            "__netReadChunkedBytes" -> {
+                let id = intArg(a[0], "readChunked", p)
+                var result: List<Int> = []
+                hostErrors(p, { result = waitingOn(turns, { __bytesToList(__netReadChunkedBytes(id)) }) })
+                return ZBytes(result)
+            }
+            "__netWriteBytes" -> {
+                let id = intArg(a[0], "write", p)
+                let bytes = __bytesOf(bytesArg(a[1], p).items)
+                var result: String? = null
+                hostErrors(p, { result = waitingOn(turns, { __netWriteBytes(id, bytes) }) })
+                return result
+            }
             "__netClose" -> {
                 __netClose(intArg(a[0], "close", p))
                 return UNIT
@@ -3822,6 +3914,20 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         return v.map({ x -> strArg(x, name, pos) })
     }
+
+    fn listArg(v: Any?, name: String, pos: Pos): List<Any?> {
+        if !(v is MutableList<Any?>) {
+            err("'{name}' needs a List, but got {typeName(v)}", pos)
+        }
+        return v
+    }
+
+    fn bytesArg(v: Any?, pos: Pos): ZBytes {
+        if !(v is ZBytes) {
+            err("Expected Bytes, but got {typeName(v)}", pos)
+        }
+        return v
+    }
 }
 
 // A type as it's written, for messages
@@ -3831,4 +3937,74 @@ fn typeRefText(t: TypeRef): String = match t {
         name + argText + if nullable { "?" } else { "" }
     }
     FunctionType(ps, returns, _) -> "(" + ps.map({ a -> typeRefText(a) }).joinToString(", ") + ") -> " + typeRefText(returns)
+}
+
+// The UTF-8 bytes of [text]
+fn utf8Encode(text: String): List<Int> {
+    let out = mutableListOf<Int>()
+    for c in text {
+        let code = c.code
+        if code < 0x80 {
+            out.add(code)
+        } else if code < 0x800 {
+            out.add(0xC0 or (code shr 6))
+            out.add(0x80 or (code and 0x3F))
+        } else if code < 0x10000 {
+            out.add(0xE0 or (code shr 12))
+            out.add(0x80 or ((code shr 6) and 0x3F))
+            out.add(0x80 or (code and 0x3F))
+        } else {
+            out.add(0xF0 or (code shr 18))
+            out.add(0x80 or ((code shr 12) and 0x3F))
+            out.add(0x80 or ((code shr 6) and 0x3F))
+            out.add(0x80 or (code and 0x3F))
+        }
+    }
+    return out
+}
+
+// The text of UTF-8 [bytes]. A byte that isn't part of valid UTF-8 becomes U+FFFD, as in the other runtimes
+fn utf8Decode(bytes: List<Int>): String {
+    let out = StringBuilder()
+    var i = 0
+    while i < bytes.size {
+        let c = bytes[i]
+        var size = 0
+        var code = 0
+        if c < 0x80 {
+            size = 1
+            code = c
+        } else if c >= 0xC2 && c <= 0xDF {
+            size = 2
+            code = c and 0x1F
+        } else if c >= 0xE0 && c <= 0xEF {
+            size = 3
+            code = c and 0x0F
+        } else if c >= 0xF0 && c <= 0xF4 {
+            size = 4
+            code = c and 0x07
+        }
+        var valid = size > 0 && i + size <= bytes.size
+        if valid {
+            for k in 1..<size {
+                let b = bytes[i + k]
+                if (b and 0xC0) != 0x80 {
+                    valid = false
+                } else {
+                    code = (code shl 6) or (b and 0x3F)
+                }
+            }
+        }
+        if valid && ((size == 3 && code < 0x800) || (size == 4 && (code < 0x10000 || code > 0x10FFFF)) || (code >= 0xD800 && code <= 0xDFFF)) {
+            valid = false
+        }
+        if valid {
+            out.append(code.toCharString())
+            i += size
+        } else {
+            out.append(65533.toCharString())
+            i += 1
+        }
+    }
+    return out.toString()
 }

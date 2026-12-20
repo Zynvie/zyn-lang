@@ -276,6 +276,7 @@ bool zyn_is_type(ZynVal v, const char* type, bool nullable) {
         case ZYN_LIST: return strcmp(type, "List") == 0 || strcmp(type, "MutableList") == 0;
         case ZYN_MAP: return strcmp(type, "Map") == 0 || strcmp(type, "MutableMap") == 0;
         case ZYN_SET: return strcmp(type, "Set") == 0 || strcmp(type, "MutableSet") == 0;
+        case ZYN_BYTES: return strcmp(type, "Bytes") == 0;
         case ZYN_RANGE: return strcmp(type, "Range") == 0;
         case ZYN_RECORD: return strcmp(((ZynRecord*)v.p)->shape->type_name, type) == 0;
         case ZYN_OBJECT: {
@@ -437,6 +438,11 @@ static bool key_eq(ZynVal a, ZynVal b) {
             }
             return true;
         }
+        case ZYN_BYTES: {
+            ZynString* x = a.p;
+            ZynString* y = b.p;
+            return x->len == y->len && memcmp(x->data, y->data, (size_t)x->len) == 0;
+        }
         case ZYN_SET: {
             ZynMap* x = a.p;
             ZynMap* y = b.p;
@@ -496,6 +502,12 @@ static uint64_t hash_val(ZynVal v) {
             for (int64_t i = 0; i < l->len; i++) h = h * 31 + hash_val(l->items[i]);
             return mix(h);
         }
+        case ZYN_BYTES: {
+            ZynString* b = v.p;
+            uint64_t h = 7;
+            for (int64_t i = 0; i < b->len; i++) h = h * 31 + (uint8_t)b->data[i];
+            return mix(h);
+        }
         case ZYN_SET: {
             /* The same for the same items in any order */
             ZynMap* m = v.p;
@@ -540,6 +552,7 @@ const char* zyn_type_name(ZynVal v) {
         case ZYN_LIST: return "List";
         case ZYN_MAP: return "Map";
         case ZYN_SET: return "Set";
+        case ZYN_BYTES: return "Bytes";
         case ZYN_RANGE: return "Range";
         case ZYN_FN: return "Function";
         case ZYN_CELL: return "Cell";
@@ -610,6 +623,20 @@ static void add_val(ZynBuilder* sb, ZynVal v) {
                 add_val(sb, m->entries[i].value);
             }
             zyn_sb_add_bytes(sb, "]", 1);
+            return;
+        }
+        case ZYN_BYTES: {
+            /* Bytes(68 69 ff) */
+            ZynString* b = v.p;
+            static const char hex[] = "0123456789abcdef";
+            zyn_sb_add_bytes(sb, "Bytes(", 6);
+            for (int64_t i = 0; i < b->len; i++) {
+                uint8_t x = (uint8_t)b->data[i];
+                char pair[3] = {' ', hex[x >> 4], hex[x & 15]};
+                if (i == 0) zyn_sb_add_bytes(sb, pair + 1, 2);
+                else zyn_sb_add_bytes(sb, pair, 3);
+            }
+            zyn_sb_add_bytes(sb, ")", 1);
             return;
         }
         case ZYN_SET: {

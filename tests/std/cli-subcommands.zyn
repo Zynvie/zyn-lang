@@ -1,0 +1,27 @@
+import std.cli.{CommandLine}
+
+fn main() {
+    let git = CommandLine("mygit", "A tiny git.")
+        .flag("verbose", short = "v")
+        .command(CommandLine("commit", "Records changes").option("message", short = "m").flag("all", short = "a"))
+        .command(CommandLine("push", "Sends commits").argument("remote", required = false))
+    for a in [["-v", "commit", "-am", "fix"], ["push", "origin"], ["push"], [], ["comit"], ["status"], ["commit", "--bad"], ["commit", "--help"]] {
+        match git.parse(a) {
+            Ok(p) -> {
+                let c = p.command
+                if c == null {
+                    println("no command, verbose={p.flag("verbose")}")
+                } else {
+                    let inner = p.commandArgs()
+                    if c == "commit" {
+                        println("commit verbose={p.flag("verbose")} all={inner.flag("all")} message={inner.option("message")}")
+                    } else {
+                        println("push to {inner.argument("remote") ?? "default"}")
+                    }
+                }
+            }
+            Err(e) -> println("err: {e}")
+        }
+    }
+    println(git.help())
+}

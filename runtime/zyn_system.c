@@ -1191,6 +1191,51 @@ ZynVal zs_fn___writeFile__ss(ZynString* path, ZynString* text, int line) {
     return ZYN_NULLV;
 }
 
+/* ["ok", bytes] or ["err", message]. Bytes are kept like strings, so this reads the file as __readFile does */
+ZynVal zs_fn___readBytes__s(ZynString* path, int line) {
+    ZynVal r = zs_fn___readFile__s(path, line);
+    ZynList* l = r.p;
+    if (((ZynString*)l->items[0].p)->data[0] == 'o') l->items[1] = zyn_v_bytes(l->items[1].p);
+    return r;
+}
+
+ZynVal zs_fn___writeBytes__sv(ZynString* path, ZynVal bytes, int line) {
+    return zs_fn___writeFile__ss(path, bytes.p, line);
+}
+
+/* [count] bytes from the system's secure random generator */
+ZynVal zs_fn___secureRandomBytes__i(int64_t count, int line) {
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    unsigned char chunk[256];
+    int64_t left = count;
+#ifndef _WIN32
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (f == NULL) zyn_error("Runtime error", "Can't read /dev/urandom for secure random bytes", line);
+#endif
+    while (left > 0) {
+        size_t n = left < (int64_t)sizeof chunk ? (size_t)left : sizeof chunk;
+#ifdef _WIN32
+        for (size_t i = 0; i < n; i += 4) {
+            unsigned int r;
+            if (rand_s(&r) != 0) zyn_error("Runtime error", "The system's secure random generator failed", line);
+            for (size_t j = 0; j < 4 && i + j < n; j++) chunk[i + j] = (unsigned char)(r >> (j * 8));
+        }
+#else
+        if (fread(chunk, 1, n, f) != n) {
+            fclose(f);
+            zyn_error("Runtime error", "Can't read /dev/urandom for secure random bytes", line);
+        }
+#endif
+        zyn_sb_add_bytes(&sb, (const char*)chunk, (int64_t)n);
+        left -= (int64_t)n;
+    }
+#ifndef _WIN32
+    fclose(f);
+#endif
+    return zyn_v_bytes(zyn_sb_done(&sb));
+}
+
 /* ---- Time ---- */
 
 #ifdef _WIN32

@@ -1,0 +1,29 @@
+import std.encoding.{decodeBase64, decodeHex, encodeBase64, encodeHex}
+
+fn main() {
+    // RFC 4648's test vectors
+    for text in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+        let encoded = encodeBase64(text.toBytes())
+        let back = decodeBase64(encoded).unwrap().decodeToString()
+        println("'{text}' -> '{encoded}' -> '{back}'")
+    }
+    let binary = bytesOf(0xfb, 0xff, 0xbf, 0, 1)
+    println(encodeBase64(binary))
+    println(encodeBase64(binary, urlSafe = true))
+    println(encodeBase64(binary, urlSafe = true, padding = false))
+    println(decodeBase64("-_-_AAE").unwrap() == binary)
+    println(decodeBase64("+/+/AAE=").unwrap() == binary)
+    println(decodeBase64("Zm9v\nYmFy\r\n").unwrap().decodeToString())
+    println(decodeBase64("Zm9!"))
+    println(decodeBase64("Zm9vY"))
+    println(decodeBase64("Zg=x"))
+    println(decodeBase64("Zg="))
+    println(decodeBase64("Zg==="))
+
+    println(encodeHex(bytesOf(0, 1, 171, 255)))
+    println(encodeHex(bytesOf(0, 1, 171, 255), upperCase = true))
+    println(encodeHex(bytesOf()))
+    println(decodeHex("0001abFF").unwrap().toList())
+    println(decodeHex("abc"))
+    println(decodeHex("0g"))
+}

@@ -30,7 +30,7 @@ let created = httpPost("https://api.example.com/notes", "\{\"text\": \"hello\"}"
 let removed = httpRequest("DELETE", "https://api.example.com/notes/7", headers = headers, timeout = 5.seconds)
 ```
 
-Bodies are text, sent and read as UTF-8. Redirects are followed (up to 10); `httpRequest(..., followRedirects = false)` gives the redirect itself instead. A request gives up after `timeout`, 30 seconds unless you say otherwise.
+Bodies are text, sent and read as UTF-8. For binary data, a response's `bytes` is its body as it came, and `httpRequest("POST", url, bytes = data)` sends `Bytes`. Redirects are followed (up to 10); `httpRequest(..., followRedirects = false)` gives the redirect itself instead. A request gives up after `timeout`, 30 seconds unless you say otherwise.
 
 To put text into a URL, `urlEncode` makes it safe, and `urlDecode` reads it back:
 
@@ -64,7 +64,7 @@ println(httpGet("{server.url()}/nope").unwrap().status)
 server.stop()
 ```
 
-Port 0 picks a free port, and `server.port` says which; a real server names its port, like `startServer(8080, ...)`. The handler gets an `HttpRequest`, with the `method`, the `path`, the `query` values (already decoded), the `headers` and the `body`. It returns an `HttpResponse`: `textResponse`, `htmlResponse` and `jsonResponse` make the usual ones, and `withHeader` adds a header:
+Port 0 picks a free port, and `server.port` says which; a real server names its port, like `startServer(8080, ...)`. The handler gets an `HttpRequest`, with the `method`, the `path`, the `query` values (already decoded), the `headers` and the `body`. It returns an `HttpResponse`: `textResponse`, `htmlResponse`, `jsonResponse`, `bytesResponse`, `fileResponse` and `redirectResponse` make the usual ones, and `withHeader` adds a header:
 
 ```zyn check
 import std.http.*
@@ -72,7 +72,42 @@ import std.http.*
 let redirect = HttpResponse(302, "", [HttpHeader("Location", "/new-place")])
 let page = htmlResponse("<h1>Welcome</h1>").withHeader("Cache-Control", "no-store")
 let missing = jsonResponse("\{\"error\": \"not found\"}", 404)
+let picture = fileResponse("photos/cat.jpg")
+let moved = redirectResponse("/new-place", 301)
 ```
+
+`request.json()` reads a JSON body, and `jsonResponse(stringify(value))` sends one back. A request's `bytes` is its body as it came, for uploads that aren't text.
+
+## Routing
+
+A `Router` sends each request to the handler of the route that fits it, so the handler doesn't have to look at the path itself. A part of a pattern written `:name` matches any part of the path, and the request's `params` has it; a `*` at the end matches the rest of the path. `files` serves a folder's files:
+
+```zyn
+import std.http.*
+import std.json.{stringify}
+
+let router = Router()
+    .get("/", { _ -> htmlResponse("<h1>Home</h1>") })
+    .get("/users/:id", { request -> textResponse("User number {request.params["id"]}") })
+    .post("/users", { request ->
+        match request.json() {
+            Ok(user) -> jsonResponse(stringify(user), 201)
+            Err(problem) -> textResponse("That isn't JSON: {problem}", 400)
+        }
+    })
+    .files("/static", "public")
+
+let server = startServer(0, router.handler()).unwrap()
+println(httpGet("{server.url()}/users/7").unwrap().body)
+println(httpPost("{server.url()}/users", "[1, 2]").unwrap().status)
+println(httpGet("{server.url()}/nowhere").unwrap().status)
+println(httpRequest("DELETE", "{server.url()}/users/7").unwrap().status)
+server.stop()
+```
+
+Routes are tried in the order they were added. A path that no route has gets 404 Not Found (`notFound` sets a handler for those), and one that has routes but not for the request's method gets 405 Method Not Allowed. A GET route answers HEAD requests too. With `files("/static", "public")`, `/static/css/site.css` gets the file `public/css/site.css`, with the `Content-Type` its extension calls for; a folder gets its `index.html`, and paths with `..` get 404, so nothing outside the folder is served.
+
+## Running a server
 
 For a program that is only a server, `serve` starts one and runs until the program is stopped:
 
@@ -88,7 +123,7 @@ fn main() {
 
 A server listens on `127.0.0.1` unless told otherwise, so only programs on the same computer can reach it. Pass `host = "0.0.0.0"` to let other computers in.
 
-Each request is answered in a [task](concurrent.md) of its own, so a slow request doesn't hold up the others, and the handler can run in several tasks at once: guard data that handlers change with a `Lock`, or use an `AtomicInt`. If the handler fails, the client gets a 500 and the error is shown on the error output; the server keeps going.
+Each connection is answered in a [task](concurrent.md) of its own, and kept open for the client's next request (HTTP keep-alive) until it has been quiet for 5 seconds, so a slow request doesn't hold up the others, and the handler can run in several tasks at once: guard data that handlers change with a `Lock`, or use an `AtomicInt`. If the handler fails, the client gets a 500 and the error is shown on the error output; the server keeps going.
 
 ```zyn
 import std.http.*

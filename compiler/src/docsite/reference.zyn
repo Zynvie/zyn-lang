@@ -25,6 +25,7 @@ let REF_GROUPS = [
     RefGroup("mutable-maps", "Mutable maps", "Only for maps made with `mutableMapOf()` or `.toMutableMap()`. Set values with `map[key] = value`."),
     RefGroup("strings", "Strings", "Strings never change: these functions return new ones."),
     RefGroup("chars", "Chars", ""),
+    RefGroup("bytes", "Bytes", "`Bytes` is binary data that never changes: what a file holds, or text as UTF-8. Each byte reads as an `Int` from 0 to 255. Join many pieces with a `ByteBuilder`. On the JVM, `toByteArray()` and `ByteArray.toBytes()` convert to and from Java's `byte[]`."),
     RefGroup("numbers", "Numbers and conversions", "`Int` is a 64-bit whole number, `Float` a 64-bit floating point number. They don't convert by themselves: use these."),
     RefGroup("result", "Result", "`Result<T, E>` is `Ok(value)` or `Err(error)`; it's written in Zyn, in the prelude every program gets. See [Errors](errors.md)."),
     RefGroup("std.math", "std.math", "Numbers: roots, powers, rounding, trigonometry (in radians) and logarithms. The ones that take a number take an `Int` or a `Float`.\n\n```zyn check\nimport std.math.\{sqrt, PI}\n```"),
@@ -32,16 +33,20 @@ let REF_GROUPS = [
     RefGroup("std.fs", "std.fs", "Files and folders. Paths are relative to the folder the program runs in, and files are read and written as UTF-8. Whatever can fail returns a `Result` whose error is a message saying what went wrong, like `'notes.txt' doesn't exist`.\n\n```zyn check\nimport std.fs.\{readFile, writeFile}\n```"),
     RefGroup("std.json", "std.json", "Reading and writing JSON. `parseJson` reads text into a `Json` value, whose parts are read with `get`, `at`, `text`, ... or with `match`; `stringify` and `pretty` write one back, and `jsonOf` makes one from lists, maps, strings and numbers. `Json`'s functions come with it: they need no import of their own.\n\n```zyn check\nimport std.json.\{Json, parseJson}\n```"),
     RefGroup("std.regex", "std.regex", "Regular expressions, matched by Zyn's own engine, so a pattern means the same on every backend. Make a `Regex` once and use it many times. [Strings](strings.md#regular-expressions) says what a pattern can have, and how to write one in a Zyn string.\n\n```zyn check\nimport std.regex.\{Regex}\n```"),
+    RefGroup("std.encoding", "std.encoding", "[Bytes](#bytes) as text and back: Base64 (both the usual alphabet and the URL-safe one) and hex. Decoding gives a `Result`, `Err` saying what's wrong with the text.\n\n```zyn check\nimport std.encoding.\{encodeBase64, decodeBase64}\n```"),
+    RefGroup("std.crypto", "std.crypto", "Hashes, HMAC and secure random bytes, written in Zyn so they give the same result in every backend. They work on [Bytes](#bytes): `sha256(\"text\".toBytes())`, and `encodeHex` from [std.encoding](#std-encoding) shows a hash the usual way.\n\n```zyn check\nimport std.crypto.\{sha256, hmacSha256}\n```"),
     RefGroup("std.time", "std.time", "The clock, lengths of time, dates and times of day. An `Instant` is a moment, the same everywhere; a `Date` a day on the calendar; a `DateTime` a date and time as clocks show it somewhere; a `Duration` a length of time, made with `5.seconds` and the like. Their functions come with them: they need no import of their own.\n\n```zyn check\nimport std.time.\{now, today, seconds}\n```"),
     RefGroup("std.random", "std.random", "Random numbers, picks and shuffles. The functions use a shared generator, or the `Random` they're given: one made with a seed gives the same numbers every time, on every backend.\n\n```zyn check\nimport std.random.\{randomInt, Random}\n```"),
     RefGroup("std.concurrent", "std.concurrent", "Running code at the same time, on all of the computer's cores. `spawn` starts a `Task`; a `Lock`, a `Channel` or an `AtomicInt` keeps the data tasks share whole. [Concurrency](concurrent.md) shows how they fit together.\n\n```zyn check\nimport std.concurrent.\{spawn, Lock}\n```"),
     RefGroup("std.http", "std.http", "Talking to web servers, and being one: HTTP/1.1, with HTTPS for clients. The client functions give a `Result`, `Err` when there was no response; a server answers each request with what a handler function returns. [HTTP](http.md) shows both.\n\n```zyn check\nimport std.http.\{httpGet, startServer}\n```"),
+    RefGroup("std.cli", "std.cli", "Reading a program's command line: flags like `--verbose`, options with values like `--name Ada`, `-n Ada` or `--name=Ada`, and positional arguments, with a help text made from them. [Command line](command-line.md#reading-options) shows it in use.\n\n```zyn check\nimport std.cli.\{CommandLine}\n```"),
+    RefGroup("std.log", "std.log", "Messages about what a program is doing, on the error output, each with the time and its level. Messages below the level set with `setLogLevel` (Info unless changed) are left out; a `Logger` puts its name in each line.\n\n```zyn check\nimport std.log.\{logInfo, Logger}\n```"),
     RefGroup("std.process", "std.process", "Running other programs. No shell is involved, so arguments need no quoting.\n\n```zyn check\nimport std.process.\{runCommand}\n```"),
     RefGroup("std.system", "std.system", "The program and the system it runs on.\n\n```zyn check\nimport std.system.\{args, exit}\n```"),
 ]
 
 // The std modules, in the order the reference shows them
-let STD_ORDER = ["std.math", "std.io", "std.fs", "std.json", "std.regex", "std.time", "std.random", "std.concurrent", "std.http", "std.process", "std.system"]
+let STD_ORDER = ["std.math", "std.io", "std.fs", "std.json", "std.regex", "std.encoding", "std.crypto", "std.time", "std.random", "std.concurrent", "std.http", "std.cli", "std.log", "std.process", "std.system"]
 
 let JSON_SIGNATURES = [
     "enum Json",
@@ -75,10 +80,11 @@ let CONCURRENT_TYPES = [
 ]
 
 let HTTP_TYPES = [
-    ["HttpResponse", "data HttpResponse(status: Int, body: String, headers: List<HttpHeader> = [])"],
-    ["HttpRequest", "data HttpRequest(method: String, path: String, query: Map<String, String>, headers: List<HttpHeader>, body: String, remoteAddress: String)"],
+    ["HttpResponse", "data HttpResponse(status: Int, body: String, headers: List<HttpHeader> = [], bytes: Bytes? = null)"],
+    ["HttpRequest", "data HttpRequest(method: String, path: String, query: Map<String, String>, headers: List<HttpHeader>, body: String, remoteAddress: String, bytes: Bytes = bytesOf(), params: Map<String, String> = mapOf())"],
     ["HttpHeader", "data HttpHeader(name: String, value: String)"],
     ["HttpServer", "class HttpServer(let port: Int)"],
+    ["Router", "class Router"],
 ]
 
 let REGEX_SIGNATURES = [
@@ -93,6 +99,58 @@ let STRING_BUILDER_SIGNATURES = [
     "fn isEmpty(): Bool",
     "fn clear()",
     "fn toString(): String",
+]
+
+let BYTE_BUILDER_SIGNATURES = [
+    "class ByteBuilder",
+    "fn addByte(value: Int): ByteBuilder",
+    "fn append(bytes: Bytes): ByteBuilder",
+    "fn appendString(text: String): ByteBuilder",
+    "var size: Int",
+    "fn isEmpty(): Bool",
+    "fn clear()",
+    "fn toBytes(): Bytes",
+]
+
+let SEQUENCE_SIGNATURES = [
+    "class Sequence<T>(start: () -> Iterator<T>)",
+]
+
+let ITERATOR_SIGNATURES = [
+    "class Iterator<T>(more: () -> Bool, following: () -> T)",
+    "operator fn hasNext(): Bool",
+    "operator fn next(): T",
+]
+
+let CLI_SIGNATURES = [
+    "class CommandLine(let name: String, let description: String = \"\")",
+    "fn flag(name: String, short: String? = null, help: String = \"\"): CommandLine",
+    "fn option(name: String, short: String? = null, help: String = \"\", default: String? = null, valueName: String = \"value\", repeatable: Bool = false): CommandLine",
+    "fn argument(name: String, help: String = \"\", required: Bool = true, many: Bool = false): CommandLine",
+    "fn command(sub: CommandLine): CommandLine",
+    "fn parse(arguments: List<String>): Result<ParsedArgs, String>",
+    "fn parseOrExit(arguments: List<String>): ParsedArgs",
+    "fn help(): String",
+]
+
+let PARSED_ARGS_SIGNATURES = [
+    "class ParsedArgs",
+    "fn flag(name: String): Bool",
+    "fn option(name: String): String?",
+    "fn values(name: String): List<String>",
+    "fn argument(name: String): String?",
+    "fn arguments(name: String): List<String>",
+    "let positional: List<String>",
+    "let command: String?",
+    "fn commandArgs(): ParsedArgs",
+]
+
+let LOG_SIGNATURES = [
+    "class Logger(let name: String)",
+    "fn debug(message: String)",
+    "fn info(message: String)",
+    "fn warn(message: String)",
+    "fn error(message: String)",
 ]
 
 let PROCESS_SIGNATURES = [
@@ -132,7 +190,7 @@ fn groupOf(receiver: String?, name: String, module: String): String {
         return module
     }
     if receiver == null {
-        return "functions"
+        return if name == "bytesOf" { "bytes" } else { "functions" }
     }
     return match receiver {
         "Iterable" -> "collections"
@@ -143,7 +201,8 @@ fn groupOf(receiver: String?, name: String, module: String): String {
         "MutableSet" -> "mutable-sets"
         "Map" -> "maps"
         "MutableMap" -> "mutable-maps"
-        "String" -> if name == "toList" || name == "toMutableList" { "collections" } else { "strings" }
+        "String" -> if name == "toList" || name == "toMutableList" { "collections" } else if name == "toBytes" { "bytes" } else { "strings" }
+        "Bytes" -> "bytes"
         "Char" -> if name == "toString" { "numbers" } else { "chars" }
         "Int" -> "numbers"
         "Float" -> "numbers"

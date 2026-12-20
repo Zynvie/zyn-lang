@@ -6,7 +6,7 @@
 //                                        the JVM with --jvm (or when it uses Java), or built natively with --native
 //     zyn test [--only NAME] [FILE]   runs the file's tests (in a project: every source file's), the same ways
 //     zyn build [FILE] [-o OUT]       builds a jar that `java -jar` runs (in a project: with its libraries)
-//     zyn build --native [FILE] [-o OUT] [--target SYSTEM]   builds an executable (SYSTEM: linux, windows, ...)
+//     zyn build --native [FILE] [-o OUT] [--target SYSTEM] [--debug]   builds an executable (SYSTEM: linux, windows, ...)
 //     zyn deps [--update]       shows the project's dependencies (--update: resolves them again)
 //     zyn clean                 deletes the project's build/ folder
 //     zyn fmt [--check] [FILES OR FOLDERS...]   formats files
@@ -57,7 +57,7 @@ import gen.jvm.{JvmCompiler, jvmClassName}
 import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText}
 import check.java.{jdkCommand}
 import format.{format}
-import gen.zig.{buildExecutable, buildsForWindows, zynHome, hashName, onWindows}
+import gen.zig.{buildExecutable, nativeDebug, buildsForWindows, zynHome, hashName, onWindows}
 import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize, givenFolder, relativeTo}
 import json.{parseJson, write}
 import lsp.analysis.{analyzeText, dumpAnalysis}
@@ -257,7 +257,7 @@ let USAGE = [
     "Usage: zyn [run] [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [FILE] [ARGS...]",
     "       zyn test [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [--only NAME] [FILE]",
     "       zyn build [FILE] [-o OUT] [--offline] [--classpath JARS] [-Pkey=value] [--no-runtime]",
-    "       zyn build --native [FILE] [-o OUT] [--target SYSTEM[,SYSTEM...]|all]",
+    "       zyn build --native [FILE] [-o OUT] [--target SYSTEM[,SYSTEM...]|all] [--debug]",
     "       zyn deps [--update] [--offline] [--outdated] [--why LIBRARY] [-Pkey=value]",
     "       zyn publish [--local] [-Pkey=value]",
     "       zyn clean",
@@ -933,6 +933,9 @@ fn build(args: List<String>) {
         } else if a == "--native" {
             native = true
             i += 1
+        } else if a == "--debug" {
+            nativeDebug = true
+            i += 1
         } else if a == "--offline" {
             offline = true
             i += 1
@@ -950,6 +953,9 @@ fn build(args: List<String>) {
     }
     if target != null && !native {
         usageError("--target only works with --native")
+    }
+    if nativeDebug && !native {
+        usageError("--debug only works with --native: a jar always has what the JVM's debuggers need")
     }
     let input = file
     if input == null {

@@ -38,6 +38,19 @@ zyn build --native --target all app.zyn        # one for each system below
 | `macos-arm` | macOS, Apple silicon |
 | `windows` | Windows, x86-64 |
 
+## Debugging
+
+`--debug` builds an executable for a C debugger like lldb or gdb. Their breakpoints, steps and stack traces then use your Zyn files and lines, and so does a crash:
+
+```bash
+zyn build --native --debug app.zyn
+lldb ./app
+(lldb) breakpoint set --file app.zyn --line 12
+(lldb) run
+```
+
+A debug build isn't optimized, so it runs slower: use it for debugging only. Variables show with their C names and values, since Zyn's values are C structs there. To look at Zyn values by name, debug with the interpreter instead ([editors](editors.md) can do that through `zyn dap`).
+
 ## Memory
 
 Native programs free memory they no longer use with their own garbage collector, so you never manage memory by hand. It runs when the program has allocated as much again as it was using, so memory stays within about twice what the program really needs. `ZYN_GC_STATS=1` shows what it did:

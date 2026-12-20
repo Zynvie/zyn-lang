@@ -1,0 +1,78 @@
+import std.fs.{deleteFile, readBytes, readFile, writeBytes, writeFile}
+
+fn main() {
+    let text = "hé €".toBytes()
+    println(text)
+    println(text.size)
+    println(text[0])
+    println(text[1])
+    println(text.toList())
+    println(text.decodeToString())
+    println(text.slice(1, 3))
+    println(text.take(1).decodeToString())
+    println(text.drop(4).decodeToString())
+    println(text.take(100).size)
+    println(text.drop(-1) == text)
+
+    // Signed values read as their unsigned byte
+    let signed = bytesOf(-1, -128, 0, 127, 255)
+    println(signed)
+    println(signed.toList())
+    println(bytesOf() == "".toBytes())
+    println(bytesOf().isEmpty())
+    println(signed.isNotEmpty())
+
+    // Equality, hashing, joining
+    println("ab".toBytes() == bytesOf(97, 98))
+    println("ab".toBytes() == bytesOf(97, 99))
+    let seen = setOf("x".toBytes(), bytesOf(120), "y".toBytes())
+    println(seen.size)
+    let joined = "a".toBytes() + "b".toBytes() + bytesOf(10)
+    println(joined)
+    var total = 0
+    for b in joined {
+        total += b
+    }
+    println(total)
+    println("{bytesOf(1, 2)}")
+    let anything: Any = bytesOf(1)
+    println(anything is Bytes)
+
+    // Invalid UTF-8 becomes U+FFFD
+    println(bytesOf(104, 255, 105).decodeToString())
+    println(bytesOf(0xe2, 0x82).decodeToString().length)
+
+    // ByteBuilder
+    let out = ByteBuilder()
+    println(out.isEmpty())
+    out.addByte(0x89).appendString("PNG").append(bytesOf(13, 10))
+    out.addByte(-1)
+    println(out.size)
+    println(out.toBytes())
+    println(out.toBytes() == out.toBytes())
+    out.addByte(7)
+    println(out.toBytes().size)
+    out.clear()
+    println(out.toBytes())
+
+    // Files
+    let path = "bytes-test.bin"
+    writeBytes(path, bytesOf(0, 1, 2, 255, 0)).unwrap()
+    let back = readBytes(path).unwrap()
+    println(back)
+    writeFile(path, "naïve").unwrap()
+    println(readBytes(path).unwrap().size)
+    writeBytes(path, "ok\n".toBytes()).unwrap()
+    println(readFile(path).unwrap().trim())
+    deleteFile(path).unwrap()
+    println(readBytes(path))
+    println(writeBytes("no-such-dir/x.bin", bytesOf(1)))
+    extra()
+}
+
+// An extension property used without `this.`
+fn Bytes.half(): Int = size / 2
+
+fn extra() {
+    println(bytesOf(1, 2, 3, 4).half())
+}

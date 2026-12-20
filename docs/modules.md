@@ -123,13 +123,17 @@ println(readFile("circle.txt").unwrap())
 |---|---|
 | `std.math` | `sqrt`, `pow`, `abs`, `floor`, `ceil`, `round`, `minOf`, `maxOf`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `log`, `log10`, `exp`, `PI`, `E` |
 | `std.io` | `readLine`, `readInput`, `inputReady` |
-| `std.fs` | `readFile`, `writeFile`, `listFiles`, `makeDirectory`, `deleteFile`, `fileExists`, `isDirectory` |
+| `std.fs` | `readFile`, `writeFile`, `readBytes`, `writeBytes`, `listFiles`, `walkFiles`, `glob`, `makeDirectory`, `copyFile`, `deleteFile`, `deleteRecursively`, `fileExists`, `isDirectory`, `joinPath`, `fileName`, `fileExtension`, `parentPath`, `normalizePath` |
 | `std.json` | `parseJson`, `jsonOf`, `Json` |
 | `std.regex` | `Regex`, `parseRegex`, `escapeRegex`, `RegexMatch` |
+| `std.encoding` | `encodeBase64`, `decodeBase64`, `encodeHex`, `decodeHex` |
+| `std.crypto` | `sha256`, `sha1`, `hmacSha256`, `hmacSha1`, `constantTimeEquals`, `secureRandomBytes` |
 | `std.time` | `now`, `today`, `localNow`, `utcNow`, `sleep`, `measureTime`, `seconds` and the other units, `parseDate`, `parseDateTime`, `parseInstant`, `Duration`, `Instant`, `Date`, `DateTime`, `Weekday` ([guide](time.md)) |
-| `std.random` | `randomInt`, `randomFloat`, `randomBool`, `random`, `shuffled`, `shuffle`, `Random` |
+| `std.random` | `randomInt`, `randomFloat`, `randomBool`, `random`, `shuffled`, `shuffle`, `randomUuid`, `Random` |
 | `std.concurrent` | `spawn`, `awaitAll`, `mapConcurrently`, `cpuCount`, `Task`, `Lock`, `Condition`, `Channel`, `AtomicInt` ([guide](concurrent.md)) |
 | `std.http` | `httpGet`, `httpPost`, `httpRequest`, `startServer`, `serve`, `textResponse`, `htmlResponse`, `jsonResponse`, `urlEncode`, `urlDecode`, `HttpResponse`, `HttpRequest` ([guide](http.md)) |
+| `std.cli` | `CommandLine`, `ParsedArgs` ([guide](command-line.md#reading-options)) |
+| `std.log` | `logDebug`, `logInfo`, `logWarn`, `logError`, `setLogLevel`, `Logger`, `LogLevel` |
 | `std.process` | `runCommand`, `runAttached`, `startProcess`, `Process`, `CommandResult` |
 | `std.system` | `args`, `exit`, `env`, `executablePath` |
 

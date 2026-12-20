@@ -1,0 +1,122 @@
+// std.log: messages about what a program is doing, on the error output, each with the time and how much it
+// matters. Messages below the level set with setLogLevel (Info unless changed) are left out.
+//
+//     import std.log.{logInfo, logWarn, Logger}
+//
+//     logInfo("Starting")
+//     let db = Logger("db")
+//     db.warn("Slow query: 2.5 s")
+//
+// prints lines like
+//
+//     2026-03-14 09:26:53.589 INFO  Starting
+//     2026-03-14 09:26:53.590 WARN  [db] Slow query: 2.5 s
+
+import std.concurrent.{Lock}
+import std.time.{localNow}
+
+// How much a message matters, from least to most
+enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    // Leaves out every message
+    Off
+}
+
+private class LogSettings {
+    var level = LogLevel.Info
+    var showTime = true
+    var output: (String) -> Unit = { line -> eprintln(line) }
+    let lock = Lock()
+}
+
+private let SETTINGS = LogSettings()
+
+// Leaves out the messages below [level] from now on: setLogLevel(LogLevel.Debug) shows them all, and
+// setLogLevel(LogLevel.Off) none
+fn setLogLevel(level: LogLevel) {
+    SETTINGS.lock.withLock({ SETTINGS.level = level })
+}
+
+// The level set with setLogLevel
+fn logLevel(): LogLevel = SETTINGS.lock.withLock({ SETTINGS.level })
+
+// Whether lines start with the date and time (they do unless this is given false)
+fn setLogTime(show: Bool) {
+    SETTINGS.lock.withLock({ SETTINGS.showTime = show })
+}
+
+// Sends each line to [output] in place of the error output, to write it to a file, say.
+// setLogOutput({ line -> eprintln(line) }) goes back to the error output
+fn setLogOutput(output: (String) -> Unit) {
+    SETTINGS.lock.withLock({ SETTINGS.output = output })
+}
+
+// Logs [message] at Debug: details for finding problems, left out unless the level is Debug
+fn logDebug(message: String) = write(LogLevel.Debug, null, message)
+
+// Logs [message] at Info: what the program is doing
+fn logInfo(message: String) = write(LogLevel.Info, null, message)
+
+// Logs [message] at Warn: something that may be a problem
+fn logWarn(message: String) = write(LogLevel.Warn, null, message)
+
+// Logs [message] at Error: something that went wrong
+fn logError(message: String) = write(LogLevel.Error, null, message)
+
+// Logs with [name] in each line, to tell apart the parts of a program
+class Logger(let name: String) {
+    fn debug(message: String) = write(LogLevel.Debug, name, message)
+
+    fn info(message: String) = write(LogLevel.Info, name, message)
+
+    fn warn(message: String) = write(LogLevel.Warn, name, message)
+
+    fn error(message: String) = write(LogLevel.Error, name, message)
+}
+
+private fn rank(level: LogLevel): Int = match level {
+    LogLevel.Debug -> 0
+    LogLevel.Info -> 1
+    LogLevel.Warn -> 2
+    LogLevel.Error -> 3
+    LogLevel.Off -> 4
+}
+
+private fn label(level: LogLevel): String = match level {
+    LogLevel.Debug -> "DEBUG"
+    LogLevel.Info -> "INFO "
+    LogLevel.Warn -> "WARN "
+    LogLevel.Error -> "ERROR"
+    LogLevel.Off -> "OFF  "
+}
+
+private fn write(level: LogLevel, name: String?, message: String) {
+    // Each line is made and written under the lock, so lines from tasks running at once don't mix
+    SETTINGS.lock.withLock({
+        if rank(level) >= rank(SETTINGS.level) && SETTINGS.level != LogLevel.Off {
+            let out = StringBuilder()
+            if SETTINGS.showTime {
+                out.append(timestamp()).append(" ")
+            }
+            out.append(label(level)).append(" ")
+            if name != null {
+                out.append("[{name}] ")
+            }
+            out.append(message)
+            let output = SETTINGS.output
+            output(out.toString())
+        }
+    })
+}
+
+private fn timestamp(): String {
+    let t = localNow()
+    return "{t.year}-{two(t.month)}-{two(t.day)} {two(t.hour)}:{two(t.minute)}:{two(t.second)}.{three(t.millis)}"
+}
+
+private fn two(n: Int): String = if n < 10 { "0{n}" } else { "{n}" }
+
+private fn three(n: Int): String = if n < 10 { "00{n}" } else if n < 100 { "0{n}" } else { "{n}" }

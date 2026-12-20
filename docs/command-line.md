@@ -80,6 +80,42 @@ println("The sum is {numbers.sum()}")
 
 Built programs get theirs the usual way: `java -jar app.jar a b` and `./app a b`.
 
+### Reading options
+
+For more than an argument or two, `CommandLine` from `std.cli` reads flags, options with values and positional arguments, and makes the help text from them:
+
+```zyn args="report.txt -v --format=csv"
+import std.cli.{CommandLine}
+import std.system.{args}
+
+let cli = CommandLine("report", "Summarizes a log file.")
+    .flag("verbose", short = "v", help = "Say more")
+    .option("format", short = "f", help = "text or csv", default = "text")
+    .argument("file", help = "The log to read")
+let options = cli.parseOrExit(args())
+println("Reading {options.argument("file")} as {options.option("format")}, verbose: {options.flag("verbose")}")
+println(cli.help())
+```
+
+Options can be written `--format csv`, `--format=csv`, `-f csv` or `-fcsv`, and flags grouped, like `-vq`; after `--`, everything is a positional argument. A mistake, like an unknown option or a missing argument, makes `parseOrExit` say what's wrong and exit with code 2, and `-h` or `--help` shows the help and exits with 0. `parse` gives a `Result` instead, for a program that handles mistakes itself.
+
+A program with several jobs, like `git commit` and `git push`, gives each a `CommandLine` of its own with `command`. The first positional argument picks one, and what comes after it is read with that one:
+
+```zyn args="add milk --count 2"
+import std.cli.{CommandLine}
+import std.system.{args}
+
+let cli = CommandLine("shop", "Keeps a shopping list.")
+    .command(CommandLine("add", "Adds an item").argument("item").option("count", default = "1"))
+    .command(CommandLine("list", "Shows the list"))
+let parsed = cli.parseOrExit(args())
+match parsed.command {
+    "add" -> println("Adding {parsed.commandArgs().option("count")} x {parsed.commandArgs().argument("item")}")
+    "list" -> println("The list is empty")
+    _ -> println(cli.help())
+}
+```
+
 ## Reading input
 
 `readLine()` reads the next line that's typed (or piped in: `zyn run app.zyn < names.txt`), without its line

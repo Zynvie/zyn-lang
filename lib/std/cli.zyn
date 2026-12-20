@@ -1,0 +1,407 @@
+// std.cli: reading a program's command-line arguments: flags (--verbose), options with values (--name Ada,
+// -n Ada, --name=Ada) and positional arguments, with a help text made from them.
+//
+//     import std.cli.{CommandLine}
+//     import std.system.{args}
+//
+//     let cli = CommandLine("greet", "Says hello.")
+//         .flag("loud", short = "l", help = "Shout it")
+//         .option("name", short = "n", help = "Who to greet", default = "world")
+//     let parsed = cli.parseOrExit(args())
+//     println("Hello, {parsed.option("name")}!")
+
+import std.system.{exit}
+
+// A flag or option of a CommandLine
+private data OptionSpec(name: String, short: String?, help: String, takesValue: Bool, default: String?, valueName: String,
+    repeatable: Bool)
+
+// A positional argument of a CommandLine
+private data ArgumentSpec(name: String, help: String, required: Bool, many: Bool)
+
+// What a program takes on its command line, described with flag, option, argument and command; parse reads the
+// arguments with it, and help says what it takes
+class CommandLine(let name: String, let description: String = "") {
+    private let optionSpecs = mutableListOf<OptionSpec>()
+    private let argumentSpecs = mutableListOf<ArgumentSpec>()
+    private let commands = mutableListOf<CommandLine>()
+    // The names of the commands this one is under, for its usage line: "git remote" for git's remote
+    private var path = ""
+
+    // A flag: --[name] (or -[short]), true if it's given
+    fn flag(name: String, short: String? = null, help: String = ""): CommandLine {
+        addOption(OptionSpec(name, short, help, false, null, "", false))
+        return this
+    }
+
+    // An option with a value: --[name] value, --[name]=value or -[short] value. Without the option, its value is
+    // [default]. With [repeatable], it can be given more than once, and values(name) has them all
+    fn option(name: String, short: String? = null, help: String = "", default: String? = null, valueName: String = "value",
+        repeatable: Bool = false): CommandLine {
+        addOption(OptionSpec(name, short, help, true, default, valueName, repeatable))
+        return this
+    }
+
+    // A positional argument, in the order they're added. A [required] one must be given; with [many], it takes all
+    // the arguments left (and must be the last)
+    fn argument(name: String, help: String = "", required: Bool = true, many: Bool = false): CommandLine {
+        if argumentSpecs.any({ a -> a.many }) {
+            panic("'{name}' comes after '{argumentSpecs.last().name}', which takes all the arguments left")
+        }
+        if required && argumentSpecs.any({ a -> !a.required }) {
+            panic("The required argument '{name}' can't come after an optional one")
+        }
+        argumentSpecs.add(ArgumentSpec(name, help, required, many))
+        return this
+    }
+
+    // A subcommand, like git's commit: the first positional argument picks it, and the arguments after it are read
+    // with [sub], whose name is the word that picks it. ParsedArgs.command says which was picked, and
+    // commandArgs what it read
+    fn command(sub: CommandLine): CommandLine {
+        if argumentSpecs.isNotEmpty() {
+            panic("A command line with positional arguments can't have commands too")
+        }
+        if commands.any({ c -> c.name == sub.name }) {
+            panic("There's already a command '{sub.name}'")
+        }
+        sub.setPath(fullName())
+        commands.add(sub)
+        return this
+    }
+
+    private fn setPath(parent: String) {
+        path = parent
+        for c in commands {
+            c.setPath(fullName())
+        }
+    }
+
+    private fn fullName(): String = if path.isEmpty() { name } else { "{path} {name}" }
+
+    // Reads [arguments] (like std.system's args()): Err says what's wrong with them, like "Unknown option --nmae
+    // (did you mean --name?)". -h and --help give Err too, with the help text, unless the program has an option of
+    // that name
+    fn parse(arguments: List<String>): Result<ParsedArgs, String> {
+        let flags = mutableSetOf<String>()
+        let values = mutableMapOf<String, MutableList<String>>()
+        let positional = mutableListOf<String>()
+        var i = 0
+        var onlyPositional = false
+        while i < arguments.size {
+            let arg = arguments[i]
+            i += 1
+            if onlyPositional || arg == "-" || !arg.startsWith("-") {
+                if commands.isNotEmpty() {
+                    let sub = commands.find({ c -> c.name == arg })
+                    if sub == null {
+                        return Err("Unknown command '{arg}'{commandSuggestion(arg)}. The commands are {commands.map({ c -> c.name }).joinToString(", ")}")
+                    }
+                    let inner = match sub.parse(arguments.drop(i)) {
+                        Ok(p) -> p
+                        Err(e) -> return Err(e)
+                    }
+                    return Ok(finish(flags, values, positional, arg, inner))
+                }
+                positional.add(arg)
+                continue
+            }
+            if arg == "--" {
+                onlyPositional = true
+                continue
+            }
+            if (arg == "--help" || arg == "-h") && findSpec(arg) == null {
+                return Err(help())
+            }
+            if arg.startsWith("--") {
+                let eq = arg.indexOf("=")
+                let optionName = if eq < 0 { arg.substring(2) } else { arg.substring(2, eq) }
+                let spec = optionSpecs.find({ o -> o.name == optionName })
+                if spec == null {
+                    return Err("Unknown option --{optionName}{suggestion(optionName)}")
+                }
+                if !spec.takesValue {
+                    if eq >= 0 {
+                        return Err("--{optionName} is a flag: it doesn't take a value")
+                    }
+                    flags.add(spec.name)
+                    continue
+                }
+                var value = ""
+                if eq >= 0 {
+                    value = arg.substring(eq + 1)
+                } else {
+                    if i >= arguments.size {
+                        return Err("--{optionName} needs a value: --{optionName} <{spec.valueName}>")
+                    }
+                    value = arguments[i]
+                    i += 1
+                }
+                let problem = addValue(values, spec, value)
+                if problem != null {
+                    return Err(problem)
+                }
+                continue
+            }
+            // Short ones: -v, -abc for several flags, -n value or -nvalue
+            var k = 1
+            while k < arg.length {
+                let letter = arg.substring(k, k + 1)
+                let spec = optionSpecs.find({ o -> o.short == letter })
+                if spec == null {
+                    return Err("Unknown option -{letter}")
+                }
+                if !spec.takesValue {
+                    flags.add(spec.name)
+                    k += 1
+                    continue
+                }
+                var value = arg.substring(k + 1)
+                if value.startsWith("=") {
+                    value = value.substring(1)
+                }
+                if value.isEmpty() {
+                    if i >= arguments.size {
+                        return Err("-{letter} needs a value: -{letter} <{spec.valueName}>")
+                    }
+                    value = arguments[i]
+                    i += 1
+                }
+                let problem = addValue(values, spec, value)
+                if problem != null {
+                    return Err(problem)
+                }
+                k = arg.length
+            }
+        }
+        // Positional arguments, in order
+        let named = mutableMapOf<String, List<String>>()
+        var next = 0
+        for a in argumentSpecs {
+            if a.many {
+                named[a.name] = positional.drop(next)
+                if a.required && next >= positional.size {
+                    return Err("Missing <{a.name}>. Usage: {usageLine()}")
+                }
+                next = positional.size
+            } else if next < positional.size {
+                named[a.name] = [positional[next]]
+                next += 1
+            } else if a.required {
+                return Err("Missing <{a.name}>. Usage: {usageLine()}")
+            }
+        }
+        if next < positional.size {
+            let extra = positional.drop(next)
+            let what = if extra.size == 1 { "argument" } else { "arguments" }
+            return Err("Unexpected {what}: {extra.joinToString(" ")}")
+        }
+        return Ok(finish(flags, values, positional, null, null, named))
+    }
+
+    private fn finish(flags: Set<String>, values: Map<String, MutableList<String>>, positional: List<String>, command: String?,
+        commandArgs: ParsedArgs?, named: Map<String, List<String>> = mutableMapOf<String, List<String>>()): ParsedArgs {
+        let defaults = mutableMapOf<String, String>()
+        for o in optionSpecs {
+            let d = o.default
+            if d != null {
+                defaults[o.name] = d
+            }
+        }
+        let given = mutableMapOf<String, List<String>>()
+        values.forEach({ k, v -> given[k] = v.toList() })
+        return ParsedArgs(flags.toSet(), given, defaults, named, positional.toList(), optionSpecs.map({ o -> o.name }),
+            argumentSpecs.map({ a -> a.name }), command, commandArgs)
+    }
+
+    // Like parse, but on a mistake it shows what's wrong and the usage line on the error output and exits with code
+    // 2; on -h or --help it shows the help and exits with 0
+    fn parseOrExit(arguments: List<String>): ParsedArgs {
+        return match parse(arguments) {
+            Ok(parsed) -> parsed
+            Err(message) -> {
+                if message.startsWith("Usage: ") {
+                    println(message)
+                    exit(0)
+                }
+                eprintln("{name}: {message}")
+                eprintln("Run '{name} --help' to see what it takes.")
+                exit(2)
+            }
+        }
+    }
+
+    // The help text: the usage line, the description, and the arguments and options with their help
+    fn help(): String {
+        let out = StringBuilder()
+        out.append("Usage: {usageLine()}\n")
+        if description.isNotEmpty() {
+            out.append("\n{description}\n")
+        }
+        if argumentSpecs.isNotEmpty() {
+            out.append("\nArguments:\n")
+            let width = argumentSpecs.map({ a -> a.name.length + 2 }).max()
+            for a in argumentSpecs {
+                let label = "<{a.name}>"
+                out.append("  {label.padEnd(width)}  {a.help}".trimEnd() + "\n")
+            }
+        }
+        if commands.isNotEmpty() {
+            out.append("\nCommands:\n")
+            let width = commands.map({ c -> c.name.length }).max()
+            for c in commands {
+                out.append("  {c.name.padEnd(width)}  {c.description}".trimEnd() + "\n")
+            }
+        }
+        let labels = optionSpecs.map({ o -> optionLabel(o) })
+        let hasHelp = findSpec("--help") == null
+        let all = if hasHelp { labels + ["-h, --help"] } else { labels }
+        let width = all.map({ l -> l.length }).max()
+        out.append("\nOptions:\n")
+        for idx in 0..<optionSpecs.size {
+            let o = optionSpecs[idx]
+            let d = o.default
+            let extra = if d != null && d.isNotEmpty() { " (default: {d})" } else { "" }
+            out.append("  {labels[idx].padEnd(width)}  {o.help}{extra}".trimEnd() + "\n")
+        }
+        if hasHelp {
+            out.append("  {"-h, --help".padEnd(width)}  Shows this help\n")
+        }
+        return out.toString().trimEnd()
+    }
+
+    private fn usageLine(): String {
+        let parts = mutableListOf(fullName())
+        if optionSpecs.isNotEmpty() || findSpec("--help") == null {
+            parts.add("[options]")
+        }
+        if commands.isNotEmpty() {
+            parts.add("<command> ...")
+        }
+        for a in argumentSpecs {
+            let base = if a.many { "<{a.name}>..." } else { "<{a.name}>" }
+            parts.add(if a.required { base } else { "[{base}]" })
+        }
+        return parts.joinToString(" ")
+    }
+
+    private fn optionLabel(o: OptionSpec): String {
+        let s = o.short
+        let long = if o.takesValue { "--{o.name} <{o.valueName}>" } else { "--{o.name}" }
+        return if s != null { "-{s}, {long}" } else { "    {long}" }
+    }
+
+    private fn addOption(spec: OptionSpec) {
+        if spec.name.isEmpty() || spec.name.startsWith("-") {
+            panic("An option's name is written without dashes, like \"verbose\" for --verbose, not \"{spec.name}\"")
+        }
+        let s = spec.short
+        if s != null && (s.length != 1 || s == "-") {
+            panic("An option's short name is one letter, like \"v\" for -v, not \"{s}\"")
+        }
+        if optionSpecs.any({ o -> o.name == spec.name || (s != null && o.short == s) }) {
+            panic("There's already an option --{spec.name}{if s != null { " or -" + s } else { "" }}")
+        }
+        optionSpecs.add(spec)
+    }
+
+    private fn findSpec(arg: String): OptionSpec? {
+        if arg.startsWith("--") {
+            return optionSpecs.find({ o -> o.name == arg.substring(2) })
+        }
+        return optionSpecs.find({ o -> o.short == arg.substring(1) })
+    }
+
+    private fn addValue(values: MutableMap<String, MutableList<String>>, spec: OptionSpec, value: String): String? {
+        let list = values[spec.name]
+        if list == null {
+            values[spec.name] = mutableListOf(value)
+            return null
+        }
+        if !spec.repeatable {
+            return "--{spec.name} is given more than once"
+        }
+        list.add(value)
+        return null
+    }
+
+    private fn commandSuggestion(given: String): String {
+        let near = commands.filter({ c -> editDistance(given, c.name) < 3 }).sortedBy({ c -> editDistance(given, c.name) })
+        return if near.isEmpty() { "" } else { " (did you mean '{near[0].name}'?)" }
+    }
+
+    private fn suggestion(given: String): String {
+        var best: String? = null
+        var bestDistance = 3
+        for o in optionSpecs {
+            let d = editDistance(given, o.name)
+            if d < bestDistance {
+                best = o.name
+                bestDistance = d
+            }
+        }
+        let found = best
+        return if found != null { " (did you mean --{found}?)" } else { "" }
+    }
+}
+
+// The arguments a CommandLine read
+class ParsedArgs(private let flags: Set<String>, private let given: Map<String, List<String>>, private let defaults: Map<String, String>,
+    private let named: Map<String, List<String>>, let positional: List<String>, private let optionNames: List<String>,
+    private let argumentNames: List<String>, let command: String? = null, private let picked: ParsedArgs? = null) {
+
+    // What the command that was picked read (see CommandLine.command); stops the program if none was
+    fn commandArgs(): ParsedArgs = picked ?? panic("No command was given")
+
+    // True if the flag [name] was given
+    fn flag(name: String): Bool {
+        known(name, optionNames, "option")
+        return flags.contains(name)
+    }
+
+    // The value of the option [name] (the last, if it was given more than once), its default if it wasn't given,
+    // or null if it has none
+    fn option(name: String): String? {
+        known(name, optionNames, "option")
+        return given[name]?.lastOrNull() ?? defaults[name]
+    }
+
+    // All the values the option [name] was given, in order
+    fn values(name: String): List<String> {
+        known(name, optionNames, "option")
+        return given[name] ?? []
+    }
+
+    // The positional argument [name], or null if it wasn't given
+    fn argument(name: String): String? {
+        known(name, argumentNames, "argument")
+        return named[name]?.firstOrNull()
+    }
+
+    // The positional arguments that a `many` argument [name] took
+    fn arguments(name: String): List<String> {
+        known(name, argumentNames, "argument")
+        return named[name] ?? []
+    }
+
+    private fn known(name: String, names: List<String>, kind: String) {
+        if !names.contains(name) {
+            panic("The command line has no {kind} '{name}'")
+        }
+    }
+}
+
+private fn editDistance(a: String, b: String): Int {
+    var previous = (0..b.length).toList()
+    for i in 1..a.length {
+        let current = mutableListOf(i)
+        for j in 1..b.length {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 }
+            current.add(minimum(minimum(current[j - 1] + 1, previous[j] + 1), previous[j - 1] + cost))
+        }
+        previous = current
+    }
+    return previous[b.length]
+}
+
+private fn minimum(a: Int, b: Int): Int = if a < b { a } else { b }

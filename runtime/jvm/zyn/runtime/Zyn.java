@@ -142,6 +142,7 @@ public final class Zyn {
         if (v instanceof java.util.Map) return "Map";
         if (v instanceof java.util.Set) return "Set";
         if (v instanceof Range) return "Range";
+        if (v instanceof Bytes) return "Bytes";
         // Point, also for the Point another file declares (its name is Point@grid)
         if (v instanceof Record r) return r.shape.typeName.split("@")[0];
         return v.getClass().getSimpleName();
@@ -192,6 +193,7 @@ public final class Zyn {
             case "Set" -> v instanceof java.util.Set;
             case "MutableSet" -> v instanceof java.util.LinkedHashSet;
             case "Range" -> v instanceof Range;
+            case "Bytes" -> v instanceof Bytes;
             default -> v instanceof Record r && r.shape.typeName.equals(type);
         };
     }
