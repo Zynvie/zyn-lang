@@ -1,0 +1,2119 @@
+// Inspections: code that works, but is probably a mistake (a parameter that's never used, `x == x`) or could be
+// simpler (`if c { true } else { false }`). Each has an id, used in @Suppress("id") and in build.zyn's
+// `inspections { }` block, and a level: "warning", "hint" (editors show it faintly; `zyn check` lists it), "error"
+// or "off".
+//
+// The checker runs them once a program is checked, over the program's own files (not the standard library), using
+// what it found out (types, where names are declared). In an editor, where the parser notes where nodes end, many
+// come with a quick fix: the edits that make the simpler form.
+
+import syntax.token.{Pos, Token, TokenType}
+import syntax.ast.{operatorArity, TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, ClassNode, pos, id, stmtId, nodeEnds, parenthesized, Parens}
+import check.types.{Type, simpleName, isNullable}
+import check.symbols.{Problem}
+
+// An inspection: [id] names it in @Suppress and build.zyn; [level] is how it's shown unless the project says otherwise
+data Inspection(id: String, level: String, group: String, description: String)
+
+let INSPECTION_LEVELS = ["error", "warning", "hint", "off"]
+
+let INSPECTIONS = [
+    // Probably mistakes
+    Inspection("unused-variable", "warning", "Unused code", "A variable, loop variable or pattern name that's never used"),
+    Inspection("unused-private", "warning", "Unused code", "A private function, property or value that's never used"),
+    Inspection("unused-parameter", "warning", "Unused code", "A function parameter that's never used"),
+    Inspection("unused-lambda-parameter", "hint", "Unused code", "A lambda parameter that's never used: it can be named _"),
+    Inspection("unused-import", "warning", "Unused code", "An import whose names aren't used"),
+    Inspection("unused-expression", "warning", "Unused code", "An expression whose value is thrown away, like `a + b` on its own line"),
+    Inspection("assigned-never-read", "warning", "Unused code", "A variable that's assigned but whose value is never read"),
+    Inspection("unreachable-code", "warning", "Unused code", "Code after return, break, continue or panic, which never runs"),
+    Inspection("var-could-be-let", "warning", "Redundant code", "A var that never changes"),
+    Inspection("redundant-cast", "warning", "Redundant code", "`as` to the type the value already has"),
+    Inspection("redundant-elvis", "warning", "Redundant code", "`??` after a value that can't be null"),
+    Inspection("redundant-safe-call", "warning", "Redundant code", "`?.` on a value that can't be null"),
+    Inspection("null-check-always", "warning", "Logic", "A null check whose answer is always the same"),
+    Inspection("identical-branches", "warning", "Logic", "An if or match whose branches all do the same thing"),
+    Inspection("constant-condition", "warning", "Logic", "A condition that's always true or always false"),
+    Inspection("empty-range", "warning", "Logic", "A range like 5..1 that has no numbers in it"),
+    Inspection("self-assignment", "warning", "Logic", "`x = x`, which does nothing"),
+    Inspection("self-comparison", "warning", "Logic", "`x == x` and the like, which always give the same answer"),
+    Inspection("duplicate-condition", "warning", "Logic", "A condition already checked by an earlier branch, or written twice"),
+    Inspection("deprecated", "warning", "Logic", "A use of something deprecated"),
+    // Simpler forms
+    Inspection("unnecessary-local", "hint", "Redundant code", "A value that's only returned right after it's made"),
+    Inspection("redundant-return", "hint", "Redundant code", "`return` at the end of a function that returns nothing"),
+    Inspection("redundant-else", "hint", "Redundant code", "`else` after an if branch that always leaves"),
+    Inspection("redundant-parentheses", "hint", "Redundant code", "Parentheses that change nothing"),
+    Inspection("redundant-string-template", "hint", "Redundant code", "\"\{s\}\" for a string s"),
+    Inspection("redundant-to-string", "hint", "Redundant code", "toString() on a string, or inside a string template"),
+    Inspection("redundant-unit-return-type", "hint", "Redundant code", "`: Unit` on a function, which is what no return type means"),
+    Inspection("empty-block", "hint", "Redundant code", "An if, else or loop with nothing in it"),
+    Inspection("if-to-boolean", "hint", "Simpler form", "`if c \{ true \} else \{ false \}`, which is just c"),
+    Inspection("boolean-simplification", "hint", "Simpler form", "`x == true`, `!(a == b)` and other Bool expressions with a simpler form"),
+    Inspection("if-chain-to-match", "hint", "Simpler form", "An if/else if chain comparing one value with constants"),
+    Inspection("if-null-to-elvis", "hint", "Simpler form", "`if x != null \{ x \} else \{ y \}`, which is x ?? y"),
+    Inspection("size-zero-to-isEmpty", "hint", "Simpler form", "`size == 0` and `length == 0`, which are isEmpty()"),
+    Inspection("negated-isEmpty", "hint", "Simpler form", "`!x.isEmpty()`, which is x.isNotEmpty()"),
+    Inspection("filter-first", "hint", "Simpler form", "`filter \{ \}.first()` and the like, which is one call: first \{ \}"),
+    Inspection("assign-to-compound", "hint", "Simpler form", "`x = x + 1`, which is x += 1"),
+    Inspection("range-check", "hint", "Simpler form", "`x >= a && x <= b`, which is x in a..b"),
+    Inspection("block-to-expression-body", "hint", "Simpler form", "A function body that's only `return value`: fn f() = value"),
+    Inspection("string-concatenation", "hint", "Simpler form", "`\"a\" + x + \"b\"`, which reads better as a template"),
+    // Style
+    Inspection("shadowed-name", "hint", "Style", "A local name that hides another one of the same function"),
+    Inspection("naming-convention", "hint", "Style", "Names that don't follow Zyn's conventions (UpperCamelCase types, lowerCamelCase functions and values)"),
+    Inspection("unknown-inspection", "warning", "Style", "@Suppress or build.zyn naming an inspection that doesn't exist"),
+]
+
+fn inspectionNamed(id: String): Inspection? = INSPECTIONS.find({ i -> i.id == id })
+
+fn inspectionIds(): List<String> = INSPECTIONS.map({ i -> i.id })
+
+// A quick fix: edits that each replace the code from [start] up to [end] (just after the last character) with [text].
+// Positions are from 1, columns in UTF-16 units
+data FixEdit(start: Pos, end: Pos, text: String)
+data Fix(title: String, edits: List<FixEdit>)
+
+// The key of a problem's fix
+fn fixKey(p: Problem): String = "{p.pos.file}:{p.pos.line}:{p.pos.col}:{p.code}"
+
+// @Suppress("id", ...) on a declaration: lines [fromLine]..[toLine] of [file]. "" in [ids] for a whole file
+data Suppression(file: String, fromLine: Int, toLine: Int, ids: List<String>)
+
+// True if [p] is in a declaration or file that suppresses its inspection
+fn isSuppressed(p: Problem, suppressions: List<Suppression>): Bool =
+    p.code.isNotEmpty() && suppressions.any({ s -> s.file == p.pos.file && p.pos.line >= s.fromLine && p.pos.line <= s.toLine && s.ids.contains(p.code) })
+
+// ---- Walking the tree ----
+
+// Calls [onExpr] for each expression in [s] and [onType] for each type written in it
+class NodeVisitor(let onExpr: (Expr) -> Unit, let onType: (TypeRef) -> Unit, let onStmt: (Stmt) -> Unit = { _ -> }) {
+    fn stmts(list: List<Stmt>) {
+        for s in list {
+            stmt(s)
+        }
+    }
+
+    fn block(b: Block) {
+        stmts(b.statements)
+    }
+
+    fn typeRef(t: TypeRef?) {
+        if t == null {
+            return
+        }
+        onType(t)
+        match t {
+            NamedType(_, args, _, _) -> {
+                for a in args {
+                    typeRef(a)
+                }
+            }
+            FunctionType(params, returns, _) -> {
+                for p in params {
+                    typeRef(p)
+                }
+                typeRef(returns)
+            }
+        }
+    }
+
+    fn params(list: List<Param>) {
+        for p in list {
+            typeRef(p.type)
+            let d = p.default
+            if d != null {
+                expr(d)
+            }
+        }
+    }
+
+    fn typeParams(list: List<TypeParam>) {
+        for tp in list {
+            let b = tp.bound
+            if b != null {
+                onType(NamedType(b, [], false, tp.pos))
+            }
+        }
+    }
+
+    fn fnNode(f: FnNode) {
+        typeParams(f.typeParams)
+        typeRef(f.receiver)
+        params(f.params)
+        typeRef(f.returnType)
+        block(f.body)
+    }
+
+    fn stmt(s: Stmt) {
+        onStmt(s)
+        match s {
+            LetStmt(d) -> {
+                typeRef(d.type)
+                expr(d.value)
+            }
+            AssignStmt(target, _, value, _, _) -> {
+                expr(target)
+                expr(value)
+            }
+            ExprStmt(e, _, _) -> expr(e)
+            WhileStmt(c, body, _, _) -> {
+                expr(c)
+                block(body)
+            }
+            ForStmt(_, iterable, body, _, _) -> {
+                expr(iterable)
+                block(body)
+            }
+            FnDecl(f) -> fnNode(f)
+            ReturnStmt(v, _, _) -> if v != null {
+                expr(v)
+            }
+            DataDecl(d) -> {
+                typeParams(d.typeParams)
+                params(d.fields)
+            }
+            EnumDecl(e) -> {
+                typeParams(e.typeParams)
+                for v in e.variants {
+                    params(v.fields ?? [])
+                }
+            }
+            ClassDecl(c) -> {
+                typeParams(c.typeParams)
+                params(c.params.map({ cp -> cp.param }))
+                for sup in c.supers {
+                    typeRef(sup.type)
+                    for a in sup.args ?? [] {
+                        expr(a)
+                    }
+                    for n in sup.named {
+                        expr(n.value)
+                    }
+                }
+                stmts(c.members)
+            }
+            InitBlock(body, _, _) -> block(body)
+            TestDecl(_, body, _, _) -> block(body)
+            _ -> {}
+        }
+    }
+
+    fn expr(e: Expr) {
+        onExpr(e)
+        match e {
+            Unary(_, x, _, _) -> expr(x)
+            Binary(l, _, r, _, _) -> {
+                expr(l)
+                expr(r)
+            }
+            Call(c) -> {
+                expr(c.callee)
+                for a in c.args {
+                    expr(a)
+                }
+                for n in c.named {
+                    expr(n.value)
+                }
+                for t in c.typeArgs {
+                    typeRef(t)
+                }
+            }
+            IsExpr(v, t, _, _) -> {
+                expr(v)
+                typeRef(t)
+            }
+            AsExpr(v, t, _, _, _) -> {
+                expr(v)
+                typeRef(t)
+            }
+            StringTemplate(parts, _, _) -> {
+                for p in parts {
+                    match p {
+                        ExprChunk(x) -> expr(x)
+                        TextChunk(_) -> {}
+                    }
+                }
+            }
+            Get(o, _, _, _, _) -> expr(o)
+            Index(o, i, _, _) -> {
+                expr(o)
+                expr(i)
+            }
+            ListLit(items, _, _) -> {
+                for x in items {
+                    expr(x)
+                }
+            }
+            MapLit(entries, _, _) -> {
+                for x in entries {
+                    expr(x.key)
+                    expr(x.value)
+                }
+            }
+            TryExpr(v, _, _) -> expr(v)
+            RangeExpr(a, b, _, _, _) -> {
+                expr(a)
+                expr(b)
+            }
+            IfExpr(c, t, el, _, _) -> {
+                expr(c)
+                block(t)
+                if el != null {
+                    block(el)
+                }
+            }
+            Lambda(ps, body, _, _) -> {
+                params(ps ?? [])
+                block(body)
+            }
+            MatchExpr(subject, arms, _, _) -> {
+                if subject != null {
+                    expr(subject)
+                }
+                for arm in arms {
+                    let c = arm.condition
+                    if c != null {
+                        expr(c)
+                    }
+                    let g = arm.guard
+                    if g != null {
+                        expr(g)
+                    }
+                    block(arm.body)
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+// The last line [s] has code on (its closing brace isn't a node, so a block's last statement's line)
+fn lastLineOf(s: Stmt): Int {
+    var last = s.pos().line
+    let note = { p: Pos -> if p.line > last {
+        last = p.line
+    } }
+    NodeVisitor({ e -> note(e.pos()) }, { t -> note(t.pos()) }, { x -> note(x.pos()) }).stmt(s)
+    // The closing brace of a body is usually on the next line
+    let end = nodeEnds[stmtId(s)]
+    if end != null && end.file == s.pos().file && end.line > last {
+        last = end.line
+    }
+    return last
+}
+
+// The ids that an @Suppress names, with the position of each
+fn suppressedIds(a: Annotation): List<NamedArg> = a.args.filter({ x -> x.name == "value" })
+
+fn suppressionsOf(annotations: List<Annotation>, file: String, fromLine: Int, toLine: Int, into: MutableList<Suppression>) {
+    for a in annotations {
+        if a.name == "Suppress" {
+            let ids = mutableListOf<String>()
+            for arg in suppressedIds(a) {
+                match arg.value {
+                    StringLit(v, _, _) -> ids.add(v)
+                    _ -> {}
+                }
+            }
+            into.add(Suppression(file, minOfInts(fromLine, a.pos.line), toLine, ids))
+        }
+    }
+}
+
+fn minOfInts(a: Int, b: Int): Int = if a < b { a } else { b }
+
+// The @Suppress annotations of [program]'s declarations (and its @file:Suppress), as lines they cover
+fn suppressionsIn(program: List<Stmt>, into: MutableList<Suppression>) {
+    for s in program {
+        suppressionsInStmt(s, into)
+    }
+}
+
+fn suppressionsInStmt(s: Stmt, into: MutableList<Suppression>) {
+    let file = s.pos().file
+    match s {
+        FileAnnotation(a, _) -> suppressionsOf([a], file, 1, 2147483647, into)
+        FnDecl(f) -> {
+            if f.annotations.isNotEmpty() {
+                suppressionsOf(f.annotations, file, f.pos.line, lastLineOf(s), into)
+            }
+            NodeVisitor({ _ -> }, { _ -> }, { inner -> if inner != s {
+                match inner {
+                    FnDecl(_) -> suppressionsInStmt(inner, into)
+                    LetStmt(_) -> suppressionsInStmt(inner, into)
+                    ClassDecl(_) -> suppressionsInStmt(inner, into)
+                    _ -> {}
+                }
+            } }).block(f.body)
+        }
+        LetStmt(d) -> if d.annotations.isNotEmpty() {
+            suppressionsOf(d.annotations, file, d.pos.line, lastLineOf(s), into)
+        }
+        ClassDecl(c) -> {
+            if c.annotations.isNotEmpty() {
+                suppressionsOf(c.annotations, file, c.pos.line, lastLineOf(s), into)
+            }
+            for m in c.members {
+                suppressionsInStmt(m, into)
+            }
+        }
+        _ -> {}
+    }
+}
+
+// ---- The inspections ----
+
+// One way an inspection's text can be checked: the shape of an expression, without positions, to compare two
+fn litShape(v: LitValue): String = match v {
+    IntVal(x) -> "{x}"
+    FloatVal(x) -> "{x}f"
+    StringVal(x) -> "\"{x}\""
+    CharVal(x) -> "'{x}'"
+    BoolVal(x) -> "{x}"
+    NullVal -> "null"
+}
+
+fn typeShape(t: TypeRef): String = match t {
+    NamedType(n, args, nullable, _) -> n + (if args.isEmpty() { "" } else { "<" + args.map({ a -> typeShape(a) }).joinToString(",") + ">" }) + if nullable { "?" } else { "" }
+    FunctionType(params, returns, _) -> "(" + params.map({ p -> typeShape(p) }).joinToString(",") + ")->" + typeShape(returns)
+}
+
+fn patternShape(p: Pattern): String = match p {
+    WildcardPattern(_) -> "_"
+    LiteralPattern(v, _) -> litShape(v)
+    RangePattern(a, b, inclusive, _) -> litShape(a) + (if inclusive { ".." } else { "..<" }) + litShape(b)
+    NamePattern(n, _, _) -> n
+    ConstructorPattern(path, args, _, _) -> path.joinToString(".") + if args == null { "" } else { "(" + args.map({ a -> patternShape(a) }).joinToString(",") + ")" }
+}
+
+fn shapeOf(e: Expr): String = match e {
+    IntLit(v, _, _) -> "{v}"
+    FloatLit(v, _, _) -> "{v}f"
+    StringLit(v, _, _) -> "\"{v}\""
+    CharLit(v, _, _) -> "'{v}'"
+    BoolLit(v, _, _) -> "{v}"
+    Variable(n, _, _) -> n
+    Unary(op, x, _, _) -> "({op.text}{shapeOf(x)})"
+    Binary(l, op, r, _, _) -> "({shapeOf(l)} {op.text} {shapeOf(r)})"
+    Call(c) -> shapeOf(c.callee) + (if c.typeArgs.isEmpty() { "" } else { "<" + c.typeArgs.map({ t -> typeShape(t) }).joinToString(",") + ">" }) +
+        "(" + c.args.map({ a -> shapeOf(a) }).joinToString(",") + (if c.named.isEmpty() { "" } else { ";" + c.named.map({ n -> n.name + "=" + shapeOf(n.value) }).joinToString(",") }) + ")"
+    IsExpr(v, t, _, _) -> "({shapeOf(v)} is {typeShape(t)})"
+    AsExpr(v, t, safe, _, _) -> "({shapeOf(v)} as{if safe { "?" } else { "" }} {typeShape(t)})"
+    StringTemplate(parts, _, _) -> "\"" + parts.map({ p -> match p {
+        TextChunk(text) -> text
+        ExprChunk(x) -> "\{" + shapeOf(x) + "\}"
+    } }).joinToString("") + "\""
+    Get(o, n, _, safe, _) -> shapeOf(o) + (if safe { "?." } else { "." }) + n
+    Index(o, i, _, _) -> shapeOf(o) + "[" + shapeOf(i) + "]"
+    ListLit(items, _, _) -> "[" + items.map({ x -> shapeOf(x) }).joinToString(",") + "]"
+    MapLit(entries, _, _) -> "[" + entries.map({ x -> shapeOf(x.key) + ":" + shapeOf(x.value) }).joinToString(",") + ":]"
+    NullLit(_, _) -> "null"
+    TryExpr(v, _, _) -> "try " + shapeOf(v)
+    ThisExpr(_, _) -> "this"
+    SuperExpr(_, _) -> "super"
+    RangeExpr(a, b, inclusive, _, _) -> "(" + shapeOf(a) + (if inclusive { ".." } else { "..<" }) + shapeOf(b) + ")"
+    IfExpr(c, t, el, _, _) -> "if " + shapeOf(c) + blockShape(t) + if el != null { " else " + blockShape(el) } else { "" }
+    Lambda(ps, body, _, _) -> "\{" + (if ps != null { ps.map({ p -> p.name + ":" + (if p.type != null { typeShape(p.type) } else { "" }) }).joinToString(",") + "->" } else { "" }) + blockShape(body) + "\}"
+    MatchExpr(subject, arms, _, _) -> "match " + (if subject != null { shapeOf(subject) } else { "" }) + "\{" + arms.map({ arm ->
+        (if arm.pattern != null { patternShape(arm.pattern) } else { "" }) +
+        (if arm.condition != null { shapeOf(arm.condition) } else { "" }) +
+        (if arm.guard != null { " if " + shapeOf(arm.guard) } else { "" }) + "->" + blockShape(arm.body)
+    }).joinToString(";") + "\}"
+}
+
+fn blockShape(b: Block): String = "\{" + b.statements.map({ s -> stmtShape(s) }).joinToString(";") + "\}"
+
+fn stmtShape(s: Stmt): String = match s {
+    LetStmt(d) -> (if d.mutable { "var " } else { "let " }) + d.name + (if d.type != null { ":" + typeShape(d.type) } else { "" }) + "=" + shapeOf(d.value)
+    AssignStmt(t, op, v, _, _) -> shapeOf(t) + op.text + shapeOf(v)
+    ExprStmt(e, _, _) -> shapeOf(e)
+    WhileStmt(c, b, _, _) -> "while " + shapeOf(c) + blockShape(b)
+    ForStmt(names, iterable, b, _, _) -> "for " + names.joinToString(",") + " in " + shapeOf(iterable) + blockShape(b)
+    BreakStmt(_, _) -> "break"
+    ContinueStmt(_, _) -> "continue"
+    ReturnStmt(v, _, _) -> "return" + if v != null { " " + shapeOf(v) } else { "" }
+    // Declarations: never the same as another
+    _ -> "#{stmtId(s)}"
+}
+
+// The built-in types whose operators and properties have no side effects
+let PLAIN_TYPES = ["Int", "Float", "Bool", "String", "Char"]
+// The built-in collections (and strings), for isEmpty(), size and the like
+let SIZED_TYPES = ["List", "MutableList", "Set", "MutableSet", "Map", "MutableMap", "String", "Bytes"]
+let ITERABLE_TYPES = ["List", "MutableList", "Set", "MutableSet", "Range"]
+
+fn isUpperCamel(name: String): Bool = name.isNotEmpty() && name[0] >= 'A' && name[0] <= 'Z' && !name.contains("_")
+
+fn isLowerCamel(name: String): Bool {
+    var i = 0
+    while i < name.length && name[i] == '_' {
+        i += 1
+    }
+    if i == name.length {
+        return true
+    }
+    let c = name[i]
+    return !(c >= 'A' && c <= 'Z') && !name.substring(i).contains("_")
+}
+
+fn isConstantName(name: String): Bool = name.isNotEmpty() && name.toList().all({ c -> (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' })
+
+// [name] in camel case: my_value -> myValue (or MyValue when [upper])
+fn camelCase(name: String, upper: Bool): String {
+    let out = StringBuilder()
+    var start = true
+    var first = true
+    let allCaps = isConstantName(name)
+    for c in name {
+        if c == '_' {
+            start = true
+            continue
+        }
+        if first {
+            out.append(if upper { c.uppercase() } else { c.lowercase() })
+        } else if start {
+            out.append(c.uppercase())
+        } else {
+            out.append(if allCaps { c.lowercase() } else { c })
+        }
+        start = false
+        first = false
+    }
+    return out.toString()
+}
+
+class Inspector(
+    // The file inspected, and its text (for quick fixes: only when the parser noted where its nodes end)
+    let file: String,
+    let source: String?,
+    let exprTypes: Map<Int, Type>,
+    // Where each name used is declared (by position), from the checker
+    let definitions: Map<Pos, Pos>,
+    let divergingThen: Map<Int, Bool>,
+    // The variants of an enum, by its name (empty for other names)
+    let enumVariants: (String) -> List<String>,
+) {
+    let problems = mutableListOf<Problem>()
+    // How far each problem's code goes: the node it ends with, by the problem's position
+    let ends = mutableMapOf<Pos, Int>()
+    let fixes = mutableMapOf<String, List<Fix>>()
+
+    let lines: List<String> = (source ?? "").split("\n")
+    // Each declaration in this file -> where it's used
+    let uses = mutableMapOf<Pos, MutableList<Pos>>()
+    // Where a variable is assigned to (`x = ...`, `x += ...`), and where a function is called by name
+    let assignedAt = mutableMapOf<Pos, Bool>()
+    let calledAt = mutableMapOf<Pos, Bool>()
+    // Every name written in the file other than in imports, for unused imports
+    let names = mutableMapOf<String, Bool>()
+    // Nodes (by id) already reported, so a bigger expression's inspection isn't repeated for its parts
+    let reported = mutableMapOf<Int, Bool>()
+
+    // For shadowing: the local names of the function being inspected, a map for each block, and where the
+    // function's own maps start
+    let frames = mutableListOf<MutableMap<String, Pos>>()
+    var fnStart = 0
+    // Inspected later, once every use is known
+    let paramChecks = mutableListOf<FnNode>()
+    let localVars = mutableListOf<LetDecl>()
+    let lambdaParams = mutableListOf<Param>()
+    let imports = mutableListOf<Stmt>()
+
+    fn run(program: List<Stmt>) {
+        for use, decl in definitions {
+            if decl.file == file {
+                let list = uses[decl] ?? mutableListOf<Pos>()
+                list.add(use)
+                uses[decl] = list
+            }
+        }
+        // Every name used, for unused imports
+        let visitor = NodeVisitor({ e -> noteNames(e) }, { t -> match t {
+            NamedType(n, _, _, _) -> {
+                names[n] = true
+                for part in n.split(".") {
+                    names[part] = true
+                }
+            }
+            FunctionType(_, _, _) -> {}
+        } }, { s -> noteStmtNames(s) })
+        for s in program {
+            match s {
+                ImportStmt(_, _, _, _, _, _) -> imports.add(s)
+                _ -> visitor.stmt(s)
+            }
+        }
+        for s in program {
+            topStmt(s)
+        }
+        finish()
+    }
+
+    fn noteNames(e: Expr) {
+        match e {
+            Variable(n, _, _) -> names[n] = true
+            Get(_, n, _, _, _) -> names[n] = true
+            Call(c) -> match c.callee {
+                Variable(_, p, _) -> calledAt[p] = true
+                _ -> {}
+            }
+            MatchExpr(_, arms, _, _) -> {
+                for arm in arms {
+                    let p = arm.pattern
+                    if p != null {
+                        patternNames(p)
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    fn patternNames(p: Pattern) {
+        match p {
+            NamePattern(n, _, _) -> names[n] = true
+            ConstructorPattern(path, args, _, _) -> {
+                for n in path {
+                    names[n] = true
+                }
+                for a in args ?? [] {
+                    patternNames(a)
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    fn noteStmtNames(s: Stmt) {
+        match s {
+            AssignStmt(target, op, _, _, _) -> match target {
+                // true for `x += 1`, which reads x only to change it
+                Variable(_, p, _) -> assignedAt[p] = op.type != EQ
+                _ -> {}
+            }
+            FnDecl(f) -> {
+                for a in f.annotations {
+                    names[a.name] = true
+                }
+            }
+            ClassDecl(c) -> {
+                for a in c.annotations {
+                    names[a.name] = true
+                }
+            }
+            LetStmt(d) -> {
+                for a in d.annotations {
+                    names[a.name] = true
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    // ---- Reporting ----
+
+    fn report(code: String, message: String, at: Pos, endId: Int = 0, fix: Fix? = null) {
+        let p = Problem("Warning", message, at, code)
+        problems.add(p)
+        if endId != 0 {
+            ends[at] = endId
+        }
+        if fix != null && fix.edits.isNotEmpty() {
+            fixes[fixKey(p)] = [fix]
+        }
+    }
+
+    // ---- Source text, for fixes ----
+
+    // The index in [line] of UTF-16 column [col] (from 1)
+    fn index(line: String, col: Int): Int {
+        var units = 1
+        var i = 0
+        for c in line {
+            if units >= col {
+                return i
+            }
+            units += if c.code >= 65536 { 2 } else { 1 }
+            i += 1
+        }
+        return i
+    }
+
+    fn slice(from: Pos, upto: Pos): String? {
+        if source == null || from.line < 1 || upto.line > lines.size || from.line > upto.line || (from.line == upto.line && from.col > upto.col) {
+            return null
+        }
+        if from.line == upto.line {
+            let l = lines[from.line - 1]
+            return l.substring(index(l, from.col), index(l, upto.col))
+        }
+        let out = StringBuilder()
+        let first = lines[from.line - 1]
+        out.append(first.substring(index(first, from.col)))
+        var n = from.line + 1
+        while n < upto.line {
+            out.append("\n").append(lines[n - 1])
+            n += 1
+        }
+        let last = lines[upto.line - 1]
+        out.append("\n").append(last.substring(0, index(last, upto.col)))
+        return out.toString()
+    }
+
+    // Where [e]'s code starts, with its parentheses
+    fn startOf(e: Expr): Pos {
+        let p = parenthesized[e.id()]
+        if p != null {
+            return p.left
+        }
+        return match e {
+            Get(o, _, _, _, _) -> startOf(o)
+            Call(c) -> startOf(c.callee)
+            Index(o, _, _, _) -> startOf(o)
+            Binary(l, _, _, _, _) -> startOf(l)
+            RangeExpr(a, _, _, _, _) -> startOf(a)
+            IsExpr(v, _, _, _) -> startOf(v)
+            AsExpr(v, _, _, _, _) -> startOf(v)
+            _ -> e.pos()
+        }
+    }
+
+    // Just after [e]'s code, with its parentheses: known only where the parser noted it
+    fn endOf(e: Expr): Pos? {
+        let p = parenthesized[e.id()]
+        if p != null {
+            return Pos(p.right.line, p.right.col + 1, p.right.file)
+        }
+        if e is StringTemplate {
+            return null
+        }
+        return nodeEnd(e.id())
+    }
+
+    fn nodeEnd(id: Int): Pos? {
+        let end = nodeEnds[id]
+        return if source != null && end != null && end.file == file { end } else { null }
+    }
+
+    fn textOf(e: Expr): String? {
+        let end = endOf(e)
+        return if end != null { slice(startOf(e), end) } else { null }
+    }
+
+    // [e]'s code, in parentheses unless it's a single term
+    fn termText(e: Expr): String? {
+        let t = textOf(e)
+        if t == null {
+            return null
+        }
+        return if isTerm(e) || parenthesized.containsKey(e.id()) { t } else { "({t})" }
+    }
+
+    // A fix replacing [e] with [text] (none when either isn't known)
+    fn replacing(title: String, e: Expr, text: String?): Fix? {
+        let end = endOf(e)
+        if end == null || text == null {
+            return null
+        }
+        return Fix(title, [FixEdit(startOf(e), end, text)])
+    }
+
+    // A fix deleting line [line] (the whole line, with its line break)
+    fn deletingLine(title: String, line: Int): Fix? {
+        if source == null || line < 1 || line > lines.size {
+            return null
+        }
+        return Fix(title, [FixEdit(Pos(line, 1, file), Pos(line + 1, 1, file), "")])
+    }
+
+    // Where the code on line [line] starts (past its indentation)
+    fn lineStart(line: Int): Pos {
+        if line < 1 || line > lines.size {
+            return Pos(line, 1, file)
+        }
+        var col = 1
+        for c in lines[line - 1] {
+            if c != ' ' && c != '\t' {
+                break
+            }
+            col += 1
+        }
+        return Pos(line, col, file)
+    }
+
+    fn indentOf(line: Int): String = if line < 1 || line > lines.size { "" } else { " ".repeat(lineStart(line).col - 1) }
+
+    // ---- Types ----
+
+    fn typeOf(e: Expr): Type? = exprTypes[e.id()]
+
+    fn typeName(e: Expr): String? {
+        let t = typeOf(e)
+        return if t != null && !isNullable(t) { simpleName(t) } else { null }
+    }
+
+    fn isPlain(e: Expr): Bool {
+        let n = typeName(e)
+        return n != null && PLAIN_TYPES.contains(n)
+    }
+
+    fn isBool(e: Expr): Bool = typeName(e) == "Bool"
+
+    // True if [e] does nothing but give a value (so it can be left out, or checked twice)
+    fn isPure(e: Expr): Bool = match e {
+        IntLit(_, _, _) -> true
+        FloatLit(_, _, _) -> true
+        StringLit(_, _, _) -> true
+        CharLit(_, _, _) -> true
+        BoolLit(_, _, _) -> true
+        NullLit(_, _) -> true
+        ThisExpr(_, _) -> true
+        Variable(_, _, _) -> true
+        Lambda(_, _, _, _) -> true
+        Unary(_, x, _, _) -> isPure(x) && (isPlain(x) || isBool(x))
+        Binary(l, op, r, _, _) -> isPure(l) && isPure(r) && match op.type {
+            EQ_EQ -> true
+            BANG_EQ -> true
+            AND_AND -> true
+            OR_OR -> true
+            QUESTION_QUESTION -> true
+            PLUS -> isPlain(l)
+            MINUS -> isPlain(l)
+            STAR -> isPlain(l)
+            SLASH -> isPlain(l) && typeName(l) == "Float"
+            LT -> isPlain(l)
+            LT_EQ -> isPlain(l)
+            GT -> isPlain(l)
+            GT_EQ -> isPlain(l)
+            _ -> false
+        }
+        IsExpr(v, _, _, _) -> isPure(v)
+        RangeExpr(a, b, _, _, _) -> isPure(a) && isPure(b)
+        StringTemplate(parts, _, _) -> parts.all({ p -> match p {
+            TextChunk(_) -> true
+            ExprChunk(x) -> isPure(x) && isPlain(x)
+        } })
+        ListLit(items, _, _) -> items.all({ x -> isPure(x) })
+        Get(o, n, _, _, _) -> (n == "size" || n == "length") && isPure(o) && SIZED_TYPES.contains(typeName(o) ?? "")
+        _ -> false
+    }
+
+    // A single term, which needs no parentheses around it anywhere
+    fn isTerm(e: Expr): Bool = match e {
+        IntLit(v, _, _) -> v >= 0
+        FloatLit(v, _, _) -> v >= 0.0
+        StringLit(_, _, _) -> true
+        CharLit(_, _, _) -> true
+        BoolLit(_, _, _) -> true
+        NullLit(_, _) -> true
+        ThisExpr(_, _) -> true
+        Variable(_, _, _) -> true
+        Call(_) -> true
+        Get(_, _, _, _, _) -> true
+        Index(_, _, _, _) -> true
+        StringTemplate(_, _, _) -> true
+        ListLit(_, _, _) -> true
+        MapLit(_, _, _) -> true
+        _ -> false
+    }
+
+    fn isStable(e: Expr): Bool = match e {
+        Variable(_, _, _) -> true
+        ThisExpr(_, _) -> true
+        Get(o, _, _, safe, _) -> !safe && isStable(o)
+        _ -> false
+    }
+
+    // ---- Declarations ----
+
+    fn topStmt(s: Stmt) {
+        match s {
+            FnDecl(f) -> fnDecl(f, null)
+            ClassDecl(c) -> classDecl(c)
+            DataDecl(d) -> {
+                typeNameCheck(d.name, d.pos)
+                for tp in d.typeParams {
+                    typeNameCheck(tp.name, tp.pos)
+                }
+                for p in d.fields {
+                    valueName(p.name, p.pos, "field")
+                    defaultOf(p)
+                }
+            }
+            EnumDecl(e) -> {
+                typeNameCheck(e.name, e.pos)
+                for v in e.variants {
+                    if !isUpperCamel(v.name) && !isConstantName(v.name) {
+                        report("naming-convention", "'{v.name}' should be like '{camelCase(v.name, true)}': enum variants are written in UpperCamelCase", v.pos)
+                    }
+                    for p in v.fields ?? [] {
+                        valueName(p.name, p.pos, "field")
+                    }
+                }
+            }
+            LetStmt(d) -> {
+                if !isConstantName(d.name) || d.mutable {
+                    valueName(d.name, d.pos, if d.mutable { "variable" } else { "value" })
+                }
+                expr(d.value)
+                topParens(d.value, false)
+            }
+            TestDecl(_, body, _, _) -> function({ -> statements(body.statements, false, false) }, [])
+            ImportStmt(_, _, _, _, _, _) -> {}
+            CImportStmt(_, _, _, _, _) -> {}
+            FileAnnotation(_, _) -> {}
+            _ -> stmt(s, false, false)
+        }
+    }
+
+    fn defaultOf(p: Param) {
+        let d = p.default
+        if d != null {
+            expr(d)
+        }
+    }
+
+    fn typeNameCheck(name: String, at: Pos) {
+        if !isUpperCamel(name) {
+            report("naming-convention", "'{name}' should be like '{camelCase(name, true)}': type names are written in UpperCamelCase", at)
+        }
+    }
+
+    fn valueName(name: String, at: Pos, what: String) {
+        if !name.startsWith("__") && !isLowerCamel(name) {
+            report("naming-convention", "'{name}' should be like '{camelCase(name, false)}': {what} names are written in lowerCamelCase", at)
+        }
+    }
+
+    fn classDecl(c: ClassNode) {
+        typeNameCheck(c.name, c.pos)
+        for tp in c.typeParams {
+            typeNameCheck(tp.name, tp.pos)
+        }
+        for cp in c.params {
+            valueName(cp.param.name, cp.param.pos, if cp.property { "property" } else { "parameter" })
+            defaultOf(cp.param)
+        }
+        for sup in c.supers {
+            for a in sup.args ?? [] {
+                expr(a)
+            }
+        }
+        for m in c.members {
+            match m {
+                FnDecl(f) -> fnDecl(f, c)
+                LetStmt(d) -> {
+                    if !isConstantName(d.name) || d.mutable {
+                        valueName(d.name, d.pos, "property")
+                    }
+                    expr(d.value)
+                    topParens(d.value, false)
+                }
+                InitBlock(body, _, _) -> function({ -> statements(body.statements, false, false) }, [])
+                ClassDecl(inner) -> classDecl(inner)
+                _ -> topStmt(m)
+            }
+        }
+    }
+
+    // Runs [body] as a new function, whose own local names start with [params]
+    fn function(body: () -> Unit, params: List<Param>) {
+        let savedStart = fnStart
+        fnStart = frames.size
+        let frame = mutableMapOf<String, Pos>()
+        for p in params {
+            frame[p.name] = p.pos
+        }
+        frames.add(frame)
+        body()
+        frames.removeAt(frames.size - 1)
+        fnStart = savedStart
+    }
+
+    fn fnDecl(f: FnNode, klass: ClassNode?) {
+        if !f.isOverride && !hasRealAnnotations(f.annotations) {
+            valueName(f.name, f.pos, "function")
+        }
+        for p in f.params {
+            if !f.isOverride {
+                valueName(p.name, p.pos, "parameter")
+            }
+            defaultOf(p)
+        }
+        if !f.isOverride && !f.isOpen && !f.isAbstract && !hasRealAnnotations(f.annotations) && !f.isOperator && f.name != "main" && !(klass?.isInterface ?? false) && f.body.statements.isNotEmpty() {
+            paramChecks.add(f)
+        }
+        let returnType = f.returnType
+        let returnsUnit = returnType == null || match returnType {
+            NamedType(n, args, nullable, _) -> n == "Unit" && args.isEmpty() && !nullable
+            _ -> false
+        }
+        // fn f(): Unit { ... }
+        if returnType != null && returnsUnit && !f.expressionBody && !f.isAbstract && !f.isOverride {
+            redundantUnit(returnType)
+        }
+        if f.isAbstract {
+            return
+        }
+        // fn f(): Int { return x }
+        let only = if f.body.statements.size == 1 && !f.expressionBody { f.body.statements[0] } else { null }
+        match only {
+            ReturnStmt(v, _, _) -> if v != null && f.returnType != null {
+                let value = v
+                let valueText = textOf(value)
+                let end = nodeEnd(f.id)
+                let fix = if valueText != null && end != null && !valueText.contains("\n") { Fix("Use an expression body", [FixEdit(f.body.pos, end, "= {valueText}")]) } else { null }
+                report("block-to-expression-body", "The body is only 'return': it can be written as '= value'", f.body.pos, 0, fix)
+            }
+            _ -> {}
+        }
+        function({ ->
+            statements(f.body.statements, f.expressionBody || !returnsUnit, !f.expressionBody && returnsUnit)
+        }, f.params)
+    }
+
+    fn redundantUnit(t: TypeRef) {
+        let at = t.pos()
+        // From the ':' before it
+        var fix: Fix? = null
+        if source != null && at.line >= 1 && at.line <= lines.size {
+            let l = lines[at.line - 1]
+            let i = index(l, at.col)
+            var j = i - 1
+            while j >= 0 && l[j] == ' ' {
+                j -= 1
+            }
+            if j >= 0 && l[j] == ':' && l.substring(i).startsWith("Unit") {
+                // UTF-16 columns of j (the ':') and of the end of `Unit`
+                let colon = Pos(at.line, at.col - (i - j), file)
+                fix = Fix("Remove ': Unit'", [FixEdit(colon, Pos(at.line, at.col + 4, file), "")])
+            }
+        }
+        report("redundant-unit-return-type", "': Unit' isn't needed: a function without a return type returns Unit", at, 0, fix)
+    }
+
+    // ---- Statements ----
+
+    // The statements of a block. [lastUsed]: the last one's value is the block's value. [fnBody]: the body of a
+    // function that returns nothing (where a last `return` isn't needed)
+    fn statements(list: List<Stmt>, lastUsed: Bool, fnBody: Bool) {
+        frames.add(mutableMapOf<String, Pos>())
+        for i in 0..<list.size {
+            let s = list[i]
+            let isLast = i == list.size - 1
+            let next = if isLast { null } else { list[i + 1] }
+            stmt(s, isLast && lastUsed, isLast && fnBody)
+            unnecessaryLocal(s, next)
+            if next != null && i + 2 == list.size {
+                returnOfBoolean(s, next)
+            }
+        }
+        frames.removeAt(frames.size - 1)
+    }
+
+    fn block(b: Block, lastUsed: Bool) {
+        statements(b.statements, lastUsed, false)
+    }
+
+    // A local name: it may hide another
+    fn declare(name: String, at: Pos) {
+        if name == "_" || name == "it" || name.startsWith("__") || frames.isEmpty() {
+            return
+        }
+        var i = frames.size - 2
+        while i >= fnStart {
+            let before = frames[i][name]
+            if before != null && before != at {
+                report("shadowed-name", "'{name}' hides the '{name}' declared on line {before.line}", at)
+                break
+            }
+            i -= 1
+        }
+        frames[frames.size - 1][name] = at
+    }
+
+    fn stmt(s: Stmt, valueUsed: Bool, lastOfFnBody: Bool) {
+        match s {
+            LetStmt(d) -> {
+                expr(d.value)
+                topParens(d.value, false)
+                valueName(d.name, d.pos, if d.mutable { "variable" } else { "value" })
+                declare(d.name, d.pos)
+                if d.mutable && !d.name.startsWith("__") {
+                    localVars.add(d)
+                }
+            }
+            AssignStmt(target, op, value, at, _) -> {
+                expr(target)
+                expr(value)
+                topParens(value, false)
+                assignment(target, op, value, at)
+            }
+            ExprStmt(e, _, _) -> {
+                if !valueUsed && isPure(e) && !reported.containsKey(e.id()) {
+                    if e is Lambda {
+                        report("unused-expression", "This lambda is never called: call it, or pass it to something", e.pos(), e.id())
+                    } else {
+                        report("unused-expression", "This value isn't used", startOf(e), e.id())
+                    }
+                }
+                match e {
+                    IfExpr(_, _, el, p, id) -> {
+                        ifExpr(e, valueUsed)
+                        if !valueUsed && el != null && divergingThen.containsKey(id) && !isElseIf(el) && el.statements.isNotEmpty() {
+                            report("redundant-else", "'else' isn't needed: the 'if' branch always leaves, so what follows runs only otherwise", p)
+                        }
+                    }
+                    MatchExpr(_, _, _, _) -> matchExpr(e, valueUsed)
+                    _ -> expr(e)
+                }
+                topParens(e, false)
+            }
+            WhileStmt(c, body, _, _) -> {
+                expr(c)
+                topParens(c, true)
+                // (while true is how a loop that runs until a break is written)
+                let always = constantValue(c)
+                if always == false {
+                    report("constant-condition", "The condition is always false, so the loop never runs", startOf(c), c.id())
+                } else if always == true && !(c is BoolLit) {
+                    report("constant-condition", "The condition is always true", startOf(c), c.id())
+                }
+                if body.statements.isEmpty() && !hasCall(c) {
+                    report("empty-block", "The loop's body is empty", body.pos)
+                }
+                block(body, false)
+            }
+            ForStmt(forNames, iterable, body, at, _) -> {
+                expr(iterable)
+                topParens(iterable, true)
+                if body.statements.isEmpty() {
+                    report("empty-block", "The loop's body is empty", body.pos)
+                }
+                frames.add(mutableMapOf<String, Pos>())
+                for n in forNames {
+                    declare(n, at)
+                }
+                block(body, false)
+                frames.removeAt(frames.size - 1)
+            }
+            ReturnStmt(v, at, _) -> {
+                if v != null {
+                    expr(v)
+                    topParens(v, false)
+                } else if lastOfFnBody {
+                    report("redundant-return", "'return' isn't needed at the end of a function that returns nothing", at, 0, deletingLine("Remove 'return'", at.line))
+                }
+            }
+            FnDecl(f) -> fnDecl(f, null)
+            ClassDecl(c) -> classDecl(c)
+            DataDecl(_) -> topStmt(s)
+            EnumDecl(_) -> topStmt(s)
+            _ -> {}
+        }
+    }
+
+    fn isElseIf(b: Block): Bool = b.statements.size == 1 && match b.statements[0] {
+        ExprStmt(e, _, _) -> e is IfExpr
+        _ -> false
+    }
+
+    fn hasCall(e: Expr): Bool {
+        var found = false
+        NodeVisitor({ x -> if x is Call {
+            found = true
+        } }, { _ -> }).expr(e)
+        return found
+    }
+
+    fn hasLambda(e: Expr): Bool {
+        var found = false
+        NodeVisitor({ x -> if x is Lambda {
+            found = true
+        } }, { _ -> }).expr(e)
+        return found
+    }
+
+    fn assignment(target: Expr, op: Token, value: Expr, at: Pos) {
+        if op.type == EQ && isStable(target) && shapeOf(target) == shapeOf(value) {
+            report("self-assignment", "'{shapeOf(target)}' is assigned to itself, which does nothing", startOf(target), value.id(), deletingLine("Remove the assignment", at.line))
+            return
+        }
+        // x = x + 1
+        if op.type == EQ && isStable(target) {
+            match value {
+                Binary(l, binOp, r, _, _) -> {
+                    let compound = match binOp.type {
+                        PLUS -> "+="
+                        MINUS -> "-="
+                        STAR -> "*="
+                        SLASH -> "/="
+                        PERCENT -> "%="
+                        _ -> ""
+                    }
+                    if compound.isNotEmpty() && shapeOf(l) == shapeOf(target) && !parenthesized.containsKey(value.id()) {
+                        let targetText = textOf(target)
+                        let rightText = textOf(r)
+                        let end = endOf(value)
+                        let fix = if targetText != null && rightText != null && end != null { Fix("Replace with '{compound}'", [FixEdit(startOf(target), end, "{targetText} {compound} {rightText}")]) } else { null }
+                        report("assign-to-compound", "This can be written as '{shapeOf(target)} {compound} ...'", startOf(target), value.id(), fix)
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    // let x = ...; return x
+    fn unnecessaryLocal(s: Stmt, next: Stmt?) {
+        if next == null {
+            return
+        }
+        match s {
+            LetStmt(d) -> {
+                if d.type != null || d.name.startsWith("__") || d.annotations.isNotEmpty() {
+                    return
+                }
+                let returned = match next {
+                    ReturnStmt(v, _, _) -> v
+                    _ -> null
+                }
+                if returned == null {
+                    return
+                }
+                match returned {
+                    Variable(n, _, _) -> if n == d.name {
+                        var fix: Fix? = null
+                        let valueText = textOf(d.value)
+                        let start = lineStart(d.pos.line)
+                        let end = nodeEnd(stmtId(next))
+                        let lineText = if start.line >= 1 && start.line <= lines.size { lines[start.line - 1] } else { "" }
+                        let keyword = lineText.substring(index(lineText, start.col))
+                        if valueText != null && end != null && (keyword.startsWith("let ") || keyword.startsWith("var ")) {
+                            fix = Fix("Return the value directly", [FixEdit(start, end, "return " + valueText)])
+                        }
+                        report("unnecessary-local", "'{d.name}' is only returned: return its value directly", d.pos, 0, fix)
+                    }
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    // if c { return true } \n return false
+    fn returnOfBoolean(s: Stmt, next: Stmt) {
+        let condition = match s {
+            ExprStmt(e, _, _) -> match e {
+                IfExpr(c, _, el, _, _) -> if el == null { c } else { null }
+                _ -> null
+            }
+            _ -> null
+        }
+        if condition == null {
+            return
+        }
+        let ifExpr = match s {
+            ExprStmt(e, _, _) -> e
+            _ -> return
+        }
+        let thenValue = match ifExpr {
+            IfExpr(_, t, _, _, _) -> if t.statements.size == 1 { returnedBool(t.statements[0]) } else { null }
+            _ -> null
+        }
+        let nextValue = returnedBool(next)
+        if thenValue == null || nextValue == null || thenValue == nextValue {
+            return
+        }
+        let condText = if thenValue { textOf(condition) } else { negated(condition) }
+        let end = nodeEnd(stmtId(next))
+        let fix = if condText != null && end != null { Fix("Return the condition", [FixEdit(ifExpr.pos(), end, "return {condText}")]) } else { null }
+        report("if-to-boolean", "This 'if' only returns true or false: return {if thenValue { "the condition" } else { "the opposite of the condition" }}", ifExpr.pos(), 0, fix)
+    }
+
+    fn returnedBool(s: Stmt): Bool? = match s {
+        ReturnStmt(v, _, _) -> match v {
+            BoolLit(b, _, _) -> b
+            _ -> null
+        }
+        _ -> null
+    }
+
+    // The code of !e, simplified where it can be
+    fn negated(e: Expr): String? {
+        match e {
+            Unary(op, x, _, _) -> if op.type == BANG && !parenthesized.containsKey(e.id()) {
+                return textOf(x)
+            }
+            Binary(l, op, r, _, _) -> {
+                let flipped = match op.type {
+                    EQ_EQ -> "!="
+                    BANG_EQ -> "=="
+                    _ -> ""
+                }
+                let lt = textOf(l)
+                let rt = textOf(r)
+                if flipped.isNotEmpty() && lt != null && rt != null && !parenthesized.containsKey(e.id()) {
+                    return "{lt} {flipped} {rt}"
+                }
+            }
+            _ -> {}
+        }
+        let t = termText(e)
+        return if t != null { "!" + t } else { null }
+    }
+
+    // ---- Expressions ----
+
+    // Parentheses around a whole condition, value or argument
+    fn topParens(e: Expr, condition: Bool) {
+        let p = parenthesized[e.id()]
+        if p == null || reported.containsKey(e.id()) || p.left.line != p.right.line {
+            return
+        }
+        // `if (list.any \{ ... \}) \{`: without them the lambda would be taken as the body
+        if condition && hasLambda(e) {
+            return
+        }
+        parensFound(e, p)
+    }
+
+    fn parensFound(e: Expr, p: Parens) {
+        reported[e.id()] = true
+        report("redundant-parentheses", "These parentheses aren't needed", p.left, 0,
+            Fix("Remove the parentheses", [FixEdit(p.left, Pos(p.left.line, p.left.col + 1, file), ""), FixEdit(p.right, Pos(p.right.line, p.right.col + 1, file), "")]))
+    }
+
+    fn expr(e: Expr) {
+        let p = parenthesized[e.id()]
+        if p != null && p.left.line == p.right.line && !reported.containsKey(e.id()) && isTerm(e) && !(e is IntLit) && !(e is FloatLit) {
+            parensFound(e, p)
+        }
+        match e {
+            Unary(op, x, _, _) -> {
+                expr(x)
+                unary(e, op, x)
+            }
+            Binary(l, op, r, _, _) -> {
+                binary(e, l, op, r)
+                expr(l)
+                expr(r)
+            }
+            Call(c) -> {
+                expr(c.callee)
+                for a in c.args {
+                    expr(a)
+                    topParens(a, false)
+                }
+                for n in c.named {
+                    expr(n.value)
+                    topParens(n.value, false)
+                }
+                callExpr(e, c)
+            }
+            IsExpr(v, _, _, _) -> expr(v)
+            AsExpr(v, _, _, _, _) -> expr(v)
+            StringTemplate(parts, _, _) -> {
+                for part in parts {
+                    match part {
+                        ExprChunk(x) -> {
+                            expr(x)
+                            templateChunk(x)
+                        }
+                        TextChunk(_) -> {}
+                    }
+                }
+                template(e, parts)
+            }
+            Get(o, n, _, _, _) -> {
+                expr(o)
+                getExpr(e, o, n)
+            }
+            Index(o, i, _, _) -> {
+                expr(o)
+                expr(i)
+                topParens(i, false)
+            }
+            ListLit(items, _, _) -> {
+                for x in items {
+                    expr(x)
+                    topParens(x, false)
+                }
+            }
+            MapLit(entries, _, _) -> {
+                for x in entries {
+                    expr(x.key)
+                    expr(x.value)
+                }
+            }
+            TryExpr(v, _, _) -> expr(v)
+            RangeExpr(a, b, inclusive, _, _) -> {
+                expr(a)
+                expr(b)
+                emptyRange(e, a, b, inclusive)
+            }
+            IfExpr(_, _, _, _, _) -> ifExpr(e, true)
+            Lambda(ps, body, _, _) -> {
+                let saved = frames.size
+                frames.add(mutableMapOf<String, Pos>())
+                for p2 in ps ?? [] {
+                    declare(p2.name, p2.pos)
+                    if p2.name != "_" && !p2.name.startsWith("__") {
+                        lambdaParams.add(p2)
+                    }
+                    defaultOf(p2)
+                }
+                block(body, true)
+                while frames.size > saved {
+                    frames.removeAt(frames.size - 1)
+                }
+            }
+            MatchExpr(_, _, _, _) -> matchExpr(e, true)
+            _ -> {}
+        }
+    }
+
+    fn intValue(e: Expr): Int? = match e {
+        IntLit(v, _, _) -> v
+        Unary(op, x, _, _) -> if op.type == MINUS { match x {
+            IntLit(v, _, _) -> 0 - v
+            _ -> null
+        } } else { null }
+        _ -> null
+    }
+
+    fn emptyRange(e: Expr, a: Expr, b: Expr, inclusive: Bool) {
+        let from = intValue(a)
+        let upto = intValue(b)
+        if from == null || upto == null {
+            return
+        }
+        if (inclusive && from > upto) || (!inclusive && from >= upto) {
+            let at = startOf(e)
+            if inclusive {
+                let at2 = textOf(a)
+                let bt = textOf(b)
+                let fix = if at2 != null && bt != null { replacing("Count down: ({bt}..{at2}).reversed()", e, "({bt}..{at2}).reversed()") } else { null }
+                report("empty-range", "This range is empty: it starts after it ends. To count down, use ({upto}..{from}).reversed()", at, e.id(), fix)
+            } else {
+                report("empty-range", "This range is empty: it ends where it starts, or before", at, e.id())
+            }
+        }
+    }
+
+    fn unary(e: Expr, op: Token, x: Expr) {
+        if op.type != BANG {
+            return
+        }
+        let inner = x
+        match inner {
+            // !!x
+            Unary(innerOp, y, _, _) -> if innerOp.type == BANG {
+                report("boolean-simplification", "Two '!' cancel out", e.pos(), e.id(), replacing("Remove the two '!'", e, textOf(y)))
+            }
+            // !(a == b)
+            Binary(l, binOp, r, _, _) -> if parenthesized.containsKey(inner.id()) && (binOp.type == EQ_EQ || binOp.type == BANG_EQ) {
+                let flipped = if binOp.type == EQ_EQ { "!=" } else { "==" }
+                let lt = textOf(l)
+                let rt = textOf(r)
+                report("boolean-simplification", "This can be written as 'a {flipped} b'", e.pos(), e.id(), replacing("Replace with '{flipped}'", e, if lt != null && rt != null { "{lt} {flipped} {rt}" } else { null }))
+            }
+            // !x.isEmpty()
+            Call(c) -> if c.args.isEmpty() && c.named.isEmpty() {
+                match c.callee {
+                    Get(o, n, _, safe, _) -> if !safe && (n == "isEmpty" || n == "isNotEmpty") && SIZED_TYPES.contains(typeName(o) ?? "") {
+                        let other = if n == "isEmpty" { "isNotEmpty" } else { "isEmpty" }
+                        let ot = textOf(o)
+                        report("negated-isEmpty", "This can be written as '{other}()'", e.pos(), e.id(), replacing("Replace with '{other}()'", e, if ot != null { "{ot}.{other}()" } else { null }))
+                    }
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    fn binary(e: Expr, l: Expr, op: Token, r: Expr) {
+        let t = op.type
+        let at = startOf(e)
+        // x == x
+        if (t == EQ_EQ || t == BANG_EQ || t == LT || t == LT_EQ || t == GT || t == GT_EQ) && isStable(l) && shapeOf(l) == shapeOf(r) && typeName(l) != "Float" {
+            let always = t == EQ_EQ || t == LT_EQ || t == GT_EQ
+            report("self-comparison", "'{shapeOf(l)}' is compared with itself, so this is always {always}", at, e.id())
+            return
+        }
+        // a && a
+        if (t == AND_AND || t == OR_OR) && isPure(l) && shapeOf(l) == shapeOf(r) {
+            report("duplicate-condition", "'{shapeOf(l)}' is checked twice", at, e.id(), replacing("Check it once", e, textOf(l)))
+            return
+        }
+        // x == true
+        if (t == EQ_EQ || t == BANG_EQ) {
+            let literalOnRight = r is BoolLit
+            let lit = if literalOnRight { r } else { l }
+            let other = if literalOnRight { l } else { r }
+            match lit {
+                BoolLit(v, _, _) -> if isBool(other) {
+                    let keep = (t == EQ_EQ) == v
+                    let text = if keep { textOf(other) } else { negated(other) }
+                    report("boolean-simplification", "Comparing with {v} isn't needed: use {if keep { "the value" } else { "'!'" }}", at, e.id(), replacing("Simplify", e, text))
+                    return
+                }
+                _ -> {}
+            }
+        }
+        // x && true, x || false
+        if (t == AND_AND || t == OR_OR) {
+            for side in [l, r] {
+                match side {
+                    BoolLit(v, _, _) -> {
+                        let other = if side.id() == l.id() { r } else { l }
+                        // x && true is x; x || false is x; x && false is false; x || true is true
+                        let neutral = (t == AND_AND) == v
+                        if neutral && !(other is BoolLit) {
+                            report("boolean-simplification", "'{v}' here changes nothing", at, e.id(), replacing("Simplify", e, textOf(other)))
+                            return
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        if t == AND_AND {
+            rangeCheck(e, l, r)
+        }
+        sizeZero(e, l, op, r)
+        if t == PLUS {
+            concatenation(e)
+        }
+    }
+
+    // The value of a condition made of constants (`true`, `1 == 2`, `!false && true`), or null
+    fn constantValue(e: Expr): Bool? = match e {
+        BoolLit(v, _, _) -> v
+        Unary(op, x, _, _) -> if op.type == BANG { match constantValue(x) {
+            null -> null
+            true -> false
+            false -> true
+        } } else { null }
+        Binary(l, op, r, _, _) -> match op.type {
+            AND_AND -> {
+                let a = constantValue(l)
+                let b = constantValue(r)
+                if a == false || b == false { if isPure(l) && isPure(r) { false } else { null } } else if a == true && b == true { true } else { null }
+            }
+            OR_OR -> {
+                let a = constantValue(l)
+                let b = constantValue(r)
+                if a == true || b == true { if isPure(l) && isPure(r) { true } else { null } } else if a == false && b == false { false } else { null }
+            }
+            EQ_EQ -> if isConstant(l) && isConstant(r) { shapeOf(l) == shapeOf(r) } else { null }
+            BANG_EQ -> if isConstant(l) && isConstant(r) { shapeOf(l) != shapeOf(r) } else { null }
+            _ -> null
+        }
+        _ -> null
+    }
+
+    fn isConstant(e: Expr): Bool = match e {
+        IntLit(_, _, _) -> true
+        StringLit(_, _, _) -> true
+        CharLit(_, _, _) -> true
+        BoolLit(_, _, _) -> true
+        _ -> false
+    }
+
+    // x >= a && x <= b
+    fn rangeCheck(e: Expr, l: Expr, r: Expr) {
+        let lower = bound(l, true)
+        let upper = bound(r, false)
+        if lower == null || upper == null || lower.subject.id() == upper.subject.id() || shapeOf(lower.subject) != shapeOf(upper.subject) || typeName(lower.subject) != "Int" || !isPure(lower.subject) {
+            return
+        }
+        let op = if upper.inclusive { ".." } else { "..<" }
+        let st = textOf(lower.subject)
+        let lt = termText(lower.limit)
+        let ut = termText(upper.limit)
+        let text = if st != null && lt != null && ut != null { "{st} in {lt}{op}{ut}" } else { null }
+        report("range-check", "This can be written as '{shapeOf(lower.subject)} in a{op}b'", startOf(e), e.id(), replacing("Replace with a range check", e, text))
+    }
+
+    // `x >= a` (or `a <= x`) for a lower bound, `x <= b`, `x < b` (or `b >= x`) for an upper one
+    fn bound(e: Expr, lower: Bool): RangeBound? = match e {
+        Binary(l, op, r, _, _) -> {
+            if parenthesized.containsKey(e.id()) {
+                null
+            } else if lower {
+                match op.type {
+                    GT_EQ -> RangeBound(l, r, true)
+                    LT_EQ -> RangeBound(r, l, true)
+                    _ -> null
+                }
+            } else {
+                match op.type {
+                    LT_EQ -> RangeBound(l, r, true)
+                    LT -> RangeBound(l, r, false)
+                    GT_EQ -> RangeBound(r, l, true)
+                    GT -> RangeBound(r, l, false)
+                    _ -> null
+                }
+            }
+        }
+        _ -> null
+    }
+
+    // x.size == 0
+    fn sizeZero(e: Expr, l: Expr, op: Token, r: Expr) {
+        let t = op.type
+        if t != EQ_EQ && t != BANG_EQ && t != GT {
+            return
+        }
+        if intValue(r) != 0 {
+            return
+        }
+        match l {
+            Get(o, n, _, safe, _) -> if !safe && (n == "size" || n == "length") && SIZED_TYPES.contains(typeName(o) ?? "") {
+                let wanted = if t == EQ_EQ { "isEmpty" } else { "isNotEmpty" }
+                let ot = textOf(o)
+                report("size-zero-to-isEmpty", "This can be written as '{wanted}()'", startOf(e), e.id(), replacing("Replace with '{wanted}()'", e, if ot != null { "{ot}.{wanted}()" } else { null }))
+            }
+            _ -> {}
+        }
+    }
+
+    // "a" + x + "b"
+    fn concatenation(e: Expr) {
+        if reported.containsKey(e.id()) || typeName(e) != "String" {
+            return
+        }
+        let parts = mutableListOf<Expr>()
+        if !concatParts(e, parts) {
+            return
+        }
+        // The leftmost part a string literal, and something else in it
+        if parts.size < 3 || !(parts[0] is StringLit) || parts.all({ p -> p is StringLit || p is StringTemplate }) {
+            return
+        }
+        // Each part on one line, without quotes or braces in the code that would go inside the template
+        var fixable = source != null
+        let out = StringBuilder()
+        out.append("\"")
+        for p in parts {
+            let text = textOf(p)
+            if text == null || text.contains("\n") {
+                fixable = false
+                break
+            }
+            match p {
+                StringLit(_, _, _) -> {
+                    if !text.startsWith("\"") || text.startsWith("\"\"\"") || text.length < 2 {
+                        fixable = false
+                        break
+                    }
+                    out.append(text.substring(1, text.length - 1))
+                }
+                _ -> {
+                    if text.contains("\"") || text.contains("\{") || text.contains("\}") {
+                        fixable = false
+                        break
+                    }
+                    out.append("\{").append(if parenthesized.containsKey(p.id()) { text.substring(1, text.length - 1) } else { text }).append("\}")
+                }
+            }
+        }
+        out.append("\"")
+        report("string-concatenation", "This reads better as a string template", startOf(e), e.id(), if fixable { replacing("Convert to a template", e, out.toString()) } else { null })
+    }
+
+    // The parts of a chain of + (false if one isn't a string, or the chain has parentheses)
+    fn concatParts(e: Expr, into: MutableList<Expr>): Bool {
+        match e {
+            Binary(l, op, r, _, _) -> if op.type == PLUS && !parenthesized.containsKey(e.id()) && typeName(e) == "String" {
+                reported[e.id()] = true
+                if !concatParts(l, into) {
+                    return false
+                }
+                into.add(r)
+                return true
+            }
+            _ -> {}
+        }
+        into.add(e)
+        return true
+    }
+
+    fn callExpr(e: Expr, c: CallNode) {
+        match c.callee {
+            Get(o, n, _, safe, _) -> {
+                // s.toString() for a string
+                if n == "toString" && c.args.isEmpty() && c.named.isEmpty() && typeName(o) == "String" && !safe {
+                    report("redundant-to-string", "'{shapeOf(o)}' is already a String", c.callee.pos(), e.id(), replacing("Remove toString()", e, textOf(o)))
+                }
+                // list.filter \{ \}.first()
+                if c.args.isEmpty() && c.named.isEmpty() && !safe {
+                    let combined = match n {
+                        "first" -> "first"
+                        "firstOrNull" -> "find"
+                        "isEmpty" -> "none"
+                        "isNotEmpty" -> "any"
+                        "any" -> "any"
+                        "none" -> "none"
+                        "count" -> "count"
+                        "last" -> "last"
+                        _ -> ""
+                    }
+                    if combined.isNotEmpty() {
+                        filterThen(e, o, n, combined)
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    // x.filter \{ p \}.n() -> x.combined \{ p \}
+    fn filterThen(e: Expr, filtered: Expr, n: String, combined: String) {
+        match filtered {
+            Call(fc) -> if fc.args.size == 1 && fc.named.isEmpty() && fc.args[0] is Lambda {
+                match fc.callee {
+                    Get(source2, fname, _, safe, _) -> if fname == "filter" && !safe && ITERABLE_TYPES.contains(typeName(source2) ?? "") {
+                        let st = textOf(source2)
+                        let lt = textOf(fc.args[0])
+                        report("filter-first", "filter \{ \}.{n}{if n == "size" { "" } else { "()" }} can be one call: {combined} \{ \}", fc.callee.pos(), e.id(),
+                            replacing("Replace with {combined} \{ \}", e, if st != null && lt != null { "{st}.{combined} {lt}" } else { null }))
+                    }
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    fn getExpr(e: Expr, o: Expr, n: String) {
+        // list.filter \{ \}.size
+        if n == "size" {
+            filterThen(e, o, "size", "count")
+        }
+    }
+
+    fn template(e: Expr, parts: List<TemplatePart>) {
+        // "\{s\}" for a string s
+        if parts.size == 1 {
+            match parts[0] {
+                ExprChunk(x) -> if typeName(x) == "String" && !reported.containsKey(x.id()) {
+                    var fix: Fix? = null
+                    let xt = textOf(x)
+                    let xe = endOf(x)
+                    if xt != null && xe != null && source != null {
+                        // "\{ x \}" ends with the brace and the quote after x
+                        let l = lines[xe.line - 1]
+                        let rest = l.substring(index(l, xe.col))
+                        let close = rest.indexOf("\}\"")
+                        if close >= 0 && rest.substring(0, close).isBlank() && e.pos().line == xe.line {
+                            fix = Fix("Use the string itself", [FixEdit(e.pos(), Pos(xe.line, xe.col + close + 2, file), xt)])
+                        }
+                    }
+                    report("redundant-string-template", "The template only holds '{shapeOf(x)}', which is already a String", e.pos(), 0, fix)
+                }
+                TextChunk(_) -> {}
+            }
+        }
+    }
+
+    // "\{x.toString()\}"
+    fn templateChunk(x: Expr) {
+        match x {
+            Call(c) -> if c.args.isEmpty() && c.named.isEmpty() {
+                match c.callee {
+                    Get(o, n, _, safe, _) -> if n == "toString" && !safe && typeName(o) != "String" {
+                        reported[x.id()] = true
+                        report("redundant-to-string", "toString() isn't needed in a string template", c.callee.pos(), x.id(), replacing("Remove toString()", x, textOf(o)))
+                    }
+                    _ -> {}
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    // ---- if and match ----
+
+    // The single expression a block holds, if that's all it holds
+    fn onlyExpr(b: Block): Expr? = if b.statements.size == 1 { match b.statements[0] {
+        ExprStmt(e, _, _) -> e
+        _ -> null
+    } } else { null }
+
+    fn ifExpr(e: Expr, valueUsed: Bool) {
+        let parts = match e {
+            IfExpr(c, t, el, p, id) -> IfParts(c, t, el, p, id)
+            _ -> return
+        }
+        let c = parts.condition
+        expr(c)
+        topParens(c, true)
+        // if true \{ \}
+        let always = constantValue(c)
+        if always != null {
+            report("constant-condition", "The condition is always {always}", startOf(c), c.id())
+        }
+        let el = parts.elseBlock
+        if parts.thenBlock.statements.isEmpty() && el != null && !isElseIf(el) {
+            report("empty-block", "The 'if' branch is empty: check the opposite condition instead", parts.thenBlock.pos)
+        } else if parts.thenBlock.statements.isEmpty() && el == null {
+            report("empty-block", "The 'if' does nothing", parts.pos)
+        }
+        if el != null && el.statements.isEmpty() {
+            report("empty-block", "The 'else' is empty", el.pos)
+        }
+        block(parts.thenBlock, valueUsed)
+        if el != null {
+            if isElseIf(el) {
+                // An else-if: the chain is inspected from its first if
+                frames.add(mutableMapOf<String, Pos>())
+                match el.statements[0] {
+                    ExprStmt(inner, _, _) -> ifExprInChain(inner, valueUsed)
+                    _ -> {}
+                }
+                frames.removeAt(frames.size - 1)
+            } else {
+                block(el, valueUsed)
+            }
+        }
+        if !reported.containsKey(parts.id) {
+            ifChain(e)
+        }
+        ifSimplerForms(e, parts)
+    }
+
+    // An if that's the else of another: its chain was inspected with the first
+    fn ifExprInChain(e: Expr, valueUsed: Bool) {
+        reported[e.id()] = true
+        ifExpr(e, valueUsed)
+    }
+
+    fn ifSimplerForms(e: Expr, parts: IfParts) {
+        let el = parts.elseBlock
+        if el == null {
+            return
+        }
+        let c = parts.condition
+        // Both branches the same
+        if !isElseIf(el) && parts.thenBlock.statements.isNotEmpty() && blockShape(parts.thenBlock) == blockShape(el) {
+            let only = onlyExpr(parts.thenBlock)
+            let fix = if only != null && isPure(c) { replacing("Remove the 'if'", e, textOf(only)) } else { null }
+            report("identical-branches", "Both branches do the same thing", parts.pos, 0, fix)
+            return
+        }
+        let thenValue = onlyExpr(parts.thenBlock)
+        let elseValue = onlyExpr(el)
+        if thenValue == null || elseValue == null {
+            return
+        }
+        // if c \{ true \} else \{ false \}
+        match thenValue {
+            BoolLit(tv, _, _) -> match elseValue {
+                BoolLit(ev, _, _) -> if tv != ev {
+                    report("if-to-boolean", "This 'if' gives {if tv { "the condition" } else { "the opposite of the condition" }}: use it directly", parts.pos, 0,
+                        replacing("Use the condition", e, if tv { textOf(c) } else { negated(c) }))
+                    return
+                }
+                _ -> {}
+            }
+            _ -> {}
+        }
+        // if x != null \{ x \} else \{ y \}
+        match c {
+            Binary(l, op, r, _, _) -> if (op.type == BANG_EQ || op.type == EQ_EQ) && r is NullLit && isStable(l) {
+                let kept = if op.type == BANG_EQ { thenValue } else { elseValue }
+                let fallback = if op.type == BANG_EQ { elseValue } else { thenValue }
+                if shapeOf(kept) == shapeOf(l) {
+                    let lt = textOf(l)
+                    let ft = textOf(fallback)
+                    let fallbackText = if ft != null && !isTerm(fallback) && !parenthesized.containsKey(fallback.id()) && fallback is Binary { "({ft})" } else { ft }
+                    report("if-null-to-elvis", "This can be written as '{shapeOf(l)} ?? ...'", parts.pos, 0,
+                        replacing("Replace with '??'", e, if lt != null && fallbackText != null { "{lt} ?? {fallbackText}" } else { null }))
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    // An if/else if chain: duplicate conditions, and one that compares one value with constants (a match)
+    fn ifChain(e: Expr) {
+        let conditions = mutableListOf<Expr>()
+        let blocks = mutableListOf<Block>()
+        var last: Block? = null
+        var current = e
+        while true {
+            match current {
+                IfExpr(c, t, el, _, _) -> {
+                    conditions.add(c)
+                    blocks.add(t)
+                    if el != null && isElseIf(el) {
+                        current = match el.statements[0] {
+                            ExprStmt(inner, _, _) -> inner
+                            _ -> break
+                        }
+                    } else {
+                        last = el
+                        break
+                    }
+                }
+                _ -> break
+            }
+        }
+        // The same condition twice
+        let seen = mutableMapOf<String, Bool>()
+        for c in conditions {
+            let shape = shapeOf(c)
+            if seen.containsKey(shape) && isPure(c) {
+                report("duplicate-condition", "This condition was already checked above, so this branch never runs", startOf(c), c.id())
+            }
+            seen[shape] = true
+        }
+        // if x == 1 \{ \} else if x == 2 \{ \} else if x == 3 \{ \}
+        if conditions.size < 3 {
+            return
+        }
+        var subject: Expr? = null
+        let values = mutableListOf<Expr>()
+        for c in conditions {
+            match c {
+                Binary(l, op, r, _, _) -> if op.type == EQ_EQ && isStable(l) && (r is IntLit || r is StringLit || r is CharLit) && !parenthesized.containsKey(c.id()) {
+                    let s = subject
+                    if s == null || shapeOf(s) == shapeOf(l) {
+                        subject = l
+                        values.add(r)
+                        continue
+                    }
+                }
+                _ -> {}
+            }
+            return
+        }
+        let s = subject
+        if s == null || seen.size != conditions.size {
+            return
+        }
+        report("if-chain-to-match", "This 'if' chain compares '{shapeOf(s)}' with constants: it can be a 'match'", e.pos(), 0, matchFix(e, s, values, blocks, last))
+    }
+
+    // The code of a block, from its { to its } (the } found before [before], or the end of node [endId])
+    fn blockText(b: Block, before: Pos?, endId: Int): String? {
+        if source == null {
+            return null
+        }
+        var end: Pos? = null
+        if before != null {
+            // The last } before the else that follows
+            var line = before.line
+            var col = before.col - 1
+            while line >= b.pos.line && end == null {
+                let l = lines[line - 1]
+                var i = index(l, col + 1) - 1
+                if col >= l.length + 1 {
+                    i = l.length - 1
+                }
+                while i >= 0 && end == null {
+                    if l[i] == '\}' {
+                        end = Pos(line, utf16Col(l, i) + 2, file)
+                    }
+                    i -= 1
+                }
+                line -= 1
+                if line >= 1 {
+                    col = utf16Col(lines[line - 1], lines[line - 1].length)
+                }
+            }
+        } else {
+            end = nodeEnd(endId)
+        }
+        let found = end
+        return if found != null { slice(b.pos, found) } else { null }
+    }
+
+    // The UTF-16 column (from 0) of character [i] of [line]
+    fn utf16Col(line: String, i: Int): Int {
+        var units = 0
+        var n = 0
+        for c in line {
+            if n >= i {
+                break
+            }
+            units += if c.code >= 65536 { 2 } else { 1 }
+            n += 1
+        }
+        return units
+    }
+
+    fn matchFix(e: Expr, subject: Expr, values: List<Expr>, blocks: List<Block>, last: Block?): Fix? {
+        let subjectText = textOf(subject)
+        let end = nodeEnd(e.id())
+        if subjectText == null || end == null {
+            return null
+        }
+        let indent = indentOf(e.pos().line)
+        let out = StringBuilder()
+        out.append("match {subjectText} \{\n")
+        for i in 0..<blocks.size {
+            let valueText = textOf(values[i])
+            // Each block ends before the else of the next branch
+            let next = if i + 1 < blocks.size { blocks[i + 1].pos } else { last?.pos }
+            let body = if next != null { blockText(blocks[i], next, 0) } else { blockText(blocks[i], null, e.id()) }
+            if valueText == null || body == null {
+                return null
+            }
+            out.append("{indent}    {valueText} -> {body.replace("\n", "\n    ")}\n")
+        }
+        let lastBlock = last
+        if lastBlock != null {
+            let body = blockText(lastBlock, null, e.id())
+            if body == null {
+                return null
+            }
+            out.append("{indent}    _ -> {body.replace("\n", "\n    ")}\n")
+        } else {
+            out.append("{indent}    _ -> \{\}\n")
+        }
+        out.append("{indent}\}")
+        return Fix("Replace with 'match'", [FixEdit(e.pos(), end, out.toString())])
+    }
+
+    fn matchExpr(e: Expr, valueUsed: Bool) {
+        match e {
+            MatchExpr(subject, arms, at, _) -> {
+                if subject != null {
+                    expr(subject)
+                    topParens(subject, true)
+                }
+                let seen = mutableMapOf<String, Bool>()
+                for arm in arms {
+                    frames.add(mutableMapOf<String, Pos>())
+                    let c = arm.condition
+                    if c != null {
+                        expr(c)
+                        let shape = shapeOf(c)
+                        if seen.containsKey(shape) && isPure(c) && arm.guard == null {
+                            report("duplicate-condition", "This condition was already checked above, so this branch never runs", startOf(c), c.id())
+                        }
+                        seen[shape] = true
+                    }
+                    let p = arm.pattern
+                    if p != null && arm.guard == null {
+                        match p {
+                            LiteralPattern(_, pp) -> {
+                                let shape = patternShape(p)
+                                if seen.containsKey(shape) {
+                                    report("duplicate-condition", "This case is already covered above, so this branch never runs", pp)
+                                }
+                                seen[shape] = true
+                            }
+                            _ -> {}
+                        }
+                    }
+                    let g = arm.guard
+                    if g != null {
+                        expr(g)
+                    }
+                    block(arm.body, valueUsed)
+                    frames.removeAt(frames.size - 1)
+                }
+                // (Not when a pattern names a value: `A(x) -> x` and `B(_, x) -> x` differ)
+                if arms.size >= 2 && arms.all({ arm -> arm.body.statements.isNotEmpty() && arm.guard == null && !bindsNames(arm.pattern) && blockShape(arm.body) == blockShape(arms[0].body) }) {
+                    report("identical-branches", "Every branch does the same thing", at)
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    // ---- Once every use is known ----
+
+    fn finish() {
+        // Parameters never used, unless the function is passed around as a value (its parameters are then needed)
+        for f in paramChecks {
+            let fnUses = uses[f.pos] ?? []
+            if fnUses.any({ u -> !calledAt.containsKey(u) }) {
+                continue
+            }
+            for p in f.params {
+                if p.name.startsWith("_") || (uses[p.pos] ?? []).isNotEmpty() {
+                    continue
+                }
+                report("unused-parameter", "The parameter '{p.name}' is never used", p.pos)
+            }
+        }
+        for p in lambdaParams {
+            if (uses[p.pos] ?? []).isEmpty() {
+                let end = Pos(p.pos.line, p.pos.col + utf16Size(p.name), file)
+                report("unused-lambda-parameter", "The parameter '{p.name}' is never used: name it _", p.pos, 0, if source != null { Fix("Rename to _", [FixEdit(p.pos, end, "_")]) } else { null })
+            }
+        }
+        // var x = 0; x += 1, but never read (when x is only set with =, the checker says so)
+        for d in localVars {
+            let list = uses[d.pos] ?? []
+            if list.isNotEmpty() && list.all({ u -> assignedAt.containsKey(u) }) && list.any({ u -> assignedAt[u] == true }) {
+                report("assigned-never-read", "'{d.name}' is assigned, but its value is never read", d.pos)
+            }
+        }
+        for s in imports {
+            importUsed(s)
+        }
+    }
+
+    fn utf16Size(s: String): Int {
+        var n = 0
+        for c in s {
+            n += if c.code > 65535 { 2 } else { 1 }
+        }
+        return n
+    }
+
+    fn importUsed(s: Stmt) {
+        match s {
+            ImportStmt(path, importNames, at, _, _, aliases) -> {
+                if path.isEmpty() || path.last() == "*" {
+                    return
+                }
+                if importNames == null {
+                    // import geometry / jimport java.util.UUID
+                    let n = aliases[path.last()]?.name ?? path.last()
+                    if !names.containsKey(n) && !variantUsed(n) {
+                        report("unused-import", "'{n}' is imported but never used", at)
+                    }
+                    return
+                }
+                let unused = importNames.filter({ n -> n.name != "*" && operatorArity(n.name) == null && !names.containsKey(aliases[n.name]?.name ?? n.name) && !variantUsed(n.name) })
+                if unused.isEmpty() {
+                    return
+                }
+                if unused.size == importNames.size {
+                    report("unused-import", "Nothing this import brings is used", at)
+                } else {
+                    for n in unused {
+                        report("unused-import", "'{n.name}' is imported but never used", n.pos)
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    // An enum is used when its variants are (they come with it)
+    fn variantUsed(name: String): Bool = enumVariants(name).any({ v -> names.containsKey(v) })
+}
+
+// True if [p] names a value (a lowercase name: variants are capitalized)
+fn bindsNames(p: Pattern?): Bool = match p {
+    null -> false
+    NamePattern(n, _, _) -> n.isNotEmpty() && !(n[0] >= 'A' && n[0] <= 'Z')
+    ConstructorPattern(_, args, _, _) -> (args ?? []).any({ a -> bindsNames(a) })
+    _ -> false
+}
+
+// Annotations other than @Suppress (which a Java tool might need the declaration as it is for)
+fn hasRealAnnotations(list: List<Annotation>): Bool = list.any({ a -> a.name != "Suppress" })
+
+data RangeBound(subject: Expr, limit: Expr, inclusive: Bool)
+data IfParts(condition: Expr, thenBlock: Block, elseBlock: Block?, pos: Pos, id: Int)

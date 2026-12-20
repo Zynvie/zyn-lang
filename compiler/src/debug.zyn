@@ -1,10 +1,10 @@
 // Prints tokens and syntax trees as text (`zyn tokens FILE`, `zyn ast FILE`), for tests and for looking into the
 // compiler.
 
-import syntax.token.{Pos, Token, Literal, StringPart}
+import syntax.token.{Pos, Literal, StringPart}
 import syntax.lexer.{Lexer}
 import check.java.{JavaClass, JParam, JType}
-import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, Annotation, EnumVariantDecl, ClassParam, SuperRef, ImportName}
+import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, TemplatePart, Block, LitValue, Pattern, Stmt, Annotation, ImportName}
 
 // One line per token: position, type, text and value
 fn dumpTokens(source: String, file: String): String {
@@ -328,6 +328,7 @@ class TreePrinter {
                 line(label, "{kind} {path.joinToString(".")}{whole} {at(p)} names={list}")
             }
             CImportStmt(header, alias, p, aliasPos, _) -> line(label, "CImport {quote(header)} as {alias}{at(aliasPos)} {at(p)}")
+            FileAnnotation(a, _) -> line(label, "FileAnnotation @{a.name} {at(a.pos)}")
             TestDecl(name, body, p, _) -> node(label, "Test {quote(name)} {at(p)}") { block("body", body) }
         }
     }

@@ -16,7 +16,7 @@ import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader, javaClassesFor, stdBuiltinNames, stdModuleNames, isStdFile, stdModuleSource}
 import check.builtins.{STD_MODULES}
-import syntax.ast.{Stmt, Expr, Param, Pattern, TypeRef, CallNode, ClassNode, Visibility, keyword, pos, id}
+import syntax.ast.{Stmt, Expr, Pattern, TypeRef, CallNode, ClassNode, Visibility, keyword, pos, id}
 import check.checker.{Checker, checkInterrupt, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
 import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tUnit, tNothing}
@@ -31,11 +31,12 @@ import gen.zig.{zynHome}
 import check.java.{javaImportRank, JavaClass, JType}
 import lsp.javadoc.{JavaDoc, javaDocAt}
 import lsp.analysis.{Analysis, analyzeText, problemOf}
+import check.inspections.{inspectionNamed, lastLineOf}
 import lsp.nodes.{Node, SourceIndex}
 import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains}
 import lsp.uris.{fileOf, uriOf}
 import lsp.protocol.{jstr, jint, jarray, jobj, jstrOrNull, range, utf16Length, isUpper}
-import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, FnSpan, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
+import lsp.features.{TOKEN_TYPES, TOKEN_MODIFIERS, semanticTokensOf, formattingEdits, rangeFormattingEdits, onTypeFormattingEdits, foldingRangesOf, selectionRangesOf, inlayHintsOf, fnSpans, isWordStart, isWordPart, startOf, closingBrace, bodyBrace}
 import lsp.intentions.{Intention, intentionsAt, createFromUsage}
 import lsp.refactorings.{refactoringsAt, projectRefactoringsAt}
 import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, callSuffixOf}
@@ -1059,7 +1060,8 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
             }
         }
-        return analyzeText(uri, text, file, baseDir, virtual, probe, (classpath + (state?.classpath ?? [])).distinct(), state?.libraries ?? mutableMapOf())
+        return analyzeText(uri, text, file, baseDir, virtual, probe, (classpath + (state?.classpath ?? [])).distinct(), state?.libraries ?? mutableMapOf(),
+            state?.project?.inspections ?? mutableMapOf<String, String>())
     }
 
     // build.zyn: checked by reading it as a build file (it isn't a program)
@@ -1152,7 +1154,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             } else {
                 uri = uriOf(a.baseDir + "/" + p.file)
             }
-            let warning = d.kind == "Warning"
+            let warning = d.kind == "Warning" || d.kind == "Hint"
             let list = byUri[uri] ?? mutableListOf<Json>()
             let diagnostic = mutableMapOf<String, Json>()
             diagnostic["range"] = rangeAt(if uri == a.uri { a } else { null }, p)
@@ -1163,11 +1165,15 @@ class LanguageServer(let output: (Json) -> Unit) {
             if warning && end != null {
                 diagnostic["range"] = range(p.line - 1, p.col - 1, end.line - 1, end.col - 1)
             }
-            diagnostic["severity"] = jint(if warning && !strict { 2 } else { 1 })
+            // In a strict project warnings are errors (hints stay hints)
+            diagnostic["severity"] = jint(if d.kind == "Hint" { 4 } else if warning && !strict { 2 } else { 1 })
             diagnostic["source"] = jstr("zyn")
+            if d.code.isNotEmpty() {
+                diagnostic["code"] = jstr(d.code)
+            }
             diagnostic["message"] = jstr(if warning { d.message } else { "{d.kind}: {d.message}" })
             // Editors gray out what isn't needed and strike out what's deprecated
-            let tags = diagnosticTags(d.message)
+            let tags = diagnosticTags(d.message, d.code)
             if warning && tags.isNotEmpty() {
                 diagnostic["tags"] = jarray(tags.map({ t -> jint(t) }))
             }
@@ -2276,6 +2282,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             ClassDecl(_) -> false
             ImportStmt(_, _, _, _, _, _) -> false
             CImportStmt(_, _, _, _, _) -> false
+            FileAnnotation(_, _) -> false
             TestDecl(_, _, _, _) -> false
             _ -> true
         } })
@@ -3901,6 +3908,24 @@ class LanguageServer(let output: (Json) -> Unit) {
                 fix("Change to '{suggested}'", [TextChange(line0, col16, line0, u16(end), suggested)])
             }
         }
+        // An inspection's own quick fix, then ways to suppress it
+        let code = d.get("code")?.text()
+        if code != null && code.isNotEmpty() && c != null {
+            for f in c.inspectionFixes["{a.file}:{line0 + 1}:{col16 + 1}:{code}"] ?? [] {
+                fix(f.title, f.edits.map({ e -> TextChange(e.start.line - 1, e.start.col - 1, e.end.line - 1, e.end.col - 1, e.text) }))
+            }
+            if code == "unused-import" {
+                let organized = organizeImports(source)
+                if organized != null {
+                    fix("Remove unused imports", [organized])
+                }
+            }
+            if inspectionNamed(code) != null && code != "unknown-inspection" {
+                for s in suppressions(a, lines, code, line0 + 1) {
+                    out.add(action(s.title, "quickfix", uri, s.edits, d, false))
+                }
+            }
+        }
         // "'x' never changes, so it can be 'let' instead of 'var'"
         if msg.contains("can be 'let' instead of 'var'") && line.substring(col0).startsWith("var") {
             fix("Change 'var' to 'let'", [TextChange(line0, col16, line0, col16 + 3, "let")])
@@ -4554,13 +4579,100 @@ fn quotedAfter(message: String, prefix: String): String? {
     return if name.isEmpty() { null } else { name }
 }
 
+// Quick fixes that add @Suppress("[code]") for the problem on [line] (from 1): to the declaration it's in, or the file
+fn suppressions(a: Analysis, lines: List<String>, code: String, line: Int): List<Intention> {
+    let out = mutableListOf<Intention>()
+    let program = a.program ?? []
+    // The innermost function, class or property around the line
+    var decl: Stmt? = null
+    var candidates = program
+    var searching = true
+    while searching {
+        searching = false
+        for s in candidates {
+            let inside = match s {
+                FnDecl(_) -> true
+                ClassDecl(_) -> true
+                LetStmt(_) -> true
+                _ -> false
+            }
+            if inside && s.pos().line <= line && lastLineOf(s) >= line {
+                decl = s
+                match s {
+                    ClassDecl(k) -> {
+                        candidates = k.members
+                        searching = true
+                    }
+                    _ -> {}
+                }
+                break
+            }
+        }
+    }
+    let found = decl
+    if found != null {
+        let at = found.pos().line
+        let what = match found {
+            FnDecl(_) -> "function"
+            ClassDecl(_) -> "class"
+            _ -> "declaration"
+        }
+        // Already annotated: add the id to its @Suppress
+        var existing = -1
+        var l = at - 2
+        while l >= 0 && lines[l].trim().startsWith("@") {
+            if lines[l].trim().startsWith("@Suppress(") {
+                existing = l
+            }
+            l -= 1
+        }
+        let title = "Suppress '{code}' for this {what}"
+        if existing >= 0 {
+            let text = lines[existing]
+            let close = text.lastIndexOf(")")
+            if close > 0 {
+                out.add(Intention(title, "quickfix", [TextChange(existing, utf16Length(text.substring(0, close)), existing, utf16Length(text.substring(0, close)), ", \"{code}\"")]))
+            }
+        } else {
+            let start = l + 1
+            let text = lines[start]
+            let indent = text.length - text.trimStart().length
+            out.add(Intention(title, "quickfix", [TextChange(start, indent, start, indent, "@Suppress(\"{code}\")\n" + " ".repeat(indent))]))
+        }
+    }
+    // For the whole file: at its top, or added to its @file:Suppress
+    var fileLine = -1
+    for i in 0..<lines.size {
+        if lines[i].trim().startsWith("@file:Suppress(") {
+            fileLine = i
+            break
+        }
+    }
+    let fileTitle = "Suppress '{code}' in this file"
+    if fileLine >= 0 {
+        let text = lines[fileLine]
+        let close = text.lastIndexOf(")")
+        if close > 0 {
+            out.add(Intention(fileTitle, "quickfix", [TextChange(fileLine, utf16Length(text.substring(0, close)), fileLine, utf16Length(text.substring(0, close)), ", \"{code}\"")]))
+        }
+    } else {
+        out.add(Intention(fileTitle, "quickfix", [TextChange(0, 0, 0, 0, "@file:Suppress(\"{code}\")\n\n")]))
+    }
+    return out
+}
+
+// Inspections about code that does nothing, which editors gray out
+let UNNECESSARY_CODES = ["unused-variable", "unused-private", "unused-parameter", "unused-lambda-parameter", "unused-import", "unused-expression",
+    "assigned-never-read", "unreachable-code", "redundant-cast", "redundant-elvis", "redundant-safe-call", "redundant-return",
+    "redundant-parentheses", "redundant-unit-return-type", "redundant-to-string", "unnecessary-local"]
+
 // `'x' is never used` or `The loop variable 'x' is never used` at the start of [message]: x
 // The LSP tags of a warning: 1 (unnecessary: editors gray it out) or 2 (deprecated: struck out)
-fn diagnosticTags(message: String): List<Int> {
-    if unusedName(message) != null || message == "This code is never reached" || message.contains(" isn't needed") {
+fn diagnosticTags(message: String, code: String = ""): List<Int> {
+    if UNNECESSARY_CODES.contains(code) || (code.isEmpty() && (unusedName(message) != null || message == "This code is never reached" || message.contains(" isn't needed"))) {
         return [1]
     }
-    if message.endsWith(" is deprecated") {
+    if code == "deprecated" || message.endsWith(" is deprecated") {
         return [2]
     }
     return []

@@ -12,6 +12,10 @@ let nodeEnds = mutableMapOf<Int, Pos>()
 var notingEnds = false
 var lastTokenEnd = Pos(0, 0, "")
 
+// Expressions written in parentheses, by id: where the ( and ) are (for the inspection of ones that aren't needed)
+let parenthesized = mutableMapOf<Int, Parens>()
+data Parens(left: Pos, right: Pos)
+
 // A new node id
 fn nextId(): Int {
     lastId += 1
@@ -246,6 +250,8 @@ enum Stmt {
     ClassDecl(decl: ClassNode)
     // `init { ... }` in a class body
     InitBlock(body: Block, pos: Pos, id: Int)
+    // `@file:Suppress("unused-variable")`: an annotation for the whole file
+    FileAnnotation(annotation: Annotation, id: Int)
     // `import geometry` or `import geometry.{Point, distance}`. [names] is null for the first form.
     // With [java], it's `jimport java.util.UUID` or `jimport java.util.{List as JList, UUID}`: Java classes.
     // [aliases] maps an imported class's name (the last part of [path], or one of [names]) to the name it's used by
@@ -367,6 +373,7 @@ fn Stmt.pos(): Pos = match this {
     InitBlock(_, p, _) -> p
     ImportStmt(_, _, p, _, _, _) -> p
     CImportStmt(_, _, p, _, _) -> p
+    FileAnnotation(a, _) -> a.pos
     TestDecl(_, _, p, _) -> p
 }
 
@@ -387,6 +394,7 @@ fn stmtId(s: Stmt): Int = match s {
     InitBlock(_, _, i) -> i
     ImportStmt(_, _, _, i, _, _) -> i
     CImportStmt(_, _, _, _, i) -> i
+    FileAnnotation(_, i) -> i
     TestDecl(_, _, _, i) -> i
 }
 
@@ -398,6 +406,7 @@ fn isDeclaration(s: Stmt): Bool = match s {
     ClassDecl(_) -> true
     ImportStmt(_, _, _, _, _, _) -> true
     CImportStmt(_, _, _, _, _) -> true
+    FileAnnotation(_, _) -> true
     TestDecl(_, _, _, _) -> true
     _ -> false
 }

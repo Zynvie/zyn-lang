@@ -50,7 +50,8 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 | Smarter completion | Named arguments inside a call (`User(name = …)`, `copy(age = …)`); after `import`, modules and folders, after `jimport`, Java packages and classes, and inside `{ }` what a module or package offers; snippets for `fn`, `class`, `test`, `for`, `if` and `while`; names of the type wanted at the cursor first (an argument's parameter type, a declared variable's type); functions with their parentheses, the cursor between them (also for auto-imported ones), and functions that take only a lambda with braces instead: `forEach { }`; docs for the selected item (the `//` comment above a declaration, or a built-in's description); in a class body, `override fn` and the methods the class could override (its Zyn and Java supertypes'), written out with their parameters |
 | Postfix templates | After `value.`: `match`, which writes a `match` on the value with a branch for each case (an enum's variants with their fields, `true`/`false`, `null`); `if`, `while` and `not` on a `Bool`; `for` on a list, set, map, range or string; `nn` and `null` (`if value != null { }`) on a nullable value; and `let`, `var`, `return` and `println` on anything |
 | Auto-import | Completion offers names you haven't imported yet: Java classes (from the JDK and your libraries, the common packages first), and functions, types and values of your project's other files, including extension functions after a value of their type. Picking one adds the `import` (or `jimport`), into an existing `import x.{...}` line where it fits |
-| Quick fixes | On an unknown name: "Import `UUID` from java.util" (each possible import, when there are several). "Change to `count`" where Zyn suggests a name. `var` that never changes → `let`. An unused name → `_name`, or `_` for loop and pattern variables. A missing `override` → added. `.` on a nullable value → `?.`. A `match` missing cases → the missing branches. A class missing an interface's (or a Java class's) methods → their declarations, to fill in. A call to a function or class that doesn't exist → "Create function `combine`" or "Create class `Point`", with parameters named and typed from the arguments. A redundant `?.` → `.`; a redundant `??` → removed; code that's never reached → removed |
+| Inspections | About 40 [inspections](#inspections), from parameters that are never used and `x == x` to `if` chains that could be a `match`. Each diagnostic carries its inspection's id; hints (simpler forms) are shown faintly |
+| Quick fixes | Each hint's rewrite (`if c \{ true \} else \{ false \}` → `c`, `size == 0` → `isEmpty()`, `x = x + 1` → `x += 1`, an `if` chain → `match`, ...), and on every warning and hint, "Suppress for this function" and "Suppress in this file". On an unknown name: "Import `UUID` from java.util" (each possible import, when there are several). "Change to `count`" where Zyn suggests a name. `var` that never changes → `let`. An unused name → `_name`, or `_` for loop and pattern variables. A missing `override` → added. `.` on a nullable value → `?.`. A `match` missing cases → the missing branches. A class missing an interface's (or a Java class's) methods → their declarations, to fill in. A call to a function or class that doesn't exist → "Create function `combine`" or "Create class `Point`", with parameters named and typed from the arguments. A redundant `?.` → `.`; a redundant `??` → removed; code that's never reached → removed |
 | Intentions | At the cursor, from the light bulb (Alt+Enter in IntelliJ): add or remove a variable's type (`let n: Int = …`), add a function's return type, convert `"a" + x + "b"` to string interpolation, invert an `if` (negating the condition and swapping the branches), replace an `if`/`else if` chain on one value with a `match` and back, and override a method of a supertype from inside a class |
 | Refactorings | Select an expression: "Extract variable" (`let number = price * count` before the statement, with a name from what it calls or its type) or "Extract function" (a new function after the one it's in, taking what it uses as parameters). Select whole statements: "Extract function", which returns the one variable they declare that the code after them uses. "Inline variable" on a `let` (each use becomes its value, in parentheses where needed) and "Inline call" on a call of a one-expression function. On a parameter: move it left or right, or remove it if the function doesn't use it, with every call in the project changed to match. On a declaration nothing uses: delete it, with its imports in other files. Each is only offered where it keeps the program doing the same thing: not to extract code that changes a `var` of the function or `return`s from it, not to inline a value that reads a `var` |
 | Renaming files | Renaming or moving a `.zyn` file or a folder in an editor that tells the server first (VS Code does) changes the imports of it, and the moved files' own imports, to match |
@@ -171,4 +172,91 @@ fn label(name: String): String {
 println(label("Ada"))
 ```
 
-`name` is a `String`, which is never null, so `?? "nobody"` never runs and `name == null` is always false; `?.` on a value that's never null is reported the same way. Statements after a `return`, `break`, `continue`, `throw` or a call to a function that never returns (like `panic`) are never reached. Using a Java class or method marked `@Deprecated` is reported too. The null warnings are left out in a file that uses Java classes, where what may be null isn't always known.
+`name` is a `String`, which is never null, so `?? "nobody"` never runs and `name == null` is always false; `?.` on a value that's never null is reported the same way. Statements after a `return`, `break`, `continue`, `throw` or a call to a function that never returns (like `panic`) are never reached. Using a Java class or method marked `@Deprecated` is reported too. Values that come from Java are left out of the null warnings: a Java method can return null whatever its type says.
+
+## Inspections
+
+Warnings are part of a bigger set of *inspections*: checks for code that works, but is probably a mistake or could be simpler. Each has an id. Some are warnings; the rest are *hints*, for code with a simpler form, which editors show faintly (VS Code: dots under the code) with a quick fix to rewrite it:
+
+```zyn check
+fn isAdult(age: Int): Bool {
+    if age >= 18 {
+        return true
+    }
+    return false
+}
+
+fn describe(items: List<String>): String {
+    if items.size == 0 {
+        return "nothing"
+    }
+    return "first: " + items.first()
+}
+
+println(isAdult(20))
+println(describe(["a"]))
+```
+
+Here the editor offers `return age >= 18`, `items.isEmpty()` and `"first: {items.first()}"`. `zyn check` lists hints too; `zyn run`, `zyn build` and `zyn test` show only warnings, and [strict mode](projects.md#strict-mode) makes warnings errors, not hints.
+
+| Inspection | Level | What it finds |
+|---|---|---|
+| `unused-variable` | warning | A variable, loop variable or pattern name that's never used |
+| `unused-private` | warning | A private function, property or value that's never used |
+| `unused-parameter` | warning | A function parameter that's never used |
+| `unused-lambda-parameter` | hint | A lambda parameter that's never used: it can be named _ |
+| `unused-import` | warning | An import whose names aren't used |
+| `unused-expression` | warning | An expression whose value is thrown away, like `a + b` on its own line |
+| `assigned-never-read` | warning | A variable that's assigned but whose value is never read |
+| `unreachable-code` | warning | Code after return, break, continue or panic, which never runs |
+| `var-could-be-let` | warning | A var that never changes |
+| `redundant-cast` | warning | `as` to the type the value already has |
+| `redundant-elvis` | warning | `??` after a value that can't be null |
+| `redundant-safe-call` | warning | `?.` on a value that can't be null |
+| `null-check-always` | warning | A null check whose answer is always the same |
+| `identical-branches` | warning | An if or match whose branches all do the same thing |
+| `constant-condition` | warning | A condition that's always true or always false |
+| `empty-range` | warning | A range like 5..1 that has no numbers in it |
+| `self-assignment` | warning | `x = x`, which does nothing |
+| `self-comparison` | warning | `x == x` and the like, which always give the same answer |
+| `duplicate-condition` | warning | A condition already checked by an earlier branch, or written twice |
+| `deprecated` | warning | A use of something deprecated |
+| `unnecessary-local` | hint | A value that's only returned right after it's made |
+| `redundant-return` | hint | `return` at the end of a function that returns nothing |
+| `redundant-else` | hint | `else` after an if branch that always leaves |
+| `redundant-parentheses` | hint | Parentheses that change nothing |
+| `redundant-string-template` | hint | "{s}" for a string s |
+| `redundant-to-string` | hint | toString() on a string, or inside a string template |
+| `redundant-unit-return-type` | hint | `: Unit` on a function, which is what no return type means |
+| `empty-block` | hint | An if, else or loop with nothing in it |
+| `if-to-boolean` | hint | `if c { true } else { false }`, which is just c |
+| `boolean-simplification` | hint | `x == true`, `!(a == b)` and other Bool expressions with a simpler form |
+| `if-chain-to-match` | hint | An if/else if chain comparing one value with constants |
+| `if-null-to-elvis` | hint | `if x != null { x } else { y }`, which is x ?? y |
+| `size-zero-to-isEmpty` | hint | `size == 0` and `length == 0`, which are isEmpty() |
+| `negated-isEmpty` | hint | `!x.isEmpty()`, which is x.isNotEmpty() |
+| `filter-first` | hint | `filter { }.first()` and the like, which is one call: first { } |
+| `assign-to-compound` | hint | `x = x + 1`, which is x += 1 |
+| `range-check` | hint | `x >= a && x <= b`, which is x in a..b |
+| `block-to-expression-body` | hint | A function body that's only `return value`: fn f() = value |
+| `string-concatenation` | hint | `"a" + x + "b"`, which reads better as a template |
+| `shadowed-name` | hint | A local name that hides another one of the same function |
+| `naming-convention` | hint | Names that don't follow Zyn's conventions (UpperCamelCase types, lowerCamelCase functions and values) |
+| `unknown-inspection` | warning | @Suppress or build.zyn naming an inspection that doesn't exist |
+
+### Turning them off
+
+`@Suppress` with inspection ids turns them off for a function, class or property, and `@file:Suppress` at the top of a file for all of it. Editors offer both as quick fixes on each warning and hint:
+
+```zyn check
+@file:Suppress("string-concatenation")
+
+@Suppress("unused-parameter")
+fn handle(event: String, time: Int) {
+    println("got " + event)
+}
+
+handle("click", 0)
+```
+
+In a project, the `inspections` block of `build.zyn` sets the level of any inspection for every file: `off`, `hint`, `warning` or `error` (see [inspections](projects.md#inspections)). Editors and `zyn check` use the same levels.

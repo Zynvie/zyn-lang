@@ -66,7 +66,7 @@ import lsp.server.{runLanguageServer}
 import lsp.uris.{uriOf}
 import init.{initProject}
 import upgrade.{upgradeZyn}
-import interp.run.{interpret, Ran}
+import interp.run.{interpret}
 import interp.repl.{Repl}
 import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
 import libraries.{LibraryFinder, withLibraryDependencies, newerTag}
@@ -191,7 +191,7 @@ fn command(given: List<String>) {
                 "tokens" -> print(dumpTokens(read(file, file), file))
                 "ast" -> print(dumpTree(Parser(Lexer(read(file, file), file).tokenize()).parseProgram()))
                 "check" -> {
-                    if check(target, true) == null {
+                    if check(target, true, { text -> eprintln(text) }, true) == null {
                         exit(65)
                     }
                 }
@@ -1068,7 +1068,7 @@ fn checkCommand(args: List<String>) {
         } else {
             Program(file, file, if file.contains("/") { file.substring(0, lastSlash(file)) } else { "" }, null, [], [], "", null)
         }
-        if check(target, true) == null {
+        if check(target, true, { text -> eprintln(text) }, true) == null {
             exit(65)
         }
         return
@@ -1080,7 +1080,7 @@ fn checkCommand(args: List<String>) {
     let ws = workspaceAt(currentFolder(), false)
     var failed = false
     for file in project.sourceFiles() {
-        if check(programIn(ws, file, false, [], true, null), true) == null {
+        if check(programIn(ws, file, false, [], true, null), true, { text -> eprintln(text) }, true) == null {
             failed = true
         }
     }
@@ -1878,7 +1878,7 @@ data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
 
 // Type-checks a program, and shows its errors (or, if there are none and [showWarnings], its warnings) like `zyn run`
 // does ([say] shows them: by default on stderr). Null if it has errors
-fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> eprintln(text) }): Checked? {
+fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> eprintln(text) }, showHints: Bool = false): Checked? {
     // A project's folders of C headers, for cimport
     cIncludeDirs = target.project?.native?.includeDirs ?? []
     let text = if target.modules.isNotEmpty() { "" } else { read(target.path, target.name) }
@@ -1895,6 +1895,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
     let checker = Checker(ModuleLoader(target.root, generatedModules(target.project, target.root), false, target.classpath, target.libraries))
     // The file as imports would name it, for private and protected declarations
+    checker.inspectionLevels = target.project?.inspections ?? mutableMapOf<String, String>()
     checker.mainFile = if target.path.isEmpty() { "" } else { relativeTo(target.path, if target.root.isEmpty() { "." } else { target.root }) ?? nameOf(target.path) }
     let checking = catchingErrors({ checker.check(program, prelude) })
     let errors = match checking {
@@ -1906,8 +1907,10 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         }
     }
     let strict = strictFlag || target.project?.strict == true
-    if (showWarnings || strict) && errors.isEmpty() && checker.warnings.isNotEmpty() {
-        let sorted = checker.warnings.distinct().sortedBy({ w -> w.pos.col }).sortedBy({ w -> w.pos.line }).sortedBy({ w -> w.pos.file })
+    // Hints (simpler ways to write something) are only for zyn check
+    let visible = checker.warnings.filter({ w -> w.kind == "Warning" || (showHints && w.kind == "Hint") })
+    if (showWarnings || strict) && errors.isEmpty() && visible.isNotEmpty() {
+        let sorted = visible.distinct().sortedBy({ w -> w.pos.col }).sortedBy({ w -> w.pos.line }).sortedBy({ w -> w.pos.file })
         // A file imported by several checked files: its warnings are shown once
         let fresh = sorted.filter({ w -> !shownWarnings.containsKey(show(w)) })
         for w in fresh {
@@ -1916,11 +1919,12 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         if fresh.isNotEmpty() {
             say(fresh.joinToString("\n\n", { w -> show(w) }) + "\n")
         }
-        if strict {
-            if fresh.isEmpty() {
+        // In strict mode warnings are errors (hints aren't)
+        if strict && sorted.any({ w -> w.kind == "Warning" }) {
+            let count = fresh.filter({ w -> w.kind == "Warning" }).size
+            if count == 0 {
                 return null
             }
-            let count = fresh.size
             say("Error: {if count == 1 { "a warning" } else { "{count} warnings" }} in strict mode (" +
                 (if strictFlag { "--strict" } else { "project \{ strict = true \} in build.zyn" }) + "), where warnings are errors")
             return null

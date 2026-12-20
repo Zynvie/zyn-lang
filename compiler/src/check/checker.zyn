@@ -11,18 +11,19 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
+import syntax.ast.{TypeRef, Param, TypeParam, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, markTrail, undoTo, assignable, sameType}
 import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
-import check.modules.{Module, ModuleLoader, stdHint}
+import check.modules.{Module, ModuleLoader, stdHint, isStdFile}
 import check.suggest.{didYouMean}
 import check.cheaders.{CHeader, CFunction, CConstant, CKind, readHeader, cIncludeDirs}
 import paths.{absolutePath, parentOf}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
-import check.java.{PRIMITIVE_ARRAYS, isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, JavaClasses, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
-import report.{stop}
+import check.java.{isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
+import report.{stop, sources}
+import check.inspections.{Inspector, Fix, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
 
 // A narrowed type for a name, from a check like `x != null`
 data Fact(name: String, type: Type, original: VarInfo?)
@@ -228,8 +229,15 @@ class Checker(let loader: ModuleLoader) {
     var assignPos: Pos? = null
     var errors = mutableListOf<Problem>()
 
-    // Things that are probably mistakes but don't stop the program, like unused variables
+    // Things that are probably mistakes but don't stop the program, like unused variables, and hints of simpler code
+    // (their kind is "Hint")
     let warnings = mutableListOf<Problem>()
+    // The levels of inspections a project set in build.zyn (id -> "error", "warning", "hint" or "off")
+    var inspectionLevels: Map<String, String> = mutableMapOf<String, String>()
+    // Inspect a program even when it has errors (editors do, so the code being written is inspected too)
+    var keepInspecting = false
+    // The quick fixes of inspections' problems, by fixKey (only in editors, where the parser notes where nodes end)
+    let inspectionFixes = mutableMapOf<String, List<Fix>>()
     let builtins = Scope(null)
     // The module each name that an `import x.*` brought came from (by file, then name), for errors when two bring it
     let starOwners = mutableMapOf<String, String>()
@@ -346,6 +354,11 @@ class Checker(let loader: ModuleLoader) {
     // Warnings about values that can't be null, given only when no Java is used (Java's values can be null whatever
     // their types say)
     let nullWarnings = mutableListOf<Problem>()
+    // What each of those is about (an expression's id), when it is: one from Java may be null anyway
+    let nullWarningSubjects = mutableMapOf<Problem, Int>()
+    // Expressions whose values came from Java (by id), and lambdas Java calls (by position)
+    let javaValues = mutableMapOf<Int, Bool>()
+    let javaLambdas = mutableMapOf<Pos, Bool>()
     // How far a warning's code goes, as the node it ends with (by id): editors mark all of it
     let warningEnds = mutableMapOf<Pos, Int>()
     // Calls of functions that don't exist, by the name's position: the declaration a function for them would have
@@ -787,14 +800,69 @@ class Checker(let loader: ModuleLoader) {
         checkStatements(program, null, false)
         checkMain(program)
         warnUnusedPrivate(program)
-        if !usesJava {
-            for w in nullWarnings {
-                if !warnings.contains(w) {
-                    warnings.add(w)
-                }
+        // A value from Java may be null whatever its type says
+        for w in nullWarnings {
+            let subject = nullWarningSubjects[w]
+            if !warnings.contains(w) && (subject == null || !javaValues.containsKey(subject)) {
+                warnings.add(w)
             }
         }
+        if errors.isEmpty() || keepInspecting {
+            inspect(program)
+        }
         return errors.distinct().sortedBy({ e -> e.pos.col }).sortedBy({ e -> e.pos.line })
+    }
+
+    // Runs the inspections over the program's own files, then applies build.zyn's levels and @Suppress
+    fn inspect(program: List<Stmt>) {
+        let programs = mutableListOf<List<Stmt>>(program)
+        for m in moduleOrder {
+            if !isStdFile(m.file) {
+                programs.add(m.program)
+            }
+        }
+        let suppressions = mutableListOf<Suppression>()
+        let found = mutableListOf<Problem>()
+        for p in programs {
+            if p.isEmpty() {
+                continue
+            }
+            let file = p[0].pos().file
+            suppressionsIn(p, suppressions)
+            let inspector = Inspector(file, sources[file], exprTypes, definitions, divergingThen, { name ->
+                match allTypes[name] {
+                    IsEnum(info) -> info.variants.map({ v -> v.name })
+                    _ -> []
+                }
+            })
+            inspector.run(p)
+            found.addAll(inspector.problems)
+            for at, endId in inspector.ends {
+                warningEnds[at] = endId
+            }
+            for key, f in inspector.fixes {
+                inspectionFixes[key] = f
+            }
+        }
+        let kept = mutableListOf<Problem>()
+        for w in warnings + found {
+            if isSuppressed(w, suppressions) {
+                continue
+            }
+            // An import that's wrong already has its error
+            if w.code == "unused-import" && errors.any({ e -> e.pos.file == w.pos.file && e.pos.line == w.pos.line }) {
+                continue
+            }
+            let level = inspectionLevels[w.code] ?? inspectionNamed(w.code)?.level ?? "warning"
+            match level {
+                "off" -> {}
+                "error" -> errors.add(Problem("Error", w.message, w.pos, w.code))
+                "hint" -> kept.add(Problem("Hint", w.message, w.pos, w.code))
+                _ -> kept.add(Problem("Warning", w.message, w.pos, w.code))
+            }
+        }
+        warnings.clear()
+        warnings.addAll(kept.distinct())
     }
 
     // fn main() or fn main(args: List<String>): the command-line arguments are the only thing main can take
@@ -825,8 +893,8 @@ class Checker(let loader: ModuleLoader) {
         errors.add(Problem("Type error", message, at))
     }
 
-    fn warn(message: String, at: Pos) {
-        warnings.add(Problem("Warning", message, at))
+    fn warn(code: String, message: String, at: Pos) {
+        warnings.add(Problem("Warning", message, at, code))
     }
 
     // A scope for the type parameters [names] inside the current one (or the current one if there are none)
@@ -1019,7 +1087,7 @@ class Checker(let loader: ModuleLoader) {
                     warnedUnreachable = true
                     let at = stmtStart(rest[0])
                     if at.file != PRELUDE_FILE {
-                        warn("This code is never reached", at)
+                        warn("unreachable-code", "This code is never reached", at)
                         warningEnds[at] = stmtId(rest[rest.size - 1])
                     }
                 }
@@ -1079,17 +1147,17 @@ class Checker(let loader: ModuleLoader) {
             used[p] = true
         }
         let unused = { name: String, at: Pos -> if !used.containsKey(at) && !name.startsWith("_") {
-            warn("'{name}' is never used", at)
+            warn("unused-private", "'{name}' is never used", at)
         } }
         for stmt in program {
             match stmt {
-                FnDecl(f) -> if f.visibility == Private && f.annotations.isEmpty() && f.receiver == null {
+                FnDecl(f) -> if f.visibility == Private && !hasRealAnnotations(f.annotations) && f.receiver == null {
                     unused(f.name, f.pos)
                 }
-                LetStmt(d) -> if d.visibility == Private && d.annotations.isEmpty() {
+                LetStmt(d) -> if d.visibility == Private && !hasRealAnnotations(d.annotations) {
                     let v = varOf(scope.symbols[d.name])
                     if v != null && !v.used {
-                        warn("'{d.name}' is never used", d.pos)
+                        warn("unused-private", "'{d.name}' is never used", d.pos)
                     }
                 }
                 ClassDecl(c) -> {
@@ -1100,10 +1168,10 @@ class Checker(let loader: ModuleLoader) {
                     }
                     for m in c.members {
                         match m {
-                            FnDecl(f) -> if f.visibility == Private && f.annotations.isEmpty() {
+                            FnDecl(f) -> if f.visibility == Private && !hasRealAnnotations(f.annotations) {
                                 unused(f.name, f.pos)
                             }
-                            LetStmt(l) -> if l.visibility == Private && l.annotations.isEmpty() {
+                            LetStmt(l) -> if l.visibility == Private && !hasRealAnnotations(l.annotations) {
                                 unused(l.name, l.pos)
                             }
                             _ -> {}
@@ -1131,12 +1199,16 @@ class Checker(let loader: ModuleLoader) {
             }
             if !v.used {
                 match kind {
-                    UnusedVariable -> warn("'{v.name}' is never used", at)
-                    UnusedLoop -> warn("The loop variable '{v.name}' is never used. Name it _ if you don't need it", at)
-                    UnusedPattern -> warn("'{v.name}' is never used. Use _ in the pattern if you don't need it", at)
+                    UnusedVariable -> if v.assigned {
+                        warn("assigned-never-read", "'{v.name}' is assigned, but its value is never read", at)
+                    } else {
+                        warn("unused-variable", "'{v.name}' is never used", at)
+                    }
+                    UnusedLoop -> warn("unused-variable", "The loop variable '{v.name}' is never used. Name it _ if you don't need it", at)
+                    UnusedPattern -> warn("unused-variable", "'{v.name}' is never used. Use _ in the pattern if you don't need it", at)
                 }
             } else if v.mutable && !v.assigned && kind == UnusedVariable {
-                warn("'{v.name}' never changes, so it can be 'let' instead of 'var'", at)
+                warn("var-could-be-let", "'{v.name}' never changes, so it can be 'let' instead of 'var'", at)
             }
         }
     }
@@ -1161,6 +1233,15 @@ class Checker(let loader: ModuleLoader) {
                     importModule(path, names, at)
                 }
                 CImportStmt(header, alias, at, aliasPos, _) -> importC(header, alias, at, aliasPos)
+                FileAnnotation(a, _) -> {
+                    if a.name != "Suppress" {
+                        error("A file can only have @file:Suppress(\"inspection\", ...)", a.pos)
+                    } else if !isTopLevel() {
+                        error("@file:Suppress goes at the top of a file", a.pos)
+                    } else {
+                        checkSuppress(a)
+                    }
+                }
                 _ -> {}
             }
         }
@@ -2066,6 +2147,11 @@ class Checker(let loader: ModuleLoader) {
         }
         let resolved = mutableListOf<ResolvedAnnotation>()
         for a in annotations {
+            // @Suppress("unused-parameter") is for zyn's inspections, not a Java annotation
+            if a.name == "Suppress" && !(scope.lookup(a.name) is JavaClassSym) {
+                checkSuppress(a)
+                continue
+            }
             let c = match scope.lookup(a.name) {
                 JavaClassSym(jc) -> jc
                 _ -> javaClass(a.name)
@@ -2109,6 +2195,22 @@ class Checker(let loader: ModuleLoader) {
             resolved.add(ResolvedAnnotation(c, values))
         }
         annotationsOf[declId] = resolved
+    }
+
+    // @Suppress("id", ...): each id names an inspection
+    fn checkSuppress(a: Annotation) {
+        if a.args.isEmpty() || a.args.any({ x -> x.name != "value" }) {
+            error("@Suppress takes the ids of inspections, like @Suppress(\"unused-parameter\")", a.pos)
+            return
+        }
+        for arg in a.args {
+            match arg.value {
+                StringLit(id, at, _) -> if inspectionNamed(id) == null {
+                    warn("unknown-inspection", "There's no inspection '{id}'{didYouMean(id, inspectionIds())}", at)
+                }
+                _ -> error("@Suppress takes the ids of inspections as strings, like @Suppress(\"unused-parameter\")", arg.value.pos())
+            }
+        }
     }
 
     // A constant for an annotation element of Java type [type]: a literal, an enum constant, or a list of them for arrays
@@ -2706,6 +2808,7 @@ class Checker(let loader: ModuleLoader) {
         }
         letTypes[stmt.id] = type
         let v = VarInfo(type, stmt.mutable, declared != null, null, UnusedVariable, stmt.name, stmt.pos)
+        v.fromJava = javaValues.containsKey(stmt.value.id())
         scope.symbols[stmt.name] = VarSym(v)
         if isTopLevel() {
             v.topDecl = stmt
@@ -3146,7 +3249,10 @@ class Checker(let loader: ModuleLoader) {
                     error("The default for '{p.name}' must be {show(inside)}, but got {show(t)}", d.pos())
                 }
             }
-            scope.symbols[p.name] = VarSym(VarInfo(inside, false, true, null, null, p.name, p.pos))
+            let pv = VarInfo(inside, false, true, null, null, p.name, p.pos)
+            // A method Java calls (it overrides a Java one): what it's passed may be null
+            pv.fromJava = javaOverrides.containsKey(decl.id)
+            scope.symbols[p.name] = VarSym(pv)
             paramTypes[p.pos] = inside
         }
         fnStack.add(FnContext(decl.name, if inferred { ErrorType } else { sig.ret }, false, inferred))
@@ -3202,7 +3308,28 @@ class Checker(let loader: ModuleLoader) {
             }
         }
         exprTypes[expr.id()] = t
+        if isJavaValue(expr) {
+            javaValues[expr.id()] = true
+        }
         return t
+    }
+
+    // A value from Java: a Java call, field or getter, a variable holding one, or an element of one
+    fn isJavaValue(e: Expr): Bool {
+        let id = e.id()
+        if javaCalls.containsKey(id) || javaGetters.containsKey(id) || javaFields.containsKey(id) {
+            return true
+        }
+        return match e {
+            Variable(name, _, _) -> varOf(scope.lookup(name))?.fromJava == true
+            Index(obj, _, _, _) -> javaValues.containsKey(obj.id())
+            Call(c) -> match c.callee {
+                // A method of a Java object: list.get(0)
+                Get(obj, _, _, _, _) -> javaValues.containsKey(obj.id()) && methodTargets[c.id] == null
+                _ -> false
+            }
+            _ -> false
+        }
     }
 
     fn checkExprInner(expr: Expr, expected: Type?, used: Bool): Type = match expr {
@@ -4400,7 +4527,7 @@ class Checker(let loader: ModuleLoader) {
             let left = checkExpr(leftExpr, if expected != null { nullable(expected) } else { null })
             let right = checkExpr(rightExpr, expected ?? nonNull(left))
             if neverNull(left) {
-                nullWarning("'??' isn't needed: the left side is {aType(left)}, which is never null", op.pos, rightExpr.id())
+                nullWarning("redundant-elvis", "'??' isn't needed: the left side is {aType(left)}, which is never null", op.pos, rightExpr.id(), leftExpr.id())
             }
             let l = nonNull(left)
             guessFrom(l, right)
@@ -4445,7 +4572,8 @@ class Checker(let loader: ModuleLoader) {
         if opType == EQ_EQ || opType == BANG_EQ {
             let other = if rightExpr is NullLit { left } else if leftExpr is NullLit { right } else { null }
             if other != null && neverNull(other) {
-                nullWarning("This is always {opType == BANG_EQ}: {aType(other)} is never null", op.pos, rightExpr.id())
+                let subject = if rightExpr is NullLit { leftExpr } else { rightExpr }
+                nullWarning("null-check-always", "This is always {opType == BANG_EQ}: {aType(other)} is never null", op.pos, rightExpr.id(), subject.id())
             }
             guessFrom(left, right)
             let comparable = (isNumber(left) && isNumber(right)) ||
@@ -4918,7 +5046,7 @@ class Checker(let loader: ModuleLoader) {
     // ---- Members ----
 
     // `x.name`, or `x?.name`. The receiver of a safe call may be null; the result then is too
-    fn receiverType(objType: Type, name: String, safe: Bool, at: Pos): Type? {
+    fn receiverType(objType: Type, name: String, safe: Bool, at: Pos, objId: Int): Type? {
         let n = norm(objType)
         if n is ErrorType {
             return null
@@ -4935,7 +5063,7 @@ class Checker(let loader: ModuleLoader) {
             return null
         }
         if safe && neverNull(n) {
-            nullWarning("'?.' isn't needed: {aType(n)} is never null. Use '.'", at, null)
+            nullWarning("redundant-safe-call", "'?.' isn't needed: {aType(n)} is never null. Use '.'", at, null, objId)
         }
         return n
     }
@@ -4946,11 +5074,13 @@ class Checker(let loader: ModuleLoader) {
         return !(n is NullableType || n is ErrorType || n is VarType || n is ParamType || n == tNothing || n == tAny)
     }
 
-    fn nullWarning(message: String, at: Pos, endId: Int?) {
+    fn nullWarning(code: String, message: String, at: Pos, endId: Int?, subjectId: Int) {
         if at.file == PRELUDE_FILE {
             return
         }
-        nullWarnings.add(Problem("Warning", message, at))
+        let w = Problem("Warning", message, at, code)
+        nullWarnings.add(w)
+        nullWarningSubjects[w] = subjectId
         if endId != null {
             warningEnds[at] = endId
         }
@@ -4960,7 +5090,7 @@ class Checker(let loader: ModuleLoader) {
     fn deprecatedUse(declId: Int, name: String, at: Pos) {
         let found = annotationsOf[declId]?.find({ a -> a.c.name == "java.lang.Deprecated" })
         if found != null && at.file != PRELUDE_FILE {
-            warn("'{name}' is deprecated", at)
+            warn("deprecated", "'{name}' is deprecated", at)
         }
     }
 
@@ -5085,7 +5215,7 @@ class Checker(let loader: ModuleLoader) {
             }
             _ -> {}
         }
-        let o = receiverType(checkExpr(obj), name, safe, at)
+        let o = receiverType(checkExpr(obj), name, safe, at, obj.id())
         if o == null {
             return ErrorType
         }
@@ -5207,7 +5337,7 @@ class Checker(let loader: ModuleLoader) {
         }
         patternTargets[asId] = TypeTarget(t)
         if !(from is ErrorType) && !(from is VarType) && assignable(from, t) && at.file != PRELUDE_FILE {
-            warn("This cast isn't needed: the value is already {aType(from)}", at)
+            warn("redundant-cast", "This cast isn't needed: the value is already {aType(from)}", at)
         }
         return if safe { nullable(t) } else { t }
     }
@@ -5620,7 +5750,7 @@ class Checker(let loader: ModuleLoader) {
             return superCall(obj.pos(), name, namePos, call)
         }
         let objType = implicitThisType ?? checkExpr(obj)
-        let o = receiverType(objType, name, safe, namePos)
+        let o = receiverType(objType, name, safe, namePos, obj.id())
         if o == null {
             checkArgsLoosely(call)
             return ErrorType
@@ -5971,6 +6101,7 @@ class Checker(let loader: ModuleLoader) {
             // A lambda or function where Java wants an interface like Runnable or Comparator<T>
             let sam = samFor(expected)
             if sam != null && isLambda(entry.arg) {
+                javaLambdas[entry.arg.pos()] = true
                 let lambdaType = checkExpr(entry.arg, sam.fnType)
                 if assignable(lambdaType, sam.fnType) {
                     samConversions[entry.arg.id()] = sam.c
@@ -6094,7 +6225,10 @@ class Checker(let loader: ModuleLoader) {
                     createdNames.add(p.name)
                     createdTypes.add(type)
                 }
-                lambdaScope.symbols[p.name] = VarSym(VarInfo(type, false, typeAnnotation != null, null, null, p.name, p.pos))
+                let pv = VarInfo(type, false, typeAnnotation != null, null, null, p.name, p.pos)
+                // Java calls the lambda: what it passes may be null
+                pv.fromJava = javaLambdas.containsKey(at)
+                lambdaScope.symbols[p.name] = VarSym(pv)
                 this.paramTypes[p.pos] = type
                 paramTypes.add(type)
             }

@@ -3,7 +3,7 @@
 // Each works on the source text, with the checked program telling it what's where and what types things have.
 
 import std.math.{maxOf}
-import syntax.token.{Pos, Token, TokenType}
+import syntax.token.{Pos, TokenType}
 import syntax.ast.{Stmt, Expr, Block, Pattern, MatchArm, TemplatePart, LetDecl, FnNode, ClassNode, pos, id, stmtId, tokenEnd}
 import check.checker.{Checker}
 import check.symbols.{TypeInfo, UnknownCall}
@@ -259,7 +259,7 @@ fn intentionsAt(a: Analysis, cursor: Pos): List<Intention> {
                 ifToMatchIntention(src, checker, e, cursor, out)
             }
             MatchExpr(_, _, at, _) -> if at.line == cursor.line {
-                matchToIfIntention(src, checker, e, cursor, out)
+                matchToIfIntention(src, checker, e, out)
             }
             _ -> {}
         }
@@ -653,7 +653,7 @@ fn unshifted(text: String, by: String): String {
 }
 
 // `match x { 1 -> a  _ -> b }` -> `if x == 1 { a } else { b }`
-fn matchToIfIntention(src: Source, c: Checker, e: Expr, cursor: Pos, out: MutableList<Intention>) {
+fn matchToIfIntention(src: Source, c: Checker, e: Expr, out: MutableList<Intention>) {
     match e {
         MatchExpr(subject, arms, at, _) -> {
             if subject == null || arms.isEmpty() || !isSimpleSubject(subject) {

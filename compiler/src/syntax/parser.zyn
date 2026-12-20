@@ -7,7 +7,7 @@
 import std.math.{maxOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
 import syntax.lexer.{Lexer}
-import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity}
+import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id}
 import report.{syntaxError, catchingErrors, StopError}
 
 // [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
@@ -267,35 +267,16 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // Annotations, then the declaration they belong to: `@EventHandler fn onJoin(...)`. [inClass] parses a class
     // member after them
     fn annotated(inClass: Bool, isInterface: Bool): Stmt {
+        // `@file:Suppress("...")`: for the whole file
+        if !inClass && tokens[current + 1].type == IDENTIFIER && tokens[current + 1].text == "file" && tokens[current + 2].type == COLON {
+            let at = advance()
+            advance()
+            advance()
+            return FileAnnotation(annotationAfter(at), nextId())
+        }
         let annotations = mutableListOf<Annotation>()
         while check(AT) {
-            let at = advance()
-            let name = StringBuilder()
-            name.append(consume(IDENTIFIER, "Expected an annotation name after '@'").text)
-            while matches(DOT) {
-                name.append('.').append(consume(IDENTIFIER, "Expected a name after '.'").text)
-            }
-            let args = mutableListOf<NamedArg>()
-            if matches(LPAREN) {
-                skipNewlines()
-                while !check(RPAREN) {
-                    let named = check(IDENTIFIER) && tokens[current + 1].type == EQ
-                    var argName = "value"
-                    if named {
-                        argName = advance().text
-                        advance()
-                    }
-                    skipNewlines()
-                    args.add(NamedArg(argName, expression()))
-                    skipNewlines()
-                    if !matches(COMMA) {
-                        break
-                    }
-                    skipNewlines()
-                }
-                consume(RPAREN, "Expected ')' after the annotation's values")
-            }
-            annotations.add(Annotation(name.toString(), args, at.pos))
+            annotations.add(annotationAfter(advance()))
             skipNewlines()
         }
         let decl = if inClass { classMember(isInterface) } else { statement() }
@@ -305,6 +286,36 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             LetStmt(l) -> LetStmt(l.copy(annotations = annotations))
             _ -> syntaxError("Annotations can only go before fn, class, interface, let or var", annotations.first().pos)
         }
+    }
+
+    // An annotation's name and values, after its '@' ([at])
+    fn annotationAfter(at: Token): Annotation {
+        let name = StringBuilder()
+        name.append(consume(IDENTIFIER, "Expected an annotation name after '@'").text)
+        while matches(DOT) {
+            name.append('.').append(consume(IDENTIFIER, "Expected a name after '.'").text)
+        }
+        let args = mutableListOf<NamedArg>()
+        if matches(LPAREN) {
+            skipNewlines()
+            while !check(RPAREN) {
+                let named = check(IDENTIFIER) && tokens[current + 1].type == EQ
+                var argName = "value"
+                if named {
+                    argName = advance().text
+                    advance()
+                }
+                skipNewlines()
+                args.add(NamedArg(argName, expression()))
+                skipNewlines()
+                if !matches(COMMA) {
+                    break
+                }
+                skipNewlines()
+            }
+            consume(RPAREN, "Expected ')' after the annotation's values")
+        }
+        return Annotation(name.toString(), args, at.pos)
     }
 
     fn letStatement(mutable: Bool): Stmt {
@@ -1475,6 +1486,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 skipNewlines()
                 close(RPAREN, "Expected ')'")
                 allowTrailingLambda = outerTrailing
+                if previous().type == RPAREN {
+                    parenthesized[expr.id()] = Parens(token.pos, previous().pos)
+                }
                 expr
             }
             _ -> {
@@ -1807,6 +1821,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 fn isImport(s: Stmt): Bool = match s {
     ImportStmt(_, _, _, _, _, _) -> true
     CImportStmt(_, _, _, _, _) -> true
+    FileAnnotation(_, _) -> true
     _ -> false
 }
 

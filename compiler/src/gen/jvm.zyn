@@ -23,15 +23,15 @@
 import std.math.{minOf}
 import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{TypeRef, Param, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, NamedArg, pos, id}
+import syntax.ast.{Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
-import check.symbols.{Sig, SigParam, varargsAsLists, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
-import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, ResolvedAnnotation, AnnotationValue, AnnValue}
-import check.java.{JavaClass, JMethod, JConstructor, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
+import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
+import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, AnnValue}
+import check.java.{JavaClass, JMethod, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.modules.{isStdFile}
 import gen.freevars.{capturedInside}
-import gen.native.{ProgramFile, MainProblem, mainProblem, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
+import gen.native.{ProgramFile, mainProblem, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
 
 // How a Zyn value is kept in Java: Int is long, Float double, Bool boolean, Char char, String String, and everything
 // else (lists, records, objects, nullable and generic values, Unit) an Object. TVoid: no value (Unit and Nothing
@@ -1102,15 +1102,15 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
                 }
                 superCall = "super({unboxed.joinToString(", ")});"
                 text.add("    private {shortName}({params.joinToString(", ")}) \{", at)
-                emitConstructorBody(gen, superCall, sig)
+                emitConstructorBody(gen, superCall)
                 return
             }
         }
         text.add("    public {shortName}({params.joinToString(", ")}) \{", at)
-        emitConstructorBody(gen, superCall, sig)
+        emitConstructorBody(gen, superCall)
     }
 
-    fn emitConstructorBody(gen: JavaFnGen, superCall: String, sig: Sig) {
+    fn emitConstructorBody(gen: JavaFnGen, superCall: String) {
         let at = decl.pos.line
         text.add("        {superCall}", at)
         for i in 0..<decl.params.size {
@@ -1628,6 +1628,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             ClassDecl(_) -> {}
             ImportStmt(_, _, _, _, _, _) -> {}
             CImportStmt(_, _, _, _, _) -> {}
+            FileAnnotation(_, _) -> {}
             _ -> jvmNotYet("this statement", s.pos())
         }
     }
@@ -2009,7 +2010,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 let codes = inOrder(2, { i -> coerce(expr(if i == 0 { start } else { end }), TLong) })
                 return callCode("zyn.runtime.Zyn.range({codes[0].text}, {codes[1].text}, {inclusive})", TObj)
             }
-            Index(obj, index, at, _) -> return indexValue(obj, index, at)
+            Index(obj, index, _, _) -> return indexValue(obj, index)
             Get(obj, name, at, safe, getId) -> return get(obj, name, at, safe, getId)
             Lambda(params, body, _, _) -> {
                 let type = norm(typeOf(e))
@@ -2198,7 +2199,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     }
 
     // x[i]
-    fn indexValue(obj: Expr, index: Expr, at: Pos): JCode {
+    fn indexValue(obj: Expr, index: Expr): JCode {
         let name = simpleName(typeOf(obj)) ?? ""
         let isMap = isMapName(name)
         let codes = inOrder(2, { i -> if i == 0 { expr(obj) } else if isMap { coerce(expr(index), TObj) } else { coerce(expr(index), TLong) } })

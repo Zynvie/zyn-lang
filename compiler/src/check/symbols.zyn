@@ -1,7 +1,7 @@
 // What the type checker knows about names and declarations
 
 import syntax.token.{Pos}
-import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, Expr, Block, LetDecl, Stmt, Visibility}
+import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, Expr, Block, LetDecl, Visibility}
 import check.types.{Type, SimpleType}
 import check.java.{JavaClass}
 import check.cheaders.{CHeader}
@@ -145,6 +145,8 @@ enum UnusedKind {
 class VarInfo(let type: Type, let mutable: Bool, let declaredType: Bool, let origin: VarInfo? = null, let warnAs: UnusedKind? = null, let name: String = "", let pos: Pos? = null) {
     var used = false
     var assigned = false
+    // Its value came from Java, so it may be null even if its type says otherwise
+    var fromJava = false
 
     // The top-level let/var that declares it, if it is one
     var topDecl: LetDecl? = null
@@ -242,8 +244,8 @@ class Scope(let parent: Scope?) {
     }
 }
 
-// An error or warning found by the checker
-data Problem(kind: String, message: String, pos: Pos)
+// An error or warning found by the checker. A warning's [code] is the inspection that found it, like "unused-variable"
+data Problem(kind: String, message: String, pos: Pos, code: String = "")
 
 // A call of a function that doesn't exist: a function for it would be `fn name(params): returns`
 class UnknownCall(let name: String, let params: List<String>, let returns: String?)

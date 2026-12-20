@@ -4,7 +4,7 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, DataNode, EnumNode, LetDecl, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos}
+import syntax.ast.{Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos}
 import report.{stop, catchingErrors, StopError}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory}
@@ -236,6 +236,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     ClassDecl(_) -> false
                     ImportStmt(_, _, _, _, _, _) -> false
                     CImportStmt(_, _, _, _, _) -> false
+                    FileAnnotation(_, _) -> false
                     TestDecl(_, _, _, _) -> false
                     _ -> true
                 }
@@ -390,6 +391,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     ClassDecl(_) -> {}
                     ImportStmt(_, _, _, _, _, _) -> {}
                     CImportStmt(_, _, _, _, _) -> {}
+                    FileAnnotation(_, _) -> {}
                     TestDecl(_, _, _, _) -> {}
                     _ -> hook.statement(s.pos())
                 }
@@ -401,6 +403,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 ClassDecl(_) -> UNIT
                 ImportStmt(_, _, _, _, _, _) -> UNIT
                 CImportStmt(_, _, _, _, _) -> UNIT
+                FileAnnotation(_, _) -> UNIT
                 TestDecl(_, _, _, _) -> UNIT
                 ExprStmt(e, _, _) -> if skipped { UNIT } else { evaluate(e) }
                 LetStmt(_) -> {

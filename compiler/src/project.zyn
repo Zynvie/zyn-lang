@@ -17,6 +17,7 @@ import syntax.ast.{Stmt, Expr, CallNode, TemplatePart, pos}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.suggest.{didYouMean}
+import check.inspections.{inspectionNamed, inspectionIds}
 import report.{stop, sources, catchingErrors, StopError}
 import paths.{absolutePath, parentOf, nameOf, relativeTo, normalize, isAbsolute}
 import gen.zig.{zynHome, hashName}
@@ -115,7 +116,8 @@ data Project(dir: String, name: String, version: String, main: String, repositor
     javaVersion: Int?, placeholders: List<KeyValue>, expandResources: Bool, buildInfo: List<BuildInfoField>, jar: JarOptions,
     prepares: List<Prepare>, tasks: List<Task>, modules: List<String> = [], rootDir: String? = null, moduleName: String? = null,
     substitutions: List<Substitution> = [], exclusions: List<String> = [], publishing: Publishing? = null, strict: Bool = false,
-    template: Template? = null, javaVersionPos: Pos? = null, native: NativeOptions = NativeOptions([], [], []))
+    template: Template? = null, javaVersionPos: Pos? = null, native: NativeOptions = NativeOptions([], [], []),
+    inspections: Map<String, String> = mutableMapOf<String, String>())
 
 // A project's modules are folders with projects of their own, which it lists with modules("core", "app"). A module
 // knows its root project ([rootDir]) and its name there ([moduleName]): they share the root's zyn.lock, its
@@ -148,6 +150,17 @@ fn findModuleRoot(dir: String): ModuleRoot? {
     return null
 }
 fn Coordinates.text(): String = "{group}:{artifact}" + (if version.isEmpty() { "" } else { ":{version}" }) + if classifier != null { ":{classifier}" } else { "" }
+
+fn mergedLevels(base: Map<String, String>, own: Map<String, String>): Map<String, String> {
+    let all = mutableMapOf<String, String>()
+    for k, v in base {
+        all[k] = v
+    }
+    for k, v in own {
+        all[k] = v
+    }
+    return all
+}
 
 fn Project.buildFile(): String = "{dir}/{BUILD_FILE}"
 
@@ -248,7 +261,7 @@ fn BuildValue.show(): String = match this {
     Bom(c) -> "platform({c.text()})"
 }
 
-let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar", "native", "publishing", "template", "prepare", "task"]
+let BLOCKS = ["project", "repositories", "dependencies", "java", "resources", "buildInfo", "jar", "native", "publishing", "template", "prepare", "task", "inspections"]
 let PROJECT_PROPERTIES = ["name", "version", "main", "group", "strict"]
 let JAVA_PROPERTIES = ["version"]
 let RESOURCES_PROPERTIES = ["placeholders"]
@@ -257,6 +270,8 @@ let JAR_PROPERTIES = ["sourcesJar"]
 let JAR_FUNCTIONS = ["exclude", "manifest", "relocate"]
 // For C (cimport): libraries to link, and folders of headers and of libraries, from the project's folder
 let NATIVE_FUNCTIONS = ["library", "includeDir", "libraryDir"]
+// inspections \{ off("unused-parameter") \}: each sets the level of inspections
+let INSPECTION_FUNCTIONS = ["off", "error", "warning", "hint"]
 let PUBLISHING_PROPERTIES = ["artifactId", "description", "url"]
 let PUBLISHING_FUNCTIONS = ["repository", "snapshotRepository", "mavenLocal", "license", "developer"]
 let TEMPLATE_PROPERTIES = ["description"]
@@ -360,6 +375,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     var sourcesJar = false
     let relocations = mutableListOf<KeyValue>()
     let nativeLibraries = mutableListOf<String>()
+    let inspectionLevels = mutableMapOf<String, String>()
     let nativeIncludeDirs = mutableListOf<String>()
     let nativeLibraryDirs = mutableListOf<String>()
     let publishSettings = mutableMapOf<String, String>()
@@ -500,7 +516,9 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
             // A module is strict when its root project is, unless it says otherwise
             if properties.containsKey("strict") { properties["strict"] == "true" } else { r?.project?.strict ?? false },
             if seenBlocks.contains("template") { Template(templateDescription, templatePlaceholders) } else { null }, javaVersionPos,
-            NativeOptions(nativeLibraries, nativeIncludeDirs, nativeLibraryDirs))
+            NativeOptions(nativeLibraries, nativeIncludeDirs, nativeLibraryDirs),
+            // A module has its root project's inspection levels, unless it sets its own
+            mergedLevels(r?.project?.inspections ?? mutableMapOf<String, String>(), inspectionLevels))
     }
 
     // modules("core", "app"): the folders of the project's modules, each with a build.zyn
@@ -579,6 +597,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
                 "publishing" -> publishingSetting(stmt)
                 "template" -> templateSetting(stmt)
                 "native" -> nativeSetting(stmt)
+                "inspections" -> inspectionSetting(stmt)
                 _ -> jarSetting(stmt)
             }
         }
@@ -920,6 +939,25 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
                 "includeDir" -> nativeIncludeDirs.add(normalize(if isAbsolute(text) { text } else { "{dir}/{text}" }))
                 _ -> nativeLibraryDirs.add(normalize(if isAbsolute(text) { text } else { "{dir}/{text}" }))
             }
+        }
+    }
+
+    // off("unused-parameter", ...), error(...), warning(...) or hint(...)
+    fn inspectionSetting(stmt: Stmt) {
+        let c = call(stmt, "inspections", INSPECTION_FUNCTIONS)
+        let usage = "{c.name}(...) takes the ids of inspections, like {c.name}(\"unused-parameter\")"
+        if c.args.isEmpty() {
+            buildError(usage, c.pos)
+        }
+        for a in c.args {
+            let id = match a.value {
+                Text(t) -> t
+                _ -> buildError(usage, a.pos)
+            }
+            if inspectionNamed(id) == null {
+                buildError("There's no inspection '{id}'{didYouMean(id, inspectionIds())}", a.pos)
+            }
+            inspectionLevels[id] = c.name
         }
     }
 

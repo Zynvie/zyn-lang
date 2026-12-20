@@ -79,7 +79,7 @@ fn problemOf(e: StopError): Problem = Problem(e.kind, e.message, e.pos)
 // Checks [text] as the file [file] in [baseDir], with [virtualFiles] (by path from [baseDir]) read instead of
 // what's on disk. With a [probe], completion's marker: what's visible where a name containing it is used is kept.
 // [classpath] has the jars of the Java classes `jimport` can use (besides the JDK's)
-fn analyzeText(uri: String, text: String, file: String, baseDir: String, virtualFiles: Map<String, String> = mutableMapOf(), probe: String? = null, classpath: List<String> = [], libraries: Map<String, String> = mutableMapOf()): Analysis {
+fn analyzeText(uri: String, text: String, file: String, baseDir: String, virtualFiles: Map<String, String> = mutableMapOf(), probe: String? = null, classpath: List<String> = [], libraries: Map<String, String> = mutableMapOf(), levels: Map<String, String> = mutableMapOf()): Analysis {
     let loader = ModuleLoader(baseDir, virtualFiles, true, classpath, libraries)
     let diagnostics = mutableListOf<Problem>()
     var tokens: List<Token>? = null
@@ -103,6 +103,9 @@ fn analyzeText(uri: String, text: String, file: String, baseDir: String, virtual
         }
         let c = Checker(loader)
         c.probe = probe
+        // Code being written is inspected even while it has errors elsewhere
+        c.keepInspecting = true
+        c.inspectionLevels = levels
         // The file as imports would name it, for private and protected declarations
         let real = fileOf(uri)
         c.mainFile = if real != null && baseDir.isNotEmpty() { relativeTo(real, baseDir) ?? nameOf(real) } else { nameOf(file) }

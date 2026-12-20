@@ -114,8 +114,9 @@ class Money(let cents: Int) {
 }
 
 let p = Point(1, 2)
+let same = p
 println(p)
-println(p == p)
+println(p == same)
 println(p == Point(1, 2))
 println(Money(1250))
 ```

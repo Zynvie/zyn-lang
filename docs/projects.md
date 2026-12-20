@@ -264,6 +264,20 @@ native {
 
 `library` links a C library by name (`-lsqlite3`), `includeDir` is a folder with headers, and `libraryDir` a folder with library files. Folders are relative to the project's folder.
 
+### inspections
+
+The level of [inspections](editors.md#inspections) in this project, by id: `off`, `hint`, `warning` or `error`. `zyn check` and editors use them; an `error` stops the program like any error.
+
+```zyn build
+inspections {
+    off("string-concatenation", "naming-convention")
+    error("unused-parameter")
+    warning("redundant-parentheses")
+}
+```
+
+A module has its root project's levels, and can change them in its own `inspections` block.
+
 ### resources
 
 The files in `resources/` go into the jar as they are, except that `${key}` in a text file is replaced by the key's value. The keys are `name`, `version` and `group` (the project's), and the ones `placeholder` adds:
