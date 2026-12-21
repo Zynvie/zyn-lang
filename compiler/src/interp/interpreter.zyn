@@ -4,7 +4,7 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName}
+import syntax.ast.{isRecordName, Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName}
 import report.{stop, catchingErrors, StopError}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory}
@@ -116,6 +116,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     var returnValue: Any? = null
     // Names of data types, enums and classes declared by the program
     let userTypes: MutableMap<String, Bool> = parent?.userTypes ?? mutableMapOf<String, Bool>()
+    // The constructors of anonymous records, by hidden name, shared by every file that uses the shape
+    let recordConstructors: MutableMap<String, Any?> = parent?.recordConstructors ?? mutableMapOf<String, Any?>()
     // method name -> receiver kind -> arity
     let methods: MutableMap<String, MutableMap<String, Arity>> = parent?.methods ?? mutableMapOf<String, MutableMap<String, Arity>>()
     let functionArity: MutableMap<String, Arity> = parent?.functionArity ?? mutableMapOf<String, Arity>()
@@ -703,8 +705,19 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                         validateType(t)
                     }
                 }
-                let shape = Shape(d.name, d.name, d.fields, false, here)
-                define(here, d.name, Fn(Constructor(shape, here)), false, d.pos, null)
+                // Every file that uses an anonymous record's shape declares it: they share the first one's
+                // constructor, which prints values without a name
+                let shared = if isRecordName(d.name) { recordConstructors[d.name] } else { null }
+                if shared != null {
+                    define(here, d.name, shared, false, d.pos, null)
+                } else {
+                    let shape = Shape(d.name, if isRecordName(d.name) { "" } else { d.name }, d.fields, false, here)
+                    let made = Fn(Constructor(shape, here))
+                    if isRecordName(d.name) {
+                        recordConstructors[d.name] = made
+                    }
+                    define(here, d.name, made, false, d.pos, null)
+                }
             }
             EnumDecl(d) -> {
                 let variants = mutableMapOf<String, Any?>()

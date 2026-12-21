@@ -11,7 +11,7 @@ import std.math.{minOf}
 import std.system.{exit}
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
+import syntax.ast.{isRecordName, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
 import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
@@ -676,9 +676,10 @@ class NativeCompiler(let checker: Checker, let file: String) {
                     globals[d.id] = NVar("zg_{pre}{d.name}", type, cType(type, d.pos))
                     fileLets[d.name] = d.id
                 }
-                DataDecl(d) -> {
+                // An anonymous record's shape is made once, by the first file that uses it, and printed without a name
+                DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
                     match checker.declInfos[d.id] {
-                        IsData(info) -> addShape("zshape_{pre}{d.name}", dataKey(info), info.key, d.name, d.fields, false)
+                        IsData(info) -> addShape("zshape_{pre}{d.name}", dataKey(info), info.key, if isRecordName(d.name) { "" } else { d.name }, d.fields, false)
                         _ -> {}
                     }
                 }

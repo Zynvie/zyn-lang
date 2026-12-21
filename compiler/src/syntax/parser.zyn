@@ -7,7 +7,7 @@
 import std.math.{maxOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
 import syntax.lexer.{Lexer}
-import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id}
+import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, recordName, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id}
 import report.{syntaxError, catchingErrors, StopError}
 
 // [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
@@ -120,6 +120,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // The hidden functions that check where conditions (see whereFn). They go at the end of the file
     let hiddenFns = mutableListOf<Stmt>()
 
+    // The anonymous record shapes this file uses, by hidden name (see isRecordName): their data types go at the end
+    let recordShapes = mutableMapOf<String, List<String>>()
+
     // The type parameters of the class whose body is being parsed: its methods' where conditions may use them
     var classTypeParams: List<TypeParam> = listOf()
 
@@ -140,7 +143,77 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         statements.addAll(hiddenFns)
         hiddenFns.clear()
+        for name, fields in recordShapes {
+            let at = Pos(1, 0, peek().pos.file)
+            let typeParams = (1..fields.size).map({ i -> TypeParam("T{i}", null, at) })
+            let params = (0..<fields.size).map({ i -> Param(fields[i], NamedType("T{i + 1}", [], false, at), at, null, false) })
+            statements.add(DataDecl(DataNode(name, params, at, typeParams, nextId())))
+        }
+        recordShapes.clear()
         return statements
+    }
+
+    // The record shapes a string template's code used
+    fn takeRecords(inner: Parser) {
+        for name, fields in inner.recordShapes {
+            recordShapes[name] = fields
+        }
+    }
+
+    // `(min: Int, max: Int)` or `(min: 1, max: 5)`: a paren followed by a name and a colon
+    fn isRecordStart(): Bool = check(LPAREN) && tokens[current + 1].type == IDENTIFIER && tokens[current + 2].type == COLON
+
+    fn recordShape(fields: List<Token>): String {
+        let names = fields.map({ f -> f.text })
+        for i in 0..<fields.size {
+            if names.indexOf(names[i]) != i {
+                problem("The field '{names[i]}' is already in this record", fields[i].pos)
+            }
+        }
+        let name = recordName(names)
+        recordShapes[name] = names
+        return name
+    }
+
+    // `(min: Int, max: Int)`, after the paren
+    fn recordType(openParen: Token): TypeRef {
+        let fields = mutableListOf<Token>()
+        let types = mutableListOf<TypeRef>()
+        skipNewlines()
+        while !check(RPAREN) {
+            fields.add(consume(IDENTIFIER, "Expected a field name"))
+            consume(COLON, "Expected ':' and the field's type")
+            types.add(typeRef())
+            skipNewlines()
+            if !matches(COMMA) {
+                break
+            }
+            skipNewlines()
+        }
+        close(RPAREN, "Expected ')' after the record's fields")
+        let nullable = matches(QUESTION)
+        return NamedType(recordShape(fields), types, nullable, openParen.pos)
+    }
+
+    // `(min: 1, max: 5)`, after the paren: a call of the record's hidden constructor
+    fn recordLiteral(openParen: Token): Expr {
+        let fields = mutableListOf<Token>()
+        let values = mutableListOf<Expr>()
+        while !check(RPAREN) {
+            fields.add(consume(IDENTIFIER, "Expected a field name"))
+            consume(COLON, "Expected ':' and the field's value")
+            skipNewlines()
+            values.add(expression())
+            skipNewlines()
+            if !matches(COMMA) {
+                break
+            }
+            skipNewlines()
+        }
+        close(RPAREN, "Expected ')' after the record's fields")
+        let name = recordShape(fields)
+        let callee = Variable(name, Pos(openParen.pos.line, 0, openParen.pos.file), nextId())
+        return Call(CallNode(callee, values, openParen.pos, [], [], [], nextId()))
     }
 
     // Parses the code inside a string interpolation, which must be exactly one expression
@@ -1237,6 +1310,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     }
 
     fn singleTypeRef(): TypeRef {
+        if isRecordStart() {
+            return recordType(advance())
+        }
         if check(LPAREN) {
             let openBrace = advance()
             let params = mutableListOf<TypeRef>()
@@ -1282,6 +1358,25 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     }
 
     fn trySingleTypeRef(): TypeRef? {
+        if isRecordStart() {
+            let openParen = advance()
+            let fields = mutableListOf<Token>()
+            let types = mutableListOf<TypeRef>()
+            while check(IDENTIFIER) && tokens[current + 1].type == COLON {
+                fields.add(advance())
+                advance()
+                if !tryTypeInto(types) {
+                    return null
+                }
+                if !matches(COMMA) {
+                    break
+                }
+            }
+            if !matches(RPAREN) {
+                return null
+            }
+            return NamedType(recordShape(fields), types, matches(QUESTION), openParen.pos)
+        }
         if check(LPAREN) {
             let openBrace = advance()
             let params = mutableListOf<TypeRef>()
@@ -1754,6 +1849,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 let outerTrailing = allowTrailingLambda
                 allowTrailingLambda = true
                 skipNewlines()
+                if check(IDENTIFIER) && tokens[current + 1].type == COLON {
+                    let record = recordLiteral(token)
+                    allowTrailingLambda = outerTrailing
+                    return record
+                }
                 let expr = expression()
                 skipNewlines()
                 close(RPAREN, "Expected ')'")
@@ -2014,6 +2114,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                     if !tolerant {
                         let inner = Parser(Lexer(code, pos.file, pos.line, pos.col).tokenize(), false)
                         chunks.add(ExprChunk(inner.parseInterpolation()))
+                        takeRecords(inner)
                     } else {
                         let lexer = Lexer(code, pos.file, pos.line, pos.col, true)
                         let inner = Parser(lexer.tokenize(), false, true)
@@ -2027,6 +2128,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                         errors.addAll(lexer.errors)
                         errors.addAll(inner.errors)
                         chunks.add(ExprChunk(e))
+                        takeRecords(inner)
                     }
                 }
             }

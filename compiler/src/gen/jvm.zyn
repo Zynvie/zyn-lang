@@ -23,7 +23,7 @@
 import std.math.{minOf}
 import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
+import syntax.ast.{isRecordName, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
 import check.types.{Type, isUnion, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, AnnValue}
@@ -421,7 +421,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
                     letOwners[d.id] = owner
                     lets[d.name] = d
                 }
-                DataDecl(d) -> {
+                DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
                     match checker.declInfos[d.id] {
                         IsData(info) -> {
                             shapes[dataKey(info)] = "{owner}.shape${d.name}"
@@ -685,8 +685,9 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
                     let t = jc.valueJT(checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos), d.pos)
                     members.add("    public static {javaTypeName(t)} {javaIdent(d.name)};", d.pos.line)
                 }
-                DataDecl(d) -> {
-                    shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name} = {newShape(jc.typeKeyOf(d.id, d.name), d.name, d.fields, false)};", d.pos.line))
+                // An anonymous record's shape is made once, by the first file that uses it, and printed without a name
+                DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
+                    shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name} = {newShape(jc.typeKeyOf(d.id, d.name), if isRecordName(d.name) { "" } else { d.name }, d.fields, false)};", d.pos.line))
                 }
                 EnumDecl(d) -> {
                     for v in d.variants {

@@ -3,6 +3,7 @@
 // Expressions, statements and some patterns have an [id], unique in the whole program: the type checker keeps
 // what it finds out about a node (its type, what a name refers to) in maps keyed by it.
 
+import std.math.{minOf}
 import syntax.token.{Pos, Token}
 
 var lastId = 0
@@ -80,8 +81,32 @@ data Param(name: String, type: TypeRef?, pos: Pos, default: Expr?, vararg: Bool,
 // (see Parser.whereFn): `fn __where12(it: Int, at: String): Int`, called with the value and where it came from
 data WhereCond(expr: Expr, text: String, hidden: String, pos: Pos)
 
-// Hidden functions the parser makes, like the checks of where conditions: not shown in editors
-fn isHiddenName(name: String): Bool = name.startsWith("__where")
+// Hidden functions and types the parser makes, like the checks of where conditions and the data types of
+// anonymous records: not shown in editors
+fn isHiddenName(name: String): Bool = name.startsWith("__where") || isRecordName(name)
+
+// An anonymous record like `(min: 1, max: 5)` is a value of a hidden generic data type, one for each list of
+// field names: `data __Record_3min_3max<T1, T2>(min: T1, max: T2)`. Every file that uses the shape declares it,
+// and the checker makes them all the same type
+fn isRecordName(name: String): Bool = name.startsWith("__Record_")
+
+fn recordName(fields: List<String>): String = "__Record_" + fields.map({ f -> "{f.length}{f}" }).joinToString("_")
+
+// The field names of a record type's hidden name, in order
+fn recordFields(name: String): List<String> {
+    let result = mutableListOf<String>()
+    var i = 9
+    while i < name.length {
+        var n = 0
+        while i < name.length && name[i].isDigit() {
+            n = n * 10 + (name[i].code - 48)
+            i += 1
+        }
+        result.add(name.substring(i, minOf(i + n, name.length)))
+        i += n + 1
+    }
+    return result
+}
 
 // A generic type parameter: the `T` in `fn first<T>(...)`. [bound] limits what T can be (built-ins only)
 // [bound] is a built-in bound (Number or Comparable); [boundRef] is any other type written after the colon, like <T: Shape>

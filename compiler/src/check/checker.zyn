@@ -11,7 +11,7 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, isHiddenName, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
+import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType}
@@ -690,6 +690,11 @@ class Checker(let loader: ModuleLoader) {
     let allTypes = mutableMapOf<String, TypeInfo>()
     // Every typealias, by name (for their where conditions)
     let allAliases = mutableMapOf<String, AliasInfo>()
+    // Anonymous record types, by hidden name: the first file that uses a shape declares it, and the others share
+    // its type and constructor. [sharedRecords] holds the ids of the other files' declarations, which backends skip
+    let recordTypes = mutableMapOf<String, DataInfo>()
+    let recordSyms = mutableMapOf<String, Sym>()
+    let sharedRecords = mutableMapOf<Int, Bool>()
     let typeFiles = mutableMapOf<String, String>()
     // Each data, enum and class declaration (by its node's id) -> what it declares
     let declInfos = mutableMapOf<Int, TypeInfo>()
@@ -1454,8 +1459,21 @@ class Checker(let loader: ModuleLoader) {
 
         let definedData = mutableListOf<DataNode>()
         let dataInfos = mutableListOf<DataInfo>()
+        let sharedHere = mutableListOf<String>()
         for d in dataDecls {
+            // A record shape another file declared already: the same type here
+            let known = if isRecordName(d.name) { recordTypes[d.name] } else { null }
+            if known != null {
+                scope.types[d.name] = IsData(known)
+                declInfos[d.id] = IsData(known)
+                sharedRecords[d.id] = true
+                sharedHere.add(d.name)
+                continue
+            }
             let info = DataInfo(d.name, d.typeParams.map({ tp -> tp.name }), typeKey(d.name))
+            if isRecordName(d.name) {
+                recordTypes[d.name] = info
+            }
             if registerType(d.name, d.pos, IsData(info)) {
                 hide(d.name, d.visibility)
                 definedData.add(d)
@@ -1524,6 +1542,12 @@ class Checker(let loader: ModuleLoader) {
 
         for i in 0..<definedData.size {
             defineData(definedData[i], dataInfos[i])
+        }
+        for name in sharedHere {
+            let sym = recordSyms[name]
+            if sym != null {
+                scope.symbols[name] = sym
+            }
         }
         for i in 0..<definedEnums.size {
             defineEnum(definedEnums[i], enumInfos[i])
@@ -2821,7 +2845,11 @@ class Checker(let loader: ModuleLoader) {
         }
         let sig = Sig(decl.name, decl.typeParams, null, params, info.type(), KindConstructor)
         sig.declParams = decl.fields
-        defineSymbol(outer, decl.name, ConstructorSym(sig, info, null, null), decl.pos)
+        let made = ConstructorSym(sig, info, null, null)
+        defineSymbol(outer, decl.name, made, decl.pos)
+        if isRecordName(decl.name) {
+            recordSyms[decl.name] = made
+        }
         let typeScope = scope
         pendingDefaults.add({ ->
             let before = scope
@@ -3183,7 +3211,8 @@ class Checker(let loader: ModuleLoader) {
             return
         }
         if isData(o) {
-            error("Fields of data types can't be changed. Use copy({name} = ...) to make a changed copy", at)
+            let what = if isRecordName(simpleName(o) ?? "") { "records" } else { "data types" }
+            error("Fields of {what} can't be changed. Use copy({name} = ...) to make a changed copy", at)
             checkExpr(value)
             return
         }

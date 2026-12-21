@@ -16,7 +16,7 @@ import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader, javaClassesFor, stdBuiltinNames, stdModuleNames, isStdFile, stdModuleSource}
 import check.builtins.{STD_MODULES}
-import syntax.ast.{Stmt, Expr, Pattern, TypeRef, CallNode, ClassNode, FnNode, Visibility, keyword, pos, id, isHiddenName}
+import syntax.ast.{Stmt, Expr, Pattern, TypeRef, CallNode, ClassNode, FnNode, Visibility, keyword, pos, id, isHiddenName, isRecordName}
 import check.checker.{Checker, checkInterrupt, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
 import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tInt, tUnit, tNothing}
@@ -1424,7 +1424,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                         }
                     }
                 }
-                DataDecl(d) -> if d.visibility == Public {
+                DataDecl(d) -> if d.visibility == Public && !isHiddenName(d.name) {
                     check(d.name, d.pos, "Data type")
                 }
                 TypeAliasDecl(t) -> if t.visibility == Public {
@@ -1627,6 +1627,11 @@ class LanguageServer(let output: (Json) -> Unit) {
             let sig = c.callSigs[call.id]
             if sig == null {
                 return null
+            }
+            // `(min: 1, max: 5)`: the record's type
+            if isRecordName(sig.name) {
+                let t = c.exprTypes[call.id]
+                return if t != null { show(t) } else { null }
             }
             let name = match node {
                 ExprNode(e) -> match e {
@@ -1991,6 +1996,10 @@ class LanguageServer(let output: (Json) -> Unit) {
         let target = if operator != null { operator.decl } else if node != null { c.definitions[node.pos()] } else { typeDeclAt(a, where(params)) }
         if target == null {
             return javaDefinition(a, node, where(params)) ?? JsonNull
+        }
+        // Declared by the parser, like an anonymous record's field: nowhere to go
+        if target.col < 1 {
+            return JsonNull
         }
         let uri = targetUri(a, target)
         if uri == null {
@@ -2635,6 +2644,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let detail = if written != null { showRef(written) } else if t != null && !isError(t) { show(t) } else { "" }
                 declSymbol(a, d.name, d.name, if inClass { 7 } else if d.mutable { 13 } else { 14 }, d.pos, d.id, detail, isDeprecated(d.annotations), [])
             }
+            DataDecl(d) if isHiddenName(d.name) -> null
             DataDecl(d) -> {
                 let fields = mutableListOf<Json>()
                 for f in d.fields {
@@ -3286,6 +3296,10 @@ class LanguageServer(let output: (Json) -> Unit) {
         let key = symbolAt(uri, p)
         if key == null {
             requestFailed("There's nothing to rename here: only names declared in Zyn code can be renamed")
+        }
+        // Declared by the parser, like an anonymous record's field: each record literal writes its own names
+        if key.col < 1 {
+            requestFailed("An anonymous record's fields can't be renamed: rename them where the records are written")
         }
         let here = current(uri)?.index()?.of(key)?.find({ o -> o.contains(uri, p.line, p.col) })
         if here == null {
@@ -4737,7 +4751,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                                 item(d.name, 3, null)
                             }
                             ClassDecl(d) -> item(d.name, if d.isInterface { 8 } else { 7 }, null)
-                            DataDecl(d) -> item(d.name, 22, null)
+                            DataDecl(d) -> if !isHiddenName(d.name) {
+                                item(d.name, 22, null)
+                            }
                             EnumDecl(d) -> item(d.name, 13, null)
                             TypeAliasDecl(d) -> item(d.name, 25, null)
                             _ -> {}

@@ -92,6 +92,42 @@ let b = Box(42, "answer")
 println(b.value + 1)
 ```
 
+## Anonymous records
+
+Sometimes a function returns a few values that don't deserve a type of their own. An anonymous record holds them by name without declaring anything: write the fields in parentheses, `(min: 1, max: 9)`, and read them with `.min` and `.max`. Its type is written the same way, with types for values:
+
+```zyn
+fn bounds(items: List<Int>): (min: Int, max: Int) = (min: items.min(), max: items.max())
+
+let b = bounds([3, 9, 1])
+println(b.max - b.min)
+println(b)
+
+let (low, high) = b
+println("{low} to {high}")
+```
+
+Records behave like data types: they print their fields, compare by value with `==`, can't be changed (`copy(max = 20)` makes a changed copy), and destructure in the order the fields are written.
+
+A record's type is its fields: their names, their order and their types. Two records with the same fields are the same type wherever they're written, in any file, so a function can take one without anyone declaring it:
+
+```zyn
+fn describe(range: (min: Int, max: Int)): String = "from {range.min} to {range.max}"
+
+let around = (min: 2, max: 5)
+println(describe((min: 0, max: 10)))
+println(describe(around))
+```
+
+`(max: 10, min: 0)` is a different type, because the order differs, and the field names must be different from each other. Records work well in lambdas too, to carry a value along with something worked out from it:
+
+```zyn
+let words = ["ccc", "a", "bb"].map({ (word: it, length: it.length) })
+println(words.sortedBy({ it.length }).map({ it.word }))
+```
+
+When the same shape shows up all over a program, or needs methods, give it a name with a [data type](#data-types).
+
 ## Enums
 
 A simple enum lists its cases. Each case is used by its name:

@@ -7,6 +7,8 @@
 //   VarType(id)                                        an unknown that inference fills in, e.g. the T of a call to listOf()
 //   ErrorType                                          the type of something that already has an error; fits anywhere
 
+import syntax.ast.{isRecordName, recordFields}
+
 enum Type {
     SimpleType(name: String, args: List<Type>)
     FnType(params: List<Type>, ret: Type)
@@ -184,6 +186,11 @@ fn showTypeName(name: String): String {
 
 fn show(t: Type): String = match norm(t) {
     SimpleType(name, args) if name == UNION -> args.joinToString(" | ", { a -> show(a) })
+    // An anonymous record: (min: Int, max: Int)
+    SimpleType(name, args) if isRecordName(name) -> {
+        let fields = recordFields(name)
+        "(" + (0..<fields.size).map({ i -> fields[i] + ": " + (if i < args.size { show(args[i]) } else { "?" }) }).joinToString(", ") + ")"
+    }
     SimpleType(name, args) -> {
         // A Java class: java.util.Map$Entry is shown as Map.Entry
         let shown = showTypeName(name)
