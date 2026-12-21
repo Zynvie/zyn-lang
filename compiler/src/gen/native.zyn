@@ -12,7 +12,7 @@ import std.system.{exit}
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{labels, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
-import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName}
+import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
@@ -737,7 +737,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
     fn nc_usesC(): Bool = checker.cHeaders.isNotEmpty()
 
     fn cType(t: Type, at: Pos): String {
-        let n = norm(t)
+        let n = plainParam(t)
         if n == tInt {
             return "int64_t"
         }
@@ -1844,13 +1844,16 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     FnType(ps, _) -> ps
                     _ -> []
                 }
+                // With a receiver (User.() -> Unit), its first argument is `this` (named so: no parameter can be)
+                let receives = paramTypes.isNotEmpty() && receiverOf(paramTypes[0]) != null
+                let own = if receives { paramTypes.size - 1 } else { paramTypes.size }
                 var names: List<String> = []
                 if params != null {
                     names = params.map({ p -> p.name })
-                } else if paramTypes.size == 1 {
+                } else if own == 1 {
                     names = ["it"]
                 }
-                return closure("<lambda>", names, type, body, null)
+                return closure("<lambda>", if receives { ["this"] + names } else { names }, type, body, null)
             }
             MatchExpr(subject, arms, at, _) -> return matchExpr(e, subject, arms, at)
             AsExpr(value, _, safe, at, asId) -> {
@@ -2446,7 +2449,9 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             }
         }
         let tv = thisVar
-        if tv != null {
+        // A lambda with a receiver has its own `this`
+        let receives = paramNames.isNotEmpty() && paramNames[0] == "this"
+        if tv != null && !receives {
             captureNames.add("this")
             captureVars["this"] = tv
         }
@@ -2482,7 +2487,11 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             let pc = cType(paramTypes[i], body.pos)
             let local = fresh("zl_{p}")
             sb.appendLine("    {pc} {local} = {adapt("args[{i}]", "ZynVal", pc)};")
-            gen.bind(p, NVar(local, paramTypes[i], pc))
+            if receives && i == 0 {
+                gen.thisVar = NVar(local, plainParam(paramTypes[i]), pc)
+            } else {
+                gen.bind(p, NVar(local, paramTypes[i], pc))
+            }
         }
         if decl != null && !decl.expressionBody {
             gen.statements(body.statements, sb, "    ")

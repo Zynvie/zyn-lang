@@ -2,7 +2,7 @@
 
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import syntax.ast.{Stmt, TypeRef, Param, TypeParam, FnNode, Visibility, keyword}
+import syntax.ast.{Stmt, TypeRef, Param, TypeParam, FnNode, Visibility, keyword, functionTypeText}
 import report.{catchingErrors}
 
 // What kind of declaration an importable name is
@@ -60,7 +60,7 @@ fn typeParamText(tp: TypeParam): String {
 
 fn showRef(t: TypeRef): String = match t {
     NamedType(name, args, isNullable, _) -> if name == "|" { args.map({ a -> showRef(a) }).joinToString(" | ") } else { name + (if args.isEmpty() { "" } else { "<" + args.map({ a -> showRef(a) }).joinToString(", ") + ">" }) + if isNullable { "?" } else { "" } }
-    FunctionType(params, returns, _) -> "(" + params.map({ p -> showRef(p) }).joinToString(", ") + ") -> " + showRef(returns)
+    FunctionType(params, returns, _) -> functionTypeText(params, returns, { p -> showRef(p) })
 }
 
 // The name to put in the import: the enum, for one of its variants

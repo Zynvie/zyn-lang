@@ -1,0 +1,45 @@
+class Server(let port: Int) {
+    var name = "server"
+    var started = false
+
+    fn start() {
+        started = true
+    }
+
+    fn describe(): String {
+        // A lambda with a receiver inside a method: `this` is the receiver, not the server
+        let tag = "x".let { it + name }
+        return "{name}:{port} started={started} {tag}"
+    }
+}
+
+data Point(x: Int, y: Int)
+
+fn build(steps: StringBuilder.() -> Unit): String {
+    let sb = StringBuilder()
+    steps(sb)
+    return sb.toString()
+}
+
+fn Point.scaled(by: Int, then: Point.(Int) -> Int): Int = then(this, by)
+
+fn main() {
+    let s = Server(8080).apply {
+        name = "api"
+        start()
+    }
+    println(s.describe())
+    println(build({
+        append("a")
+        append(length)
+    }))
+    println(Point(3, 4).scaled(10, { factor -> (x + y) * factor }))
+    println(Point(1, 2).scaled(5, { this.x * it }))
+    let f: Point.() -> Int = { x * y }
+    println(f(Point(6, 7)))
+    let list = mutableListOf<Int>().apply {
+        add(1)
+        add(size)
+    }
+    println(list)
+}

@@ -7,7 +7,7 @@
 import std.math.{maxOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
 import syntax.lexer.{Lexer}
-import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, recordName, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id, labels, stmtId}
+import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, recordName, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id, labels, stmtId, RECEIVER}
 import report.{syntaxError, catchingErrors, StopError}
 
 // [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
@@ -1918,7 +1918,23 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             consume(GT, "Expected '>' to close the type arguments")
         }
         let nullable = matches(QUESTION)
-        return NamedType(name.text, args, nullable, name.pos)
+        let named = NamedType(name.text, args, nullable, name.pos)
+        // A function type with a receiver: User.() -> Unit
+        if check(DOT) && tokens[current + 1].type == LPAREN {
+            advance()
+            advance()
+            let params = mutableListOf<TypeRef>(NamedType(RECEIVER, [named], false, name.pos))
+            if !check(RPAREN) {
+                params.add(typeRef())
+                while matches(COMMA) {
+                    params.add(typeRef())
+                }
+            }
+            consume(RPAREN, "Expected ')' after the parameter types")
+            consume(ARROW, "Expected '->' and a return type, like: User.() -> Unit")
+            return FunctionType(params, typeRef(), name.pos)
+        }
+        return named
     }
 
     // Like typeRef, for trying whether a type comes next: null (with [current] anywhere) where typeRef would
@@ -2000,7 +2016,31 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
         }
         let nullable = matches(QUESTION)
-        return NamedType(name.text, args, nullable, name.pos)
+        let named = NamedType(name.text, args, nullable, name.pos)
+        if check(DOT) && tokens[current + 1].type == LPAREN {
+            advance()
+            advance()
+            let params = mutableListOf<TypeRef>(NamedType(RECEIVER, [named], false, name.pos))
+            if !check(RPAREN) {
+                if !tryTypeInto(params) {
+                    return null
+                }
+                while matches(COMMA) {
+                    if !tryTypeInto(params) {
+                        return null
+                    }
+                }
+            }
+            if !matches(RPAREN) || !matches(ARROW) {
+                return null
+            }
+            let returns = tryTypeRef()
+            if returns == null {
+                return null
+            }
+            return FunctionType(params, returns, name.pos)
+        }
+        return named
     }
 
     // Adds the type that comes next to [types], if there is one

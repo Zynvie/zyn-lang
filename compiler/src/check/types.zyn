@@ -2,12 +2,13 @@
 //
 //   SimpleType("Int", []), SimpleType("List", [Int])   named types, built-in or declared
 //   FnType([Int], Bool)                                (Int) -> Bool
+//   FnType([SimpleType(RECEIVER, [User])], Unit)       User.() -> Unit: a function with a receiver, `this` in its body
 //   NullableType(String)                               String?
 //   ParamType("T")                                     a generic parameter, inside the function that declares it
 //   VarType(id)                                        an unknown that inference fills in, e.g. the T of a call to listOf()
 //   ErrorType                                          the type of something that already has an error; fits anywhere
 
-import syntax.ast.{isRecordName, recordFields}
+import syntax.ast.{isRecordName, recordFields, RECEIVER}
 
 enum Type {
     SimpleType(name: String, args: List<Type>)
@@ -158,6 +159,15 @@ fn simpleArgs(t: Type): List<Type> = match norm(t) {
     _ -> []
 }
 
+// The receiver's type, if [t] is the first parameter of a function type with one (User in User.() -> Unit)
+fn receiverOf(t: Type): Type? = match norm(t) {
+    SimpleType(name, args) if name == RECEIVER && args.size == 1 -> args[0]
+    _ -> null
+}
+
+// A function type's parameter as a value passed to it: the receiver's own type for its receiver
+fn plainParam(t: Type): Type = norm(receiverOf(t) ?? t)
+
 fn isVar(t: Type): Bool = norm(t) is VarType
 fn isError(t: Type): Bool = norm(t) is ErrorType
 
@@ -187,6 +197,12 @@ fn showTypeName(name: String): String {
     return if at < 0 { shownOwn } else { name.substring(at + 1).replace("/", ".") + "." + shownOwn }
 }
 
+// A receiver's type, in parentheses where `T.()` would read wrong
+fn showReceiver(t: Type): String {
+    let n = norm(t)
+    return if n is FnType || n is NullableType || isUnion(n) { "(" + show(n) + ")" } else { show(n) }
+}
+
 fn show(t: Type): String = match norm(t) {
     SimpleType(name, args) if name == UNION -> args.joinToString(" | ", { a -> show(a) })
     // An anonymous record: (min: Int, max: Int)
@@ -199,7 +215,14 @@ fn show(t: Type): String = match norm(t) {
         let shown = showTypeName(name)
         if args.isEmpty() { shown } else { shown + "<" + args.joinToString(", ", { a -> show(a) }) + ">" }
     }
-    FnType(params, ret) -> "(" + params.joinToString(", ", { p -> show(p) }) + ") -> " + show(ret)
+    FnType(params, ret) -> {
+        let receiver = if params.isEmpty() { null } else { receiverOf(params[0]) }
+        if receiver != null {
+            showReceiver(receiver) + ".(" + params.drop(1).joinToString(", ", { p -> show(p) }) + ") -> " + show(ret)
+        } else {
+            "(" + params.joinToString(", ", { p -> show(p) }) + ") -> " + show(ret)
+        }
+    }
     NullableType(inner) -> {
         let i = norm(inner)
         if i == tNothing {
@@ -285,8 +308,9 @@ fn occurs(id: Int, t: Type): Bool = match norm(t) {
 }
 
 fn sub(actual: Type, expected: Type): Bool {
-    let a = norm(actual)
-    let b = norm(expected)
+    // A function's receiver is passed as its first argument, and takes values of its type
+    let a = plainParam(actual)
+    let b = plainParam(expected)
     if a == b {
         return true
     }

@@ -11,10 +11,10 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{labels, TypeRef, Param, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
+import syntax.ast.{labels, TypeRef, Param, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, functionTypeText, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType}
+import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
 import check.symbols.{SigParam, SigKind, Sig, SlotCond, hiddenSyms, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader, stdHint, isStdFile}
 import check.suggest.{didYouMean}
@@ -1141,6 +1141,9 @@ class Checker(let loader: ModuleLoader) {
         let args = argRefs.map({ a -> resolveType(a, allowBounds) })
         if name == UNION {
             return unionType(args, at)
+        }
+        if name == RECEIVER && args.size == 1 {
+            return SimpleType(RECEIVER, args)
         }
         if isArrayName(name) {
             // Arrays are Java's: a program that uses them runs on the JVM
@@ -3719,7 +3722,7 @@ class Checker(let loader: ModuleLoader) {
             narrowedPath(expr) ?? t
         }
         Call(call) -> callType(call, expected)
-        Lambda(params, body, at, _) -> lambdaType(params, body, at, expected)
+        Lambda(params, body, at, lambdaId) -> lambdaType(params, body, at, expected, lambdaId)
         IsExpr(value, target, _, isId) -> {
             checkExpr(value)
             resolveIsTarget(target, isId)
@@ -6583,7 +6586,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn refText(t: TypeRef): String = match t {
         NamedType(n, args, nullable, _) -> n + (if args.isEmpty() { "" } else { "<" + args.map({ a -> refText(a) }).joinToString(", ") + ">" }) + if nullable { "?" } else { "" }
-        FunctionType(params, returns, _) -> "(" + params.map({ x -> refText(x) }).joinToString(", ") + ") -> " + refText(returns)
+        FunctionType(params, returns, _) -> functionTypeText(params, returns, { x -> refText(x) })
     }
 
     fn textPrecedence(type: TokenType): Int = match type {
@@ -7320,20 +7323,31 @@ class Checker(let loader: ModuleLoader) {
 
     // ---- Lambdas ----
 
-    fn lambdaType(params: List<Param>?, body: Block, at: Pos, expected: Type?): Type {
+    fn lambdaType(params: List<Param>?, body: Block, at: Pos, expected: Type?, lambdaId: Int = -1): Type {
         var expParams: List<Type>? = null
         var expRet: Type? = null
+        // A function with a receiver (User.() -> Unit): `this` in the body is its first argument
+        var receiverParam: Type? = null
         if expected != null {
             match nonNull(expected) {
                 FnType(ps, r) -> {
                     expParams = ps
                     expRet = r
+                    if ps.isNotEmpty() && receiverOf(ps[0]) != null {
+                        receiverParam = ps[0]
+                        expParams = ps.drop(1)
+                    }
                 }
                 _ -> {}
             }
         }
         let exp = expParams
         let lambdaScope = Scope(scope)
+        let receiverAt = receiverParam
+        if receiverAt != null {
+            lambdaScope.thisType = receiverOf(receiverAt)
+            loader.receiverLambdas[lambdaId] = true
+        }
         // Parameter types we had to guess
         let createdNames = mutableListOf<String>()
         let createdTypes = mutableListOf<Type>()
@@ -7415,7 +7429,7 @@ class Checker(let loader: ModuleLoader) {
                 settle(createdTypes[i], ErrorType)
             }
         }
-        return FnType(paramTypes, retExpected ?? bodyType)
+        return FnType(if receiverAt != null { [receiverAt] + paramTypes } else { paramTypes }, retExpected ?? bodyType)
     }
 
     // ---- match ----

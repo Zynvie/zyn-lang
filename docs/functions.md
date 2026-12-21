@@ -151,6 +151,26 @@ println(applyTwice(1, addTen))
 println(applyTwice(3, { x: Int -> x * x }))
 ```
 
+### Function types with a receiver
+
+A function type can also say what `this` is in the lambda: `StringBuilder.() -> Unit` is a function that runs on a StringBuilder. In a lambda passed for it, `this` is that StringBuilder, and its members can be used by their names alone, as in its own methods. That makes small builders read well:
+
+```zyn
+fn text(build: StringBuilder.() -> Unit): String {
+    let sb = StringBuilder()
+    build(sb)
+    return sb.toString()
+}
+
+println(text {
+    append("Hello, ")
+    append("Zyn ")
+    append(length)
+})
+```
+
+Such a function is called with its receiver as the first argument, `build(sb)`. More parameters go in the parentheses, `Point.(Int) -> Int`, and a lambda names them as usual (or uses `it` for one). A function with a receiver can be used where one taking the receiver as its first parameter is wanted, and back.
+
 ### `it` and trailing lambdas
 
 When the function a lambda is passed to says what its parameters are, their types can be left out, and a lambda with one parameter can use `it` instead of naming it. When a lambda is the last argument, it can go after the parentheses, and empty parentheses can be left out:
@@ -311,12 +331,13 @@ Infix calls bind tighter than comparisons and `&&`, and looser than `+` and `*`,
 
 ## Scope functions
 
-Four small functions from the prelude work on any value:
+Five small functions from the prelude work on any value:
 
 | Function | Gives |
 |---|---|
 | `x.let { ... }` | what the lambda gives; `it` is `x` |
 | `x.also { ... }` | `x` itself, after running the lambda with `it` as `x` |
+| `x.apply { ... }` | `x` itself, after running the lambda with `this` as `x` |
 | `x.takeIf { ... }` | `x` when the lambda gives `true`, otherwise `null` |
 | `x.takeUnless { ... }` | `x` when the lambda gives `false`, otherwise `null` |
 
@@ -337,6 +358,21 @@ println(port)
 let list = mutableListOf(1, 2).also({ println("made {it}") })
 list.add(3)
 println(list)
+```
+
+`apply` is for setting a value up where it's made. In its lambda, `this` is the value, so its members need no name in front:
+
+```zyn
+class Server(let port: Int) {
+    var name = "server"
+    var workers = 1
+}
+
+let server = Server(8080).apply {
+    name = "api"
+    workers = 4
+}
+println("{server.name} on {server.port} with {server.workers} workers")
 ```
 
 ## Defer

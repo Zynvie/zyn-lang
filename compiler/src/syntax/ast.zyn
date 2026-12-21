@@ -114,6 +114,22 @@ fn isObjectHolder(d: LetDecl): Bool = d.name.startsWith("__lazy___companion_") |
 // and the checker makes them all the same type
 fn isRecordName(name: String): Bool = name.startsWith("__Record_")
 
+// A function type with a receiver, `User.() -> Unit`, has this as its first parameter type: RECEIVER<User>
+let RECEIVER = "__Receiver"
+
+// A function type as it's written: (Int) -> Bool, or User.(Int) -> Unit with a receiver
+fn functionTypeText(params: List<TypeRef>, returns: TypeRef, text: (TypeRef) -> String): String {
+    if params.isNotEmpty() {
+        match params[0] {
+            NamedType(name, args, _, _) -> if name == RECEIVER && args.size == 1 {
+                return text(args[0]) + ".(" + params.drop(1).map({ p -> text(p) }).joinToString(", ") + ") -> " + text(returns)
+            }
+            _ -> {}
+        }
+    }
+    return "(" + params.map({ p -> text(p) }).joinToString(", ") + ") -> " + text(returns)
+}
+
 fn recordName(fields: List<String>): String = "__Record_" + fields.map({ f -> "{f.length}{f}" }).joinToString("_")
 
 // The field names of a record type's hidden name, in order

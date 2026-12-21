@@ -4,7 +4,7 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, isRecordName, Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName}
+import syntax.ast.{labels, isRecordName, Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, functionTypeText}
 import report.{stop, catchingErrors, StopError}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
@@ -108,6 +108,9 @@ fn anyList(items: List<Any?>): MutableList<Any?> {
 
 // With a [parent], it's the interpreter of a task the parent's program started: it shares the program (modules,
 // globals, types), with calls and scopes of its own (see interp/tasks.zyn)
+// The name of a lambda passed for a function with a receiver (User.() -> Unit)
+let RECEIVER_LAMBDA = "<lambda with this>"
+
 class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // Modules that were already run, by file. Each runs once, however often it's imported
     let moduleEnvs: MutableMap<String, Env> = parent?.moduleEnvs ?? mutableMapOf<String, Env>()
@@ -1407,8 +1410,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // ---- Functions ----
 
-    fn callFunction(name: String, params: List<Param>, usesIt: Bool, returnType: TypeRef?, body: Block, expressionBody: Bool, closure: Env, args: List<Any?>, pos: Pos): Any? {
-        let scope = newEnv(closure)
+    fn callFunction(name: String, params: List<Param>, usesIt: Bool, returnType: TypeRef?, body: Block, expressionBody: Bool, closure: Env, given: List<Any?>, pos: Pos): Any? {
+        // A lambda with a receiver: `this` is its first argument, and the others are its parameters
+        let receives = name == RECEIVER_LAMBDA && given.isNotEmpty()
+        let scope = newEnv(if receives { thisScope(given[0], closure, null) } else { closure })
+        let args = if receives { given.drop(1) } else { given }
         if usesIt {
             if args.isNotEmpty() {
                 define(scope, "it", args[0], false, pos, null)
@@ -1466,7 +1472,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             result = returnValue
             returnValue = null
             flow = 0
-        } else if expressionBody || name == "<lambda>" {
+        } else if expressionBody || name == "<lambda>" || name == RECEIVER_LAMBDA {
             result = value
         } else if returnType != null && !isUnit(returnType) {
             err("'{name}' reached its end without returning a {showRef(returnType)}", body.pos)
@@ -1518,7 +1524,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         if callee is Fn {
             return match callee.kind {
-                UserFn(_, params, usesIt, _, _, _, _) -> if usesIt { null } else { params.map({ p -> p.name }) }
+                UserFn(name, params, usesIt, _, _, _, _) -> if usesIt { null } else if name == RECEIVER_LAMBDA { ["this"] + params.map({ p -> p.name }) } else { params.map({ p -> p.name }) }
                 Constructor(shape, _) -> shape.fieldNames
                 CopyOf(record) -> record.shape.fieldNames
                 _ -> null
@@ -1546,7 +1552,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             return match callee.kind {
                 Builtin(_, min, max) -> Arity(min, max)
                 Method(_, _, min, max) -> Arity(min, max)
-                UserFn(_, params, usesIt, _, _, _, _) -> if usesIt { Arity(0, 1) } else if hasVararg(callee) { Arity(params.size - 1, -1) } else { Arity(params.size, params.size) }
+                UserFn(name, params, usesIt, _, _, _, _) -> {
+                    let r = if name == RECEIVER_LAMBDA { 1 } else { 0 }
+                    if usesIt { Arity(r, r + 1) } else if hasVararg(callee) { Arity(params.size - 1, -1) } else { Arity(params.size + r, params.size + r) }
+                }
                 Constructor(shape, _) -> Arity(shape.fields.size, shape.fields.size)
                 Extensions(_) -> Arity(1, -1)
                 CopyOf(record) -> Arity(record.values.size, record.values.size)
@@ -1920,14 +1929,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 map
             }
-            Lambda(params, body, _, _) -> {
+            Lambda(params, body, _, lambdaId) -> {
                 for p in params ?? [] {
                     let t = p.type
                     if t != null {
                         validateType(t)
                     }
                 }
-                Fn(UserFn("<lambda>", params ?? [], params == null, null, body, true, here))
+                // Passed for a User.() -> Unit: its first argument is `this`
+                let name = if loader.receiverLambdas.containsKey(lambdaId) { RECEIVER_LAMBDA } else { "<lambda>" }
+                Fn(UserFn(name, params ?? [], params == null, null, body, true, here))
             }
             MatchExpr(subject, arms, pos, _) -> matchExpr(subject, arms, pos)
             IsExpr(valueExpr, target, pos, _) -> {
@@ -2711,7 +2722,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             return match value.kind {
                 Builtin(name, _, _) -> "<fn {name}>"
                 Method(name, _, _, _) -> "<fn {name}>"
-                UserFn(name, _, _, _, _, _, _) -> if name == "<lambda>" { "<lambda>" } else { "<fn {name}>" }
+                UserFn(name, _, _, _, _, _, _) -> if name == "<lambda>" || name == RECEIVER_LAMBDA { "<lambda>" } else { "<fn {name}>" }
                 Constructor(shape, _) -> "<constructor {shape.name}>"
                 Extensions(g) -> "<fn {g.name}>"
                 CopyOf(_) -> "<fn copy>"
@@ -4232,7 +4243,7 @@ fn typeRefText(t: TypeRef): String = match t {
         let argText = if args.isEmpty() { "" } else { "<" + args.map({ a -> typeRefText(a) }).joinToString(", ") + ">" }
         if name == "|" { args.map({ a -> typeRefText(a) }).joinToString(" | ") } else { name + argText + if nullable { "?" } else { "" } }
     }
-    FunctionType(ps, returns, _) -> "(" + ps.map({ a -> typeRefText(a) }).joinToString(", ") + ") -> " + typeRefText(returns)
+    FunctionType(ps, returns, _) -> functionTypeText(ps, returns, { a -> typeRefText(a) })
 }
 
 // The UTF-8 bytes of [text]

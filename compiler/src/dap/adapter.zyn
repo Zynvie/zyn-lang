@@ -28,7 +28,7 @@ import json.{Json, parseJson, write, get, text, int, bool, items}
 import lsp.protocol.{jstr, jint, jarray, jobj}
 import paths.{absolutePath, normalize, nameOf}
 import report.{catchingErrors}
-import interp.interpreter.{Interpreter, DebugHooks, Frame, setDebugHooks}
+import interp.interpreter.{Interpreter, DebugHooks, Frame, setDebugHooks, RECEIVER_LAMBDA}
 import interp.values.{Env, Record, Shape, ZSet, ZObject, ZRange, Fn, FnKind, ZClass, EnumType, ZModule, ExtGroup, Ambiguous, typeName}
 import interp.run.{interpret}
 import check.java.{debuggerFolder, jdkCommand}
@@ -1075,7 +1075,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             let f = i.frames[i.frames.size - 1 - k]
             let fields = mutableMapOf<String, Json>()
             fields["id"] = jint(i.taskId * FRAME_IDS + k + 1)
-            fields["name"] = jstr(if f.name == "<lambda>" { "lambda" } else { f.name })
+            fields["name"] = jstr(if f.name == "<lambda>" || f.name == RECEIVER_LAMBDA { "lambda" } else { f.name })
             fields["source"] = sourceOf(f.pos.file)
             fields["line"] = jint(f.pos.line)
             fields["column"] = jint(f.pos.col)
@@ -1197,7 +1197,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         }
         if value is Fn {
             return match value.kind {
-                UserFn(name, _, _, _, _, _, _) -> name == "<lambda>"
+                UserFn(name, _, _, _, _, _, _) -> name == "<lambda>" || name == RECEIVER_LAMBDA
                 _ -> false
             }
         }
@@ -1435,7 +1435,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                     globals = seen.globals.map({ v -> Variable(v.name, freeze(v.value, 0)) })
                 }
             }
-            frames.add(FrameShot(if f.name == "<lambda>" { "lambda" } else { f.name }, f.pos, locals))
+            frames.add(FrameShot(if f.name == "<lambda>" || f.name == RECEIVER_LAMBDA { "lambda" } else { f.name }, f.pos, locals))
         }
         history.add(Step(i.taskId, frames, globals))
         if history.size >= 2 * HISTORY_STEPS {
