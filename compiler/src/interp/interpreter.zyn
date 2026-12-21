@@ -1073,6 +1073,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             let superclass = supers.find({ s -> !s.decl.isInterface })
             let klass = ZClass(r.name, r, superclass, supers.filter({ s -> s.decl.isInterface }), here)
             define(here, r.name, klass, false, r.pos, null)
+            // A fake's class, made from other files without an import
+            if isHiddenName(r.name) {
+                hiddenFns[r.name] = here.values[r.name]
+            }
         }
     }
 

@@ -1,0 +1,75 @@
+interface Clock {
+    fn now(): Int
+    fn sleep(ms: Int): Unit
+    fn zone(): String?
+    fn label(): String = "clock at {now()}"
+}
+
+interface Store<T> {
+    fn get(key: String): T?
+    fn put(key: String, value: T): Unit
+}
+
+// Its methods and the ones of Store<String>
+interface Users : Store<String> {
+    fn count(): Int
+}
+
+interface Pipe {
+    fn map<T>(items: List<T>, f: (T) -> T): List<T>
+    fn join(a: String, b: String, c: Int, d: Bool, e: Char, f: Float): String
+}
+
+fn waitAndRead(clock: Clock): Int {
+    clock.sleep(5)
+    return clock.now()
+}
+
+test "methods run the functions given for them" {
+    var time = 100
+    let clock = fake<Clock>(now = { -> time }, sleep = { ms -> time += ms })
+    assertEq(waitAndRead(clock), 105)
+    // A method with a body keeps it
+    assertEq(clock.label(), "clock at 105")
+}
+
+test "methods without a function do nothing or give null" {
+    let clock = fake<Clock>(now = { -> 1 })
+    clock.sleep(10)
+    assertEq(clock.zone(), null)
+}
+
+test "every call is kept" {
+    let clock = fake<Clock>(now = { -> 7 })
+    waitAndRead(clock)
+    clock.now()
+    assertEq("{callsOf(clock)}", "[sleep(5), now(), now()]")
+    assertEq(callsOf(clock, "now").size, 2)
+    assertEq(callsOf(clock, "sleep")[0].args, [5])
+}
+
+test "generic interfaces and the interfaces they extend" {
+    let saved = mutableMapOf<String, String>()
+    let users = fake<Users>(get = { k -> saved[k] }, put = { k, v -> saved[k] = v }, count = { -> saved.size })
+    users.put("ada", "Ada Lovelace")
+    assertEq(users.get("ada"), "Ada Lovelace")
+    assertEq(users.count(), 1)
+    assertEq("{callsOf(users)}", "[put(\"ada\", \"Ada Lovelace\"), get(\"ada\"), count()]")
+    let numbers = fake<Store<Int>>(get = { _ -> 42 })
+    assertEq(numbers.get("x"), 42)
+}
+
+test "generic methods and many values" {
+    let pipe = fake<Pipe>(map = { items, f -> items.map({ x -> f(x) }) }, join = { a, b, c, d, e, f -> "{a}{b}{c}{d}{e}{f}" })
+    assertEq(pipe.map([1, 2], { x -> x * 10 }), [10, 20])
+    assertEq(pipe.join("a", "b", 1, true, 'c', 1.5), "ab1truec1.5")
+}
+
+test "a method that must give a value stops the test without one" {
+    let clock = fake<Clock>()
+    clock.now()
+}
+
+test "callsOf needs a fake" {
+    callsOf("not a fake")
+}

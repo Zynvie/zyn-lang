@@ -197,6 +197,51 @@ Each run makes new values, so a run can find what an earlier one missed. The see
 
 Classes and functions can't be made: a property test that names one is a compile error.
 
+## Fakes
+
+Code that talks to the outside world (a clock, a mail server, a database) is easier to test through an interface, with a stand-in for it in tests. `fake<Clock>(...)` makes one without writing a class: each method you name runs the function you give for it, and every call is kept:
+
+```zyn test
+interface Clock {
+    fn now(): Int
+    fn sleep(ms: Int): Unit
+}
+
+fn waitAndRead(clock: Clock): Int {
+    clock.sleep(5)
+    return clock.now()
+}
+
+test "sleeping moves the clock on" {
+    var time = 100
+    let clock = fake<Clock>(now = { -> time }, sleep = { ms -> time += ms })
+    assertEq(waitAndRead(clock), 105)
+    assertEq("{callsOf(clock)}", "[sleep(5), now()]")
+}
+```
+
+Each function takes the method's values and gives what it returns; the compiler checks it against the method, so `now = { -> "noon" }` is an error. A method you don't name does nothing if it returns `Unit`, gives `null` if it can, and otherwise stops the test with a message that says which method was called. Methods with a body keep theirs, and the methods of the interfaces it extends are there too.
+
+`callsOf(fake)` lists the calls made so far, oldest first, and `callsOf(fake, "send")` only the calls to `send`. Each is a `FakeCall`, with the method's `name` and its `args`, shown like `send("ada", 3)`:
+
+```zyn test
+data Mail(to: String, text: String)
+
+interface Mailer {
+    fn send(mail: Mail): Bool
+}
+
+fn welcome(mailer: Mailer, names: List<String>): Int = names.count({ n -> mailer.send(Mail(n, "Welcome!")) })
+
+test "welcomes everyone it can" {
+    let mailer = fake<Mailer>(send = { mail -> mail.to != "bob" })
+    assertEq(welcome(mailer, ["ada", "bob"]), 1)
+    assertEq(callsOf(mailer, "send").map({ c -> c.args[0] }), [Mail("ada", "Welcome!"), Mail("bob", "Welcome!")])
+}
+```
+
+Any interface declared at the top level of a file can be faked, generic ones too (`fake<Store<User>>(...)`). In an editor, completion inside `fake<Clock>(` lists the methods to give.
+
 ## Examples in doc comments
 
 A ```` ```zyn ```` example in a `///` comment is a test too: `zyn test` runs each one, so the examples in your docs can't go out of date.

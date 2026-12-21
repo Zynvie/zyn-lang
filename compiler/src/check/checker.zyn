@@ -11,7 +11,7 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{labels, TypeRef, Param, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, functionTypeText, RECEIVER}
+import syntax.ast.{labels, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, functionTypeText, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
@@ -24,7 +24,7 @@ import paths.{absolutePath, parentOf}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
 import check.java.{isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop, sources}
-import check.schema.{schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed}
+import check.schema.{schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sExprBlock, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed}
 import check.inspections.{Inspector, Fix, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
 
 // A narrowed type for a name, from a check like `x != null`
@@ -6324,7 +6324,13 @@ class Checker(let loader: ModuleLoader) {
         let savedFile = currentFile
         let savedFns = fnStack.toList()
         fnStack.clear()
-        while schemaQueue.isNotEmpty() {
+        while schemaQueue.isNotEmpty() || fakeQueue.isNotEmpty() {
+            if schemaQueue.isEmpty() {
+                let made = fakeQueue.removeAt(0)
+                currentFile = made.file
+                checkClass(made)
+                continue
+            }
             let sym = schemaQueue.removeAt(0)
             currentFile = topFile[sym.decl.id] ?? ""
             checkFunctionBody(sym)
@@ -6677,6 +6683,7 @@ class Checker(let loader: ModuleLoader) {
             Variable(n, at, _) if n == "__forAll" && call.args.size == 3 && isPreludeFn("__forAll") -> {
                 return propertyCall(call, at)
             }
+            Variable(n, at, _) if n == "fake" && isPreludeFn("fake") -> return fakeCall(call, at)
             _ -> {}
         }
         // assert(condition): checked as written, then made to show its parts' values if it fails
@@ -6962,6 +6969,253 @@ class Checker(let loader: ModuleLoader) {
             operatorPositions.remove(p)
         }
         return t
+    }
+
+    // ---- Fakes ----
+    // fake<Clock>(now = { ... }) is made into __Fake_Clock(__FakeState("Clock", ["now": __fake0({ ... })])). The class
+    // __Fake_Clock is written in Clock's file, where the names in Clock's methods mean what they mean there, the first
+    // time a fake of Clock is made: each method records the call and runs the function given for it
+
+    // The class written for each interface, by the interface's key, and those not checked yet
+    let fakeClasses = mutableMapOf<String, ClassInfo>()
+    let fakeQueue = mutableListOf<ClassInfo>()
+
+    fn fakeCall(call: CallNode, at: Pos): Type {
+        define(at, declPos(match resolve("fake") {
+            SymRef(sym) -> sym
+            _ -> null
+        }), "fake")
+        let given = call.named
+        let checkAll = { ->
+            for a in call.args {
+                checkExpr(a)
+            }
+            for a in given {
+                checkExpr(a.value)
+            }
+        }
+        if call.typeArgs.size != 1 {
+            checkAll()
+            error("fake needs the interface it makes an object of: fake<Clock>(now = \{ ... \})", at)
+            return ErrorType
+        }
+        let ref = call.typeArgs[0]
+        let t = norm(resolveType(ref))
+        if t is ErrorType {
+            checkAll()
+            return ErrorType
+        }
+        let info = classInfoOf(t)
+        if info == null || !info.isInterface() {
+            checkAll()
+            error("fake makes objects of interfaces, and {show(t)} isn't one", ref.pos())
+            return ErrorType
+        }
+        let methods = mutableListOf<FoundMethod>()
+        for m in abstractMethods(t) {
+            if !methods.any({ x -> x.method.decl().name == m.method.decl().name }) {
+                methods.add(m)
+            }
+        }
+        // For editors: the methods it can be given, as if they were parameters
+        callSigs[call.id] = Sig("fake", [], null, methods.map({ m ->
+            let sig = methodSig(m.method, m.map)
+            SigParam(m.method.decl().name, FnType(sig.params.map({ p -> p.type }), sig.ret), true, false)
+        }), t, KindFunction)
+        if call.args.isNotEmpty() {
+            checkAll()
+            error("A fake's methods are given by name: fake<{info.name}>(method = \{ ... \})", call.args[0].pos())
+            return t
+        }
+        let entries = mutableListOf<MapEntry>()
+        let checked = mutableListOf<Int>()
+        let seen = mutableMapOf<String, Bool>()
+        for i in 0..<given.size {
+            let a = given[i]
+            let nameAt = if i < call.namedPos.size { call.namedPos[i] } else { a.value.pos() }
+            let found = methods.find({ m -> m.method.decl().name == a.name })
+            if found == null {
+                checkExpr(a.value)
+                if findMethod(t, a.name) != null {
+                    error("{info.name}.{a.name} has a body already: a fake only fills in the methods without one", nameAt)
+                } else {
+                    error("{info.name} has no method '{a.name}'", nameAt)
+                }
+                continue
+            }
+            if seen.containsKey(a.name) {
+                checkExpr(a.value)
+                error("'{a.name}' is given twice", nameAt)
+                continue
+            }
+            seen[a.name] = true
+            define(nameAt, found.method.decl().pos, a.name)
+            let sig = methodSig(found.method, found.map)
+            if sig.params.any({ p -> p.vararg }) || sig.params.size > 6 {
+                checkExpr(a.value)
+                let why = if sig.params.size > 6 { "it takes more than 6 values" } else { "it takes a vararg" }
+                error("A fake can't fill in '{a.name}': {why}", nameAt)
+                continue
+            }
+            // A generic method's own type parameters can be anything
+            let anything = mutableMapOf<String, Type>()
+            for tp in sig.typeParams {
+                anything[tp.name] = nullable(tAny)
+            }
+            let wanted = FnType(sig.params.map({ p -> substitute(p.type, anything) }), substitute(sig.ret, anything))
+            let errorsBefore = errors.size
+            let got = checkExpr(a.value, wanted)
+            if errors.size > errorsBefore {
+                continue
+            }
+            if !assignable(got, wanted) {
+                error("'{a.name}' must be a function {show(wanted)}, but got {showValue(got)}", a.value.pos())
+                continue
+            }
+            preChecked[a.value.id()] = true
+            checked.add(a.value.id())
+            entries.add(MapEntry(StringLit(a.name, at, nextId()), Call(CallNode(Variable("__fake{sig.params.size}", at, nextId()), [a.value], at, [], [], [], nextId()))))
+        }
+        let made = fakeClass(info, at)
+        if made == null {
+            for id in checked {
+                preChecked.remove(id)
+            }
+            return t
+        }
+        let typeArgs = match ref {
+            NamedType(_, args, _, _) -> args
+            _ -> []
+        }
+        let state = Call(CallNode(Variable("__FakeState", at, nextId()), [StringLit(info.name, at, nextId()), MapLit(entries, at, nextId())], at, [], [], [], nextId()))
+        let replacement = Call(CallNode(Variable(made.name, at, nextId()), [state], at, [], typeArgs, [], nextId()))
+        loader.replacements[call.id] = replacement
+        operatorPositions[at] = true
+        checkExpr(replacement)
+        operatorPositions.remove(at)
+        for id in checked {
+            preChecked.remove(id)
+        }
+        return t
+    }
+
+    // The class that makes fakes of [info], written the first time one is made
+    fn fakeClass(info: ClassInfo, at: Pos): ClassInfo? {
+        let known = fakeClasses[info.key]
+        if known != null {
+            return known
+        }
+        let d = info.decl
+        if !info.declScope.fileLevel || d.pos.file == PRELUDE_FILE {
+            error("fake can't make {info.name}: only interfaces declared at the top level of a file can be faked", at)
+            return null
+        }
+        // On the interface's line, but at no column, so nothing written there is taken for it
+        let p = Pos(d.pos.line, 0, d.pos.file)
+        let name = "__Fake_" + info.key.replace("@", "_").replace(".", "_")
+        let members = mutableListOf<Stmt>()
+        fakeMethods(info, mutableMapOf<String, TypeRef>(), members, mutableMapOf<String, Bool>(), p)
+        let stateRef = NamedType("__FakeState", [], false, p)
+        members.add(FnDecl(FnNode("__fakeState", [], stateRef, sExprBlock(sVar("__fake", p), p), true, p, [], null, false, true, false, [], nextId())))
+        let selfRef = NamedType(info.name, d.typeParams.map({ tp -> NamedType(tp.name, [], false, p) }), false, p)
+        let supers = [SuperRef(selfRef, null, [], p), SuperRef(NamedType("__Fake", [], false, p), null, [], p)]
+        let cls = ClassNode(name, d.typeParams, [ClassParam(Param("__fake", stateRef, p, null, false), true, false, Private)], supers, members, false, false, p, [], nextId())
+        let savedScope = scope
+        let savedFile = currentFile
+        scope = info.declScope
+        currentFile = info.file
+        hoist([ClassDecl(cls)])
+        scope = savedScope
+        currentFile = savedFile
+        let made = match declInfos[cls.id] {
+            IsClass(c) -> c
+            _ -> null
+        } ?? return null
+        fakeClasses[info.key] = made
+        fakeQueue.add(made)
+        let ctor = info.declScope.symbols[name]
+        if ctor != null {
+            hiddenSyms[name] = ctor
+        }
+        let list = loader.generated[info.file]
+        if list == null {
+            loader.generated[info.file] = mutableListOf<Stmt>(ClassDecl(cls))
+        } else {
+            list.add(ClassDecl(cls))
+        }
+        return made
+    }
+
+    // An override for each method of [info] (and the interfaces it extends) that has no body. [refs] gives the types
+    // its type parameters stand for, written as the interface that extends it wrote them
+    fn fakeMethods(info: ClassInfo, refs: Map<String, TypeRef>, members: MutableList<Stmt>, done: MutableMap<String, Bool>, p: Pos) {
+        for m in info.methods.values {
+            let f = m.decl()
+            if done.containsKey(f.name) {
+                continue
+            }
+            done[f.name] = true
+            if !f.isAbstract {
+                continue
+            }
+            let own = refs.toMutableMap()
+            for tp in f.typeParams {
+                own.remove(tp.name)
+            }
+            let params = f.params.map({ q -> Param(q.name, fakeRef(q.type ?? NamedType("Any", [], true, p), own, p), p, null, q.vararg) })
+            let ret = f.returnType?.let({ r -> fakeRef(r, own, p) })
+            // What it gives without a function: nothing (Unit), null, or it stops the test
+            let kind = match ret {
+                null -> 0
+                NamedType(n, args, isNullable, _) -> if isNullable { 1 } else if n == "Unit" && args.isEmpty() { 0 } else { 2 }
+                _ -> 2
+            }
+            let values = sList(params.map({ q -> sVar(q.name, p) }), p)
+            let record = sCallOf(sGet(sVar("__fake", p), "call", p), [sStr(f.name, p), values, sInt(kind, p)], p)
+            let body = if kind == 0 {
+                sExprBlock(record, p)
+            } else {
+                sExprBlock(Call(CallNode(Variable("__unchecked", p, nextId()), [record], p, [], [ret ?? NamedType("Any", [], true, p)], [], nextId())), p)
+            }
+            members.add(FnDecl(FnNode(f.name, params, ret, body, kind != 0, p, f.typeParams, null, false, true, false, [], nextId())))
+        }
+        for s in info.decl.supers {
+            match s.type {
+                NamedType(n, args, _, _) -> fakeSuper(info, n.split(".").last(), args.map({ a -> fakeRef(a, refs, p) }), members, done, p)
+                _ -> {}
+            }
+        }
+    }
+
+    // The methods of the interface [info] extends as [simple]<[written]>
+    fn fakeSuper(info: ClassInfo, simple: String, written: List<TypeRef>, members: MutableList<Stmt>, done: MutableMap<String, Bool>, p: Pos) {
+        let superType = info.interfaces.find({ x -> simpleName(x) == simple }) ?? return
+        let superInfo = classInfoOf(superType) ?? return
+        let map = mutableMapOf<String, TypeRef>()
+        for i in 0..<minOf(superInfo.typeParams.size, written.size) {
+            map[superInfo.typeParams[i]] = written[i]
+        }
+        fakeMethods(superInfo, map, members, done, p)
+    }
+
+    // [ref] with the type parameters in [refs] replaced, at [p]
+    fn fakeRef(ref: TypeRef, refs: Map<String, TypeRef>, p: Pos): TypeRef = match ref {
+        NamedType(n, args, isNullable, _) -> {
+            let to = if args.isEmpty() { refs[n] } else { null }
+            if to != null {
+                if isNullable {
+                    match to {
+                        NamedType(n2, args2, _, _) -> NamedType(n2, args2, true, p)
+                        _ -> to
+                    }
+                } else {
+                    to
+                }
+            } else {
+                NamedType(n, args.map({ a -> fakeRef(a, refs, p) }), isNullable, p)
+            }
+        }
+        FunctionType(params, returns, _) -> FunctionType(params.map({ a -> fakeRef(a, refs, p) }), fakeRef(returns, refs, p), p)
     }
 
     // ---- Power asserts ----

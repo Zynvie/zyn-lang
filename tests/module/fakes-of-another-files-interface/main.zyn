@@ -1,0 +1,14 @@
+import mail.sender.{Sender, notify}
+
+test "sends to each" {
+    let sender = fake<Sender>(send = { m -> m.to != "bob" }, pick = { items -> items[0] })
+    assertEq(notify(sender, ["ada", "bob", "cy"]), 2)
+    assertEq("{callsOf(sender).map({ c -> c.args[0] })}", "[Mail(to=ada, body=hi), Mail(to=bob, body=hi), Mail(to=cy, body=hi)]")
+    let n: Int = sender.pick([3, 4])
+    assertEq(n, 3)
+}
+
+test "a method without a function stops the test" {
+    let sender = fake<Sender>()
+    notify(sender, ["ada"])
+}
