@@ -140,6 +140,7 @@ println(readFile("circle.txt").unwrap())
 | `std.collections` | `Deque`, `PriorityQueue`, `SortedMap`, `SortedSet`, `priorityQueueOf`, `sortedMapOf`, `sortedSetOf` ([guide](collections.md#more-collections)) |
 | `std.bignum` | `BigInt`, `Decimal`, `Rounding`, `bigIntOf`, `decimalOf`, `toBigInt`, `toDecimal` ([guide](types.md#big-and-exact-numbers)) |
 | `std.csv` | `parseCsv`, `toCsv`, `parseCsvTable`, `decodeCsv`, `CsvTable` ([guide](data-formats.md#csv)) |
+| `std.config` | `loadConfig` ([guide](serialization.md#loading-settings)) |
 | `std.config.toml` | `parseToml`, `decodeToml`, `toToml`, `toTomlValue`, `Toml` ([guide](data-formats.md#toml)) |
 | `std.config.yaml` | `parseYaml`, `parseYamlDocuments`, `decodeYaml`, `toYaml`, `toYamlValue`, `Yaml` ([guide](data-formats.md#yaml)) |
 | `std.schema` | `toPlain`, `fromPlain` ([guide](serialization.md#your-own-formats)) |

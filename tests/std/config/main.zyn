@@ -1,0 +1,27 @@
+import std.config.{loadConfig}
+
+enum Level { Low, High }
+
+data Server(host: String = "localhost", port: Int = 8080, tags: List<String> = [])
+
+data Config(name: String, debug: Bool = false, fontSize: Int = 12, level: Level = Level.Low, server: Server = Server())
+
+data Home(home: String)
+
+fn main() {
+    println(loadConfig<Config>("app.toml"))
+    println(loadConfig<Config>("app.yaml"))
+    println(loadConfig<Config>("app.toml", flags = ["--debug", "--server.port=9000", "--font-size", "14", "--server.tags=a,b", "--level", "High"]))
+    println(loadConfig<Config>(flags = ["--name=cli", "notAFlag", "--server.host", "h"]))
+    println(loadConfig<Config>("app.json"))
+    println(loadConfig<Config>("app.toml", flags = ["--server.port=abc"]))
+    println(loadConfig<Config>("app.toml", flags = ["--nope"]))
+    println(loadConfig<Config>("app.toml", flags = ["--font-size"]))
+    println(loadConfig<Config>(envPrefix = "ZYN_TEST_UNSET"))
+    println(loadConfig<Config>())
+    println(loadConfig<Config>("missing.toml"))
+    println(loadConfig<Config>("broken.toml"))
+    println(loadConfig<Config>("main.zyn"))
+    // An empty prefix reads the fields' own names: $HOME here
+    println(loadConfig<Home>(envPrefix = "").map({ h -> h.home.isNotEmpty() }))
+}

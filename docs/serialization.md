@@ -201,6 +201,39 @@ println(fromPlain<Point>(mapOf("x" to "3", "y" to "4"), lenient = true))
 Ok(Point(x=3, y=4))
 ```
 
+## Loading settings
+
+`loadConfig<Config>` from `std.config` reads a program's settings into a data type from up to three places, each over the one before: a config file (TOML, YAML or JSON, by its extension), environment variables, and flags. A setting none of them has gets its field's default:
+
+```zyn
+import std.config.{loadConfig}
+import std.fs.{writeFile}
+
+data Database(url: String = "localhost:5432", poolSize: Int = 10)
+
+data Config(name: String, debug: Bool = false, database: Database = Database())
+
+writeFile("app.toml", "name = \"shop\"\n\n[database]\npoolSize = 20\n").unwrap()
+
+println(loadConfig<Config>("app.toml"))
+println(loadConfig<Config>("app.toml", envPrefix = "SHOP", flags = ["--debug", "--database.pool-size=50"]))
+println(loadConfig<Config>("app.toml", flags = ["--database.pool-size", "lots"]))
+println(loadConfig<Config>())
+```
+
+```
+Ok(Config(name=shop, debug=false, database=Database(url=localhost:5432, poolSize=20)))
+Ok(Config(name=shop, debug=true, database=Database(url=localhost:5432, poolSize=50)))
+Err(database.poolSize (from --database.pool-size): expected an Int, found "lots")
+Err(name: missing: set it with --name)
+```
+
+- **The file** is named by the first argument, and must exist when it's given. Leave it out to read only the environment and flags.
+- **Environment variables** are read when `envPrefix` is given: `SHOP_DATABASE_POOL_SIZE` sets `database.poolSize` for the prefix `"SHOP"`.
+- **Flags** come from `flags`, usually `args()`: `--database.pool-size=50`, `--database.pool-size 50`, or `--debug` alone for `true`. An unknown flag is an error that lists the ones there are.
+
+Text from the environment and flags is read as the number, `Bool`, enum or list (split at commas) the field needs, and an error says where the bad value came from.
+
 ## What can't be serialized
 
 Classes and interfaces can't: their state is private to them, and they're built by their own code. Neither can functions, nor the prelude's own types, like `Result`. Using one is a compile error that says which field is the problem:
