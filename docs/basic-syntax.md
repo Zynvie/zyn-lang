@@ -62,6 +62,14 @@ count += 1
 println("{name} {count} {ratio}")
 ```
 
+Names start with a letter or `_`, then go on with letters, digits and `_`. The letters can be of any script, on every target:
+
+```zyn
+let größe = 1.8
+let 面積 = größe * größe
+println(面積)
+```
+
 ## Comments
 
 ```zyn

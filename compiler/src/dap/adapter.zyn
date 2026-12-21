@@ -9,7 +9,7 @@
 // debugger for the JVM (compiler/java/ZynDebug.java), which runs it with Java's debugging agent. So does attaching to
 // a JVM that's already running (a server with a Zyn plugin).
 
-import std.fs.{makeDirectory, writeFile}
+import std.fs.{makeDirectory, readFile, writeFile}
 import std.io.{inputReady, readInput, readLine}
 import std.math.{minOf}
 import std.process.{runAttached}
@@ -58,7 +58,7 @@ class Breakpoint(let id: Int, let line: Int, let condition: String?, let hitCond
 // Something with variables in it, for the editor to open: a scope's (with its scopes, innermost first, where a
 // variable is changed), or a value's (a list's items, ...)
 enum Handle {
-    ScopeHandle(items: List<Variable>, envs: List<Env>)
+    ScopeHandle(items: List<Variable>, envs: List<Env>, frame: Int?)
     ValueHandle(value: Any?)
 }
 
@@ -86,6 +86,12 @@ let PRELUDE_REFERENCE = 1
 
 // How many statements run between looks at the editor's messages
 let POLL_EVERY = 100
+
+// What stops the program's code for a restart (see checkRestart)
+let RESTART = "__zyn_debugger_restart__"
+
+// Zyn's debugger for the JVM ends with this when the editor asks for a restart
+let RESTART_EXIT = 75
 
 // A frame's id for the editor: its thread's id times this, plus its place in the call stack (1 is the innermost)
 let FRAME_IDS = 100000
@@ -142,6 +148,11 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     // variablesReference n is handles[n - 1]. Forgotten when the program goes on
     let handles = mutableListOf<Handle>()
     var lastError: ErrorStop? = null
+    // A restart was asked for: the program's code stops at its next statement, and it runs again from the start
+    var restartRequested = false
+    // What the last launch asked for, to launch it again on a restart
+    var lastLaunch: Launch? = null
+    var lastArgs: Json? = null
 
     // ---- Messages ----
 
@@ -239,8 +250,11 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                 return
             }
             let command = m.get("command")?.text() ?? ""
-            if ["pause", "setBreakpoints", "setExceptionBreakpoints", "threads", "disconnect", "terminate"].contains(command) {
+            // A restart waits behind the requests that wait for a stop
+            let atOnce = ["pause", "setBreakpoints", "setExceptionBreakpoints", "threads", "disconnect", "terminate"].contains(command) || (command == "restart" && pending.isEmpty())
+            if atOnce {
                 handle(m)
+                checkRestart()
                 if command == "pause" {
                     // What comes after a pause is for the paused program, so it waits until then
                     return
@@ -263,6 +277,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             "setBreakpoints" -> setBreakpoints(m, args)
             "setFunctionBreakpoints" -> setFunctionBreakpoints(m, args)
             "setVariable" -> setVariable(m, args)
+            "restart" -> restart(m, args)
             "setExceptionBreakpoints" -> {
                 let filters = args.get("filters")?.items()?.map({ f -> f.text() ?? "" }) ?? []
                 breakOnUncaught = filters.contains("uncaught")
@@ -348,6 +363,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             "supportsTerminateRequest": JsonBool(true),
             "supportsFunctionBreakpoints": JsonBool(true),
             "supportsSetVariable": JsonBool(true),
+            "supportsRestartRequest": JsonBool(true),
             "exceptionBreakpointFilters": jarray([
                 jobj([
                     "filter": jstr("uncaught"),
@@ -367,9 +383,15 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     fn launch(m: Json, args: Json) {
+        let launch = launchOf(args)
+        lastLaunch = launch
+        prepared(m, args, launch)
+    }
+
+    fn launchOf(args: Json): Launch {
         stopOnEntry = args.get("stopOnEntry")?.bool() == true
         noDebug = args.get("noDebug")?.bool() == true
-        let launch = Launch(
+        return Launch(
             args.get("program")?.text(),
             (args.get("args")?.items() ?? []).map({ a -> a.text() ?? "" }),
             args.get("test")?.bool() == true,
@@ -377,7 +399,31 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             args.get("jvm")?.bool() == true,
             false,
         )
-        prepared(m, args, launch)
+    }
+
+    // The editor's Restart: the program stops where it is and runs again from the start (checked again, so it
+    // runs the code as it is now), with the breakpoints it has. [args] can have the launch's settings again
+    fn restart(m: Json, args: Json) {
+        let given = args.get("arguments")
+        if given != null && given.get("program") != null {
+            lastLaunch = launchOf(given)
+        }
+        if !started || ended || lastLaunch == null {
+            refuse(m, "The program isn't running")
+            return
+        }
+        respond(m, jobj(mutableMapOf<String, Json>()))
+        restartRequested = true
+        // Out of a stop, to where it stops for the restart
+        resume = true
+        mode = RUN
+    }
+
+    // The program's code stops here if a restart was asked for (start() runs it again)
+    fn checkRestart() {
+        if restartRequested {
+            panic(RESTART)
+        }
     }
 
     // Attaching to a JVM that runs Zyn code, started with Java's debugging agent listening on a port
@@ -386,6 +432,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     fn prepared(m: Json, args: Json, launch: Launch) {
+        lastArgs = args
         match prepare(launch, { text -> output(text, true) }) {
             Ok(p) -> match p {
                 Interpreted(t) -> {
@@ -393,7 +440,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                     respond(m, jobj(mutableMapOf<String, Json>()))
                     start()
                 }
-                OnJvm(t) -> handOff(m, args, t, launch.attach)
+                OnJvm(t) -> handOff(m, args, t, launch.attach, false)
             }
             Err(message) -> {
                 refuse(m, message)
@@ -405,7 +452,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     // Zyn's debugger for the JVM takes over: it gets what this knows (the breakpoints, the messages it read but
     // didn't handle), answers [m], and reads the editor's messages itself, until the session ends
-    fn handOff(m: Json, args: Json, t: JvmTarget, attach: Bool) {
+    fn handOff(m: Json, args: Json, t: JvmTarget, attach: Bool, answered: Bool) {
         let folder = match debuggerFolder() {
             Ok(dir) -> dir
             Err(message) -> {
@@ -457,21 +504,90 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             "breakOnUncaught": JsonBool(breakOnUncaught),
             "breakOnCaught": JsonBool(breakOnCaught),
             "breakpoints": jarray(files),
+            "functionBreakpoints": jarray(functionBreakpoints.map({ b -> jobj([
+                "id": jint(b.id),
+                "name": jstr(b.name),
+                "condition": jstr(b.condition ?? ""),
+                "hitCondition": jstr(b.hitCondition ?? ""),
+            ]) })),
+            "answered": JsonBool(answered),
             "nextBreakpointId": jint(nextBreakpointId),
             "pending": jarray(pending),
         ]).write()
         let file = "{zynHome()}/debug/{hashName(session)}.json"
         makeDirectory("{zynHome()}/debug")
         writeFile(file, session)
+        // They're the debugger's now
+        pending.clear()
         let ran = runAttached([jdkCommand("java"), "-cp", folder, "ZynDebug", file])
         __deleteFile(file)
         match ran {
-            Ok(code) -> exit(code)
+            Ok(code) -> {
+                let state = if code == RESTART_EXIT { readFile(file + ".restart").getOrElse("") } else { "" }
+                if state.isEmpty() {
+                    exit(code)
+                }
+                __deleteFile(file + ".restart")
+                restartFrom(m, parseJson(state).getOrElse(jobj(mutableMapOf<String, Json>())))
+            }
             Err(message) -> {
                 // It didn't start, so the editor's request is still to be answered
                 refuse(m, "Couldn't start Zyn's debugger for the JVM: {message}")
                 event("terminated", jobj(mutableMapOf<String, Json>()))
                 exit(70)
+            }
+        }
+    }
+
+    // After Zyn's debugger for the JVM ended for a restart: what it knew ([state]: the breakpoints, the next message
+    // number, the launch's settings if they changed), and the program checked again and launched again
+    fn restartFrom(m: Json, state: Json) {
+        seq = state.get("seq")?.int() ?? seq
+        configured = true
+        breakpoints.clear()
+        for file in state.get("breakpoints")?.items() ?? [] {
+            let list = mutableListOf<Breakpoint>()
+            for b in file.get("items")?.items() ?? [] {
+                list.add(Breakpoint(b.get("id")?.int() ?? 0, b.get("line")?.int() ?? 0, nonBlank(b.get("condition")?.text()), nonBlank(b.get("hitCondition")?.text()), nonBlank(b.get("logMessage")?.text())))
+            }
+            breakpoints[file.get("path")?.text() ?? ""] = list
+        }
+        functionBreakpoints.clear()
+        for b in state.get("functionBreakpoints")?.items() ?? [] {
+            functionBreakpoints.add(FunctionBreakpoint(b.get("id")?.int() ?? 0, b.get("name")?.text() ?? "", nonBlank(b.get("condition")?.text()), nonBlank(b.get("hitCondition")?.text())))
+        }
+        nextBreakpointId = state.get("nextBreakpointId")?.int() ?? nextBreakpointId
+        breakOnUncaught = state.get("breakOnUncaught")?.bool() != false
+        breakOnCaught = state.get("breakOnCaught")?.bool() == true
+        for p in state.get("pending")?.items() ?? [] {
+            pending.add(p)
+        }
+        let given = state.get("arguments")
+        var args = lastArgs ?? jobj(mutableMapOf<String, Json>())
+        if given != null && given.get("program") != null {
+            lastLaunch = launchOf(given)
+            args = given
+        } else {
+            // stopOnEntry and noDebug as they were
+            launchOf(args)
+        }
+        let launch = lastLaunch
+        if launch == null {
+            exit(0)
+        }
+        match prepare(launch, { text -> output(text, true) }) {
+            Ok(p) -> match p {
+                Interpreted(t) -> {
+                    target = t
+                    started = false
+                    start()
+                }
+                OnJvm(t) -> handOff(m, args, t, false, true)
+            }
+            Err(message) -> {
+                output(message + "\n", true)
+                ended = true
+                event("terminated", jobj(mutableMapOf<String, Json>()))
             }
         }
     }
@@ -511,15 +627,74 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     // Runs the program once it's launched and the editor has set its breakpoints, until it ends
     fn start() {
-        let t = target
-        if t == null || !configured || started {
+        let first = target
+        if first == null || !configured || started {
             return
         }
         started = true
-        mode = if stopOnEntry && !noDebug { STEP_IN } else { RUN }
-        let ran = interpret(t.loader, t.program, t.prelude, t.name, t.testMode, t.args, false, { i -> attach(i, t) })
-        setDebugHooks(null)
-        finished(ran.exitCode)
+        var t = first
+        while true {
+            mode = if stopOnEntry && !noDebug { STEP_IN } else { RUN }
+            let program = t
+            let ran = runCatching({ interpret(program.loader, program.program, program.prelude, program.name, program.testMode, program.args, false, { i -> attach(i, program) }) })
+            setDebugHooks(null)
+            if !restartRequested {
+                match ran {
+                    Ok(r) -> finished(r.exitCode)
+                    Err(message) -> panic(message)
+                }
+                return
+            }
+            // Again from the start, checked again
+            restartRequested = false
+            forgetRun()
+            let launch = lastLaunch
+            if launch == null {
+                finished(0)
+                return
+            }
+            match prepare(launch, { text -> output(text, true) }) {
+                Ok(p) -> match p {
+                    Interpreted(again) -> {
+                        target = again
+                        t = again
+                    }
+                    OnJvm(_) -> {
+                        output("The program uses Java now: start debugging it again to run it on the JVM\n", true)
+                        finished(1)
+                        return
+                    }
+                }
+                Err(message) -> {
+                    output(message + "\n", true)
+                    finished(65)
+                    return
+                }
+            }
+        }
+    }
+
+    // What a run left: gone before the next
+    fn forgetRun() {
+        stopped = false
+        resume = false
+        pauseRequested = false
+        handles.clear()
+        tasks.clear()
+        current = null
+        stoppedIn = null
+        stepping = null
+        interpreter = null
+        lastError = null
+        statements = 0
+        for _, list in breakpoints {
+            for b in list {
+                b.hits = 0
+            }
+        }
+        for b in functionBreakpoints {
+            b.hits = 0
+        }
     }
 
     fn attach(i: Interpreter, t: DebugTarget) {
@@ -540,6 +715,9 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     override fn output(text: String, error: Bool) {
+        if restartRequested {
+            return
+        }
         event("output", jobj(["category": jstr(if error { "stderr" } else { "stdout" }), "output": jstr(text)]))
     }
 
@@ -552,6 +730,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                 exit(code)
             }
             handle(m)
+            checkRestart()
         }
     }
 
@@ -576,6 +755,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     override fn statement(i: Interpreter, pos: Pos) {
+        checkRestart()
         if evaluating {
             return
         }
@@ -627,7 +807,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         if !frame.entered {
             frame.entered = true
             for b in functionBreakpoints {
-                if b.name.isNotEmpty() && (frame.name == b.name || frame.name.endsWith(".{b.name}")) && calledFits(b, FrameAt(i, frame)) {
+                if b.name.isNotEmpty() && calls(frame, b.name) && calledFits(b, FrameAt(i, frame)) {
                     hit.add(jint(b.id))
                     if reason == null {
                         reason = "function breakpoint"
@@ -644,6 +824,26 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     // True if the program stops at [b], reached now: its condition holds and it's the right time. A logpoint prints
     // instead
+    // True if [frame] is a call of the function [name]: `square`, or a method as `add` or `Counter.add`
+    fn calls(frame: Frame, name: String): Bool {
+        if frame.name == name || frame.name.endsWith(".{name}") {
+            return true
+        }
+        var scope = frame.scope
+        while true {
+            let owner = scope.ownerClass
+            if owner != null {
+                return "{owner.name}.{frame.name}" == name
+            }
+            let up = scope.parent
+            if up == null {
+                return false
+            }
+            scope = up
+        }
+        return false
+    }
+
     // True if the program stops in a call of [b]'s function now: its condition holds and it's the right time
     fn calledFits(b: FunctionBreakpoint, at: FrameAt): Bool {
         let condition = b.condition
@@ -695,7 +895,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     override fn error(kind: String, message: String, pos: Pos) {
         let i = current ?? interpreter
-        if evaluating || noDebug || i == null || i.frames.isEmpty() {
+        if evaluating || noDebug || restartRequested || i == null || i.frames.isEmpty() {
             return
         }
         let caught = i.catching > 0
@@ -742,6 +942,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         }
         stopped = false
         handles.clear()
+        checkRestart()
     }
 
     fn goOn(m: Json, how: Int, body: Json) {
@@ -860,7 +1061,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             }
         }
         let result = mutableListOf<Json>()
-        result.add(jobj(["name": jstr("Locals"), "presentationHint": jstr("locals"), "variablesReference": jint(remember(ScopeHandle(locals, chain))), "expensive": JsonBool(false)]))
+        result.add(jobj(["name": jstr("Locals"), "presentationHint": jstr("locals"), "variablesReference": jint(remember(ScopeHandle(locals, chain, args.get("frameId")?.int()))), "expensive": JsonBool(false)]))
         let file = top
         if file != null && file != i.prelude && file != i.builtins {
             let globals = mutableListOf<Variable>()
@@ -870,7 +1071,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                 }
             }
             if globals.isNotEmpty() {
-                result.add(jobj(["name": jstr("Globals"), "variablesReference": jint(remember(ScopeHandle(globals, [file]))), "expensive": JsonBool(false)]))
+                result.add(jobj(["name": jstr("Globals"), "variablesReference": jint(remember(ScopeHandle(globals, [file], args.get("frameId")?.int()))), "expensive": JsonBool(false)]))
             }
         }
         respond(m, jobj(["scopes": jarray(result)]))
@@ -916,7 +1117,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         }
         let items = match handles[ref - 1] {
             // As they are now: setVariable may have changed them
-            ScopeHandle(list, envs) -> list.map({ v -> Variable(v.name, currentValue(v, envs)) })
+            ScopeHandle(list, envs, _) -> list.map({ v -> Variable(v.name, currentValue(v, envs)) })
             ValueHandle(value) -> childrenOf(value)
         }
         respond(m, jobj(["variables": jarray(items.map({ v -> variableJson(v) }))]))
@@ -937,8 +1138,17 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     fn setVariable(m: Json, args: Json) {
         let ref = args.get("variablesReference")?.int() ?? 0
         let name = args.get("name")?.text() ?? ""
-        let at = frameOf(null)
-        if !stopped || ref < 1 || ref > handles.size || at == null {
+        // A new value is worked out in the frame whose variables these are
+        let handle = if ref >= 1 && ref <= handles.size { handles[ref - 1] } else { null }
+        var frameId: Int? = null
+        if handle != null {
+            match handle {
+                ScopeHandle(_, _, f) -> frameId = f
+                ValueHandle(_) -> {}
+            }
+        }
+        let at = frameOf(frameId)
+        if !stopped || handle == null || at == null {
             refuse(m, "Those variables are gone (the program went on)")
             return
         }
@@ -951,7 +1161,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         }
         var changed = false
         match handles[ref - 1] {
-            ScopeHandle(_, envs) -> for e in envs {
+            ScopeHandle(_, envs, _) -> for e in envs {
                 let slot = e.values[name]
                 if slot != null {
                     slot.value = value

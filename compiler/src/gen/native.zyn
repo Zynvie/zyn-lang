@@ -121,6 +121,65 @@ fn cString(s: String): String {
     return sb.toString()
 }
 
+// [c] with the letters of Zyn names that aren't ASCII (`größe`, `面積`) written as `_u00f6_`, outside string
+// literals: C compilers differ in the letters they take in names
+fn asciiNames(c: String): String {
+    var ascii = true
+    for ch in c {
+        if ch.code >= 128 {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        return c
+    }
+    let sb = StringBuilder()
+    // 0: code, 1: in a string or character literal, 2: in a line comment, 3: in a block comment
+    var state = 0
+    var quote = '"'
+    var escaped = false
+    var last = ' '
+    for ch in c {
+        if state == 1 {
+            sb.append(ch)
+            if escaped {
+                escaped = false
+            } else if ch == '\\' {
+                escaped = true
+            } else if ch == quote {
+                state = 0
+            }
+        } else if state == 2 {
+            sb.append(ch)
+            if ch == '\n' {
+                state = 0
+            }
+        } else if state == 3 {
+            sb.append(ch)
+            if last == '*' && ch == '/' {
+                state = 0
+            }
+        } else if ch == '"' || ch == '\'' {
+            state = 1
+            quote = ch
+            sb.append(ch)
+        } else if last == '/' && (ch == '/' || ch == '*') {
+            state = if ch == '/' { 2 } else { 3 }
+            sb.append(ch)
+            // `/*/` doesn't end it
+            last = ' '
+            continue
+        } else if ch.code >= 128 {
+            sb.append("_u{ch.code.toString(16)}_")
+        } else {
+            sb.append(ch)
+        }
+        last = ch
+    }
+    return sb.toString()
+}
+
 fn addByte(sb: StringBuilder, b: Int) {
     if b == 34 {
         sb.append("\\\"")
@@ -579,7 +638,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
             out.appendLine("    return zyn_start(zyn_run);")
         }
         out.appendLine("\}")
-        return out.toString()
+        return asciiNames(out.toString())
     }
 
     // Things the type checker allows that the compilers can't handle yet

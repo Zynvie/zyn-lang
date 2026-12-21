@@ -62,6 +62,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -95,7 +96,7 @@ public class ZynDebug {
     public static void main(String[] args) throws Exception {
         @SuppressWarnings("unchecked")
         Map<String, Object> config = (Map<String, Object>) Json.parse(Files.readString(Path.of(args[0]), StandardCharsets.UTF_8));
-        new ZynDebug(config).run();
+        new ZynDebug(config, args[0]).run();
     }
 
     // The packages whose code isn't stepped into
@@ -105,6 +106,15 @@ public class ZynDebug {
     static final int PRELUDE_REFERENCE = 1;
 
     final Map<String, Object> config;
+    // The file the config came from: a restart leaves what it knows next to it
+    final String configPath;
+    // The exit code that tells zyn dap to launch the program again (after checking it again)
+    static final int RESTART_EXIT = 75;
+    volatile boolean restarting;
+    // Messages read after a restart was asked for, for the next session
+    final List<Object> leftOver = Collections.synchronizedList(new ArrayList<>());
+    // The launch's request was answered before (by the session this one restarts)
+    boolean answered;
     final BlockingQueue<Runnable> tasks = new LinkedBlockingQueue<>();
     final OutputStream out = new FileOutputStream(FileDescriptor.out);
     int seq;
@@ -132,8 +142,11 @@ public class ZynDebug {
     EventSet startSet;
     boolean vmStarted;
 
-    // Breakpoints by file (see key)
+    // Breakpoints by file (see key), and the functions to stop in
     final Map<String, List<Bp>> breakpoints = new HashMap<>();
+    final List<Bp> functionBreakpoints = new ArrayList<>();
+    // The frame of each scope's variablesReference, to change its variables
+    final Map<Integer, FrameRef> scopeFrames = new HashMap<>();
     int nextBreakpointId;
     boolean breakOnUncaught = true;
     boolean breakOnCaught;
@@ -177,6 +190,8 @@ public class ZynDebug {
         final String condition;
         final String hitCondition;
         final String logMessage;
+        // A function breakpoint's function (area, or Shape.area); null for a line's
+        String function;
         int hits;
         final List<BreakpointRequest> requests = new ArrayList<>();
 
@@ -187,6 +202,12 @@ public class ZynDebug {
             this.hitCondition = hitCondition;
             this.logMessage = logMessage;
         }
+
+        static Bp ofFunction(int id, String function, String condition, String hitCondition) {
+            Bp bp = new Bp(id, 0, condition, hitCondition, null);
+            bp.function = function;
+            return bp;
+        }
     }
 
     record FrameRef(ThreadReference thread, int depth) {}
@@ -194,8 +215,22 @@ public class ZynDebug {
     // A named value to show: a local, a field, a list's item, ...
     record Var(String name, Value value) {}
 
-    ZynDebug(Map<String, Object> config) {
+    // Handling a message from the editor (a restart hands those still waiting to the next session)
+    final class Handling implements Runnable {
+        final Object message;
+
+        Handling(Object message) {
+            this.message = message;
+        }
+
+        public void run() {
+            handle(objOf(message));
+        }
+    }
+
+    ZynDebug(Map<String, Object> config, String configPath) {
         this.config = config;
+        this.configPath = configPath;
     }
 
     // ---- Running ----
@@ -223,9 +258,14 @@ public class ZynDebug {
             }
             breakpoints.put(key(strOf(file.get("path"))), list);
         }
+        for (Object item : listOf(config.get("functionBreakpoints"))) {
+            Map<String, Object> f = objOf(item);
+            functionBreakpoints.add(Bp.ofFunction(intOf(f.get("id"), 0), strOf(f.get("name")), blankless(f.get("condition")), blankless(f.get("hitCondition"))));
+        }
+        answered = Boolean.TRUE.equals(config.get("answered"));
         Map<String, Object> request = objOf(config.get("request"));
         tasks.add(() -> start(request));
-        for (Object m : listOf(config.get("pending"))) tasks.add(() -> handle(objOf(m)));
+        for (Object m : listOf(config.get("pending"))) tasks.add(new Handling(m));
         Thread reader = new Thread(this::readMessages, "zyn-debug-input");
         reader.setDaemon(true);
         reader.start();
@@ -253,13 +293,15 @@ public class ZynDebug {
         } catch (Exception e) {
             if (process != null) process.destroyForcibly();
             String message = e.getMessage() == null ? e.toString() : e.getMessage();
-            refuse(request, attaching ? "Couldn't attach to the JVM: " + message : "Couldn't start the program's JVM: " + message);
+            String why = attaching ? "Couldn't attach to the JVM: " + message : "Couldn't start the program's JVM: " + message;
+            if (answered) output(why + "\n", "stderr");
+            else refuse(request, why);
             ended = true;
             event("terminated", obj());
             return;
         }
         setUp();
-        respond(request, obj());
+        if (!answered) respond(request, obj());
         started = true;
         Thread events = new Thread(this::readEvents, "zyn-debug-events");
         events.setDaemon(true);
@@ -453,7 +495,17 @@ public class ZynDebug {
                 }
             }
         }
-        if (!hit.isEmpty() && (reason == null || reason.equals("step"))) reason = "breakpoint";
+        if (!hit.isEmpty() && (reason == null || reason.equals("step"))) {
+            boolean lines = false;
+            for (Object id : hit) {
+                for (List<Bp> list : breakpoints.values()) {
+                    for (Bp bp : list) {
+                        if (Objects.equals(bp.id, id)) lines = true;
+                    }
+                }
+            }
+            reason = lines ? "breakpoint" : "function breakpoint";
+        }
         if (reason == null || thread == null) {
             set.resume();
             return;
@@ -493,12 +545,18 @@ public class ZynDebug {
     void handleDeferred() {
         List<Map<String, Object>> waiting = new ArrayList<>(deferred);
         deferred.clear();
-        for (Map<String, Object> m : waiting) handle(m);
+        stillWaiting = waiting;
+        while (!waiting.isEmpty()) handle(waiting.remove(0));
+        stillWaiting = null;
     }
+
+    // While handleDeferred goes through them: those not handled yet
+    List<Map<String, Object>> stillWaiting;
 
     void resumeAll() {
         stopped = false;
         handles.clear();
+        scopeFrames.clear();
         frames.clear();
         vm.resume();
         if (stopSet != null) {
@@ -523,7 +581,7 @@ public class ZynDebug {
 
     // The program ended (or the JVM it attached to went away)
     void vmGone() {
-        if (ended) return;
+        if (ended || restarting) return;
         ended = true;
         stopped = false;
         if (process != null) {
@@ -564,6 +622,89 @@ public class ZynDebug {
         String key = key(path);
         classes.computeIfAbsent(key, k -> new ArrayList<>()).add(t);
         for (Bp bp : breakpoints.getOrDefault(key, List.of())) install(bp, t);
+        for (Bp bp : functionBreakpoints) installFunction(bp, t);
+    }
+
+    // A function breakpoint in the class [t]: at the first line of each of its methods with that name (area, or
+    // Shape.area for a class's)
+    void installFunction(Bp bp, ReferenceType t) {
+        if (bp.function == null || bp.function.isEmpty() || isFn(t)) return;
+        String owner = fileClass(t) == t ? null : simpleName(t.name());
+        for (Method m : t.methods()) {
+            if (m.isAbstract() || m.isNative() || m.isSynthetic() || m.isBridge() || m.isStaticInitializer()) continue;
+            Location first;
+            try {
+                first = m.allLineLocations().stream().filter(l -> l.lineNumber() > 0).min(Comparator.comparingLong(Location::codeIndex)).orElse(null);
+            } catch (AbsentInformationException e) {
+                continue;
+            }
+            if (first == null) continue;
+            first = afterParameters(m, first);
+            String name = frameName(first);
+            if (name.equals("lambda") || name.endsWith(".zyn")) continue;
+            if (!name.equals(bp.function) && !(owner != null && (owner + "." + name).equals(bp.function))) continue;
+            BreakpointRequest r = vm.eventRequestManager().createBreakpointRequest(first);
+            r.putProperty("bp", bp);
+            r.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
+            r.enable();
+            bp.requests.add(r);
+        }
+    }
+
+    // Where a method's own code starts: after it copies its parameters (p_1) into the locals Zyn names (n$2), so
+    // they're there to see when it stops
+    Location afterParameters(Method m, Location first) {
+        try {
+            boolean copies = false;
+            for (LocalVariable a : m.arguments()) {
+                if (a.name().startsWith("p_")) copies = true;
+            }
+            if (!copies || !vm.canGetBytecodes()) return first;
+            byte[] code = m.bytecodes();
+            int i = 0;
+            while (i < code.length) {
+                int op = code[i] & 0xff;
+                int j;
+                // A load (iload 4, aload_1, ...), maybe a checkcast, then a store
+                if (op >= 0x15 && op <= 0x19) j = i + 2;
+                else if (op >= 0x1a && op <= 0x2d) j = i + 1;
+                else break;
+                if (j < code.length && (code[j] & 0xff) == 0xc0) j += 3;
+                if (j >= code.length) break;
+                int store = code[j] & 0xff;
+                if (store >= 0x36 && store <= 0x3a) j += 2;
+                else if (store >= 0x3b && store <= 0x4e) j += 1;
+                else break;
+                i = j;
+            }
+            if (i == 0) return first;
+            Location l = m.locationOfCodeIndex(i);
+            return l != null && l.lineNumber() > 0 ? l : first;
+        } catch (Exception e) {
+            return first;
+        }
+    }
+
+    void setFunctionBreakpoints(Map<String, Object> m, Map<String, Object> args) {
+        if (vm != null) {
+            for (Bp bp : functionBreakpoints) vm.eventRequestManager().deleteEventRequests(bp.requests);
+        }
+        functionBreakpoints.clear();
+        List<Object> result = new ArrayList<>();
+        for (Object item : listOf(args.get("breakpoints"))) {
+            Map<String, Object> b = objOf(item);
+            Bp bp = Bp.ofFunction(nextBreakpointId++, strOf(b.get("name")).trim(), blankless(b.get("condition")), blankless(b.get("hitCondition")));
+            functionBreakpoints.add(bp);
+            result.add(obj("id", bp.id, "verified", !bp.function.isEmpty()));
+        }
+        if (vm != null) {
+            for (ReferenceType t : new ArrayList<>(fileOf.keySet())) {
+                if (!fileOf.get(t).isEmpty()) {
+                    for (Bp bp : functionBreakpoints) installFunction(bp, t);
+                }
+            }
+        }
+        respond(m, obj("breakpoints", result));
     }
 
     // The file of a class's source name: the main file's, or one relative to the root
@@ -816,7 +957,8 @@ public class ZynDebug {
                 byte[] body = in.readNBytes(length);
                 if (body.length < length) break;
                 Object m = Json.parse(new String(body, StandardCharsets.UTF_8));
-                tasks.add(() -> handle(objOf(m)));
+                if (restarting) leftOver.add(m);
+                else tasks.add(new Handling(m));
             }
         } catch (IOException e) {
             // The editor went away
@@ -876,20 +1018,25 @@ public class ZynDebug {
     }
 
     // What's answered while the program runs; the rest waits until it stops
-    static final List<String> AT_ONCE = List.of("pause", "setBreakpoints", "setExceptionBreakpoints", "threads", "terminate", "configurationDone", "source");
+    static final List<String> AT_ONCE = List.of("pause", "setBreakpoints", "setFunctionBreakpoints", "setExceptionBreakpoints", "threads", "terminate", "configurationDone", "source", "restart");
 
     void handle(Map<String, Object> m) {
         if (!"request".equals(m.get("type"))) return;
         Map<String, Object> args = objOf(m.get("arguments"));
         String command = strOf(m.get("command"));
         boolean running = started && !ended && !stopped;
-        if (running && (pausing || !(AT_ONCE.contains(command) || (attaching && command.equals("disconnect"))))) {
+        // A restart waits behind the requests that wait for a stop
+        boolean atOnce = AT_ONCE.contains(command) && !(command.equals("restart") && !deferred.isEmpty());
+        if (running && (pausing || !(atOnce || (attaching && command.equals("disconnect"))))) {
             deferred.add(m);
             return;
         }
         try {
             switch (command) {
                 case "setBreakpoints" -> setBreakpoints(m, args);
+                case "setFunctionBreakpoints" -> setFunctionBreakpoints(m, args);
+                case "setVariable" -> setVariable(m, args);
+                case "restart" -> restart(m, args);
                 case "setExceptionBreakpoints" -> {
                     List<Object> filters = listOf(args.get("filters"));
                     breakOnUncaught = filters.contains("uncaught");
@@ -942,6 +1089,104 @@ public class ZynDebug {
         } catch (Exception e) {
             refuse(m, message(e));
         }
+    }
+
+    // The editor's Restart: the program's JVM is stopped, and zyn dap checks it again and launches it again, with
+    // what this knows (the breakpoints, the next message number), which it leaves in a file next to its config
+    void restart(Map<String, Object> m, Map<String, Object> args) throws Exception {
+        if (attaching) {
+            refuse(m, "A JVM the debugger attached to can't be restarted: start it again, and attach again");
+            return;
+        }
+        if (ended) {
+            refuse(m, "The program has ended");
+            return;
+        }
+        respond(m, obj());
+        restarting = true;
+        if (process != null) process.destroyForcibly();
+        Thread.sleep(100);
+        List<Object> files = new ArrayList<>();
+        for (Map.Entry<String, List<Bp>> e : breakpoints.entrySet()) {
+            List<Object> items = new ArrayList<>();
+            for (Bp bp : e.getValue()) {
+                items.add(obj("id", bp.id, "line", bp.line, "condition", bp.condition == null ? "" : bp.condition,
+                    "hitCondition", bp.hitCondition == null ? "" : bp.hitCondition, "logMessage", bp.logMessage == null ? "" : bp.logMessage));
+            }
+            files.add(obj("path", e.getKey(), "items", items));
+        }
+        List<Object> functions = new ArrayList<>();
+        for (Bp bp : functionBreakpoints) {
+            functions.add(obj("id", bp.id, "name", bp.function, "condition", bp.condition == null ? "" : bp.condition, "hitCondition", bp.hitCondition == null ? "" : bp.hitCondition));
+        }
+        List<Object> pending = new ArrayList<>(deferred);
+        if (stillWaiting != null) pending.addAll(stillWaiting);
+        for (Runnable task : tasks) {
+            if (task instanceof Handling h) pending.add(h.message);
+        }
+        synchronized (leftOver) {
+            pending.addAll(leftOver);
+        }
+        Object given = args.get("arguments");
+        Map<String, Object> state = obj("seq", seq, "breakpoints", files, "functionBreakpoints", functions, "nextBreakpointId", nextBreakpointId,
+            "breakOnUncaught", breakOnUncaught, "breakOnCaught", breakOnCaught, "pending", pending, "arguments", given == null ? obj() : given);
+        Files.writeString(Path.of(configPath + ".restart"), Json.write(state), StandardCharsets.UTF_8);
+        out.flush();
+        System.exit(RESTART_EXIT);
+    }
+
+    // A variable's new value: [value] (an expression, like `count + 1`) worked out where the program stopped, then
+    // stored in the frame's local, the file's top-level value, or the object's property
+    void setVariable(Map<String, Object> m, Map<String, Object> args) throws Exception {
+        int ref = intOf(args.get("variablesReference"), 0);
+        String name = strOf(args.get("name"));
+        String text = strOf(args.get("value"));
+        if (!stopped || ref < 1 || ref > handles.size()) {
+            refuse(m, "Those variables are gone (the program went on)");
+            return;
+        }
+        FrameRef frame = scopeFrames.get(ref);
+        Object handle = handles.get(ref - 1);
+        Value now;
+        if (frame != null) {
+            Eval eval = new Eval(this, frame, false);
+            Object value = eval.run(text);
+            eval.assign(name, value);
+            now = null;
+            StackFrame f = frameOf(frame);
+            for (Var v : locals(f)) {
+                if (v.name().equals(name)) now = v.value();
+            }
+            if (now == null) {
+                for (Var v : globals(f.location().declaringType())) {
+                    if (v.name().equals(name)) now = v.value();
+                }
+            }
+        } else if (handle instanceof ObjectReference o && isZynClass(o.referenceType()) && stopThread != null) {
+            Field field = null;
+            for (ReferenceType t = o.referenceType(); t != null && field == null; t = t instanceof ClassType c ? c.superclass() : null) {
+                for (Field f : t.fields()) {
+                    String n = f.name().endsWith("$") ? f.name().substring(0, f.name().length() - 1) : f.name();
+                    if (!f.isStatic() && !f.isSynthetic() && n.equals(name)) field = f;
+                }
+            }
+            if (field == null) {
+                refuse(m, "There's no property '" + name + "' to change");
+                return;
+            }
+            if (field.isFinal()) {
+                refuse(m, "'" + name + "' is a let: it can't change");
+                return;
+            }
+            Eval eval = new Eval(this, new FrameRef(stopThread, 0), false);
+            o.setValue(field, eval.mirror(eval.run(text), field.type()));
+            now = o.getValue(field);
+        } else {
+            refuse(m, "Only a frame's variables and an object's properties can be changed");
+            return;
+        }
+        Object value = toJava(unref(now));
+        respond(m, obj("value", preview(value), "type", typeName(value), "variablesReference", hasChildren(value) ? remember(now) : 0));
     }
 
     // Ends the session: the launched program is stopped (or, attached, left running without the breakpoints)
@@ -1146,9 +1391,15 @@ public class ZynDebug {
         }
         StackFrame frame = frameOf(ref);
         List<Object> scopes = new ArrayList<>();
-        scopes.add(obj("name", "Locals", "presentationHint", "locals", "variablesReference", remember(locals(frame)), "expensive", false));
+        int locals = remember(locals(frame));
+        scopeFrames.put(locals, ref);
+        scopes.add(obj("name", "Locals", "presentationHint", "locals", "variablesReference", locals, "expensive", false));
         List<Var> globals = globals(frame.location().declaringType());
-        if (!globals.isEmpty()) scopes.add(obj("name", "Globals", "variablesReference", remember(globals), "expensive", false));
+        if (!globals.isEmpty()) {
+            int g = remember(globals);
+            scopeFrames.put(g, ref);
+            scopes.add(obj("name", "Globals", "variablesReference", g, "expensive", false));
+        }
         respond(m, obj("scopes", scopes));
     }
 
