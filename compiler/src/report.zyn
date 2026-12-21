@@ -2,6 +2,7 @@
 
 import std.math.{maxOf, minOf}
 import syntax.token.{Pos}
+import explain.{errorCode}
 
 // The text of every file read so far, to show the line an error is on
 let sources = mutableMapOf<String, String>()
@@ -22,7 +23,10 @@ fn formatError(kind: String, message: String, pos: Pos): String {
     for i in 0..<minOf(maxOf(pos.col - 1, 0), chars.size) {
         caretPad.append(if chars[i] == '\t' { '\t' } else { ' ' })
     }
-    return "{kind}: {message}\n{gutter} --> {pos.file}:{pos.line}:{pos.col}\n{gutter} |\n{pos.line} | {lineText}\n{gutter} | {caretPad}^"
+    // A common mistake shows its code, for zyn explain
+    let code = errorCode(kind, message)
+    let header = if code == null { kind } else { "{kind}[{code}]" }
+    return "{header}: {message}\n{gutter} --> {pos.file}:{pos.line}:{pos.col}\n{gutter} |\n{pos.line} | {lineText}\n{gutter} | {caretPad}^"
 }
 
 // An error that stops the work: a syntax error (the lexer and the parser stop at the first one), or a

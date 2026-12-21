@@ -1,0 +1,84 @@
+// Scripts: one .zyn file outside a project can still use Maven libraries, listed in the comments at its top:
+//
+//     #!/usr/bin/env zyn
+//     // dep: com.google.code.gson:gson:2.11.0
+//     // repo: https://repo.papermc.io/repository/maven-public/
+//
+// (The #! line, so the file can run as a command, is skipped by the lexer.) zyn resolves the libraries as a project's
+// would, keeping the script's zyn.lock in zyn's own folder, and puts them on the classpath.
+
+import std.fs.{makeDirectory}
+import project.{BuildFileReader}
+import deps.{Classpaths, projectClasspaths}
+import report.{catchingErrors}
+import paths.{absolutePath, baseNameOf}
+import gen.zig.{zynHome, hashName}
+
+data ScriptHeader(dependencies: List<String>, repositories: List<String>)
+
+// The // dep: and // repo: lines of the comments at the top of [source] (before its first line of code)
+fn scriptHeader(source: String): ScriptHeader {
+    let deps = mutableListOf<String>()
+    let repos = mutableListOf<String>()
+    for raw in source.split("\n") {
+        let line = raw.trim()
+        if line.isEmpty() || line.startsWith("#!") {
+            continue
+        }
+        if !line.startsWith("//") {
+            break
+        }
+        let text = line.substring(2).trim()
+        if text.startsWith("dep:") {
+            deps.add(text.substring(4).trim())
+        } else if text.startsWith("repo:") {
+            repos.add(text.substring(5).trim())
+        }
+    }
+    return ScriptHeader(deps, repos)
+}
+
+// The build file a script's header stands for
+fn scriptBuildFile(header: ScriptHeader, name: String): String {
+    let sb = StringBuilder()
+    sb.append("project \{\n    name = \"{name}\"\n}\n\nrepositories \{\n    mavenCentral()\n")
+    for r in header.repositories {
+        sb.append("    maven(\"{r}\")\n")
+    }
+    sb.append("}\n\ndependencies \{\n")
+    for d in header.dependencies {
+        sb.append("    implementation(\"{d}\")\n")
+    }
+    sb.append("}\n")
+    return sb.toString()
+}
+
+// The classpaths of the script [path] with [source], or null if it lists no libraries. A library that can't be had is
+// an error, given back
+fn scriptClasspaths(path: String, source: String, offline: Bool, log: (String) -> Unit): Result<Classpaths?, String> {
+    let header = scriptHeader(source)
+    if header.dependencies.isEmpty() {
+        return Ok(null)
+    }
+    for d in header.dependencies {
+        if d.split(":").size < 3 || d.contains("\"") || d.contains("\{") {
+            return Err("'// dep: {d}' isn't a library: write it as group:name:version, like // dep: com.google.code.gson:gson:2.11.0")
+        }
+    }
+    for r in header.repositories {
+        if !(r.startsWith("https://") || r.startsWith("http://")) || r.contains("\"") || r.contains("\{") {
+            return Err("'// repo: {r}' isn't a repository's address: write it like // repo: https://repo.example.com/maven/")
+        }
+    }
+    // The script's own folder in zyn's, for its zyn.lock
+    let dir = "{zynHome()}/scripts/{hashName(absolutePath(path))}"
+    makeDirectory(dir)
+    let made = catchingErrors({
+        let project = BuildFileReader(dir, null).read(scriptBuildFile(header, baseNameOf(path).toList().filter({ c -> c.isLetter() || c.isDigit() || c == '-' || c == '_' || c == '.' }).joinToString("")))
+        projectClasspaths(project, offline, false, false, log)
+    })
+    match made {
+        Ok(classpaths) -> return Ok(classpaths)
+        Err(error) -> return Err(error.message)
+    }
+}

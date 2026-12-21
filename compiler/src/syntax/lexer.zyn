@@ -43,6 +43,12 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
     }
 
     fn tokenize(): List<Token> {
+        // A script's first line can be a shebang (#!/usr/bin/env zyn), which is skipped
+        if line == 1 && current == 0 && chars.size >= 2 && chars[0] == '#' && chars[1] == '!' {
+            while !atEnd() && peek() != '\n' {
+                advance()
+            }
+        }
         while !atEnd() {
             start = current
             startPos = here()

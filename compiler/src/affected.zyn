@@ -1,0 +1,101 @@
+// Which test files a change affects, for zyn test --changed and --affected-by: a file is affected when it changed
+// itself, or when a file it imports changed (directly, or through the files it imports). The imports in its doc
+// examples count too. A change to anything else of the project (build.zyn, the lock file, Java sources) affects
+// every test file.
+
+import std.fs.{fileExists, isDirectory, readFile}
+import std.process.{runCommand}
+import syntax.ast.{Stmt, ImportStmt}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import check.modules.{ModuleLoader}
+import doctests.{docExamples}
+import paths.{absolutePath, normalize, relativeTo}
+
+// The project files [file] reads: itself and every file it imports, directly or not, as absolute paths. Imports are
+// found from [root] (the program's folder), and in [libraries] (Zyn libraries' folders, by the name they're
+// imported by)
+fn filesRead(file: String, root: String, libraries: Map<String, String>): Set<String> {
+    let loader = ModuleLoader(root, mutableMapOf(), true, [], libraries)
+    let start = absolutePath(file)
+    let seen = mutableSetOf(start)
+    // Each file still to read, with its name as imports know it (like "utils/text.zyn")
+    let queue = mutableListOf(Pair(start, relativeTo(start, root) ?? start))
+    while queue.isNotEmpty() {
+        let next = queue.removeAt(queue.size - 1)
+        for path in importsOf(next.first) {
+            if path[0] == "std" {
+                continue
+            }
+            let name = loader.resolve(path, next.second).joinToString("/") + ".zyn"
+            let found = absolutePath(loader.pathOf(name))
+            if !seen.contains(found) && fileExists(found) && !isDirectory(found) {
+                seen.add(found)
+                queue.add(Pair(found, name))
+            }
+        }
+    }
+    return seen
+}
+
+// The module paths [file] imports (Zyn imports only, not jimport), with those of its doc examples
+fn importsOf(file: String): List<List<String>> {
+    let source = readFile(file).getOrElse("")
+    let out = mutableListOf<List<String>>()
+    let texts = [source] + docExamples(source).map({ e -> e.text })
+    for text in texts {
+        for s in tolerantParse(text, file) {
+            match s {
+                ImportStmt(path, _, _, _, java, _) -> if !java {
+                    out.add(path)
+                }
+                _ -> {}
+            }
+        }
+    }
+    return out
+}
+
+// What parses of [text]: a file with mistakes still has its imports
+fn tolerantParse(text: String, file: String): List<Stmt> {
+    let lexer = Lexer(text, file, 1, 1, true)
+    return Parser(lexer.tokenize(), false, true).parseProgram()
+}
+
+// The ones of [testFiles] that [changed] (absolute paths) affect. [rootOf] gives each test file's import folder
+fn affectedTests(testFiles: List<String>, changed: List<String>, rootOf: (String) -> String, libraries: Map<String, String>): List<String> {
+    let wanted = changed.map({ f -> normalize(absolutePath(f)) }).toSet()
+    // Something that isn't Zyn code (build.zyn, zyn.lock, a .java file): any test could depend on it
+    if wanted.any({ f -> !f.endsWith(".zyn") || f.endsWith("/build.zyn") || f == "build.zyn" }) {
+        return testFiles
+    }
+    return testFiles.filter({ t -> filesRead(t, rootOf(t), libraries).any({ f -> wanted.contains(normalize(f)) }) })
+}
+
+// The files git sees as changed in [folder]'s repository (edited, added or not yet committed), as absolute paths:
+// those of the working tree and the index, against the last commit. An error if [folder] isn't in a git repository
+fn gitChangedFiles(folder: String): Result<List<String>, String> {
+    let top = match runCommand(["git", "rev-parse", "--show-toplevel"], folder) {
+        Ok(r) -> if r.exitCode == 0 { r.output.trim() } else { return Err("--changed needs a git repository, and {folder} isn't in one") }
+        Err(message) -> return Err("--changed needs git: {message}")
+    }
+    let status = match runCommand(["git", "status", "--porcelain", "--untracked-files=all"], folder) {
+        Ok(r) -> if r.exitCode == 0 { r.output } else { return Err("git status failed: {r.errorOutput.trim()}") }
+        Err(message) -> return Err("--changed needs git: {message}")
+    }
+    let files = mutableListOf<String>()
+    for line in status.split("\n") {
+        if line.length < 4 {
+            continue
+        }
+        // "XY path", or "XY old -> new" for a renamed file: both count
+        for part in line.substring(3).split(" -> ") {
+            var path = part.trim()
+            if path.startsWith("\"") && path.endsWith("\"") && path.length >= 2 {
+                path = path.substring(1, path.length - 1)
+            }
+            files.add("{top}/{path}")
+        }
+    }
+    return Ok(files)
+}

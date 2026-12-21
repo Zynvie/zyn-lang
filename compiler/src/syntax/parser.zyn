@@ -123,6 +123,22 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     // The hidden functions that check where conditions (see whereFn). They go at the end of the file
     let hiddenFns = mutableListOf<Stmt>()
+    // Set when classMember gave a property with a getter, which goes after the class (see classMember)
+    var liftedMember = false
+
+    // The tests after the first one of a parameterized test, which go right after it
+    let extraTests = mutableListOf<Stmt>()
+
+    // While parsing a test's body: its name (for a parameterized test, each case's test name), and how many
+    // assertSnapshot calls it has so far, to name their snapshots
+    var snapshotTest: String? = null
+    var snapshotCases: List<String>? = null
+    var snapshotCount = 0
+
+    // `beforeEach` and `afterEach` blocks found, as their hidden functions' names
+    let hooks = mutableListOf<String>()
+    // The names of the file's `bench "name" \{ ... \}` blocks, in order: the k-th is the hidden fn __bench<k>
+    let benchmarks = mutableListOf<String>()
 
     // The anonymous record shapes this file uses, by hidden name (see isRecordName): their data types go at the end
     let recordShapes = mutableMapOf<String, List<String>>()
@@ -151,6 +167,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             let stmt = recoveringStatement()
             if stmt != null {
                 statements.add(stmt)
+                statements.addAll(extraTests)
+                extraTests.clear()
                 takePending(statements)
                 recoveringEnd()
             }
@@ -341,6 +359,41 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if check(TEST) {
             return testDeclaration()
         }
+        // `beforeEach \{ ... \}` and `afterEach \{ ... \}`: run around each test, as the hidden __beforeEach()/__afterEach()
+        if (isSoftWord("beforeEach") || isSoftWord("afterEach")) && tokens[current + 1].type == LBRACE {
+            let keyword = advance()
+            if blockDepth > 0 {
+                problem("'{keyword.text}' goes at the top level of a file, beside the tests", keyword.pos)
+            }
+            let name = "__{keyword.text}"
+            if hooks.contains(name) {
+                problem("This file already has a '{keyword.text}' block: put what runs then in one block", keyword.pos)
+            }
+            hooks.add(name)
+            let body = block()
+            return FnDecl(FnNode(name, [], null, body, false, keyword.pos, [], null, false, false, false, listOf(), nextId()))
+        }
+        // `bench "name" \{ ... \}`: what zyn bench times, kept as the hidden fn __bench<k>()
+        if isSoftWord("bench") && tokens[current + 1].type == STRING {
+            let keyword = advance()
+            if blockDepth > 0 {
+                problem("A bench goes at the top level of a file, like a test", keyword.pos)
+            }
+            let nameToken = advance()
+            let name = match stringLiteral(nameToken) {
+                StringLit(value, _, _) -> value
+                _ -> syntaxError("A bench's name can't contain \{interpolation\}", nameToken.pos)
+            }
+            if benchmarks.contains(name) {
+                problem("This file already has a bench named \"{name}\"", nameToken.pos)
+            }
+            if !check(LBRACE) {
+                syntaxError("Expected '\{' to start the bench", peek().pos)
+            }
+            let body = block()
+            benchmarks.add(name)
+            return FnDecl(FnNode("__bench{benchmarks.size - 1}", [], null, body, false, keyword.pos, [], null, false, false, false, listOf(), nextId()))
+        }
         // `abstract class Shape`, `sealed interface Expr`, `sealed class Node`
         if isSoftWord("abstract") && tokens[current + 1].type == CLASS || isSoftWord("sealed") && (tokens[current + 1].type == CLASS || tokens[current + 1].type == INTERFACE) {
             let modifier = advance()
@@ -495,7 +548,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     }
 
     fn spacedBetween(a: TokenType, b: TokenType): Bool {
-        if b == RPAREN || b == RBRACKET || b == COMMA || b == DOT || b == QUESTION_DOT || b == DOT_DOT || b == DOT_DOT_LT {
+        if b == RPAREN || b == RBRACKET || b == COMMA || b == COLON || b == DOT || b == QUESTION_DOT || b == DOT_DOT || b == DOT_DOT_LT {
             return false
         }
         if a == LPAREN || a == LBRACKET || a == DOT || a == QUESTION_DOT || a == BANG || a == DOT_DOT || a == DOT_DOT_LT {
@@ -1249,7 +1302,14 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 if isSoftWord("companion") && tokens[current + 1].type == IDENTIFIER && tokens[current + 1].text == "object" {
                     companionObject(isInterface)
                 } else {
-                    members.add(classMember(isInterface))
+                    liftedMember = false
+                    let member = classMember(isInterface)
+                    if liftedMember {
+                        hiddenFns.add(member)
+                        liftedMember = false
+                    } else {
+                        members.add(member)
+                    }
                 }
                 if !check(RBRACE) {
                     endOfStatement()
@@ -1308,6 +1368,25 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             fns.add(FnDecl(whereFn("{invariant.hidden}_{v.name}", params, type, [], conditionAgain(invariant), fieldsMessage("{className} needs {invariant.text}, but got ", names, at), Variable(v.name, at, nextId()), [], at)))
         }
         return fns
+    }
+
+    // At `let name: Type get()`: a property with a getter, not a value
+    fn isGetterProperty(): Bool {
+        if tokens[current + 1].type != IDENTIFIER || tokens[current + 2].type != COLON {
+            return false
+        }
+        var i = current + 3
+        while i + 1 < tokens.size {
+            let t = tokens[i]
+            if t.type == NEWLINE || t.type == EOF || t.type == EQ || t.type == LBRACE || t.type == RBRACE {
+                return false
+            }
+            if t.type == IDENTIFIER && t.text == "get" && tokens[i + 1].type == LPAREN {
+                return true
+            }
+            i += 1
+        }
+        return false
     }
 
     fn classMember(isInterface: Bool): Stmt {
@@ -1372,6 +1451,17 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         if isSoftWord("lazy") && (tokens[current + 1].type == LET || tokens[current + 1].type == VAR) {
             return lazyLet(advance())
+        }
+        // `let size: Int get() = ...`: a property worked out by its getter each time it's read. It's the extension
+        // property `let Box<T>.size: Int get() = ...`, after the class
+        if (check(LET) || check(VAR)) && isGetterProperty() {
+            let keyword = advance()
+            let made = extensionProperty(keyword, keyword.type == VAR, selfType(className, classTypeParams, keyword.pos))
+            liftedMember = true
+            return match made {
+                FnDecl(f) -> FnDecl(f.copy(typeParams = classTypeParams + f.typeParams))
+                _ -> made
+            }
         }
         if matches(LET) {
             return letStatement(false)
@@ -1491,6 +1581,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             problem("Tests must be at the top level of a file", keyword.pos)
         }
         let nameToken = consume(STRING, "Expected the test's name as a string, like: test \"adds numbers\" \{ ... \}")
+        if check(FOR) {
+            return parameterizedTest(keyword, nameToken)
+        }
         let name = match stringLiteral(nameToken) {
             StringLit(value, _, _) -> value
             _ -> syntaxError("A test's name can't contain \{interpolation\}", nameToken.pos)
@@ -1498,7 +1591,141 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if !check(LBRACE) {
             syntaxError("Expected '\{' to start the test", peek().pos)
         }
-        return TestDecl(name, block(), keyword.pos, nextId())
+        snapshotTest = name
+        snapshotCount = 0
+        let body = block()
+        snapshotTest = null
+        return TestDecl(name, body, keyword.pos, nextId())
+    }
+
+    // `test "doubles {n}" for n in [1, 2, 3] \{ ... \}`: a test for each value of the list. The body is the hidden
+    // function __cases<id>(__case: Int), which takes the value at __case, and the tests call it. Each test's name
+    // has the value's code in place of \{n\}
+    fn parameterizedTest(keyword: Token, nameToken: Token): Stmt {
+        advance()
+        let names = mutableListOf<Token>()
+        if matches(LPAREN) {
+            names.add(consume(IDENTIFIER, "Expected a name"))
+            while matches(COMMA) {
+                names.add(consume(IDENTIFIER, "Expected a name"))
+            }
+            consume(RPAREN, "Expected ')' after the names")
+        } else {
+            names.add(consume(IDENTIFIER, "Expected a name for each case's value, like: test \"doubles \{n\}\" for n in [1, 2, 3] \{ ... \}"))
+        }
+        consume(IN, "Expected 'in' and the list of cases")
+        let bracket = consume(LBRACKET, "Expected the cases as a list, like: [1, 2, 3]")
+        let items = mutableListOf<Expr>()
+        let texts = mutableListOf<String>()
+        let partTexts = mutableListOf<List<String>>()
+        skipNewlines()
+        while !check(RBRACKET) && !check(EOF) {
+            let start = current
+            let item = expression()
+            items.add(item)
+            texts.add(tokensText(start, current))
+            // The parts of `Pair(1, 2)` or `(a: 1, b: 2)`, for names like "adds \{a\} and \{b\}"
+            partTexts.add(argumentTexts(start, current))
+            skipNewlines()
+            if !matches(COMMA) {
+                break
+            }
+            skipNewlines()
+        }
+        close(RBRACKET, "Expected ']' after the cases")
+        if items.isEmpty() {
+            problem("A test needs at least one case", bracket.pos)
+        }
+        if !check(LBRACE) {
+            syntaxError("Expected '\{' to start the test", peek().pos)
+        }
+        let raw = nameToken.text.substring(1, nameToken.text.length - 1)
+        let testNames = mutableListOf<String>()
+        for k in 0..<items.size {
+            var name = raw
+            if names.size == 1 {
+                name = name.replace("\{{names[0].text}\}", texts[k])
+            } else {
+                for i in 0..<names.size {
+                    let part = if partTexts[k].size == names.size { partTexts[k][i] } else { texts[k] }
+                    name = name.replace("\{{names[i].text}\}", part)
+                }
+            }
+            if name == raw {
+                name = "{raw} [{texts[k]}]"
+            }
+            testNames.add(name)
+        }
+        snapshotTest = raw
+        snapshotCases = testNames
+        snapshotCount = 0
+        let body = block()
+        snapshotTest = null
+        snapshotCases = null
+        let at = keyword.pos
+        let hidden = "__cases{nextId()}"
+        let caseValue = Index(ListLit(items, bracket.pos, nextId()), Variable("__case", at, nextId()), at, nextId())
+        let lets = mutableListOf<Stmt>()
+        if names.size == 1 {
+            lets.add(LetStmt(LetDecl(names[0].text, false, null, caseValue, names[0].pos, [], nextId())))
+        } else {
+            let whole = "__case{nextId()}"
+            lets.add(LetStmt(LetDecl(whole, false, null, caseValue, at, [], nextId())))
+            for i in 0..<names.size {
+                if names[i].text == "_" {
+                    continue
+                }
+                let part = Call(CallNode(Get(Variable(whole, names[i].pos, nextId()), "component{i + 1}", names[i].pos, false, nextId()), [], names[i].pos, [], [], [], nextId()))
+                lets.add(LetStmt(LetDecl(names[i].text, false, null, part, names[i].pos, [], nextId())))
+            }
+        }
+        let fnBody = Block(lets + body.statements, body.pos)
+        hiddenFns.add(FnDecl(FnNode(hidden, [Param("__case", NamedType("Int", [], false, at), at, null, false)], null, fnBody, false, at, [], null, false, false, false, listOf(), nextId())))
+        let tests = mutableListOf<Stmt>()
+        for k in 0..<items.size {
+            let run = Call(CallNode(Variable(hidden, at, nextId()), [IntLit(k, at, nextId())], at, [], [], [], nextId()))
+            tests.add(TestDecl(testNames[k], Block([ExprStmt(run, at, nextId())], at), at, nextId()))
+        }
+        if tests.isEmpty() {
+            return TestDecl(raw, Block([], at), at, nextId())
+        }
+        extraTests.addAll(tests.drop(1))
+        return tests[0]
+    }
+
+    // The arguments' code of a call or record written from token [from] to [to] (`Pair(1, 2)`: "1", "2"), or none
+    fn argumentTexts(from: Int, to: Int): List<String> {
+        var paren = from
+        while paren < to && tokens[paren].type != LPAREN {
+            paren += 1
+        }
+        if paren >= to || tokens[to - 1].type != RPAREN {
+            return []
+        }
+        let out = mutableListOf<String>()
+        var depth = 0
+        var start = paren + 1
+        for i in paren + 1..<to - 1 {
+            let t = tokens[i].type
+            if t == LPAREN || t == LBRACKET || t == LBRACE {
+                depth += 1
+            } else if t == RPAREN || t == RBRACKET || t == RBRACE {
+                depth -= 1
+            } else if t == COMMA && depth == 0 {
+                out.add(argText(start, i))
+                start = i + 1
+            }
+        }
+        out.add(argText(start, to - 1))
+        return out
+    }
+
+    // One argument's code, without a record field's `name:`
+    fn argText(from: Int, to: Int): String {
+        if to - from > 2 && tokens[from].type == IDENTIFIER && tokens[from + 1].type == COLON {
+            return tokensText(from + 2, to)
+        }
+        return tokensText(from, to)
     }
 
     fn returnStatement(): Stmt {
@@ -2103,6 +2330,24 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         // `f(x) { ... }` passes the lambda as the last argument
         if check(LBRACE) && allowTrailingLambda {
             args.add(lambda())
+        }
+        // assertSnapshot(value) in a test: its snapshot's name goes in as a second argument
+        let isSnapshot = match callee {
+            Variable(n, _, _) -> n == "assertSnapshot"
+            _ -> false
+        }
+        if args.size == 1 && named.isEmpty() && isSnapshot {
+            let testName = snapshotTest
+            if testName != null {
+                snapshotCount += 1
+                let suffix = if snapshotCount == 1 { "" } else { " #{snapshotCount}" }
+                let cases = snapshotCases
+                args.add(if cases == null {
+                    StringLit(testName + suffix, paren.pos, nextId())
+                } else {
+                    Index(ListLit(cases.map({ c -> StringLit(c + suffix, paren.pos, nextId()) }), paren.pos, nextId()), Variable("__case", paren.pos, nextId()), paren.pos, nextId())
+                })
+            }
         }
         return CallNode(callee, args, paren.pos, named, typeArgs, namedPos, nextId())
     }

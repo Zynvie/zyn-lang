@@ -1,0 +1,29 @@
+import std.concurrent.{retry, timeout}
+import std.time.{seconds, milliseconds, sleep}
+
+var calls = 0
+
+fn flaky(): Int {
+    calls += 1
+    if calls < 3 {
+        panic("not yet ({calls})")
+    }
+    return calls
+}
+
+test "retry" {
+    assertEq(retry(5, { flaky() }), 3)
+}
+
+test "retry gives up" {
+    calls = -10
+    retry(2, { flaky() }, delay = 10.milliseconds)
+}
+
+test "timeout" {
+    assertEq(timeout(1.seconds, { 42 }), 42)
+}
+
+test "too slow" {
+    timeout(50.milliseconds, { sleep(2.seconds) })
+}

@@ -143,6 +143,42 @@ Check what you wait for in a loop, as above: another task may have got there fir
 
 Mistakes that would make a task wait forever are errors instead: locking a lock the task holds already, unlocking one it doesn't hold, and waiting or notifying without the condition's lock.
 
+## Retrying and time limits
+
+`retry` runs code again when it fails, for work that fails now and then, like a request to a busy server. It gives the first value that works; if every try fails, it fails with the last error. `delay` waits between tries, twice as long each time (`backoff` changes how much longer):
+
+```zyn
+import std.concurrent.{retry}
+import std.time.{milliseconds}
+
+var tries = 0
+
+fn connect(): String {
+    tries += 1
+    if tries < 3 {
+        panic("busy")
+    }
+    return "connected after {tries} tries"
+}
+
+fn main() {
+    println(retry(5, { connect() }, delay = 10.milliseconds))
+}
+```
+
+`timeout` fails if code takes longer than it should, which also keeps a [test](testing.md) of something slow from hanging:
+
+```zyn test
+import std.concurrent.{timeout}
+import std.time.{seconds}
+
+test "answers quickly" {
+    assertEq(timeout(2.seconds, { 6 * 7 }), 42)
+}
+```
+
+The code runs in a task of its own. One that takes too long isn't stopped: `timeout` stops waiting for it, and it ends on its own, or when the program does.
+
 ## In each backend
 
 Natively and on the JVM, tasks are threads that run at the same time on every core. `zyn run` runs tasks too, and they wait for programs, input and `sleep` at the same time, but the interpreter runs the code of one task at a time, switching between them often: a program gives the same results, but only gets faster from tasks once it's built.

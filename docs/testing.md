@@ -39,6 +39,18 @@ Editors run them from the code too: "▶ Run test" above each test in VS Code, �
 | `assert(condition, message)` | `condition` is false, with your message |
 | `assertEq(actual, expected)` | the two aren't equal; shows both |
 
+When `assert(condition)` fails without a message, it shows what each part of the condition was, so the reason is right there:
+
+```zyn test
+let items = [1, 2, 3]
+
+test "room for one more" {
+    assert(items.size + 1 <= 3)
+}
+```
+
+Each part is worked out once, as it would be anyway, so a condition with side effects behaves the same. Parts that weren't reached (the right side of an `&&` whose left side was false) aren't shown. This works in programs too, not only in tests.
+
 ## When a test fails
 
 Each test runs on its own: a failing (or crashing) test is reported, and the others still run. `zyn test` ends with exit code 1 if any test failed, so it works in scripts and CI. In a project, it also writes [JUnit reports](projects.md#test-reports) that CI services show.
@@ -59,6 +71,139 @@ test "average of nothing" {
 }
 ```
 
+## Snapshots
+
+`assertSnapshot(value)` checks a value against what it was the last time the test ran: its *snapshot*. The first run writes the snapshot, and later runs fail if the value changed, showing the old and new text. It suits values that are long to write out by hand, like a report or a rendered page:
+
+```zyn ignore
+fn receipt(items: Map<String, Int>): String =
+    items.map({ name, price -> "{name}: {price}" }).joinToString("\n")
+
+test "a receipt" {
+    assertSnapshot(receipt(["tea": 3, "cake": 4]))
+}
+```
+
+The snapshots of `shop.zyn`'s tests are kept in `__snapshots__/shop.zyn.snap` beside it, named after their tests, as text that's easy to read in a review. Check the file in with the tests. When a change is on purpose, `zyn test --update` writes the changed snapshots anew:
+
+```bash
+zyn test --update shop.zyn
+```
+
+A value is compared as text (what `"{value}"` shows), and `assertSnapshot` goes directly in a test (or a [test for each case](#a-test-for-each-case), where each case has its own snapshot).
+
+## Before and after each test
+
+A `beforeEach` block runs before every test of the file, and an `afterEach` block after every test, even one that failed. They set up and clean up what the tests share:
+
+```zyn test
+let cart = mutableListOf<String>()
+
+beforeEach {
+    cart.clear()
+    cart.add("tea")
+}
+
+afterEach {
+    println("cart had {cart.size}")
+}
+
+test "adding" {
+    cart.add("cake")
+    assertEq(cart.size, 2)
+}
+
+test "starts with tea" {
+    assertEq(cart.first(), "tea")
+}
+```
+
+A failure in `beforeEach` fails the test, and a failure in `afterEach` fails a test that had passed. A file has at most one of each.
+
+## A test for each case
+
+`test "name" for x in [...]` runs the same test once for each value of a list, as tests of their own. `{x}` in the name shows the value's code:
+
+```zyn test
+fn isLeapYear(year: Int): Bool = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+
+test "{year} is a leap year" for year in [2000, 2024, 1996] {
+    assert(isLeapYear(year))
+}
+
+test "{year} isn't" for year in [1900, 2023] {
+    assert(!isLeapYear(year))
+}
+```
+
+A case with several values is taken apart like in a [destructuring declaration](data-and-enums.md#destructuring), and each name can go in the test's name:
+
+```zyn test
+test "{a} + {b} is {sum}" for (a, b, sum) in [(a: 1, b: 2, sum: 3), (a: 2, b: 2, sum: 4)] {
+    assertEq(a + b, sum)
+}
+```
+
+Without `{...}` in the name, each test's name ends with its case, like `adds [Pair(1, 2)]`. The cases are written as a list (`[...]`) so the tests are known before they run.
+
+## Examples in doc comments
+
+A ```` ```zyn ```` example in a `///` comment is a test too: `zyn test` runs each one, so the examples in your docs can't go out of date.
+
+```zyn
+/// The area of a square with sides of [side].
+///
+/// ```zyn
+/// assertEq(area(3), 9)
+/// ```
+fn area(side: Int): Int = side * side
+```
+
+The test is named after what the comment documents (`area example`, then `area example 2` for a second one), so `zyn test --only "area example"` runs just that one. An example sees the file's declarations and imports, and can add imports of its own at its top. A mistake in an example is shown at its line in the file, like any other.
+
+Examples marked ```` ```zyn ignore ````, and examples in other languages (```` ```text ````, ```` ```json ````), aren't run. `zyn doc` shows all of them.
+
+## Benchmarks
+
+A `bench` block is code to time. `zyn bench` runs each one over and over and shows how long one run takes:
+
+```zyn ignore
+fn fib(n: Int): Int = if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+
+bench "fib 15" {
+    fib(15)
+}
+
+bench "sort 1000 numbers" {
+    (0..<1000).map({ i -> (i * 7919) % 1000 }).sorted()
+}
+```
+
+```text
+$ zyn bench --native fib.zyn
+Running 2 benchmarks in fib.zyn
+  fib 15                  4.35 µs/run  ±5.8%  (69,632 runs)
+  sort 1000 numbers       84.9 µs/run  ±5.0%  (3,584 runs)
+```
+
+Each bench is warmed up first, then timed in batches for about a second (`--time 3` for three). The `±` is how much the batches differ: a big one means the timing is noisy, so run it again or for longer. `--only "fib 15"` times just one, and `--native` or `--jvm` time the compiled program, which is what matters for speed: the interpreter is much slower.
+
+`zyn bench` runs the file's declarations and benches, not its `main`, tests or loose code; `zyn run` and `zyn test` leave the benches out.
+
+## Slow and flaky code
+
+A test of something that might hang can put a time limit on it with [`timeout`](concurrent.md#retrying-and-time-limits) from `std.concurrent`, and code that fails now and then (like a request over the network) can be tried again with `retry`:
+
+```zyn ignore
+import std.concurrent.{retry, timeout}
+import std.time.{seconds}
+
+test "the server answers" {
+    let page = timeout(5.seconds, { retry(3, { download(url) }) })
+    assert(page.contains("Welcome"))
+}
+```
+
 ## What runs in test mode
 
 `zyn test` sets up the file's declarations and top-level `let`s and `var`s, then runs each test. Loose statements and `main` don't run, so a program's tests don't start the program.
@@ -76,6 +221,49 @@ test "tax" {
     assertEq(withTax(100.0), 125.0)
 }
 ```
+
+## Coverage
+
+`zyn test --coverage` runs the tests and then shows which lines of your code they ran: for each file, the share of its lines that ran, and the ones that didn't.
+
+```
+$ zyn test --coverage
+Running 3 tests in src/shop.zyn
+  ✓ total of a basket
+  ✓ empty basket
+  ✓ discount
+
+3 passed, 0 failed
+
+Coverage: 90% of lines (18 of 20)
+  src/shop.zyn        100%
+  src/util/money.zyn   75%   not run: 12-13
+LCOV: build/coverage/lcov.info
+```
+
+The lines counted are those of the statements in functions, methods, `init` blocks and lambdas, as they run in the tests. The tests themselves don't count, and neither does code at the top of a file, which `zyn test` doesn't run.
+
+It also writes the coverage as LCOV, which CI services and editor extensions read: to `build/coverage/lcov.info` in a project, and to `.zyn/coverage/lcov.info` in the current folder otherwise. In VS Code, "Run with Coverage" in the Test Explorer shows it in the editor: lines that ran and lines that didn't are marked in the gutter, and each file's share is shown in the explorer.
+
+Coverage is measured as the tests run with the interpreter, so it can't be used with `--jvm` or `--native`, and a file that uses Java (which always runs on the JVM) isn't measured.
+
+## Only the tests a change affects
+
+In a big project, running every test after each change takes a while. `zyn test --changed` runs only the test files the uncommitted changes affect: a file you changed, and every file that imports one, directly or through other files (the imports in its [doc examples](#examples-in-doc-comments) count too). It asks git which files changed, so the project has to be in a git repository:
+
+```
+$ zyn test --changed
+Running 1 test in src/greet.zyn
+  ✓ shout
+
+1 passed, 0 failed
+```
+
+`zyn test --affected-by src/util/text.zyn` does the same for the files you name instead. Add `--list` to see which test files would run without running them. A change to anything that isn't a `.zyn` source file, like `build.zyn` or `zyn.lock`, could affect any test, so then every test runs.
+
+Outside a project, both look for test files in the current folder and the folders in it.
+
+In VS Code, turn on the watch button in the Test Explorer (or "Run Tests in Watch Mode" on a test): each time you save a `.zyn` file, the tests it affects run again.
 
 ## Testing compiled code
 

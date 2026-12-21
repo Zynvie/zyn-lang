@@ -26,6 +26,7 @@ import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
 import project.{Project, BUILD_FILE, BUILD_INFO_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, JAVA_PROPERTIES, RESOURCES_PROPERTIES, RESOURCES_FUNCTIONS, JAR_PROPERTIES, VALUE_FUNCTIONS, PREPARE_FUNCTIONS, TASK_FUNCTIONS, readProject, findProjectDir, importRoot, sourceFiles, addFilesIn, buildInfoSource}
 import report.{catchingErrors, StopError}
 import deps.{expandClasspath, projectClasspaths}
+import script.{scriptHeader, scriptClasspaths}
 import maven.{localRepository}
 import gen.zig.{zynHome}
 import check.java.{javaImportRank, JavaClass, JType}
@@ -45,6 +46,7 @@ import lsp.completions.{keywordPlace, placeKeywords, placeTemplates}
 import lsp.refactorings.{refactoringsAt, projectRefactoringsAt, FileEdits, signatureAt, changeSignatureTo}
 import lsp.move.{movableAt, moveDeclarationTo, suggestedTarget, targetFile}
 import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, typeParamsText, callSuffixOf, fnSignature}
+import explain.{errorCode}
 
 // ---- Messages ----
 
@@ -319,6 +321,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     // Set when the editor sends exit: 0 after a shutdown request, 1 otherwise
     var exitCode: Int? = null
     let projects = mutableMapOf<String, ProjectState>()
+    // Scripts' libraries (// dep: lines), by script and list
+    let scriptJars = mutableMapOf<String, List<String>>()
     // The index of each project, by its folder ("" for files outside projects), kept until a document changes
     let projectIndexes = mutableMapOf<String, SymbolIndex>()
     // The last whole index of each project, kept after a change (until the project is checked again) for the
@@ -1154,6 +1158,30 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     fn analyze(uri: String): Analysis = analyzeDocument(uri, docs[uri] ?? "", docs, null)
 
+    // The jars of the libraries the script [path] lists at its top, resolved once for each list (from zyn.lock and
+    // the jars already downloaded if it can, else downloaded now)
+    fn scriptClasspath(path: String, text: String): List<String> {
+        let header = scriptHeader(text)
+        if header.dependencies.isEmpty() {
+            return []
+        }
+        let key = "{path}\n{header.dependencies.joinToString(",")}\n{header.repositories.joinToString(",")}"
+        let known = scriptJars[key]
+        if known != null {
+            return known
+        }
+        var found = scriptClasspaths(path, text, true, { line -> eprintln(line) })
+        if found is Err {
+            found = scriptClasspaths(path, text, false, { line -> eprintln(line) })
+        }
+        let jars = match found {
+            Ok(paths) -> paths?.tests ?? []
+            Err(_) -> []
+        }
+        scriptJars[key] = jars
+        return jars
+    }
+
     // Forgets what's known of the project [file] is in, if it's in one, so it's read again when needed (with its
     // Java files compiled again, if they changed). False if it isn't in a known project
     fn forgetProjectOf(file: String): Bool {
@@ -1213,7 +1241,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
             }
         }
-        return analyzeText(uri, text, file, baseDir, virtual, probe, (classpath + (state?.classpath ?? [])).distinct(), state?.libraries ?? mutableMapOf(),
+        // A script outside a project: the libraries its // dep: lines list
+        let scriptJars = if state == null && path != null { scriptClasspath(path, text) } else { [] }
+        return analyzeText(uri, text, file, baseDir, virtual, probe, (classpath + (state?.classpath ?? []) + scriptJars).distinct(), state?.libraries ?? mutableMapOf(),
             state?.project?.inspections ?? mutableMapOf<String, String>())
     }
 
@@ -1326,8 +1356,10 @@ class LanguageServer(let output: (Json) -> Unit) {
             // In a strict project warnings are errors (hints stay hints)
             diagnostic["severity"] = jint(if d.kind == "Hint" { 4 } else if warning && !strict { 2 } else { 1 })
             diagnostic["source"] = jstr("zyn")
-            if d.code.isNotEmpty() {
-                diagnostic["code"] = jstr(d.code)
+            // An inspection's name, or a common mistake's code (zyn explain tells more)
+            let code = if d.code.isNotEmpty() { d.code } else { errorCode(d.kind, d.message) ?? "" }
+            if code.isNotEmpty() {
+                diagnostic["code"] = jstr(code)
             }
             diagnostic["message"] = jstr(if warning { d.message } else { "{d.kind}: {d.message}" })
             // Editors gray out what isn't needed and strike out what's deprecated
@@ -5369,6 +5401,11 @@ let SNIPPETS = [
     "for": ["for item in items \{ \}", "for $\{1:item\} in $\{2:items\} \{\n    $0\n\}"],
     "if": ["if condition \{ \}", "if $\{1:condition\} \{\n    $0\n\}"],
     "while": ["while condition \{ \}", "while $\{1:condition\} \{\n    $0\n\}"],
+    "defer": ["defer \{ \}", "defer \{\n    $0\n\}"],
+    "beforeEach": ["beforeEach \{ \}", "beforeEach \{\n    $0\n\}"],
+    "afterEach": ["afterEach \{ \}", "afterEach \{\n    $0\n\}"],
+    "bench": ["bench \"...\" \{ \}", "bench \"$\{1:name\}\" \{\n    $0\n\}"],
+    "object": ["object Name \{ \}", "object $\{1:Name\} \{\n    $0\n\}"],
 ]
 
 // What each kind of dependency in build.zyn means

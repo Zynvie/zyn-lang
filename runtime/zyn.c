@@ -423,6 +423,14 @@ static const char* tests_file;
 static void add_bytes(ZynBuilder* sb, const char* text) { zyn_sb_add_bytes(sb, text, (int64_t)strlen(text)); }
 
 /** Runs each test, catching its errors, then prints the results like the interpreter does. */
+static void (*tests_before)(void);
+static void (*tests_after)(void);
+
+void zyn_set_test_hooks(void (*before)(void), void (*after)(void)) {
+    tests_before = before;
+    tests_after = after;
+}
+
 static void run_tests(void) {
     tests_init();
     char** failures = zyn_alloc(sizeof(char*) * (size_t)(tests_count + 1));
@@ -435,10 +443,26 @@ static void run_tests(void) {
         if (setjmp(test.jump) == 0) {
             catcher = &test;
             testing = true;
+            if (tests_before != NULL) tests_before();
             tests_fns[i]();
         } else {
             failures[i] = zyn_alloc_atomic(strlen(caught) + 1);
             strcpy(failures[i], caught);
+        }
+        /* afterEach runs whatever happened; if it fails, so does a test that passed */
+        if (tests_after != NULL) {
+            Catcher cleanup;
+            cleanup.outer = NULL;
+            cleanup.test = true;
+            zyn_depth = 0;
+            if (setjmp(cleanup.jump) == 0) {
+                catcher = &cleanup;
+                testing = true;
+                tests_after();
+            } else if (failures[i] == NULL) {
+                failures[i] = zyn_alloc_atomic(strlen(caught) + 1);
+                strcpy(failures[i], caught);
+            }
         }
         catcher = NULL;
         testing = false;

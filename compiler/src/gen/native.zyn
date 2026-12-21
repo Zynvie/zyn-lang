@@ -635,6 +635,12 @@ class NativeCompiler(let checker: Checker, let file: String) {
             let n = main.statements.count({ s -> s is TestDecl })
             let names = if n == 0 { "NULL" } else { "zyn_test_names" }
             let tests = if n == 0 { "NULL" } else { "zyn_tests" }
+            // beforeEach and afterEach blocks, as __beforeEach() and __afterEach()
+            let before = functions["__beforeEach"]
+            let after = functions["__afterEach"]
+            if before != null || after != null {
+                out.appendLine("    zyn_set_test_hooks({if before != null { cName(before) } else { "NULL" }}, {if after != null { cName(after) } else { "NULL" }});")
+            }
             out.appendLine("    return zyn_start_tests(zyn_test_init, {n}, {names}, {tests}, {cString(file)});")
         } else {
             out.appendLine("    return zyn_start(zyn_run);")
@@ -843,6 +849,11 @@ class NativeCompiler(let checker: Checker, let file: String) {
 
     // Calls the init function of each file [fileKey] imports, in order (each runs once)
     fn initImports(fileKey: String, sb: StringBuilder) {
+        // The prelude's top-level values first (like the object power asserts use), wherever the program starts
+        let prelude = fileNumbers[PRELUDE_FILE]
+        if fileKey != PRELUDE_FILE && prelude != null {
+            sb.appendLine("    zyn_init_{prelude}();")
+        }
         for f in checker.importsOf[fileKey] ?? [] {
             sb.appendLine("    zyn_init_{fileNumbers[f] ?? 0}();")
         }

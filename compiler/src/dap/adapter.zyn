@@ -767,6 +767,10 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         if i.frames.isEmpty() || noDebug {
             return
         }
+        // The program's own frame stays on its code while the prelude sets up its objects
+        if i.frames.size == 1 && pos.file == PRELUDE_FILE {
+            return
+        }
         let frame = i.frames[i.frames.size - 1]
         let newLine = frame.line != pos.line || frame.file != pos.file
         frame.line = pos.line

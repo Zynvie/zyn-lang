@@ -678,7 +678,6 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         header(text)
         text.add("public final class {shortName} \{", 1)
         let shapesText = mutableListOf<JLine>()
-        let hasCode = file.key != PRELUDE_FILE
         for stmt in file.statements {
             match stmt {
                 FnDecl(f) -> function(f)
@@ -699,9 +698,8 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
                 _ -> {}
             }
         }
-        if hasCode {
-            runFunctions()
-        }
+        // (The prelude too: its top-level values are set by its zyn$init(), which every file's calls first)
+        runFunctions()
         if file.key == "" {
             testFunctions()
             members.add("    public static void main(java.lang.String[] args) \{", 0)
@@ -792,6 +790,10 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
 
     // Calls each imported file's zyn$init(), in order (each runs once)
     fn initImports(gen: JavaFnGen) {
+        // The prelude's top-level values first (like the object power asserts use), wherever the program starts
+        if file.key != PRELUDE_FILE && jc.classes.containsKey(PRELUDE_FILE) {
+            gen.emit("{jc.classes[PRELUDE_FILE] ?? jc.classFor(PRELUDE_FILE)}.zyn$init();")
+        }
         for f in checker.importsOf[file.key] ?? [] {
             gen.emit("{jc.classes[f] ?? jc.classFor(f)}.zyn$init();")
         }
@@ -864,6 +866,17 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
                     members.addAll(tg.out)
                     members.add("    \}", at.line)
                     names.add(javaString(name))
+                }
+                _ -> {}
+            }
+        }
+        // beforeEach and afterEach blocks (the hidden __beforeEach() and __afterEach()), which the runner calls
+        for s in file.statements {
+            match s {
+                FnDecl(f) if f.name == "__beforeEach" || f.name == "__afterEach" -> {
+                    members.add("    public static void zyn${f.name.substring(2)}() \{", f.pos.line)
+                    members.add("        {jc.methodNames[f.id] ?? f.name}();", f.pos.line)
+                    members.add("    \}", f.pos.line)
                 }
                 _ -> {}
             }

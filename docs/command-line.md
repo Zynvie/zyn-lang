@@ -9,11 +9,13 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 | `zyn run app.zyn [args...]` | Checks and runs a program. What comes after the file goes to the program |
 | `zyn app.zyn [args...]` | The same as `zyn run` |
 | `zyn test app.zyn` | Runs the program's `test` blocks |
+| `zyn bench app.zyn` | Times the program's [`bench` blocks](testing.md#benchmarks) |
 | `zyn build app.zyn` | Compiles the program to `app.jar` |
 | `zyn build --native app.zyn` | Compiles the program to an executable that needs no Java |
 | `zyn init [name]` | Makes a [project](projects.md): a `build.zyn` and `src/main.zyn` |
 | `zyn init --from <template> [name]` | Makes a project from a [template](projects.md#starting-from-a-template): a folder or a git repository's URL |
 | `zyn check [app.zyn]` | Checks a program for errors and warnings without running it; in a project without a file, all its files |
+| `zyn explain [CODE]` | Says more about an [error code](error-codes.md), like `zyn explain Z0201`; without a code, lists them |
 | `zyn doc` | In a project: writes its [API pages](projects.md#api-pages) to `build/doc` |
 | `zyn deps` | In a project: resolves its dependencies and shows them as a tree |
 | `zyn publish [--local]` | In a project: uploads its library to the repositories of its [publishing block](projects.md#publishing-a-library) |
@@ -47,14 +49,20 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | `--jvm` | `run`, `test` | Compile to JVM bytecode and run that, instead of interpreting |
 | `--strict` | `run`, `test`, `build`, `check` | Warnings are errors: stop with exit code 65 if there are any (see [strict mode](projects.md#strict-mode)) |
 | `--unchecked` | `run`, `test`, `build` | Leave out the checks of [`where` conditions](functions.md#where-conditions) |
-| `--only "name"` | `test` | Run only the test with this name (in a project without a file: wherever it is) |
+| `--only "name"` | `test`, `bench` | Run only the test (or bench) with this name (for tests in a project without a file: wherever it is) |
+| `--coverage` | `test` | Show which lines the tests ran, and write them as LCOV: see [coverage](testing.md#coverage) |
+| `--changed` | `test` | Run only the tests the uncommitted changes (as git sees them) affect: see [testing](testing.md#only-the-tests-a-change-affects) |
+| `--affected-by <file>` | `test` | Run only the tests a change to this file affects. Give it more than once for several files |
+| `--list` | `test` | With `--changed` or `--affected-by`: print the test files that would run, instead of running them |
+| `--time <seconds>` | `bench` | Time each bench for about this long (1 second by default) |
+| `--update` | `test` | Write the [snapshots](testing.md#snapshots) of `assertSnapshot` that changed anew, instead of failing |
 | `--native` | `run`, `test`, `build` | Compile to a native executable (Zig is downloaded if needed, see [Native programs](native.md)) |
 | `--classpath <jars>` | `run`, `test`, `build` | Java libraries to use, separated by `:` (`;` on Windows). `libs/*` means every jar in `libs`, `libs/**` also those in its subfolders |
 | `-o <file>` | `build` | Where to write the jar or executable (by default next to the `.zyn` file) |
 | `--no-runtime` | `build` | Leave Zyn's runtime out of the jar (for when something else provides it) |
 | `--debug` | `build --native` | An executable for a C debugger like lldb or gdb, whose breakpoints and stack traces use your `.zyn` files and lines: see [Native programs](native.md) |
 | `--target <system>` | `build --native` | Build for another system: `linux`, `windows`, `macos`, `linux-arm` or `macos-arm`. Several, separated by commas (or `all`), build an executable for each, named after it (`app-linux`, `app-windows.exe`) |
-| `--offline` | `run`, `test`, `build`, `deps` | In a project: don't download anything, use what's already there |
+| `--offline` | `run`, `test`, `build`, `deps` | In a project (or a [script](#scripts) with libraries): don't download anything, use what's already there |
 | `--update` | `deps` | Check the repositories for newer snapshots |
 | `--outdated` | `deps` | Show the libraries that have newer versions |
 | `--why <library>` | `deps` | Show how a library comes into the project, and which version is used |
@@ -65,6 +73,28 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | `-o <folder>` | `doc` | Where to write the API pages (by default `build/doc`) |
 
 Programs that use [Java classes](java-interop.md) always run through the JVM compiler, also with a plain `zyn run`.
+
+## Scripts
+
+A single `.zyn` file can be a script: with a `#!` line at its top, and the file made executable (`chmod +x`), it runs as a command of its own. It can use Maven libraries without a project too, listed in the comments at its top:
+
+```zyn ignore
+#!/usr/bin/env zyn
+// Prints a list as JSON
+// dep: com.google.code.gson:gson:2.11.0
+
+jimport com.google.gson.Gson
+
+fn main() {
+    println(Gson().toJson(listOf(1, 2, 3)))
+}
+```
+
+```bash
+./to-json.zyn
+```
+
+Each `// dep: group:name:version` line is a library, as `implementation(...)` would be in a [build file](projects.md#dependencies), with the libraries it needs. They come from Maven Central, and from the repositories of `// repo: https://...` lines. The first run downloads them; later runs use the versions it picked (its `zyn.lock` is kept in Zyn's own folder, `~/.zyn/scripts`). The lines only count in the comments before the first line of code, and only outside a project, where `build.zyn` lists the dependencies. Editors use the libraries too.
 
 ## Program arguments
 

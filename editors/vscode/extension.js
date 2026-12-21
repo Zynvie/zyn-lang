@@ -16,6 +16,7 @@ const vscode = require('vscode');
 const { LanguageClient } = require('vscode-languageclient/node');
 const { spawn } = require('child_process');
 const path = require('path');
+const fs = require('fs');
 
 let client;
 
@@ -134,15 +135,16 @@ function updateTests(controller, uri, text) {
   file.children.replace(children);
 }
 
-/** Runs `zyn test` on [file] (only the test named [only], if given): its output, as it comes, and its exit code. */
-function runTests(file, only, onOutput, token) {
+/** Runs `zyn test` on [file] (only the test named [only], if given; with --coverage if [coverage]): its output, as it comes, its exit code, and the folder it ran in. */
+function runTests(file, only, onOutput, token, coverage) {
   return new Promise((resolve) => {
-    const args = ['test'];
+    const args = coverage ? ['test', '--coverage'] : ['test'];
     if (only !== undefined) args.push('--only', only);
     args.push(file);
     const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
     const shell = process.platform === 'win32';
-    const child = spawn(zynCommand(), shell ? args.map(quote) : args, { cwd: folder ? folder.uri.fsPath : path.dirname(file), shell });
+    const options = { cwd: folder ? folder.uri.fsPath : path.dirname(file), shell };
+    const child = spawn(zynCommand(), shell ? args.map(quote) : args, options);
     let output = '';
     const take = (data) => {
       const text = data.toString();
@@ -154,13 +156,65 @@ function runTests(file, only, onOutput, token) {
     const cancel = token.onCancellationRequested(() => child.kill());
     child.on('error', (err) => {
       cancel.dispose();
-      resolve({ output: output + err.message, code: -1 });
+      resolve({ output: output + err.message, code: -1, cwd: options.cwd });
     });
     child.on('close', (code) => {
       cancel.dispose();
-      resolve({ output, code });
+      resolve({ output, code, cwd: options.cwd });
     });
   });
+}
+
+/** The test files a change to [file] affects (by `zyn test --affected-by FILE --list`), as normalized paths. */
+function affectedFiles(file) {
+  return new Promise((resolve) => {
+    // From the file's project folder (the nearest with a build.zyn), or else its workspace folder
+    let cwd = null;
+    for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+      if (fs.existsSync(path.join(dir, 'build.zyn'))) {
+        cwd = dir;
+        break;
+      }
+      if (path.dirname(dir) === dir) break;
+    }
+    if (cwd === null) {
+      const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
+      cwd = folder ? folder.uri.fsPath : path.dirname(file);
+    }
+    const args = ['test', '--affected-by', file, '--list'];
+    const shell = process.platform === 'win32';
+    const child = spawn(zynCommand(), shell ? args.map(quote) : args, { cwd, shell });
+    let output = '';
+    child.stdout.on('data', (data) => (output += data.toString()));
+    child.on('error', () => resolve(new Set()));
+    child.on('close', () => {
+      const files = output.split(/\r?\n/).filter((line) => line.trim() !== '').map((line) => path.normalize(path.resolve(cwd, line.trim())));
+      resolve(new Set(files));
+    });
+  });
+}
+
+/** Adds the lines of the LCOV file that zyn test --coverage named ("LCOV: path") to [lines]: by file, each line's run count. */
+function readLcov(output, cwd, lines) {
+  const m = /^LCOV: (.*)$/m.exec(output);
+  if (!m) return;
+  let text;
+  try {
+    text = fs.readFileSync(path.resolve(cwd, m[1].trim()), 'utf8');
+  } catch (e) {
+    return;
+  }
+  let ran = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith('SF:')) {
+      const file = path.normalize(line.substring(3));
+      if (!lines.has(file)) lines.set(file, new Map());
+      ran = lines.get(file);
+    } else if (line.startsWith('DA:') && ran) {
+      const [n, count] = line.substring(3).split(',').map(Number);
+      ran.set(n, Math.max(ran.get(n) || 0, count));
+    }
+  }
 }
 
 /** What `zyn test` printed of each test: `✓ name` or `✗ name` and the lines under it. */
@@ -246,8 +300,10 @@ function createTests(context) {
     return byFile;
   };
 
-  const run = async (request, token) => {
+  const runOnce = async (request, token, coverage) => {
     const testRun = controller.createTestRun(request);
+    // With coverage: the lines that ran (or not) of each file, from the LCOV each zyn test --coverage writes
+    const lines = new Map();
     for (const [fileItem, wanted] of wantedByFile(request)) {
       if (token.isCancellationRequested) break;
       const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === fileItem.uri.toString());
@@ -261,7 +317,8 @@ function createTests(context) {
         if (token.isCancellationRequested) break;
         batch.items.forEach((c) => testRun.started(c));
         const started = Date.now();
-        const { output, code } = await runTests(fileItem.uri.fsPath, batch.only, (text) => testRun.appendOutput(text.replace(/\r?\n/g, '\r\n')), token);
+        const { output, code, cwd } = await runTests(fileItem.uri.fsPath, batch.only, (text) => testRun.appendOutput(text.replace(/\r?\n/g, '\r\n')), token, coverage);
+        if (coverage) readLcov(output, cwd, lines);
         const results = readResults(output);
         const took = Date.now() - started;
         for (const c of batch.items) {
@@ -274,9 +331,39 @@ function createTests(context) {
         }
       }
     }
+    for (const [file, ran] of lines) {
+      const details = [...ran].sort((a, b) => a[0] - b[0]).map(([line, count]) => new vscode.StatementCoverage(count, new vscode.Position(line - 1, 0)));
+      const covered = details.filter((d) => d.executed > 0).length;
+      const fileCoverage = new vscode.FileCoverage(vscode.Uri.file(file), new vscode.TestCoverageCount(covered, details.length));
+      fileCoverage.details = details;
+      testRun.addCoverage(fileCoverage);
+    }
     testRun.end();
   };
-  controller.createRunProfile('Run', vscode.TestRunProfileKind.Run, run, true);
+  // Run with "watch" on (continuous run): each time a .zyn file is saved, the tests it affects run again (those in
+  // the file itself and in the files that import it, as zyn test --affected-by says), of the ones the request has
+  const run = async (request, token) => {
+    if (!request.continuous) return runOnce(request, token);
+    const listener = vscode.workspace.onDidSaveTextDocument(async (doc) => {
+      if (doc.languageId !== 'zyn' || doc.uri.scheme !== 'file') return;
+      const files = await affectedFiles(doc.uri.fsPath);
+      const include = [];
+      for (const [fileItem, wanted] of wantedByFile(request)) {
+        if (files.has(path.normalize(fileItem.uri.fsPath))) include.push(...(wanted || [fileItem]));
+      }
+      if (include.length > 0 && !token.isCancellationRequested) {
+        await runOnce(new vscode.TestRunRequest(include, request.exclude, request.profile), token);
+      }
+    });
+    token.onCancellationRequested(() => listener.dispose());
+  };
+  const profile = controller.createRunProfile('Run', vscode.TestRunProfileKind.Run, run, true);
+  profile.supportsContinuousRun = true;
+  // "Run with Coverage" (on VS Code versions that have it): the lines the tests ran are shown in the editor
+  if (vscode.TestRunProfileKind.Coverage !== undefined) {
+    const coverageProfile = controller.createRunProfile('Coverage', vscode.TestRunProfileKind.Coverage, (request, token) => runOnce(request, token, true), true);
+    coverageProfile.loadDetailedCoverage = async (testRun, fileCoverage) => fileCoverage.details || [];
+  }
   controller.createRunProfile('Debug', vscode.TestRunProfileKind.Debug, async (request) => {
     // One test (or one file's tests) in the debugger
     for (const [fileItem, wanted] of wantedByFile(request)) {

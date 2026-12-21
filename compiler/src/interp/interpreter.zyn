@@ -15,6 +15,7 @@ import std.concurrent.{Condition, Lock, cpuCount, spawn}
 import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
 import interp.values.{ZRange, ZBytes, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, ZAlias, typeName, showRef}
+import check.builtins.{PRELUDE_FILE}
 
 let FLOW_BREAK = 1
 let FLOW_CONTINUE = 2
@@ -44,6 +45,24 @@ open class DebugHooks {
     open fn exiting(code: Int) {}
     // An error the program made, before it stops the program (or runCatching catches it)
     open fn error(kind: String, message: String, pos: Pos) {}
+}
+
+// zyn test --coverage: the lines of each file that ran (the line of each statement that started), by the file's
+// path. [pathOf] gives a file's path from its name in positions (like "util/text.zyn")
+class Coverage(var pathOf: (String) -> String?) {
+    let lines = mutableMapOf<String, MutableSet<Int>>()
+
+    fn hit(pos: Pos) {
+        let path = pathOf(pos.file)
+        if path != null {
+            let known = lines[path]
+            if known != null {
+                known.add(pos.line)
+            } else {
+                lines[path] = mutableSetOf(pos.line)
+            }
+        }
+    }
 }
 
 // The debugger running the program, if there is one
@@ -140,6 +159,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // The debugger running the program, if there is one (see DebugHooks)
     var debugger: DebugHooks? = null
+    // zyn test --coverage: where the lines that run are noted
+    var coverage: Coverage? = null
     // The functions running, outermost first (only kept for a debugger)
     let frames = mutableListOf<Frame>()
     // How many runCatching calls the code running is in
@@ -334,14 +355,32 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     if debugger != null {
                         frames.add(Frame("test \"{name}\"", scope, at))
                     }
-                    let ran = catchingErrors({ executeBlock(body, scope) })
+                    // beforeEach runs first, as part of the test; afterEach runs after it whatever happened
+                    let before = globals.values["__beforeEach"]
+                    let after = globals.values["__afterEach"]
+                    var ran = catchingErrors({
+                        if before != null {
+                            callValue(before.value, [], at, [])
+                        }
+                        executeBlock(body, scope)
+                    })
                     dropFrames(depth)
+                    if ran is Err {
+                        recover()
+                    }
+                    if after != null {
+                        here = globals
+                        let cleanup = catchingErrors({ callValue(after.value, [], at, []) })
+                        if cleanup is Err {
+                            recover()
+                            if ran is Ok {
+                                ran = cleanup
+                            }
+                        }
+                    }
                     match ran {
                         Ok(_) -> results.add(TestResult(name, null))
-                        Err(e) -> {
-                            recover()
-                            results.add(TestResult(name, e))
-                        }
+                        Err(e) -> results.add(TestResult(name, e))
                     }
                 }
                 _ -> {}
@@ -440,8 +479,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         var last: Any? = UNIT
         let hook = debugger
+        let noted = coverage
         for s in statements {
             let skipped = testMode && here == globals
+            if noted != null && !skipped && runsAsStatement(s) {
+                noted.hit(s.pos())
+            }
             if hook != null && !skipped {
                 match s {
                     FnDecl(_) -> {}
@@ -1368,7 +1411,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         tick()
         let depth = frames.size
         if debugger != null {
-            if depth > 0 {
+            // (The program's own frame doesn't move to the prelude's code, which sets up objects as it starts)
+            if depth > 1 || (depth == 1 && pos.file != PRELUDE_FILE) {
                 frames[depth - 1].pos = pos
             }
             frames.add(Frame(name, scope, pos))
@@ -3925,6 +3969,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let child = Interpreter(loader, this)
                 turns.lastId += 1
                 child.taskId = turns.lastId
+                child.coverage = coverage
                 let hook = debugger
                 if hook != null {
                     child.debugger = hook
@@ -4225,4 +4270,19 @@ fn utf8Decode(bytes: List<Int>): String {
         }
     }
     return out.toString()
+}
+
+// True for a statement that runs where it is (not a declaration, an import or a test): the kind a debugger stops at
+// and coverage counts
+fn runsAsStatement(s: Stmt): Bool = match s {
+    FnDecl(_) -> false
+    DataDecl(_) -> false
+    EnumDecl(_) -> false
+    ClassDecl(_) -> false
+    TypeAliasDecl(_) -> false
+    ImportStmt(_, _, _, _, _, _) -> false
+    CImportStmt(_, _, _, _, _) -> false
+    FileAnnotation(_, _) -> false
+    TestDecl(_, _, _, _) -> false
+    _ -> true
 }

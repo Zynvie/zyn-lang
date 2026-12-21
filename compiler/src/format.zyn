@@ -20,6 +20,18 @@ data Comment(text: String, newLinesBefore: Int, spaceBefore: String)
 
 // Formats [source]. A syntax error ends it (as the parser's do): call it inside catchingSyntaxErrors
 fn format(source: String, file: String): String {
+    // A script's #! line stays as it is, on top (blanked while the rest is formatted, so lines keep their numbers)
+    if source.startsWith("#!") {
+        let end = source.indexOf("\n")
+        if end < 0 {
+            return source
+        }
+        return source.substring(0, end) + "\n" + formatCode(" ".repeat(end) + source.substring(end), file).trimStart()
+    }
+    return formatCode(source, file)
+}
+
+fn formatCode(source: String, file: String): String {
     let tokens = Lexer(source, file).tokenize()
     Parser(tokens).parseProgram()
     // The code tokens, as indexes into tokens

@@ -16,7 +16,8 @@ Support for [Zyn](../../README.md) (`.zyn` files):
 - **Run and Run test** above `fn main` (or a script's first line) and each `test` block, and the commands
   *Zyn: Run file* and *Zyn: Run the file's tests*: they run `zyn run` and `zyn test --only "..."` in a terminal
 - **The Testing view**: every file's `test` blocks, to run or debug one, a file's or all of them, with failures
-  shown at their lines
+  shown at their lines. With watch on (continuous run), saving a `.zyn` file runs the tests it affects again,
+  and "Run with Coverage" marks the lines the tests ran (`zyn test --coverage`)
 - **A debugger** (`zyn dap`): "Debug" and "Debug test" next to them, F5 in a `.zyn` file, or a `launch.json`
   configuration of type `zyn`. Breakpoints (with conditions, hit counts and logpoints), function breakpoints,
   stepping, pausing, the call stack and variables (with Set Value), a thread for each task, the debug console, and

@@ -79,6 +79,8 @@ fn main() {
 
 A file with `fn main()` can only *declare* things at the top level (`fn`, `let`, `var`, types and `test` blocks): loose statements like `println(...)` must go in `main`.
 
+A script can also start with a `#!/usr/bin/env zyn` line, to run as a command, and list the Maven libraries it uses in its top comments: see [Scripts](command-line.md#scripts).
+
 ## Mistakes are found before running
 
 Zyn checks the types of the whole program before running any of it, and shows where the mistake is:

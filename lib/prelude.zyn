@@ -795,3 +795,186 @@ fn __use<T, R>(value: T, close: (T) -> Unit, block: (T) -> R): R {
     }
     return block(value)
 }
+
+// What a power assert keeps: the value of each part of the condition, shown
+class __PowerAssert {
+    let values = mutableMapOf<Int, String>()
+
+    fn record<T>(i: Int, value: T): T {
+        values[i] = if value is String { "\"{value}\"" } else { "{value}" }
+        return value
+    }
+}
+
+// The message of the last power assert that failed, for __powerMessage() (an object, made only when one fails)
+object __PowerFailure {
+    var message = ""
+}
+
+// assert(condition), compiled to assert(__powerAssert(...), __powerMessage()) to show the parts of a condition that's
+// false: [texts] are how the parts are written
+fn __powerAssert(text: String, texts: List<String>, check: (__PowerAssert) -> Bool): Bool {
+    let parts = __PowerAssert()
+    if check(parts) {
+        return true
+    }
+    let message = StringBuilder()
+    message.append(text)
+    let shown = mutableSetOf<String>()
+    for i in 0..<texts.size {
+        let value = parts.values[i]
+        if value != null && value != texts[i] && !shown.contains(texts[i]) {
+            shown.add(texts[i])
+            message.append("\n    {texts[i]} = {value}")
+        }
+    }
+    __PowerFailure.message = message.toString()
+    return false
+}
+
+fn __powerMessage(): String = __PowerFailure.message
+
+// Checks [value], shown as text, against its snapshot from the last time the test ran. The first time, or when it
+// changed on purpose (zyn test --update), the snapshot is written. Snapshots are kept beside the file, in
+// __snapshots__/<file>.snap, to check in with the tests. Only for tests: each snapshot is named after its test
+fn assertSnapshot(value: Any?) {
+    // (The compiler calls __assertSnapshot instead, with the test's name)
+}
+
+// assertSnapshot(value), compiled: [name] is the snapshot's (its test's), [file] the snapshot file
+fn __assertSnapshot(value: Any?, name: String, file: String, update: Bool, fail: (String) -> Unit) {
+    if file.isEmpty() {
+        return
+    }
+    // (Line breaks at the end aren't kept)
+    var shown = "{value}"
+    while shown.endsWith("\n") {
+        shown = shown.substring(0, shown.length - 1)
+    }
+    let snapshots = __readSnapshots(file)
+    let saved = snapshots[name]
+    if saved == shown {
+        return
+    }
+    if saved != null && !update {
+        fail("The snapshot '{name}' changed. Was:\n{__indented(saved)}\nNow:\n{__indented(shown)}\nIf the change is right, run zyn test --update to keep it")
+        return
+    }
+    snapshots[name] = shown
+    let slash = file.lastIndexOf("/")
+    let folder = if slash > 0 { file.substring(0, slash) } else { "" }
+    if folder.isNotEmpty() {
+        __makeDirectory(folder)
+    }
+    let text = StringBuilder()
+    text.append("// Snapshots for assertSnapshot, written by zyn test. Check them in; zyn test --update writes changed ones anew\n")
+    for key, kept in snapshots {
+        text.append("\n=== {key}\n{kept}\n")
+    }
+    let error = __writeFile(file, text.toString())
+    if error != null {
+        fail("Couldn't write the snapshot file {file}: {error}")
+    }
+}
+
+// The snapshots in [file], by name
+fn __readSnapshots(file: String): MutableMap<String, String> {
+    let snapshots = mutableMapOf<String, String>()
+    let r = __readFile(file)
+    if r[0] != "ok" {
+        return snapshots
+    }
+    var name: String? = null
+    let lines = mutableListOf<String>()
+    for line in r[1].split("\n") + ["=== "] {
+        if line.startsWith("=== ") {
+            let current = name
+            if current != null {
+                // Each snapshot ends with a line break, and a blank line before the next
+                while lines.isNotEmpty() && lines[lines.size - 1].isEmpty() {
+                    lines.removeAt(lines.size - 1)
+                }
+                snapshots[current] = lines.joinToString("\n")
+            }
+            name = line.substring(4)
+            lines.clear()
+        } else if name != null {
+            lines.add(line)
+        }
+    }
+    return snapshots
+}
+
+fn __indented(text: String): String = text.split("\n").map({ line -> "    " + line }).joinToString("\n")
+
+// zyn bench: times each of [blocks] (the file's bench blocks, named [names]) and prints how long one run takes.
+// Each is warmed up first, then run in batches big enough to time well, for about [seconds] seconds
+fn __runBenchmarks(file: String, names: List<String>, blocks: List<() -> Unit>, seconds: Float) {
+    let n = names.size
+    println("Running {n} benchmark{if n == 1 { "" } else { "s" }} in {file}")
+    var width = 0
+    for name in names {
+        if name.length > width {
+            width = name.length
+        }
+    }
+    let budget = (seconds * 1000000000.0).toInt()
+    for i in 0..<n {
+        let block = blocks[i]
+        // Warming up: a fifth of the time
+        let warm = __monotonicNanos()
+        block()
+        while __monotonicNanos() - warm < budget / 5 {
+            block()
+        }
+        // A batch takes at least a hundredth of the time, so the clock's steps don't matter
+        var batch = 1
+        while true {
+            let start = __monotonicNanos()
+            for _ in 0..<batch {
+                block()
+            }
+            if __monotonicNanos() - start >= budget / 100 || batch >= 1073741824 {
+                break
+            }
+            batch *= 2
+        }
+        let times = mutableListOf<Float>()
+        var runs = 0
+        let begin = __monotonicNanos()
+        while __monotonicNanos() - begin < budget || times.size < 3 {
+            let start = __monotonicNanos()
+            for _ in 0..<batch {
+                block()
+            }
+            times.add((__monotonicNanos() - start).toFloat() / batch.toFloat())
+            runs += batch
+        }
+        var sum = 0.0
+        for t in times {
+            sum += t
+        }
+        let mean = sum / times.size.toFloat()
+        var spread = 0.0
+        for t in times {
+            spread += if t > mean { t - mean } else { mean - t }
+        }
+        let percent = if mean > 0.0 { spread / times.size.toFloat() / mean * 100.0 } else { 0.0 }
+        println("  {names[i].padEnd(width)}  {__benchTime(mean).padStart(10)}/run  ±{percent.format(1)}%  ({runs.format()} runs)")
+    }
+}
+
+// [nanos] nanoseconds, in the unit that suits them: "812 ns", "12.3 µs", "4.56 ms", "1.20 s"
+fn __benchTime(nanos: Float): String {
+    if nanos < 1000.0 {
+        return "{nanos.format(if nanos < 10.0 { 2 } else if nanos < 100.0 { 1 } else { 0 })} ns"
+    }
+    let units = ["µs", "ms", "s"]
+    var value = nanos / 1000.0
+    var unit = 0
+    while value >= 1000.0 && unit < 2 {
+        value /= 1000.0
+        unit += 1
+    }
+    return "{value.format(if value < 10.0 { 2 } else if value < 100.0 { 1 } else { 0 })} {units[unit]}"
+}

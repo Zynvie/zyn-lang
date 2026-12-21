@@ -6144,6 +6144,30 @@ class Checker(let loader: ModuleLoader) {
     // ---- Calls ----
 
     fn callType(call: CallNode, expected: Type?): Type {
+        // assertSnapshot(value, name): the parser added the name, from the test it's in
+        match call.callee {
+            Variable(n, at, _) if n == "assertSnapshot" && call.named.isEmpty() && isPreludeFn("assertSnapshot") -> {
+                return snapshotCall(call, at)
+            }
+            _ -> {}
+        }
+        // assert(condition): checked as written, then made to show its parts' values if it fails
+        if !inPowerAssert && call.args.size == 1 && call.named.isEmpty() && !call.tagged && (match call.callee {
+            Variable(n, _, _) -> n == "assert" && match resolve("assert") {
+                SymRef(sym) -> sym is BuiltinSym
+                _ -> false
+            }
+            _ -> false
+        }) {
+            inPowerAssert = true
+            let before = errors.size
+            let t = callType(call, expected)
+            inPowerAssert = false
+            if errors.size == before && powerAssertable(call.args[0], true) {
+                powerAssert(call)
+            }
+            return t
+        }
         match call.callee {
             Get(obj, name, at, safe, _) -> {
                 let n = componentIndex(name)
@@ -6339,6 +6363,241 @@ class Checker(let loader: ModuleLoader) {
                 return ErrorType
             }
         }
+    }
+
+    // ---- Snapshot tests ----
+    // assertSnapshot(value) compares the value, shown as text, with what it was the last time: its snapshot, kept in
+    // __snapshots__/<file>.snap beside the file. The first time (or with zyn test --update) the snapshot is written.
+    // It's compiled as __assertSnapshot(value, name, file, update, \{ __m -> assert(false, __m) \})
+
+    // The file snapshots go in ("" to not compile them), and whether to write them anew
+    var snapshotFile = ""
+    var updateSnapshots = false
+
+    fn isPreludeFn(name: String): Bool = match resolve(name) {
+        SymRef(sym) -> match sym {
+            FnSym(f) -> f.decl.pos.file == PRELUDE_FILE
+            _ -> false
+        }
+        _ -> false
+    }
+
+    fn snapshotCall(call: CallNode, at: Pos): Type {
+        if call.args.size != 2 {
+            for a in call.args {
+                checkExpr(a)
+            }
+            error("assertSnapshot(value) goes directly in a test, whose name names the snapshot", at)
+            return tUnit
+        }
+        let at2 = call.pos
+        let failing = Call(CallNode(Variable("assert", at2, nextId()), [BoolLit(false, at2, nextId()), Variable("__m", at2, nextId())], at2, [], [], [], nextId()))
+        let fail = Lambda([Param("__m", null, at2, null, false)], Block([ExprStmt(failing, at2, nextId())], at2), at2, nextId())
+        let made = Call(CallNode(Variable("__assertSnapshot", at, nextId()), [call.args[0], call.args[1], StringLit(snapshotFile, at2, nextId()), BoolLit(updateSnapshots, at2, nextId()), fail], at2, [], [], [], nextId()))
+        loader.replacements[call.id] = made
+        operatorPositions[made.pos()] = true
+        let t = checkExpr(made)
+        operatorPositions.remove(made.pos())
+        define(at, declPos(match resolve("assertSnapshot") {
+            SymRef(sym) -> sym
+            _ -> null
+        }), "assertSnapshot")
+        return t
+    }
+
+    // ---- Power asserts ----
+    // A failing `assert(items.size + 1 == limit)` shows what each part was:
+    //     items.size + 1 == limit
+    //         items.size + 1 = 4
+    //         items.size = 3
+    //         items = [1, 2, 3]
+    //         limit = 5
+    // It's compiled as __powerAssert(text, parts, \{ __r -> condition \}, \{ __m -> assert(false, __m) \}), where each
+    // part of the condition is __r.record(i, part), which keeps its value and gives it back. The parts were checked
+    // already, so their own nodes aren't checked again
+
+    var inPowerAssert = false
+
+    // Whether [e] can go inside a lambda as it is: no `try`, and no blocks that could return or break
+    fn powerAssertable(e: Expr, top: Bool): Bool = match e {
+        TryExpr(_, _, _) -> false
+        IfExpr(_, _, _, _, _) -> false
+        MatchExpr(_, _, _, _) -> false
+        // Something to show: a literal alone has nothing
+        IntLit(_, _, _) -> !top
+        FloatLit(_, _, _) -> !top
+        StringLit(_, _, _) -> !top
+        CharLit(_, _, _) -> !top
+        BoolLit(_, _, _) -> !top
+        NullLit(_, _) -> !top
+        Unary(_, operand, _, _) -> powerAssertable(operand, false)
+        Binary(left, _, right, _, _) -> powerAssertable(left, false) && powerAssertable(right, false)
+        Call(c) -> powerAssertable(c.callee, false) && c.args.all({ a -> powerAssertable(a, false) }) && c.named.all({ n -> powerAssertable(n.value, false) })
+        Get(obj, _, _, _, _) -> powerAssertable(obj, false)
+        Index(obj, index, _, _) -> powerAssertable(obj, false) && powerAssertable(index, false)
+        IsExpr(value, _, _, _) -> powerAssertable(value, false)
+        AsExpr(value, _, _, _, _) -> powerAssertable(value, false)
+        RangeExpr(a, b, _, _, _) -> powerAssertable(a, false) && powerAssertable(b, false)
+        ListLit(items, _, _) -> items.all({ x -> powerAssertable(x, false) })
+        MapLit(entries, _, _) -> entries.all({ x -> powerAssertable(x.key, false) && powerAssertable(x.value, false) })
+        StringTemplate(parts, _, _) -> parts.all({ part -> match part {
+            ExprChunk(x) -> powerAssertable(x, false)
+            _ -> true
+        } })
+        _ -> true
+    }
+
+    fn powerAssert(call: CallNode) {
+        let at = call.pos
+        let texts = mutableListOf<String>()
+        let cond = call.args[0]
+        let rebuilt = powerPart(cond, texts, at, true)
+        let check = Lambda([Param("__r", null, at, null, false)], Block([ExprStmt(rebuilt, at, nextId())], at), at, nextId())
+        // assert(__powerAssert(...), __powerMessage()): the assert stays in the function, for debuggers
+        let passed = Call(CallNode(Variable("__powerAssert", at, nextId()), [StringLit(exprText(cond), at, nextId()), ListLit(texts.map({ t -> StringLit(t, at, nextId()) }), at, nextId()), check], at, [], [], [], nextId()))
+        let message = Call(CallNode(Variable("__powerMessage", at, nextId()), [], at, [], [], [], nextId()))
+        let made = Call(CallNode(Variable("assert", at, nextId()), [passed, message], at, [], [], [], nextId()))
+        let errorsBefore = errors.size
+        operatorPositions[at] = true
+        checkExpr(made)
+        operatorPositions.remove(at)
+        if errors.size > errorsBefore {
+            // Not something the rewrite can do: keep the plain assert
+            while errors.size > errorsBefore {
+                errors.removeAt(errors.size - 1)
+            }
+            return
+        }
+        loader.replacements[call.id] = made
+    }
+
+    // [e] with its parts recorded: `__r.record(i, part)`, with i the part's place in [texts]
+    fn powerPart(e: Expr, texts: MutableList<String>, at: Pos, top: Bool): Expr {
+        let t = exprTypes[e.id()]
+        let kept = { ->
+            preChecked[e.id()] = true
+            e
+        }
+        let record = { made: Expr ->
+            let type = exprTypes[e.id()]
+            if top || type == null || isError(type) || type == tUnit {
+                made
+            } else {
+                texts.add(exprText(e))
+                Call(CallNode(Get(Variable("__r", at, nextId()), "record", at, false, nextId()), [IntLit(texts.size - 1, at, nextId()), made], at, [], [], [], nextId()))
+            }
+        }
+        if t == null || isError(t) {
+            return e
+        }
+        return match e {
+            Variable(_, _, _) -> record(kept())
+            Get(obj, name, p, safe, _) -> {
+                let o = exprTypes[obj.id()]
+                if o == null || isError(o) || loader.replacements.containsKey(e.id()) {
+                    record(kept())
+                } else {
+                    record(Get(powerPart(obj, texts, at, false), name, p, safe, nextId()))
+                }
+            }
+            Call(c) -> {
+                if c.tagged || c.infix || c.named.isNotEmpty() || loader.replacements.containsKey(e.id()) {
+                    record(kept())
+                } else {
+                    let callee = match c.callee {
+                        Get(obj, name, p, safe, _) -> {
+                            let o = exprTypes[obj.id()]
+                            if o == null || isError(o) { c.callee } else { Get(powerPart(obj, texts, at, false), name, p, safe, nextId()) }
+                        }
+                        _ -> c.callee
+                    }
+                    record(Call(CallNode(callee, c.args.map({ a -> powerPart(a, texts, at, false) }), c.pos, [], c.typeArgs, [], nextId())))
+                }
+            }
+            Binary(left, op, right, p, _) -> {
+                let nullCheck = left is NullLit || right is NullLit
+                if loader.replacements.containsKey(e.id()) || nullCheck {
+                    // `x != null` stays as written, so `x != null && x.size > 0` still knows x isn't null
+                    kept()
+                } else if op.type == AND_AND || op.type == OR_OR {
+                    Binary(powerPart(left, texts, at, false), op, powerPart(right, texts, at, false), p, nextId())
+                } else {
+                    record(Binary(powerPart(left, texts, at, false), op, powerPart(right, texts, at, false), p, nextId()))
+                }
+            }
+            Unary(op, operand, p, _) -> if loader.replacements.containsKey(e.id()) { record(kept()) } else { record(Unary(op, powerPart(operand, texts, at, false), p, nextId())) }
+            Index(obj, index, p, _) -> if loader.replacements.containsKey(e.id()) { record(kept()) } else { record(Index(powerPart(obj, texts, at, false), powerPart(index, texts, at, false), p, nextId())) }
+            _ -> kept()
+        }
+    }
+
+    // How [e] is written, near enough, for messages
+    fn exprText(e: Expr): String = match e {
+        IntLit(v, _, _) -> "{v}"
+        FloatLit(v, _, _) -> "{v}"
+        StringLit(v, _, _) -> "\"{v}\""
+        CharLit(v, _, _) -> "'{v}'"
+        BoolLit(v, _, _) -> "{v}"
+        NullLit(_, _) -> "null"
+        Variable(name, _, _) -> name
+        ThisExpr(_, _) -> "this"
+        SuperExpr(_, _) -> "super"
+        Get(obj, name, _, safe, _) -> "{exprText(obj)}{if safe { "?." } else { "." }}{name}"
+        Index(obj, index, _, _) -> "{exprText(obj)}[{exprText(index)}]"
+        Call(c) -> {
+            let args = c.args.map({ a -> exprText(a) }).toMutableList()
+            for n in c.named {
+                args.add("{n.name} = {exprText(n.value)}")
+            }
+            "{exprText(c.callee)}({args.joinToString(", ")})"
+        }
+        Unary(op, operand, _, _) -> {
+            let inner = exprText(operand)
+            if operand is Binary { "{op.text}({inner})" } else { "{op.text}{inner}" }
+        }
+        Binary(left, op, right, _, _) -> {
+            let p = textPrecedence(op.type)
+            let l = exprText(left)
+            let r = exprText(right)
+            let lp = match left {
+                Binary(_, lo, _, _, _) -> textPrecedence(lo.type)
+                _ -> 100
+            }
+            let rp = match right {
+                Binary(_, ro, _, _, _) -> textPrecedence(ro.type)
+                _ -> 100
+            }
+            "{if lp < p { "({l})" } else { l }} {op.text} {if rp <= p { "({r})" } else { r }}"
+        }
+        IsExpr(value, target, _, _) -> "{exprText(value)} is {refText(target)}"
+        AsExpr(value, target, safe, _, _) -> "{exprText(value)} as{if safe { "?" } else { "" }} {refText(target)}"
+        RangeExpr(a, b, inclusive, _, _) -> "{exprText(a)}{if inclusive { ".." } else { "..<" }}{exprText(b)}"
+        ListLit(items, _, _) -> "[{items.map({ x -> exprText(x) }).joinToString(", ")}]"
+        Lambda(_, _, _, _) -> "\{ ... \}"
+        StringTemplate(_, _, _) -> "\"...\""
+        _ -> "..."
+    }
+
+    fn refText(t: TypeRef): String = match t {
+        NamedType(n, args, nullable, _) -> n + (if args.isEmpty() { "" } else { "<" + args.map({ a -> refText(a) }).joinToString(", ") + ">" }) + if nullable { "?" } else { "" }
+        FunctionType(params, returns, _) -> "(" + params.map({ x -> refText(x) }).joinToString(", ") + ") -> " + refText(returns)
+    }
+
+    fn textPrecedence(type: TokenType): Int = match type {
+        OR_OR -> 1
+        AND_AND -> 2
+        EQ_EQ -> 3
+        BANG_EQ -> 3
+        LT -> 4
+        GT -> 4
+        LT_EQ -> 4
+        GT_EQ -> 4
+        PLUS -> 7
+        MINUS -> 7
+        STAR -> 8
+        SLASH -> 8
+        PERCENT -> 8
+        _ -> 5
     }
 
     // `x.use(block)` is `__use(x, \{ v -> v.close() \}, block)`

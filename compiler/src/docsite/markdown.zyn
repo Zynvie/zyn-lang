@@ -6,6 +6,7 @@
 import std.math.{minOf}
 import docsite.highlight.{escapeHtml, highlightCode, highlightZyn, isSpace, isWordChar, slice, startsAt}
 import docsite.examples.{CodeBlock, ExampleRunner, codeBlock, trimEnd}
+import explain.{EXPLANATIONS}
 import docsite.reference.{CONCURRENT_TYPES, HTTP_TYPES, JSON_SIGNATURES, PROCESS_SIGNATURES, RANDOM_SIGNATURES, REGEX_SIGNATURES, TIME_TYPES, REF_GROUPS, STRING_BUILDER_SIGNATURES, BYTE_BUILDER_SIGNATURES, CLI_SIGNATURES, PARSED_ARGS_SIGNATURES, LOG_SIGNATURES, SEQUENCE_SIGNATURES, ITERATOR_SIGNATURES, StdlibDocs, refEntries}
 
 // A heading in the page's outline ("On this page")
@@ -367,7 +368,22 @@ class Markdown(let page: String, let runner: ExampleRunner, let reference: Refer
         if name == "stdlib" && ref != null {
             return stdlibHtml(ref)
         }
+        if name == "errorcodes" {
+            return errorCodesHtml()
+        }
         panic("docs/{page}.md: unknown directive \{\{{name}}}")
+    }
+
+    // zyn explain's error codes, each with its examples (which are checked, as the page's own are)
+    fn errorCodesHtml(): String {
+        let md = StringBuilder()
+        for e in EXPLANATIONS {
+            md.append("## {e.code}: {e.title}\n\n{e.about}\n\n")
+            if e.wrong.isNotEmpty() {
+                md.append("This has the mistake:\n\n```zyn error\n{e.wrong}\n```\n\nThis doesn't:\n\n```zyn check\n{e.right}\n```\n\n")
+            }
+        }
+        return generated(md.toString())
     }
 
     // ---- The standard library reference ----

@@ -187,6 +187,8 @@ void zyn_set_args(int argc, char** argv);
 int zyn_start(void (*run)(void));
 /** For `zyn test`: runs [init] (imports and top-level variables), then each test, and prints the results. */
 int zyn_start_tests(void (*init)(void), int64_t count, const char* const* names, void (*const* fns)(void), const char* file);
+/* Functions that run before and after each test (beforeEach and afterEach blocks); either can be NULL */
+void zyn_set_test_hooks(void (*before)(void), void (*after)(void));
 
 /* ==== Values of any type ====
  * Lists, maps, nullable and generic values hold a ZynVal: a tag saying what it is, and the value.

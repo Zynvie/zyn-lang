@@ -5,6 +5,9 @@
 //     zyn run [FILE] [ARGS...]  runs the program (also: zyn FILE.zyn [ARGS...]): interpreted, or on
 //                                        the JVM with --jvm (or when it uses Java), or built natively with --native
 //     zyn test [--only NAME] [FILE]   runs the file's tests (in a project: every source file's), the same ways
+//     zyn test --changed           only the test files that the uncommitted changes (git) affect: changed, or importing
+//                                 a changed file. --affected-by FILE: those FILE affects. --list names them
+//     zyn test --coverage          also shows which lines the tests ran, and writes them as LCOV
 //     zyn build [FILE] [-o OUT]       builds a jar that `java -jar` runs (in a project: with its libraries)
 //     zyn build --native [FILE] [-o OUT] [--target SYSTEM] [--debug]   builds an executable (SYSTEM: linux, windows, ...)
 //     zyn deps [--update]       shows the project's dependencies (--update: resolves them again)
@@ -72,6 +75,12 @@ import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
 import libraries.{LibraryFinder, withLibraryDependencies, newerTag}
 import comptime.{runComptime}
 import tasks.{runPrepares, runTask, deleteAll, isPrepared}
+import doctests.{docTests, docTestNames}
+import affected.{affectedTests, gitChangedFiles}
+import coverage.{coverageOf, coverageTable, writeLcov}
+import interp.interpreter.{Interpreter, Coverage}
+import script.{scriptClasspaths}
+import explain.{EXPLANATIONS, explanationOf, explanationFor, explanationText, explanationList}
 import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral, Publishing, Repository, DEFAULT_GROUP, auth}
 
 fn main(given: List<String>) {
@@ -101,6 +110,22 @@ let MODULE_COMMANDS = ["build", "run", "test", "check", "deps", "clean", "prepar
 var strictFlag = false
 // --unchecked: where conditions aren't checked when the program runs
 var uncheckedFlag = false
+// zyn test --update: snapshots (assertSnapshot) that changed are written anew
+// --offline, for a script's libraries
+var offlineFlag = false
+// zyn bench: time the bench blocks instead of running main, for about this many seconds each
+var benchFlag = false
+var benchSeconds = 1.0
+// zyn test: run the examples in doc comments too
+var docTestsFlag = false
+var updateSnapshotsFlag = false
+// zyn test --changed and --affected-by FILE: only the test files those changes affect. --list names them instead
+var changedFlag = false
+let affectedBy = mutableListOf<String>()
+var listFlag = false
+// zyn test --coverage: the lines that ran, of every file the tests ran
+var coverageFlag = false
+let coverageData = Coverage({ f -> null })
 // The warnings shown so far (zyn check of a project checks a file imported by others more than once)
 let shownWarnings = mutableMapOf<String, Bool>()
 
@@ -114,7 +139,13 @@ fn command(all: List<String>) {
     if unchecked {
         uncheckedFlag = true
     }
-    let given = if unchecked { withoutFirst(all, "--unchecked") } else { all }
+    let afterUnchecked = if unchecked { withoutFirst(all, "--unchecked") } else { all }
+    let given = if afterUnchecked[0] == "test" && afterUnchecked.contains("--update") {
+        updateSnapshotsFlag = true
+        withoutFirst(afterUnchecked, "--update")
+    } else {
+        afterUnchecked
+    }
     let strict = match given[0] {
         "build" -> given.contains("--strict")
         "test" -> given.contains("--strict")
@@ -138,6 +169,10 @@ fn command(all: List<String>) {
         "build" -> build(args.drop(1))
         "run" -> run(args.drop(1), false)
         "test" -> run(args.drop(1), true)
+        "bench" -> {
+            benchFlag = true
+            run(args.drop(1), false)
+        }
         "check" -> checkCommand(args.drop(1))
         "fmt" -> formatFiles(args.drop(1))
         "init" -> initProject(args.drop(1))
@@ -148,6 +183,7 @@ fn command(all: List<String>) {
         "tasks" -> listTasks(args.drop(1))
         "publish" -> publish(args.drop(1))
         "doc" -> apiDocs(args.drop(1))
+        "explain" -> explainCommand(args.drop(1))
         "upgrade" -> {
             if args.size > 2 || (args.size == 2 && args[1].startsWith("-")) {
                 usage()
@@ -269,7 +305,8 @@ fn withoutFirst(list: List<String>, item: String): List<String> {
 
 let USAGE = [
     "Usage: zyn [run] [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [FILE] [ARGS...]",
-    "       zyn test [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [--only NAME] [FILE]",
+    "       zyn test [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [--only NAME] [--update]",
+    "                [--coverage] [--changed | --affected-by FILE] [--list] [FILE]",
     "       zyn build [FILE] [-o OUT] [--offline] [--classpath JARS] [-Pkey=value] [--no-runtime]",
     "       zyn build --native [FILE] [-o OUT] [--target SYSTEM[,SYSTEM...]|all] [--debug]",
     "       zyn deps [--update] [--offline] [--outdated] [--why LIBRARY] [-Pkey=value]",
@@ -284,7 +321,9 @@ let USAGE = [
     "       zyn init --from TEMPLATE [--ref REF] [NAME] [-Pkey=value]",
     "       zyn doc [-o FOLDER]",
     "       zyn upgrade [VERSION]",
+    "       zyn bench [--jvm|--native] [--only NAME] [--time SECONDS] [FILE]",
     "       zyn check [FILE]",
+    "       zyn explain [CODE]",
     "       zyn c|c-test|java|format|tokens|ast|tolerant|analyze|json FILE",
     "       zyn lsp",
     "       zyn dap",
@@ -295,6 +334,33 @@ let USAGE = [
     "(In a project, a folder with a build.zyn, FILE can be left out. With modules, zyn build :NAME, zyn run :NAME and",
     "the other project commands work on the module NAME.)",
 ].joinToString("\n")
+
+// zyn explain [CODE]: what an error code means (or, given an error's message, its code's explanation); without a
+// code, the list of codes. --examples FOLDER writes each code's examples there, for the tests
+fn explainCommand(args: List<String>) {
+    if args.isEmpty() {
+        print(explanationList())
+        exit(0)
+    }
+    if args[0] == "--examples" && args.size == 2 {
+        makeDirectory(args[1])
+        for e in EXPLANATIONS {
+            if e.wrong.isNotEmpty() {
+                writeFile("{args[1]}/{e.code}-wrong.zyn", e.wrong + "\n")
+                writeFile("{args[1]}/{e.code}-right.zyn", e.right + "\n")
+            }
+        }
+        exit(0)
+    }
+    let given = args.joinToString(" ")
+    let e = explanationOf(given) ?? explanationFor(given.substring(maxOf(given.indexOf(": ") + 2, 0)))
+    if e == null {
+        eprintln("Error: there's no error code '{given}'. zyn explain lists them")
+        exit(1)
+    }
+    print(explanationText(e))
+    exit(0)
+}
 
 fn usage(): Nothing {
     eprintln(USAGE)
@@ -355,6 +421,7 @@ fn showDependencies(args: List<String>) {
             update = true
         } else if a == "--offline" {
             offline = true
+            offlineFlag = true
         } else if a == "--outdated" {
             outdated = true
         } else if a == "--why" && i + 1 < args.size && !args[i + 1].startsWith("-") {
@@ -789,10 +856,23 @@ fn programIn(ws: Workspace, path: String, fromBuildFile: Bool, extra: List<Strin
     }
     let project = ws.project
     let root = if project != null { project.importRoot(path) } else { parentOf(absolutePath(path)) ?? "/" }
-    let cp = ws.classpaths
+    // A script (a file outside a project) can list Maven libraries in the comments at its top
+    let cp = if project == null { scriptLibraries(path) ?? ws.classpaths } else { ws.classpaths }
     let compile = extra + (if cp == null { [] } else if forTests { cp.tests } else { cp.compile })
     let runtime = extra + (if cp == null { [] } else if forTests { cp.tests } else { cp.runtime })
     return Program(path, nameOf(path), root, only, compile.distinct(), runtime.distinct(), if project != null { project.jvmPackage() } else { "" }, project, cp?.libraries ?? mutableMapOf())
+}
+
+// The libraries listed at the top of the script [path] (// dep: lines), if it lists any. One that can't be had ends
+// the command
+fn scriptLibraries(path: String): Classpaths? {
+    match scriptClasspaths(path, readFile(path).getOrElse(""), offlineFlag, { message -> eprintln(message) }) {
+        Ok(found) -> return found
+        Err(message) -> {
+            eprintln("Error: {message} (in {shortPath(path)})")
+            exit(65)
+        }
+    }
 }
 
 // A library project (one without its main file) as a program: all its source files but those with tests
@@ -953,6 +1033,7 @@ fn build(args: List<String>) {
             i += 1
         } else if a == "--offline" {
             offline = true
+            offlineFlag = true
             i += 1
         } else if a == "--no-runtime" {
             includeRuntime = false
@@ -1106,7 +1187,8 @@ fn checkCommand(args: List<String>) {
 // Runs zyn (this program) with [args] in [folder]: its exit code
 fn runZyn(given: List<String>, folder: String): Int {
     let withStrict = if strictFlag && ["build", "test", "run", "check"].contains(given[0]) { [given[0], "--strict"] + given.drop(1) } else { given }
-    let args = if uncheckedFlag && ["build", "test", "run"].contains(given[0]) { [given[0], "--unchecked"] + withStrict.drop(1) } else { withStrict }
+    let withUnchecked = if uncheckedFlag && ["build", "test", "run"].contains(given[0]) { [given[0], "--unchecked"] + withStrict.drop(1) } else { withStrict }
+    let args = if updateSnapshotsFlag && given[0] == "test" { [given[0], "--update"] + withUnchecked.drop(1) } else { withUnchecked }
     return runZynWith(args, folder)
 }
 
@@ -1516,6 +1598,7 @@ fn debugTarget(launch: Launch, say: (String) -> Unit): Result<Prepared, String> 
 // the same as the last time). Ends with the program's exit code. In a project, without a file: runs its main, or
 // tests every source file
 fn run(args: List<String>, testMode: Bool) {
+    docTestsFlag = testMode
     let command = if testMode { "test" } else { "run" }
     var path: String? = null
     var only: String? = null
@@ -1531,6 +1614,7 @@ fn run(args: List<String>, testMode: Bool) {
             i += 1
         } else if a == "--offline" {
             offline = true
+            offlineFlag = true
             i += 1
         } else if commandLineProperty(a) {
             i += 1
@@ -1540,8 +1624,31 @@ fn run(args: List<String>, testMode: Bool) {
             }
             extra = parseClasspath(args[i + 1])
             i += 2
+        } else if a == "--time" && benchFlag {
+            let seconds = if i + 1 < args.size { args[i + 1].toFloatOrNull() } else { null }
+            if seconds == null || seconds <= 0.0 {
+                usageError("--time needs how many seconds to time each bench for, like --time 3")
+            }
+            benchSeconds = seconds
+            i += 2
+        } else if testMode && a == "--coverage" {
+            coverageFlag = true
+            i += 1
+        } else if testMode && (a == "--changed" || a == "--list") {
+            if a == "--changed" {
+                changedFlag = true
+            } else {
+                listFlag = true
+            }
+            i += 1
+        } else if testMode && a == "--affected-by" {
+            if i + 1 >= args.size {
+                usageError("--affected-by needs a file, like --affected-by src/shop.zyn")
+            }
+            affectedBy.add(args[i + 1])
+            i += 2
         } else if a == "--only" {
-            if !testMode {
+            if !testMode && !benchFlag {
                 usageError("--only is for zyn test: zyn test --only \"test name\" app.zyn")
             }
             if i + 1 >= args.size {
@@ -1585,7 +1692,7 @@ fn run(args: List<String>, testMode: Bool) {
     }
     let ws = workspaceAt(input ?? currentFolder(), offline)
     let project = ws.project
-    if project == null && input == null {
+    if project == null && input == null && !(testMode && (changedFlag || affectedBy.isNotEmpty())) {
         if programArgs.isNotEmpty() {
             usageError("Unexpected '{programArgs[0]}': name the .zyn file to {command}")
         }
@@ -1595,12 +1702,32 @@ fn run(args: List<String>, testMode: Bool) {
         usageError("zyn test takes no arguments for the program")
     }
     let onlyTest = only
+    if coverageFlag && backend != "interpreter" {
+        usageError("--coverage measures what the interpreter runs: leave out --{backend}")
+    }
+    if listFlag && !changedFlag && affectedBy.isEmpty() {
+        usageError("--list goes with --changed or --affected-by FILE: it names the test files they affect")
+    }
     if input == null && testMode && project != null {
         testProject(ws, extra, onlyTest, backend)
     }
+    if input == null && testMode && (changedFlag || affectedBy.isNotEmpty()) {
+        // Outside a project: the test files in this folder and the folders in it
+        testFolder(ws, extra, onlyTest, backend)
+    }
+    if input != null && testMode && (changedFlag || affectedBy.isNotEmpty()) {
+        let picked = affectedOf(ws, [input])
+        if listFlag {
+            printTestFiles(picked)
+        }
+        if picked.isEmpty() {
+            println("No changes that affect {shortPath(input)}'s tests")
+            exit(0)
+        }
+    }
     let file = input ?? (if project != null { project.mainFile() } else { noProject(command) })
     let program = programIn(ws, file, input == null, extra, testMode, onlyTest)
-    if onlyTest != null {
+    if onlyTest != null && !benchFlag {
         // A test that isn't there: say so (the file is checked as usual otherwise)
         let names = testNames(file)
         if names != null && !names.contains(onlyTest) {
@@ -1617,10 +1744,20 @@ fn run(args: List<String>, testMode: Bool) {
                 exit(64)
             }
         } else if backend == "jvm" || checked.checker.usesJava {
+            if coverageFlag {
+                eprintln("Error: --coverage measures what the interpreter runs, and {shortPath(file)} uses Java, so it runs on the JVM")
+                exit(64)
+            }
             exit(runOnJvm(program, checked, testMode, programArgs, false).exitCode)
         } else {
             // With the interpreter, as zyn run does
-            exit(interpret(checked.checker.loader, checked.program, checked.prelude, program.name, testMode, programArgs, false).exitCode)
+            let code = interpret(checked.checker.loader, checked.program, checked.prelude, program.name, testMode, programArgs, false, coverageFor(program)).exitCode
+            if coverageFlag {
+                let loader = checked.checker.loader
+                let read = [absolutePath(file)] + loader.loadedSources.keys.toList().filter({ f -> !f.startsWith("std/") }).map({ f -> absolutePath(loader.pathOf(f)) })
+                showCoverage(read.distinct(), ws)
+            }
+            exit(code)
         }
     }
     let c = compileToC(program, testMode) ?? exit(65)
@@ -1684,32 +1821,93 @@ fn printErrors(text: String) {
 // totals
 fn testProject(ws: Workspace, extra: List<String>, only: String?, backend: String): Nothing {
     let project = ws.project ?? noProject("test")
-    let files = project.sourceFiles().filter({ f -> hasTests(f, only) })
+    let reports = "{project.outputDir()}/test-results"
+    testFiles(ws, project.sourceFiles(), project.sourceDir(), reports, extra, only, backend)
+}
+
+// zyn test --changed (or --affected-by FILE) outside a project: the test files in the current folder and the folders
+// in it, each with its own folder as the one its imports are found from
+fn testFolder(ws: Workspace, extra: List<String>, only: String?, backend: String): Nothing {
+    let found = zynFilesIn(currentFolder()).filter({ f -> nameOf(f) != BUILD_FILE })
+    testFiles(ws, found, currentFolder(), null, extra, only, backend)
+}
+
+// The ones of [files] that --changed and --affected-by pick (all of them without either)
+fn affectedOf(ws: Workspace, files: List<String>): List<String> {
+    if !changedFlag && affectedBy.isEmpty() {
+        return files
+    }
+    let changed = mutableListOf<String>()
+    changed.addAll(affectedBy.map({ f -> absolutePath(f) }))
+    if changedFlag {
+        match gitChangedFiles(currentFolder()) {
+            Ok(found) -> changed.addAll(found)
+            Err(message) -> {
+                eprintln("Error: {message}")
+                exit(64)
+            }
+        }
+    }
+    let project = ws.project
+    let libraries = ws.classpaths?.libraries ?? mutableMapOf()
+    // What could change what the tests do: Zyn code, and in a project its build file, lock file, sources (like .java
+    // files) and resources. Not build output, nor other files (like a README)
+    let counted = changed.filter({ f ->
+        if project == null {
+            f.endsWith(".zyn") && relativeTo(f, currentFolder()) != null && !f.contains("/.")
+        } else {
+            f.endsWith(".zyn") && relativeTo(f, project.outputDir()) == null && !f.contains("/.zyn/") || f == project.buildFile() || nameOf(f) == "zyn.lock" && parentOf(f) == project.dir || relativeTo(f, project.sourceDir()) != null || relativeTo(f, project.resourcesDir()) != null
+        }
+    })
+    return affectedTests(files, counted, { f -> if project != null { project.importRoot(f) } else { parentOf(absolutePath(f)) ?? "/" } }, libraries)
+}
+
+// --list: the test files, one on each line
+fn printTestFiles(files: List<String>): Nothing {
+    for f in files {
+        println(shortPath(f))
+    }
+    exit(0)
+}
+
+// zyn test on many files: the tests of each, as with `zyn test FILE`, then the totals. [base] is the folder the files
+// are named from in the reports, written to [reports] (if not null) as JUnit XML, one for each file
+fn testFiles(ws: Workspace, sources: List<String>, base: String, reports: String?, extra: List<String>, only: String?, backend: String): Nothing {
+    let withTests = sources.filter({ f -> hasTests(f, only) })
+    let files = affectedOf(ws, withTests)
+    if listFlag {
+        printTestFiles(files)
+    }
     if files.isEmpty() {
+        if withTests.isNotEmpty() {
+            println("No tests are affected by the changes")
+            exit(0)
+        }
         if only != null {
-            eprintln("Error: no test named \"{only}\" in {shortPath(project.sourceDir())}")
+            eprintln("Error: no test named \"{only}\" in {shortPath(base)}")
             exit(1)
         }
-        println("No tests in {shortPath(project.sourceDir())}. Add some with: test \"name\" \{ ... \}")
+        println("No tests in {shortPath(base)}. Add some with: test \"name\" \{ ... \}")
         exit(0)
     }
     var passed = 0
     var failed = 0
     var worst = 0
     // A JUnit report for each file, for CI tools (the old ones go first)
-    let reports = "{project.outputDir()}/test-results"
-    for name in listFiles(reports).getOrElse([]) {
-        if name.startsWith("TEST-") && name.endsWith(".xml") {
-            deleteFile("{reports}/{name}")
+    if reports != null {
+        for name in listFiles(reports).getOrElse([]) {
+            if name.startsWith("TEST-") && name.endsWith(".xml") {
+                deleteFile("{reports}/{name}")
+            }
         }
+        makeDirectory(reports)
     }
-    makeDirectory(reports)
     for i in 0..<files.size {
         let file = files[i]
         if i > 0 {
             println()
         }
-        let relative = relativeTo(file, project.sourceDir()) ?? nameOf(file)
+        let relative = relativeTo(file, base) ?? nameOf(file)
         let suite = relative.substring(0, relative.length - 4).replace("/", ".")
         // The errors are shown, and go in the report too
         let errors = StringBuilder()
@@ -1717,7 +1915,9 @@ fn testProject(ws: Workspace, extra: List<String>, only: String?, backend: Strin
             eprintln(text)
             errors.append(text + "\n")
         })
-        writeFile("{reports}/TEST-{suite}.xml", if r == null { junitReport(suite, "", "{shortPath(file)} has errors, so its tests didn't run:\n\n{errors}", false) } else { junitReport(suite, r.output, r.errorOutput, true) })
+        if reports != null {
+            writeFile("{reports}/TEST-{suite}.xml", if r == null { junitReport(suite, "", "{shortPath(file)} has errors, so its tests didn't run:\n\n{errors}", false) } else { junitReport(suite, r.output, r.errorOutput, true) })
+        }
         if r == null {
             worst = maxOf(worst, 65)
             continue
@@ -1750,6 +1950,9 @@ fn testProject(ws: Workspace, extra: List<String>, only: String?, backend: Strin
         }
     }
     println("\n{passed} passed, {failed} failed" + if files.size > 1 { " (in {files.size} files)" } else { "" })
+    if coverageFlag {
+        showCoverage(sources, ws)
+    }
     exit(if worst != 0 { worst } else if failed > 0 { 1 } else { 0 })
 }
 
@@ -1767,9 +1970,12 @@ fn testFile(target: Program, backend: String, say: (String) -> Unit): CommandRes
                 return null
             }
         } else if backend == "jvm" || checked.checker.usesJava {
+            if coverageFlag {
+                say("Note: {shortPath(target.path)} uses Java, so it runs on the JVM, and its coverage isn't measured")
+            }
             return runOnJvm(target, checked, true, [], true)
         } else {
-            let r = interpret(checked.checker.loader, checked.program, checked.prelude, target.name, true, [], true)
+            let r = interpret(checked.checker.loader, checked.program, checked.prelude, target.name, true, [], true, coverageFor(target))
             return CommandResult(r.exitCode, r.output, "")
         }
     }
@@ -1779,6 +1985,26 @@ fn testFile(target: Program, backend: String, say: (String) -> Unit): CommandRes
     }
     let r = runCaptured(builtProgram(c, target.path, true))
     return CommandResult(r.exitCode, withCodeLines(r.output), r.errorOutput)
+}
+
+// zyn test --coverage: what notes the lines the interpreter runs of [target]'s files (nothing without --coverage)
+fn coverageFor(target: Program): (Interpreter) -> Unit = { i ->
+    if coverageFlag {
+        coverageData.pathOf = { f -> if f.startsWith("std/") || f == PRELUDE_FILE { null } else if f == target.name { absolutePath(target.path) } else { absolutePath(i.loader.pathOf(f)) } }
+        i.coverage = coverageData
+    }
+}
+
+// The coverage of [files] after the tests: a table, and LCOV (in a project, build/coverage/lcov.info; otherwise
+// .zyn/coverage/lcov.info in the current folder)
+fn showCoverage(files: List<String>, ws: Workspace) {
+    let measured = coverageOf(files, coverageData.lines, { f -> shortPath(f) })
+    println()
+    print(coverageTable(measured))
+    let project = ws.project
+    let lcov = if project != null { "{project.outputDir()}/coverage/lcov.info" } else { "{currentFolder()}/.zyn/coverage/lcov.info" }
+    writeLcov(measured, lcov)
+    println("LCOV: {shortPath(lcov)}")
 }
 
 // The numbers in "3 passed, 1 failed", or null for another line
@@ -1820,6 +2046,7 @@ fn testNames(file: String): List<String>? {
                     _ -> {}
                 }
             }
+            names.addAll(docTestNames(source))
             return names
         }
         Err(_) -> return null
@@ -1871,6 +2098,44 @@ fn codeLine(location: String): String? {
     return "{indent}{" ".repeat(number.length)} |\n{indent}{n} | {source.lines()[n - 1]}"
 }
 
+// zyn bench's program: [statements] without their tests, main and loose statements, and with a main that runs
+// [benchmarks] (the file's bench blocks: the k-th is __bench<k>), or just the one named --only
+fn withBenchmarks(statements: List<Stmt>, benchmarks: List<String>, target: Program): List<Stmt> {
+    if benchmarks.isEmpty() {
+        println("No benchmarks in {target.name}. Add some with: bench \"name\" \{ ... \}")
+        exit(0)
+    }
+    let only = target.only
+    if only != null && !benchmarks.contains(only) {
+        eprintln("Error: {target.name} has no bench named \"{only}\". Its benches: " + benchmarks.joinToString(", ", { n -> "\"{n}\"" }))
+        exit(1)
+    }
+    let kept = statements.filter({ s ->
+        match s {
+            TestDecl(_, _, _, _) -> false
+            FnDecl(d) -> d.name != "main" && !d.name.startsWith("__beforeEach") && !d.name.startsWith("__afterEach")
+            ExprStmt(_, _, _) -> false
+            AssignStmt(_, _, _, _, _) -> false
+            WhileStmt(_, _, _, _) -> false
+            ForStmt(_, _, _, _, _) -> false
+            _ -> true
+        }
+    })
+    let names = mutableListOf<String>()
+    let blocks = mutableListOf<String>()
+    for k in 0..<benchmarks.size {
+        if only == null || benchmarks[k] == only {
+            names.add(quoted(benchmarks[k]))
+            blocks.add("\{ __bench{k}() \}")
+        }
+    }
+    let main = "fn main() \{\n    __runBenchmarks({quoted(target.name)}, [{names.joinToString(", ")}], [{blocks.joinToString(", ")}], {benchSeconds})\n\}\n"
+    return kept + Parser(Lexer(main, "(benchmarks)").tokenize()).parseProgram()
+}
+
+// [text] as a Zyn string literal
+fn quoted(text: String): String = "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\n", "\\n") + "\""
+
 // A file's text, which is also kept (as [name]) for error messages
 fn read(path: String, name: String): String {
     match readFile(path) {
@@ -1897,21 +2162,32 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     // A project's folders of C headers, for cimport
     cIncludeDirs = target.project?.native?.includeDirs ?? []
     let text = if target.modules.isNotEmpty() { "" } else { read(target.path, target.name) }
-    let parsed = catchingErrors({ Parser(Lexer(text, target.name).tokenize()).parseProgram() })
+    // zyn test also runs the ```zyn examples in the file's doc comments
+    let parser = Parser(Lexer(text, target.name).tokenize())
+    let parsed = catchingErrors({ parser.parseProgram() + if docTestsFlag { docTests(text, target.name, target.only) } else { [] } })
     let at = Pos(1, 1, target.name)
-    let program = match parsed {
+    let written = match parsed {
         Ok(p) -> target.modules.map({ m -> ImportStmt(m, [], at, nextId(), false, mutableMapOf()) }) + p.filter({ s -> keepTest(s, target.only) })
         Err(error) -> {
             say(error.formatted())
             return null
         }
     }
+    // zyn bench: the file's declarations, and a main that times its bench blocks
+    let program = if benchFlag { withBenchmarks(written, parser.benchmarks, target) } else { written }
     sources[PRELUDE_FILE] = PRELUDE
     let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
     let checker = Checker(ModuleLoader(target.root, generatedModules(target.project, target.root), false, target.classpath, target.libraries))
     // The file as imports would name it, for private and protected declarations
     checker.inspectionLevels = target.project?.inspections ?? mutableMapOf<String, String>()
     checker.uncheckedWhere = uncheckedFlag
+    // assertSnapshot's snapshots: in __snapshots__ beside the file
+    if target.path.isNotEmpty() {
+        let slash = target.path.lastIndexOf("/")
+        let folder = if slash < 0 { "" } else { target.path.substring(0, slash + 1) }
+        checker.snapshotFile = "{folder}__snapshots__/{nameOf(target.path)}.snap"
+        checker.updateSnapshots = updateSnapshotsFlag
+    }
     checker.mainFile = if target.path.isEmpty() { "" } else { relativeTo(target.path, if target.root.isEmpty() { "." } else { target.root }) ?? nameOf(target.path) }
     let checking = catchingErrors({ checker.check(program, prelude) })
     let errors = match checking {

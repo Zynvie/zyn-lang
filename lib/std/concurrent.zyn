@@ -10,7 +10,7 @@
 // through a Channel): two tasks changing a list at once can break it.
 
 import std.math.{maxOf, minOf}
-import std.time.{Duration}
+import std.time.{Duration, sleep}
 
 // ---- Tasks ----
 
@@ -279,4 +279,66 @@ class AtomicInt(protected var value: Int = 0) {
     })
 
     fn toString(): String = "{get()}"
+}
+
+// ---- Retrying and time limits ----
+
+// Runs [action] until it works, at most [times] times, and gives its value: for work that can fail now and then,
+// like a request to a busy server. Between tries it waits [delay], longer each time ([backoff] times as long). If
+// every try fails, this fails with the last try's error.
+//
+//     let page = retry(3, { download(url) }, delay = 500.milliseconds)
+fn retry<T>(times: Int, action: () -> T, delay: Duration = Duration(0), backoff: Float = 2.0): T {
+    if times < 1 {
+        panic("retry needs at least 1 try, but got {times}")
+    }
+    var wait = delay
+    var last = ""
+    for tries in 1..times {
+        match runCatching(action) {
+            Ok(value) -> return value
+            Err(message) -> last = message
+        }
+        if tries < times && wait.nanos > 0 {
+            sleep(wait)
+            wait = Duration((wait.nanos.toFloat() * backoff).toInt())
+        }
+    }
+    panic(if times == 1 { last } else { "Failed {times} times. The last time: {last}" })
+}
+
+// Runs [action], and fails if it takes longer than [limit]: for code that shouldn't hang, like a test of something
+// slow. The action runs in a task of its own; one that takes too long isn't stopped (it ends on its own, or with
+// the program), but this stops waiting for it.
+//
+//     let answer = timeout(2.seconds, { slowCalculation() })
+fn timeout<T>(limit: Duration, action: () -> T): T {
+    let lock = Lock()
+    let finished = Condition(lock)
+    let outcome = mutableListOf<Result<T, String>>()
+    __spawn({
+        let result = runCatching(action)
+        lock.withLock({
+            outcome.add(result)
+            finished.notifyAll()
+        })
+    })
+    let deadline = __monotonicNanos() + limit.nanos
+    lock.lock()
+    while outcome.isEmpty() {
+        let left = deadline - __monotonicNanos()
+        if left <= 0 {
+            break
+        }
+        finished.wait(Duration(maxOf(left, 1_000_000)))
+    }
+    let done = outcome.isNotEmpty()
+    lock.unlock()
+    if !done {
+        panic("Timed out after {limit.format()}")
+    }
+    return match outcome[0] {
+        Ok(value) -> value
+        Err(message) -> panic(message)
+    }
 }

@@ -1,0 +1,238 @@
+// zyn test --coverage: which lines of the code the tests ran, and which they didn't.
+//
+// The interpreter notes the line of each statement it starts (see Coverage in interp/interpreter.zyn). A file's lines
+// that could run are those of the statements in its functions, methods, init blocks and lambdas: not the tests
+// themselves, nor the code at the top of a file (which zyn test doesn't run). What the tests ran is shown as a table,
+// and written as LCOV (lcov.info), which editors and CI tools read.
+
+import std.fs.{makeDirectory, readFile, writeFile}
+import syntax.ast.{Stmt, Expr, Block, ClassNode, TemplatePart, pos}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import report.{catchingErrors}
+import interp.interpreter.{runsAsStatement}
+import paths.{parentOf}
+
+// The lines of [source] that zyn test could run (sorted)
+fn coverableLines(source: String, file: String): List<Int> {
+    let program = match catchingErrors({ Parser(Lexer(source, file).tokenize()).parseProgram() }) {
+        Ok(p) -> p
+        Err(_) -> return []
+    }
+    let lines = mutableSetOf<Int>()
+    for s in program {
+        topLevel(s, lines)
+    }
+    return lines.toList().sorted()
+}
+
+// What runs of a statement at the top of a file: what's inside its functions and classes
+fn topLevel(s: Stmt, lines: MutableSet<Int>) {
+    match s {
+        FnDecl(f) -> if !f.name.startsWith("__") {
+            block(f.body, lines)
+        }
+        ClassDecl(c) -> classBody(c, lines)
+        LetStmt(d) -> expr(d.value, lines)
+        _ -> {}
+    }
+}
+
+fn classBody(c: ClassNode, lines: MutableSet<Int>) {
+    for m in c.members {
+        match m {
+            FnDecl(f) -> block(f.body, lines)
+            InitBlock(body, _, _) -> block(body, lines)
+            LetStmt(d) -> expr(d.value, lines)
+            ClassDecl(inner) -> classBody(inner, lines)
+            _ -> {}
+        }
+    }
+}
+
+// The statements of a block, and those in them
+fn block(b: Block, lines: MutableSet<Int>) {
+    for s in b.statements {
+        if runsAsStatement(s) {
+            lines.add(s.pos().line)
+        }
+        inner(s, lines)
+    }
+}
+
+fn inner(s: Stmt, lines: MutableSet<Int>) {
+    match s {
+        LetStmt(d) -> expr(d.value, lines)
+        AssignStmt(target, _, value, _, _) -> {
+            expr(target, lines)
+            expr(value, lines)
+        }
+        ExprStmt(e, _, _) -> expr(e, lines)
+        WhileStmt(condition, body, _, _) -> {
+            expr(condition, lines)
+            block(body, lines)
+        }
+        ForStmt(_, iterable, body, _, _) -> {
+            expr(iterable, lines)
+            block(body, lines)
+        }
+        ReturnStmt(value, _, _) -> if value != null {
+            expr(value, lines)
+        }
+        FnDecl(f) -> if !f.name.startsWith("__") {
+            block(f.body, lines)
+        }
+        ClassDecl(c) -> classBody(c, lines)
+        DeferStmt(body, _, _) -> block(body, lines)
+        InitBlock(body, _, _) -> block(body, lines)
+        _ -> {}
+    }
+}
+
+// The blocks inside an expression (if and match branches, lambdas)
+fn expr(e: Expr, lines: MutableSet<Int>) {
+    match e {
+        Unary(_, operand, _, _) -> expr(operand, lines)
+        Binary(left, _, right, _, _) -> {
+            expr(left, lines)
+            expr(right, lines)
+        }
+        Call(c) -> {
+            expr(c.callee, lines)
+            for a in c.args {
+                expr(a, lines)
+            }
+            for n in c.named {
+                expr(n.value, lines)
+            }
+        }
+        StringTemplate(parts, _, _) -> for part in parts {
+            match part {
+                ExprChunk(x) -> expr(x, lines)
+                _ -> {}
+            }
+        }
+        Get(obj, _, _, _, _) -> expr(obj, lines)
+        Index(obj, index, _, _) -> {
+            expr(obj, lines)
+            expr(index, lines)
+        }
+        RangeExpr(start, end, _, _, _) -> {
+            expr(start, lines)
+            expr(end, lines)
+        }
+        IfExpr(condition, thenBlock, elseBlock, _, _) -> {
+            expr(condition, lines)
+            block(thenBlock, lines)
+            if elseBlock != null {
+                block(elseBlock, lines)
+            }
+        }
+        ListLit(items, _, _) -> for item in items {
+            expr(item, lines)
+        }
+        MapLit(entries, _, _) -> for entry in entries {
+            expr(entry.key, lines)
+            expr(entry.value, lines)
+        }
+        MatchExpr(subject, arms, _, _) -> {
+            if subject != null {
+                expr(subject, lines)
+            }
+            for arm in arms {
+                let condition = arm.condition
+                if condition != null {
+                    expr(condition, lines)
+                }
+                let guard = arm.guard
+                if guard != null {
+                    expr(guard, lines)
+                }
+                block(arm.body, lines)
+            }
+        }
+        Lambda(_, body, _, _) -> block(body, lines)
+        TryExpr(value, _, _) -> expr(value, lines)
+        IsExpr(value, _, _, _) -> expr(value, lines)
+        AsExpr(value, _, _, _, _) -> expr(value, lines)
+        _ -> {}
+    }
+}
+
+// One file's coverage: the lines that could run, and the ones of them that did
+data FileCoverage(path: String, name: String, lines: List<Int>, ran: Set<Int>)
+
+fn FileCoverage.covered(): Int = lines.count({ l -> ran.contains(l) })
+
+fn FileCoverage.missed(): List<Int> = lines.filter({ l -> !ran.contains(l) })
+
+// The coverage of [paths] (named by [nameOf] in the table), from the lines that ran, by path. Files without lines
+// that could run are left out
+fn coverageOf(paths: List<String>, ran: Map<String, Set<Int>>, nameOf: (String) -> String): List<FileCoverage> {
+    let out = mutableListOf<FileCoverage>()
+    for path in paths {
+        let lines = coverableLines(readFile(path).getOrElse(""), path)
+        if lines.isNotEmpty() {
+            out.add(FileCoverage(path, nameOf(path), lines, ran[path] ?? mutableSetOf()))
+        }
+    }
+    return out
+}
+
+// The table zyn test --coverage shows: the share of each file's lines that ran, and the lines that didn't
+fn coverageTable(files: List<FileCoverage>): String {
+    let total = files.sumOf({ f -> f.lines.size })
+    let covered = files.sumOf({ f -> f.covered() })
+    let out = StringBuilder()
+    out.append("Coverage: {percent(covered, total)} of lines ({covered} of {total})\n")
+    let width = files.map({ f -> f.name.length }).maxOrNull() ?? 0
+    for f in files {
+        let missed = f.missed()
+        out.append("  " + f.name.padEnd(width) + "  " + percent(f.covered(), f.lines.size).padStart(4))
+        if missed.isNotEmpty() {
+            out.append("   not run: " + ranges(missed))
+        }
+        out.append("\n")
+    }
+    return out.toString()
+}
+
+fn percent(part: Int, whole: Int): String = if whole == 0 { "100%" } else { "{part * 100 / whole}%" }
+
+// 3, 5-8, 12
+fn ranges(lines: List<Int>): String {
+    let parts = mutableListOf<String>()
+    var i = 0
+    while i < lines.size {
+        var j = i
+        while j + 1 < lines.size && lines[j + 1] == lines[j] + 1 {
+            j += 1
+        }
+        parts.add(if j == i { "{lines[i]}" } else { "{lines[i]}-{lines[j]}" })
+        i = j + 1
+    }
+    return parts.joinToString(", ")
+}
+
+// The coverage as LCOV: a record for each file, with a DA line for each line that could run (and how often it ran:
+// 1 or 0, as only whether it ran is known)
+fn lcovText(files: List<FileCoverage>): String {
+    let out = StringBuilder()
+    for f in files {
+        out.append("TN:\nSF:{f.path}\n")
+        for l in f.lines {
+            out.append("DA:{l},{if f.ran.contains(l) { 1 } else { 0 }}\n")
+        }
+        out.append("LF:{f.lines.size}\nLH:{f.covered()}\nend_of_record\n")
+    }
+    return out.toString()
+}
+
+// Writes the LCOV of [files] to [path] (making its folder)
+fn writeLcov(files: List<FileCoverage>, path: String) {
+    let dir = parentOf(path)
+    if dir != null {
+        makeDirectory(dir)
+    }
+    writeFile(path, lcovText(files))
+}
