@@ -55,7 +55,51 @@ println(parseSize("1920"))
 println(parseSize("wide x 1080"))
 ```
 
-`try` works in a function whose return type is a `Result` with a fitting error type. It can't be used in lambdas or at the top level of a script.
+`try` works in a function whose return type is a `Result` with a fitting error type. It can't be used in lambdas.
+
+In `main()`, and at the top level of a script, there's no caller to pass the error to. There, `try` ends the program on an `Err`: it shows the error and exits with code 1. In a `test`, it fails the test with the error instead.
+
+```zyn error
+fn main() {
+    let port = try "8080".toInt()
+    println("port {port}")
+    let workers = try "four".toInt()
+}
+```
+
+## Adding context to errors
+
+An error like `'four' is not a whole number` says what went wrong, but not where or why. `context` wraps an error in an `Error` that says what was being done:
+
+```zyn
+import std.fs.{readFile}
+
+fn loadConfig(path: String): Result<String, Error> {
+    let text = try readFile(path) context "reading {path}"
+    return Ok(text)
+}
+
+fn workers(text: String): Result<Int, Error> {
+    let n = try text.trim().toInt() context "reading the number of workers"
+    return Ok(n)
+}
+
+match workers("four") {
+    Ok(n) -> println(n)
+    Err(e) -> println(e)
+}
+println(loadConfig("/no/such/app.toml").errorOrNull()?.report())
+```
+
+`Error` is a data type in the prelude with a `message` and the `cause` that led to it. Each `context` adds a step to the chain, so by the time an error reaches the top it tells the whole story. Printed, an `Error` shows the chain on one line, outermost first (`reading the number of workers: 'four' is not a whole number`). `report()` puts each step on its own line, and `try` in `main()` shows that:
+
+```
+Error: starting up
+  caused by: reading app.toml
+  caused by: 'app.toml' doesn't exist
+```
+
+`x context "..."` works on any `Result`. It's the same as `x.context("...")`. An `Ok` passes through unchanged, and an error that isn't an `Error` yet (a `String`, an enum, ...) becomes the root `Error`, with its text as the message. `messages()` gives the chain as a list, and `root()` the error that started it. A function that returns `Result<T, Error>` can make its own with `Err(Error("expected NAME,AGE"))`.
 
 ## Working with results
 

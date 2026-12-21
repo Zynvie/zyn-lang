@@ -39,6 +39,7 @@ ZynVal zs_fn___terminalSize__(int line);
 bool zs_fn_fileExists__s(ZynString* path, int line);
 bool zs_fn_isDirectory__s(ZynString* path, int line);
 void zs_fn___eprint__s(ZynString* text, int line);
+_Noreturn void zs_fn___exit__i(int64_t code, int line);
 _Noreturn void zs_fn___whereFailed__ss(ZynString* message, ZynString* at, int line);
 ZynVal zs_fn___readFile__s(ZynString* path, int line);
 ZynVal zs_fn___writeFile__ss(ZynString* path, ZynString* text, int line);

@@ -48,6 +48,49 @@ fn Result<T, E>.unwrap<T, E>(): T = match this {
     Err(error) -> panic("unwrap() was called on Err({error})")
 }
 
+// What went wrong, as a message, and the error that caused it. `try x context "..."` builds these: printed, an Error
+// shows its whole chain, outermost first: "starting up: reading app.toml: file not found"
+data Error(message: String, cause: Error? = null) {
+    fn toString(): String = messages().joinToString(": ")
+}
+
+// The messages of this error and its causes, outermost first
+fn Error.messages(): List<String> = [message] + (cause?.messages() ?? [])
+
+// The error at the end of the chain: the one that started it
+fn Error.root(): Error = cause?.root() ?? this
+
+// The chain on separate lines, for showing to a person:
+//   starting up
+//     caused by: reading app.toml
+//     caused by: file not found
+fn Error.report(): String {
+    let all = messages()
+    return all[0] + all.drop(1).map({ m -> "\n  caused by: {m}" }).joinToString("")
+}
+
+// `try` in main() or at the top level of a script: an Err ends the program with its error
+fn __orExit<T, E>(result: Result<T, E>): T = match result {
+    Ok(value) -> value
+    Err(error) -> {
+        __eprint("Error: " + (if error is Error { error.report() } else { "{error}" }) + "\n")
+        __exit(1)
+    }
+}
+
+// `try` in a test: an Err fails the test with its error
+fn __orFail<T, E>(result: Result<T, E>): T = match result {
+    Ok(value) -> value
+    Err(error) -> panic("'try' got an error: " + (if error is Error { error.report() } else { "{error}" }))
+}
+
+// An Err becomes an Error with [message], caused by the error it had (made into an Error if it isn't one); an Ok
+// stays as it is. `x context "..."` is the same as x.context("...")
+infix fn Result<T, E>.context<T, E>(message: String): Result<T, Error> = match this {
+    Ok(value) -> Ok(value)
+    Err(error) -> Err(Error(message, if error is Error { error } else { Error("{error}") }))
+}
+
 fn String.toInt(radix: Int = 10): Result<Int, String> {
     let n = toIntOrNull(radix)
     if n == null {

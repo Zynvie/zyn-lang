@@ -2266,7 +2266,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     fn unary(): Expr {
         if check(TRY) {
             let keyword = advance()
-            return TryExpr(unary(), keyword.pos, nextId())
+            var value = unary()
+            // `try readFile(path) context "reading {path}"`: the context goes on the Result, before `try` takes it apart
+            if check(IDENTIFIER) && peek().text == "context" && isInfixCall() {
+                let word = advance()
+                skipNewlines()
+                let message = range()
+                value = Call(CallNode(Get(value, word.text, word.pos, false, nextId()), [message], word.pos, [], [], [], nextId(), false, true))
+            }
+            return TryExpr(value, keyword.pos, nextId())
         }
         if check(MINUS) || check(BANG) {
             let op = advance()

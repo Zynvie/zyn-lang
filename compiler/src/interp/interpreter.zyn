@@ -1957,7 +1957,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 execute(stmt)
                 null
             }
-            TryExpr(valueExpr, pos, _) -> {
+            TryExpr(valueExpr, pos, tryId) -> {
+                // `try` in main: the checker made it __orExit(value)
+                let rewritten = loader.operatorCalls[tryId]
+                if rewritten != null {
+                    return evaluate(rewritten)
+                }
                 let result = evaluate(valueExpr)
                 if flow != 0 {
                     return null
@@ -2163,6 +2168,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 true
             }
         }
+    }
+
+    fn exitProgram(code: Int, p: Pos): Nothing {
+        if testMode {
+            // runCatching doesn't catch this: the test fails with it
+            exitedInTest = true
+            err("exit({code}) was called in a test", p)
+        }
+        debugger?.exiting(code)
+        exit(code)
     }
 
     fn isUpper(name: String): Bool {
@@ -2886,6 +2901,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("maxOf", 2, 2)
         function("exit", 1, 1)
         function("__eprint", 1, 1)
+        function("__exit", 1, 1)
         function("__whereFailed", 2, 2)
         function("env", 1, 1)
         function("executablePath", 0, 0)
@@ -3886,16 +3902,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "round" -> return round(numArg(a[0], "round", p))
             "minOf" -> return if compareValues(a[1], a[0], p, "compare") < 0 { a[1] } else { a[0] }
             "maxOf" -> return if compareValues(a[1], a[0], p, "compare") > 0 { a[1] } else { a[0] }
-            "exit" -> {
-                let code = intArg(a[0], "exit", p)
-                if testMode {
-                    // runCatching doesn't catch this: the test fails with it
-                    exitedInTest = true
-                    err("exit({code}) was called in a test", p)
-                }
-                debugger?.exiting(code)
-                exit(code)
-            }
+            "exit" -> exitProgram(intArg(a[0], "exit", p), p)
+            // `try` in main: the prelude's __orExit ends the program this way
+            "__exit" -> exitProgram(intArg(a[0], "exit", p), p)
             "__eprint" -> {
                 errorOutput(strArg(a[0], "eprint", p))
                 return UNIT

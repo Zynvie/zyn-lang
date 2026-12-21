@@ -282,6 +282,8 @@ class Checker(let loader: ModuleLoader) {
     let receiverBounds = mutableMapOf<Int, Type>()
     // The subject of the match whose top-level pattern is being checked, for `is Int ->` to smart-cast it
     var matchSubject: Expr? = null
+    // While checking a test's body, where `try` fails the test on an Err
+    var inTest = false
     // The cases the last missingCasesMessage found missing, as patterns
     var lastMissing: List<String> = []
     // For each call, the signature it uses (which overload, for built-ins)
@@ -1314,7 +1316,9 @@ class Checker(let loader: ModuleLoader) {
             checkClass(info)
         }
         for testBody in base.pendingTests {
+            inTest = true
             checkBlock(testBody, null, false)
+            inTest = false
         }
         var s: Scope? = scope
         while s != null {
@@ -3730,7 +3734,7 @@ class Checker(let loader: ModuleLoader) {
             tBool
         }
         AsExpr(value, target, safe, at, asId) -> castType(value, target, safe, at, asId)
-        TryExpr(value, at, _) -> tryType(value, at)
+        TryExpr(value, at, tryId) -> tryType(value, at, tryId)
         JumpExpr(stmt, _, _) -> {
             checkStatement(stmt)
             tNothing
@@ -3751,7 +3755,16 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // `try r`: r must be a Result, and the function must return a Result whose error type fits
-    fn tryType(value: Expr, at: Pos): Type {
+    fn tryType(value: Expr, at: Pos, tryId: Int): Type {
+        // In main() (when it doesn't return a Result) and at the top level of a script, there's no caller to pass the
+        // error to: an Err ends the program, showing the error
+        let endsProgram = fnStack.isEmpty() || (fnStack.last().name == "main" && !fnStack.last().isLambda && !fnStack.last().inferring && simpleName(norm(fnStack.last().returnType)) != "Result")
+        if endsProgram {
+            let helper = if inTest && fnStack.isEmpty() { "__orFail" } else { "__orExit" }
+            let call = Call(CallNode(Variable(helper, at, nextId()), [value], at, [], [], [], nextId()))
+            loader.operatorCalls[tryId] = call
+            return checkExpr(call)
+        }
         let t = norm(checkExpr(value))
         if t is ErrorType {
             return ErrorType
@@ -3779,7 +3792,8 @@ class Checker(let loader: ModuleLoader) {
             if simpleName(ret) != "Result" || retArgs.size != 2 {
                 error("'try' passes errors on to the caller, so '{ctx.name}' must return a Result, like Result<{show(ret)}, {show(args[1])}>", at)
             } else if !assignable(args[1], retArgs[1]) {
-                error("This error is a {show(args[1])}, but '{ctx.name}' returns errors of type {show(retArgs[1])}", at)
+                let hint = if show(retArgs[1]) == "Error" { ". Add what was being done, and it becomes an Error: try ... context \"reading the file\"" } else { "" }
+                error("This error is a {show(args[1])}, but '{ctx.name}' returns errors of type {show(retArgs[1])}{hint}", at)
             }
         }
         return args[0]

@@ -101,6 +101,8 @@ _Noreturn void zs_fn_exit__i(int64_t code, int line) {
     exit((int)code);
 }
 
+_Noreturn void zs_fn___exit__i(int64_t code, int line) { zs_fn_exit__i(code, line); }
+
 void zs_fn___eprint__s(ZynString* text, int line) {
     (void)line;
     fflush(stdout); // keeps the order of what was printed

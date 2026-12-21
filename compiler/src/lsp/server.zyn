@@ -31,7 +31,7 @@ import maven.{localRepository}
 import gen.zig.{zynHome}
 import check.java.{javaImportRank, JavaClass, JType}
 import lsp.javadoc.{JavaDoc, javaDocAt}
-import lsp.analysis.{Analysis, analyzeText, problemOf}
+import lsp.analysis.{Analysis, analyzeText, preludeProgram, problemOf}
 import check.inspections.{inspectionNamed, lastLineOf, NodeVisitor, Suppression, suppressionsIn, isSuppressed, hasRealAnnotations}
 import lsp.nodes.{Node, SourceIndex}
 import lsp.index.{SymbolIndex, SymbolKey, Occurrence, contains, isDeprecated}
@@ -1721,11 +1721,18 @@ class LanguageServer(let output: (Json) -> Unit) {
     fn typeNameHover(a: Analysis, p: Pos): String? {
         let decl = typeDeclAt(a, p) ?? return null
         let here = decl.file.isEmpty() || decl.file == a.file
-        let program = if here { a.program } else { a.loader.cache[decl.file]?.program }
+        let inPrelude = decl.file == PRELUDE_FILE
+        let program = if here { a.program } else if inPrelude { preludeProgram() } else { a.loader.cache[decl.file]?.program }
         let s = (program ?? []).find({ st -> st.pos().line == decl.line && st.pos().col == decl.col }) ?? return null
         let text = hoverText(a, StmtNode(s), null) ?? return null
         var value = "```zyn\n{text}\n```"
-        if !here {
+        if inPrelude {
+            value += "\n\n*Built in*"
+            let docs = commentAbove(PRELUDE, decl.line)
+            if docs != null {
+                value += "\n\n---\n\n{docs}"
+            }
+        } else if !here {
             value += "\n\n*In* `{moduleOfFile(decl.file)}`"
         } else {
             let docs = hoverDocs(a, StmtNode(s))

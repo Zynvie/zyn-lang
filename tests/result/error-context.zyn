@@ -1,0 +1,46 @@
+import std.fs.{readFile}
+
+data User(name: String, age: Int)
+
+fn parseUser(line: String): Result<User, Error> {
+    let parts = line.split(",")
+    if parts.size != 2 {
+        return Err(Error("expected NAME,AGE, but got '{line}'"))
+    }
+    let age = try parts[1].trim().toInt() context "reading the age of {parts[0]}"
+    return Ok(User(parts[0], age))
+}
+
+fn loadUsers(lines: List<String>): Result<List<User>, Error> {
+    let users = mutableListOf<User>()
+    for i in 0..<lines.size {
+        users.add(try parseUser(lines[i]) context "line {i + 1}")
+    }
+    return Ok(users)
+}
+
+fn loadFile(path: String): Result<String, Error> {
+    let text = try readFile(path) context "loading {path}"
+    return Ok(text)
+}
+
+fn main() {
+    println(loadUsers(["ada,36", "bob,41"]))
+    match loadUsers(["ada,36", "bob,forty"]) {
+        Ok(users) -> println(users)
+        Err(e) -> {
+            println(e)
+            println(e.report())
+            println(e.messages().size)
+            println(e.root().message)
+        }
+    }
+    println(loadUsers(["ada"]))
+    println(loadFile("/no/such/file").errorOrNull()?.messages()?.first())
+    let plain: Result<Int, String> = Err("boom")
+    println(plain context "doing a thing")
+    println(plain.context("the method form"))
+    let ok: Result<Int, String> = Ok(3)
+    println(ok context "unused")
+    println(Error("outer", Error("inner")) == Error("outer", Error("inner")))
+}

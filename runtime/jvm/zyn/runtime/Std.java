@@ -660,6 +660,7 @@ public final class Std {
     // The interpreter uses these too. Failures are a message, the same on every backend (zyn_system.c natively).
 
     public static void fn_exit(long code) { throw new ZynExit((int) code); }
+    public static void fn___exit(long code) { fn_exit(code); }
 
     private static final java.io.PrintStream STDERR = new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.err), true, java.nio.charset.StandardCharsets.UTF_8);
 
