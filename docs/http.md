@@ -136,3 +136,35 @@ repeat(3) {
 }
 server.stop()
 ```
+
+## Testing handlers
+
+A test doesn't need a server to check what a router answers. `testClient(router)` sends requests straight to it, the way a server would hand them over, but with no port and no network, so tests are fast and can run at the same time:
+
+```zyn test
+import std.http.*
+
+let notes = mutableListOf("Buy milk")
+
+let router = Router()
+    .get("/notes/:n", { request ->
+        let n = request.params["n"]?.toIntOrNull() ?? -1
+        if n >= 0 && n < notes.size { textResponse(notes[n]) } else { textResponse("No such note", 404) }
+    })
+    .post("/notes", { request ->
+        notes.add(request.body)
+        textResponse("Note {notes.size - 1}", 201)
+    })
+
+test "notes can be added and read" {
+    let client = testClient(router)
+    assertEq(client.get("/notes/0").body, "Buy milk")
+    assertEq(client.get("/notes/5").status, 404)
+    assertEq(client.post("/notes", "Call Ada").status, 201)
+    assertEq(client.get("/notes/1").body, "Call Ada")
+}
+```
+
+The client has `get`, `head`, `delete`, `post`, `put` and `patch` (the last three take a body, and a `contentType` that is plain text unless you say otherwise), and `request(method, path, body)` for any other method. A path can have a query string (`/search?q=zyn&page=2`), which the request's `query` gets as a server would give it. `headers = ["Accept": "text/html"]` adds headers to one request, and `client.defaultHeaders["Authorization"] = "Bearer abc"` to every request after it.
+
+Where a server would answer 500 when a handler fails, the test client lets the failure through, so the test fails and shows where. For a handler that isn't a router, `TestClient(handler)` makes a client for any `(HttpRequest) -> HttpResponse`.

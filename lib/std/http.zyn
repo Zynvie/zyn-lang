@@ -617,6 +617,69 @@ private fn fileIn(folder: String, path: String): HttpResponse {
     return if isDirectory(file) { fileResponse("{file}/index.html") } else { fileResponse(file) }
 }
 
+// ---- Testing ----
+
+// Sends requests straight to a handler, as a server would but without one: no port and no network, and a crash in
+// the handler fails the test right where it happens (a server would answer 500 instead). For testing a Router:
+//
+//     let client = testClient(router)
+//     let response = client.get("/users/7?fields=name")
+//     assertEq(response.status, 200)
+//     assertEq(client.post("/users", "\{\"name\": \"Ada\"\}", contentType = "application/json").status, 201)
+class TestClient(private let handler: (HttpRequest) -> HttpResponse) {
+    // Headers sent with every request, like defaultHeaders["Authorization"] = "Bearer abc"
+    let defaultHeaders = mutableMapOf<String, String>()
+
+    fn get(path: String, headers: Map<String, String> = mutableMapOf<String, String>()): HttpResponse = request("GET", path, null, headers)
+
+    fn head(path: String, headers: Map<String, String> = mutableMapOf<String, String>()): HttpResponse = request("HEAD", path, null, headers)
+
+    fn delete(path: String, headers: Map<String, String> = mutableMapOf<String, String>()): HttpResponse = request("DELETE", path, null, headers)
+
+    fn post(path: String, body: String, contentType: String = "text/plain; charset=utf-8", headers: Map<String, String> = mutableMapOf<String, String>()): HttpResponse =
+        request("POST", path, body, withType(headers, contentType))
+
+    fn put(path: String, body: String, contentType: String = "text/plain; charset=utf-8", headers: Map<String, String> = mutableMapOf<String, String>()): HttpResponse =
+        request("PUT", path, body, withType(headers, contentType))
+
+    fn patch(path: String, body: String, contentType: String = "text/plain; charset=utf-8", headers: Map<String, String> = mutableMapOf<String, String>()): HttpResponse =
+        request("PATCH", path, body, withType(headers, contentType))
+
+    // Sends a request with [method] for [path] (which can have a query string, like /search?q=zyn), and gives the
+    // handler's response, without a body for HEAD
+    fn request(method: String, path: String, body: String? = null, headers: Map<String, String> = mutableMapOf<String, String>()): HttpResponse {
+        let sent = mutableListOf<HttpHeader>()
+        for name, value in headers {
+            sent.add(HttpHeader(name, value))
+        }
+        for name, value in defaultHeaders {
+            if findHeader(sent, name) == null {
+                sent.add(HttpHeader(name, value))
+            }
+        }
+        let bytes = (body ?? "").toBytes()
+        if body != null && findHeader(sent, "Content-Length") == null {
+            sent.add(HttpHeader("Content-Length", "{bytes.size}"))
+        }
+        let target = parseTarget(path)
+        let upper = method.uppercase()
+        let response = handler(HttpRequest(upper, target.path, target.query, sent, body ?? "", "127.0.0.1", bytes))
+        return if upper == "HEAD" { response.copy(body = "", bytes = null) } else { response }
+    }
+
+    private fn withType(headers: Map<String, String>, contentType: String): Map<String, String> {
+        if headers.keys.any({ k -> k.lowercase() == "content-type" }) {
+            return headers
+        }
+        let all = headers.toMutableMap()
+        all["Content-Type"] = contentType
+        return all
+    }
+}
+
+// A client for tests that sends requests straight to [router], without starting a server (see TestClient)
+fn testClient(router: Router): TestClient = TestClient(router.handler())
+
 // A server started by startServer, answering requests on [port] until it's stopped
 class HttpServer(let port: Int, protected let host: String, protected let listener: Int, protected let lock: Lock) {
     protected var stopped = false
@@ -748,7 +811,17 @@ private fn readRequest(connection: Int, address: String, timeoutMillis: Int): In
     let headers = readHeaders(connection)
     __netSetTimeout(connection, 30000)
     let body = readBody(connection, headers, false)
-    let target = parts[1]
+    let target = parseTarget(parts[1])
+    // HTTP/1.1 keeps the connection open unless the client says close; HTTP/1.0 closes it unless it says keep-alive
+    let connectionHeader = (findHeader(headers, "Connection") ?? "").lowercase()
+    let keepAlive = if parts[2] == "HTTP/1.0" { connectionHeader.contains("keep-alive") } else { !connectionHeader.contains("close") }
+    return Incoming(HttpRequest(parts[0].uppercase(), target.path, target.query, headers, body.decodeToString(), address, body), keepAlive)
+}
+
+// A request's path and the values in its query string, from what it asks for, like /search?q=zyn
+private data Target(path: String, query: Map<String, String>)
+
+private fn parseTarget(target: String): Target {
     let question = target.indexOf("?")
     let path = urlDecode(if question < 0 { target } else { target.substring(0, question) }.replace("+", "%2B"))
     let query = mutableMapOf<String, String>()
@@ -764,10 +837,7 @@ private fn readRequest(connection: Int, address: String, timeoutMillis: Int): In
             }
         }
     }
-    // HTTP/1.1 keeps the connection open unless the client says close; HTTP/1.0 closes it unless it says keep-alive
-    let connectionHeader = (findHeader(headers, "Connection") ?? "").lowercase()
-    let keepAlive = if parts[2] == "HTTP/1.0" { connectionHeader.contains("keep-alive") } else { !connectionHeader.contains("close") }
-    return Incoming(HttpRequest(parts[0].uppercase(), path, query, headers, body.decodeToString(), address, body), keepAlive)
+    return Target(path, query)
 }
 
 // Sends [response]: true if it all went

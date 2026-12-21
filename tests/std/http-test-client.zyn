@@ -1,0 +1,33 @@
+import std.http.{Router, TestClient, testClient, textResponse}
+
+let users = mutableMapOf<String, String>("7" to "Ada")
+
+let router = Router()
+    .get("/users/:id", { r -> textResponse(users[r.params["id"] ?? ""] ?? "nobody", if users.containsKey(r.params["id"] ?? "") { 200 } else { 404 }) })
+    .post("/users", { r -> 
+        users["{users.size + 1}"] = r.body
+        textResponse("made {r.header("content-type")} {r.header("content-length")}", 201)
+    })
+    .get("/search", { r -> textResponse("q={r.query["q"]} page={r.query["page"]} auth={r.header("Authorization")}") })
+
+test "routes" {
+    let client = testClient(router)
+    assertEq(client.get("/users/7").body, "Ada")
+    assertEq(client.get("/users/9").status, 404)
+    let made = client.post("/users", "Grace")
+    assertEq(made.status, 201)
+    assertEq(made.body, "made text/plain; charset=utf-8 5")
+    assertEq(client.get("/users/2").body, "Grace")
+    client.defaultHeaders["Authorization"] = "Bearer x"
+    assertEq(client.get("/search?q=a%20b&page=2").body, "q=a b page=2 auth=Bearer x")
+    assertEq(client.delete("/users/7").status, 405)
+    assertEq(client.head("/users/7").body, "")
+    assertEq(client.post("/users", "\{\}", contentType = "application/json").body, "made application/json 2")
+    let plain = TestClient({ r -> textResponse(r.method) })
+    assertEq(plain.request("patch", "/").body, "PATCH")
+}
+
+test "a crash in a handler fails the test where it happens" {
+    let client = testClient(Router().get("/", { _ -> panic("broken") }))
+    client.get("/")
+}
