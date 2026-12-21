@@ -1,0 +1,93 @@
+exit 0
+stdout
+| == json
+| {"name":"Ada","user_id":7,"age":30,"roles":["Admin"],"shape":{"type":"Circle","radius":2.5}}
+| Ok(User(name=Ada, id=7, age=30, roles=[Admin], shape=Circle(radius=2.5), note=kept out))
+| Ok(User(name=Bob, id=3, age=30, roles=[], shape=null, note=kept out))
+| Ok(User(name=Dot, id=3, age=30, roles=[], shape=Dot, note=kept out))
+| Ok(User(name=Sq, id=3, age=30, roles=[], shape=Square(side=2.0), note=kept out))
+| Ok([1, 2, 3])
+| Ok([a: 1.0, b: 2.5])
+| Ok(null)
+| Ok(Pair2(first=x, second=[1]))
+| Ok(Tree(label=a, children=[Tree(label=b, children=[])]))
+| Ok(Team(name=T, users=[User(name=Ada, id=7, age=30, roles=[Admin], shape=Circle(radius=2.5), note=kept out), User(name=Bob, id=2, age=41, roles=[], shape=null, note=kept out)], scores=[x: 1], tags=[a]))
+| Ok(User(name=P, id=5, age=30, roles=[], shape=null, note=kept out))
+| {
+|   "name": "Bob",
+|   "user_id": 2,
+|   "age": 41,
+|   "roles": [],
+|   "shape": null
+| }
+| JsonObject(fields=[type: JsonString(value=Circle), radius: JsonFloat(value=2.5)])
+| == errors
+| Err(users[1].age: expected an Int, found "abc")
+| Err(users[0].user_id: missing)
+| Err(user_id: UserId needs it > 0, but got -4)
+| Err(roles[0]: expected one of "Admin", "Guest", found "Boss")
+| Err(shape: "Circle" needs its fields: write it as a map with "type": "Circle")
+| Err(shape: expected one of "Circle", "Square", "Dot": a map needs "type", the variant's name)
+| Err(["odd key"]: expected an Int, found "x")
+| Err(expected a map, found a list)
+| Err(The text ended where a value was expected (line 1, column 10))
+| == toml
+| name = "T"
+| tags = []
+|
+| [[users]]
+| name = "Ada"
+| user_id = 7
+| age = 30
+| roles = ["Admin"]
+|
+| [users.shape]
+| type = "Circle"
+| radius = 2.5
+|
+| [[users]]
+| name = "Bob"
+| user_id = 2
+| age = 41
+| roles = []
+|
+| [scores]
+| x = 1
+|
+| true
+| Err(user_id: expected an Int, found "seven")
+| == yaml
+| name: T
+| users:
+|   - name: Ada
+|     user_id: 7
+|     age: 30
+|     roles:
+|       - Admin
+|     shape:
+|       type: Circle
+|       radius: 2.5
+|   - name: Bob
+|     user_id: 2
+|     age: 41
+|     roles: []
+|     shape: null
+| scores:
+|   x: 1
+| tags: []
+|
+| true
+| Err(users[0].roles[1]: expected one of "Admin", "Guest", found "Nope")
+| == csv
+| name,user_id,age,roles,shape
+| Ada,7,30,Admin,
+| Bob,2,41,,
+| Ok([User(name=Ada, id=7, age=30, roles=[Admin], shape=null, note=kept out), User(name=Bob, id=2, age=41, roles=[], shape=null, note=kept out)])
+| Err(Row 2: age: expected an Int, found "zz")
+| a,"b,c"
+| d,
+| == plain
+| [name: Ada, user_id: 7, age: 30, roles: [Admin], shape: [type: Circle, radius: 2.5]]
+| Ok(User(name=Lin, id=9, age=30, roles=[], shape=null, note=kept out))
+| Ok([Guest, Admin])
+stderr

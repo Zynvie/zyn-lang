@@ -1,0 +1,54 @@
+// Code the checker writes for schemas (see Schema<T> in the prelude): small builders of syntax trees, so the hidden
+// functions that give a type's schema read like the code they stand for
+
+import syntax.ast.{Expr, Stmt, Block, Param, CallNode, NamedArg, MatchArm, Pattern, LitValue, LetDecl, TypeRef, nextId}
+import syntax.token.{Pos}
+
+// The hidden function giving the schema of the type with [key], like __schema_User, or __schema_Point_grid for
+// "Point@grid"
+fn schemaFnName(key: String): String = "__schema_" + key.replace("@", "_").replace(".", "_")
+
+// The hidden function that makes a distinct type's value from its plain one, like __cast_UserId
+fn castFnName(key: String): String = "__cast_" + key.replace("@", "_").replace(".", "_")
+
+fn sVar(name: String, at: Pos): Expr = Variable(name, at, nextId())
+
+fn sStr(text: String, at: Pos): Expr = StringLit(text, at, nextId())
+
+fn sInt(n: Int, at: Pos): Expr = IntLit(n, at, nextId())
+
+fn sBool(b: Bool, at: Pos): Expr = BoolLit(b, at, nextId())
+
+fn sList(items: List<Expr>, at: Pos): Expr = ListLit(items, at, nextId())
+
+fn sGet(obj: Expr, name: String, at: Pos): Expr = Get(obj, name, at, false, nextId())
+
+fn sIndex(obj: Expr, i: Int, at: Pos): Expr = Index(obj, sInt(i, at), at, nextId())
+
+fn sAs(value: Expr, type: TypeRef, at: Pos): Expr = AsExpr(value, type, false, at, nextId())
+
+fn sCallOf(callee: Expr, args: List<Expr>, at: Pos, named: List<NamedArg> = []): Expr =
+    Call(CallNode(callee, args, at, named, [], named.map({ _ -> at }), nextId()))
+
+fn sCall(name: String, args: List<Expr>, at: Pos, named: List<NamedArg> = []): Expr = sCallOf(sVar(name, at), args, at, named)
+
+fn sBlock(statements: List<Stmt>, at: Pos): Block = Block(statements, at)
+
+fn sExprBlock(value: Expr, at: Pos): Block = Block([ExprStmt(value, at, nextId())], at)
+
+fn sLet(name: String, value: Expr, at: Pos): Stmt = LetStmt(LetDecl(name, false, null, value, at, [], nextId()))
+
+// `{ a, b -> value }`, or with [lets] before the value
+fn sLambda(params: List<String>, value: Expr, at: Pos, lets: List<Stmt> = []): Expr =
+    Lambda(params.map({ p -> Param(p, null, at, null, false) }), Block(lets + [ExprStmt(value, at, nextId())], at), at, nextId())
+
+fn sIf(condition: Expr, then: Expr, otherwise: Expr, at: Pos): Expr =
+    IfExpr(condition, sExprBlock(then, at), sExprBlock(otherwise, at), at, nextId())
+
+fn sMatch(subject: Expr, arms: List<MatchArm>, at: Pos): Expr = MatchExpr(subject, arms, at, nextId())
+
+fn sArm(pattern: Pattern, value: Expr, at: Pos): MatchArm = MatchArm(pattern, null, null, sExprBlock(value, at), at)
+
+fn sIntPattern(n: Int, at: Pos): Pattern = LiteralPattern(IntVal(n), at)
+
+fn sNamed(name: String, value: Expr): NamedArg = NamedArg(name, value)

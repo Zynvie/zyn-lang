@@ -4307,6 +4307,13 @@ class LanguageServer(let output: (Json) -> Unit) {
         if im != null {
             return importCompletion(uri, im.path, im.inBraces, im.java)
         }
+        // After `@`: Zyn's own annotations (Java's come with the types, once jimported)
+        if afterAt(before) {
+            for a in ZYN_ANNOTATIONS {
+                items[a[0]] = jobj(["label": jstr(a[0]), "kind": jint(14), "detail": jstr(a[2]), "insertText": jstr(a[1]), "insertTextFormat": jint(2)])
+            }
+            return jarray(items.map({ _, v -> v }))
+        }
         // In a class body: the methods it could override
         let overrides = overrideCompletion(uri, lines, p, before, lineText.substring(cut))
         if overrides != null {
@@ -5322,6 +5329,23 @@ class LanguageServer(let output: (Json) -> Unit) {
 }
 
 // Keywords offered by completion, as full snippets: what's shown, and what's put in (with tab stops)
+// Zyn's own annotations: name, what's inserted, what it's for
+let ZYN_ANNOTATIONS = [
+    ["Name", "Name(\"$1\")", "a field's key in data (decodeJson, toJson, ...), instead of its name"],
+    ["Skip", "Skip", "a field (with a default) that's never written to or read from data"],
+    ["Deprecated", "Deprecated(\"$1\")", "marks a declaration deprecated, saying what to use instead"],
+    ["Suppress", "Suppress(\"$1\")", "turns off an inspection's warnings here, like @Suppress(\"unused-parameter\")"],
+]
+
+// True if the text before the cursor ends with `@` and maybe the start of a name
+fn afterAt(before: String): Bool {
+    var i = before.length
+    while i > 0 && (before[i - 1].isLetter() || before[i - 1].isDigit()) {
+        i -= 1
+    }
+    return i > 0 && before[i - 1] == '@'
+}
+
 let SNIPPETS = [
     "fn": ["fn name(...) \{ \}", "fn $\{1:name\}($2) \{\n    $0\n\}"],
     "class": ["class Name(...) \{ \}", "class $\{1:Name\}($2) \{\n    $0\n\}"],

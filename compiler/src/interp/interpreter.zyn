@@ -295,7 +295,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         executeStatements(preludeProgram)
         here = globals
         fileBase = base
-        executeStatements(forComptime(program))
+        executeStatements(forComptime(loader.withGenerated("", program)))
     }
 
     // [env] itself if it's a file's top level
@@ -343,7 +343,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 err("main() takes no parameters, or one: fn main(args: List<String>)", mainFn.pos)
             }
         }
-        executeStatements(program)
+        executeStatements(loader.withGenerated("", program))
         if mainFn != null {
             let args: List<Any?> = if mainFn.params.size == 1 { [anyList(programArgs)] } else { [] }
             let binding = globals.values["main"]
@@ -362,7 +362,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         executeStatements(preludeProgram)
         here = globals
         testMode = true
-        executeStatements(program)
+        executeStatements(loader.withGenerated("", program))
         let results = mutableListOf<TestResult>()
         for s in program {
             match s {
@@ -813,9 +813,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             testMode = false
             if comptimeOnly {
                 fileBase = folderOfFile(loader.pathOf(module.file))
-                executeStatements(forComptime(module.program, true))
+                executeStatements(forComptime(loader.withGenerated(module.file, module.program), true))
             } else {
-                executeStatements(module.program)
+                executeStatements(loader.withGenerated(module.file, module.program))
             }
             here = saved
             testMode = savedMode

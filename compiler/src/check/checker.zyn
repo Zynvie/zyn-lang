@@ -11,7 +11,7 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{labels, TypeRef, Param, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, functionTypeText, RECEIVER}
+import syntax.ast.{labels, TypeRef, Param, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, functionTypeText, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
@@ -24,6 +24,7 @@ import paths.{absolutePath, parentOf}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
 import check.java.{isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop, sources}
+import check.schema.{schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed}
 import check.inspections.{Inspector, Fix, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
 
 // A narrowed type for a name, from a check like `x != null`
@@ -706,6 +707,16 @@ class Checker(let loader: ModuleLoader) {
     let comptimeScopes = mutableMapOf<Int, Scope>()
     let comptimeFiles = mutableMapOf<Int, String>()
     let typeFiles = mutableMapOf<String, String>()
+    // The scope each type is declared in, by its key
+    let typeScopes = mutableMapOf<String, Scope>()
+    // The hidden function giving each type's schema, by the type's key (see Schema<T> in the prelude), and why the
+    // types that have none don't
+    let schemaFns = mutableMapOf<String, FnInfo>()
+    let schemaProblems = mutableMapOf<String, String>()
+    // Hidden schema functions whose bodies are still to be checked
+    let schemaQueue = mutableListOf<FnInfo>()
+    // Schema<T> parameters passed along to calls that leave theirs out: the call -> the parameter
+    let schemaUses = mutableMapOf<Pos, Pos>()
     // Each data, enum and class declaration (by its node's id) -> what it declares
     let declInfos = mutableMapOf<Int, TypeInfo>()
     // Each `Color.entries` (by the Get's id) -> its enum
@@ -834,6 +845,7 @@ class Checker(let loader: ModuleLoader) {
         let programScope = fileScope(preludeScope)
         scope = programScope
         checkStatements(program, null, false)
+        checkSchemaFns()
         checkMain(program)
         warnUnusedPrivate(program)
         // A value from Java may be null whatever its type says
@@ -870,7 +882,7 @@ class Checker(let loader: ModuleLoader) {
                     IsEnum(info) -> info.variants.map({ v -> v.name })
                     _ -> []
                 }
-            })
+            }, schemaUses)
             inspector.run(p)
             found.addAll(inspector.problems)
             for at, endId in inspector.ends {
@@ -1512,6 +1524,7 @@ class Checker(let loader: ModuleLoader) {
                 enumInfos.add(info)
                 declInfos[e.id] = IsEnum(info)
                 info.pos = e.pos
+                info.decl = e
             }
         }
         let classes = mutableListOf<ClassInfo>()
@@ -2868,6 +2881,7 @@ class Checker(let loader: ModuleLoader) {
         let key = typeInfoKey(info)
         allTypes[key] = info
         typeFiles[key] = currentFile
+        typeScopes[key] = scope
         return true
     }
 
@@ -2879,6 +2893,7 @@ class Checker(let loader: ModuleLoader) {
         addBounds(scope, decl.typeParams)
         declTypeParams[info.key] = decl.typeParams
         info.fields = fieldsOf(decl.fields)
+        checkFieldAnnotations(decl.fields, false)
         let params = mutableListOf<SigParam>()
         for i in 0..<decl.fields.size {
             params.add(SigParam(info.fields[i].name, info.fields[i].type, decl.fields[i].default != null, false))
@@ -2907,6 +2922,9 @@ class Checker(let loader: ModuleLoader) {
         declTypeParams[info.key] = decl.typeParams
         info.variants = decl.variants.map({ v ->
             let fields = v.fields
+            if fields != null {
+                checkFieldAnnotations(fields, true)
+            }
             VariantInfo(info, v.name, if fields != null { fieldsOf(fields) } else { null }, v.pos)
         })
         defineSymbol(outer, decl.name, EnumTypeSym(info), decl.pos)
@@ -6095,6 +6113,432 @@ class Checker(let loader: ModuleLoader) {
         return if safe { nullable(t) } else { t }
     }
 
+    // ---- Schemas (see Schema<T> in the prelude) ----
+
+    // A Schema<T>: a parameter of this type that a call leaves out is filled in with T's schema
+    fn isSchemaType(t: Type): Bool = match norm(t) {
+        SimpleType(n, args) -> n == "Schema" && args.size == 1 && typeFiles[n] == PRELUDE_FILE
+        _ -> false
+    }
+
+    // A call that leaves out Schema<T> parameters: the call with them, as `schema = __schema(<T's schema node>)`. Null
+    // when it gives them all
+    fn withSchemas(sig: Sig, call: CallNode, binding: Binding, map: Map<String, Type>): CallNode? {
+        let named = mutableListOf<NamedArg>()
+        for i in 0..<sig.params.size {
+            let p = sig.params[i]
+            if binding.args.containsKey(i) || p.hasDefault || !isSchemaType(p.type) {
+                continue
+            }
+            let wanted = norm(substitute(p.type, map))
+            let of = norm(simpleArgs(wanted).firstOrNull() ?? ErrorType)
+            if of is ErrorType {
+                return null
+            }
+            if of is VarType {
+                // (Type arguments that aren't right are already reported)
+                if call.typeArgs.isNotEmpty() {
+                    return null
+                }
+                error("'{sig.name}' needs to know the type it works with: say it, like {sig.name}<User>(...)", call.pos)
+                return null
+            }
+            match schemaNode(of, call.pos) {
+                Ok(node) -> named.add(NamedArg(p.name, sCall("__schema", [node], call.pos)))
+                Err(why) -> {
+                    if why != "" {
+                        error("'{sig.name}' needs the fields of {show(of)}, but {why}", call.pos)
+                    }
+                    return null
+                }
+            }
+        }
+        if named.isEmpty() {
+            return null
+        }
+        return CallNode(call.callee, call.args, call.pos, call.named + named, call.typeArgs, call.namedPos + named.map({ _ -> call.pos }), nextId(), call.tagged, call.infix)
+    }
+
+    // An expression giving [t]'s schema node (a __SchemaNode), or why it has none. A type parameter's node is a
+    // Schema<T> parameter's, in code that has one, or [params]'s
+    fn schemaNode(t: Type, at: Pos, params: Map<String, Expr> = mutableMapOf()): Result<Expr, String> {
+        let n = norm(t)
+        match n {
+            NullableType(inner) -> {
+                let node = try schemaNode(inner, at, params)
+                return Ok(sCall("__schemaNullable", [node], at))
+            }
+            ParamType(name) -> {
+                let given = params[name]
+                if given != null {
+                    return Ok(given)
+                }
+                let inScope = schemaParamFor(name, at) ?? return Err("the type parameter '{name}' isn't known here: give this function a parameter 'schema: Schema<{name}>', which its callers fill in")
+                return Ok(inScope)
+            }
+            FnType(_, _) -> return Err("a function can't be turned into data")
+            SimpleType(name, args) -> {
+                if name == "String" || name == "Int" || name == "Float" || name == "Bool" || name == "Char" || name == "Any" {
+                    return Ok(sCall("__schemaBasic", [sStr(name, at)], at))
+                }
+                if args.size == 1 && (name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet") {
+                    let item = try schemaNode(args[0], at, params)
+                    return Ok(sCall("__schemaList", [item, sBool(name.endsWith("Set"), at)], at))
+                }
+                if args.size == 2 && (name == "Map" || name == "MutableMap") {
+                    let k = norm(args[0])
+                    let keyName = simpleName(k) ?? ""
+                    let keyInfo = allTypes[keyName]
+                    let plainEnum = match keyInfo {
+                        IsEnum(e) -> e.variants.all({ v -> v.fields == null })
+                        _ -> false
+                    }
+                    if isNullable(k) || !(keyName == "String" || keyName == "Int" || plainEnum || distinctOf(k) != null) {
+                        return Err("a map's keys must be Strings, Ints, enums without data or distinct types of them, not {show(k)}")
+                    }
+                    let key = try schemaNode(k, at, params)
+                    let value = try schemaNode(args[1], at, params)
+                    return Ok(sCall("__schemaMap", [key, value], at))
+                }
+                let alias = distinctOf(n)
+                if alias != null {
+                    let made = schemaFnFor(name)
+                    if made != null {
+                        return Err(made)
+                    }
+                    return Ok(sCall(schemaFnName(name), [], at))
+                }
+                match allTypes[name] {
+                    IsData(_) -> {}
+                    IsEnum(_) -> {}
+                    IsClass(c) -> return Err("{name} is {if c.isInterface() { "an interface" } else { "a class" }}: only data types, enums and distinct types have fields that can be read and written")
+                    _ -> return Err("{show(n)} can't be turned into data")
+                }
+                let made = schemaFnFor(name)
+                if made != null {
+                    return Err(made)
+                }
+                let argNodes = mutableListOf<Expr>()
+                for a in args {
+                    argNodes.add(try schemaNode(a, at, params))
+                }
+                return Ok(sCall(schemaFnName(name), argNodes, at))
+            }
+            // Already reported: an empty reason isn't
+            _ -> return Err("")
+        }
+    }
+
+    // In a generic function: the node of a Schema<[name]> parameter (or variable) in scope
+    fn schemaParamFor(name: String, at: Pos): Expr? {
+        var s: Scope? = scope
+        while s != null {
+            let here = s ?? break
+            for n, sym in here.symbols {
+                match sym {
+                    VarSym(v) -> {
+                        let t = norm(v.type)
+                        let isIt = isSchemaType(t) && match norm(simpleArgs(t)[0]) {
+                            ParamType(pn) -> pn == name
+                            _ -> false
+                        }
+                        if isIt {
+                            v.used = true
+                            let declared = v.pos
+                            if declared != null {
+                                schemaUses[at] = declared
+                            }
+                            return sGet(sVar(n, at), "node", at)
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+            s = here.parent
+        }
+        return null
+    }
+
+    // Makes sure the type with [key] has its hidden schema function (declared in its own file and checked after the
+    // program's code), or says why it can't
+    fn schemaFnFor(key: String): String? {
+        if schemaFns.containsKey(key) {
+            return null
+        }
+        let problem = schemaProblems[key]
+        if problem != null {
+            return problem
+        }
+        let file = typeFiles[key] ?? ""
+        let declScope = typeScopes[key] ?? allAliases[key]?.scope ?? preludeScope
+        if !declScope.fileLevel || file == PRELUDE_FILE {
+            let why = if file == PRELUDE_FILE { "{key} can't be turned into data" } else { "{key} is declared inside a function: declare it at the top level of its file" }
+            schemaProblems[key] = why
+            return why
+        }
+        // Taken now, since a type can hold itself
+        let name = schemaFnName(key)
+        let placeholder = FnInfo(FnNode(name, [], null, Block([], Pos(0, 0, file)), false, Pos(0, 0, file), [], null, false, false, false, [], nextId()), declScope)
+        schemaFns[key] = placeholder
+        let made = match allTypes[key] {
+            IsData(info) -> dataSchemaFn(info)
+            IsEnum(info) -> enumSchemaFn(info)
+            _ -> {
+                let alias = allAliases[key]
+                if alias != null { distinctSchemaFns(alias) } else { Err("{key} can't be turned into data") }
+            }
+        }
+        match made {
+            Ok(decls) -> {
+                for d in decls {
+                    let sym = FnInfo(d, declScope)
+                    topFile[d.id] = file
+                    hiddenSyms[d.name] = FnSym(sym)
+                    if d.name == name {
+                        schemaFns[key] = sym
+                    }
+                    schemaQueue.add(sym)
+                    let list = loader.generated[file]
+                    if list == null {
+                        loader.generated[file] = mutableListOf<Stmt>(FnDecl(d))
+                    } else {
+                        list.add(FnDecl(d))
+                    }
+                }
+                return null
+            }
+            Err(why) -> {
+                schemaFns.remove(key)
+                schemaProblems[key] = why
+                return why
+            }
+        }
+    }
+
+    // Checks the hidden schema functions made so far (and those they need), each in its own file
+    fn checkSchemaFns() {
+        let savedFile = currentFile
+        let savedFns = fnStack.toList()
+        fnStack.clear()
+        while schemaQueue.isNotEmpty() {
+            let sym = schemaQueue.removeAt(0)
+            currentFile = topFile[sym.decl.id] ?? ""
+            checkFunctionBody(sym)
+        }
+        currentFile = savedFile
+        fnStack.addAll(savedFns)
+    }
+
+    // A field's @Name("...") and @Skip: its key in data, and if it's left out
+    fn fieldKey(p: Param): String {
+        for a in p.annotations {
+            if a.name == "Name" && a.args.size == 1 {
+                match a.args[0].value {
+                    StringLit(text, _, _) -> return text
+                    _ -> {}
+                }
+            }
+        }
+        return p.name
+    }
+
+    fn isSkipped(p: Param): Bool = p.annotations.any({ a -> a.name == "Skip" })
+
+    // A field's own annotations: @Name("key") and @Skip, for its schema
+    fn checkFieldAnnotations(fields: List<Param>, variant: Bool) {
+        for p in fields {
+            for a in p.annotations {
+                if a.name == "Name" {
+                    let ok = a.args.size == 1 && a.args[0].name == "value" && a.args[0].value is StringLit
+                    if !ok {
+                        error("@Name takes the field's name in data, as a string: @Name(\"user_name\")", a.pos)
+                    }
+                } else if a.name == "Skip" {
+                    if a.args.isNotEmpty() {
+                        error("@Skip takes no values", a.pos)
+                    } else if variant {
+                        error("@Skip is for fields of data types, which have defaults", a.pos)
+                    } else if p.default == null {
+                        error("A field with @Skip needs a default value: it's never read from data", a.pos)
+                    }
+                } else {
+                    error("Unknown annotation '@{a.name}' on a field. Fields take @Name(\"key\") and @Skip", a.pos)
+                }
+            }
+            let names = p.annotations.map({ a -> a.name })
+            if names.count({ n -> n == "Name" }) > 1 || names.count({ n -> n == "Skip" }) > 1 {
+                error("A field takes each annotation once", p.pos)
+            }
+        }
+    }
+
+    // [ref] with each type parameter of [typeParams] as Any?, for casting a field's value
+    fn erased(ref: TypeRef, typeParams: List<String>): TypeRef = match ref {
+        NamedType(name, args, isNullable, at) -> if typeParams.contains(name) {
+            NamedType("Any", [], true, at)
+        } else {
+            NamedType(name, args.map({ a -> erased(a, typeParams) }), isNullable, at)
+        }
+        FunctionType(ps, r, at) -> FunctionType(ps.map({ p -> erased(p, typeParams) }), erased(r, typeParams), at)
+    }
+
+    // [value] (an Any?) as a field of type [type] (written as [ref]), for passing to a constructor
+    fn fieldValue(value: Expr, type: Type, ref: TypeRef, typeParams: List<String>, at: Pos): Expr {
+        let n = norm(type)
+        let plain = nonNull(n)
+        if norm(plain) is ParamType {
+            return value
+        }
+        // A distinct type can't be cast to: its hidden function makes one, checking its where condition
+        let alias = distinctOf(plain)
+        if alias != null {
+            let make = castFnName(simpleName(plain) ?? "")
+            if isNullable(n) {
+                return sCall("__schemaOrNull", [value, sLambda(["__w"], sCall(make, [sVar("__w", at)], at), at)], at)
+            }
+            return sCall(make, [value], at)
+        }
+        return sAs(value, erased(ref, typeParams), at)
+    }
+
+    // A type written with each of its type parameters as Any?, like Page<Any?>
+    fn selfErased(name: String, typeParams: List<String>, at: Pos): TypeRef = NamedType(name, typeParams.map({ _ -> NamedType("Any", [], true, at) }), false, at)
+
+    // The parameters of a generic type's schema function: its type parameters' nodes, __s0, __s1, ...
+    fn schemaParams(typeParams: List<String>, at: Pos): List<Param> =
+        (0..<typeParams.size).map({ i -> Param("__s{i}", NamedType("__SchemaNode", [], false, at), at, null, false) })
+
+    fn paramNodes(typeParams: List<String>, at: Pos): Map<String, Expr> {
+        let nodes = mutableMapOf<String, Expr>()
+        for i in 0..<typeParams.size {
+            nodes[typeParams[i]] = sVar("__s{i}", at)
+        }
+        return nodes
+    }
+
+    fn schemaFnDecl(name: String, params: List<Param>, returns: String, value: Expr, at: Pos): FnNode =
+        FnNode(name, params, NamedType(returns, [], false, at), Block([ReturnStmt(value, at, nextId())], at), false, at, [], null, false, false, false, [], nextId())
+
+    // __SchemaField(name, key, node, hasDefault, skip) for each field
+    fn schemaFields(fields: List<Param>, types: List<Field>, typeParams: List<String>, at: Pos): Result<List<Expr>, String> {
+        let made = mutableListOf<Expr>()
+        for i in 0..<fields.size {
+            let p = fields[i]
+            let skip = isSkipped(p)
+            let node = if skip {
+                sCall("__schemaBasic", [sStr("Any", at)], at)
+            } else {
+                match schemaNode(types[i].type, at, paramNodes(typeParams, at)) {
+                    Ok(e) -> e
+                    Err(why) -> return Err(if why == "" { "" } else { "its field '{p.name}' can't be: {why}" })
+                }
+            }
+            made.add(sCall("__SchemaField", [sStr(p.name, at), sStr(fieldKey(p), at), node, sBool(p.default != null, at), sBool(skip, at)], at))
+        }
+        return Ok(made)
+    }
+
+    // fn __schema_User(): __SchemaNode = __schemaData("User", { -> [cases] }, make, read)
+    fn dataSchemaFn(info: DataInfo): Result<List<FnNode>, String> {
+        let decl = info.decl ?? return Err("{info.name} can't be turned into data")
+        let at = decl.pos
+        let tps = info.typeParams
+        let fields = decl.fields
+        if fields.size != info.fields.size {
+            return Err("{info.name} isn't fully declared")
+        }
+        let fieldNodes = try schemaFields(fields, info.fields, tps, at)
+        let cases = sLambda([], sList([sCall("__SchemaCase", [sStr(info.name, at), sStr(info.name, at), sBool(true, at), sList(fieldNodes, at)], at)], at), at)
+        // { __i, __a, __g -> User(name = ..., ...) }, with the fields that have defaults set with copy() when given:
+        // the defaults are the constructor's own
+        let required = mutableListOf<NamedArg>()
+        let optional = mutableListOf<Int>()
+        for i in 0..<fields.size {
+            let p = fields[i]
+            if p.default == null {
+                required.add(sNamed(p.name, fieldValue(sIndex(sVar("__a", at), i, at), info.fields[i].type, p.type ?? NamedType("Any", [], true, at), tps, at)))
+            } else if !isSkipped(p) {
+                optional.add(i)
+            }
+        }
+        let made = sCall(info.name, [], at, required)
+        let make = if optional.isEmpty() {
+            sLambda(["__i", "__a", "__g"], made, at)
+        } else {
+            let copies = optional.map({ i ->
+                let p = fields[i]
+                let given = fieldValue(sIndex(sVar("__a", at), i, at), info.fields[i].type, p.type ?? NamedType("Any", [], true, at), tps, at)
+                sNamed(p.name, sIf(sIndex(sVar("__g", at), i, at), given, sGet(sVar("__b", at), p.name, at), at))
+            })
+            sLambda(["__i", "__a", "__g"], sCallOf(sGet(sVar("__b", at), "copy", at), [], at, copies), at, [sLet("__b", made, at)])
+        }
+        // { __v -> let __x = __v as User; __SchemaRead(0, [__x.name, ...]) }
+        let reads = fields.map({ p -> sGet(sVar("__x", at), p.name, at) })
+        let read = sLambda(["__v"], sCall("__SchemaRead", [sInt(0, at), sList(reads, at)], at), at, [sLet("__x", sAs(sVar("__v", at), selfErased(info.name, tps, at), at), at)])
+        let body = sCall("__schemaData", [sStr(info.name, at), cases, make, read], at)
+        return Ok([schemaFnDecl(schemaFnName(info.key), schemaParams(tps, at), "__SchemaNode", body, at)])
+    }
+
+    // fn __schema_Shape(): __SchemaNode = __schemaEnum("Shape", { -> [a case per variant] }, make, read)
+    fn enumSchemaFn(info: EnumInfo): Result<List<FnNode>, String> {
+        let decl = info.decl ?? return Err("{info.name} can't be turned into data")
+        let at = decl.pos
+        let tps = info.typeParams
+        let caseNodes = mutableListOf<Expr>()
+        let makeArms = mutableListOf<MatchArm>()
+        let readArms = mutableListOf<MatchArm>()
+        for vi in 0..<info.variants.size {
+            let v = info.variants[vi]
+            let vd = decl.variants.find({ d -> d.name == v.name }) ?? return Err("{info.name} isn't fully declared")
+            let declared = vd.fields
+            let types = v.fields
+            if declared == null || types == null {
+                caseNodes.add(sCall("__SchemaCase", [sStr(v.name, at), sStr(v.name, at), sBool(false, at), sList([], at)], at))
+                makeArms.add(sArm(sIntPattern(vi, at), sGet(sVar(info.name, at), v.name, at), at))
+                readArms.add(sArm(ConstructorPattern([info.name, v.name], null, at, nextId()), sCall("__SchemaRead", [sInt(vi, at), sList([], at)], at), at))
+                continue
+            }
+            if declared.any({ p -> isSkipped(p) }) || declared.size != types.size {
+                return Err("{info.name} isn't fully declared")
+            }
+            let fieldNodes = match schemaFields(declared, types, tps, at) {
+                Ok(list) -> list
+                Err(why) -> return Err(if why == "" { "" } else { "its variant {v.name}: {why}" })
+            }
+            caseNodes.add(sCall("__SchemaCase", [sStr(v.name, at), sStr(v.name, at), sBool(true, at), sList(fieldNodes, at)], at))
+            let args = (0..<declared.size).map({ i -> fieldValue(sIndex(sVar("__a", at), i, at), types[i].type, declared[i].type ?? NamedType("Any", [], true, at), tps, at) })
+            makeArms.add(sArm(sIntPattern(vi, at), sCallOf(sGet(sVar(info.name, at), v.name, at), args, at), at))
+            let names = (0..<declared.size).map({ i -> "__f{i}" })
+            readArms.add(sArm(ConstructorPattern([info.name, v.name], names.map({ n -> NamePattern(n, at, nextId()) }), at, nextId()),
+                sCall("__SchemaRead", [sInt(vi, at), sList(names.map({ n -> sVar(n, at) }), at)], at), at))
+        }
+        makeArms.add(sArm(WildcardPattern(at), sCall("panic", [sStr("{info.name} has no variant with that number", at)], at), at))
+        let cases = sLambda([], sList(caseNodes, at), at)
+        let make = sLambda(["__i", "__a", "__g"], sMatch(sVar("__i", at), makeArms, at), at)
+        let read = sLambda(["__v"], sMatch(sAs(sVar("__v", at), selfErased(info.name, tps, at), at), readArms, at), at)
+        let body = sCall("__schemaEnum", [sStr(info.name, at), cases, make, read], at)
+        return Ok([schemaFnDecl(schemaFnName(info.key), schemaParams(tps, at), "__SchemaNode", body, at)])
+    }
+
+    // fn __cast_UserId(__v: Any?): UserId = UserId(__v as Int), and
+    // fn __schema_UserId(): __SchemaNode = __schemaDistinct("UserId", <Int's node>, { __v -> __cast_UserId(__v) })
+    fn distinctSchemaFns(alias: AliasInfo): Result<List<FnNode>, String> {
+        let decl = alias.decl
+        let at = decl.pos
+        resolveAlias(alias)
+        let target = alias.target
+        let inner = match schemaNode(target, at) {
+            Ok(e) -> e
+            Err(why) -> return Err(if why == "" { "" } else { "{alias.name} is {show(target)}, and {why}" })
+        }
+        let castName = castFnName(alias.name)
+        let cast = FnNode(castName, [Param("__v", NamedType("Any", [], true, at), at, null, false)], NamedType(alias.name, [], false, at),
+            Block([ReturnStmt(sCall(alias.name, [fieldValue(sVar("__v", at), target, decl.type, [], at)], at), at, nextId())], at), false, at, [], null, false, false, false, [], nextId())
+        let wrap = sLambda(["__v"], sCall(castName, [sVar("__v", at)], at), at)
+        let body = sCall("__schemaDistinct", [sStr(alias.name, at), inner, wrap], at)
+        return Ok([cast, schemaFnDecl(schemaFnName(alias.name), [], "__SchemaNode", body, at)])
+    }
+
     fn isVariantConstructor(sym: Sym?): Bool = match sym {
         ConstructorSym(_, _, variant, _) -> variant != null
         _ -> false
@@ -7044,7 +7488,7 @@ class Checker(let loader: ModuleLoader) {
         }
         for i in 0..<params.size {
             let param = params[i]
-            if !result.containsKey(i) && !param.hasDefault && !param.vararg {
+            if !result.containsKey(i) && !param.hasDefault && !param.vararg && !isSchemaType(param.type) {
                 return Binding(result, "'{sig.name}' is missing the argument '{param.name}'")
             }
         }
@@ -7360,6 +7804,20 @@ class Checker(let loader: ModuleLoader) {
 
         // Bounds like <N: Number> and <T: Shape>
         checkBounds(sig.name, sig.typeParams, sig.typeParams.map({ tp -> map[tp.name] ?? ErrorType }), map, call.pos)
+
+        // Schema<T> parameters left out: the compiler gives them, for the T of this call
+        let filled = withSchemas(sig, call, binding, map)
+        if filled != null {
+            loader.operatorCalls[call.id] = Call(filled)
+            let done = mutableListOf<Expr>()
+            done.addAll(call.args)
+            done.addAll(call.named.map({ a -> a.value }))
+            match call.callee {
+                Get(obj, _, _, _, _) -> done.add(obj)
+                _ -> {}
+            }
+            checkSynthetic(Call(filled), done)
+        }
 
         // Type parameters only used in the result, like the E of Ok(5): Result<Int, E>, become Nothing
         let ret = substitute(sig.ret, map)

@@ -1,0 +1,210 @@
+# Serialization
+
+Your own data types can be read from and written to JSON, TOML, YAML and CSV without writing any code for it. `decodeJson<User>(text)` reads a `User`, checking every field, and `user.toJson()` writes one:
+
+```zyn
+import std.json.{decodeJson, toJson}
+
+enum Role { Admin, Guest }
+
+data User(name: String, age: Int, roles: List<Role> = [], email: String? = null)
+
+let ada = User("Ada", 36, [Role.Admin])
+let text = ada.toJson()
+println(text)
+println(decodeJson<User>(text))
+println(decodeJson<User>("""\{"name": "Grace", "age": 45\}"""))
+```
+
+```
+{"name":"Ada","age":36,"roles":["Admin"],"email":null}
+Ok(User(name=Ada, age=36, roles=[Admin], email=null))
+Ok(User(name=Grace, age=45, roles=[], email=null))
+```
+
+The compiler knows `User`'s fields, so nothing has to be declared for this: no annotations, no generated files. Reading gives a `Result`, so a document that doesn't fit is an `Err`, never a crash.
+
+## Reading
+
+`decodeJson<T>` reads any type made of these:
+
+| In Zyn | In the document |
+|---|---|
+| `String`, `Int`, `Float`, `Bool` | a string, a whole number, a number (whole numbers too), true or false |
+| `Char` | a string of one character |
+| `List<T>`, `Set<T>` | an array |
+| `Map<K, V>` | an object, with `String`, `Int`, enum (without data) or distinct keys |
+| `T?` | `null`, or a `T` |
+| a data type | an object, with a key for each field |
+| an enum without data | its variant's name: `"Admin"` |
+| an enum with data | an object, with the variant's name under `"type"` and its fields beside it: `{"type": "Circle", "radius": 2.5}` |
+| a distinct type | what it's made from, checked against its `where` condition |
+| `Any?` | whatever is there, as maps, lists, strings, numbers, true/false and null |
+
+A field that's missing is fine if it has a default (which it gets) or can be `null` (it's then `null`). Keys that no field has are skipped, so a document can hold more than you read.
+
+When something doesn't fit, the error says where, as a path into the document, and what was wrong:
+
+```zyn
+import std.json.{decodeJson}
+
+distinct type Port = Int where it in 1..65535
+
+data Service(name: String, port: Port, replicas: Int = 1)
+
+data Deployment(services: List<Service>)
+
+println(decodeJson<Deployment>("""\{"services": [\{"name": "web", "port": 80\}, \{"name": "db", "port": 5432, "replicas": "two"\}]\}"""))
+println(decodeJson<Deployment>("""\{"services": [\{"port": 80\}]\}"""))
+println(decodeJson<Deployment>("""\{"services": [\{"name": "web", "port": 0\}]\}"""))
+```
+
+```
+Err(services[1].replicas: expected an Int, found "two")
+Err(services[0].name: missing)
+Err(services[0].port: Port needs it in 1..65535, but got 0)
+```
+
+A `Json` value you already have is read with `decode`: `json.decode<User>()`.
+
+## Writing
+
+`toJson()` writes a value on one line, and `toJson(indent = 2)` over several lines. `toJsonValue()` gives a `Json` instead, to add to or change before writing it. Fields that are `null` are written as `null`.
+
+## Field names
+
+`@Name("...")` gives a field another key in the document, for documents whose names aren't Zyn names. `@Skip` leaves a field out: it's never written, and when reading it gets its default (so it needs one):
+
+```zyn
+import std.json.{decodeJson, toJson}
+
+data Account(
+    @Name("user_name") name: String,
+    @Name("created-at") created: String,
+    @Skip loggedIn: Bool = false,
+)
+
+let account = decodeJson<Account>("""\{"user_name": "ada", "created-at": "2026-12-21", "loggedIn": true\}""").unwrap()
+println(account)
+println(account.toJson())
+```
+
+```
+Account(name=ada, created=2026-12-21, loggedIn=false)
+{"user_name":"ada","created-at":"2026-12-21"}
+```
+
+## TOML, YAML and CSV
+
+The other formats work the same way, through `decodeToml` and `toToml()` in `std.config.toml`, `decodeYaml` and `toYaml()` in `std.config.yaml`, and `decodeCsv` and `toCsv()` in `std.csv`. `Toml` and `Yaml` values have `decode` too. TOML has no `null`, so fields that are `null` are left out when writing it:
+
+```zyn
+import std.config.toml.{decodeToml, toToml}
+
+data Server(host: String, port: Int = 8080)
+
+data Config(name: String, debug: Bool = false, servers: List<Server>)
+
+let config = decodeToml<Config>("""
+name = "shop"
+
+[[servers]]
+host = "a.example.com"
+
+[[servers]]
+host = "b.example.com"
+port = 9000
+""").unwrap()
+println(config.servers)
+print(config.copy(debug = true).toToml())
+```
+
+```
+[Server(host=a.example.com, port=8080), Server(host=b.example.com, port=9000)]
+name = "shop"
+debug = true
+
+[[servers]]
+host = "a.example.com"
+port = 8080
+
+[[servers]]
+host = "b.example.com"
+port = 9000
+```
+
+CSV holds a table, so `decodeCsv<T>` reads a list of a data type: the first row names the columns, which are the fields' keys. Since every CSV field is text, it's read as the number, `Bool` or list (split at commas) a field needs, and an empty field is left out (so its field gets its default, or `null`), unless the field is text that can't be `null`. An error says which row is wrong. `toCsv()` writes a list of a data type back, under a header row:
+
+```zyn
+import std.csv.{decodeCsv, toCsv}
+
+data Person(name: String, age: Int, city: String? = null)
+
+let people = decodeCsv<Person>("name,age,city\nAda,36,London\nGrace,45,\n").unwrap()
+println(people)
+print(people.toCsv())
+println(decodeCsv<Person>("name,age\nLin,forty\n"))
+```
+
+```
+[Person(name=Ada, age=36, city=London), Person(name=Grace, age=45, city=null)]
+name,age,city
+Ada,36,London
+Grace,45,
+Err(Row 1: age: expected an Int, found "forty")
+```
+
+## In generic functions
+
+How does `decodeJson<User>` know `User`'s fields? It has a last parameter, `schema: Schema<T>`, that calls leave out: the compiler fills it in with what it knows about the call's `T`. That's why the type must be known where `decodeJson` is called, and why a generic function that calls it needs a `Schema<T>` parameter of its own. Calls inside it get that one, and its own callers get theirs filled in:
+
+```zyn
+import std.json.{decodeJson, toJson}
+import std.fs.{readFile, writeFile}
+
+fn load<T>(path: String, schema: Schema<T>): Result<T, String> {
+    let text = try readFile(path)
+    return decodeJson<T>(text)
+}
+
+fn save<T>(path: String, value: T, schema: Schema<T>): Result<Unit, String> = writeFile(path, value.toJson(indent = 2))
+
+data Settings(theme: String = "dark", fontSize: Int = 14)
+
+save("settings.json", Settings(fontSize = 16)).unwrap()
+println(load<Settings>("settings.json"))
+println(load<List<Int>>("settings.json"))
+```
+
+```
+Ok(Settings(theme=dark, fontSize=16))
+Err(expected a list, found a map)
+```
+
+Your own functions can take a `Schema<T>` the same way, for anything that needs to know a type's fields.
+
+## Your own formats
+
+`std.schema` has what the formats are built on. `toPlain()` turns a value into a plain one (maps with `String` keys, lists, strings, numbers, true/false and null), and `fromPlain<T>(value)` turns a plain value back into a `T`, with the same checks and error paths. `fromPlain<T>(value, lenient = true)` also reads text as the numbers, `Bool`s and lists fields need, as CSV does. A format that reads into maps and lists, or writes them, works with every data type through these two:
+
+```zyn
+import std.schema.{toPlain, fromPlain}
+
+data Point(x: Int, y: Int)
+
+println(Point(1, 2).toPlain())
+println(fromPlain<Point>(mapOf("x" to "3", "y" to "4"), lenient = true))
+```
+
+```
+[x: 1, y: 2]
+Ok(Point(x=3, y=4))
+```
+
+## What can't be serialized
+
+Classes and interfaces can't: their state is private to them, and they're built by their own code. Neither can functions, nor the prelude's own types, like `Result`. Using one is a compile error that says which field is the problem:
+
+```
+'decodeJson' needs the fields of Order, but its field 'customer' can't be: Customer is a class: only data types, enums and distinct types have fields that can be read and written
+```

@@ -1,0 +1,68 @@
+import std.json.{decodeJson, toJson, toJsonValue, parseJson}
+import std.config.toml.{decodeToml, toToml}
+import std.config.yaml.{decodeYaml, toYaml}
+import std.csv.{decodeCsv, toCsv}
+import std.schema.{toPlain, fromPlain}
+import models.{UserId, Role, Shape, User, Team, Pair2, Tree}
+
+// A generic function passes its own Schema<T> along
+fn roundTrip<T>(value: T, schema: Schema<T>): Result<T, String> = decodeJson<T>(value.toJson())
+
+fn section(name: String) {
+    println("== {name}")
+}
+
+fn main() {
+    let ada = User("Ada", UserId(7), roles = [Role.Admin], shape = Shape.Circle(2.5))
+    let bob = User("Bob", UserId(2), age = 41)
+
+    section("json")
+    println(ada.toJson())
+    println(decodeJson<User>(ada.toJson()))
+    println(decodeJson<User>("\{\"name\": \"Bob\", \"user_id\": 3, \"extra\": true\}"))
+    println(decodeJson<User>("\{\"name\": \"Dot\", \"user_id\": 3, \"shape\": \"Dot\"\}"))
+    println(decodeJson<User>("\{\"name\": \"Sq\", \"user_id\": 3, \"shape\": \{\"type\": \"Square\", \"side\": 2\}\}"))
+    println(decodeJson<List<Int>>("[1, 2, 3]"))
+    println(decodeJson<Map<String, Float>>("\{\"a\": 1, \"b\": 2.5\}"))
+    println(decodeJson<Int?>("null"))
+    println(decodeJson<Pair2<String, List<Int>>>("\{\"first\": \"x\", \"second\": [1]\}"))
+    println(decodeJson<Tree>("\{\"label\": \"a\", \"children\": [\{\"label\": \"b\"\}]\}"))
+    println(roundTrip(Team("T", [ada, bob], mapOf("x" to 1), setOf("a"))))
+    println(parseJson("\{\"name\": \"P\", \"user_id\": 5\}").unwrap().decode<User>())
+    println(bob.toJson(indent = 2))
+    println(ada.toJsonValue().get("shape"))
+
+    section("errors")
+    println(decodeJson<Team>("\{\"name\": \"T\", \"users\": [\{\"name\": \"a\", \"user_id\": 1\}, \{\"name\": \"c\", \"user_id\": 3, \"age\": \"abc\"\}]\}"))
+    println(decodeJson<Team>("\{\"name\": \"T\", \"users\": [\{\"name\": \"a\"\}]\}"))
+    println(decodeJson<User>("\{\"name\": \"a\", \"user_id\": -4\}"))
+    println(decodeJson<User>("\{\"name\": \"a\", \"user_id\": 4, \"roles\": [\"Boss\"]\}"))
+    println(decodeJson<User>("\{\"name\": \"a\", \"user_id\": 4, \"shape\": \"Circle\"\}"))
+    println(decodeJson<User>("\{\"name\": \"a\", \"user_id\": 4, \"shape\": \{\"side\": 1\}\}"))
+    println(decodeJson<Map<String, Int>>("\{\"odd key\": \"x\"\}"))
+    println(decodeJson<User>("[1, 2]"))
+    println(decodeJson<User>("\{\"name\": "))
+
+    section("toml")
+    let team = Team("T", [ada, bob], mapOf("x" to 1))
+    println(team.toToml())
+    println(decodeToml<Team>(team.toToml()) == Ok(team))
+    println(decodeToml<User>("name = \"Ada\"\nuser_id = \"seven\"\n"))
+
+    section("yaml")
+    println(team.toYaml())
+    println(decodeYaml<Team>(team.toYaml()) == Ok(team))
+    println(decodeYaml<Team>("name: T\nusers:\n  - name: a\n    user_id: 1\n    roles: [Admin, Nope]\n"))
+
+    section("csv")
+    let csv = [ada.copy(shape = null), bob].toCsv()
+    print(csv)
+    println(decodeCsv<User>(csv))
+    println(decodeCsv<User>("name,user_id,age\nx,1,\ny,2,zz\n"))
+    print([["a", "b,c"], ["d", ""]].toCsv())
+
+    section("plain")
+    println(ada.toPlain())
+    println(fromPlain<User>(mapOf("name" to "Lin", "user_id" to "9"), lenient = true))
+    println(fromPlain<List<Role>>(["Guest", "Admin"]))
+}

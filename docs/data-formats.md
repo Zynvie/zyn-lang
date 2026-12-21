@@ -1,10 +1,10 @@
 # CSV, TOML and YAML
 
-Three std modules read and write the text formats that data and settings usually come in. `std.csv` reads tables, and `std.config.toml` and `std.config.yaml` read config files. They're written in Zyn, so they work the same on every backend.
+Three std modules read and write the text formats that data and settings usually come in. `std.csv` reads tables, and `std.config.toml` and `std.config.yaml` read config files. They're written in Zyn, so they work the same on every backend. Each can also read and write your own data types, as [Serialization](serialization.md) shows.
 
 ## CSV
 
-`parseCsv` reads CSV text into rows, each a list of its fields. Quoted fields can hold commas, line breaks and `""` for a quote, as RFC 4180 has it. `toCsv` writes rows back, quoting only the fields that need it:
+`parseCsv` reads CSV text into rows, each a list of its fields. Quoted fields can hold commas, line breaks and `""` for a quote, as RFC 4180 has it. `rows.toCsv()` writes rows back, quoting only the fields that need it:
 
 ```zyn
 import std.csv.{parseCsv, toCsv}
@@ -17,10 +17,10 @@ Grace,"New York, NY",
 
 println(rows[1])
 println(rows[2][1])
-println(toCsv([["id", "label"], ["1", "a, b"]]))
+println([["id", "label"], ["1", "a, b"]].toCsv())
 ```
 
-Another separator goes as the second argument: `parseCsv(text, ';')`, or `'\t'` for tab-separated values. CSV that's broken gives an `Err` saying where:
+Another separator goes as the second argument: `parseCsv(text, ';')` and `rows.toCsv(';')`, or `'\t'` for tab-separated values. CSV that's broken gives an `Err` saying where:
 
 ```zyn
 import std.csv.{parseCsv}

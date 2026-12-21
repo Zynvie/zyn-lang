@@ -1031,3 +1031,72 @@ fn __benchTime(nanos: Float): String {
     }
     return "{value.format(if value < 10.0 { 2 } else if value < 100.0 { 1 } else { 0 })} {units[unit]}"
 }
+
+// ---- Schemas ----
+
+// What the compiler knows about the type T, for turning its values into plain ones (maps, lists, strings, numbers,
+// true/false and null) and back. decodeJson<User>, toJson(), ... take one: a Schema<T> parameter that a call leaves
+// out is filled in by the compiler, for that call's T. std.schema reads and writes values with it
+class Schema<T>(let node: __SchemaNode) {
+    // The type's name, like "List<User>"
+    let name: String get() = node.name
+}
+
+// A type as a schema sees it. [kind] is String, Int, Float, Bool, Char, Any, Nullable, List, Set, Map (with [parts]
+// the types inside), Distinct (parts: the plain type), Data or Enum (see [members])
+class __SchemaNode(
+    let kind: String,
+    let name: String,
+    let parts: List<__SchemaNode>,
+    private let cases: () -> List<__SchemaCase> = { [] },
+    // Makes member [index] (a data type has one) from its field values; [given] says which were there
+    let make: (Int, List<Any?>, List<Bool>) -> Any? = { _, _, _ -> null },
+    // Which member a value is, and its field values
+    let read: (Any?) -> __SchemaRead = { _ -> __SchemaRead(0, []) },
+    // A distinct type: makes one from its plain value, checking its where condition
+    let wrap: (Any?) -> Any? = { v -> v },
+) {
+    private var known: List<__SchemaCase>? = null
+
+    // A data type's one member, or an enum's variants. Worked out when first needed, since a type can hold itself
+    fn members(): List<__SchemaCase> {
+        let k = known
+        if k != null {
+            return k
+        }
+        let made = cases()
+        known = made
+        return made
+    }
+}
+
+// A data type, or a variant of an enum ([hasData]: written with parentheses)
+data __SchemaCase(name: String, key: String, hasData: Bool, fields: List<__SchemaField>)
+
+// A field: its [name] in code and [key] in data (@Name), and if it can be left out (it has a default) or is never
+// written (@Skip)
+data __SchemaField(name: String, key: String, node: __SchemaNode, hasDefault: Bool, skip: Bool)
+
+data __SchemaRead(index: Int, values: List<Any?>)
+
+fn __schema<T>(node: __SchemaNode): Schema<T> = Schema<T>(node)
+
+fn __schemaBasic(kind: String): __SchemaNode = __SchemaNode(kind, kind, [])
+
+fn __schemaNullable(inner: __SchemaNode): __SchemaNode = __SchemaNode("Nullable", inner.name + "?", [inner])
+
+fn __schemaList(item: __SchemaNode, set: Bool): __SchemaNode =
+    __SchemaNode(if set { "Set" } else { "List" }, "{if set { "Set" } else { "List" }}<{item.name}>", [item])
+
+fn __schemaMap(key: __SchemaNode, value: __SchemaNode): __SchemaNode = __SchemaNode("Map", "Map<{key.name}, {value.name}>", [key, value])
+
+fn __schemaData(name: String, cases: () -> List<__SchemaCase>, make: (Int, List<Any?>, List<Bool>) -> Any?, read: (Any?) -> __SchemaRead): __SchemaNode =
+    __SchemaNode("Data", name, [], cases, make, read)
+
+fn __schemaEnum(name: String, cases: () -> List<__SchemaCase>, make: (Int, List<Any?>, List<Bool>) -> Any?, read: (Any?) -> __SchemaRead): __SchemaNode =
+    __SchemaNode("Enum", name, [], cases, make, read)
+
+fn __schemaDistinct(name: String, inner: __SchemaNode, wrap: (Any?) -> Any?): __SchemaNode =
+    __SchemaNode("Distinct", name, [inner], wrap = wrap)
+
+fn __schemaOrNull<T>(value: Any?, make: (Any?) -> T): T? = if value == null { null } else { make(value) }

@@ -124,7 +124,7 @@ println(readFile("circle.txt").unwrap())
 | `std.math` | `sqrt`, `pow`, `abs`, `floor`, `ceil`, `round`, `minOf`, `maxOf`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `log`, `log10`, `exp`, `PI`, `E` |
 | `std.io` | `readLine`, `readInput`, `inputReady` ([guide](files.md#the-program-itself)) |
 | `std.fs` | `readFile`, `writeFile`, `readBytes`, `writeBytes`, `listFiles`, `walkFiles`, `glob`, `makeDirectory`, `copyFile`, `deleteFile`, `deleteRecursively`, `fileExists`, `isDirectory`, `joinPath`, `fileName`, `fileExtension`, `parentPath`, `normalizePath` ([guide](files.md)) |
-| `std.json` | `parseJson`, `jsonOf`, `Json` ([guide](json.md)) |
+| `std.json` | `parseJson`, `jsonOf`, `decodeJson`, `toJson`, `toJsonValue`, `Json` ([guide](json.md)) |
 | `std.regex` | `Regex`, `parseRegex`, `escapeRegex`, `RegexMatch` ([guide](strings.md#regular-expressions)) |
 | `std.encoding` | `encodeBase64`, `decodeBase64`, `encodeHex`, `decodeHex` ([guide](encoding.md)) |
 | `std.crypto` | `sha256`, `sha1`, `hmacSha256`, `hmacSha1`, `constantTimeEquals`, `secureRandomBytes` ([guide](encoding.md)) |
@@ -139,9 +139,10 @@ println(readFile("circle.txt").unwrap())
 | `std.terminal` | `red`, `green`, `bold`, `styled` and the other colors and styles, `setColors`, `isTerminal`, `terminalSize`, `stripStyles`, `clearLine`, `Color` ([guide](terminal.md)) |
 | `std.collections` | `Deque`, `PriorityQueue`, `SortedMap`, `SortedSet`, `priorityQueueOf`, `sortedMapOf`, `sortedSetOf` ([guide](collections.md#more-collections)) |
 | `std.bignum` | `BigInt`, `Decimal`, `Rounding`, `bigIntOf`, `decimalOf`, `toBigInt`, `toDecimal` ([guide](types.md#big-and-exact-numbers)) |
-| `std.csv` | `parseCsv`, `toCsv`, `parseCsvTable`, `CsvTable` ([guide](data-formats.md#csv)) |
-| `std.config.toml` | `parseToml`, `Toml` ([guide](data-formats.md#toml)) |
-| `std.config.yaml` | `parseYaml`, `parseYamlDocuments`, `Yaml` ([guide](data-formats.md#yaml)) |
+| `std.csv` | `parseCsv`, `toCsv`, `parseCsvTable`, `decodeCsv`, `CsvTable` ([guide](data-formats.md#csv)) |
+| `std.config.toml` | `parseToml`, `decodeToml`, `toToml`, `toTomlValue`, `Toml` ([guide](data-formats.md#toml)) |
+| `std.config.yaml` | `parseYaml`, `parseYamlDocuments`, `decodeYaml`, `toYaml`, `toYamlValue`, `Yaml` ([guide](data-formats.md#yaml)) |
+| `std.schema` | `toPlain`, `fromPlain` ([guide](serialization.md#your-own-formats)) |
 
 A whole module can be imported too, and its names used through the module's last name:
 

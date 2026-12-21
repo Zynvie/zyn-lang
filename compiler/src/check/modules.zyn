@@ -122,6 +122,15 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     // out while compiling (a comptime let's value, or a call of a comptime fn: see comptime.zyn), and what the
     // checker turns some code into (`Color.valueOf(text)`). Type-checked like the program's own
     let replacements = mutableMapOf<Int, Expr>()
+    // Declarations the checker made, by the file they belong to ("" for the program's own): the hidden functions that
+    // give a type's schema (see Schema<T> in the prelude). The code generators compile them before the file's own
+    let generated = mutableMapOf<String, MutableList<Stmt>>()
+
+    // [file]'s statements, after the declarations the checker made for it
+    fn withGenerated(file: String, statements: List<Stmt>): List<Stmt> {
+        let made = generated[file] ?? return statements
+        return made + statements
+    }
 
     fn pathOf(file: String): String {
         let slash = file.indexOf("/")

@@ -511,6 +511,8 @@ class Inspector(
     let divergingThen: Map<Int, Bool>,
     // The variants of an enum, by its name (empty for other names)
     let enumVariants: (String) -> List<String>,
+    // Uses the code doesn't write, like a Schema<T> parameter passed along by the compiler: use -> declaration
+    let implicitUses: Map<Pos, Pos> = mapOf(),
 ) {
     let problems = mutableListOf<Problem>()
     // How far each problem's code goes: the node it ends with, by the problem's position
@@ -540,6 +542,13 @@ class Inspector(
 
     fn run(program: List<Stmt>) {
         for use, decl in definitions {
+            if decl.file == file {
+                let list = uses[decl] ?? mutableListOf<Pos>()
+                list.add(use)
+                uses[decl] = list
+            }
+        }
+        for use, decl in implicitUses {
             if decl.file == file {
                 let list = uses[decl] ?? mutableListOf<Pos>()
                 list.add(use)

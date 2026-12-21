@@ -4,6 +4,9 @@
 //
 // parseJson(text) reads JSON into a Json value, whose parts are read with get, at, text, int, ... or with match.
 // stringify() and pretty() write one back. jsonOf(value) makes one from lists, maps, strings, numbers, ...
+// decodeJson<User>(text) reads your own types, and user.toJson() writes them (see std.schema for how).
+
+import std.schema.{toPlain, fromPlain}
 
 // A JSON value. Objects keep their keys in the order they were read or added
 enum Json {
@@ -534,6 +537,49 @@ private fn hexDigit(c: Char): Int {
         return c.code - 'A'.code + 10
     }
     return -1
+}
+
+// ---- Your own types ----
+
+// The T that the JSON [text] holds, or what's wrong with it and where: "users[2].age: expected an Int, found "abc"".
+// See std.schema for how data types, enums and distinct types are read
+fn decodeJson<T>(text: String, schema: Schema<T>): Result<T, String> {
+    let json = try parseJson(text)
+    return fromPlain<T>(plainJson(json))
+}
+
+// The T this value holds, or what's wrong with it and where
+fn Json.decode<T>(schema: Schema<T>): Result<T, String> = fromPlain<T>(plainJson(this))
+
+// The value as JSON text: on one line, or with [indent], over several lines (see Json.pretty)
+fn T.toJson<T>(indent: Int? = null, schema: Schema<T>): String {
+    let json = this.toJsonValue(schema = schema)
+    return if indent == null { json.stringify() } else { json.pretty(indent) }
+}
+
+// The value as a Json value
+fn T.toJsonValue<T>(schema: Schema<T>): Json {
+    let value: Any? = this
+    if value is Json {
+        return value
+    }
+    return jsonOf(this.toPlain(schema))
+}
+
+private fn plainJson(value: Json): Any? = match value {
+    JsonNull -> null
+    JsonBool(b) -> b
+    JsonInt(n) -> n
+    JsonFloat(x) -> x
+    JsonString(s) -> s
+    JsonArray(items) -> items.map({ item -> plainJson(item) })
+    JsonObject(fields) -> {
+        let plain = mutableMapOf<String, Any?>()
+        for k, v in fields {
+            plain[k] = plainJson(v)
+        }
+        plain
+    }
 }
 
 // ---- Tagged strings ----

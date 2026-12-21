@@ -2,8 +2,11 @@
 //
 //     import std.csv.{parseCsv, toCsv, parseCsvTable}
 //
-// parseCsv(text) reads rows of fields; toCsv(rows) writes them back, quoting the fields that need it.
+// parseCsv(text) reads rows of fields; rows.toCsv() writes them back, quoting the fields that need it.
 // parseCsvTable(text) reads a header row too, so each row's fields can be had by their column's name.
+// decodeCsv<Person>(text) reads each row into a data type, by the header's names, and people.toCsv() writes them.
+
+import std.schema.{toPlain, fromPlain}
 
 // The rows of [text], each a list of its fields. A field in double quotes can hold the separator, line breaks and
 // quotes (written twice: ""). Lines can end with \n or \r\n, and an empty line at the end is no row. An error says
@@ -84,9 +87,7 @@ fn parseCsv(text: String, separator: Char = ','): Result<List<List<String>>, Str
     return Ok(rows)
 }
 
-// [rows] as CSV text, a line for each row (each ending with \n). Fields that hold the separator, a quote or a line
-// break are put in quotes, with their quotes doubled
-fn toCsv(rows: List<List<String>>, separator: Char = ','): String {
+private fn writeRows(rows: List<List<String>>, separator: Char): String {
     let out = StringBuilder()
     for row in rows {
         out.append(row.map({ f -> csvField(f, separator) }).joinToString("{separator}"))
@@ -143,4 +144,78 @@ fn CsvTable.records(): List<Map<String, String>> = rows.map({ r ->
 })
 
 // The table as CSV text: the header, then the rows
-fn CsvTable.text(separator: Char = ','): String = toCsv([header] + rows, separator)
+fn CsvTable.text(separator: Char = ','): String = writeRows([header] + rows, separator)
+
+// ---- Your own types ----
+
+// Each row of [text] as a T, a data type: the first row names the columns, which are its fields' keys (see
+// std.schema). Text is read as the numbers, Bools and lists (split at commas) the fields need; an empty field is
+// left out (so a field gets its default, or null), unless it's text that can't be null. An error says which row
+// and field is wrong: "Row 3: age: expected an Int, found "abc""
+fn decodeCsv<T>(text: String, separator: Char = ',', schema: Schema<T>): Result<List<T>, String> {
+    let table = try parseCsvTable(text, separator)
+    let texts = textFields(schema.node)
+    let made = mutableListOf<T>()
+    for i in 0..<table.rows.size {
+        let row = table.rows[i]
+        let fields = mutableMapOf<String, Any?>()
+        for c in 0..<table.header.size {
+            let value = if c < row.size { row[c] } else { "" }
+            if value != "" || texts.contains(table.header[c]) {
+                fields[table.header[c]] = value
+            }
+        }
+        match fromPlain<T>(fields, lenient = true) {
+            Ok(item) -> made.add(item)
+            Err(message) -> return Err("Row {i + 1}: {message}")
+        }
+    }
+    return Ok(made)
+}
+
+// The rows as CSV text, a line for each (ending with \n). Rows can be lists of fields, as parseCsv gives them, or
+// values of a data type: its fields (see std.schema) are then the columns, under a header row of their keys, a list
+// is written as its items split by commas, and null as an empty field. Fields that hold the separator, a quote or a
+// line break are put in quotes, with their quotes doubled
+fn List<T>.toCsv<T>(separator: Char = ',', schema: Schema<T>): String {
+    let node = if schema.node.kind == "Nullable" { schema.node.parts[0] } else { schema.node }
+    if node.kind == "List" {
+        return writeRows(this.map({ row -> csvRow(row) }), separator)
+    }
+    if node.kind != "Data" {
+        panic("toCsv() writes lists of fields or data types, as rows, not {node.name}")
+    }
+    let keys = node.members()[0].fields.filter({ f -> !f.skip }).map({ f -> f.key })
+    let rows = mutableListOf<List<String>>(keys)
+    for item in this {
+        let plain = item.toPlain(schema)
+        if plain is Map<Any?, Any?> {
+            rows.add(keys.map({ k -> csvText(plain[k]) }))
+        } else {
+            rows.add(keys.map({ _ -> "" }))
+        }
+    }
+    return writeRows(rows, separator)
+}
+
+private fn csvRow(row: Any?): List<String> = if row is List<Any?> { row.map({ field -> csvText(field) }) } else { [] }
+
+// The keys of a data type's text fields that can't be null, whose empty values stay empty text
+private fn textFields(node: __SchemaNode): List<String> {
+    if node.kind != "Data" {
+        return []
+    }
+    return node.members()[0].fields.filter({ f -> plainKind(f.node) == "String" }).map({ f -> f.key })
+}
+
+private fn plainKind(node: __SchemaNode): String = if node.kind == "Distinct" { plainKind(node.parts[0]) } else { node.kind }
+
+private fn csvText(value: Any?): String {
+    if value == null {
+        return ""
+    }
+    if value is List<Any?> {
+        return value.map({ item -> csvText(item) }).joinToString(",")
+    }
+    return "{value}"
+}

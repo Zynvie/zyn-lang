@@ -1,0 +1,62 @@
+exit 65
+stdout
+stderr
+| Type error: @Name takes the field's name in data, as a string: @Name("user_name")
+|    --> serialization-mistakes.zyn:15:16
+|    |
+| 15 | data Annotated(@Name(3) a: Int, @Skip b: Int, @Nope c: Int = 1)
+|    |                ^
+|
+| Type error: A field with @Skip needs a default value: it's never read from data
+|    --> serialization-mistakes.zyn:15:33
+|    |
+| 15 | data Annotated(@Name(3) a: Int, @Skip b: Int, @Nope c: Int = 1)
+|    |                                 ^
+|
+| Type error: Unknown annotation '@Nope' on a field. Fields take @Name("key") and @Skip
+|    --> serialization-mistakes.zyn:15:47
+|    |
+| 15 | data Annotated(@Name(3) a: Int, @Skip b: Int, @Nope c: Int = 1)
+|    |                                               ^
+|
+| Type error: @Skip is for fields of data types, which have defaults
+|    --> serialization-mistakes.zyn:18:7
+|    |
+| 18 |     A(@Skip x: Int = 1)
+|    |       ^
+|
+| Type error: 'decodeJson' needs the fields of T, but the type parameter 'T' isn't known here: give this function a parameter 'schema: Schema<T>', which its callers fill in
+|    --> serialization-mistakes.zyn:21:63
+|    |
+| 21 | fn generic<T>(text: String): Result<T, String> = decodeJson<T>(text)
+|    |                                                               ^
+|
+| Type error: 'decodeJson' needs the fields of Box, but Box is a class: only data types, enums and distinct types have fields that can be read and written
+|    --> serialization-mistakes.zyn:24:28
+|    |
+| 24 |     println(decodeJson<Box>("1"))
+|    |                            ^
+|
+| Type error: 'decodeJson' needs the fields of Named, but Named is an interface: only data types, enums and distinct types have fields that can be read and written
+|    --> serialization-mistakes.zyn:25:30
+|    |
+| 25 |     println(decodeJson<Named>("1"))
+|    |                              ^
+|
+| Type error: 'decodeJson' needs the fields of HasFn, but its field 'run' can't be: a function can't be turned into data
+|    --> serialization-mistakes.zyn:26:30
+|    |
+| 26 |     println(decodeJson<HasFn>("1"))
+|    |                              ^
+|
+| Type error: 'decodeJson' needs the fields of HasBox, but its field 'box' can't be: Box is a class: only data types, enums and distinct types have fields that can be read and written
+|    --> serialization-mistakes.zyn:27:31
+|    |
+| 27 |     println(decodeJson<HasBox>("1"))
+|    |                               ^
+|
+| Type error: 'decodeJson' needs the fields of BadKey, but its field 'm' can't be: a map's keys must be Strings, Ints, enums without data or distinct types of them, not List<Int>
+|    --> serialization-mistakes.zyn:28:31
+|    |
+| 28 |     println(decodeJson<BadKey>("1"))
+|    |                               ^

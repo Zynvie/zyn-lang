@@ -1,6 +1,6 @@
 # JSON
 
-`std.json` reads and writes JSON. A JSON value is a `Json`, an enum you can read with short functions or take apart with `match`.
+`std.json` reads and writes JSON. A JSON value is a `Json`, an enum you can read with short functions or take apart with `match`. To read JSON straight into your own data types, and write them back, use `decodeJson<User>(text)` and `user.toJson()`: see [Serialization](serialization.md).
 
 ## Reading JSON
 
@@ -64,7 +64,7 @@ for v in parseJson("""[null, true, 7, 2.5, "hi", [1, 2], \{"a": 1, "b": 2\}]""")
 
 ## Writing JSON
 
-`jsonOf` makes a `Json` from Zyn values: `null`, booleans, numbers, strings and characters become JSON's own, lists become arrays and maps objects (each key's text as the name), item by item. A `Json` inside stays as it is. Anything else, like a data type, becomes its text, so build an object from a map to choose its fields.
+`jsonOf` makes a `Json` from Zyn values: `null`, booleans, numbers, strings and characters become JSON's own, lists become arrays and maps objects (each key's text as the name), item by item. A `Json` inside stays as it is. Anything else, like a data type, becomes its text, so build an object from a map to choose its fields (or write the whole value with [toJson](serialization.md)).
 
 `stringify()` writes a value on one line, and `pretty()` over several lines, indented by 2 spaces (or the number given):
 

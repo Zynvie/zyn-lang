@@ -1085,6 +1085,16 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 if check(RPAREN) {
                     break // trailing comma
                 }
+                // `@Name("user_name") name: String`: a data field's annotations, for serializing it
+                let annotations = mutableListOf<Annotation>()
+                while check(AT) {
+                    let at = advance()
+                    if what != "field" {
+                        syntaxError("Annotations can only go before fields of data types and enum variants", at.pos)
+                    }
+                    annotations.add(annotationAfter(at))
+                    skipNewlines()
+                }
                 let vararg = check(IDENTIFIER) && peek().text == "vararg" && tokens[current + 1].type == IDENTIFIER
                 let varargToken = if vararg { advance() } else { null }
                 if varargToken != null && (what != "parameter" || stopAfterOne) {
@@ -1109,7 +1119,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 }
                 // With no arguments for it, a vararg parameter is an empty list
                 let given = if varargToken != null && !signatures { ListLit(listOf(), name.pos, nextId()) } else { default }
-                params.add(Param(name.text, type, name.pos, given, vararg, cond))
+                params.add(Param(name.text, type, name.pos, given, vararg, cond, annotations))
                 if stopAfterOne {
                     return params
                 }
@@ -2288,7 +2298,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         while true {
             if check(LPAREN) {
                 expr = Call(finishCall(expr, listOf()))
-            } else if check(LT) && isVariable(expr) {
+            } else if check(LT) && (isVariable(expr) || expr is Get) {
                 let typeArgs = typeArguments() ?? return expr
                 if check(LBRACE) {
                     // `catching<IOException> \{ ... \}`: type arguments, then only a lambda
@@ -2329,7 +2339,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return expr
     }
 
-    // Type arguments in a call like `mutableListOf<String>()` or `catching<IOException> \{ ... \}`. If what follows
+    // Type arguments in a call like `mutableListOf<String>()`, `json.decode<User>()` or `catching<IOException> \{ ... \}`. If what follows
     // `<` isn't `Types>(` (or `Types> \{` where a lambda can follow), it's a comparison like `a < b`: rewind and
     // return null
     fn typeArguments(): List<TypeRef>? {

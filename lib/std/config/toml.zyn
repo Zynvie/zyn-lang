@@ -3,7 +3,10 @@
 //     import std.config.toml.{Toml, parseToml}
 //
 // parseToml(text) reads a document into a Toml table, whose values are read with get, lookup, text, int, ... or
-// with match. toToml() writes a table back as TOML.
+// with match. toToml() writes a table back as TOML. decodeToml<Config>(text) reads your own types, and
+// config.toToml() writes them (see std.schema for how).
+
+import std.schema.{toPlain, fromPlain}
 
 // A TOML value. Tables keep their keys in the order they were read. Dates and times are kept as they're written
 // (like "1979-05-27T07:32:00Z"), as TomlDateTime
@@ -746,4 +749,81 @@ private class TomlReader(let chars: List<Char>) {
 
     // At a space in a value from [start]: true if it's the one between a date and its time (1979-05-27 07:32:00)
     fn isDateSpace(start: Int): Bool = i - start == 10 && chars[start + 4] == '-' && peekAt(1).isDigit() && peekAt(3) == ':'
+}
+
+// ---- Your own types ----
+
+// The T that the TOML [text] holds, or what's wrong with it and where: "server.port: expected an Int, found "abc"".
+// Dates and times are read as text. See std.schema for how data types, enums and distinct types are read
+fn decodeToml<T>(text: String, schema: Schema<T>): Result<T, String> {
+    let toml = try parseToml(text)
+    return fromPlain<T>(plainToml(toml))
+}
+
+// The T this value holds, or what's wrong with it and where
+fn Toml.decode<T>(schema: Schema<T>): Result<T, String> = fromPlain<T>(plainToml(this))
+
+// The value as a TOML document (a data type's fields become its keys). TOML has no null, so fields that are null
+// are left out
+fn T.toToml<T>(schema: Schema<T>): String = this.toTomlValue(schema).toToml()
+
+// The value as a Toml value, null fields left out
+fn T.toTomlValue<T>(schema: Schema<T>): Toml {
+    let value: Any? = this
+    if value is Toml {
+        return value
+    }
+    return tomlOf(this.toPlain(schema)) ?? TomlTable(mapOf())
+}
+
+private fn plainToml(value: Toml): Any? = match value {
+    TomlString(s) -> s
+    TomlInt(n) -> n
+    TomlFloat(x) -> x
+    TomlBool(b) -> b
+    TomlDateTime(text) -> text
+    TomlArray(items) -> items.map({ item -> plainToml(item) })
+    TomlTable(fields) -> {
+        let plain = mutableMapOf<String, Any?>()
+        for k, v in fields {
+            plain[k] = plainToml(v)
+        }
+        plain
+    }
+}
+
+private fn tomlOf(value: Any?): Toml? {
+    if value == null {
+        return null
+    }
+    if value is Bool {
+        return TomlBool(value)
+    }
+    if value is Int {
+        return TomlInt(value)
+    }
+    if value is Float {
+        return TomlFloat(value)
+    }
+    if value is List<Any?> {
+        let items = mutableListOf<Toml>()
+        for item in value {
+            let t = tomlOf(item)
+            if t != null {
+                items.add(t)
+            }
+        }
+        return TomlArray(items)
+    }
+    if value is Map<Any?, Any?> {
+        let fields = mutableMapOf<String, Toml>()
+        for k, v in value {
+            let t = tomlOf(v)
+            if t != null {
+                fields["{k}"] = t
+            }
+        }
+        return TomlTable(fields)
+    }
+    return TomlString("{value}")
 }

@@ -1,0 +1,334 @@
+// std.schema: turning values of your own types into plain values and back, for any format.
+//
+//     import std.schema.{toPlain, fromPlain}
+//
+// A plain value is null, a Bool, Int, Float or String, a List of plain values, or a Map<String, Any?> of them: what
+// a JSON, TOML or YAML document holds. toPlain(user) turns a value into one, and fromPlain<User>(value) turns one back,
+// checking every field: "users[2].age: expected an Int, found "abc"". decodeJson, toJson, decodeToml, ... are built on
+// these, and so can your own formats be.
+//
+// Data types become maps of their fields (a field's key is its name, or the one @Name("...") gives it; @Skip leaves
+// it out, using its default when read back). Enums without data become the variant's name; a variant with data
+// becomes a map with the variant's name under "type" and its fields beside it. Distinct types become the type they're
+// made from, and are checked against their where condition when read back.
+
+// [value] as a plain value
+fn T.toPlain<T>(schema: Schema<T>): Any? = plainOf(schema.node, this)
+
+// The T that the plain [value] holds, or what's wrong with it and where. A field that's missing is fine if it has a
+// default (which it then gets) or can be null; a key no field has is skipped. With [lenient], text is read as the
+// number, Bool or list (split at commas) a field needs, as CSV files, environment variables and flags hold them
+fn fromPlain<T>(value: Any?, lenient: Bool = false, schema: Schema<T>): Result<T, String> =
+    runCatching({ unchecked<T>(Decoder(lenient).decode(schema.node, value, "")) })
+
+// [value] as a T, which the schema has made sure it is ("as T" can't be checked, since T isn't known at run time)
+private fn unchecked<T>(value: Any?): T = ([value] as List<T>)[0]
+
+// ---- Writing ----
+
+private fn plainOf(node: __SchemaNode, value: Any?): Any? {
+    if value == null {
+        return null
+    }
+    match sameAs(node.kind) {
+        "Nullable" -> return plainOf(node.parts[0], value)
+        "Char" -> return "{value}"
+        "Any" -> return anyPlain(value)
+        "List" -> {
+            let items = mutableListOf<Any?>()
+            for item in if value is Set<Any?> { value.toList() } else { value as List<Any?> } {
+                items.add(plainOf(node.parts[0], item))
+            }
+            return items
+        }
+        "Map" -> {
+            let fields = mutableMapOf<String, Any?>()
+            for k, v in value as Map<Any?, Any?> {
+                fields[keyText(node.parts[0], k)] = plainOf(node.parts[1], v)
+            }
+            return fields
+        }
+        "Data" -> {
+            let read = node.read(value)
+            let member = node.members()[read.index]
+            if node.kind == "Enum" && !member.hasData {
+                return member.key
+            }
+            let fields = mutableMapOf<String, Any?>()
+            if node.kind == "Enum" {
+                fields["type"] = member.key
+            }
+            for i in 0..<member.fields.size {
+                let field = member.fields[i]
+                if !field.skip {
+                    fields[field.key] = plainOf(field.node, read.values[i])
+                }
+            }
+            return fields
+        }
+        _ -> return value
+    }
+}
+
+// A value whose type isn't known (Any): lists and maps item by item, others as they are
+private fn anyPlain(value: Any?): Any? {
+    if value is List<Any?> {
+        return value.map({ item -> anyPlain(item) })
+    }
+    if value is Set<Any?> {
+        return value.map({ item -> anyPlain(item) })
+    }
+    if value is Map<Any?, Any?> {
+        let fields = mutableMapOf<String, Any?>()
+        for k, v in value {
+            fields["{k}"] = anyPlain(v)
+        }
+        return fields
+    }
+    if value is Char {
+        return "{value}"
+    }
+    return value
+}
+
+private fn keyText(node: __SchemaNode, key: Any?): String {
+    if node.kind == "Enum" {
+        return node.members()[node.read(key).index].key
+    }
+    if node.kind == "Distinct" {
+        return keyText(node.parts[0], key)
+    }
+    return "{key}"
+}
+
+// Kinds written and read alike: a set as a list, an enum (when writing) as a data type, a distinct type as what it's
+// made from
+private fn sameAs(kind: String): String = match kind {
+    "Set" -> "List"
+    "Enum" -> "Data"
+    "Distinct" -> "Nullable"
+    _ -> kind
+}
+
+// ---- Reading ----
+
+private class Decoder(let lenient: Bool) {
+    fn decode(node: __SchemaNode, value: Any?, path: String): Any? {
+        let kind = node.kind
+        if kind == "Nullable" {
+            return if value == null { null } else { decode(node.parts[0], value, path) }
+        }
+        if kind == "Any" {
+            return value
+        }
+        if value == null {
+            fail(path, "expected {wanted(node)}, found null")
+        }
+        match if kind == "Set" { "List" } else { kind } {
+            "String" -> {
+                if value is String {
+                    return value
+                }
+                if lenient && (value is Int || value is Float || value is Bool) {
+                    return "{value}"
+                }
+            }
+            "Int" -> {
+                if value is Int {
+                    return value
+                }
+                if lenient && value is String {
+                    let n = value.trim().toIntOrNull()
+                    if n != null {
+                        return n
+                    }
+                }
+            }
+            "Float" -> {
+                if value is Float {
+                    return value
+                }
+                if value is Int {
+                    return value.toFloat()
+                }
+                if lenient && value is String {
+                    let n = value.trim().toFloatOrNull()
+                    if n != null {
+                        return n
+                    }
+                }
+            }
+            "Bool" -> {
+                if value is Bool {
+                    return value
+                }
+                if lenient && value is String {
+                    let text = value.trim().lowercase()
+                    if text == "true" {
+                        return true
+                    }
+                    if text == "false" {
+                        return false
+                    }
+                }
+            }
+            "Char" -> {
+                if value is String && value.length == 1 {
+                    return value[0]
+                }
+                if value is String {
+                    fail(path, "expected one character, found {found(value)}")
+                }
+            }
+            "List" -> {
+                let items: List<Any?>? = if value is List<Any?> {
+                    value
+                } else if lenient && value is String {
+                    if value.trim() == "" { [] } else { value.split(",").map({ part -> part.trim() }) }
+                } else {
+                    null
+                }
+                if items != null {
+                    let made = mutableListOf<Any?>()
+                    for i in 0..<items.size {
+                        made.add(decode(node.parts[0], items[i], "{path}[{i}]"))
+                    }
+                    return if kind == "Set" { made.toSet() } else { made }
+                }
+            }
+            "Map" -> {
+                if value is Map<Any?, Any?> {
+                    let made = mutableMapOf<Any?, Any?>()
+                    for k, v in value {
+                        let key = "{k}"
+                        let at = "{path}[{quoted(key)}]"
+                        made[decodeKey(node.parts[0], key, at)] = decode(node.parts[1], v, at)
+                    }
+                    return made
+                }
+            }
+            "Distinct" -> {
+                let inner = decode(node.parts[0], value, path)
+                match runCatching({ node.wrap(inner) }) {
+                    Ok(made) -> return made
+                    Err(message) -> fail(path, message)
+                }
+            }
+            "Data" -> {
+                if value is Map<Any?, Any?> {
+                    return make(node, 0, value, path)
+                }
+            }
+            "Enum" -> {
+                let cases = node.members()
+                if value is String {
+                    for i in 0..<cases.size {
+                        if cases[i].key == value {
+                            if cases[i].hasData && !cases[i].fields.all({ f -> f.hasDefault }) {
+                                fail(path, "{quoted(value)} needs its fields: write it as a map with \"type\": {quoted(value)}")
+                            }
+                            return make(node, i, mapOf(), path)
+                        }
+                    }
+                    fail(path, "expected {wanted(node)}, found {found(value)}")
+                }
+                if value is Map<Any?, Any?> {
+                    let type = value["type"]
+                    if type == null {
+                        fail(path, "expected {wanted(node)}: a map needs \"type\", the variant's name")
+                    }
+                    for i in 0..<cases.size {
+                        if cases[i].key == "{type}" {
+                            return make(node, i, value, path)
+                        }
+                    }
+                    fail(join(path, "type"), "expected {wanted(node)}, found {found(type)}")
+                }
+            }
+            _ -> {}
+        }
+        fail(path, "expected {wanted(node)}, found {found(value)}")
+    }
+
+    // Member [index] of a data type or enum, from the fields in [map]
+    fn make(node: __SchemaNode, index: Int, map: Map<Any?, Any?>, path: String): Any? {
+        let member = node.members()[index]
+        let values = mutableListOf<Any?>()
+        let given = mutableListOf<Bool>()
+        for field in member.fields {
+            let at = join(path, field.key)
+            if !field.skip && map.containsKey(field.key) {
+                values.add(decode(field.node, map[field.key], at))
+                given.add(true)
+            } else if field.skip || field.hasDefault {
+                values.add(null)
+                given.add(false)
+            } else if field.node.kind == "Nullable" || field.node.kind == "Any" {
+                values.add(null)
+                given.add(true)
+            } else {
+                fail(at, "missing")
+            }
+        }
+        match runCatching({ node.make(index, values, given) }) {
+            Ok(made) -> return made
+            Err(message) -> fail(path, message)
+        }
+    }
+
+    fn decodeKey(node: __SchemaNode, key: String, path: String): Any? = match node.kind {
+        "Int" -> key.toIntOrNull() ?? fail(path, "expected an Int key, found {quoted(key)}")
+        _ -> decode(node, key, path)
+    }
+
+    fn fail(path: String, message: String): Nothing =
+        panic(if path == "" { message } else { "{path}: {message}" })
+}
+
+private fn join(path: String, key: String): String {
+    let part = if isPlainKey(key) { key } else { "[{quoted(key)}]" }
+    return if path == "" { part } else if part.startsWith("[") { path + part } else { "{path}.{part}" }
+}
+
+private fn isPlainKey(key: String): Bool =
+    key != "" && key.toList().all({ c -> c.isLetter() || c.isDigit() || c == '_' || c == '-' })
+
+private fn quoted(text: String): String =
+    "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+
+// What a node wants, for errors: "an Int", "a list", "one of "Admin", "Guest""
+private fn wanted(node: __SchemaNode): String = match node.kind {
+    "Nullable" -> wanted(node.parts[0])
+    "Distinct" -> wanted(node.parts[0])
+    "Int" -> "an Int"
+    "List" -> "a list"
+    "Set" -> "a list"
+    "Map" -> "a map"
+    "Data" -> "a map"
+    "Enum" -> {
+        let cases = node.members()
+        if cases.size <= 6 {
+            "one of " + cases.map({ c -> quoted(c.key) }).joinToString(", ")
+        } else {
+            "a {node.name}"
+        }
+    }
+    _ -> "a {node.kind}"
+}
+
+// What a value is, for errors: "abc" (shortened), 12, true, null, a list, a map
+private fn found(value: Any?): String {
+    if value == null {
+        return "null"
+    }
+    if value is String {
+        return quoted(if value.length > 40 { value.substring(0, 37) + "..." } else { value })
+    }
+    if value is List<Any?> {
+        return "a list"
+    }
+    if value is Map<Any?, Any?> {
+        return "a map"
+    }
+    return "{value}"
+}

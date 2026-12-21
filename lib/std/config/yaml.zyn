@@ -7,9 +7,11 @@
 // ([a, b], {a: 1}), plain, quoted and block scalars (| and >), comments, anchors and aliases (&base, *base, <<: *base)
 // and documents (---). Values are typed as YAML 1.2's core schema has it: 42 is an Int, 4.2 a Float, true a Bool and
 // null or ~ null; quote a value to keep it text ("42"). Tags other than !!str, !!int, !!float, !!bool and !!null,
-// and keys that aren't scalars, aren't supported.
+// and keys that aren't scalars, aren't supported. decodeYaml<Config>(text) reads your own types, and config.toYaml()
+// writes them (see std.schema for how).
 
 import std.math.{maxOf}
+import std.schema.{toPlain, fromPlain}
 
 // A YAML value. Mappings keep their keys in the order they were read; a key that isn't text (like 8080) is kept as
 // its text
@@ -1139,4 +1141,70 @@ private class FlowReader(let chars: List<Char>, var i: Int, var line: Int) {
         let code = digits.toString().toIntOrNull(16) ?? fail("'{digits}' isn't hex")
         return code.toChar()
     }
+}
+
+// ---- Your own types ----
+
+// The T that the YAML [text] holds, or what's wrong with it and where: "services[1].port: expected an Int, found
+// "abc"". See std.schema for how data types, enums and distinct types are read
+fn decodeYaml<T>(text: String, schema: Schema<T>): Result<T, String> {
+    let yaml = try parseYaml(text)
+    return fromPlain<T>(plainYaml(yaml))
+}
+
+// The T this value holds, or what's wrong with it and where
+fn Yaml.decode<T>(schema: Schema<T>): Result<T, String> = fromPlain<T>(plainYaml(this))
+
+// The value as a YAML document (a data type's fields become its keys)
+fn T.toYaml<T>(schema: Schema<T>): String = this.toYamlValue(schema).toYaml()
+
+// The value as a Yaml value
+fn T.toYamlValue<T>(schema: Schema<T>): Yaml {
+    let value: Any? = this
+    if value is Yaml {
+        return value
+    }
+    return yamlOf(this.toPlain(schema))
+}
+
+private fn plainYaml(value: Yaml): Any? = match value {
+    YamlNull -> null
+    YamlBool(b) -> b
+    YamlInt(n) -> n
+    YamlFloat(x) -> x
+    YamlString(s) -> s
+    YamlList(items) -> items.map({ item -> plainYaml(item) })
+    YamlMap(fields) -> {
+        let plain = mutableMapOf<String, Any?>()
+        for k, v in fields {
+            plain[k] = plainYaml(v)
+        }
+        plain
+    }
+}
+
+private fn yamlOf(value: Any?): Yaml {
+    if value == null {
+        return YamlNull
+    }
+    if value is Bool {
+        return YamlBool(value)
+    }
+    if value is Int {
+        return YamlInt(value)
+    }
+    if value is Float {
+        return YamlFloat(value)
+    }
+    if value is List<Any?> {
+        return YamlList(value.map({ item -> yamlOf(item) }))
+    }
+    if value is Map<Any?, Any?> {
+        let fields = mutableMapOf<String, Yaml>()
+        for k, v in value {
+            fields["{k}"] = yamlOf(v)
+        }
+        return YamlMap(fields)
+    }
+    return YamlString("{value}")
 }
