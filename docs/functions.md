@@ -109,6 +109,30 @@ println(factorial(20))
 
 A recursive function needs its return type written out.
 
+## Keeping results
+
+`@Memo` makes a function keep the results it gives, by its arguments: called again with the same ones, it gives the kept result instead of working it out again. Recursive calls use the kept results too, so this takes 81 calls instead of billions:
+
+```zyn
+@Memo
+fn fib(n: Int): Int = if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+
+println(fib(80))
+```
+
+`@Memo(expire = 5.minutes)` keeps each result for that long, for values that change now and then, like a page downloaded from a server:
+
+```zyn
+import std.time.{minutes}
+
+@Memo(expire = 5.minutes)
+fn exchangeRate(currency: String): Float = if currency == "EUR" { 1.08 } else { 1.0 }
+
+println(exchangeRate("EUR"))
+```
+
+The arguments are compared by value, like `==` does (an extension function's receiver counts as one), so they should be values that don't change, like numbers, strings and data. Tasks can call a memoized function at the same time. A call that fails keeps nothing. `@Memo` goes on top-level functions.
+
 ## Local functions
 
 Functions can be declared inside other functions, and use the variables around them:

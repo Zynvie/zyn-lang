@@ -1453,6 +1453,58 @@ fn __forAll(names: List<String>, nodes: List<__SchemaNode>, check: (List<Any?>) 
 
 private fn __least(a: Int, b: Int): Int = if a < b { a } else { b }
 
+// ---- Memoized functions ----
+// `@Memo fn f(...)` keeps the results f gives, by its arguments (see Parser.memoized): its body calls __memo
+
+class __MemoCache {
+    let lock = __lockNew()
+    let values = mutableMapOf<List<Any?>, Any?>()
+    // When each value was worked out (__monotonicNanos)
+    let times = mutableMapOf<List<Any?>, Int>()
+}
+
+private let __memoLock = __lockNew()
+private let __memoCaches = mutableMapOf<String, __MemoCache>()
+
+// The value [compute] gave before for [key] in the function [name]'s results, or what it gives now. A value older
+// than [expire] nanoseconds (unless that's negative) is worked out again. [compute] runs without a lock held, so
+// it can call the function again (fib(n - 1)), and tasks can work out values at the same time; one that fails
+// keeps nothing
+fn __memo<R>(name: String, key: List<Any?>, expire: Int, compute: () -> R): R {
+    __lock(__memoLock)
+    let cache = __memoCacheOf(name)
+    __unlock(__memoLock)
+    __lock(cache.lock)
+    if cache.values.containsKey(key) {
+        let time = cache.times[key] ?? 0
+        if expire < 0 || __monotonicNanos() - time < expire {
+            let value = cache.values[key]
+            __unlock(cache.lock)
+            return __unchecked<R>(value)
+        }
+    }
+    __unlock(cache.lock)
+    let value = compute()
+    __lock(cache.lock)
+    cache.values[key] = value
+    cache.times[key] = __monotonicNanos()
+    __unlock(cache.lock)
+    return value
+}
+
+private fn __memoCacheOf(name: String): __MemoCache {
+    let found = __memoCaches[name]
+    if found != null {
+        return found
+    }
+    let made = __MemoCache()
+    __memoCaches[name] = made
+    return made
+}
+
+// `@Memo(expire = 5.minutes)`: the checker makes this the Duration's nanoseconds
+fn __memoExpire(expire: Any): Int = -1
+
 // ---- Fakes ----
 // fake<Clock>(now = { ... }) makes an object of Clock whose methods run the functions given for them, and keeps a
 // list of every call. The compiler writes the class (__Fake_Clock) in Clock's file: each of its methods calls

@@ -2413,6 +2413,10 @@ class Checker(let loader: ModuleLoader) {
                 checkSuppress(a)
                 continue
             }
+            // @Memo is Zyn's own: the parser has made the function keep its results
+            if a.name == "Memo" && !(scope.lookup(a.name) is JavaClassSym) {
+                continue
+            }
             // @Deprecated("use sum instead") is Zyn's own, unless java.lang.Deprecated is imported
             if a.name == "Deprecated" && !(scope.lookup(a.name) is JavaClassSym) {
                 deprecatedDecls[at] = deprecationMessage(a)
@@ -6684,6 +6688,7 @@ class Checker(let loader: ModuleLoader) {
                 return propertyCall(call, at)
             }
             Variable(n, at, _) if n == "fake" && isPreludeFn("fake") -> return fakeCall(call, at)
+            Variable(n, at, _) if n == "__memoExpire" && call.args.size == 1 && isPreludeFn("__memoExpire") -> return memoExpireCall(call, at)
             _ -> {}
         }
         // assert(condition): checked as written, then made to show its parts' values if it fails
@@ -6979,6 +6984,28 @@ class Checker(let loader: ModuleLoader) {
     // The class written for each interface, by the interface's key, and those not checked yet
     let fakeClasses = mutableMapOf<String, ClassInfo>()
     let fakeQueue = mutableListOf<ClassInfo>()
+
+    // `@Memo(expire = 5.minutes)`: the parser made __memoExpire(5.minutes) of it, which needs a Duration and gives its
+    // nanoseconds
+    fn memoExpireCall(call: CallNode, at: Pos): Type {
+        let arg = call.args[0]
+        let t = checkExpr(arg)
+        if isError(t) {
+            return tInt
+        }
+        if show(t) != "Duration" {
+            error("@Memo's expire must be a Duration, like 5.minutes, but got {showValue(t)}", arg.pos())
+            return tInt
+        }
+        preChecked[arg.id()] = true
+        let replacement = Get(arg, "nanos", at, false, nextId())
+        loader.replacements[call.id] = replacement
+        operatorPositions[at] = true
+        checkExpr(replacement)
+        operatorPositions.remove(at)
+        preChecked.remove(arg.id())
+        return tInt
+    }
 
     fn fakeCall(call: CallNode, at: Pos): Type {
         define(at, declPos(match resolve("fake") {

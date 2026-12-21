@@ -813,13 +813,64 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             annotations.add(annotationAfter(advance()))
             skipNewlines()
         }
+        let topLevel = !inClass && !inFunction && !inLambda && blockDepth == 0
         let decl = if inClass { classMember(isInterface) } else { statement() }
         return match decl {
-            FnDecl(f) -> FnDecl(f.copy(annotations = annotations))
+            FnDecl(f) -> {
+                let memo = annotations.find({ a -> a.name == "Memo" })
+                if memo != null && !topLevel {
+                    problem("@Memo works on top-level functions only", memo.pos)
+                }
+                if memo != null && topLevel && !f.isAbstract && !f.isComptime {
+                    FnDecl(memoized(f.copy(annotations = annotations), memo))
+                } else {
+                    FnDecl(f.copy(annotations = annotations))
+                }
+            }
             ClassDecl(c) -> ClassDecl(c.copy(annotations = annotations))
             LetStmt(l) -> LetStmt(l.copy(annotations = annotations))
             _ -> syntaxError("Annotations can only go before fn, class, interface, let or var", annotations.first().pos)
         }
+    }
+
+    // `@Memo fn fib(n: Int): Int = ...`: the function as written becomes the hidden __memo_fib, and fib keeps the
+    // results it gives, by its arguments:
+    //
+    //     fn fib(n: Int): Int = __memo("file.zyn:3:fib", [n], -1) { __memo_fib(n) }
+    //
+    // `@Memo(expire = 5.minutes)` keeps each result that long: __memoExpire(5.minutes) in place of -1, which the
+    // checker makes the Duration's nanoseconds
+    fn memoized(f: FnNode, memo: Annotation): FnNode {
+        let at = Pos(f.pos.line, 0, f.pos.file)
+        // A vararg comes in as a list, and goes on as one
+        let implParams = f.params.map({ p ->
+            let type = p.type
+            if p.vararg && type != null {
+                p.copy(type = NamedType("List", [type], false, type.pos()), vararg = false, default = null, cond = null)
+            } else {
+                p.copy(default = null, cond = null)
+            }
+        })
+        let impl = f.copy(name = "__memo_{f.name}", params = implParams, pos = at, annotations = [], id = nextId(), visibility = Private, isOperator = false, isProperty = false, isInfix = false, isTag = false)
+        hiddenFns.add(FnDecl(impl))
+        let values = f.params.map({ p -> Variable(p.name, at, nextId()) })
+        let receiver = f.receiver
+        let callee = if receiver == null { Variable(impl.name, at, nextId()) } else { Get(ThisExpr(at, nextId()), impl.name, at, false, nextId()) }
+        let typeArgs = f.typeParams.map({ tp -> NamedType(tp.name, [], false, at) })
+        let implCall = Call(CallNode(callee, values, at, [], typeArgs, [], nextId()))
+        let key = if receiver == null { values } else { [ThisExpr(at, nextId())] + values }
+        var expire: Expr = IntLit(-1, at, nextId())
+        for arg in memo.args {
+            if arg.name == "expire" || arg.name == "value" {
+                expire = Call(CallNode(Variable("__memoExpire", at, nextId()), [arg.value], at, [], [], [], nextId()))
+            } else {
+                problem("@Memo has no value '{arg.name}': it takes expire, like @Memo(expire = 5.minutes)", arg.value.pos())
+            }
+        }
+        let lambda = Lambda(null, Block([ExprStmt(implCall, at, nextId())], at), at, nextId())
+        let name = StringLit("{f.pos.file}:{f.pos.line}:{f.name}", at, nextId())
+        let cached = Call(CallNode(Variable("__memo", at, nextId()), [name, ListLit(key, at, nextId()), expire, lambda], at, [], [], [], nextId()))
+        return f.copy(body = Block([ExprStmt(cached, at, nextId())], at), expressionBody = true, returnCond = null)
     }
 
     // An annotation's name and values, after its '@' ([at])

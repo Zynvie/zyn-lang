@@ -1,0 +1,45 @@
+// @Memo keeps a function's results by its arguments: recursive calls use them, expire makes them be worked out again,
+// and extension, generic and vararg functions work too
+import std.time.{milliseconds, sleep}
+
+var calls = 0
+
+@Memo
+fn fib(n: Int): Int {
+    calls += 1
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+@Memo(expire = 300.milliseconds)
+fn stamp(name: String): String {
+    calls += 1
+    return "{name}#{calls}"
+}
+
+@Memo
+fn Int.describe(prefix: String = ">"): String {
+    calls += 1
+    return "{prefix}{this} ({calls})"
+}
+
+@Memo
+fn firstOf<T>(items: List<T>): T? = items.firstOrNull()
+
+@Memo
+fn total(vararg xs: Int): Int = xs.sum()
+
+println(fib(80))
+println("calls: {calls}")
+calls = 0
+println(stamp("a"))
+println(stamp("a"))
+sleep(600.milliseconds)
+println(stamp("a"))
+println(3.describe())
+println(3.describe())
+println(4.describe("~"))
+println(firstOf(["x", "y"]))
+println(total(1, 2, 3))
