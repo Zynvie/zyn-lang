@@ -7,7 +7,7 @@ import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{isRecordName, Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName}
 import report.{stop, catchingErrors, StopError}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
-import std.fs.{fileExists, isDirectory}
+import std.fs.{fileExists, isDirectory, joinPath}
 import std.io.{inputReady, readInput, readLine}
 import std.math.{abs, acos, asin, atan, atan2, ceil, cos, exp, floor, log, log10, maxOf, minOf, pow, round, sin, sqrt, tan}
 import std.system.{env, executablePath, exit}
@@ -116,6 +116,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     var returnValue: Any? = null
     // Names of data types, enums and classes declared by the program
     let userTypes: MutableMap<String, Bool> = parent?.userTypes ?? mutableMapOf<String, Bool>()
+    // While compiling (see comptime.zyn): only declarations and comptime lets run, and files are read from the
+    // folder of the code that reads them
+    var comptimeOnly = false
+    let comptimeFailures = mutableMapOf<Int, StopError>()
+    var fileBase = ""
     // The constructors of anonymous records, by hidden name, shared by every file that uses the shape
     let recordConstructors: MutableMap<String, Any?> = parent?.recordConstructors ?? mutableMapOf<String, Any?>()
     // method name -> receiver kind -> arity
@@ -220,6 +225,37 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // Runs a program. If it declares `fn main()`, the top level may only declare things (fn, let, var); those run
     // first, then main is called
+    // A relative path, from [fileBase] while compiling
+    fn atBase(path: String): String = if fileBase.isEmpty() || path.startsWith("/") || (path.length > 1 && path[1] == ':') { path } else { joinPath(fileBase, path) }
+
+    // What comptime code may use: the declarations and comptime lets, without the code that runs with the program
+    fn forComptime(statements: List<Stmt>): List<Stmt> = statements.filter({ s -> match s {
+        LetStmt(d) -> d.comptime
+        FnDecl(_) -> true
+        DataDecl(_) -> true
+        EnumDecl(_) -> true
+        ClassDecl(_) -> true
+        TypeAliasDecl(_) -> true
+        ImportStmt(_, _, _, _, _, _) -> true
+        _ -> false
+    } })
+
+    // Sets up the program's declarations and comptime lets, for working out comptime values while compiling
+    fn prepareComptime(program: List<Stmt>, preludeProgram: List<Stmt>, base: String) {
+        comptimeOnly = true
+        here = prelude
+        executeStatements(preludeProgram)
+        here = globals
+        fileBase = base
+        executeStatements(forComptime(program))
+    }
+
+    // [env] itself if it's a file's top level
+    fn moduleOf(env: Env): Env? = if env == globals || moduleEnvs.values.any({ m -> m == env }) { env } else { null }
+
+    // The scope of [file]'s top level while compiling: the program's, or an imported file's
+    fn envOf(file: String): Env = moduleEnvs[file] ?? globals
+
     fn run(program: List<Stmt>, preludeProgram: List<Stmt>) {
         here = prelude
         executeStatements(preludeProgram)
@@ -440,6 +476,13 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     fn execute(stmt: Stmt) {
         match stmt {
+            // While compiling, a comptime let that fails is reported by comptime.zyn, and the others still run
+            LetStmt(d) if comptimeOnly && d.comptime && here == moduleOf(here) -> {
+                match catchingErrors({ evaluate(d.value) }) {
+                    Ok(v) -> define(here, d.name, v, false, d.pos, null)
+                    Err(e) -> comptimeFailures[d.id] = e
+                }
+            }
             LetStmt(d) -> {
                 let t = d.type
                 if t != null {
@@ -579,6 +622,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // `import a.*`: what [module] declares, and a std module's built-ins. The checker has left out what this file
     // can't use, and names that two such imports both bring
+    fn folderOfFile(path: String): String {
+        let slash = maxOf(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+        return if slash < 0 { "" } else { path.substring(0, slash) }
+    }
+
     fn importAll(module: Module, menv: Env) {
         let names = stdBuiltinNames(module.name).toMutableList()
         for stmt in module.program {
@@ -624,11 +672,18 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             moduleEnvs[module.file] = e
             let saved = here
             let savedMode = testMode
+            let savedBase = fileBase
             here = e
             testMode = false
-            executeStatements(module.program)
+            if comptimeOnly {
+                fileBase = folderOfFile(loader.pathOf(module.file))
+                executeStatements(forComptime(module.program))
+            } else {
+                executeStatements(module.program)
+            }
             here = saved
             testMode = savedMode
+            fileBase = savedBase
             moduleEnv = e
         }
         let menv = moduleEnv ?? prelude
@@ -1606,6 +1661,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     fn evaluateInner(expr: Expr): Any? {
+        // Worked out while compiling: the literal of its value
+        let known = loader.comptimeValues[expr.id()]
+        if known != null {
+            return evaluateInner(known)
+        }
         return match expr {
             IntLit(v, _, _) -> v
             FloatLit(v, _, _) -> v
@@ -3709,11 +3769,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     Err(message) -> err(message, p)
                 }
             }
-            "fileExists" -> return fileExists(strArg(a[0], "fileExists", p))
-            "isDirectory" -> return isDirectory(strArg(a[0], "isDirectory", p))
-            "__readFile" -> return listOfStrings(__readFile(strArg(a[0], "readFile", p)))
+            "fileExists" -> return fileExists(atBase(strArg(a[0], "fileExists", p)))
+            "isDirectory" -> return isDirectory(atBase(strArg(a[0], "isDirectory", p)))
+            "__readFile" -> return listOfStrings(__readFile(atBase(strArg(a[0], "readFile", p))))
             "__readBytes" -> {
-                let r = __readBytes(strArg(a[0], "readBytes", p))
+                let r = __readBytes(atBase(strArg(a[0], "readBytes", p)))
                 if r[0] == "ok" {
                     return anyList(["ok", ZBytes(__bytesToList(r[1] as Bytes))])
                 }
@@ -3762,7 +3822,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__bytesToString" -> return utf8Decode(bytesArg(a[0], p).items)
             "__bytesToList" -> return bytesArg(a[0], p).items.toMutableList()
             "__writeFile" -> return __writeFile(strArg(a[0], "writeFile", p), strArg(a[1], "writeFile", p))
-            "__listFiles" -> return listOfStrings(__listFiles(strArg(a[0], "listFiles", p)))
+            "__listFiles" -> return listOfStrings(__listFiles(atBase(strArg(a[0], "listFiles", p))))
             "__makeDirectory" -> return __makeDirectory(strArg(a[0], "makeDirectory", p))
             "__deleteFile" -> return __deleteFile(strArg(a[0], "deleteFile", p))
             "__runCommand" -> {

@@ -301,7 +301,8 @@ enum Stmt {
     TestDecl(name: String, body: Block, pos: Pos, id: Int)
 }
 
-data LetDecl(name: String, mutable: Bool, type: TypeRef?, value: Expr, pos: Pos, annotations: List<Annotation>, id: Int, visibility: Visibility = Public, cond: WhereCond? = null)
+// [comptime]: `comptime let`, whose value is worked out while compiling
+data LetDecl(name: String, mutable: Bool, type: TypeRef?, value: Expr, pos: Pos, annotations: List<Annotation>, id: Int, visibility: Visibility = Public, cond: WhereCond? = null, comptime: Bool = false)
 
 // Who can use a declaration: anyone (Public), only its file or class (Private), or the files in its file's folder and
 // the folders below it (Protected; for a class member, its subclasses too)
@@ -344,6 +345,8 @@ data FnNode(
     isProperty: Bool = false,
     // `fn f(): Int where it > 0`: what each returned value must meet
     returnCond: WhereCond? = null,
+    // `comptime fn`: runs while compiling, and only then
+    isComptime: Bool = false,
 )
 
 // The functions `operator fn` can declare, and the operators that use them

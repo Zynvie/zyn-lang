@@ -32,7 +32,7 @@
 //
 // (tokens, ast, tolerant, analyze, project and json are for tests and for looking into the compiler.)
 
-import std.fs.{deleteFile, fileExists, isDirectory, listFiles, makeDirectory, readFile, writeFile}
+import std.fs.{deleteFile, fileExists, isDirectory, listFiles, makeDirectory, parentPath, readFile, writeFile}
 import std.math.{maxOf}
 import std.process.{CommandResult, runAttached, runCommand}
 import std.system.{env, executablePath, exit}
@@ -70,6 +70,7 @@ import interp.run.{interpret}
 import interp.repl.{Repl}
 import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
 import libraries.{LibraryFinder, withLibraryDependencies, newerTag}
+import comptime.{runComptime}
 import tasks.{runPrepares, runTask, deleteAll, isPrepared}
 import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral, Publishing, Repository, DEFAULT_GROUP, auth}
 
@@ -1955,6 +1956,13 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         if errors.size > maxErrors {
             say("\n... and {errors.size - maxErrors} more errors")
         }
+        return null
+    }
+    // What runs while compiling: comptime lets, and calls of comptime fns
+    let base = if target.path.isEmpty() { if target.root.isEmpty() { "." } else { target.root } } else { parentPath(target.path) ?? "." }
+    let comptimeErrors = runComptime(checker, program, prelude, base)
+    if comptimeErrors.isNotEmpty() {
+        say(comptimeErrors.take(maxErrors).joinToString("\n\n", { e -> show(e) }))
         return null
     }
     return Checked(checker, program, prelude)

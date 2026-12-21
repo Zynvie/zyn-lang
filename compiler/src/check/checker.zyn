@@ -695,6 +695,17 @@ class Checker(let loader: ModuleLoader) {
     let recordTypes = mutableMapOf<String, DataInfo>()
     let recordSyms = mutableMapOf<String, Sym>()
     let sharedRecords = mutableMapOf<Int, Bool>()
+    // Above 0 while checking code that runs while compiling: a comptime let's value, or a comptime fn's body
+    var comptimeDepth = 0
+    // The scope a comptime let is declared in, while its value is checked: the local variables there aren't known
+    var comptimeOuter: Scope? = null
+    // What runs while compiling (see comptime.zyn): comptime lets, and calls of comptime fns from code that runs
+    let comptimeLets = mutableListOf<LetDecl>()
+    let comptimeCalls = mutableListOf<CallNode>()
+    let comptimeCallFiles = mutableMapOf<Int, String>()
+    // The scope and file each of them is in, for type-checking the values they're replaced with
+    let comptimeScopes = mutableMapOf<Int, Scope>()
+    let comptimeFiles = mutableMapOf<Int, String>()
     let typeFiles = mutableMapOf<String, String>()
     // Each data, enum and class declaration (by its node's id) -> what it declares
     let declInfos = mutableMapOf<Int, TypeInfo>()
@@ -3051,7 +3062,19 @@ class Checker(let loader: ModuleLoader) {
     fn checkLet(stmt: LetDecl) {
         let typeAnnotation = stmt.type
         let declared = if typeAnnotation != null { resolveType(typeAnnotation) } else { null }
+        let outerComptime = comptimeOuter
+        if stmt.comptime {
+            comptimeDepth += 1
+            comptimeOuter = scope
+            comptimeLets.add(stmt)
+            comptimeScopes[stmt.value.id()] = scope
+            comptimeFiles[stmt.value.id()] = currentFile
+        }
         let t = checkExpr(stmt.value, declared)
+        if stmt.comptime {
+            comptimeDepth -= 1
+            comptimeOuter = outerComptime
+        }
         var type = t
         let conds = slotConds("'{stmt.name}'", stmt.cond, typeAnnotation)
         if declared != null {
@@ -3074,6 +3097,7 @@ class Checker(let loader: ModuleLoader) {
         letTypes[stmt.id] = type
         let v = VarInfo(type, stmt.mutable, declared != null, null, UnusedVariable, stmt.name, stmt.pos)
         v.conds = conds
+        v.comptime = stmt.comptime
         v.fromJava = javaValues.containsKey(stmt.value.id())
         scope.symbols[stmt.name] = VarSym(v)
         if isTopLevel() {
@@ -3520,6 +3544,11 @@ class Checker(let loader: ModuleLoader) {
         }
         let saved = scope
         scope = bodyScope
+        // A comptime fn's body runs while compiling; any other body runs with the program
+        let savedDepth = comptimeDepth
+        let savedOuter = comptimeOuter
+        comptimeDepth = if decl.isComptime { 1 } else { 0 }
+        comptimeOuter = null
         for i in 0..<minOf(decl.params.size, sig.params.size) {
             let p = decl.params[i]
             let sp = sig.params[i]
@@ -3560,6 +3589,8 @@ class Checker(let loader: ModuleLoader) {
         }
         fnStack.removeAt(fnStack.size - 1)
         scope = saved
+        comptimeDepth = savedDepth
+        comptimeOuter = savedOuter
         return result
     }
 
@@ -4622,6 +4653,26 @@ class Checker(let loader: ModuleLoader) {
         recordRef(varId, sym)
         define(at, declPos(sym), name)
         noteJavaClass(at, sym)
+        // Code that runs while compiling has the declarations and comptime lets, not the values the program makes
+        if comptimeDepth > 0 && sym != null {
+            let v = varOf(sym)
+            if v != null && v.original().topDecl != null && !v.original().comptime {
+                error("'{name}' is set when the program runs, so code that runs while compiling can't use it. Make it a comptime let", at)
+            }
+            // A local variable around a comptime let
+            var s = comptimeOuter
+            while v != null && !v.original().comptime && s != null {
+                let here = s ?? scope
+                let found = here.symbols[name]
+                if found != null {
+                    if varOf(found) == v && v.original().topDecl == null {
+                        error("'{name}' is set when the program runs, so a comptime let can't use it", at)
+                    }
+                    break
+                }
+                s = here.parent
+            }
+        }
         return symbolType(sym, name, at, varId)
     }
 
@@ -6581,9 +6632,78 @@ class Checker(let loader: ModuleLoader) {
         return ok
     }
 
+    // Replaces the expression [id] with [value], worked out while compiling, and type-checks it where [id] is.
+    // Gives the errors that came of it
+    fn comptimeValue(id: Int, value: Expr, expected: Type?): List<Problem> {
+        let savedScope = scope
+        let savedFile = currentFile
+        let before = errors.size
+        scope = comptimeScopes[id] ?? scope
+        currentFile = comptimeFiles[id] ?? currentFile
+        let t = checkExpr(value, expected)
+        if expected != null && !assignable(t, expected) {
+            error("While compiling, this became {showValue(t)}, not {show(expected)}", value.pos())
+        }
+        scope = savedScope
+        currentFile = savedFile
+        loader.comptimeValues[id] = value
+        return errors.drop(before)
+    }
+
+    // Whether [e]'s value is known while compiling: literals, comptime values, and what's made of them
+    fn knownWhenCompiling(e: Expr): Bool = match e {
+        IntLit(_, _, _) -> true
+        FloatLit(_, _, _) -> true
+        StringLit(_, _, _) -> true
+        CharLit(_, _, _) -> true
+        BoolLit(_, _, _) -> true
+        NullLit(_, _) -> true
+        StringTemplate(parts, _, _) -> parts.all({ p -> match p {
+            ExprChunk(x) -> knownWhenCompiling(x)
+            _ -> true
+        } })
+        Unary(_, x, _, _) -> knownWhenCompiling(x)
+        Binary(l, _, r, _, _) -> knownWhenCompiling(l) && knownWhenCompiling(r)
+        RangeExpr(a, b, _, _, _) -> knownWhenCompiling(a) && knownWhenCompiling(b)
+        ListLit(items, _, _) -> items.all({ x -> knownWhenCompiling(x) })
+        MapLit(entries, _, _) -> entries.all({ m -> knownWhenCompiling(m.key) && knownWhenCompiling(m.value) })
+        Get(obj, _, _, _, _) -> knownWhenCompiling(obj)
+        Index(obj, i, _, _) -> knownWhenCompiling(obj) && knownWhenCompiling(i)
+        Variable(name, _, _) -> match scope.lookup(name) {
+            VarSym(v) -> v.comptime
+            _ -> false
+        }
+        Call(c) -> {
+            let calleeOk = match c.callee {
+                Variable(name, _, _) -> match scope.lookup(name) {
+                    FnSym(f) -> f.decl.isComptime
+                    ConstructorSym(_, _, _, _) -> true
+                    BuiltinSym(_) -> true
+                    _ -> false
+                }
+                Get(obj, _, _, _, _) -> knownWhenCompiling(obj)
+                _ -> false
+            }
+            calleeOk && (c.args + c.named.map({ n -> n.value })).all({ x -> knownWhenCompiling(x) })
+        }
+        _ -> false
+    }
+
     // Checks a call against a signature and returns the result type
     fn callSig(sig: Sig, receiver: Type?, call: CallNode, receiverChecked: Bool): Type {
         callSigs[call.id] = sig
+        // A comptime fn called from code that runs: the call runs while compiling, so its arguments must be known then
+        if sig.decl?.isComptime == true && comptimeDepth == 0 {
+            comptimeCalls.add(call)
+            comptimeCallFiles[call.id] = currentFile
+            comptimeScopes[call.id] = scope
+            comptimeFiles[call.id] = currentFile
+            for a in call.args + call.named.map({ n -> n.value }) {
+                if !knownWhenCompiling(a) {
+                    error("'{sig.name}' is a comptime fn: it runs while compiling, so its arguments must be known then (literals, comptime values, or calls of comptime functions)", a.pos())
+                }
+            }
+        }
         let map = freshMap(sig.typeParams)
 
         if call.typeArgs.isNotEmpty() {

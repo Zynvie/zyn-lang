@@ -1,0 +1,158 @@
+// Comptime: works out what runs while compiling, once the program type-checks. That's the value of each
+// `comptime let`, and each call of a `comptime fn` from code that runs with the program. The interpreter sets up
+// the program's declarations and comptime lets (nothing else of the program runs), works each one out, and the
+// checker replaces it with a literal of the value. So every backend compiles the value, not the code that made it
+
+import syntax.ast.{Stmt, Expr, CallNode, MapEntry, nextId}
+import syntax.token.{Pos}
+import check.checker.{Checker}
+import check.symbols.{Problem}
+import check.types.{Type}
+import check.builtins.{PRELUDE_FILE}
+import interp.interpreter.{Interpreter}
+import interp.values.{ZSet, Record, ZRange}
+import report.{catchingErrors}
+
+// Works out the comptime values of a checked program, whose relative file paths are from [base]. Gives the errors
+fn runComptime(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, base: String): List<Problem> {
+    if checker.comptimeLets.isEmpty() && checker.comptimeCalls.isEmpty() {
+        return []
+    }
+    let interpreter = Interpreter(checker.loader)
+    match catchingErrors({ interpreter.prepareComptime(program, prelude, base) }) {
+        Err(e) -> return [Problem("Error", "While compiling: {e.message}", e.pos)]
+        _ -> {}
+    }
+    let problems = mutableListOf<Problem>()
+    for d in checker.comptimeLets {
+        let id = d.value.id()
+        let file = checker.comptimeFiles[id] ?? ""
+        let env = interpreter.envOf(file)
+        let failed = interpreter.comptimeFailures[d.id]
+        if failed != null {
+            problems.add(Problem("Error", "While compiling '{d.name}': {failed.message}", errorPos(failed.pos, d.value.pos())))
+            continue
+        }
+        // A top-level one was worked out as the program was set up
+        let slot = if checker.topFile.containsKey(d.id) { env.values[d.name] } else { null }
+        let value = if slot != null {
+            slot.value
+        } else {
+            interpreter.here = env
+            match catchingErrors({ interpreter.evaluate(d.value) }) {
+                Ok(v) -> v
+                Err(e) -> {
+                    problems.add(Problem("Error", "While compiling '{d.name}': {e.message}", errorPos(e.pos, d.value.pos())))
+                    continue
+                }
+            }
+        }
+        replace(checker, id, value, checker.letTypes[d.id], d.value.pos(), "'{d.name}'", problems)
+    }
+    for c in checker.comptimeCalls {
+        interpreter.here = interpreter.envOf(checker.comptimeFiles[c.id] ?? "")
+        let value = match catchingErrors({ interpreter.evaluate(Call(c)) }) {
+            Ok(v) -> v
+            Err(e) -> {
+                problems.add(Problem("Error", "While compiling: {e.message}", errorPos(e.pos, c.pos)))
+                continue
+            }
+        }
+        replace(checker, c.id, value, checker.exprTypes[c.id], c.pos, "This call", problems)
+    }
+    return problems
+}
+
+// Where to show an error while compiling: where it happened, if that's in the program, or else the comptime code
+// that led to it (not inside the prelude or the standard library)
+fn errorPos(happened: Pos, code: Pos): Pos = if happened.file == PRELUDE_FILE || happened.file.startsWith("std/") || happened.file.startsWith("<") { code } else { happened }
+
+fn replace(checker: Checker, id: Int, value: Any?, expected: Type?, at: Pos, what: String, problems: MutableList<Problem>) {
+    let literal = literalOf(value, at)
+    if literal == null {
+        problems.add(Problem("Error", "{what} can't be worked out while compiling: its value must be made of numbers, strings, chars, bools, null, lists, sets, maps, ranges, records and data types, but it has {kindOf(value)}", at))
+        return
+    }
+    problems.addAll(checker.comptimeValue(id, literal, expected))
+}
+
+// The literal that makes [value] again, or null if there's none
+fn literalOf(value: Any?, at: Pos): Expr? {
+    if value == null {
+        return NullLit(at, nextId())
+    }
+    if value is Bool {
+        return BoolLit(value, at, nextId())
+    }
+    if value is Int {
+        return IntLit(value, at, nextId())
+    }
+    if value is Float {
+        return FloatLit(value, at, nextId())
+    }
+    if value is String {
+        return StringLit(value, at, nextId())
+    }
+    if value is Char {
+        return CharLit(value, at, nextId())
+    }
+    if value is MutableList<Any?> {
+        let items = mutableListOf<Expr>()
+        for v in value {
+            let item = literalOf(v, at)
+            if item == null {
+                return null
+            }
+            items.add(item)
+        }
+        return ListLit(items, at, nextId())
+    }
+    if value is MutableMap<Any?, Any?> {
+        let entries = mutableListOf<MapEntry>()
+        for k in value.keys {
+            let key = literalOf(k, at)
+            let v = literalOf(value[k], at)
+            if key == null || v == null {
+                return null
+            }
+            entries.add(MapEntry(key, v))
+        }
+        return MapLit(entries, at, nextId())
+    }
+    if value is ZSet {
+        return made("setOf", value.items.keys.toList(), at)
+    }
+    if value is ZRange {
+        if value.step != 1 {
+            return null
+        }
+        return RangeExpr(IntLit(value.first, at, nextId()), IntLit(value.last, at, nextId()), true, at, nextId())
+    }
+    if value is Record {
+        return made(if value.shape.isVariant { value.shape.name } else { value.shape.typeName }, value.values, at)
+    }
+    return null
+}
+
+// `name(a, b)`, with literals of [args]
+fn made(name: String, args: List<Any?>, at: Pos): Expr? {
+    let literals = mutableListOf<Expr>()
+    for a in args {
+        let literal = literalOf(a, at)
+        if literal == null {
+            return null
+        }
+        literals.add(literal)
+    }
+    return Call(CallNode(Variable(name, at, nextId()), literals, at, [], [], [], nextId()))
+}
+
+fn kindOf(value: Any?): String {
+    if value is ZRange {
+        return "a range with a step"
+    }
+    if value is ZSet || value is MutableList<Any?> || value is MutableMap<Any?, Any?> {
+        return "a collection with other values in it"
+    }
+    return "an object, a function or another value made while running"
+}

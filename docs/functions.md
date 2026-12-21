@@ -354,6 +354,46 @@ println(largest(["pear", "apple"]))
 
 For your own types, put an `operator fn compareTo` in an interface and use that as the bound: `<T: Ordered<T>>`.
 
+## Working things out while compiling
+
+`comptime let` works its value out while the program compiles, and the program gets the value itself, as if it had been written in the code. `comptime fn` is a function that runs while compiling: each call of it, wherever it's written, is replaced with what it returned:
+
+```zyn
+comptime fn fib(n: Int): Int = if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+
+comptime fn primesBelow(n: Int): List<Int> {
+    let found = mutableListOf<Int>()
+    for i in 2..<n {
+        if found.all({ p -> i % p != 0 }) {
+            found.add(i)
+        }
+    }
+    return found
+}
+
+comptime let PRIMES = primesBelow(50)
+
+println(PRIMES)
+println(fib(25))
+```
+
+The program that runs holds the list of primes and the number 75025: neither is worked out again when it runs. That's useful for tables, lookups and anything else that's the same on every run.
+
+Comptime code can read files, which puts their contents in the program: a version number, a template, test data. Relative paths are from the folder of the file the code is in:
+
+```zyn check
+import std.fs.{readFile}
+
+comptime let VERSION = readFile("version.txt").getOrElse("dev").trim()
+```
+
+What comptime code can use:
+
+- literals, functions, types, and other comptime values, from any file. Not a plain `let` or a local variable: those get their values when the program runs
+- the arguments of a comptime fn called from code that runs must be known while compiling too: `fib(10)` or `fib(LIMIT)` with a comptime `LIMIT`, not `fib(n)` with a parameter `n`
+
+A comptime value is made of numbers, strings, chars, bools, `null`, lists, sets, maps, ranges, [records](data-and-enums.md#anonymous-records) and data types. An error while working it out, like an index out of bounds, stops the build with the error at the line that caused it. A local `comptime let` can be written inside a function too.
+
 ## Deprecating
 
 `@Deprecated` marks a function, class or property that's on its way out, with a message saying what to use instead. Using it still works, but gets a warning, and editors strike it out:

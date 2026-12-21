@@ -269,6 +269,27 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             advance()
             return FnDecl(operatorChecked(function(false, false, false, false), false))
         }
+        if isComptimeKeyword() {
+            let keyword = advance()
+            if matches(FN) {
+                if blockDepth > 0 {
+                    problem("A comptime fn must be declared at the top level of a file", keyword.pos)
+                }
+                return FnDecl(function(false, false, false, false).copy(isComptime = true))
+            }
+            if matches(VAR) {
+                problem("A comptime value can't change: use comptime let", keyword.pos)
+            } else {
+                advance()
+            }
+            if check(LPAREN) {
+                syntaxError("comptime let takes one name", peek().pos)
+            }
+            return match letStatement(false) {
+                LetStmt(d) -> LetStmt(d.copy(comptime = true))
+                other -> other
+            }
+        }
         if check(IMPORT) || check(JIMPORT) {
             return importStatement()
         }
@@ -475,6 +496,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     }
 
     // `operator fn`: operator is a word only there, so it can still be a name elsewhere
+    // `comptime let` or `comptime fn` (comptime is a name anywhere else)
+    fn isComptimeKeyword(): Bool = check(IDENTIFIER) && peek().text == "comptime" && (tokens[current + 1].type == LET || tokens[current + 1].type == VAR || tokens[current + 1].type == FN)
+
     fn isOperatorKeyword(): Bool = check(IDENTIFIER) && peek().text == "operator" && tokens[current + 1].type == FN
 
     // The visibility that [modifier] (`private` or `protected`) gives to [decl]
