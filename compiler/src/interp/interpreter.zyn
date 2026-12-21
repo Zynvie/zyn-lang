@@ -2141,6 +2141,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         ConstructorPattern(path, args, pos, _) -> matchConstructor(path, args, pos, value, scope)
         ListPattern(items, restAt, rest, _, _) -> matchList(items, restAt, rest, value, scope)
+        StringPattern(prefix, rest, suffix, _, _) -> {
+            if !(value is String) || value.length < prefix.length + suffix.length || !value.startsWith(prefix) || !value.endsWith(suffix) {
+                false
+            } else {
+                match rest {
+                    NamePattern(name, pos, _) -> define(scope, name, value.substring(prefix.length, value.length - suffix.length), false, pos, null)
+                    _ -> {}
+                }
+                true
+            }
+        }
         // `is Int` and `n: Int`
         TypePattern(name, target, pos, _) -> {
             if !isCheck(value, target, pos) {

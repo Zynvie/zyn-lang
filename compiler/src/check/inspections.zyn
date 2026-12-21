@@ -400,6 +400,7 @@ fn patternShape(p: Pattern): String = match p {
             "[" + parts.joinToString(",") + "]"
         }
     }
+    StringPattern(prefix, rest, suffix, _, _) -> "\"{prefix}\"+" + patternShape(rest) + "+\"{suffix}\""
     ConstructorPattern(path, args, _, _) -> path.joinToString(".") + if args == null { "" } else { "(" + args.map({ a -> patternShape(a) }).joinToString(",") + ")" }
 }
 
@@ -610,6 +611,7 @@ class Inspector(
                     patternNames(rest)
                 }
             }
+            StringPattern(_, rest, _, _, _) -> patternNames(rest)
             _ -> {}
         }
     }
@@ -2145,6 +2147,7 @@ fn bindsNames(p: Pattern?): Bool = match p {
     TypePattern(n, _, _, _) -> n != null
     ConstructorPattern(_, args, _, _) -> (args ?? []).any({ a -> bindsNames(a) })
     ListPattern(items, _, rest, _, _) -> items.any({ a -> bindsNames(a) }) || bindsNames(rest)
+    StringPattern(_, rest, _, _, _) -> bindsNames(rest)
     _ -> false
 }
 

@@ -7752,6 +7752,28 @@ class Checker(let loader: ModuleLoader) {
                 patternTypes[patternId] = subject
                 checkListPattern(items, rest, at, subject)
             }
+            StringPattern(_, rest, _, at, patternId) -> {
+                matchSubject = null
+                patternTypes[patternId] = subject
+                let s = nonNull(subject)
+                if !(s is ErrorType) && !(s is VarType) && s != tString {
+                    error("A string pattern like \"!ban \" + name matches a String, but the value being matched is {aType(subject)}", at)
+                }
+                match rest {
+                    NamePattern(name, restAt, restId) -> {
+                        patternTypes[restId] = tString
+                        if startsUpper(name) {
+                            error("'{name}' names the rest of the text, so it needs a lowercase name", restAt)
+                        } else {
+                            if scope.symbols.containsKey(name) {
+                                error("'{name}' is bound twice in this pattern", restAt)
+                            }
+                            scope.symbols[name] = VarSym(VarInfo(tString, false, false, null, UnusedPattern, name, restAt))
+                        }
+                    }
+                    _ -> {}
+                }
+            }
         }
     }
 

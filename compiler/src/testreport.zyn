@@ -16,23 +16,30 @@ fn readTestOutput(output: String): TestOutput {
     var inFailure = false
     var failure = ""
     for line in output.lines() {
-        if inFailure && line.startsWith("      ") {
-            failure = failure + line.substring(6) + "\n"
-            continue
+        match line {
+            "      " + detail if inFailure -> {
+                failure = failure + detail + "\n"
+                continue
+            }
+            _ -> {}
         }
         if inFailure {
             cases.add(TestCase(failing, failure.trim()))
             inFailure = false
         }
-        if line.startsWith("  ✓ ") {
-            cases.add(TestCase(line.substring(4), null))
-        } else if line.startsWith("  ✗ ") {
-            failing = line.substring(4)
-            failure = ""
-            inFailure = true
-        } else if !line.startsWith("Running ") && !summaryLine(line) {
-            other.append(line)
-            other.append("\n")
+        match line {
+            "  ✓ " + name -> cases.add(TestCase(name, null))
+            "  ✗ " + name -> {
+                failing = name
+                failure = ""
+                inFailure = true
+            }
+            "Running " + _ -> {}
+            _ if summaryLine(line) -> {}
+            _ -> {
+                other.append(line)
+                other.append("\n")
+            }
         }
     }
     if inFailure {

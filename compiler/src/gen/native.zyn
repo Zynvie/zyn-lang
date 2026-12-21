@@ -2702,6 +2702,20 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     _ -> {}
                 }
             }
+            StringPattern(prefix, rest, suffix, _, _) -> {
+                let text = fresh("str")
+                let pre = fresh("pre")
+                let post = fresh("post")
+                sb.append("ZynString* {text} = {adapt(subj, subjC, "ZynString*")}; ZynString* {pre} = {nc.literal(prefix)}; ZynString* {post} = {nc.literal(suffix)}; ")
+                sb.append("if ({text}->len < {pre}->len + {post}->len || !zs_string_startsWith__s({text}, {pre}, 0) || !zs_string_endsWith__s({text}, {post}, 0)) goto {fail}; ")
+                match rest {
+                    NamePattern(name, _, _) -> {
+                        let n = declare(name, tString)
+                        sb.append("ZynString* {n} = zyn_string({text}->data + {pre}->len, {text}->len - {pre}->len - {post}->len); ")
+                    }
+                    _ -> {}
+                }
+            }
             ConstructorPattern(_, args, at, patternId) -> {
                 let key = targetKey(nc.checker.patternTargets[patternId])
                 sb.append("if (!zyn_has_shape({boxedSubj}, &{nc.shape(key, at)})) goto {fail}; ")

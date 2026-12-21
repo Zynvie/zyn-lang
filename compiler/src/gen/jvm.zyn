@@ -3098,6 +3098,20 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     _ -> {}
                 }
             }
+            StringPattern(prefix, rest, suffix, _, _) -> {
+                let text = fresh("s")
+                emit("if (!({boxed} instanceof java.lang.String)) break {fail};")
+                emit("java.lang.String {text} = (java.lang.String) {boxed};")
+                emit("if ({text}.length() < {prefix.length + suffix.length} || !{text}.startsWith({javaString(prefix)}) || !{text}.endsWith({javaString(suffix)})) break {fail};")
+                match rest {
+                    NamePattern(name, _, _) -> {
+                        let local = javaLocal(name)
+                        emit("java.lang.String {local} = {text}.substring({javaString(prefix)}.length(), {text}.length() - {javaString(suffix)}.length());")
+                        bind(name, JVar(local, valueJT(tString, rest.pos()), false, null))
+                    }
+                    _ -> {}
+                }
+            }
             ConstructorPattern(_, args, at, patternId) -> {
                 let target = jc.checker.patternTargets[patternId]
                 match target {

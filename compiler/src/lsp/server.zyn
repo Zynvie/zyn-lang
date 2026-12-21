@@ -1165,7 +1165,10 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         let found = javaClassesFor([]).systemProperties()["java.specification.version"] ?? ""
         // "1.8" for Java 8, "21" for 21
-        let version = (if found.startsWith("1.") { found.substring(2) } else { found }).toIntOrNull() ?? 0
+        let version = (match found {
+            "1." + old -> old
+            _ -> found
+        }).toIntOrNull() ?? 0
         javaFound = version
         return version
     }
@@ -2571,8 +2574,11 @@ class LanguageServer(let output: (Json) -> Unit) {
             LetStmt(d) if isObjectHolder(d) -> null
             LetStmt(d) -> {
                 // `lazy let x` is kept in __lazy_x
-                let lazy = d.name.startsWith("__lazy_")
-                let shown = if lazy { d.name.substring(7) } else { d.name }
+                let shown = match d.name {
+                    "__lazy_" + name -> name
+                    _ -> d.name
+                }
+                let lazy = shown != d.name
                 let written = d.type
                 let t = if c != null { c.letTypes[d.id] } else { null }
                 let full = if written != null { showRef(written) } else if t != null && !isError(t) { show(t) } else { "" }
@@ -2606,9 +2612,16 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
                 let supers = k.supers.map({ sr -> showRef(sr.type) }).joinToString(", ")
                 // `object X` is the class __Object_X, and a companion object __Object___companion_X
-                let companionOf = if k.name.startsWith("__Object___companion_") { k.name.substring(21) } else { "" }
+                let companionOf = match k.name {
+                    "__Object___companion_" + owner -> owner
+                    _ -> ""
+                }
                 let isObject = k.name.startsWith("__Object_")
-                let shown = if companionOf.isNotEmpty() { "{companionOf}.Companion" } else if isObject { k.name.substring(9) } else { k.name }
+                let shown = match k.name {
+                    "__Object___companion_" + owner -> "{owner}.Companion"
+                    "__Object_" + name -> name
+                    _ -> k.name
+                }
                 let word = if companionOf.isNotEmpty() { "object" } else { shown }
                 declSymbol(a, word, shown, if isObject { 19 } else if k.isInterface { 11 } else { 5 }, k.pos, k.id, if supers.isEmpty() { if isObject { "object" } else { "" } } else { ": {supers}" }, isDeprecated(k.annotations), children)
             }
@@ -5900,7 +5913,10 @@ fn diagnosticTags(message: String, code: String = ""): List<Int> {
 }
 
 fn unusedName(message: String): String? {
-    let rest = if message.startsWith("The loop variable ") { message.substring(18) } else { message }
+    let rest = match message {
+        "The loop variable " + after -> after
+        _ -> message
+    }
     if !rest.startsWith("'") {
         return null
     }

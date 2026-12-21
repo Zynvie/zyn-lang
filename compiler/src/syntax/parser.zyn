@@ -2673,6 +2673,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let token = peek()
         if check(IDENTIFIER) && token.text == "_" {
             advance()
+            if matches(PLUS) {
+                // `_ + ".zyn"`
+                return StringPattern("", WildcardPattern(token.pos), patternText("after '_ +'"), token.pos, nextId())
+            }
             return WildcardPattern(token.pos)
         }
         // `is Int` checks the type; `n: Int` also names the value
@@ -2708,10 +2712,31 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 consume(RPAREN, "Expected ')' to close the pattern")
                 return ConstructorPattern(path, args, token.pos, nextId())
             }
+            if path.size == 1 && check(PLUS) {
+                // `name + ".png"`
+                advance()
+                let rest = if path[0] == "_" { WildcardPattern(token.pos) } else { NamePattern(path[0], token.pos, nextId()) }
+                return StringPattern("", rest, patternText("after '{path[0]} +'"), token.pos, nextId())
+            }
             return if path.size == 1 { NamePattern(path[0], token.pos, nextId()) } else { ConstructorPattern(path, null, token.pos, nextId()) }
         }
 
         let start = literalPattern()
+        let startText = match start {
+            StringVal(text) -> text
+            _ -> null
+        }
+        if startText != null && check(PLUS) {
+            // `"!ban " + user`, and maybe `+ "suffix"` after it
+            advance()
+            let name = consume(IDENTIFIER, "Expected a name (or _) after '+' in the pattern, for the rest of the text")
+            let rest = if name.text == "_" { WildcardPattern(name.pos) } else { NamePattern(name.text, name.pos, nextId()) }
+            var suffix = ""
+            if matches(PLUS) {
+                suffix = patternText("after '+ {name.text} +'")
+            }
+            return StringPattern(startText, rest, suffix, token.pos, nextId())
+        }
         if check(DOT_DOT) || check(DOT_DOT_LT) {
             let op = advance()
             let end = literalPattern()
@@ -2753,6 +2778,19 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         consume(RBRACKET, "Expected ']' to close the list pattern")
         return ListPattern(items, restAt, rest, bracket.pos, nextId())
+    }
+
+    // The text literal in a string pattern like `name + ".png"`
+    fn patternText(place: String): String {
+        let token = peek()
+        if !check(STRING) {
+            return syntaxError("Expected text in quotes {place}, like \".png\"", token.pos)
+        }
+        advance()
+        return match stringLiteral(token) {
+            StringLit(text, _, _) -> text
+            _ -> syntaxError("Patterns can't contain \{interpolation\}", token.pos)
+        }
     }
 
     fn literalPattern(): LitValue {

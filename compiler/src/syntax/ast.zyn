@@ -301,6 +301,9 @@ enum Pattern {
     // `[a, b]`, `["run", file]` or `[first, ..rest]`. [rest] is the `..` part, found at [restAt] among the items: a
     // NamePattern for `..rest`, a WildcardPattern for a bare `..`, or null when the list has no `..`
     ListPattern(items: List<Pattern>, restAt: Int, rest: Pattern?, pos: Pos, id: Int)
+    // `"!ban " + user`, `name + ".png"` or `"<" + tag + ">"`: text that starts with [prefix] and ends with [suffix].
+    // [rest] (a NamePattern, or a WildcardPattern for `_`) is what's between them
+    StringPattern(prefix: String, rest: Pattern, suffix: String, pos: Pos, id: Int)
 }
 
 fn Pattern.pos(): Pos = match this {
@@ -311,6 +314,7 @@ fn Pattern.pos(): Pos = match this {
     ConstructorPattern(_, _, p, _) -> p
     TypePattern(_, _, p, _) -> p
     ListPattern(_, _, _, p, _) -> p
+    StringPattern(_, _, _, p, _) -> p
 }
 
 // ---- Statements ----

@@ -164,6 +164,29 @@ println(start([Point(2, 5)]))
 
 These matches need no `_ ->` branch: `[]`, `[only]` and `[first, .., last]` together cover every size of list. When sizes are left out, the error says which, like `Missing: [_, _, ..]`. A list can have only one `..`.
 
+### Strings
+
+A string pattern matches text by how it starts or ends, and names the rest. `"!ban " + user` matches text that starts with `!ban `, and `user` is what comes after it. `name + ".png"` matches text that ends with `.png`, and `"<" + tag + ">"` checks both ends:
+
+```zyn
+fn reply(msg: String): String = match msg {
+    "!ban " + user -> "banned {user}"
+    "!say " + text -> text
+    "!ping" -> "pong"
+    name + ".png" -> "image {name}"
+    "<" + tag + ">" -> "tag {tag}"
+    "#" + _ -> "a channel"
+    _ -> "?"
+}
+
+println(reply("!ban bob"))
+println(reply("cat.png"))
+println(reply("<div>"))
+println(reply("#general"))
+```
+
+The rest can be empty: `"!ban "` alone matches the first branch, with `user` as `""`. Use a guard when it shouldn't be: `"!ban " + user if user.isNotEmpty() -> ...`. Write `_` in place of the name when you only care how the text starts or ends. The parts in quotes are plain text, so they can't interpolate with `{ }`.
+
 ### Guards
 
 `if` after a pattern adds a condition. A branch with a guard doesn't count toward covering every case:
