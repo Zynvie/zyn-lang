@@ -1,0 +1,46 @@
+// every() runs a job again and again, in a task of its own, until it's cancelled; a run that fails doesn't stop it,
+// and runs never overlap. daily() checks the time it's given
+import std.concurrent.{every, daily, Lock, withLock}
+import std.time.{milliseconds, sleep}
+
+let lock = Lock()
+var runs = 0
+var inside = false
+var overlapped = false
+let job = every(20.milliseconds, startNow = true) {
+    lock.withLock({
+        overlapped = overlapped || inside
+        inside = true
+        runs += 1
+    })
+    let n = lock.withLock({ runs })
+    // Longer than the interval: the turns it misses are skipped
+    sleep(30.milliseconds)
+    lock.withLock({ inside = false })
+    if n == 2 {
+        panic("run 2 failed")
+    }
+}
+while job.runCount() < 4 {
+    sleep(10.milliseconds)
+}
+job.cancel()
+println("cancelled: {job.isCancelled()}")
+sleep(100.milliseconds)
+let after = job.runCount()
+sleep(100.milliseconds)
+println("no runs after cancel: {job.runCount() == after}")
+println("at least 4 runs: {after >= 4}")
+println("overlapped: {overlapped}")
+
+// Not started yet: the first run is an interval away
+let later = every(10_000.milliseconds) { println("not reached") }
+later.cancel()
+println("later ran: {later.runCount()}")
+
+let nightly = daily(at = "03:00") { println("not reached") }
+nightly.cancel()
+for time in ["24:00", "3:00", "03:60", "noon", "03:00:00:00"] {
+    println(runCatching({ daily(time) {} }))
+}
+println(runCatching({ every(0.milliseconds) {} }))

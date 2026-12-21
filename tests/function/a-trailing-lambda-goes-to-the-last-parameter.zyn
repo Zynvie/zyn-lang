@@ -1,0 +1,35 @@
+// A lambda after the parentheses goes to the last parameter when that takes a function, also when ones before it
+// are left out (they have defaults) or given by name
+fn run(name: String, times: Int = 1, loud: Bool = false, block: (String) -> String) {
+    for _ in 1..times {
+        let s = block(name)
+        println(if loud { s.uppercase() } else { s })
+    }
+}
+
+class Box(let label: String = "box", let make: () -> Int) {
+    fn show(): String = "{label}: {make()}"
+}
+
+fn Int.repeatWith(sep: String = ",", block: (Int) -> String): String = (1..this).map(block).joinToString(sep)
+
+run("a") { n -> "hi {n}" }
+run("b", loud = true) { n -> "hey {n}" }
+run("c", times = 2) { n -> "yo {n}" }
+run(name = "d") { n -> "named {n}" }
+run("e", 1, true) { n -> "all {n}" }
+println(Box { 42 }.show())
+println(Box(label = "crate") { 7 }.show())
+println(3.repeatWith { i -> "#{i}" })
+println(3.repeatWith(sep = "-") { i -> "#{i}" })
+println(listOf(1, 2, 3).fold(0) { a, b -> a + b })
+
+// A parameter that takes a function, with defaults after it, still gets the lambda
+fn transformAll(items: List<Int>, transform: (Int) -> Int, times: Int = 1): List<Int> {
+    var result = items
+    for _ in 1..times {
+        result = result.map(transform)
+    }
+    return result
+}
+println(transformAll([1, 2]) { it * 10 })

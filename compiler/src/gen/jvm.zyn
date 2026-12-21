@@ -2072,7 +2072,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
             Binary(left, op, right, at, _) -> return binary(e, left, op.type, right, at)
             IfExpr(condition, thenBlock, elseBlock, at, _) -> return ifExpr(e, condition, thenBlock, elseBlock, at)
-            Call(c) -> return call(c)
+            Call(c) -> return call(jc.checker.loader.rearranged[c.id] ?? c)
             ListLit(items, _, _) -> {
                 let codes = inOrder(items.size, { i -> coerce(expr(items[i]), TObj) })
                 return callCode("zyn.runtime.Zyn.list(new java.lang.Object[]\{{codes.map({ c -> c.text }).joinToString(", ")}\})", TObj)

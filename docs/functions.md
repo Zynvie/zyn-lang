@@ -184,6 +184,17 @@ println([1, 2, 3].map { n -> n * 2 })
 println([4, 1, 3].sortedBy { -it })
 ```
 
+A lambda after the parentheses goes to the last parameter when that takes a function, so the ones before it can be left out (when they have defaults) or given by name:
+
+```zyn
+fn shout(text: String, times: Int = 1, end: String = "!", make: (String) -> String) {
+    println(make(text).repeat(times) + end)
+}
+
+shout("hi") { it.uppercase() }
+shout("hey", end = "?") { it + " " }
+```
+
 ### Closures
 
 A lambda can use, and change, the variables around it:

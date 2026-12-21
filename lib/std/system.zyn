@@ -5,11 +5,10 @@
 // Built in: args(), exit(code), env(name) and executablePath(). And onShutdown { ... }, which runs code when the
 // program is asked to stop.
 
-import std.concurrent.{Lock}
-
 // ---- Shutting down ----
 
-private let shutdownLock = Lock()
+// (The built-in lock, not std.concurrent's Lock, since std.concurrent uses onShutdown)
+private let shutdownLock = __lockNew()
 private let shutdownBlocks = mutableListOf<() -> Unit>()
 private var watching = false
 
@@ -18,13 +17,13 @@ private var watching = false
 // and 143 after SIGTERM. A second Ctrl+C while they run stops the program at once. They don't run when the program
 // ends by itself or calls exit()
 fn onShutdown(block: () -> Unit) {
-    shutdownLock.withLock({
-        shutdownBlocks.add(block)
-        if !watching {
-            watching = true
-            __spawnBackground({ watchForShutdown() })
-        }
-    })
+    __lock(shutdownLock)
+    shutdownBlocks.add(block)
+    if !watching {
+        watching = true
+        __spawnBackground({ watchForShutdown() })
+    }
+    __unlock(shutdownLock)
 }
 
 private fn watchForShutdown() {
@@ -36,7 +35,15 @@ private fn watchForShutdown() {
     if signal < 0 {
         return
     }
-    let blocks = shutdownLock.withLock({ shutdownBlocks.reversed() })
+    // In a task the program waits for, so it doesn't end by itself before the blocks have run (when the blocks let
+    // the tasks it waits for end, like the jobs that every() runs)
+    __spawn({ shutDown(signal) })
+}
+
+private fn shutDown(signal: Int) {
+    __lock(shutdownLock)
+    let blocks = shutdownBlocks.reversed()
+    __unlock(shutdownLock)
     for block in blocks {
         match runCatching(block) {
             Ok(_) -> {}

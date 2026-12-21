@@ -2359,7 +2359,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 if check(LBRACE) {
                     // `catching<IOException> \{ ... \}`: type arguments, then only a lambda
                     let pos = peek().pos
-                    expr = Call(CallNode(expr, listOf(lambda()), pos, listOf(), typeArgs, listOf(), nextId()))
+                    expr = Call(CallNode(expr, listOf(lambda()), pos, listOf(), typeArgs, listOf(), nextId(), trailing = true))
                 } else {
                     expr = Call(finishCall(expr, typeArgs))
                 }
@@ -2387,7 +2387,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             } else if check(LBRACE) && allowTrailingLambda {
                 // `f { ... }` calls f with a lambda
                 let pos = peek().pos
-                expr = Call(CallNode(expr, listOf(lambda()), pos, listOf(), listOf(), listOf(), nextId()))
+                expr = Call(CallNode(expr, listOf(lambda()), pos, listOf(), listOf(), listOf(), nextId(), trailing = true))
             } else {
                 return expr
             }
@@ -2460,8 +2460,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         allowTrailingLambda = outerTrailing
 
         // `f(x) { ... }` passes the lambda as the last argument
+        var trailing = false
         if check(LBRACE) && allowTrailingLambda {
             args.add(lambda())
+            trailing = true
         }
         // assertSnapshot(value) in a test: its snapshot's name goes in as a second argument
         let isSnapshot = match callee {
@@ -2471,6 +2473,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if args.size == 1 && named.isEmpty() && isSnapshot {
             let testName = snapshotTest
             if testName != null {
+                trailing = false
                 snapshotCount += 1
                 let suffix = if snapshotCount == 1 { "" } else { " #{snapshotCount}" }
                 let cases = snapshotCases
@@ -2481,7 +2484,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 })
             }
         }
-        return CallNode(callee, args, paren.pos, named, typeArgs, namedPos, nextId())
+        return CallNode(callee, args, paren.pos, named, typeArgs, namedPos, nextId(), trailing = trailing)
     }
 
     fn lambda(): Expr {

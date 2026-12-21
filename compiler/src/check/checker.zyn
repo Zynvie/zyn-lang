@@ -7808,7 +7808,32 @@ class Checker(let loader: ModuleLoader) {
         return args.take(n - 1) + [list]
     }
 
+    // `every(1.hours, startNow = true) \{ ... \}`: a trailing lambda goes to the last parameter when that takes a
+    // function, also when ones before it are left out or named. The call with the lambda as a named argument (and the
+    // same id), or null when it lands on a parameter that takes a function anyway
+    fn moveTrailing(sig: Sig, call: CallNode, positionalCount: Int): CallNode? {
+        let params = sig.params
+        if !call.trailing || params.isEmpty() || positionalCount < 1 || positionalCount >= params.size {
+            return null
+        }
+        let last = params[params.size - 1]
+        if last.vararg || !(norm(nonNull(last.type)) is FnType) || call.named.any({ n -> n.name == last.name }) {
+            return null
+        }
+        // Where it lands anyway, a parameter that takes a function, is fine: map(list) \{ ... \} with a default after
+        let slot = params[positionalCount - 1]
+        if !slot.vararg && norm(nonNull(slot.type)) is FnType && call.named.none({ n -> n.name == slot.name }) {
+            return null
+        }
+        let lambda = call.args[call.args.size - 1]
+        return CallNode(call.callee, call.args.take(call.args.size - 1), call.pos, call.named + [NamedArg(last.name, lambda)], call.typeArgs, call.namedPos + [lambda.pos()], call.id, call.tagged, call.infix)
+    }
+
     fn bindArgs(sig: Sig, call: CallNode, positional: List<Expr>): Binding {
+        let moved = moveTrailing(sig, call, positional.size)
+        if moved != null {
+            return bindArgs(sig, moved, positional.take(positional.size - 1))
+        }
         let result = mutableMapOf<Int, MutableList<Expr>>()
         let params = sig.params
         var p = 0
@@ -8038,7 +8063,13 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
-    fn callSig(sig: Sig, receiver: Type?, call: CallNode, receiverChecked: Bool): Type {
+    fn callSig(sig: Sig, receiver: Type?, given: CallNode, receiverChecked: Bool): Type {
+        let dropped = if sig.receiver != null && receiverChecked { 1 } else { 0 }
+        let moved = moveTrailing(sig, given, given.args.size - dropped)
+        if moved != null {
+            loader.rearranged[given.id] = moved
+        }
+        let call = moved ?? given
         callSigs[call.id] = sig
         // `a pow b`: a call of an infix fn
         if call.infix && sig.decl?.isInfix != true && !sig.isInfix {
