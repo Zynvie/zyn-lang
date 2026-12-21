@@ -174,6 +174,10 @@ class NodeVisitor(let onExpr: (Expr) -> Unit, let onType: (TypeRef) -> Unit, let
                 typeParams(d.typeParams)
                 params(d.fields)
             }
+            TypeAliasDecl(t) -> {
+                typeParams(t.typeParams)
+                typeRef(t.type)
+            }
             EnumDecl(e) -> {
                 typeParams(e.typeParams)
                 for v in e.variants {
@@ -832,6 +836,12 @@ class Inspector(
         match s {
             FnDecl(f) -> fnDecl(f, null)
             ClassDecl(c) -> classDecl(c)
+            TypeAliasDecl(t) -> {
+                typeNameCheck(t.name, t.pos)
+                for tp in t.typeParams {
+                    typeNameCheck(tp.name, tp.pos)
+                }
+            }
             DataDecl(d) -> {
                 typeNameCheck(d.name, d.pos)
                 for tp in d.typeParams {
@@ -1111,6 +1121,7 @@ class Inspector(
             ClassDecl(c) -> classDecl(c)
             DataDecl(_) -> topStmt(s)
             EnumDecl(_) -> topStmt(s)
+            TypeAliasDecl(_) -> topStmt(s)
             _ -> {}
         }
     }

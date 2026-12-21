@@ -68,6 +68,7 @@ fn declarations(program: List<Stmt>, text: String): List<DocItem> {
                 items.add(DocItem("enum-{e.name}", e.name, "enum", header(lines, e.pos.line, e.pos.col, "class"), commentAbove(lines, e.pos.line), variants))
             }
             ClassDecl(c) -> items.add(classItem(c, lines))
+            TypeAliasDecl(t) -> items.add(DocItem("typealias-{t.name}", t.name, "typealias", header(lines, t.pos.line, t.pos.col, "typealias"), commentAbove(lines, t.pos.line), []))
             LetStmt(d) -> items.add(DocItem("let-{d.name}", d.name, "let", header(lines, d.pos.line, d.pos.col, "let"), commentAbove(lines, d.pos.line), []))
             _ -> {}
         }
@@ -78,6 +79,7 @@ fn declarations(program: List<Stmt>, text: String): List<DocItem> {
 fn isPrivate(s: Stmt): Bool = match s {
     FnDecl(f) -> f.visibility == Private
     DataDecl(d) -> d.visibility == Private
+    TypeAliasDecl(t) -> t.visibility == Private
     EnumDecl(e) -> e.visibility == Private
     ClassDecl(c) -> c.visibility == Private
     LetStmt(d) -> d.visibility == Private

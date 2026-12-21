@@ -1,8 +1,8 @@
 // What the type checker knows about names and declarations
 
 import syntax.token.{Pos}
-import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, Expr, Block, LetDecl, Visibility}
-import check.types.{Type, SimpleType}
+import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, TypeAliasNode, Expr, Block, LetDecl, Visibility}
+import check.types.{Type, SimpleType, ErrorType}
 import check.java.{JavaClass}
 import check.cheaders.{CHeader}
 
@@ -106,6 +106,16 @@ enum TypeInfo {
     IsClass(info: ClassInfo)
     // A Java class brought in with jimport
     IsJavaClass(c: JavaClass)
+    // A typealias: another name for a type
+    IsAlias(info: AliasInfo)
+}
+
+// `typealias Name<T> = ...`. [target] is worked out when it's first needed (its type parameters are ParamTypes there),
+// in [scope], where it's declared
+class AliasInfo(let name: String, let typeParams: List<String>, let decl: TypeAliasNode, let scope: Scope) {
+    var target: Type = ErrorType
+    // 0: not worked out yet, 1: being worked out (meeting it again is a cycle), 2: done
+    var state = 0
 }
 
 // The name a type's SimpleType has: a Zyn type's key, a Java class's name
@@ -114,6 +124,7 @@ fn typeInfoKey(info: TypeInfo): String = match info {
     IsEnum(e) -> e.key
     IsClass(c) -> c.key
     IsJavaClass(c) -> c.name
+    IsAlias(a) -> a.name
 }
 
 // What a constructor call makes, or what a pattern or `is` names

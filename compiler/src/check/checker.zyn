@@ -11,11 +11,11 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{TypeRef, Param, TypeParam, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
+import syntax.ast.{TypeRef, Param, TypeParam, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, markTrail, undoTo, assignable, sameType}
-import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
+import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader, stdHint, isStdFile}
 import check.suggest.{didYouMean}
 import check.cheaders.{CHeader, CFunction, CConstant, CKind, readHeader, cIncludeDirs}
@@ -374,6 +374,7 @@ class Checker(let loader: ModuleLoader) {
         IsEnum(e) -> e.pos
         IsClass(c) -> c.decl.pos
         IsJavaClass(_) -> null
+        IsAlias(a) -> a.decl.pos
         null -> null
     }
 
@@ -1055,6 +1056,7 @@ class Checker(let loader: ModuleLoader) {
             IsEnum(info) -> info.typeParams
             IsClass(info) -> info.typeParams
             IsJavaClass(c) -> return javaTypeNamed(c, args, name, at)
+            IsAlias(a) -> return aliasNamed(a, args, at)
         }
         let key = typeInfoKey(found)
         if typeParams.isEmpty() {
@@ -1065,6 +1067,46 @@ class Checker(let loader: ModuleLoader) {
         }
         let checked = expectArgs(name, args, typeParams.size, "{name}<{typeParams.joinToString(", ", { p -> "Int" })}>", at)
         return if checked is ErrorType { checked } else { SimpleType(key, args) }
+    }
+
+    // The type a typealias [a] stands for, with [args] for its type parameters
+    fn aliasNamed(a: AliasInfo, args: List<Type>, at: Pos): Type {
+        resolveAlias(a)
+        if args.size != a.typeParams.size {
+            if a.typeParams.isEmpty() {
+                error("'{a.name}' doesn't take type arguments", at)
+            } else {
+                error("'{a.name}' takes {a.typeParams.size} type argument{if a.typeParams.size == 1 { "" } else { "s" }}, like {a.name}<{a.typeParams.joinToString(", ", { p -> "Int" })}>", at)
+            }
+            return ErrorType
+        }
+        let map = mutableMapOf<String, Type>()
+        for i in 0..<args.size {
+            map[a.typeParams[i]] = args[i]
+        }
+        return substitute(a.target, map)
+    }
+
+    fn resolveAlias(a: AliasInfo) {
+        if a.state == 2 {
+            return
+        }
+        if a.state == 1 {
+            error("The typealias '{a.name}' stands for itself: an alias can't name itself, directly or through other aliases", a.decl.pos)
+            a.target = ErrorType
+            a.state = 2
+            return
+        }
+        a.state = 1
+        let outer = scope
+        scope = a.scope
+        scope = withTypeParams(a.typeParams)
+        let target = resolveType(a.decl.type)
+        scope = outer
+        if a.state == 1 {
+            a.target = target
+            a.state = 2
+        }
     }
 
     // ---- Statements ----
@@ -1264,6 +1306,20 @@ class Checker(let loader: ModuleLoader) {
         for stmt in statements {
             match stmt {
                 TestDecl(_, body, _, _) -> scope.pendingTests.add(body)
+                _ -> {}
+            }
+        }
+        let aliases = mutableListOf<AliasInfo>()
+        for stmt in statements {
+            match stmt {
+                TypeAliasDecl(t) -> {
+                    let info = AliasInfo(t.name, t.typeParams.map({ tp -> tp.name }), t, scope)
+                    if registerAlias(t, info) {
+                        hide(t.name, t.visibility)
+                        aliases.add(info)
+                        declInfos[t.id] = IsAlias(info)
+                    }
+                }
                 _ -> {}
             }
         }
@@ -2603,6 +2659,19 @@ class Checker(let loader: ModuleLoader) {
         return key
     }
 
+    fn registerAlias(t: TypeAliasNode, info: AliasInfo): Bool {
+        if builtinTypes.contains(t.name) || genericBuiltins.containsKey(t.name) {
+            error("'{t.name}' is a built-in type name", t.pos)
+            return false
+        }
+        if scope.types.containsKey(t.name) {
+            error("The type '{t.name}' is already defined", t.pos)
+            return false
+        }
+        scope.types[t.name] = IsAlias(info)
+        return true
+    }
+
     fn registerType(name: String, at: Pos, info: TypeInfo): Bool {
         if builtinTypes.contains(name) || genericBuiltins.containsKey(name) {
             error("'{name}' is a built-in type name", at)
@@ -2723,6 +2792,7 @@ class Checker(let loader: ModuleLoader) {
                 DataDecl(d) -> d.name
                 EnumDecl(e) -> e.name
                 ClassDecl(c) -> c.name
+                TypeAliasDecl(t) -> t.name
                 _ -> ""
             }
             if name.isNotEmpty() && !names.contains(name) {
@@ -2802,6 +2872,10 @@ class Checker(let loader: ModuleLoader) {
     fn checkStatement(stmt: Stmt): Bool {
         match stmt {
             ExprStmt(e, _, _) -> return norm(checkExpr(e, null, false)) == tNothing
+            TypeAliasDecl(t) -> match declInfos[t.id] {
+                IsAlias(a) -> resolveAlias(a)
+                _ -> {}
+            }
             LetStmt(decl) -> checkLet(decl)
             AssignStmt(target, op, value, at, assignId) -> checkAssign(target, op, value, at, assignId)
             ReturnStmt(value, at, _) -> {

@@ -158,6 +158,7 @@ class ZynLexer : LexerBase() {
                     val type = when {
                         word in ZynTokens.KEYWORDS -> ZynTokens.KEYWORD
                         word == "init" && nextNonSpace(i, to) == '{' -> ZynTokens.KEYWORD
+                        word == "typealias" && nextNonSpace(i, to).let { it.isLetter() || it == '_' } -> ZynTokens.KEYWORD
                         word in ZynTokens.BIT_WORDS && afterOperand(start) -> ZynTokens.KEYWORD
                         word[0].isUpperCase() -> ZynTokens.TYPE_NAME
                         else -> ZynTokens.IDENTIFIER

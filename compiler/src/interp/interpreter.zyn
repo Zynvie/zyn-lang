@@ -14,7 +14,7 @@ import std.system.{env, executablePath, exit}
 import std.concurrent.{Condition, Lock, cpuCount, spawn}
 import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
-import interp.values.{ZRange, ZBytes, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, typeName, showRef}
+import interp.values.{ZRange, ZBytes, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, ZAlias, typeName, showRef}
 
 let FLOW_BREAK = 1
 let FLOW_CONTINUE = 2
@@ -242,6 +242,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     DataDecl(_) -> false
                     EnumDecl(_) -> false
                     ClassDecl(_) -> false
+                    TypeAliasDecl(_) -> false
                     ImportStmt(_, _, _, _, _, _) -> false
                     CImportStmt(_, _, _, _, _) -> false
                     FileAnnotation(_, _) -> false
@@ -377,6 +378,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         for s in statements {
             match s {
                 ClassDecl(c) -> classes.add(c)
+                TypeAliasDecl(t) -> define(here, t.name, ZAlias(t, here), false, t.pos, null)
                 _ -> {}
             }
         }
@@ -397,6 +399,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     DataDecl(_) -> {}
                     EnumDecl(_) -> {}
                     ClassDecl(_) -> {}
+                    TypeAliasDecl(_) -> {}
                     ImportStmt(_, _, _, _, _, _) -> {}
                     CImportStmt(_, _, _, _, _) -> {}
                     FileAnnotation(_, _) -> {}
@@ -409,6 +412,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 DataDecl(_) -> UNIT
                 EnumDecl(_) -> UNIT
                 ClassDecl(_) -> UNIT
+                TypeAliasDecl(_) -> UNIT
                 ImportStmt(_, _, _, _, _, _) -> UNIT
                 CImportStmt(_, _, _, _, _) -> UNIT
                 FileAnnotation(_, _) -> UNIT
@@ -587,6 +591,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     }
                 }
                 ClassDecl(c) -> names.add(c.name)
+                TypeAliasDecl(t) -> names.add(t.name)
                 _ -> {}
             }
         }
@@ -1491,8 +1496,15 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         NamedType(name, _, nullable, _) -> {
             if value == null {
                 // A type parameter can stand for a nullable type: Ok(null) is fine for a Result<String?, E>
-                nullable || !(name == "Any" || name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" || name == "Map" || name == "MutableMap" ||
+                let alias = aliasOf(name, scope ?? here)
+                if nullable {
+                    true
+                } else if alias != null {
+                    matchesType(alias.decl.type, value, alias.env)
+                } else {
+                    !(name == "Any" || name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" || name == "Map" || name == "MutableMap" ||
                     userTypes.containsKey(name) || KNOWN_TYPES.contains(name))
+                }
             } else if name == "Any" {
                 true
             } else if name == "List" || name == "MutableList" {
@@ -1506,10 +1518,18 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             } else if KNOWN_TYPES.contains(name) {
                 typeName(value) == name
             } else {
-                // A generic type parameter: the type checker made sure it fits
-                true
+                // A typealias stands for its type; a generic type parameter was checked by the type checker
+                let alias = aliasOf(name, scope ?? here)
+                alias == null || matchesType(alias.decl.type, value, alias.env)
             }
         }
+    }
+
+    // The typealias [name] means in [scope], if it's one
+    fn aliasOf(name: String, scope: Env): ZAlias? {
+        let found = lookup(scope, name)
+        let thing: Any? = if found != null { found.value } else { null }
+        return if thing is ZAlias { thing } else { null }
     }
 
     // True if [value] is of the data type, enum or class that [name] means in [scope]

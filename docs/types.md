@@ -273,3 +273,22 @@ let sizes = [1.5, 2.0]                   // List<Float>
 let areas = sizes.map { area(it, it) }   // List<Float>: `it` is a Float
 println(areas)
 ```
+
+## Type aliases
+
+`typealias` gives a type another name. It's the same type under that name, not a new one: a `Score` is an `Int`, and an `Int` is a `Score`. Aliases shorten long types, and name what a type is for:
+
+```zyn
+typealias Score = Int
+typealias Scores = Map<String, List<Score>>
+typealias Check<T> = (T) -> Bool
+
+fn best(scores: Scores): Score = scores.values.flatten().max()
+
+fn keep(names: List<String>, check: Check<String>): List<String> = names.filter(check)
+
+println(best(["ann": [3, 9], "bob": [7]]))
+println(keep(["ann", "bob", "al"], { it.startsWith("a") }))
+```
+
+An alias can take type parameters (`Check<T>` above), and can be `private`. Other files import it like a type: `import scores.{Scores}`. It works in `is` and `as` too. Values are still made with the type's own name: `Point(1, 2)` for a `typealias Spot = Point`. An alias can't stand for itself, directly or through other aliases.

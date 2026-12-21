@@ -248,6 +248,8 @@ enum Stmt {
     EnumDecl(decl: EnumNode)
     // `open class Animal(let name: String) : Speaker { ... }` or `interface Speaker { ... }`
     ClassDecl(decl: ClassNode)
+    // `typealias Score = Int` or `typealias Pairs<T> = List<Pair<T, T>>`: another name for a type
+    TypeAliasDecl(decl: TypeAliasNode)
     // `init { ... }` in a class body
     InitBlock(body: Block, pos: Pos, id: Int)
     // `@file:Suppress("unused-variable")`: an annotation for the whole file
@@ -327,6 +329,8 @@ fn operatorArity(name: String): Int? = match name {
     _ -> if name.startsWith("component") && name.length > 9 && name.substring(9).toIntOrNull() != null { 0 } else { null }
 }
 
+data TypeAliasNode(name: String, typeParams: List<TypeParam>, type: TypeRef, pos: Pos, id: Int, visibility: Visibility = Public)
+
 data DataNode(name: String, fields: List<Param>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public)
 
 data EnumNode(name: String, variants: List<EnumVariantDecl>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public)
@@ -370,6 +374,7 @@ fn Stmt.pos(): Pos = match this {
     DataDecl(d) -> d.pos
     EnumDecl(d) -> d.pos
     ClassDecl(d) -> d.pos
+    TypeAliasDecl(d) -> d.pos
     InitBlock(_, p, _) -> p
     ImportStmt(_, _, p, _, _, _) -> p
     CImportStmt(_, _, p, _, _) -> p
@@ -391,6 +396,7 @@ fn stmtId(s: Stmt): Int = match s {
     DataDecl(d) -> d.id
     EnumDecl(d) -> d.id
     ClassDecl(d) -> d.id
+    TypeAliasDecl(d) -> d.id
     InitBlock(_, _, i) -> i
     ImportStmt(_, _, _, i, _, _) -> i
     CImportStmt(_, _, _, _, i) -> i
@@ -404,6 +410,7 @@ fn isDeclaration(s: Stmt): Bool = match s {
     DataDecl(_) -> true
     EnumDecl(_) -> true
     ClassDecl(_) -> true
+    TypeAliasDecl(_) -> true
     ImportStmt(_, _, _, _, _, _) -> true
     CImportStmt(_, _, _, _, _) -> true
     FileAnnotation(_, _) -> true

@@ -226,7 +226,10 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
         let starImport = last == STAR && tokens.size > 1 && tokens[tokens.size - 2].type == DOT
         // The indent of the line the expression started on, for one going on over several lines
         let startIndent = if continuedIndent >= 0 { continuedIndent } else { endedLineIndent }
-        if continuesOnNextLine(last) && !starImport {
+        // `typealias Names = List<String>` ends with a '>' that closes type arguments: a '>' only goes on to a next
+        // line that's indented deeper, as a comparison over two lines would be
+        let closesTypes = last == GT && indentAt(nextLineStart()) <= startIndent
+        if continuesOnNextLine(last) && !starImport && !closesTypes {
             // In tolerant mode, `let a = user.` followed by the next statement is unfinished code, not one
             // expression over two lines: a line only continues on a next line that's indented deeper (than the
             // expression's first line)

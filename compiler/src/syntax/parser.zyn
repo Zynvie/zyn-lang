@@ -7,7 +7,7 @@
 import std.math.{maxOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
 import syntax.lexer.{Lexer}
-import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id}
+import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id}
 import report.{syntaxError, catchingErrors, StopError}
 
 // [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
@@ -213,6 +213,13 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 _ -> classDeclaration(keyword, false, true)
             }
         }
+        if isTypeAliasKeyword() {
+            let keyword = advance()
+            if blockDepth > 0 {
+                problem("A typealias must be declared at the top level of a file", keyword.pos)
+            }
+            return typeAliasDeclaration(keyword)
+        }
         if check(OPEN) || check(OVERRIDE) {
             syntaxError("'{peek().text}' can only be used inside a class", peek().pos)
         }
@@ -248,6 +255,17 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return f.copy(isOperator = true)
     }
 
+    // `typealias Name = ...`: typealias is a word only there, so it can still be a name elsewhere
+    fn isTypeAliasKeyword(): Bool = check(IDENTIFIER) && peek().text == "typealias" && tokens[current + 1].type == IDENTIFIER
+
+    fn typeAliasDeclaration(keyword: Token): Stmt {
+        let name = consume(IDENTIFIER, "Expected a name after 'typealias'")
+        let typeParams = typeParameters()
+        consume(EQ, "Expected '=' and the type it stands for, like: typealias {name.text} = Int")
+        let type = typeRef()
+        return TypeAliasDecl(TypeAliasNode(name.text, typeParams, type, keyword.pos, nextId()))
+    }
+
     // `operator fn`: operator is a word only there, so it can still be a name elsewhere
     fn isOperatorKeyword(): Bool = check(IDENTIFIER) && peek().text == "operator" && tokens[current + 1].type == FN
 
@@ -260,7 +278,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             DataDecl(d) -> DataDecl(d.copy(visibility = v))
             EnumDecl(e) -> EnumDecl(e.copy(visibility = v))
             ClassDecl(c) -> ClassDecl(c.copy(visibility = v))
-            _ -> syntaxError("'{modifier.text}' goes before fn, let, var, data, enum, class or interface", modifier.pos)
+            TypeAliasDecl(t) -> TypeAliasDecl(t.copy(visibility = v))
+            _ -> syntaxError("'{modifier.text}' goes before fn, let, var, data, enum, class, interface or typealias", modifier.pos)
         }
     }
 

@@ -1427,6 +1427,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                 DataDecl(d) -> if d.visibility == Public {
                     check(d.name, d.pos, "Data type")
                 }
+                TypeAliasDecl(t) -> if t.visibility == Public {
+                    check(t.name, t.pos, "Typealias")
+                }
                 EnumDecl(e) -> if e.visibility == Public {
                     check(e.name, e.pos, "Enum")
                 }
@@ -1685,6 +1688,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                     "{f.name}: {if t != null { showRef(t) } else { "?" }}"
                 }).joinToString(", ") + ")"
                 EnumDecl(e) -> modifier(e.visibility) + "enum {e.name} \{ {e.variants.map({ v -> v.name }).joinToString(", ")} \}"
+                TypeAliasDecl(t) -> modifier(t.visibility) + "typealias {t.name}" + (if t.typeParams.isEmpty() { "" } else { "<" + t.typeParams.map({ tp -> tp.name }).joinToString(", ") + ">" }) + " = " + showRef(t.type)
                 _ -> null
             }
             VariantNode(v) -> v.name
@@ -1706,6 +1710,50 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     fn typed(name: String, t: Type?): String? = if t == null || isError(t) || name.isEmpty() { null } else { "{name}: {show(t)}" }
 
+    // Where the Zyn type named at [p] is declared, for a name written in a type (`s: Point`), which isn't a node
+    fn typeDeclAt(a: Analysis, p: Pos): Pos? {
+        let c = a.checker
+        let i = tokenAt(a, p)
+        if c == null || i == null {
+            return null
+        }
+        let t = (a.tokens ?? [])[i]
+        for at, decl in c.definitions {
+            if at.line == t.pos.line && at.col == t.pos.col && (at.file.isEmpty() || at.file == a.file) {
+                return decl
+            }
+        }
+        return null
+    }
+
+    // The hover of a type's name written in a type: its declaration, and where it's from
+    fn typeNameHover(a: Analysis, p: Pos): String? {
+        let decl = typeDeclAt(a, p)
+        if decl == null {
+            return null
+        }
+        let here = decl.file.isEmpty() || decl.file == a.file
+        let program = if here { a.program } else { a.loader.cache[decl.file]?.program }
+        let s = (program ?? []).find({ st -> st.pos().line == decl.line && st.pos().col == decl.col })
+        if s == null {
+            return null
+        }
+        let text = hoverText(a, StmtNode(s), null)
+        if text == null {
+            return null
+        }
+        var value = "```zyn\n{text}\n```"
+        if !here {
+            value += "\n\n*In* `{moduleOfFile(decl.file)}`"
+        } else {
+            let docs = hoverDocs(a, StmtNode(s))
+            if docs != null {
+                value += "\n\n---\n\n{docs}"
+            }
+        }
+        return value
+    }
+
     fn hover(params: Json): Json {
         let a = current(uriOfParams(params))
         if a == null || a.checker == null {
@@ -1717,6 +1765,12 @@ class LanguageServer(let output: (Json) -> Unit) {
             return jobj(["contents": jobj(["kind": jstr("markdown"), "value": jstr("```zyn\n{signature(sig.name, sig)}\n```")])])
         }
         let node = nodeAt(a, where(params))
+        if node == null {
+            let typeHover = typeNameHover(a, where(params))
+            if typeHover != null {
+                return jobj(["contents": jobj(["kind": jstr("markdown"), "value": jstr(typeHover)])])
+            }
+        }
         // A Java class's name in a jimport isn't a node
         let java = javaHover(a, node, where(params))
         let text = java?.code ?? if node != null { hoverText(a, node, java?.names) } else { null }
@@ -1860,6 +1914,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 ClassDecl(_) -> s.pos()
                 DataDecl(_) -> s.pos()
                 EnumDecl(_) -> s.pos()
+                TypeAliasDecl(_) -> s.pos()
                 _ -> c.definitions[node.pos()]
             }
             VariantNode(v) -> v.pos
@@ -1931,7 +1986,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         let c = a.checker
         let operator = operatorAt(a, where(params))
         let node = nodeAt(a, where(params))
-        let target = if operator != null { operator.decl } else if node != null { c.definitions[node.pos()] } else { null }
+        let target = if operator != null { operator.decl } else if node != null { c.definitions[node.pos()] } else { typeDeclAt(a, where(params)) }
         if target == null {
             return javaDefinition(a, node, where(params)) ?? JsonNull
         }
@@ -2586,6 +2641,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 declSymbol(a, d.name, d.name, 23, d.pos, d.id, "data", false, fields)
             }
             EnumDecl(e) -> declSymbol(a, e.name, e.name, 10, e.pos, e.id, "enum", false, e.variants.map({ v -> nameSymbol(v.name, 22, v.pos, "") }))
+            TypeAliasDecl(t) -> declSymbol(a, t.name, t.name, 26, t.pos, t.id, "= " + showRef(t.type), false, [])
             ClassDecl(k) -> {
                 let children = mutableListOf<Json>()
                 for cp in k.params {
@@ -2617,6 +2673,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 ClassDecl(_) -> documentSymbol(a, s, false)
                 DataDecl(_) -> documentSymbol(a, s, false)
                 EnumDecl(_) -> documentSymbol(a, s, false)
+                TypeAliasDecl(_) -> documentSymbol(a, s, false)
                 _ -> null
             }
             if local != null {
@@ -2695,6 +2752,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 FnDecl(f) -> symbol(f.name, 12, f.pos, null)
                 LetStmt(d) -> symbol(d.name, if d.mutable { 13 } else { 14 }, d.pos, null)
                 DataDecl(d) -> symbol(d.name, 23, d.pos, null)
+                TypeAliasDecl(t) -> symbol(t.name, 26, t.pos, null)
                 EnumDecl(e) -> {
                     symbol(e.name, 10, e.pos, null)
                     for v in e.variants {
@@ -3016,6 +3074,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             DataDecl(_) -> false
             EnumDecl(_) -> false
             ClassDecl(_) -> false
+            TypeAliasDecl(_) -> false
             ImportStmt(_, _, _, _, _, _) -> false
             CImportStmt(_, _, _, _, _) -> false
             FileAnnotation(_, _) -> false
@@ -3263,6 +3322,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 ClassDecl(d) -> d.name == name
                 DataDecl(d) -> d.name == name
                 EnumDecl(d) -> d.name == name
+                TypeAliasDecl(d) -> d.name == name
                 _ -> false
             } })
             if clash != null {
@@ -4673,6 +4733,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                             ClassDecl(d) -> item(d.name, if d.isInterface { 8 } else { 7 }, null)
                             DataDecl(d) -> item(d.name, 22, null)
                             EnumDecl(d) -> item(d.name, 13, null)
+                            TypeAliasDecl(d) -> item(d.name, 25, null)
                             _ -> {}
                         }
                         _ -> {}
