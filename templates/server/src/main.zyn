@@ -1,0 +1,31 @@
+import std.config.{loadConfig}
+import std.fs.{fileExists}
+import std.http.{serve}
+import std.system.{args, exit, onShutdown}
+import routes.{routes}
+
+// The server's settings: from config.toml, then APP_... environment variables, then flags like --port 9000
+data Settings(port: Int = 8080, host: String = "127.0.0.1", greeting: String = "Hello")
+
+fn main() {
+    let file = if fileExists("config.toml") { "config.toml" } else { null }
+    let settings = match loadConfig<Settings>(file, envPrefix = "APP", flags = args()) {
+        Ok(s) -> s
+        Err(problem) -> {
+            eprintln("Error in the settings: {problem}")
+            exit(2)
+        }
+    }
+    onShutdown {
+        println("Stopped")
+    }
+    println("Listening on http://{settings.host}:{settings.port} (Ctrl+C stops)")
+    // serve runs until the program is stopped, and then answers the requests it has already taken
+    match serve(settings.port, routes(settings.greeting).handler(), host = settings.host) {
+        Ok(_) -> {}
+        Err(problem) -> {
+            eprintln("Error: couldn't start the server: {problem}")
+            exit(1)
+        }
+    }
+}

@@ -290,6 +290,9 @@ let DEPENDENCY_KINDS = ["implementation", "compileOnly", "runtimeOnly", "testImp
 let MAVEN_CENTRAL = Repository("mavenCentral", "https://repo1.maven.org/maven2/")
 let DEFAULT_GROUP = "zynproject"
 
+// The $\{key\}s of resources/ that every project has: package is its classes' Java package (jvmPackage)
+let PROJECT_PLACEHOLDERS = ["name", "version", "group", "package"]
+
 // Words Java doesn't allow as parts of a package name
 let JAVA_KEYWORDS = [
     "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "default",
@@ -793,8 +796,8 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
         if !isPropertyKey(pair.key) {
             buildError("A placeholder's key can only have letters, digits, '_', '-' and '.'", c.args[0].pos)
         }
-        if placeholders.any({ p -> p.key == pair.key }) || ["name", "version", "group"].contains(pair.key) {
-            buildError("There's already a placeholder '{pair.key}'" + if ["name", "version", "group"].contains(pair.key) { " (the project's)" } else { "" }, c.args[0].pos)
+        if placeholders.any({ p -> p.key == pair.key }) || PROJECT_PLACEHOLDERS.contains(pair.key) {
+            buildError("There's already a placeholder '{pair.key}'" + if PROJECT_PLACEHOLDERS.contains(pair.key) { " (the project's)" } else { "" }, c.args[0].pos)
         }
         placeholders.add(pair)
     }

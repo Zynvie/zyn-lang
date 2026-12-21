@@ -1935,16 +1935,20 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn javaFieldOf(t: Type, name: String): JField? {
+        var notPublic: JField? = null
         for js in javaSupers(t) {
             let c = javaClass(simpleName(js) ?? "")
             if c != null {
                 let f = javaFieldNamed(c, name, false)
-                if f != null {
+                if f != null && f.isPublic {
                     return f
                 }
+                notPublic = notPublic ?? f
             }
         }
-        return null
+        // A protected field is for subclasses, and usually has a getter for everyone else: event.player is
+        // PlayerEvent's getPlayer(), not its protected field player
+        return if notPublic != null && javaGetterOf(t, name) != null { null } else { notPublic }
     }
 
     // The type of `x.name` for a Java object: its field, or its getter's result

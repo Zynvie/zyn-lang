@@ -1,0 +1,24 @@
+// The library's functions. Each file of src/ is part of the library (but those with tests), and the ``` examples in
+// its /// comments are tests
+
+/// [text] in title case: the first letter of each word in capitals.
+///
+/// ```zyn
+/// assertEq(titleCase("the quick brown fox"), "The Quick Brown Fox")
+/// ```
+fn titleCase(text: String): String = text.split(" ").map({ word ->
+    if word.isEmpty() { word } else { word.substring(0, 1).uppercase() + word.substring(1) }
+}).joinToString(" ")
+
+/// The words of [text] that appear most often, with how many times, the most common first.
+///
+/// ```zyn
+/// assertEq(commonWords("a b a c a b", 2), [Pair("a", 3), Pair("b", 2)])
+/// ```
+fn commonWords(text: String, count: Int): List<Pair<String, Int>> {
+    let counts = mutableMapOf<String, Int>()
+    for word in text.split(" ").filter({ w -> w.isNotEmpty() }) {
+        counts[word] = (counts[word] ?? 0) + 1
+    }
+    return counts.keys.map({ w -> Pair(w, counts[w] ?? 0) }).sortedBy({ p -> -p.second }).take(count)
+}

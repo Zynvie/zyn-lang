@@ -6,6 +6,7 @@
 //                          on the JVM (from compiler/java/)
 //     gen/jvmruntime.zyn   the Java runtime that JVM programs are compiled against (from runtime/jvm/zyn/runtime/)
 //     docsite/siteassets.zyn the docs site's style, script and logo, for zyn doc (from docs/assets/)
+//     templatefiles.zyn    the templates zyn init --from server (cli, library, ...) copies (from templates/)
 //
 // Run it in compiler/src: `zyn run embed.zyn` writes the files that changed, and `--check` only says
 // which did (with exit code 1). compiler/bootstrap/build.sh runs it.
@@ -37,6 +38,7 @@ fn main(args: List<String>) {
         GeneratedFile("check/javahelper.zyn", javaHelperSource()),
         GeneratedFile("gen/jvmruntime.zyn", jvmRuntimeSources()),
         GeneratedFile("docsite/siteassets.zyn", siteAssetsSource()),
+        GeneratedFile("templatefiles.zyn", templateSources()),
     ] {
         let now = match readFile(file.path) {
             Ok(text) -> text
@@ -174,6 +176,41 @@ fn siteAssetsSource(): String =
         textValue("SITE_STYLE", readFile("{ROOT}/docs/assets/style.css").unwrap()) + "\n" +
         textValue("SITE_SCRIPT", readFile("{ROOT}/docs/assets/site.js").unwrap()) + "\n" +
         textValue("SITE_LOGO", readFile("{ROOT}/docs/assets/logo.svg").unwrap())
+
+// templatefiles.zyn: each folder of templates/ is a template, by its name
+fn templateSources(): String {
+    let out = StringBuilder()
+    out.append("// The templates of zyn init --from (from templates/: each folder is one), for init.zyn.\n")
+    out.append("// compiler/src/embed.zyn writes this file: change templates/ instead.\n\n")
+    out.append("// A file of a template: its path in the template's folder, and its text\n")
+    out.append("data TemplateFile(path: String, text: String)\n\n")
+    out.append("data BuiltInTemplate(name: String, files: List<TemplateFile>)\n\n")
+    out.append("let BUILT_IN_TEMPLATES = [\n")
+    for name in listFiles("{ROOT}/templates").unwrap().sorted() {
+        let files = mutableListOf<String>()
+        templateFilesIn("{ROOT}/templates/{name}", "", files)
+        out.append("    BuiltInTemplate(\"{name}\", [\n")
+        for f in files.sorted() {
+            out.append("        TemplateFile(\"{zynEscape(f)}\", " + zynText(readFile("{ROOT}/templates/{name}/{f}").unwrap(), "        ") + "),\n")
+        }
+        out.append("    ]),\n")
+    }
+    out.append("]\n")
+    return out.toString()
+}
+
+// The paths of the files in [dir] (in the folder [relative] of it), into [out]
+fn templateFilesIn(dir: String, relative: String, out: MutableList<String>) {
+    let here = if relative.isEmpty() { dir } else { "{dir}/{relative}" }
+    for f in listFiles(here).unwrap() {
+        let inside = if relative.isEmpty() { f } else { "{relative}/{f}" }
+        if isDirectory("{here}/{f}") {
+            templateFilesIn(dir, inside, out)
+        } else {
+            out.add(inside)
+        }
+    }
+}
 
 // A map of strings as a Zyn map literal
 fn docsMap(name: String, entries: List<DocEntry>): String {

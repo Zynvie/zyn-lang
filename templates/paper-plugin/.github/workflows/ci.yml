@@ -1,0 +1,33 @@
+# Runs the tests and builds the plugin's jar on GitHub for each push and pull request: the jar is in the run's artifacts
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install Zyn
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/Zynvie/zyn-lang/main/install.sh | sh
+          echo "$HOME/.zyn/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: zyn test
+
+      - name: Build
+        run: zyn build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin
+          path: build/*.jar

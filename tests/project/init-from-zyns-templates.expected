@@ -1,0 +1,151 @@
+exit 0
+stdout
+| == server (the port's default, asked for)
+| A web server: routes in src/routes.zyn with their tests, settings from config.toml
+| port [8080]: Made the project 'web' in $DIR/web from server (7 files)
+|
+| Next:
+|   cd web
+|   zyn run
+| init: 0
+| ./.github/workflows/ci.yml
+| ./.gitignore
+| ./README.md
+| ./build.zyn
+| ./config.toml
+| ./src/main.zyn
+| ./src/routes.zyn
+| # The server's settings. APP_PORT=9000 in the environment, or --port 9000 on the command line, wins over these
+| port = 8080
+| host = "127.0.0.1"
+| greeting = "Hello"
+| Running 1 test in src/routes.zyn
+|   ✓ the routes answer
+|
+| 1 passed, 0 failed
+| == cli
+| A command-line program: its options read into a data type, with --help made from it
+| Made the project 'greet' in $DIR/greet from cli (5 files)
+|
+| Next:
+|   cd greet
+|   zyn run
+| init: 0
+| ./.github/workflows/ci.yml
+| ./.gitignore
+| ./README.md
+| ./build.zyn
+| ./src/main.zyn
+| Running 2 tests in src/main.zyn
+|   ✓ greets the world by default
+|   ✓ greets everyone named, as often as asked
+|
+| 2 passed, 0 failed
+| HELLO, ADA AND LINUS!
+| HELLO, ADA AND LINUS!
+| Usage: greet [options] [<names>...]
+|
+| Says hello.
+|
+| Arguments:
+|   <names>  Who to greet
+|
+| Options:
+|   -l, --loud         Shout the greeting
+|       --times <int>  How many times to say it
+|   -h, --help         Shows this help
+| bad option: 2
+| == library
+| A library for Zyn, Java and Kotlin projects, published as dev.emir:words with zyn publish
+| Made the project 'words' in $DIR/words from library (6 files)
+|
+| Next:
+|   cd words
+|   zyn test
+|   zyn build
+| init: 0
+| ./.github/workflows/ci.yml
+| ./.gitignore
+| ./README.md
+| ./build.zyn
+| ./src/text.zyn
+| ./src/text_test.zyn
+| // No src/main.zyn: the project is a library, and every file of src/ is part of it
+| project {
+|     group = "dev.emir"
+|     name = "words"
+|     version = "0.1.0"
+| }
+|
+| repositories {
+|     mavenCentral()
+| }
+|
+| // What zyn publish uploads, and where: zyn publish --local puts it in ~/.m2/repository
+| publishing {
+|     description = "What words does"
+|     mavenLocal()
+|     // A repository of your own, with its credentials from properties (zyn publish -PrepoUser=... -PrepoPassword=...)
+|     // repository("https://repo.example.com/releases/") {
+|     //     username = property("repoUser")
+|     //     password = property("repoPassword")
+|     // }
+| }
+| Running 2 tests in src/text.zyn
+|   ✓ titleCase example
+|   ✓ commonWords example
+|
+| Running 2 tests in src/text_test.zyn
+|   ✓ empty text has no words
+|   ✓ words are counted however they're spaced
+|
+| 4 passed, 0 failed (in 2 files)
+| == paper-plugin
+| A plugin for Paper Minecraft servers: zyn build makes its jar, ready for the server's plugins folder
+| Made the project 'mc-hello' in $DIR/mc-hello from paper-plugin (7 files)
+|
+| Next:
+|   cd mc-hello
+|   zyn test
+|   zyn build
+| init: 0
+| ./.github/workflows/ci.yml
+| ./.gitignore
+| ./README.md
+| ./build.zyn
+| ./resources/plugin.yml
+| ./src/plugin.zyn
+| ./src/plugin_test.zyn
+| project {
+|     name = "mc-hello"
+|     version = "0.1.0"
+|     main = "src/plugin.zyn"     // the plugin has no main function: Paper starts it (see resources/plugin.yml)
+| }
+|
+| repositories {
+|     mavenCentral()
+|     maven("https://repo.papermc.io/repository/maven-public/")
+| }
+|
+| dependencies {
+|     // The server has Paper's API: compile against it, but leave it out of the plugin's jar
+|     compileOnly("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
+| }
+| # What Paper reads to load the plugin. zyn build fills in its version, and the Java package of its classes
+| name: mc-hello
+| version: ${version}
+| main: ${package}.Plugin
+| api-version: "1.21"
+| description: A plugin written in Zyn
+| commands:
+|   hello:
+|     description: Says hello
+|     usage: /hello [name]
+| == mistakes
+| unknown: 66
+| ref: 64
+stderr
+| greet: --times: expected an Int, found "lots"
+| Run 'greet --help' to see what it takes.
+| Error: there's no template nothing-like-it: a template is one of Zyn's (cli, library, paper-plugin or server), a folder, or a git repository's URL
+| Error: --ref is for a template in a git repository, and cli is one of Zyn's own

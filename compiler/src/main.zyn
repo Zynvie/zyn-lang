@@ -892,7 +892,7 @@ fn scriptLibraries(path: String): Classpaths? {
 // A library project (one without its main file) as a program: all its source files but those with tests
 fn libraryProgram(ws: Workspace, project: Project): Program {
     let root = project.sourceDir()
-    let files = project.sourceFiles().filter({ f -> !hasTests(f, null) })
+    let files = project.sourceFiles().filter({ f -> !isTestFile(f) })
     let modules = files.map({ f ->
         let relative = relativeTo(f, root) ?? f
         relative.substring(0, relative.length - 4).split("/")
@@ -1082,7 +1082,7 @@ fn build(args: List<String>) {
     let project = ws.project
     if input == null && project != null && project.main == "src/main.zyn" && !fileExists(project.mainFile()) {
         // A library (like a module other modules use) has no main file: zyn build checks its code instead
-        let files = project.sourceFiles().filter({ f -> !hasTests(f, null) })
+        let files = project.sourceFiles().filter({ f -> !isTestFile(f) })
         if files.isNotEmpty() {
             for f in files {
                 check(programIn(ws, f, false, extra, false, null), true) ?? exit(65)
@@ -1307,7 +1307,7 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
 // What build.zyn says about the jar, for the Java helper's jar: placeholders (P:), paths to leave out (X:), manifest
 // entries (M:) and relocated packages (S:)
 fn jarOptions(project: Project): List<String> {
-    let placeholders = [["name", project.name], ["version", project.version], ["group", project.group]] +
+    let placeholders = [["name", project.name], ["version", project.version], ["group", project.group], ["package", project.jvmPackage()]] +
         project.placeholders.map({ p -> [p.key, p.value] })
     return placeholders.map({ p -> "P:{p[0]}={p[1]}" }) + project.jar.excludes.map({ x -> "X:{x}" }) +
         project.jar.manifest.map({ m -> "M:{m.key}={m.value}" }) + project.jar.relocations.map({ r -> "S:{r.key}={r.value}" })
@@ -1418,7 +1418,7 @@ fn publish(args: List<String>) {
     }
     let ws = workspaceAt(project.dir, false)
     let library = project.main == "src/main.zyn" && !fileExists(project.mainFile())
-    if library && project.sourceFiles().all({ f -> hasTests(f, null) }) {
+    if library && project.sourceFiles().all({ f -> isTestFile(f) }) {
         eprintln("Error: there's nothing to publish: src/ has no .zyn files (besides tests)")
         exit(66)
     }
@@ -2071,8 +2071,13 @@ fn hasTests(file: String, only: String?): Bool {
     return names == null || (if only == null { names.isNotEmpty() } else { names.contains(only) })
 }
 
-// The names of [file]'s tests, or null if it can't be parsed
-fn testNames(file: String): List<String>? {
+// True if [file] has a test block, or can't be parsed: a file of a library that isn't part of it (the examples of doc
+// comments don't count: they're tests of the library's own code)
+fn isTestFile(file: String): Bool = testNames(file, false)?.isNotEmpty() ?? true
+
+// The names of [file]'s tests (with its doc comments' examples, unless [examples] is false), or null if it can't be
+// parsed
+fn testNames(file: String, examples: Bool = true): List<String>? {
     let source = read(file, nameOf(file))
     match catchingErrors({ Parser(Lexer(source, nameOf(file)).tokenize()).parseProgram() }) {
         Ok(program) -> {
@@ -2083,7 +2088,9 @@ fn testNames(file: String): List<String>? {
                     _ -> {}
                 }
             }
-            names.addAll(docTestNames(source))
+            if examples {
+                names.addAll(docTestNames(source))
+            }
             return names
         }
         Err(_) -> return null

@@ -642,7 +642,8 @@ fn debuggerFolder(): Result<String, String> = compiledJava("java-debugger", "Zyn
 
 // A Java class Zyn comes with, compiled with javac into ~/.zyn/[folder]/<hash of its source> the first time
 fn compiledJava(folder: String, className: String, source: String, what: String): Result<String, String> {
-    let dir = "{zynHome()}/{folder}/{hashName(source)}"
+    // For Java 21, the oldest Zyn runs on, so that the classes work with every JDK, whichever compiled them
+    let dir = "{zynHome()}/{folder}/{hashName(source)}-java21"
     if fileExists("{dir}/{className}.class") {
         return Ok(dir)
     }
@@ -652,7 +653,7 @@ fn compiledJava(folder: String, className: String, source: String, what: String)
     }
     writeFile("{dir}/{className}.java", source)
     let javac = jdkCommand("javac")
-    return match runCommand([javac, "-nowarn", "-d", dir, "{dir}/{className}.java"]) {
+    return match runCommand([javac, "-nowarn", "--release", "21", "-d", dir, "{dir}/{className}.java"]) {
         Ok(r) -> if r.exitCode == 0 && fileExists("{dir}/{className}.class") {
             Ok(dir)
         } else {

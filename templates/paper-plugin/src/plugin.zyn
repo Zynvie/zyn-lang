@@ -1,0 +1,30 @@
+// The plugin: Paper makes an instance of this class when the server starts (resources/plugin.yml names it)
+
+jimport org.bukkit.plugin.java.JavaPlugin
+jimport org.bukkit.event.{EventHandler, Listener}
+jimport org.bukkit.event.player.PlayerJoinEvent
+jimport org.bukkit.command.{Command, CommandSender}
+jimport net.kyori.adventure.text.Component
+jimport net.kyori.adventure.text.format.NamedTextColor
+
+class Plugin : JavaPlugin(), Listener {
+    override fn onEnable() {
+        // Java getters read like properties: server is getServer(), pluginManager is getPluginManager()
+        server.pluginManager.registerEvents(this, this)
+        logger.info("${name} is on")
+    }
+
+    @EventHandler
+    fn onJoin(event: PlayerJoinEvent) {
+        event.player.sendMessage(Component.text(welcome(event.player.name), NamedTextColor.GOLD))
+    }
+
+    // /hello [name]
+    override fn onCommand(sender: CommandSender, command: Command, label: String, args: List<String>): Bool {
+        sender.sendMessage(welcome(if args.isEmpty() { sender.name } else { args.joinToString(" ") }))
+        return true
+    }
+}
+
+// What players are told: plain Zyn, so it can be tested without a server
+fn welcome(name: String): String = "Welcome, {name}!"

@@ -1,0 +1,18 @@
+import std.http.{Router, jsonResponse, testClient, textResponse}
+import std.json.{toJson}
+
+data Status(name: String, ok: Bool)
+
+// What the server answers: each handler gets an HttpRequest and returns an HttpResponse
+fn routes(greeting: String): Router = Router()
+    .get("/", { _ -> textResponse("{greeting} from ${name}!") })
+    .get("/hello/:who", { request -> textResponse("{greeting}, {request.params["who"]}!") })
+    .get("/status", { _ -> jsonResponse(Status("${name}", true).toJson()) })
+
+test "the routes answer" {
+    let client = testClient(routes("Hi"))
+    assertEq(client.get("/").body, "Hi from ${name}!")
+    assertEq(client.get("/hello/Ada").body, "Hi, Ada!")
+    assertEq(client.get("/status").body, "\{\"name\":\"${name}\",\"ok\":true\}")
+    assertEq(client.get("/nowhere").status, 404)
+}

@@ -13,7 +13,7 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 | `zyn build app.zyn` | Compiles the program to `app.jar` |
 | `zyn build --native app.zyn` | Compiles the program to an executable that needs no Java |
 | `zyn init [name]` | Makes a [project](projects.md): a `build.zyn` and `src/main.zyn` |
-| `zyn init --from <template> [name]` | Makes a project from a [template](projects.md#starting-from-a-template): a folder or a git repository's URL |
+| `zyn init --from <template> [name]` | Makes a project from a [template](projects.md#starting-from-a-template): one of Zyn's (`server`, `cli`, `library`, `paper-plugin`), a folder or a git repository's URL |
 | `zyn check [app.zyn]` | Checks a program for errors and warnings without running it; in a project without a file, all its files |
 | `zyn explain [CODE]` | Says more about an [error code](error-codes.md), like `zyn explain Z0201`; without a code, lists them |
 | `zyn doc` | In a project: writes its [API pages](projects.md#api-pages) to `build/doc` |

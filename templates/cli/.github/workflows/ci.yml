@@ -1,0 +1,28 @@
+# Runs the tests on GitHub for each push and pull request, and builds the program for Linux, macOS and Windows
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Zyn
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/Zynvie/zyn-lang/main/install.sh | sh
+          echo "$HOME/.zyn/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: zyn test
+
+      - name: Build for each system
+        run: zyn build --native --target linux,linux-arm,macos,macos-arm,windows
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programs
+          path: build/

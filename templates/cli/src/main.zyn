@@ -1,0 +1,34 @@
+import std.cli.{parseArgsOrExit}
+import std.system.{args}
+
+// The program's options: each field is one, and its comment is its help. ${name} --help shows them
+data Options(
+    // Who to greet
+    @Positional names: List<String> = [],
+    // Shout the greeting
+    @Short("l") loud: Bool = false,
+    // How many times to say it
+    times: Int = 1,
+)
+
+// What the program prints for [options]
+fn greetings(options: Options): List<String> {
+    let who = if options.names.isEmpty() { "world" } else { options.names.joinToString(" and ") }
+    let line = "Hello, {who}!"
+    return (1..options.times).map({ _ -> if options.loud { line.uppercase() } else { line } })
+}
+
+fn main() {
+    let options = parseArgsOrExit<Options>(args(), name = "${name}", description = "Says hello.")
+    for line in greetings(options) {
+        println(line)
+    }
+}
+
+test "greets the world by default" {
+    assertEq(greetings(Options()), ["Hello, world!"])
+}
+
+test "greets everyone named, as often as asked" {
+    assertEq(greetings(Options(names = ["Ada", "Linus"], loud = true, times = 2)), ["HELLO, ADA AND LINUS!", "HELLO, ADA AND LINUS!"])
+}

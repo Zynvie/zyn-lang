@@ -65,7 +65,10 @@ fn stdModuleOf(name: String): String? {
                     while end < rest.length && (rest[end].isLetter() || rest[end].isDigit() || rest[end] == '_') {
                         end += 1
                     }
-                    if rest.substring(0, end) == name {
+                    // (fn List<T>.mapConcurrently is an extension of List, not a List)
+                    let after = rest.substring(end)
+                    let receiver = keyword == "fn " && (after.startsWith(".") || (after.startsWith("<") && after.indexOf("(") > 0 && after.substring(0, after.indexOf("(")).contains(">.")))
+                    if rest.substring(0, end) == name && !receiver {
                         return module
                     }
                 }

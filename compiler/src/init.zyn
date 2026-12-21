@@ -15,9 +15,16 @@ import tasks.{deleteAll}
 import gen.zig.{zynHome, hashName}
 import check.modules.{javaClassesFor}
 import check.java.{JavaClasses}
+import templatefiles.{BUILT_IN_TEMPLATES, BuiltInTemplate}
 
 let INIT_USAGE = "Usage: zyn init [name]   (makes the project in a new folder <name>, or in this folder)\n" +
-    "       zyn init --from TEMPLATE [--ref REF] [name] [-Pkey=value...]   (from a template: a git URL or a folder)"
+    "       zyn init --from TEMPLATE [--ref REF] [name] [-Pkey=value...]   (from a template: {builtInNames()}, a git URL or a folder)"
+
+// The names of Zyn's own templates: "server, cli, library or paper-plugin"
+fn builtInNames(): String {
+    let names = BUILT_IN_TEMPLATES.map({ t -> t.name })
+    return names.take(names.size - 1).joinToString(", ") + " or " + names[names.size - 1]
+}
 
 fn initProject(given: List<String>) {
     // zyn init --from TEMPLATE [--ref REF] [name] [-Pkey=value]
@@ -117,14 +124,20 @@ fn fromTemplate(source: String, ref: String?, args: List<String>) {
         eprintln("Error: there's already a project here: {dir}/{BUILD_FILE}")
         exit(73)
     }
-    let local = isDirectory(source)
+    // One of Zyn's own templates (unless there's a folder of that name: ./server is the folder)
+    let builtIn = if isDirectory(source) { null } else { BUILT_IN_TEMPLATES.find({ t -> t.name == source }) }
+    if builtIn != null && ref != null {
+        eprintln("Error: --ref is for a template in a git repository, and {source} is one of Zyn's own")
+        exit(64)
+    }
+    let local = builtIn != null || isDirectory(source)
     // Something that isn't a folder and doesn't look like a git repository's address (https://..., git@host:...,
     // file://..., or a .git folder)
     if !local && !source.contains("://") && !source.contains("@") && !source.endsWith(".git") {
-        eprintln("Error: there's no folder {source}: a template is a folder, or a git repository's URL")
+        eprintln("Error: there's no template {source}: a template is one of Zyn's ({builtInNames()}), a folder, or a git repository's URL")
         exit(66)
     }
-    let folder = if local { absolutePath(source) } else { cloneTemplate(source, ref) }
+    let folder = if builtIn != null { unpacked(builtIn) } else if local { absolutePath(source) } else { cloneTemplate(source, ref) }
     if local && ref != null {
         eprintln("Error: --ref is for a template in a git repository, and {source} is a folder")
         exit(64)
@@ -187,7 +200,21 @@ fn fromTemplate(source: String, ref: String?, args: List<String>) {
     copier.close()
     println("Made the project '{name}' in {dir} from {source} ({copied} files)")
     let where = if args.isEmpty() { "" } else { "cd {args[0]}\n  " }
-    println("\nNext:\n  {where}zyn run")
+    // A project without src/main.zyn is a library (or a plugin): there's nothing to run
+    let next = if fileExists("{dir}/src/main.zyn") { "zyn run" } else { "zyn test\n  zyn build" }
+    println("\nNext:\n  {where}{next}")
+}
+
+// One of Zyn's own templates, written to a folder of its own in ~/.zyn: the folder
+fn unpacked(template: BuiltInTemplate): String {
+    let folder = "{zynHome()}/templates/built-in/{template.name}"
+    deleteAll(folder)
+    for file in template.files {
+        let path = "{folder}/{file.path}"
+        makeDirectory(parentFolder(path))
+        write(path, file.text)
+    }
+    return folder
 }
 
 // Copies files that aren't text, with the Java helper (started the first time it's needed)

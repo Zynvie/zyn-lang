@@ -42,7 +42,22 @@ They work from any folder inside the project. Naming a file still works too: `zy
 
 ### Starting from a template
 
-A *template* is a project to start new ones from: a folder, or a git repository, whose `build.zyn` has a `template` block. `zyn init --from` copies it, filling in its placeholders:
+Zyn has templates for the usual kinds of project, ready to run, with tests and a GitHub Actions workflow:
+
+```bash
+zyn init --from server my-api
+```
+
+| Template | What it makes |
+|---|---|
+| `server` | A web server: a [Router](http.md#routing) in `src/routes.zyn` with [tests](http.md#testing-handlers) that need no network, settings [loaded](serialization.md#loading-settings) from `config.toml`, the environment or flags, and a clean stop on Ctrl+C. Its workflow tests it and builds it native |
+| `cli` | A command-line program whose options are [a data type](command-line.md#options-as-a-data-type), with `--help` made from it. Its workflow builds it for Linux, macOS and Windows |
+| `library` | A [library](#publishing-a-library) with a [publishing](#publishing) block, and examples in its doc comments that `zyn test` runs |
+| `paper-plugin` | A plugin for Paper Minecraft servers: `resources/plugin.yml`, Paper's API as a `compileOnly` library, and a class Paper starts. `zyn build` makes the jar for the server's `plugins` folder |
+
+`zyn init` asks for what the template needs (the server's port, the library's group), or takes it with `-Pkey=value`. A folder named like one of Zyn's templates wins over it: `zyn init --from server` in a folder that has a `server` folder copies that folder.
+
+Any project can be a template: a folder, or a git repository, whose `build.zyn` has a `template` block. `zyn init --from` copies it, filling in its placeholders:
 
 ```bash
 zyn init --from https://github.com/someone/server-template myserver
@@ -280,7 +295,7 @@ A module has its root project's levels, and can change them in its own `inspecti
 
 ### resources
 
-The files in `resources/` go into the jar as they are, except that `${key}` in a text file is replaced by the key's value. The keys are `name`, `version` and `group` (the project's), and the ones `placeholder` adds:
+The files in `resources/` go into the jar as they are, except that `${key}` in a text file is replaced by the key's value. The keys are `name`, `version` and `group` (the project's), `package` (the Java package of its classes, as in [Class names on the JVM](#class-names-on-the-jvm)), and the ones `placeholder` adds:
 
 ```zyn build
 resources {
@@ -293,10 +308,11 @@ With that, a `resources/plugin.yml` of
 ```yaml
 name: ${name}
 version: ${version}
+main: ${package}.MyPlugin
 api-version: '${apiVersion}'
 ```
 
-goes into the jar of version 1.0.0 as `version: 1.0.0`, and so on. Only these keys are replaced: any other `${...}` stays as it is, and so do binary files. `placeholders = false` in the block turns this off.
+goes into the jar of version 1.0.0 as `version: 1.0.0` (and `${package}` as the package of the classes in the files directly in `src/`), and so on. Only these keys are replaced: any other `${...}` stays as it is, and so do binary files. `placeholders = false` in the block turns this off.
 
 `zyn run` and `zyn test` put the resources on the classpath too when the program runs on the JVM, with their keys replaced the same way.
 
@@ -668,7 +684,7 @@ It uploads three files, each with its `.md5`, `.sha1`, `.sha256` and `.sha512` c
 | `<artifactId>-<version>-sources.jar` | The files of `src/` |
 | `<artifactId>-<version>.pom` | The library's coordinates, the settings of the `publishing` block, and its dependencies: `implementation` ones as `compile`, `runtimeOnly` ones as `runtime`, `compileOnly` ones as `provided`, with their exclusions; BOMs as imports. `testImplementation` ones are left out |
 
-A project without `src/main.zyn` is a library: all its files (but those with tests) are compiled, and its jar has no `Main-Class`. Each file is a class that Java and Kotlin can call: the functions of `src/text/words.zyn` in a project of the group `dev.emir` named `text-tools` are static methods of `dev.emir.text_tools.text.WordsZyn` (see [Class names on the JVM](#class-names-on-the-jvm)).
+A project without `src/main.zyn` is a library: all its files are compiled but those with `test` blocks (examples in doc comments don't count), which test it, and its jar has no `Main-Class`. Each file is a class that Java and Kotlin can call: the functions of `src/text/words.zyn` in a project of the group `dev.emir` named `text-tools` are static methods of `dev.emir.text_tools.text.WordsZyn` (see [Class names on the JVM](#class-names-on-the-jvm)).
 
 A `-SNAPSHOT` version is uploaded as Maven does it: its files are named by the time and a build number (`1.1.0-20261218.093000-3`), and its own `maven-metadata.xml` names the newest. In `~/.m2`, its files keep the name `-SNAPSHOT`.
 

@@ -8,11 +8,13 @@ import gen.jvmruntime.{JVM_RUNTIME_FILES}
 import gen.zig.{zynHome, hashName, onWindows}
 import check.java.{JavaClasses, jdkCommand, withoutJavaNotes}
 
-// The folder with Zyn's runtime classes (zyn/runtime/*.class), compiled the first time they're needed. With a
-// [release], they're compiled for that Java (javac --release)
-fn jvmRuntimeFolder(release: Int?): Result<String, String> {
+// The folder with Zyn's runtime classes (zyn/runtime/*.class), compiled the first time they're needed, for the Java
+// [release] (javac --release). Without one, for Java 21, the oldest Zyn runs on: then every JDK can use them, whichever
+// compiled them
+fn jvmRuntimeFolder(given: Int?): Result<String, String> {
+    let release = given ?? 21
     let all = JVM_RUNTIME_FILES.map({ f -> f.name + "\n" + f.text }).joinToString("\n")
-    let dir = "{zynHome()}/jvm-runtime/{hashName(all)}" + if release != null { "-java{release}" } else { "" }
+    let dir = "{zynHome()}/jvm-runtime/{hashName(all)}-java{release}"
     let classes = "{dir}/classes"
     if fileExists("{classes}/zyn/runtime/Zyn.class") {
         return Ok(classes)
@@ -31,7 +33,7 @@ fn jvmRuntimeFolder(release: Int?): Result<String, String> {
         }
         paths.add(path)
     }
-    let command = [jdkCommand("javac"), "-nowarn", "-encoding", "UTF-8", "-d", classes] + (if release != null { ["--release", "{release}"] } else { [] }) + paths
+    let command = [jdkCommand("javac"), "-nowarn", "-encoding", "UTF-8", "-d", classes, "--release", "{release}"] + paths
     return match runCommand(command) {
         Ok(r) -> if r.exitCode == 0 && fileExists("{classes}/zyn/runtime/Zyn.class") {
             Ok(classes)

@@ -1,0 +1,23 @@
+# Runs the tests and builds the server on GitHub for each push and pull request
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Zyn
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/Zynvie/zyn-lang/main/install.sh | sh
+          echo "$HOME/.zyn/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: zyn test
+
+      - name: Build
+        run: zyn build --native
