@@ -86,9 +86,12 @@ import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, fin
 fn main(given: List<String>) {
     // zyn -C FOLDER ...: as if started in FOLDER
     var args = given
-    if args.size >= 2 && args[0] == "-C" {
-        givenFolder = normalize(absolutePath(args[1]))
-        args = args.drop(2)
+    match given {
+        ["-C", folder, ..rest] -> {
+            givenFolder = normalize(absolutePath(folder))
+            args = rest
+        }
+        _ -> {}
     }
     if args.isEmpty() {
         usage()
@@ -204,11 +207,11 @@ fn command(all: List<String>) {
             Repl("").run()
         }
         "project" -> {
-            let rest = args.drop(1).filter({ a -> !commandLineProperty(a) })
-            if rest.size > 1 {
-                usage()
-            }
-            showProject(if rest.size == 1 { rest[0] } else { currentFolder() })
+            showProject(match args.drop(1).filter({ a -> !commandLineProperty(a) }) {
+                [] -> currentFolder()
+                [folder] -> folder
+                _ -> usage()
+            })
         }
         _ -> {
             if args[0].endsWith(".zyn") {
@@ -1145,12 +1148,12 @@ fn inModule(command: String, name: String, rest: List<String>): Nothing {
 // zyn check [FILE]: type-checks the file (as part of its project, if it's in one), or with no file, every file of
 // the project here, showing the warnings too. Nothing is shown when all is well
 fn checkCommand(args: List<String>) {
-    let rest = args.filter({ a -> !commandLineProperty(a) })
-    if rest.size > 1 || (rest.size == 1 && rest[0].startsWith("-")) {
-        usage()
+    let file = match args.filter({ a -> !commandLineProperty(a) }) {
+        [] -> null
+        [f] if !f.startsWith("-") -> f
+        _ -> usage()
     }
-    if rest.size == 1 {
-        let file = rest[0]
+    if file != null {
         let ws = workspaceAt(file, false)
         let target = if ws.project != null {
             programIn(ws, file, false, [], true, null)

@@ -3068,6 +3068,36 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     bind(name, JVar(local, t, false, null))
                 }
             }
+            ListPattern(items, restAt, rest, _, _) -> {
+                let list = fresh("l")
+                let size = fresh("n")
+                emit("java.util.List<java.lang.Object> {list} = (java.util.List<java.lang.Object>) {boxed};")
+                emit("int {size} = {list}.size();")
+                if rest == null {
+                    emit("if ({size} != {items.size}) break {fail};")
+                } else {
+                    emit("if ({size} < {items.size}) break {fail};")
+                }
+                for i in 0..<items.size {
+                    let sub = items[i]
+                    if !(sub is WildcardPattern) {
+                        let index = if rest != null && i >= restAt { "{size} - {items.size - i}" } else { "{i}" }
+                        let item = fresh("e")
+                        emit("java.lang.Object {item} = {list}.get({index});")
+                        pattern(sub, simpleCode(item, TObj), fail)
+                    }
+                }
+                match rest {
+                    NamePattern(name, restPos, restId) -> {
+                        let t = valueJT(jc.checker.patternTypes[restId] ?? compileError("This pattern was never type-checked", restPos), restPos)
+                        let local = javaLocal(name)
+                        let after = items.size - restAt
+                        emit("{javaTypeName(t)} {local} = java.util.Collections.unmodifiableList(new java.util.ArrayList<>({list}.subList({restAt}, {size} - {after})));")
+                        bind(name, JVar(local, t, false, null))
+                    }
+                    _ -> {}
+                }
+            }
             ConstructorPattern(_, args, at, patternId) -> {
                 let target = jc.checker.patternTargets[patternId]
                 match target {

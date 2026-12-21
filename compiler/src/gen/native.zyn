@@ -2675,6 +2675,33 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     sb.append("{c} {n} = {adapt(v, "ZynVal", c)}; ")
                 }
             }
+            ListPattern(items, restAt, rest, _, _) -> {
+                let list = fresh("lst")
+                sb.append("ZynList* {list} = (ZynList*) {boxedSubj}.p; ")
+                if rest == null {
+                    sb.append("if ({list}->len != {items.size}) goto {fail}; ")
+                } else {
+                    sb.append("if ({list}->len < {items.size}) goto {fail}; ")
+                }
+                for i in 0..<items.size {
+                    let sub = items[i]
+                    if !(sub is WildcardPattern) {
+                        let index = if rest != null && i >= restAt { "{list}->len - {items.size - i}" } else { "{i}" }
+                        let item = fresh("it")
+                        sb.append("ZynVal {item} = {list}->items[{index}]; ")
+                        pattern(sub, item, "ZynVal", fail, sb)
+                    }
+                }
+                match rest {
+                    NamePattern(name, restPos, restId) -> {
+                        let t = nc.checker.patternTypes[restId] ?? compileError("This pattern was never type-checked", restPos)
+                        let c = cType(t, restPos)
+                        let n = declare(name, t)
+                        sb.append("{c} {n} = {adapt("zyn_list_lit({list}->len - {items.size}, {list}->items + {restAt})", "ZynVal", c)}; ")
+                    }
+                    _ -> {}
+                }
+            }
             ConstructorPattern(_, args, at, patternId) -> {
                 let key = targetKey(nc.checker.patternTargets[patternId])
                 sb.append("if (!zyn_has_shape({boxedSubj}, &{nc.shape(key, at)})) goto {fail}; ")

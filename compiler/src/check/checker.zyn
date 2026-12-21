@@ -282,6 +282,8 @@ class Checker(let loader: ModuleLoader) {
     let receiverBounds = mutableMapOf<Int, Type>()
     // The subject of the match whose top-level pattern is being checked, for `is Int ->` to smart-cast it
     var matchSubject: Expr? = null
+    // The cases the last missingCasesMessage found missing, as patterns
+    var lastMissing: List<String> = []
     // For each call, the signature it uses (which overload, for built-ins)
     let callSigs = mutableMapOf<Int, Sig>()
     // What each call that works on a Java array does: "new" (ByteArray(n)), "toList" or "toArray" (by its call's id)
@@ -7541,13 +7543,8 @@ class Checker(let loader: ModuleLoader) {
                 error(missing, at)
                 // For the editor's "add the missing branches": each case as a pattern (a variant's name alone
                 // matches all of its values, and leaves no unused names behind)
-                let start = missing.indexOf("Missing: ")
-                if start >= 0 {
-                    let rest = missing.substring(start + 9)
-                    let end = rest.indexOf(". Add")
-                    if end >= 0 {
-                        missingCases[at] = rest.substring(0, end).split(", ")
-                    }
+                if missing.contains("Missing: ") {
+                    missingCases[at] = lastMissing
                 }
             }
         }
@@ -7570,6 +7567,18 @@ class Checker(let loader: ModuleLoader) {
         return joined
     }
 
+    // `[_, _]`, or `[_, _, ..]` with [more]
+    fn listShape(size: Int, more: Bool): String {
+        let parts = mutableListOf<String>()
+        for _ in 0..<size {
+            parts.add("_")
+        }
+        if more {
+            parts.add("..")
+        }
+        return "[" + parts.joinToString(", ") + "]"
+    }
+
     fn isNullPattern(p: Pattern): Bool = match p {
         LiteralPattern(NullVal, _) -> true
         _ -> false
@@ -7585,6 +7594,15 @@ class Checker(let loader: ModuleLoader) {
                 coverage.nullCovered = true
             }
             LiteralPattern(BoolVal(b), _) -> addNew(coverage.bools, "{b}")
+            ListPattern(items, _, rest, _, _) -> if items.all({ i -> irrefutable(i) }) {
+                if rest == null {
+                    if !coverage.listSizes.contains(items.size) {
+                        coverage.listSizes.add(items.size)
+                    }
+                } else if coverage.listsFrom < 0 || items.size < coverage.listsFrom {
+                    coverage.listsFrom = items.size
+                }
+            }
             TypePattern(_, _, _, patternId) -> match patternTargets[patternId] {
                 VariantTarget(v) -> addNew(coverage.variants, v.name)
                 TypeTarget(t) -> coverage.types.add(t)
@@ -7605,6 +7623,7 @@ class Checker(let loader: ModuleLoader) {
             return null
         }
         let missing = mutableListOf<String>()
+        lastMissing = missing
         if isNullable(subject) && !coverage.nullCovered && !coverage.types.any({ t -> isNullable(t) }) {
             missing.add("null")
         }
@@ -7620,6 +7639,17 @@ class Checker(let loader: ModuleLoader) {
                 if !memberCovered(coverage, m) {
                     missing.add("is {show(m)}")
                 }
+            }
+        } else if isListName(name) && (coverage.listSizes.isNotEmpty() || coverage.listsFrom >= 0) {
+            // Every size below the one a `[a, ..rest]` pattern covers from needs a pattern of its own
+            let from = if coverage.listsFrom >= 0 { coverage.listsFrom } else { coverage.listSizes.max() + 1 }
+            for n in 0..<from {
+                if !coverage.listSizes.contains(n) {
+                    missing.add(listShape(n, false))
+                }
+            }
+            if coverage.listsFrom < 0 {
+                missing.add(listShape(from, true))
             }
         } else if s == tBool {
             for b in ["true", "false"] {
@@ -7717,6 +7747,44 @@ class Checker(let loader: ModuleLoader) {
                 checkConstructorPattern(path, args, at, patternId, subject)
             }
             TypePattern(name, ref, at, patternId) -> checkTypePattern(name, ref, at, patternId, subject)
+            ListPattern(items, _, rest, at, patternId) -> {
+                matchSubject = null
+                patternTypes[patternId] = subject
+                checkListPattern(items, rest, at, subject)
+            }
+        }
+    }
+
+    // `[a, b]` and `[first, ..rest]`: each item is matched against the list's item type, and `..rest` is a list
+    fn checkListPattern(items: List<Pattern>, rest: Pattern?, at: Pos, subject: Type) {
+        let s = nonNull(subject)
+        var item: Type = ErrorType
+        if !(s is ErrorType) {
+            if s is VarType || !isListName(simpleName(s)) || simpleArgs(s).size != 1 {
+                if !(s is VarType) {
+                    error("A list pattern matches a List, but the value being matched is {aType(subject)}", at)
+                }
+            } else {
+                item = simpleArgs(s)[0]
+            }
+        }
+        for p in items {
+            checkPattern(p, item)
+        }
+        match rest {
+            NamePattern(name, restAt, restId) -> {
+                let restType = if item is ErrorType { ErrorType } else { listOfType(item) }
+                patternTypes[restId] = restType
+                if startsUpper(name) {
+                    error("'..{name}' names the rest of the list, so it needs a lowercase name like '..rest'", restAt)
+                } else {
+                    if scope.symbols.containsKey(name) {
+                        error("'{name}' is bound twice in this pattern", restAt)
+                    }
+                    scope.symbols[name] = VarSym(VarInfo(restType, false, false, null, UnusedPattern, name, restAt))
+                }
+            }
+            _ -> {}
         }
     }
 
@@ -7928,6 +7996,10 @@ class Coverage {
     var nullCovered = false
     let variants = mutableListOf<String>()
     let bools = mutableListOf<String>()
+    // The list sizes that list patterns like `[a, b]` cover, and the smallest size from which a pattern like
+    // `[first, ..rest]` covers every list (-1 if none does)
+    let listSizes = mutableListOf<Int>()
+    var listsFrom = -1
 }
 
 fn isBitOperator(t: TokenType): Bool = t == BIT_AND || t == BIT_OR || t == BIT_XOR || t == SHL || t == SHR || t == USHR

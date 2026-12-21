@@ -140,9 +140,9 @@ fn download(url: String, file: String): Bool {
 // The checksum SHA256SUMS ("<sha256>  <file>" lines) gives [name], in lowercase
 fn checksumOf(sums: String, name: String): String? {
     for line in sums.lines() {
-        let parts = line.trim().split(" ").filter({ p -> p != "" })
-        if parts.size == 2 && (parts[1] == name || parts[1] == "*{name}") {
-            return parts[0].lowercase()
+        match line.trim().split(" ").filter({ p -> p != "" }) {
+            [sum, file] if file == name || file == "*{name}" -> return sum.lowercase()
+            _ -> {}
         }
     }
     return null

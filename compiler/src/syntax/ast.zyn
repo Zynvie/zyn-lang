@@ -298,6 +298,9 @@ enum Pattern {
     ConstructorPattern(path: List<String>, args: List<Pattern>?, pos: Pos, id: Int)
     // `is Int`, or `n: Int`, which also names the value: matches values of that type
     TypePattern(name: String?, type: TypeRef, pos: Pos, id: Int)
+    // `[a, b]`, `["run", file]` or `[first, ..rest]`. [rest] is the `..` part, found at [restAt] among the items: a
+    // NamePattern for `..rest`, a WildcardPattern for a bare `..`, or null when the list has no `..`
+    ListPattern(items: List<Pattern>, restAt: Int, rest: Pattern?, pos: Pos, id: Int)
 }
 
 fn Pattern.pos(): Pos = match this {
@@ -307,6 +310,7 @@ fn Pattern.pos(): Pos = match this {
     NamePattern(_, p, _) -> p
     ConstructorPattern(_, _, p, _) -> p
     TypePattern(_, _, p, _) -> p
+    ListPattern(_, _, _, p, _) -> p
 }
 
 // ---- Statements ----

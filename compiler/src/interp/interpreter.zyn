@@ -2140,6 +2140,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
         }
         ConstructorPattern(path, args, pos, _) -> matchConstructor(path, args, pos, value, scope)
+        ListPattern(items, restAt, rest, _, _) -> matchList(items, restAt, rest, value, scope)
         // `is Int` and `n: Int`
         TypePattern(name, target, pos, _) -> {
             if !isCheck(value, target, pos) {
@@ -2159,6 +2160,35 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         let c = name[0]
         return c.isLetter() && c.uppercase() == c && c.lowercase() != c
+    }
+
+    // `[a, b]` and `[first, ..rest]`: the items before the `..` match the list's start, the ones after it its end
+    fn matchList(items: List<Pattern>, restAt: Int, rest: Pattern?, value: Any?, scope: Env): Bool {
+        if !(value is MutableList<Any?>) {
+            return false
+        }
+        let size = value.size
+        if (rest == null && size != items.size) || (rest != null && size < items.size) {
+            return false
+        }
+        let after = if rest == null { 0 } else { items.size - restAt }
+        for i in 0..<items.size {
+            let index = if rest != null && i >= restAt { size - (items.size - i) } else { i }
+            if !matchPattern(items[i], value[index], scope) {
+                return false
+            }
+        }
+        match rest {
+            NamePattern(name, pos, _) -> {
+                let restItems = mutableListOf<Any?>()
+                for j in restAt..<(size - after) {
+                    restItems.add(value[j])
+                }
+                define(scope, name, restItems, false, pos, null)
+            }
+            _ -> {}
+        }
+        return true
     }
 
     fn matchConstructor(path: List<String>, args: List<Pattern>?, pos: Pos, value: Any?, scope: Env): Bool {

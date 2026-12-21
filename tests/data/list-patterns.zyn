@@ -1,0 +1,55 @@
+data Point(x: Int, y: Int)
+
+fn command(args: List<String>): String = match args {
+    ["run", file] -> "running {file}"
+    ["test", ..rest] -> "testing {rest}"
+    ["version"] -> "1.0"
+    [] -> "help"
+    _ -> "unknown: {args}"
+}
+
+fn describe(scores: List<Int>): String = match scores {
+    [] -> "no games"
+    [only] -> "one game: {only}"
+    [first, .., last] -> "from {first} to {last}"
+}
+
+fn sum(xs: List<Int>): Int = match xs {
+    [] -> 0
+    [head, ..tail] -> head + sum(tail)
+}
+
+fn corners(points: List<Point>): String = match points {
+    [Point(0, 0), ..] -> "starts at the origin"
+    [.., Point(x, y)] if x == y -> "ends on the diagonal at {x}"
+    [_, _, ..middle, _] -> "{middle.size} in the middle"
+    _ -> "something else"
+}
+
+fn main() {
+    println(command(["run", "app.zyn"]))
+    println(command(["test", "a", "b"]))
+    println(command(["test"]))
+    println(command(["version"]))
+    println(command([]))
+    println(command(["run"]))
+    println(describe([]))
+    println(describe([7]))
+    println(describe([3, 9, 4]))
+    println(sum([1, 2, 3, 4]))
+    println(corners([Point(0, 0), Point(5, 1)]))
+    println(corners([Point(2, 1), Point(3, 3)]))
+    println(corners([Point(1, 2), Point(1, 2), Point(1, 2), Point(4, 4), Point(9, 8)]))
+    println(corners([Point(1, 2)]))
+    let words = mutableListOf("a", "b", "c")
+    match words {
+        [first, ..others] -> println("{first} then {others.joinToString("+")}")
+        [] -> println("none")
+    }
+    let maybe: List<Int>? = null
+    println(match maybe {
+        null -> "null"
+        [x, ..] -> "starts with {x}"
+        [] -> "empty"
+    })
+}

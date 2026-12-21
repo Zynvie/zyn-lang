@@ -392,6 +392,14 @@ fn patternShape(p: Pattern): String = match p {
     RangePattern(a, b, inclusive, _) -> litShape(a) + (if inclusive { ".." } else { "..<" }) + litShape(b)
     NamePattern(n, _, _) -> n
     TypePattern(_, t, _, _) -> "is " + typeShape(t)
+    ListPattern(items, restAt, rest, _, _) -> {
+        let parts = items.map({ a -> patternShape(a) })
+        if rest != null {
+            "[" + (parts.take(restAt) + [".." + patternShape(rest)] + parts.drop(restAt)).joinToString(",") + "]"
+        } else {
+            "[" + parts.joinToString(",") + "]"
+        }
+    }
     ConstructorPattern(path, args, _, _) -> path.joinToString(".") + if args == null { "" } else { "(" + args.map({ a -> patternShape(a) }).joinToString(",") + ")" }
 }
 
@@ -592,6 +600,14 @@ class Inspector(
                 }
                 for a in args ?? [] {
                     patternNames(a)
+                }
+            }
+            ListPattern(items, _, rest, _, _) -> {
+                for a in items {
+                    patternNames(a)
+                }
+                if rest != null {
+                    patternNames(rest)
                 }
             }
             _ -> {}
@@ -2128,6 +2144,7 @@ fn bindsNames(p: Pattern?): Bool = match p {
     NamePattern(n, _, _) -> n.isNotEmpty() && !(n[0] >= 'A' && n[0] <= 'Z')
     TypePattern(n, _, _, _) -> n != null
     ConstructorPattern(_, args, _, _) -> (args ?? []).any({ a -> bindsNames(a) })
+    ListPattern(items, _, rest, _, _) -> items.any({ a -> bindsNames(a) }) || bindsNames(rest)
     _ -> false
 }
 

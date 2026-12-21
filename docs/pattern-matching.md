@@ -117,6 +117,53 @@ println(greet(Login(User("Ada", true))))
 println(greet(Login(User("Bob", false))))
 ```
 
+### Lists
+
+A list pattern matches a list by its shape: how many items it has, and what they are. `[a, b]` matches a list of exactly two items and names them. `..` stands for any number of items (none too), and `..rest` keeps them as a list:
+
+```zyn
+fn command(args: List<String>): String = match args {
+    ["run", file] -> "running {file}"
+    ["test", ..rest] -> "testing {rest}"
+    ["version"] -> "1.0"
+    [] -> "help"
+    _ -> "unknown command"
+}
+
+println(command(["run", "app.zyn"]))
+println(command(["test", "a", "b"]))
+println(command([]))
+```
+
+The `..` can go anywhere in the list, so a pattern can look at the end as well as the start. Each item is a pattern of its own, so literals, data types and nested lists all work inside:
+
+```zyn
+data Point(x: Int, y: Int)
+
+fn describe(scores: List<Int>): String = match scores {
+    [] -> "no games"
+    [only] -> "one game: {only}"
+    [first, .., last] -> "from {first} to {last}"
+}
+
+fn sum(xs: List<Int>): Int = match xs {
+    [] -> 0
+    [head, ..tail] -> head + sum(tail)
+}
+
+fn start(points: List<Point>): String = match points {
+    [Point(0, 0), ..] -> "starts at the origin"
+    [Point(x, _), ..] -> "starts at x = {x}"
+    [] -> "no points"
+}
+
+println(describe([3, 9, 4]))
+println(sum([1, 2, 3, 4]))
+println(start([Point(2, 5)]))
+```
+
+These matches need no `_ ->` branch: `[]`, `[only]` and `[first, .., last]` together cover every size of list. When sizes are left out, the error says which, like `Missing: [_, _, ..]`. A list can have only one `..`.
+
 ### Guards
 
 `if` after a pattern adds a condition. A branch with a guard doesn't count toward covering every case:

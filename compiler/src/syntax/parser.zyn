@@ -2684,6 +2684,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             advance()
             return TypePattern(token.text, typeRef(), token.pos, nextId())
         }
+        if matches(LBRACKET) {
+            return listPattern(token)
+        }
         if check(IDENTIFIER) {
             let path = mutableListOf(advance().text)
             while matches(DOT) {
@@ -2715,6 +2718,41 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             return RangePattern(start, end, op.type == DOT_DOT, token.pos)
         }
         return LiteralPattern(start, token.pos)
+    }
+
+    // `[a, b]`, `["run", file]`, `[first, ..rest]` or `[.., last]`: the `[` is already read
+    fn listPattern(bracket: Token): Pattern {
+        let items = mutableListOf<Pattern>()
+        var restAt = -1
+        var rest: Pattern? = null
+        skipNewlines()
+        while !check(RBRACKET) {
+            if check(DOT_DOT) {
+                let dots = advance()
+                if rest != null {
+                    problem("A list pattern can only have one '..'", dots.pos)
+                }
+                restAt = items.size
+                rest = if check(IDENTIFIER) && peek().text != "_" {
+                    let name = advance()
+                    NamePattern(name.text, name.pos, nextId())
+                } else {
+                    if check(IDENTIFIER) {
+                        advance()
+                    }
+                    WildcardPattern(dots.pos)
+                }
+            } else {
+                items.add(parsePattern())
+            }
+            skipNewlines()
+            if !matches(COMMA) {
+                break
+            }
+            skipNewlines()
+        }
+        consume(RBRACKET, "Expected ']' to close the list pattern")
+        return ListPattern(items, restAt, rest, bracket.pos, nextId())
     }
 
     fn literalPattern(): LitValue {
