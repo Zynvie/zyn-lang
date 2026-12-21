@@ -112,6 +112,10 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     let operatorCalls = mutableMapOf<Int, Expr>()
     // The same for assignments: `a += b` into `a = a.plus(b)`, `a[i] = v` into a.set(i, v)
     let operatorStmts = mutableMapOf<Int, Stmt>()
+    // Values that must meet where conditions, by the value's node id: the call of the hidden function that checks
+    // the value and gives it back, like __where12(amount, "shop.zyn:8"). The code generators compile that call in the
+    // value's place, and the value itself inside it (see Checker.wrapSlot)
+    let whereWraps = mutableMapOf<Int, Expr>()
 
     fn pathOf(file: String): String {
         let slash = file.indexOf("/")

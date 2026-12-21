@@ -592,6 +592,11 @@ public final class Zyn {
         else if (e instanceof ZynExit x) message = "Runtime error: exit(" + x.code + ") was called in a test";
         else if (e instanceof StackOverflowError) message = "Runtime error: Stack overflow. Is there a recursion without an end?";
         else message = "Runtime error: " + e;
+        if (e instanceof ZynException z && z.location != null) {
+            int colon = z.location.lastIndexOf(':');
+            String code = colon < 0 ? null : codeLine(z.location.substring(0, colon), Integer.parseInt(z.location.substring(colon + 1)));
+            return message + "\n  --> " + z.location + (code == null ? "" : "\n" + code);
+        }
         for (StackTraceElement frame : e.getStackTrace()) {
             String file = frame.getFileName();
             if (file != null && file.endsWith(".zyn") && frame.getLineNumber() > 0) {

@@ -1,0 +1,68 @@
+typealias Small = Int where it < 10
+typealias Tiny = Small where it < 3
+
+fn firstOf<T>(items: List<T> where it.isNotEmpty()): T = items[0]
+fn pick(n: Tiny): Int = n
+
+class Box(let size: Int) {
+    var label: String where it.length <= 5 = "box"
+    fn resize(by: Int where it != 0): Int {
+        return size + by
+    }
+}
+
+class Pair2(var a: Int, var b: Int) where a < b {
+    init {
+        this.a = 100
+        this.a = 0
+    }
+}
+
+fn find(n: Int): Int where it > 0 {
+    if n > 5 {
+        return n
+    }
+    return -n
+}
+
+data Span(start: Int, end: Int) where start <= end
+
+class Counter(var count: Int where it >= 0) where count < 100 {
+    fn add(n: Int) {
+        count += n
+    }
+}
+
+fn main() {
+    let lo = 5
+    println(Span(1, lo).end)
+    println(runCatching({ -> Span(lo, 1) }))
+    let c = Counter(1)
+    c.add(50)
+    println(c.count)
+    println(runCatching({ -> c.add(60) }))
+    println(runCatching({ -> c.add(-200) }))
+    println(firstOf([1, 2]))
+    let none = listOf<Int>()
+    println(runCatching({ -> firstOf(none) }))
+    var k = 2
+    println(pick(k))
+    k = 5
+    println(runCatching({ -> pick(k) }))
+    let b = Box(3)
+    println(b.resize(2))
+    let zero = 0
+    println(runCatching({ -> b.resize(zero) }))
+    let long = "toolong"
+    println(runCatching({ -> b.label = long }))
+    println(Pair2(1, 2).a)
+    println(find(7))
+    println(runCatching({ -> find(0) }))
+    var sm: Small = 1
+    for _ in 0..<20 {
+        sm += 1
+        if sm > 8 { break }
+    }
+    println(sm)
+    println(runCatching({ -> sm += 5 }))
+}

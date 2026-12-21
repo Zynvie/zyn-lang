@@ -121,6 +121,30 @@ println(p == Point(1, 2))
 println(Money(1250))
 ```
 
+### Where conditions
+
+`where` after a class's header is a condition on its properties, by name. It's checked when an object is made, and again whenever one of its `var` properties is set, from outside or from a method. Properties can have their own conditions too, with `it` for the value (see [where conditions](functions.md#where-conditions)):
+
+```zyn
+class Counter(var count: Int where it >= 0, let limit: Int) where count <= limit {
+    fn add(n: Int) {
+        count += n
+    }
+}
+
+let c = Counter(0, 10)
+c.add(4)
+println(c.count)
+println(runCatching({ -> c.add(20) }))
+```
+
+```
+4
+Err(Counter needs count <= limit, but got count = 24, limit = 10)
+```
+
+The error points at the line that set the property: `count += n` here. A setting that fails leaves the property as it was. Inside `init`, the class's condition isn't checked until the object is made, so `init` can set properties one at a time.
+
 ## Inheritance
 
 Classes are *final* unless declared `open`. A class extends one superclass, calling its constructor:

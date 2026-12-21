@@ -1,7 +1,7 @@
 // What the type checker knows about names and declarations
 
 import syntax.token.{Pos}
-import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, TypeAliasNode, Expr, Block, LetDecl, Visibility}
+import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, TypeAliasNode, Expr, Block, LetDecl, Visibility, Param, WhereCond, isHiddenName}
 import check.types.{Type, SimpleType, ErrorType}
 import check.java.{JavaClass}
 import check.cheaders.{CHeader}
@@ -22,7 +22,18 @@ class Sig(let name: String, let typeParams: List<TypeParam>, let receiver: Type?
     var isBuiltin = false
     // The fn it's the signature of, if it's a fn's (for the code generator)
     var decl: FnNode? = null
+    // A constructor's declared parameters (a data type's fields, a class's constructor parameters): for their where
+    // conditions
+    var declParams: List<Param> = []
 }
+
+// A where condition a value must meet where it comes in. [what] names the place for messages ("'amount'", "Port").
+// [method]: the condition of a class, checked by its hidden method: on the new value of field [method]'s field
+// (receiver.__where12_min(value, at)), or with no [receiver] on a new object (value.__where12(at))
+data SlotCond(cond: WhereCond, what: String, receiver: Expr? = null, method: String? = null)
+
+// The hidden functions (see isHiddenName) of every file, by name: they're called from other files without imports
+let hiddenSyms = mutableMapOf<String, Sym>()
 
 // A fn's signature as its code sees it: a vararg parameter is a List of the arguments it was given
 fn Sig.varargsAsLists(): Sig {
@@ -90,6 +101,8 @@ class ClassInfo(let name: String, let typeParams: List<String>, let decl: ClassN
 // A property. Its type comes from the annotation, or is inferred from [init] when first needed
 class PropInfo(let name: String, let mutable: Bool, let init: Expr?, var type: Type?) {
     var inferring = false
+    // The where conditions of its declaration (and the class's own), for new values
+    var conds: List<SlotCond> = []
     var visibility: Visibility = Public
     // The class it's in
     var owner: ClassInfo? = null
@@ -161,6 +174,8 @@ class VarInfo(let type: Type, let mutable: Bool, let declaredType: Bool, let ori
 
     // The top-level let/var that declares it, if it is one
     var topDecl: LetDecl? = null
+    // The where conditions of its declaration: what a new value must meet
+    var conds: List<SlotCond> = []
 
     fn markUsed() {
         used = true
@@ -237,7 +252,11 @@ class Scope(let parent: Scope?) {
         if s != null {
             return s
         }
-        return parent?.lookup(name)
+        let p = parent
+        if p == null {
+            return if isHiddenName(name) { hiddenSyms[name] } else { null }
+        }
+        return p.lookup(name)
     }
 
     fn lookupType(name: String): TypeInfo? {

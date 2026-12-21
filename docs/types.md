@@ -262,6 +262,50 @@ println((settings["name"] as? String)?.uppercase())
 
 A cast can't check type arguments, so `x as List<String>` only checks that `x` is a list. Prefer `is` or `match` where you can: they can't fail.
 
+## Union types
+
+A union type is one of several types: an `Int | ParseError` is either an `Int` or a `ParseError`. It's how a function can give back different kinds of things without a wrapper type, and `match` checks that every one is handled:
+
+```zyn
+data ParseError(message: String, at: Int)
+
+fn parse(text: String): Int | ParseError {
+    for i in 0..<text.length {
+        if !text[i].isDigit() {
+            return ParseError("not a digit", i)
+        }
+    }
+    return text.toInt().getOrElse(0)
+}
+
+for text in ["42", "4x2"] {
+    match parse(text) {
+        n: Int -> println("parsed {n}")
+        ParseError(message, at) -> println("error at {at}: {message}")
+    }
+}
+```
+
+`n: Int ->` matches the `Int`s and names them; `is Int ->` matches them without a name. Leaving a type out is an error: `'match' doesn't cover every case. Missing: is ParseError`.
+
+Outside a match, `is` narrows a union like any other type, and the `else` side gets the members that are left:
+
+```zyn
+typealias Id = Int | String
+
+fn show(id: Id): String {
+    if id is Int {
+        return "#{id}"
+    }
+    return "@" + id.lowercase()
+}
+
+println(show(7))
+println(show("ANN"))
+```
+
+A union's members can be built-in types, data types, enums and classes. A nullable member makes the whole union nullable (`Int | String?` is `(Int | String)?`), and a member that fits another is left out (`Int | Any` is `Any`). Function types, type parameters and types with type arguments, like `List<Int>`, can't be members: those can't be told apart at run time. A union has no members of its own to call: check which type a value is first.
+
 ## Type inference
 
 Types of variables, of lambdas' parameters (where the function they're passed to says what they are) and of expression-bodied functions are inferred. Function parameters always have their types written, and so do the return types of block-bodied functions that return something.
@@ -290,5 +334,20 @@ fn keep(names: List<String>, check: Check<String>): List<String> = names.filter(
 println(best(["ann": [3, 9], "bob": [7]]))
 println(keep(["ann", "bob", "al"], { it.startsWith("a") }))
 ```
+
+An alias can add a [`where` condition](functions.md#where-conditions), which every value of that type must meet. It's checked wherever a value goes into the alias, so a function that takes a `Port` doesn't check it again:
+
+```zyn
+typealias Port = Int where it in 1..65535
+typealias Percent = Int where it in 0..100
+
+fn listen(port: Port): String = "listening on {port}"
+
+println(listen(8080))
+let volume: Percent = 40
+println(volume)
+```
+
+An alias of an alias keeps both conditions. A literal that doesn't fit, like `listen(0)`, is a type error.
 
 An alias can take type parameters (`Check<T>` above), and can be `private`. Other files import it like a type: `import scores.{Scores}`. It works in `is` and `as` too. Values are still made with the type's own name: `Point(1, 2)` for a `typealias Spot = Point`. An alias can't stand for itself, directly or through other aliases.

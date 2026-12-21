@@ -11,13 +11,14 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{TypeRef, Param, TypeParam, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
+import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, isHiddenName, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, markTrail, undoTo, assignable, sameType}
-import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
+import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType}
+import check.symbols.{SigParam, SigKind, Sig, SlotCond, hiddenSyms, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader, stdHint, isStdFile}
 import check.suggest.{didYouMean}
+import check.where.{Known, literalValue, conditionHolds, written}
 import check.cheaders.{CHeader, CFunction, CConstant, CKind, readHeader, cIncludeDirs}
 import paths.{absolutePath, parentOf}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
@@ -35,7 +36,7 @@ data StablePath(key: String, root: VarInfo?)
 data Facts(whenTrue: List<Fact>, whenFalse: List<Fact>)
 
 // The function being checked. [inferring]: its return type is being worked out from its body
-data FnContext(name: String, returnType: Type, isLambda: Bool, inferring: Bool)
+data FnContext(name: String, returnType: Type, isLambda: Bool, inferring: Bool, conds: List<SlotCond> = [])
 
 // What a name refers to: a symbol, or a member of `this`
 enum Resolved {
@@ -236,6 +237,11 @@ class Checker(let loader: ModuleLoader) {
     var inspectionLevels: Map<String, String> = mutableMapOf<String, String>()
     // Inspect a program even when it has errors (editors do, so the code being written is inspected too)
     var keepInspecting = false
+    // --unchecked: where conditions aren't checked when the program runs (literals still are, by the checker)
+    var uncheckedWhere = false
+    // The class whose init block is being checked: its fields' new values aren't checked against its where
+    // condition until the object is made
+    var initClass: ClassInfo? = null
     // The quick fixes of inspections' problems, by fixKey (only in editors, where the parser notes where nodes end)
     let inspectionFixes = mutableMapOf<String, List<Fix>>()
     let builtins = Scope(null)
@@ -274,6 +280,8 @@ class Checker(let loader: ModuleLoader) {
     let declTypeParams = mutableMapOf<String, List<TypeParam>>()
     // For an expression whose type is a type parameter with a bound, used before a dot: the bound, for editors
     let receiverBounds = mutableMapOf<Int, Type>()
+    // The subject of the match whose top-level pattern is being checked, for `is Int ->` to smart-cast it
+    var matchSubject: Expr? = null
     // For each call, the signature it uses (which overload, for built-ins)
     let callSigs = mutableMapOf<Int, Sig>()
     // What each call that works on a Java array does: "new" (ByteArray(n)), "toList" or "toArray" (by its call's id)
@@ -680,6 +688,8 @@ class Checker(let loader: ModuleLoader) {
     let topRefs = mutableMapOf<Int, TopDecl>()
     // Every data type, enum and class in the program, from any file. Type names are unique across files
     let allTypes = mutableMapOf<String, TypeInfo>()
+    // Every typealias, by name (for their where conditions)
+    let allAliases = mutableMapOf<String, AliasInfo>()
     let typeFiles = mutableMapOf<String, String>()
     // Each data, enum and class declaration (by its node's id) -> what it declares
     let declInfos = mutableMapOf<Int, TypeInfo>()
@@ -1072,6 +1082,30 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
+    // Int | ParseError
+    fn unionType(members: List<Type>, at: Pos): Type {
+        for m in members {
+            let n = nonNull(m)
+            if n is FnType {
+                error("A function type can't be part of a union: functions can't be told apart at run time", at)
+                return ErrorType
+            }
+            if n is ParamType {
+                error("A type parameter can't be part of a union: it isn't known at run time", at)
+                return ErrorType
+            }
+            if isJavaType(n) {
+                error("A Java type can't be part of a union", at)
+                return ErrorType
+            }
+            if simpleArgs(n).isNotEmpty() && !isUnion(n) {
+                error("{show(n)} can't be part of a union: its type arguments can't be checked at run time. Use a data type that holds it", at)
+                return ErrorType
+            }
+        }
+        return unionOf(members)
+    }
+
     fn expectArgs(name: String, args: List<Type>, count: Int, example: String, at: Pos): Type {
         if args.size == count {
             return SimpleType(name, args)
@@ -1086,6 +1120,9 @@ class Checker(let loader: ModuleLoader) {
 
     fn resolveNamed(name: String, argRefs: List<TypeRef>, at: Pos, allowBounds: Bool): Type {
         let args = argRefs.map({ a -> resolveType(a, allowBounds) })
+        if name == UNION {
+            return unionType(args, at)
+        }
         if isArrayName(name) {
             // Arrays are Java's: a program that uses them runs on the JVM
             usesJava = true
@@ -1476,6 +1513,9 @@ class Checker(let loader: ModuleLoader) {
                 defined = false
             } else {
                 scope.symbols[f.name] = FnSym(sym)
+                if isTopLevel() && isHiddenName(f.name) {
+                    hiddenSyms[f.name] = FnSym(sym)
+                }
             }
             if defined {
                 scope.pendingFunctions.add(sym)
@@ -2747,6 +2787,7 @@ class Checker(let loader: ModuleLoader) {
             return false
         }
         scope.types[t.name] = IsAlias(info)
+        allAliases[t.name] = info
         return true
     }
 
@@ -2779,6 +2820,7 @@ class Checker(let loader: ModuleLoader) {
             params.add(SigParam(info.fields[i].name, info.fields[i].type, decl.fields[i].default != null, false))
         }
         let sig = Sig(decl.name, decl.typeParams, null, params, info.type(), KindConstructor)
+        sig.declParams = decl.fields
         defineSymbol(outer, decl.name, ConstructorSym(sig, info, null, null), decl.pos)
         let typeScope = scope
         pendingDefaults.add({ ->
@@ -2983,9 +3025,12 @@ class Checker(let loader: ModuleLoader) {
         let declared = if typeAnnotation != null { resolveType(typeAnnotation) } else { null }
         let t = checkExpr(stmt.value, declared)
         var type = t
+        let conds = slotConds("'{stmt.name}'", stmt.cond, typeAnnotation)
         if declared != null {
             if !assignable(t, declared) {
                 error("Expected a value of type {show(declared)}, but got {showValue(t)}", stmt.value.pos())
+            } else {
+                wrapSlot(stmt.value, conds)
             }
             type = declared
         } else if norm(t) == tNull {
@@ -3000,6 +3045,7 @@ class Checker(let loader: ModuleLoader) {
         }
         letTypes[stmt.id] = type
         let v = VarInfo(type, stmt.mutable, declared != null, null, UnusedVariable, stmt.name, stmt.pos)
+        v.conds = conds
         v.fromJava = javaValues.containsKey(stmt.value.id())
         scope.symbols[stmt.name] = VarSym(v)
         if isTopLevel() {
@@ -3069,6 +3115,8 @@ class Checker(let loader: ModuleLoader) {
                             } else {
                                 error("'{name}' is {show(v.type)}, so it can't hold {showValue(newType)}", value.pos())
                             }
+                        } else {
+                            whereAssign(v.original().conds, target, op, value, at, assignId)
                         }
                     }
                     _ -> {
@@ -3185,6 +3233,15 @@ class Checker(let loader: ModuleLoader) {
         let newType = assignedType(op, value, found.type)
         if !assignable(newType, found.type) {
             error("'{name}' has type {show(found.type)}, so it can't hold {showValue(newType)}", value.pos())
+        } else {
+            let target = assignTarget
+            if target != null {
+                let receiver = match target {
+                    Get(obj, _, _, _, _) -> obj
+                    _ -> ThisExpr(at, nextId())
+                }
+                whereAssign(propConds(found.prop, receiver), target, op, value, assignPos ?? at, assignId)
+            }
         }
     }
 
@@ -3254,6 +3311,8 @@ class Checker(let loader: ModuleLoader) {
             error("'{ctx.name}' has no return type, so it can't return a value. Add one: fn {ctx.name}(...): {show(t)}", value.pos())
         } else if !assignable(t, expected) {
             error("'{ctx.name}' must return {show(expected)}, but got {showValue(t)}", value.pos())
+        } else {
+            wrapSlot(value, ctx.conds)
         }
     }
 
@@ -3449,7 +3508,7 @@ class Checker(let loader: ModuleLoader) {
             scope.symbols[p.name] = VarSym(pv)
             paramTypes[p.pos] = inside
         }
-        fnStack.add(FnContext(decl.name, if inferred { ErrorType } else { sig.ret }, false, inferred))
+        fnStack.add(FnContext(decl.name, if inferred { ErrorType } else { sig.ret }, false, inferred, returnConds(decl)))
         var result = tUnit
         if decl.expressionBody {
             let expr = match decl.body.statements[0] {
@@ -3459,6 +3518,8 @@ class Checker(let loader: ModuleLoader) {
             let t = checkExpr(expr, if inferred { null } else { sig.ret })
             if !inferred && !assignable(t, sig.ret) {
                 error("'{decl.name}' must return {show(sig.ret)}, but got {showValue(t)}", expr.pos())
+            } else {
+                wrapSlot(expr, fnStack.last().conds)
             }
             result = t
         } else {
@@ -3913,8 +3974,11 @@ class Checker(let loader: ModuleLoader) {
             typeParams = sig.typeParams.map({ tp -> TypeParam("{tp.name}'", tp.bound, tp.pos, tp.boundRef) })
             full = renamed
         }
-        return Sig(sig.name, typeParams, null, sig.params.map({ p -> SigParam(p.name, substitute(p.type, full), p.hasDefault, p.vararg) }),
+        let made = Sig(sig.name, typeParams, null, sig.params.map({ p -> SigParam(p.name, substitute(p.type, full), p.hasDefault, p.vararg) }),
             substitute(sig.ret, full), KindMethod)
+        // For the where conditions of its parameters
+        made.declParams = m.decl().params
+        return made
     }
 
     // Whether [t] has the type parameter [name] in it
@@ -4119,11 +4183,13 @@ class Checker(let loader: ModuleLoader) {
 
         let params = decl.params.map({ cp -> SigParam(cp.param.name, resolveType(typeRef(cp.param.type)), cp.param.default != null, false) })
         let ctorSig = Sig(decl.name, decl.typeParams, null, params, info.type(), KindConstructor)
+        ctorSig.declParams = decl.params.map({ cp -> cp.param })
         info.ctorSig = ctorSig
         for i in 0..<decl.params.size {
             let cp = decl.params[i]
             if cp.property {
                 let prop = PropInfo(cp.param.name, cp.mutable, null, params[i].type)
+                prop.conds = paramConds(cp.param)
                 prop.visibility = cp.visibility
                 prop.owner = info
                 info.properties[cp.param.name] = prop
@@ -4137,6 +4203,7 @@ class Checker(let loader: ModuleLoader) {
                     } else {
                         let typeAnnotation = l.type
                         let prop = PropInfo(l.name, l.mutable, l.value, if typeAnnotation != null { resolveType(typeAnnotation) } else { null })
+                        prop.conds = slotConds("'{l.name}'", l.cond, l.type)
                         prop.visibility = l.visibility
                         prop.owner = info
                         info.properties[l.name] = prop
@@ -4236,6 +4303,8 @@ class Checker(let loader: ModuleLoader) {
                             let t = checkExpr(l.value, declared)
                             if !assignable(t, declared) {
                                 error("Expected a value of type {show(declared)}, but got {showValue(t)}", l.value.pos())
+                            } else {
+                                wrapSlot(l.value, prop.conds)
                             }
                         } else {
                             propertyType(info, prop)
@@ -4246,7 +4315,12 @@ class Checker(let loader: ModuleLoader) {
                         }
                     }
                 }
-                InitBlock(body, _, _) -> checkBlock(body, null, false)
+                InitBlock(body, _, _) -> {
+                    let outerInit = initClass
+                    initClass = info
+                    checkBlock(body, null, false)
+                    initClass = outerInit
+                }
                 _ -> {}
             }
         }
@@ -4870,6 +4944,186 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // Checks [e], made by the checker from code that was partly checked already: [done] isn't checked again
+    // ---- where conditions ----
+
+    // The where conditions for a value going into a place declared with [cond] and of [type], which may be a
+    // typealias with its own condition (and that one's type another). [what] names the place in messages
+    fn slotConds(what: String, cond: WhereCond?, type: TypeRef?): List<SlotCond> {
+        let found = mutableListOf<SlotCond>()
+        aliasConds(type, found, 0)
+        if cond != null {
+            found.add(SlotCond(cond, what))
+        }
+        return found
+    }
+
+    fn aliasConds(type: TypeRef?, found: MutableList<SlotCond>, depth: Int) {
+        if depth > 20 {
+            return
+        }
+        match type {
+            NamedType(name, _, nullable, _) -> {
+                if nullable {
+                    return
+                }
+                let a = allAliases[name]
+                if a != null {
+                    aliasConds(a.decl.type, found, depth + 1)
+                    let c = a.decl.cond
+                    if c != null {
+                        found.add(SlotCond(c, a.name))
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    fn paramConds(p: Param): List<SlotCond> = slotConds("'{p.name}'", p.cond, p.type)
+
+    // What a fn's returned values must meet
+    fn returnConds(decl: FnNode): List<SlotCond> = if isHiddenName(decl.name) { [] } else { slotConds("The result of '{decl.name}'", decl.returnCond, decl.returnType) }
+
+    // The argument [arg] goes to parameter [index] of [sig]
+    fn whereArg(sig: Sig, index: Int, arg: Expr) {
+        if isHiddenName(sig.name) {
+            return
+        }
+        let d = sig.decl
+        let params = if d != null { d.params } else { sig.declParams }
+        if index < params.size {
+            wrapSlot(arg, paramConds(params[index]))
+        }
+    }
+
+    // A new object of a data type or class with a where condition of its own: checked once it's made
+    fn whereNew(call: CallNode, dataInfo: DataInfo?, klass: ClassInfo?, sig: Sig) {
+        let dataDecl = dataInfo?.decl
+        let invariant = if dataDecl != null { dataDecl.invariant } else { klass?.decl?.invariant }
+        if invariant == null || isError(exprTypes[call.id] ?? ErrorType) {
+            return
+        }
+        let name = dataDecl?.name ?? klass?.decl?.name ?? ""
+        // Data(1, 2) with literals: known now
+        let params = sig.declParams
+        if call.named.isEmpty() && call.args.size == params.size {
+            let names = mutableMapOf<String, Known>()
+            for i in 0..<params.size {
+                let v = literalValue(call.args[i])
+                if v != null {
+                    names[params[i].name] = v
+                }
+            }
+            if names.size == params.size {
+                let holds = conditionHolds(invariant.expr, names)
+                if holds == false {
+                    let shown = params.map({ p -> "{p.name} = {(names[p.name] ?? KnownInt(0)).written()}" }).joinToString(", ")
+                    error("{name} needs {invariant.text}, but got {shown}", call.pos)
+                    return
+                }
+                if holds == true {
+                    return
+                }
+            }
+        }
+        if uncheckedWhere {
+            return
+        }
+        let value = Call(call)
+        let at = call.pos
+        let loc = StringLit("{at.file}:{at.line}:{at.col}", at, nextId())
+        let check = if dataDecl != null {
+            Call(CallNode(Variable(invariant.hidden, at, nextId()), [value, loc], at, [], [], [], nextId()))
+        } else {
+            Call(CallNode(Get(value, invariant.hidden, at, false, nextId()), [loc], at, [], [], [], nextId()))
+        }
+        loader.whereWraps[call.id] = check
+        checkSynthetic(check, [value])
+    }
+
+    // The where conditions a new value of property [prop] must meet: its own, and its class's when it's a var
+    // ([receiver] is the object: the class's hidden method checks the condition with the new value)
+    fn propConds(prop: PropInfo, receiver: Expr): List<SlotCond> {
+        let found = mutableListOf<SlotCond>()
+        found.addAll(prop.conds)
+        let owner = prop.owner
+        let invariant = owner?.decl?.invariant
+        if owner != null && invariant != null && prop.mutable && initClass != owner {
+            found.add(SlotCond(invariant, owner.name, receiver, "{invariant.hidden}_{prop.name}"))
+        }
+        return found
+    }
+
+    // `x = value` or `x += value` where x has where conditions
+    fn whereAssign(conds: List<SlotCond>, target: Expr, op: Token, value: Expr, at: Pos, assignId: Int) {
+        if conds.isEmpty() {
+            return
+        }
+        if op.type == EQ {
+            wrapSlot(value, conds)
+            return
+        }
+        // `x += 1` is `x = x + 1`, whose new value is checked
+        var sum: Expr? = null
+        match loader.operatorStmts[assignId] {
+            AssignStmt(_, _, newValue, _, _) -> sum = newValue
+            _ -> {}
+        }
+        var newValue = sum
+        if newValue == null {
+            let made = Binary(target, arithmeticToken(op), value, op.pos, nextId())
+            checkSynthetic(made, [value])
+            loader.operatorStmts[assignId] = AssignStmt(target, Token(EQ, "=", NoValue, op.pos), made, at, assignId)
+            newValue = made
+        }
+        wrapSlot(newValue ?? value, conds)
+    }
+
+    // [value] must meet [conds] where it comes in: each is checked by its hidden function, called with the value (and
+    // where it is, for the error). A literal is checked now. With --unchecked, values aren't checked when the program
+    // runs
+    fn wrapSlot(value: Expr, conds: List<SlotCond>) {
+        if conds.isEmpty() {
+            return
+        }
+        let valueType = exprTypes[value.id()]
+        if valueType == null || isError(valueType) {
+            return
+        }
+        let known = literalValue(value)
+        let at = value.pos()
+        var inner = value
+        var made = false
+        for sc in conds {
+            if known != null && sc.receiver == null {
+                let holds = conditionHolds(sc.cond.expr, ["it": known])
+                if holds == false {
+                    error("{sc.what} needs {sc.cond.text}, but got {known.written()}", at)
+                    return
+                }
+                if holds == true {
+                    continue
+                }
+            }
+            if uncheckedWhere {
+                continue
+            }
+            let loc = StringLit("{at.file}:{at.line}:{at.col}", at, nextId())
+            let receiver = sc.receiver
+            let method = sc.method
+            inner = if receiver != null && method != null {
+                Call(CallNode(Get(receiver, method, at, false, nextId()), [inner, loc], at, [], [], [], nextId()))
+            } else {
+                Call(CallNode(Variable(sc.cond.hidden, at, nextId()), [inner, loc], at, [], [], [], nextId()))
+            }
+            made = true
+        }
+        if made {
+            loader.whereWraps[value.id()] = inner
+            checkSynthetic(inner, [value])
+        }
+    }
+
     fn checkSynthetic(e: Expr, done: List<Expr>): Type {
         operatorPositions[e.pos()] = true
         for d in done {
@@ -5078,7 +5332,9 @@ class Checker(let loader: ModuleLoader) {
                 if v == null || v.mutable || targetType == null {
                     return Facts([], [])
                 }
-                return Facts([Fact(name, targetType, v)], [])
+                // Not an Int, so the other members of an Int | String
+                let rest = remainingMembers(v.type, targetType)
+                return Facts([Fact(name, targetType, v)], if rest != null { [Fact(name, rest, v)] } else { [] })
             }
             IsExpr(value, target, _, _) if value is Get -> {
                 let path = stablePath(value)
@@ -5090,6 +5346,21 @@ class Checker(let loader: ModuleLoader) {
             }
             _ -> return Facts([], [])
         }
+    }
+
+    // What's left of a union [t] once values of type [removed] are taken out, or null when [t] isn't a union or
+    // nothing is taken out
+    fn remainingMembers(t: Type, removed: Type): Type? {
+        let n = nonNull(t)
+        if !isUnion(n) {
+            return null
+        }
+        let rest = unionMembers(n).filter({ m -> !assignable(m, removed) })
+        if rest.size == unionMembers(n).size {
+            return null
+        }
+        let left = unionOf(rest)
+        return if isNullable(t) && !isNullable(removed) { nullable(left) } else { left }
     }
 
     fn narrowedScope(facts: List<Fact>): Scope {
@@ -5461,6 +5732,8 @@ class Checker(let loader: ModuleLoader) {
                 (o is SimpleType && javaMethods(o, name).isNotEmpty())
             if isMethod {
                 error("'{name}' is a method, so it needs parentheses: .{name}()", at)
+            } else if isUnion(o) {
+                error("{show(o)} has no member '{name}': the value might be any of those types. Check which with match or 'is' first", at)
             } else {
                 error("{show(o)} has no member '{name}'{didYouMean(name, memberNames(o))}", at)
             }
@@ -5548,6 +5821,10 @@ class Checker(let loader: ModuleLoader) {
         }
         if name == "" {
             error("A value can't be cast to a function type: functions can't be checked for their parameters at run time", at)
+            return ErrorType
+        }
+        if name == UNION {
+            error("A value can't be cast to a union type. Use match, or 'is', to check each type", at)
             return ErrorType
         }
         let sym = scope.lookup(name)
@@ -5838,7 +6115,10 @@ class Checker(let loader: ModuleLoader) {
                 } else if klass != null {
                     constructorTargets[call.id] = ClassTarget(klass)
                 }
-                return callSig(sig, null, call, false)
+                let made = callSig(sig, null, call, false)
+                exprTypes[call.id] = made
+                whereNew(call, dataInfo, klass, sig)
+                return made
             }
             BuiltinSym(sigs) -> {
                 // A std module's built-in called through the module (math.sqrt(x)) needn't be in scope
@@ -6045,7 +6325,8 @@ class Checker(let loader: ModuleLoader) {
                 return ErrorType
             }
             if candidates.isEmpty() {
-                error("{show(o)} has no member '{name}'{didYouMean(name, memberNames(o))}", namePos)
+                let hint = if isUnion(o) { ": the value might be any of those types. Check which with match or 'is' first" } else { didYouMean(name, memberNames(o)) }
+                error("{show(o)} has no member '{name}'{hint}", namePos)
                 checkArgsLoosely(call)
                 result = ErrorType
             } else {
@@ -6360,6 +6641,8 @@ class Checker(let loader: ModuleLoader) {
                 } else {
                     error("Argument '{param.name}' of '{sig.name}' must be {show(expected)}, but got {showValue(t)}{arrayHint(t, expected)}", entry.arg.pos())
                 }
+            } else {
+                whereArg(sig, entry.index, entry.arg)
             }
         }
         for a in joined {
@@ -6506,7 +6789,9 @@ class Checker(let loader: ModuleLoader) {
                 let patternType = if nullHandled { nonNull(subjectType) } else { subjectType }
                 let saved = scope
                 scope = armScope
+                matchSubject = subject
                 checkPattern(pattern, patternType)
+                matchSubject = null
                 scope = saved
                 if arm.guard == null {
                     addCoverage(coverage, pattern)
@@ -6596,6 +6881,11 @@ class Checker(let loader: ModuleLoader) {
                 coverage.nullCovered = true
             }
             LiteralPattern(BoolVal(b), _) -> addNew(coverage.bools, "{b}")
+            TypePattern(_, _, _, patternId) -> match patternTargets[patternId] {
+                VariantTarget(v) -> addNew(coverage.variants, v.name)
+                TypeTarget(t) -> coverage.types.add(t)
+                _ -> {}
+            }
             _ -> {
                 let v = coveredVariant(p)
                 if v != null {
@@ -6611,7 +6901,7 @@ class Checker(let loader: ModuleLoader) {
             return null
         }
         let missing = mutableListOf<String>()
-        if isNullable(subject) && !coverage.nullCovered {
+        if isNullable(subject) && !coverage.nullCovered && !coverage.types.any({ t -> isNullable(t) }) {
             missing.add("null")
         }
         let s = nonNull(subject)
@@ -6619,7 +6909,15 @@ class Checker(let loader: ModuleLoader) {
             return null
         }
         let name = simpleName(s)
-        if s == tBool {
+        if coverage.types.any({ t -> assignable(s, t) }) {
+            // `is Shape ->` on a Shape
+        } else if isUnion(s) {
+            for m in unionMembers(s) {
+                if !memberCovered(coverage, m) {
+                    missing.add("is {show(m)}")
+                }
+            }
+        } else if s == tBool {
             for b in ["true", "false"] {
                 if !coverage.bools.contains(b) {
                     missing.add(b)
@@ -6650,6 +6948,22 @@ class Checker(let loader: ModuleLoader) {
             return null
         }
         return "'match' doesn't cover every case. Missing: {missing.joinToString(", ")}. Add {if missing.size == 1 { "it" } else { "them" }} or a '_ ->' branch"
+    }
+
+    // Whether the branches in [coverage] match every value of [m], a member of a union
+    fn memberCovered(coverage: Coverage, m: Type): Bool {
+        if coverage.types.any({ t -> assignable(m, t) }) {
+            return true
+        }
+        if m == tBool {
+            return coverage.bools.contains("true") && coverage.bools.contains("false")
+        }
+        let info = zynType(simpleName(m) ?? "")
+        return match info {
+            IsData(d) -> coverage.variants.contains(d.name)
+            IsEnum(e) -> e.variants.all({ v -> coverage.variants.contains(v.name) })
+            _ -> false
+        }
     }
 
     // True if the pattern matches every value: `_`, a binding name, or a data/variant pattern made of those
@@ -6691,8 +7005,52 @@ class Checker(let loader: ModuleLoader) {
                 checkNamePattern(name, at, patternId, subject)
             }
             ConstructorPattern(path, args, at, patternId) -> {
+                matchSubject = null
                 patternTypes[patternId] = subject
                 checkConstructorPattern(path, args, at, patternId, subject)
+            }
+            TypePattern(name, ref, at, patternId) -> checkTypePattern(name, ref, at, patternId, subject)
+        }
+    }
+
+    // `is Int ->` and `n: Int ->`
+    fn checkTypePattern(name: String?, ref: TypeRef, at: Pos, patternId: Int, subject: Type) {
+        let top = matchSubject
+        matchSubject = null
+        match ref {
+            NamedType(n, _, _, _) if n == UNION -> {
+                error("A pattern checks one type. Use a branch for each: is Int -> ..., is String -> ...", at)
+                return
+            }
+            FunctionType(_, _, _) -> {
+                error("A pattern can't check a function type: functions can't be checked for their parameters at run time", at)
+                return
+            }
+            _ -> {}
+        }
+        resolveIsTarget(ref, patternId)
+        let t = isTargetType(ref)
+        let s = nonNull(subject)
+        if t != null && !(s is ErrorType) && !(s is VarType) && !(norm(t) is ErrorType) && !assignable(t, subject) && !assignable(s, t) {
+            error("{show(subject)} is never {aType(t)}, so this never matches", at)
+        }
+        // The type the pattern's name has
+        let bound = t ?? s
+        patternTypes[patternId] = bound
+        if name != null {
+            if scope.symbols.containsKey(name) {
+                error("'{name}' is bound twice in this pattern", at)
+            }
+            scope.symbols[name] = VarSym(VarInfo(bound, false, false, null, UnusedPattern, name, at))
+        } else if top != null && t != null {
+            match top {
+                Variable(vn, _, _) -> {
+                    let v = varOf(scope.lookup(vn))
+                    if v != null && !v.mutable {
+                        scope.symbols[vn] = VarSym(narrowed(Fact(vn, t, v)))
+                    }
+                }
+                _ -> {}
             }
         }
     }
@@ -6722,7 +7080,7 @@ class Checker(let loader: ModuleLoader) {
                 }
                 define(at, declPos(sym), name)
                 if klass != null {
-                    error("Classes can't be used as patterns. Use 'is': match \{ x is {name} -> ... \}", at)
+                    error("Classes can't be used as patterns. Match the type instead: is {name} -> ..., or x: {name} -> ...", at)
                     return
                 }
                 let owner = variant?.owner?.key ?? dataInfo?.key ?? ""
@@ -6777,7 +7135,7 @@ class Checker(let loader: ModuleLoader) {
         if s is ErrorType || s is VarType {
             return
         }
-        if simpleName(s) != owner {
+        if !unionMembers(s).any({ m -> simpleName(m) == owner }) {
             error("'{name}' is a {showTypeName(owner)}, but the value being matched is a {show(subject)}", at)
         }
     }
@@ -6831,7 +7189,7 @@ class Checker(let loader: ModuleLoader) {
                     qualifiedUses[at] = true
                 }
                 if klass != null {
-                    error("Classes can't be used as patterns. Use 'is': match \{ x is {shown} -> ... \}", at)
+                    error("Classes can't be used as patterns. Match the type instead: is {shown} -> ..., or x: {shown} -> ...", at)
                     return
                 }
                 let owner = variant?.owner?.key ?? dataInfo?.key ?? ""
@@ -6858,6 +7216,8 @@ class Checker(let loader: ModuleLoader) {
 // Tracks which cases a match has handled, to find missing ones
 class Coverage {
     var catchAll = false
+    // The types that `is T ->` branches cover
+    let types = mutableListOf<Type>()
     var nullCovered = false
     let variants = mutableListOf<String>()
     let bools = mutableListOf<String>()

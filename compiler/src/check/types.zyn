@@ -98,6 +98,53 @@ fn nonNull(t: Type): Type {
 
 fn isNullable(t: Type): Bool = norm(t) is NullableType
 
+// A union type, like Int | ParseError, is a SimpleType with this name, whose arguments are its members
+let UNION = "|"
+
+fn isUnion(t: Type): Bool = simpleName(t) == UNION
+
+// The members of a union, or the type itself for any other type
+fn unionMembers(t: Type): List<Type> = if isUnion(t) { simpleArgs(t) } else { [norm(t)] }
+
+// The union of [types]: nested unions are flattened, members that fit another member are left out, and a nullable
+// member makes the whole union nullable. One member left is that type itself
+fn unionOf(types: List<Type>): Type {
+    var anyNull = false
+    let flat = mutableListOf<Type>()
+    for t in types {
+        let n = norm(t)
+        if n is ErrorType {
+            return n
+        }
+        if n is NullableType {
+            anyNull = true
+        }
+        for m in unionMembers(nonNull(n)) {
+            flat.add(m)
+        }
+    }
+    let kept = mutableListOf<Type>()
+    for i in 0..<flat.size {
+        let m = flat[i]
+        if m == tNothing {
+            continue
+        }
+        var dropped = false
+        for j in 0..<flat.size {
+            // Left out when it fits another member; of two that fit each other, the first stays
+            if i != j && assignable(m, flat[j]) && (!assignable(flat[j], m) || j < i) {
+                dropped = true
+                break
+            }
+        }
+        if !dropped {
+            kept.add(m)
+        }
+    }
+    let joined = if kept.isEmpty() { tNothing } else if kept.size == 1 { kept[0] } else { SimpleType(UNION, kept) }
+    return if anyNull { nullable(joined) } else { joined }
+}
+
 // The name of a named type, or null for other types
 fn simpleName(t: Type): String? = match norm(t) {
     SimpleType(name, _) -> name
@@ -136,6 +183,7 @@ fn showTypeName(name: String): String {
 }
 
 fn show(t: Type): String = match norm(t) {
+    SimpleType(name, args) if name == UNION -> args.joinToString(" | ", { a -> show(a) })
     SimpleType(name, args) -> {
         // A Java class: java.util.Map$Entry is shown as Map.Entry
         let shown = showTypeName(name)
@@ -146,7 +194,7 @@ fn show(t: Type): String = match norm(t) {
         let i = norm(inner)
         if i == tNothing {
             "null"
-        } else if i is FnType {
+        } else if i is FnType || isUnion(i) {
             "(" + show(i) + ")?"
         } else {
             show(i) + "?"
@@ -261,6 +309,20 @@ fn sub(actual: Type, expected: Type): Bool {
     }
     if b == tAny {
         return true
+    }
+    // A union fits where each of its members does; a value fits a union when it fits one of its members
+    if isUnion(a) {
+        return simpleArgs(a).all({ m -> sub(m, b) })
+    }
+    if isUnion(b) {
+        for m in simpleArgs(b) {
+            let mark = markTrail()
+            if sub(a, m) {
+                return true
+            }
+            undoTo(mark)
+        }
+        return false
     }
     match a {
         SimpleType(aName, aArgs) -> match b {

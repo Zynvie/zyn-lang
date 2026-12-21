@@ -4,7 +4,7 @@
 import std.math.{maxOf, minOf}
 import syntax.token.{Pos, Token, TokenType}
 import syntax.lexer.{Lexer}
-import syntax.ast.{Stmt, Expr, FnNode, pos, exprStart}
+import syntax.ast.{Stmt, Expr, FnNode, pos, exprStart, isHiddenName}
 import check.types.{Type, show}
 import check.checker.{Checker}
 import check.inspections.{NodeVisitor}
@@ -857,7 +857,7 @@ fn fnSpans(program: List<Stmt>, text: String): List<FnSpan> {
     for node in SourceIndex(program).all {
         match node {
             StmtNode(s) -> match s {
-                FnDecl(f) -> {
+                FnDecl(f) -> if !isHiddenName(f.name) {
                     // A block body ends at its }; an expression body at the end of its line
                     let end = if !f.expressionBody { bodyBrace(tokens, f.pos.line, f.pos.col) } else { null }
                     let lineLength = if f.pos.line - 1 < lines.size { utf16Length(lines[f.pos.line - 1]) } else { 0 }

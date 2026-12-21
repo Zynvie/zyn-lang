@@ -49,6 +49,14 @@ public final class Std {
 
     public static void fn_panic(String message) { throw new ZynException("Panic", message); }
 
+    /** A where condition failed: [at] ("file.zyn:12:5") is where the value came from, which is where the error is. */
+    public static void fn___whereFailed(String message, String at) {
+        ZynException e = new ZynException("Runtime error", message);
+        int colon = at.lastIndexOf(':');
+        e.location = colon < 0 ? at : at.substring(0, colon);
+        throw e;
+    }
+
     public static void fn_assert(boolean condition) {
         if (!condition) throw new ZynException("Assertion failed", "the condition was false");
     }

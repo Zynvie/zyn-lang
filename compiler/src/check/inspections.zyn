@@ -8,7 +8,7 @@
 // come with a quick fix: the edits that make the simpler form.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{operatorArity, TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, ClassNode, pos, id, stmtId, nodeEnds, parenthesized, Parens}
+import syntax.ast.{operatorArity, TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, ClassNode, pos, id, stmtId, nodeEnds, parenthesized, Parens, isHiddenName}
 import check.types.{Type, simpleName, isNullable}
 import check.symbols.{Problem}
 
@@ -390,6 +390,7 @@ fn patternShape(p: Pattern): String = match p {
     LiteralPattern(v, _) -> litShape(v)
     RangePattern(a, b, inclusive, _) -> litShape(a) + (if inclusive { ".." } else { "..<" }) + litShape(b)
     NamePattern(n, _, _) -> n
+    TypePattern(_, t, _, _) -> "is " + typeShape(t)
     ConstructorPattern(path, args, _, _) -> path.joinToString(".") + if args == null { "" } else { "(" + args.map({ a -> patternShape(a) }).joinToString(",") + ")" }
 }
 
@@ -547,6 +548,7 @@ class Inspector(
         for s in program {
             match s {
                 ImportStmt(_, _, _, _, _, _) -> imports.add(s)
+                FnDecl(f) if isHiddenName(f.name) -> {}
                 _ -> visitor.stmt(s)
             }
         }
@@ -579,6 +581,9 @@ class Inspector(
     fn patternNames(p: Pattern) {
         match p {
             NamePattern(n, _, _) -> names[n] = true
+            TypePattern(n, _, _, _) -> if n != null {
+                names[n] = true
+            }
             ConstructorPattern(path, args, _, _) -> {
                 for n in path {
                     names[n] = true
@@ -944,6 +949,10 @@ class Inspector(
     }
 
     fn fnDecl(f: FnNode, klass: ClassNode?) {
+        // The functions the parser writes for where conditions
+        if isHiddenName(f.name) {
+            return
+        }
         if !f.isOverride && !hasRealAnnotations(f.annotations) {
             valueName(f.name, f.pos, "function")
         }
@@ -2121,6 +2130,7 @@ class Inspector(
 fn bindsNames(p: Pattern?): Bool = match p {
     null -> false
     NamePattern(n, _, _) -> n.isNotEmpty() && !(n[0] >= 'A' && n[0] <= 'Z')
+    TypePattern(n, _, _, _) -> n != null
     ConstructorPattern(_, args, _, _) -> (args ?? []).any({ a -> bindsNames(a) })
     _ -> false
 }

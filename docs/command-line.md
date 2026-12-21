@@ -46,6 +46,7 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 |---|---|---|
 | `--jvm` | `run`, `test` | Compile to JVM bytecode and run that, instead of interpreting |
 | `--strict` | `run`, `test`, `build`, `check` | Warnings are errors: stop with exit code 65 if there are any (see [strict mode](projects.md#strict-mode)) |
+| `--unchecked` | `run`, `test`, `build` | Leave out the checks of [`where` conditions](functions.md#where-conditions) |
 | `--only "name"` | `test` | Run only the test with this name (in a project without a file: wherever it is) |
 | `--native` | `run`, `test`, `build` | Compile to a native executable (Zig is downloaded if needed, see [Native programs](native.md)) |
 | `--classpath <jars>` | `run`, `test`, `build` | Java libraries to use, separated by `:` (`;` on Windows). `libs/*` means every jar in `libs`, `libs/**` also those in its subfolders |

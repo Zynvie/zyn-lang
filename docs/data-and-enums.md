@@ -26,6 +26,16 @@ println(older)
 println(ada)
 ```
 
+A [`where` condition](functions.md#where-conditions) after the fields is checked whenever a value is made, with the error at the line that makes it:
+
+```zyn
+data Span(start: Int, end: Int) where start <= end
+
+println(Span(1, 5))
+let a = 9
+println(runCatching({ -> Span(a, 2) }))
+```
+
 ### Named arguments and defaults
 
 Fields can have default values, and values can be given by name:

@@ -4,7 +4,7 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos}
+import syntax.ast.{Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName}
 import report.{stop, catchingErrors, StopError}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory}
@@ -813,7 +813,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         let f = Fn(UserFn(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, here))
         define(here, decl.name, f, false, decl.pos, null)
+        // The check of a where condition, called from other files without an import
+        if isHiddenName(decl.name) {
+            hiddenFns[decl.name] = here.values[decl.name]
+        }
     }
+
+    // The hidden functions that check where conditions, by name
+    let hiddenFns = mutableMapOf<String, Slot?>()
 
     fn groupOf(value: Any?): ExtGroup? {
         if value is Fn {
@@ -1565,7 +1572,27 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // ---- Expressions ----
 
+    // Values whose where conditions are being checked: the next evaluation of each is the value itself
+    let unwrapping = mutableSetOf<Int>()
+
     fn evaluate(expr: Expr): Any? {
+        // A value that must meet where conditions: the call that checks it, which evaluates the value
+        let wrapped = loader.whereWraps[expr.id()]
+        if wrapped != null {
+            let id = expr.id()
+            if unwrapping.contains(id) {
+                unwrapping.remove(id)
+                return evaluateInner(expr)
+            }
+            unwrapping.add(id)
+            let value = evaluate(wrapped)
+            unwrapping.remove(id)
+            return value
+        }
+        return evaluateInner(expr)
+    }
+
+    fn evaluateInner(expr: Expr): Any? {
         return match expr {
             IntLit(v, _, _) -> v
             FloatLit(v, _, _) -> v
@@ -1771,7 +1798,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn isCheck(value: Any?, target: TypeRef, pos: Pos): Bool {
         match target {
             FunctionType(_, _, _) -> return value != null && isCallable(value)
-            NamedType(name, args, nullable, p) -> return isNamed(value, name, args, nullable, p, pos)
+            NamedType(name, args, nullable, p) -> {
+                if name == "|" {
+                    return args.any({ a -> isCheck(value, a, pos) })
+                }
+                return isNamed(value, name, args, nullable, p, pos)
+            }
         }
     }
 
@@ -1910,6 +1942,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
         }
         ConstructorPattern(path, args, pos, _) -> matchConstructor(path, args, pos, value, scope)
+        // `is Int` and `n: Int`
+        TypePattern(name, target, pos, _) -> {
+            if !isCheck(value, target, pos) {
+                false
+            } else {
+                if name != null {
+                    define(scope, name, value, false, pos, null)
+                }
+                true
+            }
+        }
     }
 
     fn isUpper(name: String): Bool {
@@ -2350,7 +2393,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         var callee: Any? = null
         match c.callee {
             Variable(name, pos, _) -> {
-                let found = lookup(here, name)
+                let found = lookup(here, name) ?? (if isHiddenName(name) { hiddenFns[name] } else { null })
                 if found == null {
                     err("Unknown function '{name}'", pos)
                 }
@@ -2600,6 +2643,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("maxOf", 2, 2)
         function("exit", 1, 1)
         function("__eprint", 1, 1)
+        function("__whereFailed", 2, 2)
         function("env", 1, 1)
         function("executablePath", 0, 0)
         function("readLine", 0, 0)
@@ -3623,6 +3667,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 errorOutput(strArg(a[0], "eprint", p))
                 return UNIT
             }
+            // A where condition failed: the error is where the value came from ("file.zyn:12")
+            "__whereFailed" -> {
+                let parts = strArg(a[1], "__whereFailed", p).split(":")
+                if parts.size < 3 {
+                    fail("Runtime error", strArg(a[0], "__whereFailed", p), p)
+                }
+                let file = parts.take(parts.size - 2).joinToString(":")
+                let line = parts[parts.size - 2].toInt().getOrElse(p.line)
+                let col = parts[parts.size - 1].toInt().getOrElse(1)
+                fail("Runtime error", strArg(a[0], "__whereFailed", p), Pos(line, col, file))
+            }
             "env" -> return env(strArg(a[0], "env", p))
             "executablePath" -> return executablePath()
             // A debugger's messages come on the input, so the program sees it as ended
@@ -3975,7 +4030,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 fn typeRefText(t: TypeRef): String = match t {
     NamedType(name, args, nullable, _) -> {
         let argText = if args.isEmpty() { "" } else { "<" + args.map({ a -> typeRefText(a) }).joinToString(", ") + ">" }
-        name + argText + if nullable { "?" } else { "" }
+        if name == "|" { args.map({ a -> typeRefText(a) }).joinToString(" | ") } else { name + argText + if nullable { "?" } else { "" } }
     }
     FunctionType(ps, returns, _) -> "(" + ps.map({ a -> typeRefText(a) }).joinToString(", ") + ") -> " + typeRefText(returns)
 }

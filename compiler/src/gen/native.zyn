@@ -12,7 +12,7 @@ import std.system.{exit}
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
-import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName}
+import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
@@ -736,7 +736,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
             ParamType(_) -> return "ZynVal"
             FnType(_, _) -> return "ZynVal"
             SimpleType(name, _) -> {
-                if name == "Any" || name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" || name == "Map" || name == "MutableMap" || name == "Range" || name == "Iterable" || name == "Bytes" {
+                if name == "Any" || name == UNION || name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" || name == "Map" || name == "MutableMap" || name == "Range" || name == "Iterable" || name == "Bytes" {
                     return "ZynVal"
                 }
                 if checker.dataInfo(name) != null || checker.enumInfo(name) != null || checker.classInfo(name) != null {
@@ -1599,6 +1599,9 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     // The C type an expression's value should have (void for Unit and Nothing)
     fn wanted(e: Expr): String = nc.cReturn(typeOf(e), e.pos())
 
+    // Values whose where conditions are being checked: the next time each is compiled, it's the value itself
+    let unwrapping = mutableSetOf<Int>()
+
     // C code for [e], with the C type of its Zyn type (unboxing after smart casts, for example)
     fn expr(e: Expr): String {
         let code = raw(e)
@@ -1610,6 +1613,16 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
 
     // C code for [e] and the C type it really has. Most expressions already have the wanted type
     fn raw(e: Expr): Code {
+        // A value that must meet where conditions: the call that checks it, with the value inside
+        let wrapped = nc.checker.loader.whereWraps[e.id()]
+        if wrapped != null {
+            if unwrapping.contains(e.id()) {
+                unwrapping.remove(e.id())
+            } else {
+                unwrapping.add(e.id())
+                return raw(wrapped)
+            }
+        }
         // `a + b` where a has an operator fn: the call the checker made of it
         let rewritten = nc.checker.loader.operatorCalls[e.id()]
         if rewritten != null {
@@ -1753,11 +1766,8 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 return adapt("(\{ ZynVal {v} = {boxed(value)}; {check} ? {v} : {fail}; \})", "ZynVal", wanted(e))
             }
             IsExpr(value, _, at, isId) -> {
-                match nc.checker.patternTargets[isId] {
-                    VariantTarget(v) -> return "zyn_has_shape({boxed(value)}, &{nc.shape(variantKey(v), at)})"
-                    TypeTarget(t) -> return "zyn_is_type({boxed(value)}, {cString(simpleName(nonNull(t)) ?? "")}, {isNullable(t)})"
-                    _ -> compileError("This type was never declared", at)
-                }
+                let v = fresh("is")
+                return "(\{ ZynVal {v} = {boxed(value)}; {typeTest(v, nc.checker.patternTargets[isId], at)}; \})"
             }
             _ -> {}
         }
@@ -2550,6 +2560,16 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     }
                 }
             }
+            TypePattern(name, _, at, patternId) -> {
+                let v = fresh("ty")
+                sb.append("ZynVal {v} = {boxedSubj}; if (!({typeTest(v, nc.checker.patternTargets[patternId], at)})) goto {fail}; ")
+                if name != null {
+                    let t = nc.checker.patternTypes[patternId] ?? compileError("This pattern was never type-checked", at)
+                    let c = cType(t, at)
+                    let n = declare(name, t)
+                    sb.append("{c} {n} = {adapt(v, "ZynVal", c)}; ")
+                }
+            }
             ConstructorPattern(_, args, at, patternId) -> {
                 let key = targetKey(nc.checker.patternTargets[patternId])
                 sb.append("if (!zyn_has_shape({boxedSubj}, &{nc.shape(key, at)})) goto {fail}; ")
@@ -2565,6 +2585,18 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 }
             }
         }
+    }
+
+    // C code for whether [v], a ZynVal variable, is of the type or variant [target] names
+    fn typeTest(v: String, target: Target?, at: Pos): String = match target {
+        VariantTarget(variant) -> "zyn_has_shape({v}, &{nc.shape(variantKey(variant), at)})"
+        DataTarget(info) -> "zyn_has_shape({v}, &{nc.shape(dataKey(info), at)})"
+        TypeTarget(t) -> {
+            let members = unionMembers(nonNull(t)).map({ m -> "zyn_is_type({v}, {cString(simpleName(m) ?? "")}, false)" })
+            let all = if isNullable(t) { ["zyn_is_null({v})"] + members } else { members }
+            if all.size == 1 { all[0] } else { "(" + all.joinToString(" || ") + ")" }
+        }
+        _ -> compileError("This type was never declared", at)
     }
 
     // The C name of a built-in, like zs_seq_take__i (see zyn_std.h)

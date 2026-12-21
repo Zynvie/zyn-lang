@@ -79,6 +79,25 @@ _Noreturn void zyn_error(const char* kind, const char* message, int line) {
     exit(70);
 }
 
+/* A where condition failed. [at] is where the value came from: "file.zyn:12:5" */
+_Noreturn void zs_fn___whereFailed__ss(ZynString* message, ZynString* at, int line) {
+    const char* colon = NULL;
+    /* The line's colon: the last but one */
+    const char* last = strrchr(at->data, ':');
+    for (const char* c = at->data; last != NULL && c < last; c++) {
+        if (*c == ':') colon = c;
+    }
+    if (colon != NULL) {
+        size_t n = (size_t)(colon - at->data);
+        int f = 0;
+        for (int i = 1; i < zyn_nfiles; i++) {
+            if (strlen(zyn_files[i]) == n && strncmp(zyn_files[i], at->data, n) == 0) f = i;
+        }
+        line = f * ZYN_FILE_LINES + atoi(colon + 1);
+    }
+    zyn_error("Runtime error", message->data, line);
+}
+
 _Noreturn void zyn_overflow(int line) {
     zyn_error("Runtime error", "Int overflow: the result is too large", line);
 }

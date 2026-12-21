@@ -6,7 +6,7 @@
 
 import syntax.token.{Pos, Token, TokenType}
 import syntax.lexer.{Lexer}
-import syntax.ast.{Stmt, Param, Expr, Pattern, CallNode, DataNode, Annotation, pos, id}
+import syntax.ast.{Stmt, Param, Expr, Pattern, CallNode, DataNode, Annotation, pos, id, isHiddenName}
 import check.checker.{Checker}
 import check.builtins.{PRELUDE_FILE}
 import check.modules.{isStdFile}
@@ -178,7 +178,7 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
             var kind: SymbolKind? = null
             match node {
                 StmtNode(s) -> match s {
-                    FnDecl(f) -> {
+                    FnDecl(f) -> if !isHiddenName(f.name) {
                         found.add(f.pos)
                         names.add(f.name)
                         // `let Int.doubled: Int get() = ...` is used like a property
@@ -236,6 +236,11 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
                             found.add(at)
                             names.add(name)
                         }
+                        kind = SymbolKind("variable", true)
+                    }
+                    TypePattern(name, _, at, _) -> if name != null {
+                        found.add(at)
+                        names.add(name)
                         kind = SymbolKind("variable", true)
                     }
                     _ -> {}

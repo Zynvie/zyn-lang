@@ -40,6 +40,36 @@ println(greet(greeting = "Hi", name = "Grace"))
 
 Unnamed arguments come before named ones.
 
+## Where conditions
+
+A parameter's type can say more than its type: `where` adds a condition the value must meet, with `it` for the value. The condition is checked where the value comes in, and when it doesn't hold, the error points at the call, the line that's wrong, not at the function:
+
+```zyn
+fn connect(host: String where it.isNotEmpty(), port: Int where it in 1..65535): String =
+    "{host}:{port}"
+
+println(connect("example.com", 443))
+let port = 0
+println(runCatching({ -> connect("example.com", port) }))
+```
+
+```
+example.com:443
+Err('port' needs it in 1..65535, but got 0)
+```
+
+Conditions go on:
+
+- **parameters**: `count: Int where it > 0`, checked at each call
+- **return types**: `fn find(): Int where it >= 0 { ... }`, checked at each `return`, with the error at the `return`
+- **variables and properties with a type**: `var level: Int where it in 0..10 = 5`, checked when they're set, and at each assignment after that, with the error at the assignment
+- **type aliases**: `typealias Port = Int where it in 1..65535`, checked wherever a value goes into a `Port`: a parameter, a variable, a return value (see [type aliases](types.md#type-aliases))
+- **data types and classes**: `data Span(start: Int, end: Int) where start <= end` names the fields; it's checked when a value is made, and for a class, whenever one of its `var` properties is set (see [classes](classes.md#where-conditions))
+
+When the value is a literal, the condition is checked as the program compiles: writing `connect("example.com", 0)`, with the literal `0`, is a type error, not a runtime one. A condition can use `it` (or the fields, for a data type or class), and top-level functions and values.
+
+The checks stay in release builds. `--unchecked` (for `run`, `test` and `build`) leaves them out, for code where every call counts and the conditions are known to hold.
+
 ## Any number of arguments
 
 A `vararg` parameter takes any number of arguments, none included. Inside the function it's a `List`:

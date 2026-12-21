@@ -24,7 +24,7 @@ import std.math.{minOf}
 import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
-import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
+import check.types.{Type, isUnion, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, AnnValue}
 import check.java.{JavaClass, JMethod, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
@@ -1897,6 +1897,9 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
 
     // ---- Expressions ----
 
+    // Values whose where conditions are being checked: the next time each is compiled, it's the value itself
+    let unwrapping = mutableSetOf<Int>()
+
     // The value of [e], with the Java type of its Zyn type (unboxed after smart casts, for example)
     fn expr(e: Expr): JCode = coerce(exprRaw(e, true), wanted(e))
 
@@ -1904,6 +1907,16 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn exprRaw(e: Expr, sam: Bool): JCode {
         let ch = jc.checker
         let id = e.id()
+        // A value that must meet where conditions: the call that checks it, with the value inside
+        let wrapped = ch.loader.whereWraps[id]
+        if wrapped != null {
+            if unwrapping.contains(id) {
+                unwrapping.remove(id)
+            } else {
+                unwrapping.add(id)
+                return exprRaw(wrapped, sam)
+            }
+        }
         // `a + b` where a has an operator fn: the call the checker made of it
         let rewritten = ch.loader.operatorCalls[id]
         if rewritten != null {
@@ -2973,6 +2986,15 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     }
                 }
             }
+            TypePattern(name, _, at, patternId) -> {
+                emit("if (!{typeTest(boxed, jc.checker.patternTargets[patternId], at)}) break {fail};")
+                if name != null {
+                    let t = valueJT(jc.checker.patternTypes[patternId] ?? compileError("This pattern was never type-checked", at), at)
+                    let local = javaLocal(name)
+                    emit("{javaTypeName(t)} {local} = {coerce(simpleCode(boxed, TObj), t).text};")
+                    bind(name, JVar(local, t, false, null))
+                }
+            }
             ConstructorPattern(_, args, at, patternId) -> {
                 let target = jc.checker.patternTargets[patternId]
                 match target {
@@ -3019,8 +3041,38 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     }
 
     fn isCheck(value: Expr, at: Pos, isId: Int): JCode {
-        let v = coerce(expr(value), TObj).text
-        match jc.checker.patternTargets[isId] {
+        let code = coerce(expr(value), TObj)
+        let target = jc.checker.patternTargets[isId]
+        match target {
+            TypeTarget(t) if isUnion(nonNull(t)) -> {
+                // Several tests of the same value: kept in a variable
+                var v = code.text
+                if !code.simple {
+                    v = fresh("u")
+                    emit("java.lang.Object {v} = {code.text};")
+                }
+                return plainCode(typeTest(v, target, at), TBool)
+            }
+            _ -> {}
+        }
+        return plainCode(typeTest(code.text, target, at), TBool)
+    }
+
+    // Java code for whether [v] is of the type or variant [target] names
+    fn typeTest(v: String, target: Target?, at: Pos): String {
+        match target {
+            TypeTarget(t) if isUnion(nonNull(t)) -> {
+                let members = unionMembers(nonNull(t)).map({ m -> typeTest(v, TypeTarget(m), at) })
+                let all = if isNullable(t) { ["({v} == null)"] + members } else { members }
+                return "(" + all.joinToString(" || ") + ")"
+            }
+            _ -> {}
+        }
+        return oneTypeTest(v, target, at).text
+    }
+
+    fn oneTypeTest(v: String, target: Target?, at: Pos): JCode {
+        match target {
             DataTarget(dataInfo) -> return callCode("zyn.runtime.Zyn.hasShape({v}, {jc.shape(dataKey(dataInfo), at)})", TBool)
             VariantTarget(variant) -> return callCode("zyn.runtime.Zyn.hasShape({v}, {jc.shape(variantKey(variant), at)})", TBool)
             TypeTarget(t) -> {

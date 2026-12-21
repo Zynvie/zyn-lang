@@ -1,0 +1,64 @@
+data ParseError(message: String, at: Int)
+
+enum Color {
+    Red
+    Green
+}
+
+fn parse(text: String): Int | ParseError {
+    for i in 0..<text.length {
+        if !text[i].isDigit() {
+            return ParseError("not a digit", i)
+        }
+    }
+    return text.toInt().getOrElse(0)
+}
+
+fn describe(value: Int | String | Bool): String = match value {
+    n: Int -> "the number {n + 1}"
+    s: String -> "the text '{s.uppercase()}'"
+    is Bool -> "a yes or no"
+}
+
+fn label(x: Int | Color | Nothing?): String = match x {
+    null -> "nothing"
+    Red -> "red"
+    Green -> "green"
+    n: Int -> "{n * 2}"
+}
+
+typealias Id = Int | String
+
+fn show(id: Id): String {
+    if id is Int {
+        return "#{id + 0}"
+    }
+    return "@" + id.lowercase()
+}
+
+fn main() {
+    for text in ["42", "4x2"] {
+        match parse(text) {
+            n: Int -> println("parsed {n}")
+            ParseError(message, at) -> println("error at {at}: {message}")
+        }
+    }
+    println(describe(3))
+    println(describe("hi"))
+    println(describe(true))
+    println(label(null))
+    println(label(Red))
+    println(label(21))
+    println(show(7))
+    println(show("ANN"))
+    let ids: List<Id> = [1, "two", 3]
+    println(ids)
+    var current: Int | String = 1
+    current = "now text"
+    println(current)
+    let r = parse("12")
+    println(r is Int)
+    println(r is ParseError)
+    let both: Int | String = if ids.size > 2 { 5 } else { "few" }
+    println(both)
+}

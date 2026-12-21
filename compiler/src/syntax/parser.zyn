@@ -7,7 +7,7 @@
 import std.math.{maxOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
 import syntax.lexer.{Lexer}
-import syntax.ast.{TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id}
+import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id}
 import report.{syntaxError, catchingErrors, StopError}
 
 // [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
@@ -117,6 +117,12 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // Parentheses turn it back on: `if list.any({ it > 3 }) { ... }`
     var allowTrailingLambda = true
 
+    // The hidden functions that check where conditions (see whereFn). They go at the end of the file
+    let hiddenFns = mutableListOf<Stmt>()
+
+    // The type parameters of the class whose body is being parsed: its methods' where conditions may use them
+    var classTypeParams: List<TypeParam> = listOf()
+
     fn parseProgram(): List<Stmt> {
         let statements = mutableListOf<Stmt>()
         skipNewlines()
@@ -132,6 +138,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
             skipNewlines()
         }
+        statements.addAll(hiddenFns)
+        hiddenFns.clear()
         return statements
     }
 
@@ -256,6 +264,129 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     }
 
     // `typealias Name = ...`: typealias is a word only there, so it can still be a name elsewhere
+    // ---- where conditions ----
+
+    // `where` is a word only after a type, so it can still be a name elsewhere
+    fn isWhere(): Bool = check(IDENTIFIER) && peek().text == "where"
+
+    // `where cond` after a type, or null. The condition is parsed again for each hidden function that checks it
+    // (see conditionAgain), so each has its own nodes
+    fn whereCond(): WhereCond? {
+        if signatures || !isWhere() {
+            return null
+        }
+        let keyword = advance()
+        let start = current
+        let expr = headerExpression()
+        let name = "__where{nextId()}"
+        whereStarts[name] = start
+        return WhereCond(expr, tokensText(start, current), name, keyword.pos)
+    }
+
+    // Where each where condition's tokens start, by its hidden function's name
+    let whereStarts = mutableMapOf<String, Int>()
+
+    // A new copy of [cond]'s expression, parsed again from its tokens
+    fn conditionAgain(cond: WhereCond): Expr {
+        let saved = current
+        current = whereStarts[cond.hidden] ?? current
+        let expr = headerExpression()
+        current = saved
+        return expr
+    }
+
+    // The source of tokens [from] until [to], with spaces where they're usually written
+    fn tokensText(from: Int, to: Int): String {
+        let sb = StringBuilder()
+        var previousType: TokenType? = null
+        for i in from..<to {
+            let t = tokens[i]
+            if t.type == NEWLINE {
+                continue
+            }
+            let p = previousType
+            if p != null && spacedBetween(p, t.type) {
+                sb.append(" ")
+            }
+            sb.append(t.text)
+            previousType = t.type
+        }
+        return sb.toString()
+    }
+
+    fn spacedBetween(a: TokenType, b: TokenType): Bool {
+        if b == RPAREN || b == RBRACKET || b == COMMA || b == DOT || b == QUESTION_DOT || b == DOT_DOT || b == DOT_DOT_LT {
+            return false
+        }
+        if a == LPAREN || a == LBRACKET || a == DOT || a == QUESTION_DOT || a == BANG || a == DOT_DOT || a == DOT_DOT_LT {
+            return false
+        }
+        // A call: isValid(it)
+        return !(b == LPAREN && (a == IDENTIFIER || a == RPAREN))
+    }
+
+    // A hidden function that checks a where condition: `fn __where12(it: Int, at: String): Int`, which stops the
+    // program with "[what] needs [text], but got ..." (where it came from is [at]) if [condition] is false, and
+    // otherwise returns [result]. The type checker puts calls to it where values come in
+    // Its own nodes are placed in column 0 of the condition's line, where editors never look for one
+    fn whereFn(name: String, params: List<Param>, returns: TypeRef, typeParams: List<TypeParam>, condition: Expr, message: List<TemplatePart>, result: Expr, before: List<Stmt>, at: Pos): FnNode {
+        let fail = Call(CallNode(Variable("__whereFailed", at, nextId()), [StringTemplate(message, at, nextId()), Variable("at", at, nextId())], at, [], [], [], nextId()))
+        let passing = IfExpr(condition, Block([ReturnStmt(result, at, nextId())], at), null, at, nextId())
+        let body = before + [ExprStmt(passing, at, nextId()), ExprStmt(fail, at, nextId())]
+        return FnNode(name, params, returns, Block(body, at), false, at, typeParams, null, false, false, false, [], nextId())
+    }
+
+    // Where the nodes a where condition's hidden function adds go: column 0 of the condition's line
+    fn hiddenPos(cond: WhereCond): Pos = Pos(cond.pos.line, 0, cond.pos.file)
+
+    // The hidden function for `name: Type where ...`, a parameter or a variable: it takes the value as `it`
+    fn valueWhereFn(what: String, type: TypeRef, cond: WhereCond, hidden: String, typeParams: List<TypeParam>): FnNode {
+        let at = hiddenPos(cond)
+        let used = typeParams.filter({ tp -> mentions(type, tp.name) })
+        let params = [Param("it", type, at, null, false), Param("at", NamedType("String", [], false, at), at, null, false)]
+        let message = [TextChunk("{what} needs {cond.text}, but got "), ExprChunk(shown(Variable("it", at, nextId())))]
+        return whereFn(hidden, params, type, used, conditionAgain(cond), message, Variable("it", at, nextId()), [], at)
+    }
+
+    // Hidden functions for the where conditions of [params], and of the result: [returnCond] on [returns]
+    fn addWhereFns(fnName: String, params: List<Param>, typeParams: List<TypeParam>, returns: TypeRef?, returnCond: WhereCond?) {
+        for p in params {
+            let cond = p.cond
+            let type = p.type
+            if cond != null && type != null {
+                hiddenFns.add(FnDecl(valueWhereFn("'{p.name}'", type, cond, cond.hidden, typeParams)))
+            }
+        }
+        if returnCond != null && returns != null {
+            hiddenFns.add(FnDecl(valueWhereFn("The result of '{fnName}'", returns, returnCond, returnCond.hidden, typeParams)))
+        }
+    }
+
+    // Whether [type] uses the type parameter [name]
+    fn mentions(type: TypeRef, name: String): Bool = match type {
+        NamedType(n, args, _, _) -> n == name || args.any({ a -> mentions(a, name) })
+        FunctionType(params, returns, _) -> params.any({ a -> mentions(a, name) }) || mentions(returns, name)
+    }
+
+    // "min = {min}, max = {max}": the fields, for the message of a type's where condition
+    fn fieldsMessage(intro: String, names: List<String>, at: Pos): List<TemplatePart> {
+        let parts = mutableListOf<TemplatePart>()
+        for i in 0..<names.size {
+            parts.add(TextChunk((if i == 0 { intro } else { ", " }) + "{names[i]} = "))
+            parts.add(ExprChunk(shown(Variable(names[i], at, nextId()))))
+        }
+        if names.isEmpty() {
+            parts.add(TextChunk(intro.trimEnd()))
+        }
+        return parts
+    }
+
+    // __whereShow(value): how a value is shown in the message (a String in quotes)
+    fn shown(value: Expr): Expr = Call(CallNode(Variable("__whereShow", value.pos(), nextId()), [value], value.pos(), [], [], [], nextId()))
+
+    // The type [name]<T, ...> itself
+    fn selfType(name: String, typeParams: List<TypeParam>, at: Pos): TypeRef = NamedType(name, typeParams.map({ tp -> NamedType(tp.name, [], false, at) }), false, at)
+
     fn isTypeAliasKeyword(): Bool = check(IDENTIFIER) && peek().text == "typealias" && tokens[current + 1].type == IDENTIFIER
 
     fn typeAliasDeclaration(keyword: Token): Stmt {
@@ -263,7 +394,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let typeParams = typeParameters()
         consume(EQ, "Expected '=' and the type it stands for, like: typealias {name.text} = Int")
         let type = typeRef()
-        return TypeAliasDecl(TypeAliasNode(name.text, typeParams, type, keyword.pos, nextId()))
+        let cond = whereCond()
+        if cond != null {
+            hiddenFns.add(FnDecl(valueWhereFn(name.text, selfType(name.text, typeParams, name.pos), cond, cond.hidden, typeParams)))
+        }
+        return TypeAliasDecl(TypeAliasNode(name.text, typeParams, type, keyword.pos, nextId(), cond = cond))
     }
 
     // `operator fn`: operator is a word only there, so it can still be a name elsewhere
@@ -348,11 +483,18 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         let name = consume(IDENTIFIER, "Expected a variable name after '{keyword.text}'")
         let type = if matches(COLON) { typeRef() } else { null }
+        if type == null && isWhere() {
+            syntaxError("A where condition goes after the type, so write the type: {keyword.text} {name.text}: Int where ...", peek().pos)
+        }
+        let cond = whereCond()
+        if cond != null && type != null {
+            hiddenFns.add(FnDecl(valueWhereFn("'{name.text}'", type, cond, cond.hidden, classTypeParams)))
+        }
         if !check(EQ) {
             syntaxError("Variables need a starting value, like: {keyword.text} {name.text} = ...", peek().pos)
         }
         advance()
-        return LetStmt(LetDecl(name.text, mutable, type, expression(), keyword.pos, listOf(), nextId()))
+        return LetStmt(LetDecl(name.text, mutable, type, expression(), keyword.pos, listOf(), nextId(), cond = cond))
     }
 
     // `let Int.seconds: Duration get() = Duration(this * 1_000_000_000)`: a property added to a type, worked out
@@ -458,6 +600,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         consume(LPAREN, "Expected '(' after the function name")
         let params = parameterList("parameter", false)
         let returnType = if matches(COLON) { typeRef() } else { null }
+        let returnCond = if returnType != null { whereCond() } else { null }
+        if !signatures {
+            addWhereFns(name.text, params, typeParams + classTypeParams, returnType, returnCond)
+        }
         if signatures {
             return FnNode(name.text, params, returnType, Block(listOf(), keyword.pos), false, keyword.pos, typeParams, receiver, false, false, false, listOf(), nextId())
         }
@@ -489,7 +635,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         inFunction = wasInFunction
         inLambda = wasInLambda
         loopDepth = outerLoopDepth
-        return result ?? syntaxError("unreachable", keyword.pos)
+        let made = result ?? syntaxError("unreachable", keyword.pos)
+        return if returnCond != null { made.copy(returnCond = returnCond) } else { made }
     }
 
     // In `fn String.shout()` or `fn List<T>.second<T>()`, parses the type before the dot
@@ -559,6 +706,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                     syntaxError("Duplicate {what} '{name.text}'", name.pos)
                 }
                 let type = typeRef()
+                let cond = whereCond()
                 let default = if matches(EQ) { expression() } else { null }
                 if varargToken != null && default != null {
                     syntaxError("A vararg parameter can't have a default: it's an empty list when no arguments are given", default.pos())
@@ -568,7 +716,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 }
                 // With no arguments for it, a vararg parameter is an empty list
                 let given = if varargToken != null && !signatures { ListLit(listOf(), name.pos, nextId()) } else { default }
-                params.add(Param(name.text, type, name.pos, given, vararg))
+                params.add(Param(name.text, type, name.pos, given, vararg, cond))
                 if stopAfterOne {
                     return params
                 }
@@ -590,10 +738,22 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let typeParams = typeParameters()
         consume(LPAREN, "Expected '(' and the fields, like: data {name.text}(x: Int)")
         let fields = parameterList("field", false)
+        addWhereFns(name.text, fields, typeParams, null, null)
+        let invariant = whereCond()
         if check(LBRACE) {
             syntaxError("Data types can't have a body. Add methods with extension functions: fn {name.text}.describe(): String = ...", peek().pos)
         }
-        return DataDecl(DataNode(name.text, fields, keyword.pos, typeParams, nextId()))
+        if invariant != null {
+            // fn __where12(it: Span, at: String): Span { let start: Int = it.start; ... }: the fields by their names
+            let at = hiddenPos(invariant)
+            let names = fields.map({ f -> f.name })
+            let lets = fields.map({ f -> LetStmt(LetDecl(f.name, false, f.type, Get(Variable("it", at, nextId()), f.name, at, false, nextId()), at, listOf(), nextId())) })
+            let self = selfType(name.text, typeParams, at)
+            let params = [Param("it", self, at, null, false), Param("at", NamedType("String", [], false, at), at, null, false)]
+            let message = fieldsMessage("{name.text} needs {invariant.text}, but got ", names, at)
+            hiddenFns.add(FnDecl(whereFn(invariant.hidden, params, self, typeParams, conditionAgain(invariant), message, Variable("it", at, nextId()), lets, at)))
+        }
+        return DataDecl(DataNode(name.text, fields, keyword.pos, typeParams, nextId(), invariant = invariant))
     }
 
     fn enumDeclaration(): Stmt {
@@ -631,6 +791,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let what = if isInterface { "interface" } else { "class" }
         let name = consume(IDENTIFIER, "Expected a name after '{what}'")
         let typeParams = typeParameters()
+        let outerClassTypeParams = classTypeParams
+        classTypeParams = typeParams
 
         let params = mutableListOf<ClassParam>()
         if check(LPAREN) {
@@ -659,6 +821,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 }
             }
             consume(RPAREN, "Expected ')' after the constructor parameters")
+            addWhereFns(name.text, params.map({ c -> c.param }), typeParams, null, null)
         }
 
         let supers = mutableListOf<SuperRef>()
@@ -686,6 +849,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
         }
 
+        let invariant = if isInterface { null } else { whereCond() }
         let members = mutableListOf<Stmt>()
         if check(LBRACE) {
             let openBrace = advance()
@@ -702,7 +866,54 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
             advance()
         }
-        return ClassDecl(ClassNode(name.text, typeParams, params, supers, members, isOpen, isInterface, keyword.pos, listOf(), nextId()))
+        if invariant != null {
+            members.addAll(invariantFns(name.text, typeParams, params, members, invariant))
+        }
+        classTypeParams = outerClassTypeParams
+        return ClassDecl(ClassNode(name.text, typeParams, params, supers, members, isOpen, isInterface, keyword.pos, listOf(), nextId(), invariant = invariant))
+    }
+
+    // The hidden methods that check a class's where condition: `fn __where12(at: String): Range` for a new object, and
+    // for each var field `fn __where12_min(min: Int, at: String): Int`, for a new value of that field (the parameter
+    // stands for the field in the condition)
+    fn invariantFns(className: String, typeParams: List<TypeParam>, params: List<ClassParam>, members: List<Stmt>, invariant: WhereCond): List<Stmt> {
+        let at = hiddenPos(invariant)
+        let names = mutableListOf<String>()
+        let vars = mutableListOf<Param>()
+        for cp in params {
+            if cp.property {
+                names.add(cp.param.name)
+                if cp.mutable {
+                    vars.add(cp.param)
+                }
+            }
+        }
+        for m in members {
+            match m {
+                LetStmt(d) -> {
+                    names.add(d.name)
+                    if d.mutable {
+                        let type = d.type
+                        if type == null {
+                            problem("'{d.name}' needs its type written, like: var {d.name}: Int = ..., because {className} has a where condition", d.pos)
+                        } else {
+                            vars.add(Param(d.name, type, d.pos, null, false))
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+        let stringType = NamedType("String", [], false, at)
+        let message = fieldsMessage("{className} needs {invariant.text}, but got ", names, at)
+        let fns = mutableListOf<Stmt>()
+        fns.add(FnDecl(whereFn(invariant.hidden, [Param("at", stringType, at, null, false)], selfType(className, typeParams, at), [], conditionAgain(invariant), message, ThisExpr(at, nextId()), [], at)))
+        for v in vars {
+            let type = v.type ?? stringType
+            let params = [Param(v.name, type, at, null, false), Param("at", stringType, at, null, false)]
+            fns.add(FnDecl(whereFn("{invariant.hidden}_{v.name}", params, type, [], conditionAgain(invariant), fieldsMessage("{className} needs {invariant.text}, but got ", names, at), Variable(v.name, at, nextId()), [], at)))
+        }
+        return fns
     }
 
     fn classMember(isInterface: Bool): Stmt {
@@ -1011,7 +1222,21 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     // ---- Types ----
 
+    // A type, or a union of types: Int | ParseError. A union is a NamedType named "|" whose arguments are its members
     fn typeRef(): TypeRef {
+        let first = singleTypeRef()
+        if !check(BAR) {
+            return first
+        }
+        let members = mutableListOf(first)
+        while matches(BAR) {
+            skipNewlines()
+            members.add(singleTypeRef())
+        }
+        return NamedType("|", members, false, first.pos())
+    }
+
+    fn singleTypeRef(): TypeRef {
         if check(LPAREN) {
             let openBrace = advance()
             let params = mutableListOf<TypeRef>()
@@ -1041,6 +1266,22 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // Like typeRef, for trying whether a type comes next: null (with [current] anywhere) where typeRef would
     // report an error
     fn tryTypeRef(): TypeRef? {
+        let first = trySingleTypeRef()
+        if first == null || !check(BAR) {
+            return first
+        }
+        let members = mutableListOf<TypeRef>(first)
+        while matches(BAR) {
+            let next = trySingleTypeRef()
+            if next == null {
+                return null
+            }
+            members.add(next)
+        }
+        return NamedType("|", members, false, first.pos())
+    }
+
+    fn trySingleTypeRef(): TypeRef? {
         if check(LPAREN) {
             let openBrace = advance()
             let params = mutableListOf<TypeRef>()
@@ -1640,6 +1881,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if check(IDENTIFIER) && token.text == "_" {
             advance()
             return WildcardPattern(token.pos)
+        }
+        // `is Int` checks the type; `n: Int` also names the value
+        if matches(IS) {
+            return TypePattern(null, typeRef(), token.pos, nextId())
+        }
+        if check(IDENTIFIER) && tokens[current + 1].type == COLON {
+            advance()
+            advance()
+            return TypePattern(token.text, typeRef(), token.pos, nextId())
         }
         if check(IDENTIFIER) {
             let path = mutableListOf(advance().text)

@@ -73,7 +73,15 @@ fn TypeRef.pos(): Pos = match this {
 
 // A function, lambda or data field parameter. Lambda parameters may leave out the type. A [vararg] parameter (the
 // last one of a function) takes any number of arguments, and is a List inside the function
-data Param(name: String, type: TypeRef?, pos: Pos, default: Expr?, vararg: Bool)
+data Param(name: String, type: TypeRef?, pos: Pos, default: Expr?, vararg: Bool, cond: WhereCond? = null)
+
+// `where it > 0` after a type: a condition values must meet where they come in (arguments, assignments, returned
+// values). [text] is how it's written, for messages; [hidden] names the hidden function the parser made to check it
+// (see Parser.whereFn): `fn __where12(it: Int, at: String): Int`, called with the value and where it came from
+data WhereCond(expr: Expr, text: String, hidden: String, pos: Pos)
+
+// Hidden functions the parser makes, like the checks of where conditions: not shown in editors
+fn isHiddenName(name: String): Bool = name.startsWith("__where")
 
 // A generic type parameter: the `T` in `fn first<T>(...)`. [bound] limits what T can be (built-ins only)
 // [bound] is a built-in bound (Number or Comparable); [boundRef] is any other type written after the colon, like <T: Shape>
@@ -218,6 +226,8 @@ enum Pattern {
     NamePattern(name: String, pos: Pos, id: Int)
     // `Circle(r)`, `Shape.Circle(r)` or `Color.Red`. [args] is null when there are no parentheses
     ConstructorPattern(path: List<String>, args: List<Pattern>?, pos: Pos, id: Int)
+    // `is Int`, or `n: Int`, which also names the value: matches values of that type
+    TypePattern(name: String?, type: TypeRef, pos: Pos, id: Int)
 }
 
 fn Pattern.pos(): Pos = match this {
@@ -226,6 +236,7 @@ fn Pattern.pos(): Pos = match this {
     RangePattern(_, _, _, p) -> p
     NamePattern(_, p, _) -> p
     ConstructorPattern(_, _, p, _) -> p
+    TypePattern(_, _, p, _) -> p
 }
 
 // ---- Statements ----
@@ -265,7 +276,7 @@ enum Stmt {
     TestDecl(name: String, body: Block, pos: Pos, id: Int)
 }
 
-data LetDecl(name: String, mutable: Bool, type: TypeRef?, value: Expr, pos: Pos, annotations: List<Annotation>, id: Int, visibility: Visibility = Public)
+data LetDecl(name: String, mutable: Bool, type: TypeRef?, value: Expr, pos: Pos, annotations: List<Annotation>, id: Int, visibility: Visibility = Public, cond: WhereCond? = null)
 
 // Who can use a declaration: anyone (Public), only its file or class (Private), or the files in its file's folder and
 // the folders below it (Protected; for a class member, its subclasses too)
@@ -306,6 +317,8 @@ data FnNode(
     isOperator: Bool = false,
     // `let Int.seconds: Duration get() = ...`: an extension property, used without parentheses
     isProperty: Bool = false,
+    // `fn f(): Int where it > 0`: what each returned value must meet
+    returnCond: WhereCond? = null,
 )
 
 // The functions `operator fn` can declare, and the operators that use them
@@ -330,9 +343,10 @@ fn operatorArity(name: String): Int? = match name {
     _ -> if name.startsWith("component") && name.length > 9 && name.substring(9).toIntOrNull() != null { 0 } else { null }
 }
 
-data TypeAliasNode(name: String, typeParams: List<TypeParam>, type: TypeRef, pos: Pos, id: Int, visibility: Visibility = Public)
+data TypeAliasNode(name: String, typeParams: List<TypeParam>, type: TypeRef, pos: Pos, id: Int, visibility: Visibility = Public, cond: WhereCond? = null)
 
-data DataNode(name: String, fields: List<Param>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public)
+// [invariant]: `data Span(start: Int, end: Int) where start <= end`, checked each time one is made
+data DataNode(name: String, fields: List<Param>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public, invariant: WhereCond? = null)
 
 data EnumNode(name: String, variants: List<EnumVariantDecl>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public)
 
@@ -352,6 +366,8 @@ data ClassNode(
     annotations: List<Annotation>,
     id: Int,
     visibility: Visibility = Public,
+    // `class Range(var min: Int, var max: Int) where min <= max`: checked when one is made and when a field changes
+    invariant: WhereCond? = null,
 )
 
 // A constructor parameter. With `let`/`var` it's also a property

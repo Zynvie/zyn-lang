@@ -51,6 +51,8 @@ fn next(light: Light): Light = match light {
 | `Circle(r)` | That enum case, naming its fields |
 | `Circle` | That enum case, whatever its fields |
 | `User(name, _)` | A data value, naming its fields |
+| `is Int` | A value of that type |
+| `n: Int` | A value of that type, and gives it the name `n` |
 | `pattern if condition` | The pattern, when the condition is also true |
 
 Patterns nest: `Login(User(name, _))` matches a `Login` whose user it names `name`.
@@ -154,18 +156,18 @@ let x = -4
 println(match { x > 0 -> "positive", x < 0 -> "negative", _ -> "zero" })
 ```
 
-## Classes
+## Types
 
-Objects of classes aren't patterns; check their type with `is` in a `match` without a value:
+`is Dog` matches values of a type, and `d: Dog` also names them. This is how objects of classes are matched, and how [union types](types.md#union-types) are taken apart:
 
 ```zyn
 open class Animal(let name: String)
 class Dog(name: String) : Animal(name)
 class Cat(name: String) : Animal(name)
 
-fn sound(a: Animal): String = match {
-    a is Dog -> "{a.name} says woof"
-    a is Cat -> "{a.name} says meow"
+fn sound(a: Animal): String = match a {
+    d: Dog -> "{d.name} says woof"
+    is Cat -> "{a.name} says meow"
     _ -> "..."
 }
 

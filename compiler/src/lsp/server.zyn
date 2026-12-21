@@ -16,7 +16,7 @@ import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader, javaClassesFor, stdBuiltinNames, stdModuleNames, isStdFile, stdModuleSource}
 import check.builtins.{STD_MODULES}
-import syntax.ast.{Stmt, Expr, Pattern, TypeRef, CallNode, ClassNode, FnNode, Visibility, keyword, pos, id}
+import syntax.ast.{Stmt, Expr, Pattern, TypeRef, CallNode, ClassNode, FnNode, Visibility, keyword, pos, id, isHiddenName}
 import check.checker.{Checker, checkInterrupt, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
 import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tInt, tUnit, tNothing}
@@ -1567,6 +1567,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 ParamNode(param) -> param.name
                 PatternNode(pattern) -> match pattern {
                     NamePattern(n, _, _) -> n
+                    TypePattern(n, _, _, _) -> n
                     _ -> null
                 }
                 VariantNode(v) -> v.name
@@ -1671,6 +1672,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             ParamNode(param) -> typed(param.name, c.paramTypes[param.pos])
             PatternNode(pattern) -> match pattern {
                 NamePattern(n, _, patternId) -> typed(n, c.patternTypes[patternId])
+                TypePattern(n, _, _, patternId) -> if n != null { typed(n, c.patternTypes[patternId]) } else { null }
                 _ -> null
             }
             StmtNode(s) -> match s {
@@ -2619,6 +2621,7 @@ class LanguageServer(let output: (Json) -> Unit) {
     fn documentSymbol(a: Analysis, s: Stmt, inClass: Bool): Json? {
         let c = a.checker
         return match s {
+            FnDecl(f) if isHiddenName(f.name) -> null
             FnDecl(f) -> {
                 let signature = fnSignature(f)
                 let detail = signature.substring(minOf(signature.length, signature.indexOf("(")))
@@ -2744,8 +2747,10 @@ class LanguageServer(let output: (Json) -> Unit) {
         let symbol = { name: String, kind: Int, p: Pos, container: String? ->
             let line = p.line - 1
             let col = p.col - 1
-            result.add(jobj(["name": jstr(name), "kind": jint(kind), "containerName": jstrOrNull(container),
-                "location": jobj(["uri": jstr(uri), "range": range(line, col, line, col + utf16Length(name))])]))
+            if !isHiddenName(name) {
+                result.add(jobj(["name": jstr(name), "kind": jint(kind), "containerName": jstrOrNull(container),
+                    "location": jobj(["uri": jstr(uri), "range": range(line, col, line, col + utf16Length(name))])]))
+            }
         }
         for s in program {
             match s {
@@ -3371,6 +3376,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             PatternNode(pattern) -> match pattern {
                 NamePattern(_, _, i) -> c.patternTypes[i]
+                TypePattern(_, _, _, i) -> c.patternTypes[i]
                 _ -> null
             }
             _ -> null

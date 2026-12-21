@@ -98,15 +98,27 @@ let MODULE_COMMANDS = ["build", "run", "test", "check", "deps", "clean", "prepar
 
 // --strict: warnings are errors, as with project \{ strict = true \}
 var strictFlag = false
+// --unchecked: where conditions aren't checked when the program runs
+var uncheckedFlag = false
 // The warnings shown so far (zyn check of a project checks a file imported by others more than once)
 let shownWarnings = mutableMapOf<String, Bool>()
 
-fn command(given: List<String>) {
+fn command(all: List<String>) {
+    let unchecked = match all[0] {
+        "build" -> all.contains("--unchecked")
+        "test" -> all.contains("--unchecked")
+        "run" -> flagBeforeFile(all, "--unchecked")
+        _ -> false
+    }
+    if unchecked {
+        uncheckedFlag = true
+    }
+    let given = if unchecked { withoutFirst(all, "--unchecked") } else { all }
     let strict = match given[0] {
         "build" -> given.contains("--strict")
         "test" -> given.contains("--strict")
         "check" -> given.contains("--strict")
-        "run" -> strictBeforeFile(given)
+        "run" -> flagBeforeFile(given, "--strict")
         _ -> false
     }
     let args = if strict {
@@ -236,9 +248,9 @@ fn command(given: List<String>) {
 }
 
 // zyn run --strict app.zyn: the flag is zyn's when it comes before the file (after, it's the program's)
-fn strictBeforeFile(args: List<String>): Bool {
+fn flagBeforeFile(args: List<String>, flag: String): Bool {
     for a in args.drop(1) {
-        if a == "--strict" {
+        if a == flag {
             return true
         }
         if a.endsWith(".zyn") {
@@ -277,7 +289,8 @@ let USAGE = [
     "       zyn dap",
     "       zyn project [FOLDER] [-Pkey=value]",
     "       zyn -C FOLDER ...  (as if started in FOLDER)",
-    "(--strict, with run, test, build or check: warnings are errors.)",
+    "(--strict, with run, test, build or check: warnings are errors. --unchecked, with run, test or build: where",
+    "conditions aren't checked while the program runs.)",
     "(In a project, a folder with a build.zyn, FILE can be left out. With modules, zyn build :NAME, zyn run :NAME and",
     "the other project commands work on the module NAME.)",
 ].joinToString("\n")
@@ -1091,7 +1104,8 @@ fn checkCommand(args: List<String>) {
 
 // Runs zyn (this program) with [args] in [folder]: its exit code
 fn runZyn(given: List<String>, folder: String): Int {
-    let args = if strictFlag && ["build", "test", "run", "check"].contains(given[0]) { [given[0], "--strict"] + given.drop(1) } else { given }
+    let withStrict = if strictFlag && ["build", "test", "run", "check"].contains(given[0]) { [given[0], "--strict"] + given.drop(1) } else { given }
+    let args = if uncheckedFlag && ["build", "test", "run"].contains(given[0]) { [given[0], "--unchecked"] + withStrict.drop(1) } else { withStrict }
     return runZynWith(args, folder)
 }
 
@@ -1896,6 +1910,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     let checker = Checker(ModuleLoader(target.root, generatedModules(target.project, target.root), false, target.classpath, target.libraries))
     // The file as imports would name it, for private and protected declarations
     checker.inspectionLevels = target.project?.inspections ?? mutableMapOf<String, String>()
+    checker.uncheckedWhere = uncheckedFlag
     checker.mainFile = if target.path.isEmpty() { "" } else { relativeTo(target.path, if target.root.isEmpty() { "." } else { target.root }) ?? nameOf(target.path) }
     let checking = catchingErrors({ checker.check(program, prelude) })
     let errors = match checking {
