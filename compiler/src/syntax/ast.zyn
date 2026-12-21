@@ -158,7 +158,8 @@ enum Expr {
 }
 
 // [namedPos] is where each named argument's name is written
-data CallNode(callee: Expr, args: List<Expr>, pos: Pos, named: List<NamedArg>, typeArgs: List<TypeRef>, namedPos: List<Pos>, id: Int)
+// [tagged]: made from a tagged string, re"\d+", as a call of the tag fn with its text parts and values
+data CallNode(callee: Expr, args: List<Expr>, pos: Pos, named: List<NamedArg>, typeArgs: List<TypeRef>, namedPos: List<Pos>, id: Int, tagged: Bool = false)
 
 enum TemplatePart {
     TextChunk(text: String)
@@ -347,6 +348,8 @@ data FnNode(
     returnCond: WhereCond? = null,
     // `comptime fn`: runs while compiling, and only then
     isComptime: Bool = false,
+    // `tag fn sql(parts: List<String>, values: List<Any>)`: used by tagged strings, sql"..."
+    isTag: Bool = false,
 )
 
 // The functions `operator fn` can declare, and the operators that use them

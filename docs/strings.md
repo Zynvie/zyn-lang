@@ -67,6 +67,62 @@ let poem = """
 println(poem)
 ```
 
+## Tagged strings
+
+A name right before a string, with no space, makes a tagged string: `re"\d+"`, `json"""{"a": 1}"""`, `sh"git log {branch}"`. The name is a `tag fn`, which gets the string's text parts and the values in its `{ }`, and gives back whatever it makes: a `Regex`, a `Json`, a command. So the text means what the tag says it means, and each value goes in the way that's right there, not just pasted in.
+
+In a tagged string the text is kept as it's written: a `\` stays a `\` (`\"` keeps the string going), and `{` starts an interpolation only when a name follows it, so `\d{3}` and `{"a": 1}` are plain text. Write `{name}` or `{user.name}` for a value; for anything longer, put it in a variable first.
+
+The standard library has four:
+
+| Tag | Gives | Values go in |
+|---|---|---|
+| `re"..."` from `std.regex` | A `Regex`, checked as the program compiles ([regular expressions](#regular-expressions)) | As text to match exactly |
+| `json"""..."""` from `std.json` | A `Json`, checked as the program compiles ([JSON](json.md#tagged-json)) | As JSON values: a string gets its quotes, a list becomes an array |
+| `sh"..."` from `std.process` | The `List<String>` of a command, for `runCommand` ([running programs](files.md#running-other-programs)) | As one argument each, whatever spaces they hold |
+| `path"..."` from `std.fs` | A tidied path, through `normalizePath` ([paths](files.md#paths)) | As they are |
+
+### Your own tags
+
+`tag fn` declares one. Its first parameter gets the text parts, as a `List<String>`, and its second the values, as a `List` of any type; there's always one more part than values, so the parts around a value are `parts[i]` and `parts[i + 1]`:
+
+```zyn
+data Query(sql: String, params: List<Any?>)
+
+tag fn sql(parts: List<String>, values: List<Any?>): Query = Query(parts.joinToString("?"), values)
+
+let id = 42
+let name = "O'Brien"
+let q = sql"SELECT * FROM users WHERE id = {id} AND name = {name}"
+println(q.sql)
+println(q.params)
+```
+
+```
+SELECT * FROM users WHERE id = ? AND name = ?
+[42, O'Brien]
+```
+
+The values never become part of the SQL, so a name with a quote in it can't break the query.
+
+A [where condition](functions.md#where-conditions) on the parts is checked as the program compiles, since the parts are written in the code. That's how a tag can turn a mistake in its text into a compile error, the way `re` does with a wrong pattern. The condition can return `false`, or stop with its own message:
+
+```zyn check
+fn balanced(parts: List<String>): Bool {
+    let text = parts.joinToString("")
+    if text.toList().filter({ c -> c == '(' }).size != text.toList().filter({ c -> c == ')' }).size {
+        panic("The ( and ) in this SQL don't match")
+    }
+    return true
+}
+
+tag fn checkedSql(parts: List<String> where balanced(it), values: List<Any?>): String = parts.joinToString("?")
+
+println(checkedSql"SELECT * FROM t WHERE (a = 1 OR b = 2)")
+```
+
+Writing ``checkedSql"SELECT (1"`` would stop the build with *The ( and ) in this SQL don't match*, pointing at the string.
+
 ## Characters of a string
 
 `s[i]` is the character at index `i` (from 0). A `for` loop goes over the characters:
@@ -133,7 +189,25 @@ println(Regex("(\\w+)@(\\w+)").replace("ada@home bob@work", "$2:$1"))
 println(Regex("\\d+").replaceWith("3 apples, 12 pears") { n -> "{n.value.toInt().unwrap() * 2}" })
 ```
 
-In a Zyn string a `\` is written `\\`, and since `{ }` interpolates, a repeat's braces are written `\{` and `\}`: the pattern `\d{4}` is `Regex("\\d\{4\}")`.
+In a plain Zyn string a `\` is written `\\`, and since `{ }` interpolates, a repeat's braces are written `\{` and `\}`: the pattern `\d{4}` is `Regex("\\d\{4\}")`. The `re` [tagged string](#tagged-strings) takes the pattern as it is written instead, checks it as the program compiles, and puts each value in `{ }` in as plain text to match:
+
+```zyn
+import std.regex.{re}
+
+let phone = re"\d{3}-\d{4}"
+println(phone.matches("555-1234"))
+let ext = ".txt"
+println(re"\w+{ext}$".matches("notes.txt"))
+println(re"\w+{ext}$".matches("notes_txt"))
+```
+
+```
+true
+true
+false
+```
+
+The `.` in `ext` matches only a `.`, as `escapeRegex` would make it. A wrong pattern, like `re"(\d+"`, is a compile error.
 
 | In a pattern | Matches |
 |---|---|

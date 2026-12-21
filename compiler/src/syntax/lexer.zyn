@@ -434,7 +434,10 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
     // the parser lexes and parses the code inside it.
     //
     // Triple-quoted strings can span lines, and their common indentation is removed.
-    fn string() {
+    //
+    // A [tagged] string (re"\d{3}-{name}") keeps its text as written: backslashes stay, and `{` starts an
+    // interpolation only before a name, so regexes and JSON can be written as they are. A `\"` doesn't end it
+    fn string(tagged: Bool = false) {
         let triple = matches("\"\"")
         let pieces = mutableListOf<Piece>()
         let raw = StringBuilder()
@@ -465,6 +468,9 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
                     syntaxError("Unterminated string", startPos)
                 }
                 raw.append('\\').append(advance())
+            } else if c == '{' && tagged && !(peekNext().isLetter() || peekNext() == '_') {
+                advance()
+                raw.append('{')
             } else if c == '{' {
                 let bracePos = here()
                 advance()
@@ -499,14 +505,17 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
         for piece in if triple { dedent(pieces) } else { pieces } {
             match piece {
                 Raw(text) -> {
-                    if text.isNotEmpty() {
+                    // A tagged string keeps every text part, even empty ones: one around each interpolation
+                    if tagged {
+                        parts.add(TextPart(text))
+                    } else if text.isNotEmpty() {
                         parts.add(TextPart(unescape(text)))
                     }
                 }
                 Code(code, pos) -> parts.add(CodePart(code, pos))
             }
         }
-        add(STRING, StringValue(parts))
+        add(STRING, if tagged { TaggedValue(parts) } else { StringValue(parts) })
     }
 
     // Moves to the `}` that closes an interpolation, skipping nested braces and strings
@@ -656,7 +665,15 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
             advance()
         }
         let text = source.substring(start, current)
-        add(keywords.getOrDefault(text, IDENTIFIER))
+        let type = keywords.getOrDefault(text, IDENTIFIER)
+        add(type)
+        // A name right before a string makes a tagged string: re"\d+" (see string)
+        if type == IDENTIFIER && peek() == '"' {
+            start = current
+            startPos = here()
+            advance()
+            string(true)
+        }
     }
 
     // ---- Helpers ----

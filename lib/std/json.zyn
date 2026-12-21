@@ -535,3 +535,63 @@ private fn hexDigit(c: Char): Int {
     }
     return -1
 }
+
+// ---- Tagged strings ----
+
+// json"""{"name": {name}, "tags": {tags}}""": JSON written as it is. A value in `{ }` goes in as JSON (see jsonOf):
+// a string gets its quotes, a list becomes an array, a map an object. Inside a JSON string, it goes in as text:
+// json"""{"greeting": "Hi {name}!"}""". Wrong JSON is an error as the program compiles
+tag fn json(parts: List<String> where jsonParts(it), values: List<Any?>): Json {
+    let text = StringBuilder()
+    var inString = false
+    for i in 0..<parts.size {
+        text.append(parts[i])
+        inString = inJsonString(parts[i], inString)
+        if i < values.size {
+            if inString {
+                let quoted = JsonString("{values[i]}").stringify()
+                text.append(quoted.substring(1, quoted.length - 1))
+            } else {
+                text.append(jsonOf(values[i]).stringify())
+            }
+        }
+    }
+    return match parseJson(text.toString()) {
+        Ok(value) -> value
+        Err(message) -> panic("Invalid JSON: {message}")
+    }
+}
+
+// True if JSON text that's [inside] a string or not before [text] is inside one after it
+private fn inJsonString(text: String, inside: Bool): Bool {
+    var inString = inside
+    var escaped = false
+    for c in text.toList() {
+        if escaped {
+            escaped = false
+        } else if inString && c == '\\' {
+            escaped = true
+        } else if c == '"' {
+            inString = !inString
+        }
+    }
+    return inString
+}
+
+// The text parts of json"...": true if they make JSON (with 0, or x in a string, where each value goes), or else
+// it stops with what's wrong
+private fn jsonParts(parts: List<String>): Bool {
+    let text = StringBuilder()
+    var inString = false
+    for i in 0..<parts.size {
+        text.append(parts[i])
+        inString = inJsonString(parts[i], inString)
+        if i < parts.size - 1 {
+            text.append(if inString { "x" } else { "0" })
+        }
+    }
+    return match parseJson(text.toString()) {
+        Ok(_) -> true
+        Err(message) -> panic("Invalid JSON: {message}")
+    }
+}

@@ -65,3 +65,66 @@ fn startProcess(command: List<String>, folder: String? = null): Result<Process, 
     }
     return Err(r[1])
 }
+
+// ---- Tagged strings ----
+
+// sh"git log --oneline {branch}": a command for runCommand, runAttached and startProcess, split into its arguments.
+// The text splits at spaces ('single quotes' keep spaces in). A value is part of one argument, whatever spaces or
+// quotes it holds, and a list gives an argument for each item: sh"rm {files}". So a value can't turn into other
+// arguments, and no shell is involved
+tag fn sh(parts: List<String> where shParts(it), values: List<Any?>): List<String> {
+    let args = mutableListOf<String>()
+    let current = StringBuilder()
+    var started = false
+    var quoted = false
+    for i in 0..<parts.size {
+        for c in parts[i].toList() {
+            if c == '\'' {
+                quoted = !quoted
+                started = true
+            } else if !quoted && (c == ' ' || c == '\t' || c == '\n') {
+                if started {
+                    args.add(current.toString())
+                    current.clear()
+                    started = false
+                }
+            } else {
+                current.append(c)
+                started = true
+            }
+        }
+        if i < values.size {
+            let value = values[i]
+            if value is List<Any?> && !quoted {
+                if started {
+                    args.add(current.toString())
+                    current.clear()
+                    started = false
+                }
+                for item in value {
+                    args.add("{item}")
+                }
+            } else {
+                current.append("{value}")
+                started = true
+            }
+        }
+    }
+    if started {
+        args.add(current.toString())
+    }
+    return args
+}
+
+// The text parts of sh"...": true if their 'quotes' are closed and there's a command, or else it stops with what's
+// wrong
+private fn shParts(parts: List<String>): Bool {
+    let text = parts.joinToString("x")
+    if text.toList().filter({ c -> c == '\'' }).size % 2 != 0 {
+        panic("A ' in sh\"{parts.joinToString("\{...\}")}\" isn't closed")
+    }
+    if text.isBlank() {
+        panic("sh\"\" needs a command")
+    }
+    return true
+}

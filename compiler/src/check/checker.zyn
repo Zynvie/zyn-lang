@@ -702,6 +702,9 @@ class Checker(let loader: ModuleLoader) {
     // What runs while compiling (see comptime.zyn): comptime lets, and calls of comptime fns from code that runs
     let comptimeLets = mutableListOf<LetDecl>()
     let comptimeCalls = mutableListOf<CallNode>()
+    // The text parts of tagged strings, by id: a where condition on them is checked while compiling
+    let tagChecks = mutableListOf<Int>()
+    let partsOf = mutableMapOf<Int, Expr>()
     let comptimeCallFiles = mutableMapOf<Int, String>()
     // The scope and file each of them is in, for type-checking the values they're replaced with
     let comptimeScopes = mutableMapOf<Int, Scope>()
@@ -3549,6 +3552,9 @@ class Checker(let loader: ModuleLoader) {
         let savedOuter = comptimeOuter
         comptimeDepth = if decl.isComptime { 1 } else { 0 }
         comptimeOuter = null
+        if decl.isTag {
+            checkTagFn(decl, sig)
+        }
         for i in 0..<minOf(decl.params.size, sig.params.size) {
             let p = decl.params[i]
             let sp = sig.params[i]
@@ -3935,6 +3941,13 @@ class Checker(let loader: ModuleLoader) {
                 return MemberRef(t, name)
             }
             s = current.parent
+        }
+        // The hidden function of a where condition, which may be another file's (an imported fn's parameter)
+        if isHiddenName(name) {
+            let hidden = hiddenSyms[name]
+            if hidden != null {
+                return SymRef(hidden)
+            }
         }
         return null
     }
@@ -6690,8 +6703,48 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // Checks a call against a signature and returns the result type
+    // A tag fn takes the text parts of the string and the values in its `{ }`: (parts: List<String>, values: List<T>)
+    fn checkTagFn(decl: FnNode, sig: Sig) {
+        let usage = "A tag fn takes the string's text parts and its values, like tag fn {decl.name}(parts: List<String>, values: List<Any>)"
+        if decl.receiver != null {
+            error("A tag fn can't be an extension function. " + usage, decl.pos)
+            return
+        }
+        if sig.params.size < 2 || decl.params.size < 2 {
+            error(usage, decl.pos)
+            return
+        }
+        if show(sig.params[0].type) != "List<String>" {
+            error("The first parameter of a tag fn gets the text parts, so it must be List<String>, but it's {show(sig.params[0].type)}", decl.params[0].pos)
+        }
+        match sig.params[1].type {
+            SimpleType(name, args) -> {
+                if name != "List" || args.size != 1 {
+                    error("The second parameter of a tag fn gets the values, so it must be a List, but it's {show(sig.params[1].type)}", decl.params[1].pos)
+                }
+            }
+            _ -> error("The second parameter of a tag fn gets the values, so it must be a List, but it's {show(sig.params[1].type)}", decl.params[1].pos)
+        }
+        for i in 2..<decl.params.size {
+            if decl.params[i].default == null {
+                error("A tagged string only gives a tag fn its parts and values, so '{decl.params[i].name}' needs a default", decl.params[i].pos)
+            }
+        }
+    }
+
     fn callSig(sig: Sig, receiver: Type?, call: CallNode, receiverChecked: Bool): Type {
         callSigs[call.id] = sig
+        // A tagged string, sql"...": a call of a tag fn. Its text parts are known while compiling, so a where
+        // condition on them is checked then (see runComptime)
+        if call.tagged {
+            if sig.decl?.isTag != true {
+                error("'{sig.name}' isn't a tag fn, so it can't go before a string. Declare it with tag fn {sig.name}(parts: List<String>, values: List<Any>)", call.pos)
+            } else if call.args.isNotEmpty() {
+                tagChecks.add(call.args[0].id())
+                partsOf[call.args[0].id()] = call.args[0]
+                comptimeFiles[call.args[0].id()] = currentFile
+            }
+        }
         // A comptime fn called from code that runs: the call runs while compiling, so its arguments must be known then
         if sig.decl?.isComptime == true && comptimeDepth == 0 {
             comptimeCalls.add(call)

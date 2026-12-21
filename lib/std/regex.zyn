@@ -1010,3 +1010,25 @@ protected class RegexMatcher(let program: RegexProgram, let text: List<Char>) {
 }
 
 private fn isWordChar(c: Char): Bool = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+
+// ---- Tagged strings ----
+
+// re"\d{3}-\d{4}": a regex written as it is, with no backslash doubled. A value in `{ }` matches as plain text
+// (escapeRegex), so re"^{prefix}\d+" works whatever prefix holds. A wrong pattern is an error as the program compiles
+tag fn re(parts: List<String> where regexParts(it), values: List<Any?>): Regex {
+    let pattern = StringBuilder()
+    for i in 0..<parts.size {
+        pattern.append(parts[i])
+        if i < values.size {
+            pattern.append(escapeRegex("{values[i]}"))
+        }
+    }
+    return Regex(pattern.toString())
+}
+
+// The text parts of re"...": true if they make a regex (with a letter where each value goes), or else it stops
+// with what's wrong
+private fn regexParts(parts: List<String>): Bool = match compileRegex(parts.joinToString("x"), false, false) {
+    Ok(_) -> true
+    Err(message) -> panic("Invalid regex \"{parts.joinToString("\{...\}")}\": {message}")
+}

@@ -15,7 +15,9 @@ import report.{catchingErrors}
 
 // Works out the comptime values of a checked program, whose relative file paths are from [base]. Gives the errors
 fn runComptime(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, base: String): List<Problem> {
-    if checker.comptimeLets.isEmpty() && checker.comptimeCalls.isEmpty() {
+    // Tagged strings whose text parts have where conditions: checked here, not when the program runs
+    let tagged = checker.tagChecks.filter({ id -> checker.loader.whereWraps.containsKey(id) })
+    if checker.comptimeLets.isEmpty() && checker.comptimeCalls.isEmpty() && tagged.isEmpty() {
         return []
     }
     let interpreter = Interpreter(checker.loader)
@@ -59,6 +61,17 @@ fn runComptime(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, base:
             }
         }
         replace(checker, c.id, value, checker.exprTypes[c.id], c.pos, "This call", problems)
+    }
+    for id in tagged {
+        let parts = checker.partsOf[id]
+        if parts == null {
+            continue
+        }
+        interpreter.here = interpreter.envOf(checker.comptimeFiles[id] ?? "")
+        match catchingErrors({ interpreter.evaluate(parts) }) {
+            Err(e) -> problems.add(Problem("Error", e.message, errorPos(e.pos, parts.pos())))
+            _ -> checker.loader.whereWraps.remove(id)
+        }
     }
     return problems
 }

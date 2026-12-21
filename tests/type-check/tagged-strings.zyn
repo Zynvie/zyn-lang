@@ -1,0 +1,45 @@
+import std.regex.{re}
+import std.json.{json}
+import std.process.{sh}
+import std.fs.{path}
+
+data Query(text: String, params: List<Any?>)
+
+tag fn sql(parts: List<String>, values: List<Any?>): Query =
+    Query(parts.joinToString("?"), values)
+
+let phone = re"\d{3}-\d{4}"
+println(phone.matches("555-1234"))
+println(phone.matches("55-1234"))
+let prefix = "a.b"
+let r = re"^{prefix}\d+$"
+println(r.pattern)
+println(r.matches("a.b12"))
+println(r.matches("axb12"))
+
+let name = "Bob \"the\" builder"
+let tags = ["x", "y"]
+let doc = json"""{"name": {name}, "tags": {tags}, "hi": "Hello {name}!", "n": {tags.size}}"""
+println(doc.stringify())
+
+let branch = "main; rm -rf /"
+let files = ["a b.txt", "c.txt"]
+println(sh"git log --oneline {branch}")
+println(sh"rm -f {files} 'two words' --name={branch}x")
+
+let home = "/home/me/"
+let id = 7
+println(path"{home}/notes/../docs/{id}.txt")
+
+let q = sql"SELECT * FROM users WHERE id = {id} AND name = {name}"
+println(q)
+println(sql"plain")
+
+// Text stays as written: backslashes, braces before anything but a name, \" inside
+tag fn raw(parts: List<String>, values: List<Any?>): String = parts.joinToString("|") + " ({values.size})"
+println(raw"a\nb {1} \"q\" {id} x{ y")
+println(raw"""
+    two
+    lines {id}
+""")
+println(raw"")

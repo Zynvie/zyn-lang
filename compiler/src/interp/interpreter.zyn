@@ -229,8 +229,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn atBase(path: String): String = if fileBase.isEmpty() || path.startsWith("/") || (path.length > 1 && path[1] == ':') { path } else { joinPath(fileBase, path) }
 
     // What comptime code may use: the declarations and comptime lets, without the code that runs with the program
-    fn forComptime(statements: List<Stmt>): List<Stmt> = statements.filter({ s -> match s {
-        LetStmt(d) -> d.comptime
+    // What runs of a file while compiling: its declarations and comptime lets, and for an imported file [allLets],
+    // all of its top-level values
+    fn forComptime(statements: List<Stmt>, allLets: Bool = false): List<Stmt> = statements.filter({ s -> match s {
+        LetStmt(d) -> d.comptime || allLets
         FnDecl(_) -> true
         DataDecl(_) -> true
         EnumDecl(_) -> true
@@ -483,6 +485,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     Err(e) -> comptimeFailures[d.id] = e
                 }
             }
+            // An imported file's top-level value, which its functions may use while compiling. One that fails is
+            // left out
+            LetStmt(d) if comptimeOnly && here == moduleOf(here) && here != globals -> {
+                match catchingErrors({ evaluate(d.value) }) {
+                    Ok(v) -> define(here, d.name, v, d.mutable, d.pos, null)
+                    _ -> {}
+                }
+            }
             LetStmt(d) -> {
                 let t = d.type
                 if t != null {
@@ -677,7 +687,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             testMode = false
             if comptimeOnly {
                 fileBase = folderOfFile(loader.pathOf(module.file))
-                executeStatements(forComptime(module.program))
+                executeStatements(forComptime(module.program, true))
             } else {
                 executeStatements(module.program)
             }

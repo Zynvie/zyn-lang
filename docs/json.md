@@ -82,6 +82,25 @@ println(jsonOf(["users": [ada.toJson()], "total": 1, "next": null]).pretty())
 
 Strings are escaped as JSON needs: quotes, backslashes, line breaks and other control characters.
 
+## Tagged JSON
+
+The `json` [tagged string](strings.md#tagged-strings) writes JSON as it is, in triple quotes so its own `"` need no escaping. The JSON is checked as the program compiles, and each value in `{ }` goes in as JSON, as `jsonOf` makes it: a string gets its quotes and escapes, a list becomes an array. Inside a JSON string, a value goes in as text:
+
+```zyn
+import std.json.{json}
+
+let name = "Ada \"the first\""
+let langs = ["en", "fr"]
+let user = json"""{"name": {name}, "langs": {langs}, "greeting": "Hi {name}!"}"""
+println(user.stringify())
+println(user.get("langs")?.items()?.size)
+```
+
+```
+{"name":"Ada \"the first\"","langs":["en","fr"],"greeting":"Hi Ada \"the first\"!"}
+2
+```
+
 ## JSON over HTTP
 
 With [std.http](http.md), `response.json()` reads a response's body and `request.json()` a request's, both giving a `Result<Json, String>`. `jsonResponse(text)` answers a request with JSON text and the `application/json` content type.

@@ -93,6 +93,20 @@ println(normalizePath("a/./b/../c"))
 
 `parentPath` is `null` for a path with no folder in it.
 
+The `path` [tagged string](strings.md#tagged-strings) joins its parts and values and tidies the result with `normalizePath`:
+
+```zyn
+import std.fs.{path}
+
+let home = "/home/ada/"
+let name = "notes"
+println(path"{home}/projects/../{name}.txt")
+```
+
+```
+/home/ada/notes.txt
+```
+
 ## Running other programs
 
 `runCommand` runs a program, waits for it to finish, and gives its exit code and what it printed. The command is a list (the program, then each argument), and no shell is involved, so spaces and quotes in arguments need no escaping. `folder` says where it runs:
@@ -107,6 +121,24 @@ if result.exitCode == 0 {
     eprintln(result.errorOutput)
 }
 ```
+
+The `sh` [tagged string](strings.md#tagged-strings) writes the command as one line and splits it into that list. The text splits at spaces (`'single quotes'` keep spaces in), but each value is part of one argument, whatever spaces or quotes it holds, and a list gives an argument for each item. So a value can never turn into extra arguments:
+
+```zyn
+import std.process.{sh}
+
+let message = "fix: don't crash; really"
+let files = ["a.zyn", "my notes.txt"]
+println(sh"git commit -m {message} -- {files}")
+println(sh"grep -r 'two words' src")
+```
+
+```
+[git, commit, -m, fix: don't crash; really, --, a.zyn, my notes.txt]
+[grep, -r, two words, src]
+```
+
+`runCommand(sh"git log --oneline -3")` runs it.
 
 `runCommand` is an `Err` only when the program can't be started at all (it's not installed, say). A program that runs and fails is `Ok`, with its exit code.
 

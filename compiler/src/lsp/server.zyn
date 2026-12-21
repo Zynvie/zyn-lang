@@ -238,7 +238,7 @@ fn signature(name: String, sig: Sig, constructor: Bool = false, names: List<Stri
     if decl != null && decl.isProperty {
         return modifier(decl.visibility) + "let {r}{name}: {show(sig.ret)}"
     }
-    let op = if decl != null && decl.isOperator { "operator " } else { "" }
+    let op = if decl == null { "" } else if decl.isOperator { "operator " } else if decl.isTag { "tag " } else if decl.isComptime { "comptime " } else { "" }
     return (if decl != null { modifier(decl.visibility) } else { "" }) + "{op}fn {r}{name}{tps}({params}): {show(sig.ret)}"
 }
 
@@ -3818,7 +3818,7 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // A completion item that also adds an import: shown with where it comes from
     fn importItem(items: MutableMap<String, Json>, name: String, kind: Int, from: String, change: TextChange, rank: String, key: String, signature: String? = null) {
-        if items.containsKey(key) {
+        if items.containsKey(key) || isHiddenName(name) {
             return
         }
         // A std module's declaration: completionItem/resolve finds its docs in the module's source

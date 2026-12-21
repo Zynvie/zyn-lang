@@ -269,6 +269,14 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             advance()
             return FnDecl(operatorChecked(function(false, false, false, false), false))
         }
+        if isTagKeyword() {
+            let keyword = advance()
+            advance()
+            if blockDepth > 0 {
+                problem("A tag fn must be declared at the top level of a file", keyword.pos)
+            }
+            return FnDecl(function(false, false, false, false).copy(isTag = true))
+        }
         if isComptimeKeyword() {
             let keyword = advance()
             if matches(FN) {
@@ -498,6 +506,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // `operator fn`: operator is a word only there, so it can still be a name elsewhere
     // `comptime let` or `comptime fn` (comptime is a name anywhere else)
     fn isComptimeKeyword(): Bool = check(IDENTIFIER) && peek().text == "comptime" && (tokens[current + 1].type == LET || tokens[current + 1].type == VAR || tokens[current + 1].type == FN)
+
+    fn isTagKeyword(): Bool = check(IDENTIFIER) && peek().text == "tag" && tokens[current + 1].type == FN
 
     fn isOperatorKeyword(): Bool = check(IDENTIFIER) && peek().text == "operator" && tokens[current + 1].type == FN
 
@@ -1838,7 +1848,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
             IDENTIFIER -> {
                 advance()
-                Variable(token.text, token.pos, nextId())
+                if check(STRING) && isTagged(peek()) {
+                    taggedString(token, advance())
+                } else {
+                    Variable(token.text, token.pos, nextId())
+                }
             }
             NULL -> {
                 advance()
@@ -2115,6 +2129,55 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return IfExpr(condition, thenBlock, elseBlock, keyword.pos, nextId())
     }
 
+    fn isTagged(token: Token): Bool = match token.literal {
+        TaggedValue(_) -> true
+        _ -> false
+    }
+
+    // `sql"SELECT * FROM users WHERE id = {id}"` is a call of the tag fn: sql(["SELECT ... id = ", ""], [id])
+    fn taggedString(tag: Token, token: Token): Expr {
+        let parts = match token.literal {
+            TaggedValue(p) -> p
+            _ -> listOf<StringPart>()
+        }
+        let texts = mutableListOf<Expr>()
+        let values = mutableListOf<Expr>()
+        for p in parts {
+            match p {
+                TextPart(text) -> texts.add(StringLit(text, token.pos, nextId()))
+                CodePart(code, pos) -> values.add(interpolation(code, pos))
+            }
+        }
+        if isNotingEnds() {
+            tokenRead(tokenEnd(token))
+        }
+        let args = [ListLit(texts, token.pos, nextId()), ListLit(values, token.pos, nextId())]
+        return Call(CallNode(Variable(tag.text, tag.pos, nextId()), args, tag.pos, [], [], [], nextId(), true))
+    }
+
+    // The code inside `{ }` in a string
+    fn interpolation(code: String, pos: Pos): Expr {
+        if !tolerant {
+            let inner = Parser(Lexer(code, pos.file, pos.line, pos.col).tokenize(), false)
+            let e = inner.parseInterpolation()
+            takeRecords(inner)
+            return e
+        }
+        let lexer = Lexer(code, pos.file, pos.line, pos.col, true)
+        let inner = Parser(lexer.tokenize(), false, true)
+        let e = match catchingErrors({ inner.parseInterpolation() }) {
+            Ok(x) -> x
+            Err(error) -> {
+                inner.errors.add(error)
+                Variable("", pos, nextId())
+            }
+        }
+        errors.addAll(lexer.errors)
+        errors.addAll(inner.errors)
+        takeRecords(inner)
+        return e
+    }
+
     fn stringLiteral(token: Token): Expr {
         let parts = match token.literal {
             StringValue(p) -> p
@@ -2134,27 +2197,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         for p in parts {
             match p {
                 TextPart(text) -> chunks.add(TextChunk(text))
-                CodePart(code, pos) -> {
-                    if !tolerant {
-                        let inner = Parser(Lexer(code, pos.file, pos.line, pos.col).tokenize(), false)
-                        chunks.add(ExprChunk(inner.parseInterpolation()))
-                        takeRecords(inner)
-                    } else {
-                        let lexer = Lexer(code, pos.file, pos.line, pos.col, true)
-                        let inner = Parser(lexer.tokenize(), false, true)
-                        let e = match catchingErrors({ inner.parseInterpolation() }) {
-                            Ok(x) -> x
-                            Err(error) -> {
-                                inner.errors.add(error)
-                                Variable("", pos, nextId())
-                            }
-                        }
-                        errors.addAll(lexer.errors)
-                        errors.addAll(inner.errors)
-                        chunks.add(ExprChunk(e))
-                        takeRecords(inner)
-                    }
-                }
+                CodePart(code, pos) -> chunks.add(ExprChunk(interpolation(code, pos)))
             }
         }
         // The parsers of the code parts moved where the last token ends: the string ends where its token does
