@@ -443,10 +443,29 @@ fn indexOfName(names: List<String>, name: String): Int = names.indexOf(name)
 
 // ---- The compiler ----
 
+// The bytes of a resource as a C array's items, 20 to a line
+fn byteArrayItems(bytes: Bytes): String {
+    if bytes.isEmpty() {
+        return "0"
+    }
+    let sb = StringBuilder()
+    var i = 0
+    for b in bytes {
+        if i > 0 {
+            sb.append(if i % 20 == 0 { ",\n" } else { "," })
+        }
+        sb.append(b)
+        i += 1
+    }
+    return sb.toString()
+}
+
 class NativeCompiler(let checker: Checker, let file: String) {
     // Where each file is (by its name), for zyn run: errors then show their line of code
     var pathOf: (String) -> String? = { f -> null }
     var withPaths = false
+    // The files of resources/ (by their path in it), built into the program for readResource
+    var resources: List<Pair<String, Bytes>> = []
     let out = StringBuilder()
     // C names of cached string literals
     let literals = mutableListOf<String>()
@@ -551,6 +570,20 @@ class NativeCompiler(let checker: Checker, let file: String) {
 
     // Compiles a program's files (the prelude, the imported files in the order they first run, then the main file) to
     // the text of one C file. With [testMode], main() runs the main file's tests instead
+    // The C arrays of [resources], and the table main() hands the runtime
+    fn resourceTable(): String {
+        if resources.isEmpty() {
+            return ""
+        }
+        let sb = StringBuilder()
+        for i in 0..<resources.size {
+            sb.append("static const unsigned char zyn_resource_{i}[] = \{\n{byteArrayItems(resources[i].second)}\n\};\n")
+        }
+        let entries = (0..<resources.size).map({ i -> "\{{cString(resources[i].first)}, zyn_resource_{i}, {resources[i].second.size}\}" })
+        sb.append("static const ZynResource zyn_resource_table[] = \{{entries.joinToString(", ")}\};\n")
+        return sb.toString()
+    }
+
     fn compile(files: List<ProgramFile>, testMode: Bool): String {
         var main = files[0]
         for f in files {
@@ -639,12 +672,16 @@ class NativeCompiler(let checker: Checker, let file: String) {
         out.append(shapeShowFunctions())
         out.append(body.toString())
         out.appendLine("static const char* const zyn_file_names[] = \{{fileNames.joinToString(", ", { n -> cString(n) })}\};")
+        out.append(resourceTable())
         out.appendLine("")
         out.appendLine("int main(int argc, char** argv) \{")
         out.appendLine("    zyn_set_args(argc, argv);")
         out.appendLine("    zyn_file = {cString(file)};")
         out.appendLine("    zyn_files = zyn_file_names;")
         out.appendLine("    zyn_nfiles = {fileNames.size};")
+        if resources.isNotEmpty() {
+            out.appendLine("    zyn_set_resources(zyn_resource_table, {resources.size});")
+        }
         if withPaths {
             let known = fileNames.map({ n -> pathOf(n) })
             out.appendLine("    static const char* const paths[] = \{{known.joinToString(", ", { p -> if p == null { "NULL" } else { cString(p) } })}\};")

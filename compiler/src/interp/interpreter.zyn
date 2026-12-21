@@ -17,6 +17,7 @@ import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
 import interp.values.{ZRange, ZBytes, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, ZAlias, typeName, showRef}
 import check.builtins.{PRELUDE_FILE}
+import resources.{interpretedResources, resourceBytes}
 
 let FLOW_BREAK = 1
 let FLOW_CONTINUE = 2
@@ -2995,6 +2996,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__readBytes", 1, 1)
         function("__writeBytes", 2, 2)
         function("__secureRandomBytes", 1, 1)
+        function("__readResource", 1, 1)
         function("__netReadBytes", 2, 2)
         function("__netReadChunkedBytes", 1, 1)
         function("__netWriteBytes", 2, 2)
@@ -4032,6 +4034,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 return anyList(r)
             }
             "__writeBytes" -> return __writeBytes(strArg(a[0], "writeBytes", p), __bytesOf(bytesArg(a[1], p).items))
+            "__readResource" -> {
+                let files = interpretedResources ?? return null
+                let bytes = resourceBytes(files, strArg(a[0], "readResource", p)) ?? return null
+                return ZBytes(__bytesToList(bytes))
+            }
             "__secureRandomBytes" -> return ZBytes(__bytesToList(__secureRandomBytes(intArg(a[0], "secureRandomBytes", p))))
 
             "__bytesOf" -> {

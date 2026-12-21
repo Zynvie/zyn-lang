@@ -1226,6 +1226,28 @@ public final class Std {
 
     private static final java.security.SecureRandom SECURE = new java.security.SecureRandom();
 
+    /** The bytes of the resource [p] ("config.yml", "images/logo.png"), from the classpath (the jar), or null. */
+    public static Object fn___readResource(String p) {
+        if (p.isEmpty() || p.startsWith("/") || p.endsWith("/") || p.contains("\\")) return null;
+        for (String part : p.split("/")) if (part.isEmpty() || part.equals(".") || part.equals("..")) return null;
+        ClassLoader[] loaders = {Std.class.getClassLoader(), Thread.currentThread().getContextClassLoader()};
+        for (ClassLoader loader : loaders) {
+            if (loader == null) continue;
+            java.net.URL url = loader.getResource(p);
+            if (url == null) continue;
+            try {
+                // A folder on the classpath isn't a resource
+                if (url.getProtocol().equals("file") && java.nio.file.Files.isDirectory(java.nio.file.Paths.get(url.toURI()))) return null;
+                try (java.io.InputStream in = url.openStream()) {
+                    return new Bytes(in.readAllBytes());
+                }
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     public static Object fn___secureRandomBytes(long count) {
         byte[] data = new byte[(int) count];
         SECURE.nextBytes(data);

@@ -201,6 +201,9 @@ void zyn_println_empty(void);
 
 /** Keeps the command-line arguments, for args(). */
 void zyn_set_args(int argc, char** argv);
+/* The files of the program's resources/ folder, built into it (see readResource) */
+typedef struct { const char* name; const unsigned char* data; int64_t size; } ZynResource;
+void zyn_set_resources(const ZynResource* table, int count);
 
 /** Runs the program on a thread with a big stack, and returns the exit code. */
 int zyn_start(void (*run)(void));

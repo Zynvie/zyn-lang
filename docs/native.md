@@ -19,6 +19,10 @@ Zyn's C runtime is compiled once for each system you build for, and kept in `~/.
 
 Zyn uses, in this order: `$ZYN_ZIG`, a `zig` on your `PATH`, its own downloaded copy, or the `ziglang` Python package. `ZYN_NO_ZIG_DOWNLOAD=1` turns the download off.
 
+## Resources
+
+A `resources/` folder next to the program (or a project's) is built into the executable, so [`readResource` and `readResourceText`](files.md#resources) find its files wherever the executable is copied.
+
 ## Other systems
 
 Zig compiles for other systems from any system, so you can build a Windows `.exe` on Linux:

@@ -13,7 +13,7 @@
 // debugger for the JVM (compiler/java/ZynDebug.java), which runs it with Java's debugging agent. So does attaching to
 // a JVM that's already running (a server with a Zyn plugin).
 
-import std.fs.{makeDirectory, readFile, writeFile}
+import std.fs.{isDirectory, makeDirectory, readFile, writeFile}
 import std.io.{inputReady, readInput, readLine}
 import std.math.{minOf}
 import std.process.{runAttached}
@@ -26,11 +26,12 @@ import check.modules.{ModuleLoader}
 import check.builtins.{PRELUDE, PRELUDE_FILE}
 import json.{Json, parseJson, write, get, text, int, bool, items}
 import lsp.protocol.{jstr, jint, jarray, jobj}
-import paths.{absolutePath, normalize, nameOf}
+import paths.{absolutePath, normalize, nameOf, parentOf}
 import report.{catchingErrors}
 import interp.interpreter.{Interpreter, DebugHooks, Frame, setDebugHooks, RECEIVER_LAMBDA}
 import interp.values.{Env, Record, Shape, ZSet, ZObject, ZRange, Fn, FnKind, ZClass, EnumType, ZModule, ExtGroup, Ambiguous, typeName}
 import interp.run.{interpret}
+import resources.{ResourceFiles, interpretedResources}
 import check.java.{debuggerFolder, jdkCommand}
 import gen.zig.{zynHome, hashName}
 
@@ -673,6 +674,10 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         while true {
             mode = if stopOnEntry && !noDebug { STEP_IN } else { RUN }
             let program = t
+            // resources/ next to the file, or the project's (next to src/)
+            let here = "{parentOf(absolutePath(program.path)) ?? "."}/resources"
+            let inProject = "{parentOf(absolutePath(program.root)) ?? "."}/resources"
+            interpretedResources = if isDirectory(here) { ResourceFiles(here, mutableMapOf()) } else if program.root != "" && isDirectory(inProject) { ResourceFiles(inProject, mutableMapOf()) } else { null }
             let ran = runCatching({ interpret(program.loader, program.program, program.prelude, program.name, program.testMode, program.args, false, { i -> attach(i, program) }) })
             setDebugHooks(null)
             if !restartRequested {

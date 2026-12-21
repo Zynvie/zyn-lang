@@ -2,7 +2,8 @@
 //
 //     import std.fs.{readFile, writeFile}
 //
-// Built in: fileExists(path) and isDirectory(path).
+// Built in: fileExists(path) and isDirectory(path). readResource and readResourceText read the files that come with
+// the program, from its resources/ folder.
 
 // Unit, the value of Ok in Result<Unit, String>
 private fn done(): Unit {}
@@ -32,6 +33,23 @@ fn readBytes(path: String): Result<Bytes, String> {
         return Ok(r[1] as Bytes)
     }
     return Err(r[1] as String)
+}
+
+// A file of the program's resources/ folder, by its path in the folder: "config.yml", "images/logo.png". They
+// come with the program, wherever it runs: zyn build puts them in the jar and builds them into a native program,
+// and zyn run reads them from the folder (resources/ next to the program, or the project's)
+fn readResource(path: String): Result<Bytes, String> {
+    let bytes = __readResource(path)
+    if bytes == null {
+        return Err("There's no resource '{path}'")
+    }
+    return Ok(bytes)
+}
+
+// The text (UTF-8) of a file of the program's resources/ folder (see readResource)
+fn readResourceText(path: String): Result<String, String> = match readResource(path) {
+    Ok(bytes) -> Ok(bytes.decodeToString())
+    Err(message) -> Err(message)
 }
 
 // Writes [bytes] to a file, replacing what it had

@@ -7,7 +7,7 @@
 // if it changed; the other changed files, and the files that import them, are checked once the editor has been
 // quiet for a moment (typing sends a change for every key), and that check stops as soon as another message comes.
 
-import std.fs.{fileExists, isDirectory, listFiles, makeDirectory, readFile, writeFile}
+import std.fs.{fileExists, isDirectory, listFiles, makeDirectory, readFile, walkFiles, writeFile}
 import std.io.{inputReady, readInput, readLine}
 import std.system.{env}
 import std.time.{sleep, milliseconds}
@@ -4202,6 +4202,34 @@ class LanguageServer(let output: (Json) -> Unit) {
         _ -> null
     }
 
+    // In the text of readResource("...") or readResourceText("..."): the files of the program's resources/ folder (the
+    // project's, or next to the file). Null anywhere else
+    fn resourceCompletion(file: String, before: String, cursor: Pos): Json? {
+        var start = -1
+        for call in ["readResource(\"", "readResourceText(\""] {
+            let at = before.lastIndexOf(call)
+            if at >= 0 {
+                start = maxOf(start, at + call.length)
+            }
+        }
+        if start < 0 || before.substring(start).contains("\"") {
+            return null
+        }
+        let projectDir = findProjectDir(file)
+        let dir = if projectDir != null { "{projectDir}/resources" } else { "{parentOf(absolutePath(file)) ?? "."}/resources" }
+        let files = match walkFiles(dir) {
+            Ok(f) -> f
+            Err(_) -> []
+        }
+        let from = utf16Length(before.substring(0, start))
+        return jarray(files.map({ f ->
+            jobj([
+                "label": jstr(f), "kind": jint(17), "detail": jstr("resources/{f}"), "filterText": jstr(f),
+                "textEdit": jobj(["range": range(cursor.line - 1, from, cursor.line - 1, cursor.col - 1), "newText": jstr(f)]),
+            ])
+        }))
+    }
+
     fn completion(params: Json): Json {
         let uri = uriOfParams(params)
         let p = where(params)
@@ -4219,6 +4247,12 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
         }
         let path = fileOf(uri)
+        if path != null {
+            let resources = resourceCompletion(path, before, p)
+            if resources != null {
+                return resources
+            }
+        }
         if path != null && nameOf(path) == BUILD_FILE {
             // In build.zyn: what the block the cursor is in can have
             let opened = lines.take(p.line - 1).joinToString("\n") + (if p.line - 1 > 0 { "\n" } else { "" }) + before

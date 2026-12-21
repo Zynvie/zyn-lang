@@ -1,0 +1,78 @@
+// The files of a program's resources/ folder, which readResource reads. On the JVM they're in the jar (or on the
+// classpath); a native program has them built in (see NativeCompiler.resources); the interpreter reads them from
+// the folder. A project's text files get its placeholders filled in, ${version} and the like, as in its jar.
+
+import std.fs.{readBytes, walkFiles, isDirectory}
+
+// The folder [dir], with what each ${key} in its text files becomes
+data ResourceFiles(dir: String, placeholders: Map<String, String>)
+
+// What readResource reads in the interpreter: set by zyn run and zyn test
+var interpretedResources: ResourceFiles? = null
+
+// The resource [path] ("config.yml", "images/logo.png"), or null if there's none. A path can't leave the folder
+fn resourceBytes(files: ResourceFiles, path: String): Bytes? {
+    if path.isEmpty() || path.startsWith("/") || path.contains("\\") || path.split("/").any({ part -> part.isEmpty() || part == "." || part == ".." }) {
+        return null
+    }
+    let full = "{files.dir}/{path}"
+    if isDirectory(full) {
+        return null
+    }
+    return match readBytes(full) {
+        Ok(bytes) -> fillIn(bytes, files.placeholders)
+        Err(_) -> null
+    }
+}
+
+// Every file of the folder, by its path in it, sorted
+fn allResources(files: ResourceFiles): List<Pair<String, Bytes>> {
+    let paths = match walkFiles(files.dir) {
+        Ok(p) -> p
+        Err(_) -> return []
+    }
+    let out = mutableListOf<Pair<String, Bytes>>()
+    for path in paths {
+        let bytes = resourceBytes(files, path)
+        if bytes != null {
+            out.add(Pair(path, bytes))
+        }
+    }
+    return out
+}
+
+// A text file (UTF-8, without NUL characters) with each ${key} of [placeholders] replaced by its value. Other
+// files, and text without those keys, stay as they are (like the jar builder's fillIn)
+fn fillIn(bytes: Bytes, placeholders: Map<String, String>): Bytes {
+    if placeholders.isEmpty() || bytes.toList().contains(0) {
+        return bytes
+    }
+    let text = bytes.decodeToString()
+    if text.toBytes() != bytes {
+        return bytes
+    }
+    let filled = StringBuilder()
+    var changed = false
+    var at = 0
+    while true {
+        let start = text.indexOf("$\{", at)
+        let end = if start < 0 { -1 } else { text.indexOf("\}", start + 2) }
+        if end < 0 {
+            break
+        }
+        let value = placeholders[text.substring(start + 2, end)]
+        if value == null {
+            filled.append(text.substring(at, start + 2))
+            at = start + 2
+            continue
+        }
+        filled.append(text.substring(at, start)).append(value)
+        at = end + 1
+        changed = true
+    }
+    if !changed {
+        return bytes
+    }
+    filled.append(text.substring(at))
+    return filled.toString().toBytes()
+}

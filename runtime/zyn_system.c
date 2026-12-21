@@ -1327,6 +1327,27 @@ ZynVal zs_fn___readBytes__s(ZynString* path, int line) {
     return r;
 }
 
+/* The files of resources/, which the compiler built into the program */
+static const ZynResource* resource_table = NULL;
+static int resource_count = 0;
+
+void zyn_set_resources(const ZynResource* table, int count) {
+    resource_table = table;
+    resource_count = count;
+}
+
+/* The bytes of the resource [path] ("config.yml", "images/logo.png"), or null if there's none */
+ZynVal zs_fn___readResource__s(ZynString* path, int line) {
+    (void)line;
+    for (int i = 0; i < resource_count; i++) {
+        const char* name = resource_table[i].name;
+        if ((int64_t)strlen(name) == path->len && memcmp(name, path->data, (size_t)path->len) == 0) {
+            return zyn_v_bytes(zyn_string((const char*)resource_table[i].data, resource_table[i].size));
+        }
+    }
+    return ZYN_NULLV;
+}
+
 ZynVal zs_fn___writeBytes__sv(ZynString* path, ZynVal bytes, int line) {
     return zs_fn___writeFile__ss(path, bytes.p, line);
 }

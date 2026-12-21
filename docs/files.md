@@ -41,6 +41,29 @@ println(fileExists("gone.txt"))
 println(isDirectory("."))
 ```
 
+## Resources
+
+Files a program needs wherever it runs, like default settings, templates or images, go in a `resources/` folder: next to the program, or in a [project](projects.md)'s folder. `readResourceText` and `readResource` read them by their path in the folder:
+
+```text
+app.zyn
+resources/
+├── defaults.toml
+└── images/logo.png
+```
+
+```zyn check
+import std.fs.{readResource, readResourceText}
+
+fn main() {
+    let defaults = readResourceText("defaults.toml").unwrap()
+    let logo = readResource("images/logo.png").unwrap()
+    println("{defaults.length} characters of settings, a {logo.size}-byte logo")
+}
+```
+
+They come with the program however it's built: `zyn run` reads them from the folder, [`zyn build`](jvm.md#resources) puts them in the jar, and [`zyn build --native`](native.md) builds them into the executable, so it can be copied anywhere on its own. In a project, `${version}` and the other [placeholders](projects.md#resources) in text files are filled in, the same way in each. A path that isn't there gives an `Err`.
+
 ## Folders
 
 `makeDirectory` makes a folder, and the folders it's in if they're missing (it's fine if it's already there). `listFiles` gives the names in a folder, sorted. `copyFile` copies a file, `deleteFile` deletes a file or an empty folder, and `deleteRecursively` deletes a folder with everything in it:

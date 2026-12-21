@@ -70,6 +70,7 @@ import lsp.uris.{uriOf}
 import init.{initProject}
 import upgrade.{upgradeZyn}
 import interp.run.{interpret}
+import resources.{ResourceFiles, interpretedResources, allResources}
 import interp.repl.{Repl}
 import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
 import libraries.{LibraryFinder, withLibraryDependencies, newerTag}
@@ -1791,6 +1792,7 @@ fn run(args: List<String>, testMode: Bool) {
             exit(runOnJvm(program, checked, testMode, programArgs, false).exitCode)
         } else {
             // With the interpreter, as zyn run does
+            interpretedResources = programResources(program)
             let code = interpret(checked.checker.loader, checked.program, checked.prelude, program.name, testMode, programArgs, false, coverageFor(program)).exitCode
             if coverageFlag {
                 let loader = checked.checker.loader
@@ -2012,6 +2014,7 @@ fn testFile(target: Program, backend: String, say: (String) -> Unit): CommandRes
             }
             return runOnJvm(target, checked, true, [], true)
         } else {
+            interpretedResources = programResources(target)
             let r = interpret(checked.checker.loader, checked.program, checked.prelude, target.name, true, [], true, coverageFor(target))
             return CommandResult(r.exitCode, r.output, "")
         }
@@ -2422,6 +2425,26 @@ fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: Lis
 }
 
 // A program as C, or null after showing its errors. With [testMode], the program runs the main file's tests
+// The resources/ folder [target] runs with (the project's, or next to the file), with what its text files'
+// placeholders become, or null if there's none
+fn programResources(target: Program): ResourceFiles? {
+    let project = target.project
+    let dir = if project != null { project.resourcesDir() } else { (parentOf(absolutePath(target.path)) ?? ".") + "/resources" }
+    if !isDirectory(dir) {
+        return null
+    }
+    let placeholders = mutableMapOf<String, String>()
+    if project != null && project.expandResources {
+        for option in jarOptions(project) {
+            let eq = option.indexOf("=")
+            if option.startsWith("P:") && eq > 0 {
+                placeholders[option.substring(2, eq)] = option.substring(eq + 1)
+            }
+        }
+    }
+    return ResourceFiles(dir, placeholders)
+}
+
 fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text -> eprintln(text) }, withPaths: Bool = false): String? {
     let checked = check(target, true, say) ?? return null
     if checked.checker.usesJava {
@@ -2439,6 +2462,10 @@ fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text ->
         let loader = checked.checker.loader
         compiler.withPaths = true
         compiler.pathOf = { f -> if f.startsWith("std/") || f == PRELUDE_FILE { null } else if f == target.name { absolutePath(target.path) } else { absolutePath(loader.pathOf(f)) } }
+    }
+    let resources = programResources(target)
+    if resources != null {
+        compiler.resources = allResources(resources)
     }
     let c = compiler.compile(files, testMode)
     if !checked.checker.usesC {

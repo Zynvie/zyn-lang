@@ -134,6 +134,7 @@ ZynVal zs_fn___bytesToList__v(ZynVal bytes, int line);
 ZynVal zs_fn___readBytes__s(ZynString* path, int line);
 ZynVal zs_fn___secureRandomBytes__i(int64_t count, int line);
 ZynVal zs_fn___writeBytes__sv(ZynString* path, ZynVal bytes, int line);
+ZynVal zs_fn___readResource__s(ZynString* path, int line);
 ZynVal zs_set_subtract__v(ZynVal set, ZynVal other, int line);
 bool zs_set_add__v(ZynVal set, ZynVal item, int line);
 void zs_set_addAll__v(ZynVal set, ZynVal items, int line);
