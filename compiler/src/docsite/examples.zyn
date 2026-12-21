@@ -48,7 +48,7 @@ fn codeBlock(info: String, code: String): Result<CodeBlock, String> {
     let file = options["file"]
     let modeFlag = flags.find({ f -> f != "no-output" })
     let mode = modeFlag ?? (if file != null { "file" } else { "run" })
-    let args = (options["args"] ?? "").split(" ").filter({ a -> a != "" })
+    let args = argWords(options["args"] ?? "")
     let input = (options["input"] ?? "").replace("\\n", "\n")
     return Ok(CodeBlock(language, mode, file, args, input, !flags.contains("no-output"), code))
 }
@@ -72,6 +72,34 @@ fn infoWords(info: String): List<String> {
         }
     }
     if !word.isEmpty() {
+        words.add(word.toString())
+    }
+    return words
+}
+
+// A code block's args="...": split at spaces, but not those in single quotes, which group the words of one argument
+// (args="add 'buy milk'")
+fn argWords(s: String): List<String> {
+    let words = mutableListOf<String>()
+    let word = StringBuilder()
+    var quoted = false
+    var started = false
+    for c in s.toList() {
+        if c == '\'' {
+            quoted = !quoted
+            started = true
+        } else if c == ' ' && !quoted {
+            if started {
+                words.add(word.toString())
+                word.clear()
+                started = false
+            }
+        } else {
+            word.append(c)
+            started = true
+        }
+    }
+    if started {
         words.add(word.toString())
     }
     return words
@@ -139,7 +167,8 @@ class ExampleRunner(let page: String, let work: String, let compiler: String) {
         let o = execute(code, [zyn, if mode == "test" { "test" } else { "run" }, "main.zyn"] + block.args, block.input)
         let shown = "{o.output}{o.errors}"
         if mode == "error" {
-            if o.code != 65 && o.code != 70 {
+            // (65: it doesn't compile, 70: it panics, 1: a try in main() got an Err)
+            if o.code != 65 && o.code != 70 && o.code != 1 {
                 panic("{where}: this example should fail, but it ended with exit code {o.code}:\n{shown}")
             }
         } else if mode == "test" {

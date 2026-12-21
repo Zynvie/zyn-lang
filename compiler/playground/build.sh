@@ -49,8 +49,10 @@ flags="-target wasm32-wasi -O2 -std=gnu11 -w -mllvm -wasm-enable-sjlj -mexceptio
 (cd "$work" && $zig cc $flags -o playground.wasm program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c \
     zyn_net.c longjmp.s -lm -Wl,-z,stack-size=67108864)
 
-echo "Spilling pointers and optimizing (wasm-opt) ..."
-npx --yes --package="$binaryen" wasm-opt "$work/playground.wasm" --enable-exception-handling --enable-bulk-memory \
-    --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --spill-pointers -O2 --strip-debug \
-    -o "$out/zyn.wasm"
+# In two runs: in one, wasm-opt (itself WebAssembly, so with at most 4 GB) runs out of memory
+features="--enable-exception-handling --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals"
+echo "Spilling pointers (wasm-opt) ..."
+npx --yes --package="$binaryen" wasm-opt "$work/playground.wasm" $features --spill-pointers -o "$work/spilled.wasm"
+echo "Optimizing (wasm-opt) ..."
+npx --yes --package="$binaryen" wasm-opt "$work/spilled.wasm" $features -O2 --strip-debug -o "$out/zyn.wasm"
 echo "Done: $out/zyn.wasm"

@@ -64,6 +64,7 @@ fn main() {
     let port = try "8080".toInt()
     println("port {port}")
     let workers = try "four".toInt()
+    println("workers {workers}")
 }
 ```
 

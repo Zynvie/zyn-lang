@@ -15,7 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef __wasi__
 #include <signal.h>
+#endif
 #include <time.h>
 
 #ifdef _WIN32
@@ -1666,6 +1668,7 @@ void zs_fn___spawnBackground__v(ZynVal action, int line) {
 
 /* ---- Signals: Ctrl+C and SIGTERM, for std.system's onShutdown ---- */
 
+#if !defined(__wasi__)
 static volatile sig_atomic_t caught_signal = 0;
 static bool signals_caught = false;
 
@@ -1677,6 +1680,7 @@ static void on_signal(int sig) {
     signal(sig, on_signal);
 #endif
 }
+#endif
 
 /* Waits up to [millis] for Ctrl+C or SIGTERM: the signal's number once one came, 0 if none has yet, or -1 where
    they can't be caught */

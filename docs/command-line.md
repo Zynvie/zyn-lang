@@ -207,7 +207,7 @@ Options:
 
 A field of an enum whose variants hold data is a subcommand, like `git commit`: each variant is a command (`ClearAll` is `clear-all`), its fields are that command's own options, and its comment is the command's help:
 
-```zyn args="add \"buy milk\" --priority 5"
+```zyn args="add 'buy milk' --priority 5"
 import std.cli.{parseArgsOrExit}
 import std.system.{args}
 

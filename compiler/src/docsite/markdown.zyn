@@ -261,7 +261,7 @@ class Markdown(let page: String, let runner: ExampleRunner, let reference: Refer
             let command = if mode == "test" {
                 "zyn test main.zyn"
             } else if block.args.isNotEmpty() {
-                "zyn run main.zyn " + block.args.joinToString(" ")
+                "zyn run main.zyn " + block.args.map({ a -> if a.contains(" ") { "\"{a}\"" } else { a } }).joinToString(" ")
             } else {
                 ""
             }
@@ -428,6 +428,9 @@ class Markdown(let page: String, let runner: ExampleRunner, let reference: Refer
             if g.id == "collections" {
                 sb.append(apiEntry("Sequence", SEQUENCE_SIGNATURES, ref.docs.types["Sequence"] ?? ""))
                 sb.append(apiEntry("Iterator", ITERATOR_SIGNATURES, ref.docs.types["Iterator"] ?? ""))
+            }
+            if g.id == "result" {
+                sb.append(apiEntry("Error", ["data Error(message: String, cause: Error? = null)"], ref.docs.types["Error"] ?? ""))
             }
             if g.id == "bytes" {
                 sb.append(apiEntry("ByteBuilder", BYTE_BUILDER_SIGNATURES, ref.docs.types["ByteBuilder"] ?? ""))
