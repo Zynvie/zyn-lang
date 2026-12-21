@@ -1,0 +1,496 @@
+// std.bignum: whole numbers of any size (BigInt) and exact decimal numbers (Decimal).
+//
+//     import std.bignum.{BigInt, Decimal, Rounding, bigIntOf, decimalOf}
+//
+// Int has 64 bits, and Float rounds to binary fractions (0.1 + 0.2 isn't 0.3). A BigInt grows as it needs to; a
+// Decimal is a BigInt with a number of decimal places, so money and other decimal amounts stay exact. Both work with
+// + - * / % and the comparisons, and print as their digits.
+
+import std.math.{maxOf}
+
+// Each limb holds 9 decimal digits, so two of them multiply without going over Int's range
+private let LIMB = 1_000_000_000
+
+// ---- BigInt ----
+
+// A whole number of any size. [limbs] are its digits in base 1,000,000,000, the lowest first, with no zero limbs at
+// the top (zero has none). Two BigInts with the same value are equal (==)
+data BigInt(negative: Bool, limbs: List<Int>) {
+    operator fn plus(other: BigInt): BigInt = if negative == other.negative {
+        BigInt(negative, addLimbs(limbs, other.limbs))
+    } else if compareLimbs(limbs, other.limbs) >= 0 {
+        made(negative, subtractLimbs(limbs, other.limbs))
+    } else {
+        made(other.negative, subtractLimbs(other.limbs, limbs))
+    }
+
+    operator fn minus(other: BigInt): BigInt = this + -other
+
+    operator fn unaryMinus(): BigInt = if limbs.isEmpty() { this } else { BigInt(!negative, limbs) }
+
+    operator fn times(other: BigInt): BigInt = made(negative != other.negative, multiplyLimbs(limbs, other.limbs))
+
+    // Division that rounds toward zero, like Int's. A panic when dividing by zero
+    operator fn div(other: BigInt): BigInt = made(negative != other.negative, divideLimbs(limbs, other.limbs).first)
+
+    // The remainder of div: it has this number's sign, like Int's %
+    operator fn rem(other: BigInt): BigInt = made(negative, divideLimbs(limbs, other.limbs).second)
+
+    operator fn compareTo(other: BigInt): Int = if negative != other.negative {
+        if negative { -1 } else { 1 }
+    } else if negative {
+        compareLimbs(other.limbs, limbs)
+    } else {
+        compareLimbs(limbs, other.limbs)
+    }
+
+    // -1, 0 or 1
+    let sign: Int get() = if limbs.isEmpty() { 0 } else if negative { -1 } else { 1 }
+
+    let isZero: Bool get() = limbs.isEmpty()
+
+    fn abs(): BigInt = if negative { -this } else { this }
+
+    // This number to the power [exponent] (0 or more)
+    fn pow(exponent: Int): BigInt {
+        if exponent < 0 {
+            panic("BigInt.pow needs an exponent of 0 or more, not {exponent}")
+        }
+        var result = 1.toBigInt()
+        var base = this
+        var e = exponent
+        while e > 0 {
+            if e % 2 == 1 {
+                result = result * base
+            }
+            e = e / 2
+            if e > 0 {
+                base = base * base
+            }
+        }
+        return result
+    }
+
+    // The greatest common divisor of this and [other] (0 or more)
+    fn gcd(other: BigInt): BigInt {
+        var a = abs()
+        var b = other.abs()
+        while !b.isZero {
+            let r = a % b
+            a = b
+            b = r
+        }
+        return a
+    }
+
+    // The value as an Int, or null if it doesn't fit in one
+    fn toInt(): Int? {
+        // Int's smallest value, -9223372036854775808, has no positive twin
+        let lowest = compareLimbs(limbs, [854_775_808, 223_372_036, 9])
+        if lowest > 0 || (lowest == 0 && !negative) {
+            return null
+        }
+        if lowest == 0 {
+            return -9_223_372_036_854_775_807 - 1
+        }
+        var value = 0
+        for i in (0..(limbs.size - 1)).reversed() {
+            value = value * LIMB + limbs[i]
+        }
+        return if negative { -value } else { value }
+    }
+
+    // The value as a Float (rounded, and infinite if it's too big for one)
+    fn toFloat(): Float {
+        var value = 0.0
+        for i in (0..limbs.size - 1).reversed() {
+            value = value * LIMB.toFloat() + limbs[i].toFloat()
+        }
+        return if negative { -value } else { value }
+    }
+
+    fn toString(): String {
+        if limbs.isEmpty() {
+            return "0"
+        }
+        let out = StringBuilder()
+        if negative {
+            out.append('-')
+        }
+        out.append("{limbs[limbs.size - 1]}")
+        for i in (0..limbs.size - 2).reversed() {
+            out.append("{limbs[i]}".padStart(9, '0'))
+        }
+        return out.toString()
+    }
+}
+
+// A BigInt from limbs that may have zeros at the top, and is never negative zero
+private fn made(negative: Bool, limbs: List<Int>): BigInt {
+    var size = limbs.size
+    while size > 0 && limbs[size - 1] == 0 {
+        size -= 1
+    }
+    let trimmed = if size == limbs.size { limbs } else { limbs.take(size) }
+    return BigInt(negative && size > 0, trimmed)
+}
+
+// The BigInt with this Int's value
+fn Int.toBigInt(): BigInt {
+    let limbs = mutableListOf<Int>()
+    // Negative numbers are taken apart as they are, since Int's smallest value has no positive twin
+    var rest = this
+    while rest != 0 {
+        let digit = rest % LIMB
+        limbs.add(if digit < 0 { -digit } else { digit })
+        rest = rest / LIMB
+    }
+    return BigInt(this < 0, limbs)
+}
+
+// The BigInt this text has (digits, with a - or + in front if it likes; _ can separate digits), or what's wrong
+fn String.toBigInt(): Result<BigInt, String> {
+    let text = this
+    let t = trim().replace("_", "")
+    let negative = t.startsWith("-")
+    let digits = if t.startsWith("-") || t.startsWith("+") { t.substring(1) } else { t }
+    if digits.isEmpty() || !digits.toList().all({ c -> c.isDigit() }) {
+        return Err("'{text}' isn't a whole number")
+    }
+    let limbs = mutableListOf<Int>()
+    var end = digits.length
+    while end > 0 {
+        let start = maxOf(0, end - 9)
+        limbs.add(digits.substring(start, end).toIntOrNull() ?? 0)
+        end = start
+    }
+    return Ok(made(negative, limbs))
+}
+
+// The BigInt [text] has. A panic if it isn't a whole number
+fn bigIntOf(text: String): BigInt = match text.toBigInt() {
+    Ok(n) -> n
+    Err(message) -> panic(message)
+}
+
+private fn compareLimbs(a: List<Int>, b: List<Int>): Int {
+    if a.size != b.size {
+        return if a.size < b.size { -1 } else { 1 }
+    }
+    for i in (0..a.size - 1).reversed() {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+    }
+    return 0
+}
+
+private fn addLimbs(a: List<Int>, b: List<Int>): List<Int> {
+    let out = mutableListOf<Int>()
+    var carry = 0
+    for i in 0..<maxOf(a.size, b.size) {
+        let sum = (if i < a.size { a[i] } else { 0 }) + (if i < b.size { b[i] } else { 0 }) + carry
+        out.add(sum % LIMB)
+        carry = sum / LIMB
+    }
+    if carry > 0 {
+        out.add(carry)
+    }
+    return out
+}
+
+// a - b, for a >= b
+private fn subtractLimbs(a: List<Int>, b: List<Int>): List<Int> {
+    let out = mutableListOf<Int>()
+    var borrow = 0
+    for i in 0..<a.size {
+        var d = a[i] - borrow - (if i < b.size { b[i] } else { 0 })
+        borrow = 0
+        if d < 0 {
+            d += LIMB
+            borrow = 1
+        }
+        out.add(d)
+    }
+    return out
+}
+
+private fn multiplyLimbs(a: List<Int>, b: List<Int>): List<Int> {
+    if a.isEmpty() || b.isEmpty() {
+        return []
+    }
+    let out = mutableListOf<Int>()
+    for _ in 0..<(a.size + b.size) {
+        out.add(0)
+    }
+    for i in 0..<a.size {
+        var carry = 0
+        let x = a[i]
+        if x == 0 {
+            continue
+        }
+        for j in 0..<b.size {
+            // Below 10^18 + 2 * 10^9: fits in an Int
+            let t = out[i + j] + x * b[j] + carry
+            out[i + j] = t % LIMB
+            carry = t / LIMB
+        }
+        var k = i + b.size
+        while carry > 0 {
+            let t = out[k] + carry
+            out[k] = t % LIMB
+            carry = t / LIMB
+            k += 1
+        }
+    }
+    return out
+}
+
+// a times one limb
+private fn multiplySmall(a: List<Int>, m: Int): List<Int> {
+    if m == 0 || a.isEmpty() {
+        return []
+    }
+    let out = mutableListOf<Int>()
+    var carry = 0
+    for x in a {
+        let t = x * m + carry
+        out.add(t % LIMB)
+        carry = t / LIMB
+    }
+    if carry > 0 {
+        out.add(carry)
+    }
+    return out
+}
+
+private fn trimmed(limbs: List<Int>): List<Int> {
+    var size = limbs.size
+    while size > 0 && limbs[size - 1] == 0 {
+        size -= 1
+    }
+    return if size == limbs.size { limbs } else { limbs.take(size) }
+}
+
+// The quotient and remainder of a / b (by magnitude)
+private fn divideLimbs(a: List<Int>, b: List<Int>): Pair<List<Int>, List<Int>> {
+    if b.isEmpty() {
+        panic("Division by zero")
+    }
+    if compareLimbs(a, b) < 0 {
+        return Pair([], a)
+    }
+    if b.size == 1 {
+        // One limb: the usual long division
+        let d = b[0]
+        let q = mutableListOf<Int>()
+        for _ in 0..<a.size {
+            q.add(0)
+        }
+        var r = 0
+        for i in (0..a.size - 1).reversed() {
+            let cur = r * LIMB + a[i]
+            q[i] = cur / d
+            r = cur % d
+        }
+        return Pair(trimmed(q), if r == 0 { [] } else { [r] })
+    }
+    // Long division a limb at a time: each digit of the quotient is found by halving its range
+    let q = mutableListOf<Int>()
+    for _ in 0..<a.size {
+        q.add(0)
+    }
+    var rest: List<Int> = []
+    for i in (0..a.size - 1).reversed() {
+        rest = trimmed([a[i]] + rest)
+        if compareLimbs(rest, b) < 0 {
+            continue
+        }
+        var low = 1
+        var high = LIMB - 1
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if compareLimbs(multiplySmall(b, middle), rest) <= 0 {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+        q[i] = low
+        rest = trimmed(subtractLimbs(rest, multiplySmall(b, low)))
+    }
+    return Pair(trimmed(q), rest)
+}
+
+// ---- Decimal ----
+
+// How Decimal rounds a digit it leaves out: HalfEven (to the nearest, and halves to the even neighbor: 2.5 → 2),
+// HalfUp (halves away from zero: 2.5 → 3), Down (toward zero), Up (away from zero), Floor and Ceiling
+enum Rounding {
+    HalfEven
+    HalfUp
+    Down
+    Up
+    Floor
+    Ceiling
+}
+
+// An exact decimal number: [unscaled] / 10^[scale], like 12.50 (1250 with 2 places). The places stay as they
+// were written or worked out, so 1.50 + 1.25 is 2.75 and 1.5 * 1.5 is 2.25; == compares those too (1.0 isn't
+// 1.00), while compareTo (and < >) compares only the values
+data Decimal(unscaled: BigInt, scale: Int) {
+    operator fn plus(other: Decimal): Decimal {
+        let s = maxOf(scale, other.scale)
+        return Decimal(rescaled(s) + other.rescaled(s), s)
+    }
+
+    operator fn minus(other: Decimal): Decimal {
+        let s = maxOf(scale, other.scale)
+        return Decimal(rescaled(s) - other.rescaled(s), s)
+    }
+
+    operator fn unaryMinus(): Decimal = Decimal(-unscaled, scale)
+
+    operator fn times(other: Decimal): Decimal = Decimal(unscaled * other.unscaled, scale + other.scale)
+
+    // Division, to as many places as the more precise of the two has, but at least 16 (rounded half to even). For
+    // other places or rounding: divide
+    operator fn div(other: Decimal): Decimal = divide(other, maxOf(16, maxOf(scale, other.scale)), HalfEven)
+
+    // The remainder of dividing by [other] a whole number of times (toward zero), with this number's sign
+    operator fn rem(other: Decimal): Decimal {
+        let s = maxOf(scale, other.scale)
+        return Decimal(rescaled(s) % other.rescaled(s), s)
+    }
+
+    operator fn compareTo(other: Decimal): Int {
+        let s = maxOf(scale, other.scale)
+        return rescaled(s).compareTo(other.rescaled(s))
+    }
+
+    // This divided by [other], to [places] decimal places, rounded as [rounding] says. A panic when dividing by zero
+    fn divide(other: Decimal, places: Int, rounding: Rounding = HalfEven): Decimal {
+        if other.unscaled.isZero {
+            panic("Division by zero")
+        }
+        // this / other = (a / 10^s1) / (b / 10^s2): with the places wanted (and one more to round by)
+        let shift = places + other.scale - scale
+        var a = unscaled
+        var b = other.unscaled
+        if shift >= 0 {
+            a = a * tenTo(shift)
+        } else {
+            b = b * tenTo(-shift)
+        }
+        return Decimal(roundedQuotient(a, b, rounding), places)
+    }
+
+    // This number with [places] decimal places, rounded as [rounding] says if it has more
+    fn setScale(places: Int, rounding: Rounding = HalfEven): Decimal {
+        if places >= scale {
+            return Decimal(rescaled(places), places)
+        }
+        return Decimal(roundedQuotient(unscaled, tenTo(scale - places), rounding), places)
+    }
+
+    // The same value without zeros at the end of its places (2.50 → 2.5, 3.00 → 3)
+    fn stripped(): Decimal {
+        var u = unscaled
+        var s = scale
+        let ten = 10.toBigInt()
+        while s > 0 && !u.isZero && (u % ten).isZero {
+            u = u / ten
+            s -= 1
+        }
+        return Decimal(u, if u.isZero { 0 } else { s })
+    }
+
+    let sign: Int get() = unscaled.sign
+
+    fn abs(): Decimal = if unscaled.negative { -this } else { this }
+
+    // The whole part, toward zero (2.7 → 2, -2.7 → -2)
+    fn toBigInt(): BigInt = if scale <= 0 { unscaled * tenTo(-scale) } else { unscaled / tenTo(scale) }
+
+    // The value as a Float (rounded)
+    fn toFloat(): Float = toString().toFloatOrNull() ?? 0.0
+
+    // The unscaled value at [s] places (for s at least scale)
+    private fn rescaled(s: Int): BigInt = if s == scale { unscaled } else if s > scale { unscaled * tenTo(s - scale) } else { unscaled / tenTo(scale - s) }
+
+    fn toString(): String {
+        if scale <= 0 {
+            return (unscaled * tenTo(-scale)).toString()
+        }
+        let digits = unscaled.abs().toString().padStart(scale + 1, '0')
+        let point = digits.length - scale
+        return (if unscaled.negative { "-" } else { "" }) + digits.substring(0, point) + "." + digits.substring(point)
+    }
+}
+
+// 10 to the power [n]
+private fn tenTo(n: Int): BigInt = 10.toBigInt().pow(n)
+
+// a / b, rounded to a whole number as [rounding] says
+private fn roundedQuotient(a: BigInt, b: BigInt, rounding: Rounding): BigInt {
+    let q = a / b
+    let r = a % b
+    if r.isZero {
+        return q
+    }
+    // The sign of the exact quotient, and how the remainder compares with half of b
+    let positive = a.negative == b.negative
+    let half = (r.abs() * 2.toBigInt()).compareTo(b.abs())
+    let awayFromZero = match rounding {
+        HalfEven -> half > 0 || (half == 0 && !(q.limbs.isEmpty() || q.limbs[0] % 2 == 0))
+        HalfUp -> half >= 0
+        Down -> false
+        Up -> true
+        Floor -> !positive
+        Ceiling -> positive
+    }
+    return if !awayFromZero { q } else if positive { q + 1.toBigInt() } else { q - 1.toBigInt() }
+}
+
+// The Decimal this text has: digits with a decimal point if it likes, a sign, and an exponent (1.5e3), or what's wrong
+fn String.toDecimal(): Result<Decimal, String> {
+    let text = this
+    var t = trim().replace("_", "")
+    var exponent = 0
+    let e = maxOf(t.indexOf("e"), t.indexOf("E"))
+    if e >= 0 {
+        let power = t.substring(e + 1).removeLeadingPlus().toIntOrNull()
+        if power == null {
+            return Err("'{text}' isn't a decimal number")
+        }
+        exponent = power
+        t = t.substring(0, e)
+    }
+    let point = t.indexOf(".")
+    let whole = if point >= 0 { t.substring(0, point) } else { t }
+    let fraction = if point >= 0 { t.substring(point + 1) } else { "" }
+    let sign = if whole.startsWith("-") || whole.startsWith("+") { whole.substring(0, 1) } else { "" }
+    let wholeDigits = whole.substring(sign.length)
+    if (wholeDigits.isEmpty() && fraction.isEmpty()) || !(wholeDigits + fraction).toList().all({ c -> c.isDigit() }) {
+        return Err("'{text}' isn't a decimal number")
+    }
+    let unscaled = match (sign + (if wholeDigits.isEmpty() { "0" } else { wholeDigits }) + fraction).toBigInt() {
+        Ok(n) -> n
+        Err(_) -> return Err("'{text}' isn't a decimal number")
+    }
+    let scale = fraction.length - exponent
+    return Ok(if scale < 0 { Decimal(unscaled * tenTo(-scale), 0) } else { Decimal(unscaled, scale) })
+}
+
+private fn String.removeLeadingPlus(): String = if startsWith("+") { substring(1) } else { this }
+
+// The Decimal [text] has, like decimalOf("19.99"). A panic if it isn't a decimal number
+fn decimalOf(text: String): Decimal = match text.toDecimal() {
+    Ok(d) -> d
+    Err(message) -> panic(message)
+}
+
+// The Decimal with this Int's value (no places)
+fn Int.toDecimal(): Decimal = Decimal(toBigInt(), 0)
+
+fn BigInt.toDecimal(): Decimal = Decimal(this, 0)

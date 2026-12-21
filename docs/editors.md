@@ -103,6 +103,7 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 - see each task the program started (`spawn` in [std.concurrent](concurrent.md)) as a thread of its own, with its own call stack, and step in it
 - evaluate Zyn in the debug console, and hover over a name to see its value. The console can also change a variable: `count = 0`; so can "Set Value" on a variable, a list's item or an object's field, which takes any Zyn expression
 - stop when an error is about to end the program (on by default), or when `runCatching` is about to catch one
+- go back in time: step back, and run backwards to the last breakpoint (see [Going back in time](#going-back-in-time))
 - restart the program (VS Code's ⟳), keeping the breakpoints
 - debug a file's tests, or one test
 - attach to a JVM that's already running, such as a server with a Zyn plugin
@@ -123,6 +124,21 @@ In VS Code, "Debug" next to "▶ Run" (and "Debug test" next to "▶ Run test") 
 `program` can also be a project's folder, to debug its main file. `"test": true` runs the file's tests, and `"testName"` only the one with that name. `cwd` is the folder the program runs in (the workspace folder if not given).
 
 While debugging, the program's output goes to the debug console, and its input reads as already ended.
+
+### Going back in time
+
+The debugger keeps the program's past: at each line it runs, the call stack and the variables of the innermost frames, as they were then. So when the program stops, you can go back to see how it got there. In VS Code, "Step Back" goes back a line (over the calls it made, like "Step Over" the other way), and "Reverse" runs backwards to the last line with a breakpoint. The call stack and the variables show what they were at that point, and the debugger says how many steps back it is.
+
+From the past, the usual steps and "Continue" go forward again, through what was recorded, to the present. Past the present, the program runs on as usual. A bug found five lines too late, then, is a few steps back, not a restart away.
+
+The past is what was recorded, not the program itself, so it has limits:
+
+- it can be looked at, not changed: "Set Value" and the debug console's code only work in the present. The console still shows a variable's value from its name
+- breakpoints' conditions and hit counts aren't worked out going backwards: any line with a breakpoint stops it
+- a value shows as it was made, without calling its own `toString()`
+- the last 10,000 to 20,000 lines are kept, with the variables of the 10 innermost frames, values to 3 levels inside and 50 items in each
+
+Keeping the past slows debugging a little. To turn it off for a launch, add `"timeTravel": false` to its configuration. The JVM's debugger doesn't keep the past.
 
 ### On the JVM
 

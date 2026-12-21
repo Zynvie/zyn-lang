@@ -1,0 +1,1142 @@
+// std.config.yaml: reading and writing YAML, the config file format of CI pipelines, Docker Compose and Kubernetes.
+//
+//     import std.config.yaml.{Yaml, parseYaml}
+//
+// parseYaml(text) reads a document into a Yaml value, whose parts are read with get, lookup, text, int, ... or with
+// match. toYaml() writes one back. What config files use is read: mappings, sequences, both in block and flow style
+// ([a, b], {a: 1}), plain, quoted and block scalars (| and >), comments, anchors and aliases (&base, *base, <<: *base)
+// and documents (---). Values are typed as YAML 1.2's core schema has it: 42 is an Int, 4.2 a Float, true a Bool and
+// null or ~ null; quote a value to keep it text ("42"). Tags other than !!str, !!int, !!float, !!bool and !!null,
+// and keys that aren't scalars, aren't supported.
+
+import std.math.{maxOf}
+
+// A YAML value. Mappings keep their keys in the order they were read; a key that isn't text (like 8080) is kept as
+// its text
+enum Yaml {
+    YamlNull
+    YamlBool(value: Bool)
+    YamlInt(value: Int)
+    YamlFloat(value: Float)
+    YamlString(value: String)
+    YamlList(items: List<Yaml>)
+    YamlMap(fields: Map<String, Yaml>)
+}
+
+// ---- Reading ----
+
+// The value the document in [text] holds, or what's wrong with it and where: "Line 3: the key 'name' is there twice".
+// An empty document is YamlNull. For text with several documents (split by ---), parseYamlDocuments
+fn parseYaml(text: String): Result<Yaml, String> = runCatching({
+    let documents = YamlReader(text).documents()
+    if documents.size > 1 {
+        panic("The text has {documents.size} documents (split by ---): parseYamlDocuments reads them all")
+    }
+    if documents.isEmpty() { YamlNull } else { documents[0] }
+})
+
+// Every document in [text], in order
+fn parseYamlDocuments(text: String): Result<List<Yaml>, String> = runCatching({ YamlReader(text).documents() })
+
+// ---- Reading values ----
+
+// The value of [key] in a mapping, or null
+fn Yaml.get(key: String): Yaml? = match this {
+    YamlMap(fields) -> fields[key]
+    _ -> null
+}
+
+// The value at a dotted path of keys and indexes, like "services.web.ports.0", or null. (A key with a dot in it
+// needs get)
+fn Yaml.lookup(path: String): Yaml? {
+    var at: Yaml? = this
+    for key in path.split(".") {
+        let here = at
+        if here == null {
+            return null
+        }
+        let index = key.toIntOrNull()
+        at = if here is YamlList && index != null { here.at(index) } else { here.get(key) }
+    }
+    return at
+}
+
+// The item at [index] of a sequence, or null
+fn Yaml.at(index: Int): Yaml? = match this {
+    YamlList(items) -> if index >= 0 && index < items.size { items[index] } else { null }
+    _ -> null
+}
+
+fn Yaml.text(): String? = match this {
+    YamlString(value) -> value
+    _ -> null
+}
+
+fn Yaml.int(): Int? = match this {
+    YamlInt(value) -> value
+    _ -> null
+}
+
+// A float's value, or an integer's as a float
+fn Yaml.float(): Float? = match this {
+    YamlFloat(value) -> value
+    YamlInt(value) -> value.toFloat()
+    _ -> null
+}
+
+fn Yaml.bool(): Bool? = match this {
+    YamlBool(value) -> value
+    _ -> null
+}
+
+fn Yaml.isNull(): Bool = match this {
+    YamlNull -> true
+    _ -> false
+}
+
+// A sequence's items (an empty list for anything else)
+fn Yaml.items(): List<Yaml> = match this {
+    YamlList(items) -> items
+    _ -> []
+}
+
+// A mapping's keys and values (an empty map for anything else)
+fn Yaml.fields(): Map<String, Yaml> = match this {
+    YamlMap(fields) -> fields
+    _ -> mutableMapOf()
+}
+
+// A mapping's keys, in order
+fn Yaml.keys(): List<String> = match this {
+    YamlMap(f) -> f.keys.toList()
+    _ -> []
+}
+
+// ---- Writing ----
+
+// The value as a YAML document, in block style: mappings as key: value lines, sequences as - lines, text quoted only
+// where it has to be
+fn Yaml.toYaml(): String {
+    let out = StringBuilder()
+    writeYaml(this, 0, out)
+    return out.toString()
+}
+
+private fn writeYaml(value: Yaml, indent: Int, out: StringBuilder) {
+    let pad = " ".repeat(indent)
+    match value {
+        YamlMap(fields) -> {
+            if fields.isEmpty() {
+                out.append("{pad}\{\}\n")
+                return
+            }
+            for key, item in fields {
+                if isBlock(item) {
+                    out.append("{pad}{yamlScalarText(key)}:\n")
+                    writeYaml(item, indent + 2, out)
+                } else {
+                    out.append("{pad}{yamlScalarText(key)}: {yamlInline(item)}\n")
+                }
+            }
+        }
+        YamlList(items) -> {
+            if items.isEmpty() {
+                out.append("{pad}[]\n")
+                return
+            }
+            for item in items {
+                if isBlock(item) {
+                    // The item's block, with its first line starting "- " where the item's indentation is
+                    let inner = StringBuilder()
+                    writeYaml(item, indent + 2, inner)
+                    let text = inner.toString()
+                    out.append(pad + "- " + text.substring(indent + 2))
+                } else {
+                    out.append("{pad}- {yamlInline(item)}\n")
+                }
+            }
+        }
+        _ -> out.append(pad + yamlInline(value) + "\n")
+    }
+}
+
+// True for a mapping or sequence with something in it: written on lines of its own
+private fn isBlock(value: Yaml): Bool = match value {
+    YamlMap(fields) -> fields.isNotEmpty()
+    YamlList(items) -> items.isNotEmpty()
+    _ -> false
+}
+
+private fn yamlInline(value: Yaml): String = match value {
+    YamlNull -> "null"
+    YamlBool(b) -> "{b}"
+    YamlInt(n) -> "{n}"
+    YamlFloat(f) -> yamlFloat(f)
+    YamlString(s) -> yamlScalarText(s)
+    YamlList(_) -> "[]"
+    YamlMap(_) -> "\{\}"
+}
+
+private fn yamlFloat(f: Float): String {
+    if f != f {
+        return ".nan"
+    }
+    if f > 1.0e308 * 10.0 {
+        return ".inf"
+    }
+    if f < -1.0e308 * 10.0 {
+        return "-.inf"
+    }
+    let text = f.toString()
+    return if text.contains(".") || text.contains("e") || text.contains("E") { text } else { text + ".0" }
+}
+
+// [s] as it's written: plain if it reads back as the same text, otherwise in double quotes
+private fn yamlScalarText(s: String): String {
+    if s.isEmpty() || !(plainScalar(s) is YamlString) || s != s.trim() {
+        return yamlQuoted(s)
+    }
+    let first = s[0]
+    if "-?:,[]\{\}#&*!|>'\"%@`".contains(first.toString()) || s.contains(": ") || s.contains(" #") || s.endsWith(":") {
+        return yamlQuoted(s)
+    }
+    for c in s.toList() {
+        if c.code < 32 {
+            return yamlQuoted(s)
+        }
+    }
+    return s
+}
+
+private fn yamlQuoted(s: String): String {
+    let out = StringBuilder()
+    out.append('"')
+    for c in s.toList() {
+        match c {
+            '"' -> out.append("\\\"")
+            '\\' -> out.append("\\\\")
+            '\n' -> out.append("\\n")
+            '\t' -> out.append("\\t")
+            '\r' -> out.append("\\r")
+            _ -> if c.code < 32 {
+                out.append("\\x" + c.code.toString(16).padStart(2, '0'))
+            } else {
+                out.append(c)
+            }
+        }
+    }
+    out.append('"')
+    return out.toString()
+}
+
+// ---- Scalars ----
+
+// What a plain (unquoted) scalar means in YAML 1.2's core schema
+private fn plainScalar(s: String): Yaml {
+    if ["", "~", "null", "Null", "NULL"].contains(s) {
+        return YamlNull
+    }
+    if ["true", "True", "TRUE"].contains(s) {
+        return YamlBool(true)
+    }
+    if ["false", "False", "FALSE"].contains(s) {
+        return YamlBool(false)
+    }
+    if [".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF"].contains(s) {
+        return YamlFloat(1.0e308 * 10.0)
+    }
+    if ["-.inf", "-.Inf", "-.INF"].contains(s) {
+        return YamlFloat(-1.0e308 * 10.0)
+    }
+    if [".nan", ".NaN", ".NAN"].contains(s) {
+        return YamlFloat(0.0 / 0.0)
+    }
+    if s.startsWith("0x") && s.length > 2 && s.substring(2).toList().all({ c -> c.isDigit() || "abcdefABCDEF".contains(c.toString()) }) {
+        let n = s.substring(2).toIntOrNull(16)
+        if n != null {
+            return YamlInt(n)
+        }
+    }
+    if s.startsWith("0o") && s.length > 2 && s.substring(2).toList().all({ c -> c >= '0' && c <= '7' }) {
+        let n = s.substring(2).toIntOrNull(8)
+        if n != null {
+            return YamlInt(n)
+        }
+    }
+    let digits = if s.startsWith("-") || s.startsWith("+") { s.substring(1) } else { s }
+    if digits.isNotEmpty() && digits.toList().all({ c -> c.isDigit() }) {
+        let n = (if s.startsWith("+") { digits } else { s }).toIntOrNull()
+        return if n != null { YamlInt(n) } else { YamlFloat(s.toFloatOrNull() ?? 0.0) }
+    }
+    if isFloatText(digits) {
+        let f = (if s.startsWith("+") { digits } else { s }).toFloatOrNull()
+        if f != null {
+            return YamlFloat(f)
+        }
+    }
+    return YamlString(s)
+}
+
+// Digits with a point or an exponent, like 1.5, .5, 2. or 1e10
+private fn isFloatText(s: String): Bool {
+    let chars = s.toList()
+    var i = 0
+    var digits = 0
+    while i < chars.size && chars[i].isDigit() {
+        i += 1
+        digits += 1
+    }
+    var point = false
+    if i < chars.size && chars[i] == '.' {
+        point = true
+        i += 1
+        while i < chars.size && chars[i].isDigit() {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 {
+        return false
+    }
+    var exponent = false
+    if i < chars.size && (chars[i] == 'e' || chars[i] == 'E') {
+        i += 1
+        if i < chars.size && (chars[i] == '+' || chars[i] == '-') {
+            i += 1
+        }
+        let start = i
+        while i < chars.size && chars[i].isDigit() {
+            i += 1
+        }
+        if i == start {
+            return false
+        }
+        exponent = true
+    }
+    return i == chars.size && (point || exponent)
+}
+
+// ---- The reader ----
+
+// Reads YAML a line at a time. A block's structure comes from the lines' indentation; flow collections and quoted
+// scalars that go on over several lines are gathered and read a character at a time
+private class YamlReader(let text: String) {
+    let lines = mutableListOf<String>()
+    var row = 0
+    var anchors = mutableMapOf<String, Yaml>()
+
+    init {
+        for l in text.split("\n") {
+            lines.add(if l.endsWith("\r") { l.substring(0, l.length - 1) } else { l })
+        }
+    }
+
+    fn fail(message: String): Nothing = panic("Line {row + 1}: {message}")
+
+    fn failAt(r: Int, message: String): Nothing = panic("Line {r + 1}: {message}")
+
+    // ---- Lines ----
+
+    fn indentOf(line: String): Int {
+        var n = 0
+        while n < line.length && line[n] == ' ' {
+            n += 1
+        }
+        return n
+    }
+
+    // True for a line with nothing but spaces and maybe a comment
+    fn isEmptyLine(line: String): Bool {
+        let t = line.trim()
+        return t.isEmpty() || t.startsWith("#")
+    }
+
+    // Moves past empty lines and comments to the next line with something on it (or the end)
+    fn skipEmpty() {
+        while row < lines.size && isEmptyLine(lines[row]) {
+            row += 1
+        }
+    }
+
+    fn isDocumentMarker(line: String): Bool =
+        (line == "---" || line.startsWith("--- ") || line == "..." || line.startsWith("... ") || line.startsWith("---\t"))
+
+    fn atEnd(): Bool = row >= lines.size || isDocumentMarker(lines[row])
+
+    // The line without its comment: from a # that starts it or follows a space, outside quotes
+    fn withoutComment(line: String): String {
+        let chars = line.toList()
+        var quote = ' '
+        var i = 0
+        while i < chars.size {
+            let c = chars[i]
+            if quote != ' ' {
+                if quote == '\'' && c == '\'' {
+                    if i + 1 < chars.size && chars[i + 1] == '\'' {
+                        i += 1
+                    } else {
+                        quote = ' '
+                    }
+                } else if quote == '"' && c == '\\' {
+                    i += 1
+                } else if quote == '"' && c == '"' {
+                    quote = ' '
+                }
+            } else if c == '#' && (i == 0 || chars[i - 1] == ' ' || chars[i - 1] == '\t') {
+                return line.substring(0, i).trimEnd()
+            } else if (c == '"' || c == '\'') && (i == 0 || " \t[\{,:-".contains(chars[i - 1].toString())) {
+                quote = c
+            }
+            i += 1
+        }
+        return line.trimEnd()
+    }
+
+    // ---- Documents ----
+
+    fn documents(): List<Yaml> {
+        let found = mutableListOf<Yaml>()
+        while true {
+            // Directives (%YAML 1.2) come before a document's ---
+            skipEmpty()
+            while row < lines.size && lines[row].startsWith("%") {
+                row += 1
+                skipEmpty()
+            }
+            if row >= lines.size {
+                break
+            }
+            let line = lines[row]
+            if line == "..." || line.startsWith("... ") {
+                row += 1
+                continue
+            }
+            if line == "---" || line.startsWith("--- ") || line.startsWith("---\t") {
+                let rest = withoutComment(line.substring(3)).trim()
+                if rest.isNotEmpty() {
+                    // --- with a value on its line, like --- !!map or --- text
+                    lines[row] = "    " + line.substring(4)
+                } else {
+                    row += 1
+                    skipEmpty()
+                    if atEnd() {
+                        found.add(YamlNull)
+                        continue
+                    }
+                }
+            }
+            found.add(node(-1))
+            skipEmpty()
+            if row < lines.size && !isDocumentMarker(lines[row]) {
+                fail("this line is indented less than the lines before it, or more than it should be")
+            }
+        }
+        return found
+    }
+
+    // ---- Block nodes ----
+
+    // The node on the next line with something on it, which must be indented more than [parent]
+    fn node(parent: Int): Yaml {
+        skipEmpty()
+        if atEnd() {
+            return YamlNull
+        }
+        let line = lines[row]
+        let indent = indentOf(line)
+        if indent <= parent {
+            return YamlNull
+        }
+        let content = line.substring(indent)
+        if content.startsWith("\t") {
+            fail("YAML is indented with spaces, not tabs")
+        }
+        if isItem(content) {
+            return sequence(indent)
+        }
+        if keyEnd(content) >= 0 {
+            return mapping(indent)
+        }
+        // A value alone: a scalar, a flow collection, or one with an anchor, alias or tag
+        let r = row
+        return inlineValue(content, parent, r)
+    }
+
+    fn isItem(content: String): Bool = content == "-" || content.startsWith("- ") || content.startsWith("-\t")
+
+    // ---- Sequences ----
+
+    fn sequence(indent: Int): Yaml {
+        let items = mutableListOf<Yaml>()
+        while true {
+            skipEmpty()
+            if atEnd() {
+                break
+            }
+            let line = lines[row]
+            let here = indentOf(line)
+            if here < indent {
+                break
+            }
+            if here > indent {
+                fail("this line is indented more than the items of the list it's in")
+            }
+            let content = line.substring(indent)
+            if !isItem(content) {
+                break
+            }
+            let rest = content.substring(1)
+            if withoutComment(rest).trim().isEmpty() {
+                // The item is on the lines below
+                row += 1
+                items.add(node(indent))
+            } else {
+                // The item starts on this line: read it as if the "- " were spaces, so "- name: x" starts a mapping
+                // whose keys line up with name
+                lines[row] = " ".repeat(indent + 1) + rest
+                items.add(node(indent))
+            }
+        }
+        return YamlList(items)
+    }
+
+    // ---- Mappings ----
+
+    // Where the key on this line ends (at its ':'), or -1 if the line isn't key: value
+    fn keyEnd(content: String): Int {
+        let chars = content.toList()
+        if chars.isEmpty() {
+            return -1
+        }
+        var i = 0
+        if chars[0] == '"' || chars[0] == '\'' {
+            let q = chars[0]
+            i = 1
+            while i < chars.size {
+                if q == '"' && chars[i] == '\\' {
+                    i += 2
+                    continue
+                }
+                if chars[i] == q {
+                    if q == '\'' && i + 1 < chars.size && chars[i + 1] == '\'' {
+                        i += 2
+                        continue
+                    }
+                    break
+                }
+                i += 1
+            }
+            i += 1
+            while i < chars.size && chars[i] == ' ' {
+                i += 1
+            }
+            return if i < chars.size && chars[i] == ':' && (i + 1 == chars.size || chars[i + 1] == ' ' || chars[i + 1] == '\t') { i } else { -1 }
+        }
+        if "[\{&*!|>#".contains(chars[0].toString()) {
+            return -1
+        }
+        while i < chars.size {
+            let c = chars[i]
+            if c == '#' && i > 0 && (chars[i - 1] == ' ' || chars[i - 1] == '\t') {
+                return -1
+            }
+            if c == ':' && (i + 1 == chars.size || chars[i + 1] == ' ' || chars[i + 1] == '\t') {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    fn mapping(indent: Int): Yaml {
+        let fields = mutableMapOf<String, Yaml>()
+        let merged = mutableListOf<Yaml>()
+        while true {
+            skipEmpty()
+            if atEnd() {
+                break
+            }
+            let line = lines[row]
+            let here = indentOf(line)
+            if here < indent {
+                break
+            }
+            if here > indent {
+                fail("this line is indented more than the keys of the mapping it's in")
+            }
+            let content = line.substring(indent)
+            if isItem(content) {
+                fail("a list item where a key was expected (a list as a key's value goes on the lines below the key)")
+            }
+            let end = keyEnd(content)
+            if end < 0 {
+                if content.startsWith("? ") || content == "?" {
+                    fail("keys that aren't scalars (with ?) aren't supported")
+                }
+                fail("expected key: value, but found '{withoutComment(content)}'")
+            }
+            let keyText = content.substring(0, end).trimEnd()
+            let key = keyOf(keyText)
+            if key != "<<" && fields.containsKey(key) {
+                fail("the key '{key}' is there twice")
+            }
+            let rest = content.substring(end + 1)
+            let r = row
+            readValue(key, rest, indent, r, fields, merged)
+        }
+        // Merged keys (<<: *base) go in where the mapping doesn't have them itself
+        for m in merged {
+            let from = match m {
+                YamlMap(_) -> [m]
+                YamlList(items) -> items
+                _ -> failAt(row - 1, "<< merges a mapping or a list of mappings")
+            }
+            for source in from {
+                for k, v in source.fields() {
+                    if !fields.containsKey(k) {
+                        fields[k] = v
+                    }
+                }
+            }
+        }
+        return YamlMap(fields)
+    }
+
+    fn readValue(key: String, rest: String, indent: Int, r: Int, fields: MutableMap<String, Yaml>, merged: MutableList<Yaml>) {
+        let value = if withoutComment(rest).trim().isEmpty() {
+            row += 1
+            blockValue(indent)
+        } else {
+            inlineValue(rest.trimStart(), indent, r)
+        }
+        if key == "<<" {
+            merged.add(value)
+        } else {
+            fields[key] = value
+        }
+    }
+
+    // A key's value on the lines below it: indented more, or a list at the key's own indentation
+    fn blockValue(indent: Int): Yaml {
+        skipEmpty()
+        if atEnd() {
+            return YamlNull
+        }
+        let line = lines[row]
+        let here = indentOf(line)
+        if here == indent && isItem(line.substring(here)) {
+            return sequence(indent)
+        }
+        return node(indent)
+    }
+
+    fn keyOf(text: String): String {
+        if text.startsWith("\"") || text.startsWith("'") {
+            let chars = text.toList()
+            let reader = FlowReader(chars, 0, row + 1)
+            return match reader.quoted() {
+                YamlString(s) -> s
+                _ -> text
+            }
+        }
+        return text
+    }
+
+    // ---- Values that start on a line ----
+
+    // A value starting with [start] (the rest of its line), for a node whose parent is indented [parent]. [r]: its line
+    fn inlineValue(start: String, parent: Int, r: Int): Yaml {
+        var text = withoutComment(start).trim()
+        var anchor: String? = null
+        var tag: String? = null
+        // An anchor and a tag, in either order: &base !!str
+        while text.startsWith("&") || text.startsWith("!") {
+            var end = 0
+            while end < text.length && text[end] != ' ' && text[end] != '\t' {
+                end += 1
+            }
+            let word = text.substring(0, end)
+            if word.startsWith("&") {
+                anchor = word.substring(1)
+            } else {
+                tag = word
+            }
+            text = text.substring(end).trim()
+        }
+        let t = tag
+        if t != null && !["!!str", "!!int", "!!float", "!!bool", "!!null", "!!map", "!!seq", "!"].contains(t) {
+            fail("the tag {t} isn't supported")
+        }
+        var value: Yaml = YamlNull
+        if text.isEmpty() {
+            // Only an anchor or tag here: the value is on the lines below
+            row = r + 1
+            value = blockValue(parent)
+        } else if text.startsWith("*") {
+            let name = text.substring(1)
+            value = anchors[name] ?? fail("there's no anchor named '{name}' before this alias")
+            row = r + 1
+        } else if text.startsWith("|") || text.startsWith(">") {
+            value = YamlString(blockScalar(text, parent, r))
+        } else if text.startsWith("[") || text.startsWith("\{") || text.startsWith("\"") || text.startsWith("'") {
+            value = flowValue(start.trim(), r, t == "!!str")
+        } else {
+            value = plainLines(text, parent, r, t == "!!str")
+        }
+        value = tagged(value, t)
+        let a = anchor
+        if a != null {
+            anchors[a] = value
+        }
+        return value
+    }
+
+    // [value] made what its tag says
+    fn tagged(value: Yaml, tag: String?): Yaml {
+        if tag == null || tag == "!!str" || tag == "!" || tag == "!!map" || tag == "!!seq" {
+            return value
+        }
+        let text = match value {
+            YamlString(s) -> s
+            YamlInt(n) -> "{n}"
+            YamlFloat(f) -> "{f}"
+            YamlBool(b) -> "{b}"
+            YamlNull -> "null"
+            _ -> fail("the tag {tag} is for a scalar")
+        }
+        let read = plainScalar(text)
+        let fits = match tag {
+            "!!int" -> read is YamlInt
+            "!!float" -> read is YamlFloat || read is YamlInt
+            "!!bool" -> read is YamlBool
+            _ -> read is YamlNull
+        }
+        if !fits {
+            fail("'{text}' isn't what the tag {tag} says")
+        }
+        return match read {
+            YamlInt(n) -> if tag == "!!float" { YamlFloat(n.toFloat()) } else { read }
+            _ -> read
+        }
+    }
+
+    // A plain scalar, which goes on over the lines below that are indented more than [parent]
+    fn plainLines(first: String, parent: Int, r: Int, keepText: Bool): Yaml {
+        if first.startsWith("@") || first.startsWith("`") {
+            fail("a plain value can't start with {first[0]}: put it in quotes")
+        }
+        var text = first
+        row = r + 1
+        var blanks = 0
+        while row < lines.size {
+            let line = lines[row]
+            if line.trim().isEmpty() {
+                blanks += 1
+                row += 1
+                continue
+            }
+            if indentOf(line) <= parent || isDocumentMarker(line) || line.trim().startsWith("#") {
+                break
+            }
+            let more = withoutComment(line).trim()
+            if keyEnd(more) >= 0 || isItem(more) {
+                fail("this line is indented more than the lines before it")
+            }
+            text = if blanks > 0 { text + "\n".repeat(blanks) + more } else { text + " " + more }
+            blanks = 0
+            row += 1
+            if line.contains(" #") && withoutComment(line).length < line.trimEnd().length {
+                break
+            }
+        }
+        // The blank lines after it belong to no one
+        return if keepText { YamlString(text) } else { plainScalar(text) }
+    }
+
+    // A flow collection or quoted scalar starting on line [r], read over as many lines as it takes
+    fn flowValue(start: String, r: Int, keepText: Bool): Yaml {
+        // Gathers the lines until the brackets and quotes close, without comments
+        let gathered = StringBuilder()
+        gathered.append(start)
+        var reader = FlowReader(gathered.toString().toList(), 0, r + 1)
+        var last = r
+        while true {
+            reader = FlowReader(gathered.toString().toList(), 0, r + 1)
+            if reader.complete() {
+                break
+            }
+            last += 1
+            if last >= lines.size {
+                failAt(r, "this value's brackets or quotes are never closed")
+            }
+            gathered.append("\n")
+            gathered.append(lines[last])
+        }
+        let value = reader.value(keepText)
+        reader.spaces()
+        let after = reader.restOfLine()
+        if withoutComment(after).trim().isNotEmpty() {
+            failAt(last, "unexpected '{withoutComment(after).trim()}' after the value")
+        }
+        row = last + 1
+        return value
+    }
+
+    // A literal (|) or folded (>) block scalar, whose header is [header], for a node indented under [parent]
+    fn blockScalar(header: String, parent: Int, r: Int): String {
+        let literal = header.startsWith("|")
+        var chomp = ' '
+        var given = 0
+        for c in header.substring(1).toList() {
+            if c == '-' || c == '+' {
+                chomp = c
+            } else if c.isDigit() && c != '0' {
+                given = c.code - '0'.code
+            } else if c != ' ' {
+                fail("unexpected '{c}' after {header[0]}")
+            }
+        }
+        row = r + 1
+        // The block's indentation: as given, or the first line with something on it
+        var indent = if given > 0 { maxOf(parent, 0) + given } else { 0 }
+        if indent == 0 {
+            var k = row
+            while k < lines.size && lines[k].trim().isEmpty() {
+                k += 1
+            }
+            indent = if k < lines.size { indentOf(lines[k]) } else { 0 }
+            if indent <= parent {
+                indent = parent + 1
+            }
+        }
+        let body = mutableListOf<String>()
+        while row < lines.size {
+            let line = lines[row]
+            if line.trim().isEmpty() {
+                body.add(if line.length > indent { line.substring(indent) } else { "" })
+                row += 1
+                continue
+            }
+            if indentOf(line) < indent || (indent == 0 && isDocumentMarker(line)) {
+                break
+            }
+            body.add(line.substring(indent))
+            row += 1
+        }
+        var trailing = 0
+        while body.isNotEmpty() && body[body.size - 1].trim().isEmpty() {
+            body.removeAt(body.size - 1)
+            trailing += 1
+        }
+        let text = if literal { body.joinToString("\n") } else { folded(body) }
+        return match chomp {
+            '-' -> text
+            '+' -> if text.isEmpty() { "\n".repeat(trailing) } else { text + "\n".repeat(trailing + 1) }
+            _ -> if text.isEmpty() { "" } else { text + "\n" }
+        }
+    }
+
+    // A folded block's lines joined: line breaks between lines become spaces, except around empty and more indented
+    // lines
+    fn folded(body: List<String>): String {
+        let out = StringBuilder()
+        var previous = 0 // 0: nothing yet, 1: text, 2: empty, 3: more indented
+        for line in body {
+            if line.isEmpty() {
+                out.append("\n")
+                previous = 2
+            } else if line.startsWith(" ") || line.startsWith("\t") {
+                if previous == 1 || previous == 3 {
+                    out.append("\n")
+                }
+                out.append(line)
+                previous = 3
+            } else {
+                if previous == 1 {
+                    out.append(" ")
+                } else if previous == 3 {
+                    out.append("\n")
+                }
+                out.append(line)
+                previous = 1
+            }
+        }
+        return out.toString()
+    }
+}
+
+// Reads a flow collection or a quoted scalar a character at a time. [line] is the line it starts on, for errors
+private class FlowReader(let chars: List<Char>, var i: Int, var line: Int) {
+    fn fail(message: String): Nothing = panic("Line {line}: {message}")
+
+    fn peek(): Char = if i < chars.size { chars[i] } else { '\0' }
+
+    fn next(): Char {
+        let c = chars[i]
+        i += 1
+        if c == '\n' {
+            line += 1
+        }
+        return c
+    }
+
+    // Spaces, line breaks and comments
+    fn spaces() {
+        while i < chars.size {
+            let c = chars[i]
+            if c == ' ' || c == '\t' || c == '\n' {
+                next()
+            } else if c == '#' && (i == 0 || chars[i - 1] == ' ' || chars[i - 1] == '\t' || chars[i - 1] == '\n') {
+                while i < chars.size && chars[i] != '\n' {
+                    i += 1
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    fn restOfLine(): String {
+        let out = StringBuilder()
+        while i < chars.size && chars[i] != '\n' {
+            out.append(chars[i])
+            i += 1
+        }
+        return out.toString()
+    }
+
+    // True if the text holds a whole value: its brackets and quotes all close
+    fn complete(): Bool {
+        var depth = 0
+        var quote = ' '
+        var k = 0
+        while k < chars.size {
+            let c = chars[k]
+            if quote != ' ' {
+                if quote == '"' && c == '\\' {
+                    k += 1
+                } else if c == quote {
+                    if quote == '\'' && k + 1 < chars.size && chars[k + 1] == '\'' {
+                        k += 1
+                    } else {
+                        quote = ' '
+                        if depth == 0 {
+                            return true
+                        }
+                    }
+                }
+            } else if c == '"' || c == '\'' {
+                quote = c
+            } else if c == '#' && (k == 0 || chars[k - 1] == ' ' || chars[k - 1] == '\n') {
+                while k < chars.size && chars[k] != '\n' {
+                    k += 1
+                }
+                continue
+            } else if c == '[' || c == '\{' {
+                depth += 1
+            } else if c == ']' || c == '\}' {
+                depth -= 1
+                if depth == 0 {
+                    return true
+                }
+            }
+            k += 1
+        }
+        return false
+    }
+
+    fn value(keepText: Bool): Yaml {
+        spaces()
+        let c = peek()
+        if c == '[' {
+            return list()
+        }
+        if c == '\{' {
+            return map()
+        }
+        if c == '"' || c == '\'' {
+            return quoted()
+        }
+        if c == '*' {
+            fail("aliases inside [ ] and \{ \} aren't supported")
+        }
+        let text = plain(false)
+        return if keepText { YamlString(text) } else { plainScalar(text) }
+    }
+
+    fn list(): Yaml {
+        next()
+        let items = mutableListOf<Yaml>()
+        while true {
+            spaces()
+            if i >= chars.size {
+                fail("the list's [ is never closed")
+            }
+            if peek() == ']' {
+                next()
+                return YamlList(items)
+            }
+            items.add(value(false))
+            spaces()
+            if peek() == ',' {
+                next()
+            } else if peek() != ']' {
+                fail("expected ',' or ']' in a list, but found '{peek()}'")
+            }
+        }
+        fail("unreachable")
+    }
+
+    fn map(): Yaml {
+        next()
+        let fields = mutableMapOf<String, Yaml>()
+        while true {
+            spaces()
+            if i >= chars.size {
+                fail("the mapping's \{ is never closed")
+            }
+            if peek() == '\}' {
+                next()
+                return YamlMap(fields)
+            }
+            let key = if peek() == '"' || peek() == '\'' {
+                match quoted() {
+                    YamlString(s) -> s
+                    _ -> ""
+                }
+            } else {
+                plain(true)
+            }
+            spaces()
+            var item: Yaml = YamlNull
+            if peek() == ':' {
+                next()
+                spaces()
+                if peek() != ',' && peek() != '\}' {
+                    item = value(false)
+                }
+            }
+            if fields.containsKey(key) {
+                fail("the key '{key}' is there twice")
+            }
+            fields[key] = item
+            spaces()
+            if peek() == ',' {
+                next()
+            } else if peek() != '\}' {
+                fail("expected ',' or '\}' in a mapping, but found '{peek()}'")
+            }
+        }
+        fail("unreachable")
+    }
+
+    // A plain scalar inside [ ] or { }: up to a , ] } (or a : and a space, for a key)
+    fn plain(isKey: Bool): String {
+        let out = StringBuilder()
+        while i < chars.size {
+            let c = chars[i]
+            if c == ',' || c == ']' || c == '\}' || c == '[' || c == '\{' {
+                break
+            }
+            if c == ':' && (i + 1 >= chars.size || " \t\n,]\}".contains(chars[i + 1].toString())) {
+                break
+            }
+            if c == '#' && i > 0 && (chars[i - 1] == ' ' || chars[i - 1] == '\n') {
+                break
+            }
+            out.append(if c == '\n' { ' ' } else { c })
+            next()
+        }
+        let text = out.toString().trim()
+        if text.isEmpty() && !isKey {
+            fail("expected a value, but found '{peek()}'")
+        }
+        // Line breaks inside are folded: several spaces in a row come from them
+        return text.split(" ").filter({ w -> w.isNotEmpty() }).joinToString(" ")
+    }
+
+    // A "double quoted" scalar, with escapes, or a 'single quoted' one, where '' is a quote
+    fn quoted(): Yaml {
+        let q = next()
+        let out = StringBuilder()
+        while true {
+            if i >= chars.size {
+                fail("the quoted text is never closed")
+            }
+            let c = next()
+            if c == q {
+                if q == '\'' && peek() == '\'' {
+                    next()
+                    out.append('\'')
+                    continue
+                }
+                return YamlString(out.toString())
+            }
+            if c == '\n' {
+                // A line break inside quotes is a space, and an empty line a line break
+                let text = out.toString().trimEnd()
+                out.clear()
+                out.append(text)
+                var breaks = 0
+                while i < chars.size && (peek() == ' ' || peek() == '\t' || peek() == '\n') {
+                    if next() == '\n' {
+                        breaks += 1
+                    }
+                }
+                out.append(if breaks > 0 { "\n".repeat(breaks) } else { " " })
+                continue
+            }
+            if q == '"' && c == '\\' {
+                if i >= chars.size {
+                    fail("the quoted text is never closed")
+                }
+                let e = next()
+                match e {
+                    'n' -> out.append('\n')
+                    't' -> out.append('\t')
+                    '\t' -> out.append('\t')
+                    'r' -> out.append('\r')
+                    '0' -> out.append('\0')
+                    '"' -> out.append('"')
+                    '\\' -> out.append('\\')
+                    '/' -> out.append('/')
+                    ' ' -> out.append(' ')
+                    'a' -> out.append(7.toChar())
+                    'b' -> out.append(8.toChar())
+                    'e' -> out.append(27.toChar())
+                    'f' -> out.append(12.toChar())
+                    'v' -> out.append(11.toChar())
+                    'N' -> out.append(133.toChar())
+                    '_' -> out.append(160.toChar())
+                    'L' -> out.append(8232.toChar())
+                    'P' -> out.append(8233.toChar())
+                    'x' -> out.append(hexChar(2))
+                    'u' -> out.append(hexChar(4))
+                    'U' -> out.append(hexChar(8))
+                    '\n' -> {
+                        // An escaped line break joins the lines, without the next line's leading spaces
+                        while i < chars.size && (peek() == ' ' || peek() == '\t') {
+                            next()
+                        }
+                    }
+                    _ -> fail("'\\{e}' isn't an escape YAML knows")
+                }
+                continue
+            }
+            out.append(c)
+        }
+        fail("unreachable")
+    }
+
+    fn hexChar(count: Int): Char {
+        if i + count > chars.size {
+            fail("an escape needs {count} hex digits")
+        }
+        let digits = StringBuilder()
+        for _ in 0..<count {
+            digits.append(next())
+        }
+        let code = digits.toString().toIntOrNull(16) ?? fail("'{digits}' isn't hex")
+        return code.toChar()
+    }
+}

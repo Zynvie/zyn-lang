@@ -378,6 +378,9 @@ data FnNode(
     isTag: Bool = false,
     // `infix fn Int.pow(e: Int)`: can be called as `2 pow 10`
     isInfix: Bool = false,
+    // `let size: Int get() = ...` in a class body: an extension property of the class after it, which can use the
+    // class's private members like its methods can
+    inClass: Bool = false,
 )
 
 // The functions `operator fn` can declare, and the operators that use them
@@ -518,4 +521,24 @@ fn stmtStart(s: Stmt): Pos = match s {
     ExprStmt(e, _, _) -> exprStart(e)
     AssignStmt(target, _, _, _, _) -> exprStart(target)
     _ -> s.pos()
+}
+
+// The toString() that prints values of the data type or enum [typeName]: one without parameters in its body (or
+// beside it, as an extension function in the same file)
+fn customToString(statements: List<Stmt>, typeName: String): FnNode? {
+    for s in statements {
+        match s {
+            FnDecl(f) -> {
+                let named = match f.receiver {
+                    NamedType(n, _, _, _) -> n == typeName
+                    _ -> false
+                }
+                if named && f.name == "toString" && f.params.isEmpty() {
+                    return f
+                }
+            }
+            _ -> {}
+        }
+    }
+    return null
 }

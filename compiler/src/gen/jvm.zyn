@@ -23,7 +23,7 @@
 import std.math.{minOf}
 import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, isRecordName, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
+import syntax.ast.{labels, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
 import check.types.{Type, isUnion, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, AnnValue}
@@ -688,10 +688,13 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
                 // An anonymous record's shape is made once, by the first file that uses it, and printed without a name
                 DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
                     shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name} = {newShape(jc.typeKeyOf(d.id, d.name), if isRecordName(d.name) { "" } else { d.name }, d.fields, false)};", d.pos.line))
+                    showWith(shapesText, "shape${d.name}", customToString(file.statements, d.name))
                 }
                 EnumDecl(d) -> {
+                    let show = customToString(file.statements, d.name)
                     for v in d.variants {
                         shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name}${v.name} = {newShape(jc.typeKeyOf(d.id, d.name), v.name, v.fields ?? [], true)};", v.pos.line))
+                        showWith(shapesText, "shape${d.name}${v.name}", show)
                     }
                 }
                 ClassDecl(c) -> ClassGen(this, c).compile()
@@ -711,6 +714,17 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         text.addAll(refs.lines)
         text.add("\}", 1)
         jc.files.add(JavaFile(javaPath(shortName), file.name, text.lines))
+    }
+
+    // Values of a shape print with the toString() of their type's body, if it has one
+    fn showWith(lines: MutableList<JLine>, shape: String, f: FnNode?) {
+        if f == null {
+            return
+        }
+        let sig = jc.fnSig(f)
+        let recv = sig.receiver ?? compileError("toString() has no receiver", f.pos)
+        let name = jc.methodNames[f.id] ?? f.name
+        lines.add(JLine("    static \{ {shape}.show = r -> zyn.runtime.Zyn.str({name}(({javaTypeName(jc.valueJT(recv, f.pos))}) r)); \}", f.pos.line))
     }
 
     fn newShape(typeName: String, name: String, fields: List<Param>, isVariant: Bool): String {

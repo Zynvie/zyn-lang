@@ -5,6 +5,10 @@
 //
 // The program's output goes to the editor's debug console; its input reads as ended, as stdin is the editor's.
 //
+// It also keeps the program's past: at each new line, what the frames and their variables were (a Step). The editor's
+// Step Back and Reverse Continue go back through it, and its steps go forward again, to the present, where the
+// program goes on. The past only shows what was recorded: it can't be changed or worked out with new code.
+//
 // A program that uses Java classes runs on the JVM instead: zyn compiles it, and hands the editor over to Zyn's
 // debugger for the JVM (compiler/java/ZynDebug.java), which runs it with Java's debugging agent. So does attaching to
 // a JVM that's already running (a server with a Zyn plugin).
@@ -25,7 +29,7 @@ import lsp.protocol.{jstr, jint, jarray, jobj}
 import paths.{absolutePath, normalize, nameOf}
 import report.{catchingErrors}
 import interp.interpreter.{Interpreter, DebugHooks, Frame, setDebugHooks}
-import interp.values.{Env, Record, ZObject, ZRange, Fn, FnKind, ZClass, EnumType, ZModule, ExtGroup, Ambiguous, typeName}
+import interp.values.{Env, Record, Shape, ZSet, ZObject, ZRange, Fn, FnKind, ZClass, EnumType, ZModule, ExtGroup, Ambiguous, typeName}
 import interp.run.{interpret}
 import check.java.{debuggerFolder, jdkCommand}
 import gen.zig.{zynHome, hashName}
@@ -60,6 +64,8 @@ class Breakpoint(let id: Int, let line: Int, let condition: String?, let hitCond
 enum Handle {
     ScopeHandle(items: List<Variable>, envs: List<Env>, frame: Int?)
     ValueHandle(value: Any?)
+    // Variables as they were, in the program's past: their values are Frozen, or ones that can't change
+    PastHandle(items: List<Variable>)
 }
 
 // A function to stop in when it's called: by its name (or a method's, `area` or `Square.area`)
@@ -71,6 +77,23 @@ class FunctionBreakpoint(let id: Int, let name: String, let condition: String?, 
 data FrameAt(i: Interpreter, frame: Frame)
 
 data Variable(name: String, value: Any?)
+// The variables a frame sees: its own (innermost scope last), the scopes they're in, and its file's
+data SeenVariables(locals: List<Variable>, chain: List<Env>, globals: List<Variable>, file: Env?)
+// A value as it was at a step of the program's past. Values that can't change (numbers, strings, data values with
+// nothing that changes inside) are kept as they are; lists, maps, sets and objects are copied: their first items,
+// a few levels deep. They're only shown as text when the editor looks
+enum Frozen {
+    FrozenList(items: List<Any?>, size: Int, type: String)
+    FrozenMap(keys: List<Any?>, values: List<Any?>, size: Int)
+    FrozenRecord(shape: Shape, values: List<Any?>)
+    FrozenObject(type: String, names: List<String>, values: List<Any?>)
+    // Too deep to copy: its text
+    FrozenText(text: String, type: String)
+}
+// A frame as it was: its function, where it was, and its variables (only the innermost frames keep theirs)
+data FrameShot(name: String, pos: Pos, locals: List<Variable>)
+// A step of the program's past: the thread that ran it, its frames (innermost first), and its file's variables
+data Step(threadId: Int, frames: List<FrameShot>, globals: List<Variable>)
 
 // Why the program stopped with an error
 data ErrorStop(kind: String, message: String, caught: Bool)
@@ -95,6 +118,15 @@ let RESTART_EXIT = 75
 
 // A frame's id for the editor: its thread's id times this, plus its place in the call stack (1 is the innermost)
 let FRAME_IDS = 100000
+// The steps of the past that are kept (the oldest go first)
+let HISTORY_STEPS = 10000
+// How many frames, from the innermost, keep their variables in the past
+let RECORDED_FRAMES = 10
+// How many levels of a value's parts are kept, and how many parts at each
+let SHOT_DEPTH = 3
+let SHOT_PARTS = 50
+// How long a value's text is, shown in the editor
+let PREVIEW_LENGTH = 300
 
 // Runs the adapter until the editor disconnects. [prepare] checks the program a launch request names, saying its
 // errors and warnings with the function it's given
@@ -153,6 +185,14 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     // What the last launch asked for, to launch it again on a restart
     var lastLaunch: Launch? = null
     var lastArgs: Json? = null
+    // The program's past (see Step), unless the launch turned it off with "timeTravel": false
+    var timeTravel = true
+    var history = mutableListOf<Step>()
+    // Where in the past the editor is looking (an index in history), or null for the present
+    var historyAt: Int? = null
+    // The present's place in history: the last step, if it was recorded where the program stopped, or one past it
+    var liveAt = 0
+    var recordedAt = -1
 
     // ---- Messages ----
 
@@ -323,6 +363,8 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             "next" -> goOn(m, STEP_OVER, jobj(mutableMapOf<String, Json>()))
             "stepIn" -> goOn(m, STEP_IN, jobj(mutableMapOf<String, Json>()))
             "stepOut" -> goOn(m, STEP_OUT, jobj(mutableMapOf<String, Json>()))
+            "stepBack" -> travel(m, STEP_OVER, true, jobj(mutableMapOf<String, Json>()))
+            "reverseContinue" -> travel(m, RUN, true, jobj(mutableMapOf<String, Json>()))
             "pause" -> {
                 if started && !ended && !stopped {
                     pauseRequested = true
@@ -364,6 +406,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             "supportsFunctionBreakpoints": JsonBool(true),
             "supportsSetVariable": JsonBool(true),
             "supportsRestartRequest": JsonBool(true),
+            "supportsStepBack": JsonBool(true),
             "exceptionBreakpointFilters": jarray([
                 jobj([
                     "filter": jstr("uncaught"),
@@ -391,6 +434,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     fn launchOf(args: Json): Launch {
         stopOnEntry = args.get("stopOnEntry")?.bool() == true
         noDebug = args.get("noDebug")?.bool() == true
+        timeTravel = args.get("timeTravel")?.bool() != false
         return Launch(
             args.get("program")?.text(),
             (args.get("args")?.items() ?? []).map({ a -> a.text() ?? "" }),
@@ -462,6 +506,8 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                 return
             }
         }
+        // The JVM's debugger doesn't keep the program's past
+        event("capabilities", jobj(["capabilities": jobj(["supportsStepBack": JsonBool(false)])]))
         // What the editor has sent that's read into this process (the rest stays in the input, for the debugger)
         while !inputEnded && inputReady() {
             let more = readMessage()
@@ -687,6 +733,9 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         interpreter = null
         lastError = null
         statements = 0
+        history.clear()
+        historyAt = null
+        recordedAt = -1
         for _, list in breakpoints {
             for b in list {
                 b.hits = 0
@@ -780,6 +829,9 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         // The prelude's code isn't stepped through
         if pos.file == PRELUDE_FILE {
             return
+        }
+        if newLine && timeTravel {
+            record(i)
         }
         let depth = i.frames.size
         // A step goes on in the thread it started in
@@ -924,6 +976,8 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         stepping = null
         handles.clear()
         stoppedIn = current ?? interpreter
+        historyAt = null
+        liveAt = if recordedAt == statements && history.isNotEmpty() { history.size - 1 } else { history.size }
         let body = mutableMapOf<String, Json>()
         body["reason"] = jstr(reason)
         body["threadId"] = jint(stoppedIn?.taskId ?? 1)
@@ -956,6 +1010,11 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             refuse(m, "The program isn't paused")
             return
         }
+        // In the past, it goes forward through it first
+        if historyAt != null {
+            travel(m, how, false, body)
+            return
+        }
         mode = how
         stepping = if how == RUN { null } else { i }
         stepDepth = i.frames.size
@@ -982,6 +1041,27 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     fn stackTrace(m: Json, args: Json) {
+        let past = pastStep()
+        if past != null {
+            let result = mutableListOf<Json>()
+            if (args.get("threadId")?.int() ?? past.threadId) == past.threadId {
+                for k in 0..<past.frames.size {
+                    let f = past.frames[k]
+                    let fields = mutableMapOf<String, Json>()
+                    fields["id"] = jint(past.threadId * FRAME_IDS + k + 1)
+                    fields["name"] = jstr(f.name)
+                    fields["source"] = sourceOf(f.pos.file)
+                    fields["line"] = jint(f.pos.line)
+                    fields["column"] = jint(f.pos.col)
+                    if f.pos.file == PRELUDE_FILE {
+                        fields["presentationHint"] = jstr("subtle")
+                    }
+                    result.add(jobj(fields))
+                }
+            }
+            respond(m, jobj(["stackFrames": jarray(result), "totalFrames": jint(result.size)]))
+            return
+        }
         let i = threadOf(args.get("threadId")?.int() ?? 1)
         if i == null || !stopped {
             refuse(m, "The program isn't paused")
@@ -1017,13 +1097,34 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     fn scopes(m: Json, args: Json) {
+        let past = pastFrame(args.get("frameId")?.int())
+        if past != null {
+            let result = mutableListOf<Json>()
+            result.add(jobj(["name": jstr("Locals"), "presentationHint": jstr("locals"), "variablesReference": jint(remember(PastHandle(past.locals))), "expensive": JsonBool(false)]))
+            let globals = pastStep()?.globals ?? []
+            if globals.isNotEmpty() {
+                result.add(jobj(["name": jstr("Globals"), "variablesReference": jint(remember(PastHandle(globals))), "expensive": JsonBool(false)]))
+            }
+            respond(m, jobj(["scopes": jarray(result)]))
+            return
+        }
         let at = frameOf(args.get("frameId")?.int())
         if at == null {
             refuse(m, "The program isn't paused")
             return
         }
-        let i = at.i
-        let frame = at.frame
+        let seen = seenIn(at.i, at.frame)
+        let result = mutableListOf<Json>()
+        result.add(jobj(["name": jstr("Locals"), "presentationHint": jstr("locals"), "variablesReference": jint(remember(ScopeHandle(seen.locals, seen.chain, args.get("frameId")?.int()))), "expensive": JsonBool(false)]))
+        let file = seen.file
+        if file != null && seen.globals.isNotEmpty() {
+            result.add(jobj(["name": jstr("Globals"), "variablesReference": jint(remember(ScopeHandle(seen.globals, [file], args.get("frameId")?.int()))), "expensive": JsonBool(false)]))
+        }
+        respond(m, jobj(["scopes": jarray(result)]))
+    }
+
+    // The variables [frame] sees, with the scopes they're in
+    fn seenIn(i: Interpreter, frame: Frame): SeenVariables {
         // Blocks and calls, out to the file's own scope
         let chain = mutableListOf<Env>()
         var env: Env? = frame.scope
@@ -1064,21 +1165,16 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                 }
             }
         }
-        let result = mutableListOf<Json>()
-        result.add(jobj(["name": jstr("Locals"), "presentationHint": jstr("locals"), "variablesReference": jint(remember(ScopeHandle(locals, chain, args.get("frameId")?.int()))), "expensive": JsonBool(false)]))
+        let globals = mutableListOf<Variable>()
         let file = top
         if file != null && file != i.prelude && file != i.builtins {
-            let globals = mutableListOf<Variable>()
             for name, slot in file.values {
                 if shown(slot.value) {
                     globals.add(Variable(name, slot.value))
                 }
             }
-            if globals.isNotEmpty() {
-                result.add(jobj(["name": jstr("Globals"), "variablesReference": jint(remember(ScopeHandle(globals, [file], args.get("frameId")?.int()))), "expensive": JsonBool(false)]))
-            }
         }
-        respond(m, jobj(["scopes": jarray(result)]))
+        return SeenVariables(locals, chain, globals, file)
     }
 
     // A file's own scope: the program's, a module's, or the prelude's
@@ -1123,6 +1219,10 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             // As they are now: setVariable may have changed them
             ScopeHandle(list, envs, _) -> list.map({ v -> Variable(v.name, currentValue(v, envs)) })
             ValueHandle(value) -> childrenOf(value)
+            PastHandle(list) -> {
+                respond(m, jobj(["variables": jarray(list.map({ v -> pastJson(v) }))]))
+                return
+            }
         }
         respond(m, jobj(["variables": jarray(items.map({ v -> variableJson(v) }))]))
     }
@@ -1144,11 +1244,15 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         let name = args.get("name")?.text() ?? ""
         // A new value is worked out in the frame whose variables these are
         let handle = if ref >= 1 && ref <= handles.size { handles[ref - 1] } else { null }
+        if historyAt != null {
+            refuse(m, "The past can't be changed: step forward to the present first")
+            return
+        }
         var frameId: Int? = null
         if handle != null {
             match handle {
                 ScopeHandle(_, _, f) -> frameId = f
-                ValueHandle(_) -> {}
+                _ -> {}
             }
         }
         let at = frameOf(frameId)
@@ -1188,6 +1292,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                     }
                 }
             }
+            PastHandle(_) -> {}
         }
         if !changed {
             refuse(m, "'{name}' can't be changed here")
@@ -1216,7 +1321,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             return ""
         }
         let text = i.show(value).replace("\n", "\\n")
-        return if text.length > 300 { text.substring(0, 300) + "…" } else { text }
+        return if text.length > PREVIEW_LENGTH { text.substring(0, PREVIEW_LENGTH) + "…" } else { text }
     }
 
     fn hasChildren(value: Any?): Bool {
@@ -1262,6 +1367,23 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     fn evaluate(m: Json, args: Json) {
         let code = args.get("expression")?.text() ?? ""
+        let past = pastFrame(args.get("frameId")?.int())
+        if historyAt != null {
+            // A variable's name is looked up in what was recorded
+            let name = code.trim()
+            let found = (past?.locals ?? []).find({ s -> s.name == name }) ?? (pastStep()?.globals ?? []).find({ s -> s.name == name })
+            if found == null {
+                refuse(m, "In the past, only the variables that were recorded can be seen: step forward to the present to work out '{name}'")
+                return
+            }
+            let json = pastJson(found)
+            respond(m, jobj([
+                "result": json.get("value") ?? jstr(""),
+                "type": json.get("type") ?? jstr(""),
+                "variablesReference": json.get("variablesReference") ?? jint(0),
+            ]))
+            return
+        }
         let frame = frameOf(args.get("frameId")?.int())
         if frame == null {
             refuse(m, "The program isn't paused")
@@ -1295,6 +1417,374 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             Ok(v) -> Ok(v)
             Err(e) -> Err(e.message)
         }
+    }
+
+    // ---- The past ----
+
+    // Keeps where the program is now, at a new line: its frames and their variables, as they are now
+    fn record(i: Interpreter) {
+        let frames = mutableListOf<FrameShot>()
+        var globals: List<Variable> = []
+        for k in 0..<i.frames.size {
+            let f = i.frames[i.frames.size - 1 - k]
+            var locals: List<Variable> = []
+            if k < RECORDED_FRAMES {
+                let seen = seenIn(i, f)
+                locals = seen.locals.map({ v -> Variable(v.name, freeze(v.value, 0)) })
+                if k == 0 {
+                    globals = seen.globals.map({ v -> Variable(v.name, freeze(v.value, 0)) })
+                }
+            }
+            frames.add(FrameShot(if f.name == "<lambda>" { "lambda" } else { f.name }, f.pos, locals))
+        }
+        history.add(Step(i.taskId, frames, globals))
+        if history.size >= 2 * HISTORY_STEPS {
+            history = history.drop(HISTORY_STEPS).toMutableList()
+        }
+        recordedAt = statements
+    }
+
+    // [value] as it is now, to keep (see Frozen)
+    fn freeze(value: Any?, depth: Int): Any? {
+        if value is Record {
+            if fixed(value, depth) {
+                return value
+            }
+        } else if !(value is MutableList<Any?> || value is MutableMap<Any?, Any?> || value is ZSet || value is ZObject) {
+            return value
+        }
+        if depth >= SHOT_DEPTH {
+            return FrozenText(pastPreview(value), typeName(value))
+        }
+        if value is MutableList<Any?> {
+            return FrozenList(value.take(SHOT_PARTS).map({ v -> freeze(v, depth + 1) }), value.size, "List")
+        }
+        if value is ZSet {
+            return FrozenList(value.items.keys.take(SHOT_PARTS).map({ v -> freeze(v, depth + 1) }), value.items.size, "Set")
+        }
+        if value is MutableMap<Any?, Any?> {
+            let keys = mutableListOf<Any?>()
+            let values = mutableListOf<Any?>()
+            for k, v in value {
+                if keys.size >= SHOT_PARTS {
+                    break
+                }
+                keys.add(freeze(k, depth + 1))
+                values.add(freeze(v, depth + 1))
+            }
+            return FrozenMap(keys, values, value.size)
+        }
+        if value is Record {
+            return FrozenRecord(value.shape, value.values.map({ v -> freeze(v, depth + 1) }))
+        }
+        if value is ZObject {
+            let names = mutableListOf<String>()
+            let values = mutableListOf<Any?>()
+            for name, slot in value.fields {
+                names.add(name)
+                values.add(freeze(slot.value, depth + 1))
+            }
+            return FrozenObject(value.klass.name, names, values)
+        }
+        return value
+    }
+
+    // True if nothing inside [record] can change, as far down as the past keeps
+    fn fixed(record: Record, depth: Int): Bool {
+        if depth >= SHOT_DEPTH {
+            return true
+        }
+        for v in record.values {
+            if v is MutableList<Any?> || v is MutableMap<Any?, Any?> || v is ZSet || v is ZObject {
+                return false
+            }
+            if v is Record && !fixed(v, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn pastJson(v: Variable): Json {
+        let parts = pastParts(v.value)
+        return jobj([
+            "name": jstr(v.name),
+            "value": jstr(pastPreview(v.value)),
+            "type": jstr(pastType(v.value)),
+            "variablesReference": jint(if parts.isEmpty() { 0 } else { remember(PastHandle(parts)) }),
+        ])
+    }
+
+    fn pastType(value: Any?): String {
+        if value is Frozen {
+            return match value {
+                FrozenList(_, _, type) -> type
+                FrozenMap(_, _, _) -> "Map"
+                FrozenRecord(shape, _) -> shape.typeName
+                FrozenObject(type, _, _) -> type
+                FrozenText(_, type) -> type
+            }
+        }
+        return typeName(value)
+    }
+
+    // A value's parts, as they were
+    fn pastParts(value: Any?): List<Variable> {
+        let result = mutableListOf<Variable>()
+        if value is Frozen {
+            match value {
+                FrozenList(items, _, _) -> for k in 0..<items.size {
+                    result.add(Variable("[{k}]", items[k]))
+                }
+                FrozenMap(keys, values, _) -> for k in 0..<keys.size {
+                    result.add(Variable(pastPreview(keys[k]), values[k]))
+                }
+                FrozenRecord(shape, values) -> for k in 0..<values.size {
+                    result.add(Variable(if k < shape.fieldNames.size { shape.fieldNames[k] } else { "{k}" }, values[k]))
+                }
+                FrozenObject(_, names, values) -> for k in 0..<names.size {
+                    result.add(Variable(names[k], values[k]))
+                }
+                FrozenText(_, _) -> {}
+            }
+        } else if value is Record || value is ZRange {
+            return childrenOf(value)
+        }
+        return result
+    }
+
+    // A value's text, as the editor shows it, without running the program's code (its own toString() isn't
+    // called): only as much as is shown
+    fn pastPreview(value: Any?): String {
+        let out = StringBuilder()
+        writePast(out, value, true)
+        let text = out.toString().replace("\n", "\\n")
+        return if text.length > PREVIEW_LENGTH { text.substring(0, PREVIEW_LENGTH) + "…" } else { text }
+    }
+
+    fn writeItems(out: StringBuilder, items: List<Any?>, more: Bool) {
+        for k in 0..<items.size {
+            if out.length > PREVIEW_LENGTH {
+                return
+            }
+            if k > 0 {
+                out.append(", ")
+            }
+            writePast(out, items[k], false)
+        }
+        if more {
+            out.append(", …")
+        }
+    }
+
+    fn writeEntries(out: StringBuilder, keys: List<Any?>, values: List<Any?>, more: Bool) {
+        if keys.isEmpty() {
+            out.append("[:]")
+            return
+        }
+        out.append("[")
+        for k in 0..<keys.size {
+            if out.length > PREVIEW_LENGTH {
+                break
+            }
+            if k > 0 {
+                out.append(", ")
+            }
+            writePast(out, keys[k], false)
+            out.append(": ")
+            writePast(out, values[k], false)
+        }
+        if more {
+            out.append(", …")
+        }
+        out.append("]")
+    }
+
+    // A data value's or object's fields. [type] is the data type's name: a Pair shows as (a, b), and a Result
+    // as Ok(value)
+    fn writeFields(out: StringBuilder, name: String, type: String, names: List<String>, values: List<Any?>) {
+        let pair = type == "Pair" && values.size == 2
+        out.append(if pair { "(" } else { "{name}(" })
+        for k in 0..<values.size {
+            if k > 0 {
+                out.append(", ")
+            }
+            if !pair && type != "Result" && k < names.size {
+                out.append("{names[k]}=")
+            }
+            writePast(out, values[k], false)
+        }
+        out.append(")")
+    }
+
+    fn writePast(out: StringBuilder, value: Any?, top: Bool) {
+        if out.length > PREVIEW_LENGTH {
+            return
+        }
+        if value is Frozen {
+            match value {
+                FrozenList(items, size, _) -> {
+                    out.append("[")
+                    writeItems(out, items, size > items.size)
+                    out.append("]")
+                }
+                FrozenMap(keys, values, size) -> writeEntries(out, keys, values, size > keys.size)
+                FrozenRecord(shape, values) -> writeFields(out, shape.name, shape.typeName, shape.fieldNames, values)
+                FrozenObject(type, names, values) -> writeFields(out, type, "", names, values)
+                FrozenText(text, _) -> out.append(text)
+            }
+        } else if value is String {
+            let text = if value.length > PREVIEW_LENGTH { value.substring(0, PREVIEW_LENGTH) } else { value }
+            out.append(if top { "\"{text}\"" } else { text })
+        } else if value is MutableList<Any?> {
+            out.append("[")
+            writeItems(out, value.take(SHOT_PARTS), value.size > SHOT_PARTS)
+            out.append("]")
+        } else if value is MutableMap<Any?, Any?> {
+            let keys = mutableListOf<Any?>()
+            let values = mutableListOf<Any?>()
+            for k, v in value {
+                if keys.size >= SHOT_PARTS {
+                    break
+                }
+                keys.add(k)
+                values.add(v)
+            }
+            writeEntries(out, keys, values, value.size > keys.size)
+        } else if value is Record {
+            let shape = value.shape
+            if shape.fields.isEmpty() && shape.isVariant {
+                out.append(shape.name)
+            } else {
+                writeFields(out, shape.name, shape.typeName, shape.fieldNames, value.values)
+            }
+        } else if value is ZObject {
+            let names = mutableListOf<String>()
+            let values = mutableListOf<Any?>()
+            for name, slot in value.fields {
+                names.add(name)
+                values.add(slot.value)
+            }
+            writeFields(out, value.klass.name, "", names, values)
+        } else {
+            let i = interpreter
+            if i != null {
+                out.append(i.stringify(value))
+            }
+        }
+    }
+
+    // The step of the past the editor is looking at, or null in the present
+    fn pastStep(): Step? {
+        let at = historyAt
+        return if at != null && stopped && at < history.size { history[at] } else { null }
+    }
+
+    // The frame of the past with the editor's [id], or null in the present
+    fn pastFrame(id: Int?): FrameShot? {
+        let step = pastStep()
+        if step == null {
+            return null
+        }
+        let n = if id == null { 1 } else { id % FRAME_IDS }
+        return if n >= 1 && n <= step.frames.size { step.frames[n - 1] } else { null }
+    }
+
+    // How deep in calls, and in which thread, the program was at a place in history (liveAt: the present)
+    fn depthAt(at: Int): Int = if at < liveAt && at < history.size { history[at].frames.size } else { stoppedIn?.frames?.size ?? 0 }
+
+    fn threadAt(at: Int): Int = if at < liveAt && at < history.size { history[at].threadId } else { stoppedIn?.taskId ?? 1 }
+
+    // True if a step of the past is where [how] stops, from a place [depth] calls deep in [thread]: a step (in, over or
+    // out), or a line with a breakpoint (RUN). Breakpoints' conditions can't be worked out in the past
+    fn stopsAt(step: Step, how: Int, thread: Int, depth: Int): Bool {
+        if how == RUN {
+            let f = step.frames.firstOrNull()
+            if f == null {
+                return false
+            }
+            return (breakpoints[pathKey(fileOf(f.pos.file))] ?? []).any({ b -> b.line == f.pos.line && b.logMessage == null })
+        }
+        if step.threadId != thread {
+            return false
+        }
+        return if how == STEP_IN { true } else if how == STEP_OVER { step.frames.size <= depth } else { step.frames.size < depth }
+    }
+
+    // Goes back through the past ([back]), or forward through it to the present, as [how] says. Forward, a step
+    // that finds no place in the past stops in the present; a continue goes on running from there
+    fn travel(m: Json, how: Int, back: Bool, body: Json) {
+        if !stopped {
+            refuse(m, "The program isn't paused")
+            return
+        }
+        if !timeTravel {
+            refuse(m, "The program's past isn't kept: the launch has \"timeTravel\": false")
+            return
+        }
+        let from = historyAt ?? liveAt
+        let thread = threadAt(from)
+        let depth = depthAt(from)
+        if back {
+            var found: Int? = null
+            var k = from - 1
+            while k >= 0 && found == null {
+                if k < history.size && stopsAt(history[k], how, thread, depth) {
+                    found = k
+                }
+                k -= 1
+            }
+            if found == null && history.isNotEmpty() && from > 0 {
+                // As far back as the past goes
+                found = 0
+            }
+            respond(m, body)
+            var reason = "step"
+            let to = found
+            if to != null {
+                historyAt = to
+                if how == RUN && stopsAt(history[to], RUN, thread, depth) {
+                    reason = "breakpoint"
+                }
+            }
+            stoppedInPast(reason)
+            return
+        }
+        var k = from + 1
+        while k <= liveAt {
+            let fits = if k < liveAt { stopsAt(history[k], how, thread, depth) } else { how != RUN || (liveAt < history.size && stopsAt(history[liveAt], RUN, thread, depth)) }
+            if fits {
+                historyAt = if k >= liveAt { null } else { k }
+                respond(m, body)
+                stoppedInPast(if how == RUN { "breakpoint" } else { "step" })
+                return
+            }
+            k += 1
+        }
+        // Back in the present, and on from there
+        historyAt = null
+        mode = how
+        stepping = if how == RUN { null } else { stoppedIn }
+        stepDepth = stoppedIn?.frames?.size ?? 0
+        resume = true
+        respond(m, body)
+    }
+
+    // Tells the editor it's stopped at the place in the past it went to (or in the present)
+    fn stoppedInPast(reason: String) {
+        handles.clear()
+        let at = historyAt
+        let body = mutableMapOf<String, Json>()
+        body["reason"] = jstr(reason)
+        body["threadId"] = jint(threadAt(at ?? liveAt))
+        body["allThreadsStopped"] = JsonBool(true)
+        if at != null {
+            let back = liveAt - at
+            let text = "In the past: {back} step{if back == 1 { "" } else { "s" }} back"
+            body["description"] = jstr(text)
+            body["text"] = jstr(text)
+        }
+        event("stopped", jobj(body))
     }
 
     // ---- Files ----

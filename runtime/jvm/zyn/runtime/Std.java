@@ -699,7 +699,40 @@ public final class Std {
         return new String(bytes, 0, length, java.nio.charset.StandardCharsets.UTF_8);
     }
 
-    /** True if reading the input won't wait: some of it is there (or it has ended, as far as Java can tell). */
+    /** True if the output goes to a terminal. Console.isTerminal() is Java 22's: before it, a console means one. */
+    public static boolean fn_isTerminal() {
+        java.io.Console c = System.console();
+        if (c == null) return false;
+        try {
+            return (Boolean) java.io.Console.class.getMethod("isTerminal").invoke(c);
+        } catch (ReflectiveOperationException e) {
+            return true;
+        }
+    }
+
+    /** The terminal's columns and rows (from COLUMNS and LINES, or stty), or an empty list. */
+    public static Object fn___terminalSize() {
+        java.util.ArrayList<Object> size = new java.util.ArrayList<>();
+        try {
+            String columns = System.getenv("COLUMNS"), lines = System.getenv("LINES");
+            if (columns != null && lines != null) {
+                size.add(Long.parseLong(columns.trim()));
+                size.add(Long.parseLong(lines.trim()));
+                return size;
+            }
+            if (!fn_isTerminal() || System.getProperty("os.name").startsWith("Windows")) return size;
+            Process p = new ProcessBuilder("stty", "size").redirectInput(new java.io.File("/dev/tty")).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            String[] parts = new String(p.getInputStream().readAllBytes()).trim().split("\\s+");
+            if (p.waitFor() == 0 && parts.length == 2) {
+                size.add(Long.parseLong(parts[1]));
+                size.add(Long.parseLong(parts[0]));
+            }
+        } catch (Exception e) {
+            size.clear();
+        }
+        return size;
+    }
+
     public static boolean fn_inputReady() {
         try {
             return input().available() > 0;

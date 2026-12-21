@@ -72,6 +72,28 @@ println(a + b + b)
 
 A data type's values are made from its fields alone, so its body holds no stored properties, `init` blocks or `var`s: a property in the body always has a getter.
 
+A `toString()` in the body decides how the values print, in `println`, in string templates and inside lists, instead of `Money(cents=1250)`. An enum's body can have one too:
+
+```zyn
+data Money(cents: Int) {
+    fn toString(): String = "{cents / 100}.{(cents % 100).toString().padStart(2, '0')} euros"
+}
+
+enum Suit {
+    Hearts
+    Spades
+
+    fn toString(): String = match this {
+        Hearts -> "♥"
+        Spades -> "♠"
+    }
+}
+
+println(Money(1250))
+println("total: {Money(99)}")
+println([Suit.Hearts, Suit.Spades])
+```
+
 [Extension functions](functions.md#extension-functions) add methods from outside the body, which is how another file adds functions to a data type it didn't write:
 
 ```zyn

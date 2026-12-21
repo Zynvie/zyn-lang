@@ -1,0 +1,749 @@
+// std.config.toml: reading and writing TOML, the config file format (toml.io, version 1.0).
+//
+//     import std.config.toml.{Toml, parseToml}
+//
+// parseToml(text) reads a document into a Toml table, whose values are read with get, lookup, text, int, ... or
+// with match. toToml() writes a table back as TOML.
+
+// A TOML value. Tables keep their keys in the order they were read. Dates and times are kept as they're written
+// (like "1979-05-27T07:32:00Z"), as TomlDateTime
+enum Toml {
+    TomlString(value: String)
+    TomlInt(value: Int)
+    TomlFloat(value: Float)
+    TomlBool(value: Bool)
+    TomlDateTime(text: String)
+    TomlArray(items: List<Toml>)
+    TomlTable(fields: Map<String, Toml>)
+}
+
+// ---- Reading ----
+
+// The table [text] holds, or what's wrong with it and where: "Line 3: expected '=' after the key 'name'"
+fn parseToml(text: String): Result<Toml, String> = runCatching({ TomlReader(text.toList()).document() })
+
+// ---- Reading values ----
+
+// The value of [key] in a table, or null
+fn Toml.get(key: String): Toml? = match this {
+    TomlTable(fields) -> fields[key]
+    _ -> null
+}
+
+// The value at a dotted path of keys, like "server.port", or null. (A key with a dot in it needs get)
+fn Toml.lookup(path: String): Toml? {
+    var at: Toml? = this
+    for key in path.split(".") {
+        at = at?.get(key)
+    }
+    return at
+}
+
+// The item at [index] of an array, or null
+fn Toml.at(index: Int): Toml? = match this {
+    TomlArray(items) -> if index >= 0 && index < items.size { items[index] } else { null }
+    _ -> null
+}
+
+fn Toml.text(): String? = match this {
+    TomlString(value) -> value
+    TomlDateTime(text) -> text
+    _ -> null
+}
+
+fn Toml.int(): Int? = match this {
+    TomlInt(value) -> value
+    _ -> null
+}
+
+// A float's value, or an integer's as a float
+fn Toml.float(): Float? = match this {
+    TomlFloat(value) -> value
+    TomlInt(value) -> value.toFloat()
+    _ -> null
+}
+
+fn Toml.bool(): Bool? = match this {
+    TomlBool(value) -> value
+    _ -> null
+}
+
+// An array's items (an empty list for anything else)
+fn Toml.items(): List<Toml> = match this {
+    TomlArray(items) -> items
+    _ -> []
+}
+
+// A table's keys and values (an empty map for anything else)
+fn Toml.fields(): Map<String, Toml> = match this {
+    TomlTable(fields) -> fields
+    _ -> mutableMapOf()
+}
+
+// A table's keys, in order
+fn Toml.keys(): List<String> = match this {
+    TomlTable(f) -> f.keys.toList()
+    _ -> []
+}
+
+// ---- Writing ----
+
+// A table as a TOML document: its plain values first, then each table in it as a [section] (and arrays of tables as
+// [[sections]]). Anything else is written as a value
+fn Toml.toToml(): String {
+    match this {
+        TomlTable(fields) -> {
+            let out = StringBuilder()
+            writeTable(fields, [], out)
+            return out.toString()
+        }
+        _ -> return tomlValue(this)
+    }
+}
+
+private fn writeTable(fields: Map<String, Toml>, path: List<String>, out: StringBuilder) {
+    // The values that go on lines of their own here
+    for key, value in fields {
+        if !isSection(value) {
+            out.append("{tomlKey(key)} = {tomlValue(value)}\n")
+        }
+    }
+    for key, value in fields {
+        let inner = path + [key]
+        let name = inner.map({ k -> tomlKey(k) }).joinToString(".")
+        match value {
+            TomlTable(f) -> {
+                if out.length > 0 {
+                    out.append("\n")
+                }
+                out.append("[{name}]\n")
+                writeTable(f, inner, out)
+            }
+            TomlArray(items) -> if isSection(value) {
+                for item in items {
+                    if out.length > 0 {
+                        out.append("\n")
+                    }
+                    out.append("[[{name}]]\n")
+                    writeTable(item.fields(), inner, out)
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+// True for a table, or a non-empty array of tables: written as sections
+private fn isSection(value: Toml): Bool = match value {
+    TomlTable(_) -> true
+    TomlArray(items) -> items.isNotEmpty() && items.all({ i -> i is TomlTable })
+    _ -> false
+}
+
+// A key, quoted if it isn't a bare one
+private fn tomlKey(key: String): String {
+    let bare = key.isNotEmpty() && key.toList().all({ c -> c.isLetter() || c.isDigit() || c == '_' || c == '-' })
+    return if bare { key } else { tomlString(key) }
+}
+
+// A value as TOML (tables inline)
+private fn tomlValue(value: Toml): String = match value {
+    TomlString(s) -> tomlString(s)
+    TomlInt(n) -> "{n}"
+    TomlFloat(f) -> if f != f { "nan" } else if f == 1.0 / 0.0 { "inf" } else if f == -1.0 / 0.0 { "-inf" } else {
+        let text = "{f}"
+        if text.contains(".") || text.contains("e") || text.contains("E") { text } else { text + ".0" }
+    }
+    TomlBool(b) -> "{b}"
+    TomlDateTime(t) -> t
+    TomlArray(items) -> "[" + items.map({ i -> tomlValue(i) }).joinToString(", ") + "]"
+    TomlTable(fields) -> if fields.isEmpty() { "\{\}" } else { "\{ " + fields.keys.toList().map({ k -> "{tomlKey(k)} = {tomlValue(fields[k] ?? TomlString(""))}" }).joinToString(", ") + " \}" }
+}
+
+// A basic string, with its quotes, backslashes and control characters escaped
+private fn tomlString(s: String): String {
+    let out = StringBuilder()
+    out.append('"')
+    for c in s.toList() {
+        if c == '"' {
+            out.append("\\\"")
+        } else if c == '\\' {
+            out.append("\\\\")
+        } else if c == '\n' {
+            out.append("\\n")
+        } else if c == '\t' {
+            out.append("\\t")
+        } else if c == '\r' {
+            out.append("\\r")
+        } else if c.code < 32 || c.code == 127 {
+            out.append("\\u" + c.code.toString(16).padStart(4, '0'))
+        } else {
+            out.append(c)
+        }
+    }
+    out.append('"')
+    return out.toString()
+}
+
+// ---- The reader ----
+
+// A table while it's read: its values (Toml, or a TomlBuilder for a table or an array of tables), and how it came
+// to be, for the rules on defining a table twice
+private class TomlBuilder(let kind: String) {
+    // kind: "table" ([a] or the document), "implicit" (made by a dotted key or [a.b] for a), "inline" ({ ... }),
+    // "dotted" (made by a dotted key), "array" (an array of tables: items holds its tables)
+    let fields = mutableMapOf<String, Any>()
+    let items = mutableListOf<TomlBuilder>()
+    var defined = kind == "table" || kind == "inline"
+
+    fn build(): Toml {
+        if kind == "array" {
+            return TomlArray(items.map({ t -> t.build() }))
+        }
+        let out = mutableMapOf<String, Toml>()
+        for key, value in fields {
+            out[key] = if value is TomlBuilder { value.build() } else { value as Toml }
+        }
+        return TomlTable(out)
+    }
+}
+
+private class TomlReader(let chars: List<Char>) {
+    var i = 0
+    var line = 1
+
+    fn fail(message: String): Nothing = panic("Line {line}: {message}")
+
+    fn textOf(start: Int, end: Int): String {
+        let out = StringBuilder()
+        for k in start..<end {
+            out.append(chars[k])
+        }
+        return out.toString()
+    }
+
+    fn peek(): Char = if i < chars.size { chars[i] } else { '\0' }
+
+    fn peekAt(offset: Int): Char = if i + offset < chars.size { chars[i + offset] } else { '\0' }
+
+    fn atEnd(): Bool = i >= chars.size
+
+    fn next(): Char {
+        let c = chars[i]
+        i += 1
+        if c == '\n' {
+            line += 1
+        }
+        return c
+    }
+
+    fn skipSpaces() {
+        while !atEnd() && (peek() == ' ' || peek() == '\t') {
+            i += 1
+        }
+    }
+
+    // Spaces, a comment, and the end of the line (or of the text)
+    fn endOfLine() {
+        skipSpaces()
+        if peek() == '#' {
+            skipComment()
+        }
+        if atEnd() {
+            return
+        }
+        if peek() == '\r' && peekAt(1) == '\n' {
+            i += 1
+        }
+        if peek() != '\n' {
+            fail("expected the end of the line, but found '{peek()}'")
+        }
+        next()
+    }
+
+    fn skipComment() {
+        while !atEnd() && peek() != '\n' {
+            let c = next()
+            if c.code < 32 && c != '\t' && !(c == '\r' && peek() == '\n') {
+                fail("a comment can't hold control characters")
+            }
+        }
+    }
+
+    // Blank lines and comment lines
+    fn skipBlankLines() {
+        while !atEnd() {
+            skipSpaces()
+            if peek() == '#' {
+                skipComment()
+            }
+            if peek() == '\r' && peekAt(1) == '\n' {
+                i += 1
+            }
+            if peek() == '\n' {
+                next()
+            } else {
+                return
+            }
+        }
+    }
+
+    fn document(): Toml {
+        let root = TomlBuilder("table")
+        var current = root
+        skipBlankLines()
+        while !atEnd() {
+            if peek() == '[' {
+                current = header(root)
+            } else {
+                keyValue(current)
+            }
+            endOfLine()
+            skipBlankLines()
+        }
+        return root.build()
+    }
+
+    // [a.b] or [[a.b]]: the table that the lines after it go in
+    fn header(root: TomlBuilder): TomlBuilder {
+        next()
+        let isArray = peek() == '['
+        if isArray {
+            next()
+        }
+        skipSpaces()
+        let keys = key()
+        skipSpaces()
+        if next() != ']' || (isArray && (atEnd() || next() != ']')) {
+            fail(if isArray { "expected ']]' after the table's name" } else { "expected ']' after the table's name" })
+        }
+        let name = keys.joinToString(".")
+        var table = root
+        for k in 0..<keys.size - 1 {
+            table = descend(table, keys[k], name)
+        }
+        let last = keys[keys.size - 1]
+        let existing = table.fields[last]
+        if isArray {
+            if existing == null {
+                let array = TomlBuilder("array")
+                table.fields[last] = array
+                let item = TomlBuilder("table")
+                array.items.add(item)
+                return item
+            }
+            if existing is TomlBuilder && existing.kind == "array" {
+                let item = TomlBuilder("table")
+                existing.items.add(item)
+                return item
+            }
+            fail("'{name}' is already defined, so it can't be an array of tables")
+        }
+        if existing == null {
+            let made = TomlBuilder("table")
+            table.fields[last] = made
+            return made
+        }
+        if existing is TomlBuilder && existing.kind == "implicit" {
+            existing.defined = true
+            return existing
+        }
+        fail("the table '{name}' is defined twice")
+    }
+
+    // The table [key] of [table], made if it isn't there (the last table of an array of tables)
+    fn descend(table: TomlBuilder, key: String, name: String): TomlBuilder {
+        let existing = table.fields[key]
+        if existing == null {
+            let made = TomlBuilder("implicit")
+            table.fields[key] = made
+            return made
+        }
+        if existing is TomlBuilder {
+            if existing.kind == "array" {
+                return existing.items[existing.items.size - 1]
+            }
+            if existing.kind == "inline" {
+                fail("'{key}' is an inline table, so nothing can be added to it")
+            }
+            return existing
+        }
+        fail("'{key}' in '{name}' is already a value, not a table")
+    }
+
+    // key = value, in [table]
+    fn keyValue(table: TomlBuilder) {
+        let keys = key()
+        skipSpaces()
+        if atEnd() || next() != '=' {
+            fail("expected '=' after the key '{keys.joinToString(".")}'")
+        }
+        skipSpaces()
+        let v = value()
+        var target = table
+        for k in 0..<keys.size - 1 {
+            let existing = target.fields[keys[k]]
+            if existing == null {
+                let made = TomlBuilder("dotted")
+                target.fields[keys[k]] = made
+                target = made
+            } else if existing is TomlBuilder && (existing.kind == "dotted" || (existing.kind == "implicit" && !existing.defined)) {
+                target = existing
+            } else {
+                fail("'{keys.take(k + 1).joinToString(".")}' is already defined, so a key can't be added to it")
+            }
+        }
+        let last = keys[keys.size - 1]
+        if target.fields.containsKey(last) {
+            fail("the key '{keys.joinToString(".")}' is defined twice")
+        }
+        target.fields[last] = v
+    }
+
+    // A key: bare, quoted, or dotted (a.b."c d")
+    fn key(): List<String> {
+        let keys = mutableListOf<String>()
+        while true {
+            skipSpaces()
+            let c = peek()
+            if c == '"' {
+                next()
+                keys.add(basicString())
+            } else if c == '\'' {
+                next()
+                keys.add(literalString())
+            } else {
+                let start = i
+                while !atEnd() && (peek().isLetter() && peek().code < 128 || peek().isDigit() || peek() == '_' || peek() == '-') {
+                    i += 1
+                }
+                if i == start {
+                    fail(if atEnd() || peek() == '\n' { "expected a key" } else { "unexpected '{peek()}' where a key should be" })
+                }
+                keys.add(textOf(start, i))
+            }
+            skipSpaces()
+            if peek() != '.' {
+                return keys
+            }
+            next()
+        }
+        fail("unreachable")
+    }
+
+    // A value: Any is a Toml, or a TomlBuilder for an inline table
+    fn value(): Any {
+        let c = peek()
+        if c == '"' {
+            if peekAt(1) == '"' && peekAt(2) == '"' {
+                i += 3
+                return TomlString(multilineBasic())
+            }
+            next()
+            return TomlString(basicString())
+        }
+        if c == '\'' {
+            if peekAt(1) == '\'' && peekAt(2) == '\'' {
+                i += 3
+                return TomlString(multilineLiteral())
+            }
+            next()
+            return TomlString(literalString())
+        }
+        if c == '[' {
+            next()
+            return array()
+        }
+        if c == '{' {
+            next()
+            return inlineTable()
+        }
+        if startsWith("true") {
+            i += 4
+            return TomlBool(true)
+        }
+        if startsWith("false") {
+            i += 5
+            return TomlBool(false)
+        }
+        return numberOrDate()
+    }
+
+    fn startsWith(word: String): Bool {
+        if i + word.length > chars.size {
+            return false
+        }
+        for k in 0..<word.length {
+            if chars[i + k] != word[k] {
+                return false
+            }
+        }
+        let after = peekAt(word.length)
+        return !(after.isLetter() || after.isDigit() || after == '_' || after == '-')
+    }
+
+    fn array(): Toml {
+        let items = mutableListOf<Toml>()
+        while true {
+            skipArrayGap()
+            if peek() == ']' {
+                next()
+                return TomlArray(items)
+            }
+            let v = value()
+            items.add(if v is TomlBuilder { v.build() } else { v as Toml })
+            skipArrayGap()
+            if peek() == ',' {
+                next()
+            } else if peek() == ']' {
+                next()
+                return TomlArray(items)
+            } else {
+                fail(if atEnd() { "an array isn't closed with ']'" } else { "expected ',' or ']' in an array, but found '{peek()}'" })
+            }
+        }
+        fail("unreachable")
+    }
+
+    // Spaces, line breaks and comments inside an array
+    fn skipArrayGap() {
+        while !atEnd() {
+            let c = peek()
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                next()
+            } else if c == '#' {
+                skipComment()
+            } else {
+                return
+            }
+        }
+    }
+
+    fn inlineTable(): TomlBuilder {
+        let table = TomlBuilder("dotted")
+        skipSpaces()
+        if peek() == '}' {
+            next()
+            return frozen(table)
+        }
+        while true {
+            skipSpaces()
+            keyValue(table)
+            skipSpaces()
+            if atEnd() {
+                fail("an inline table isn't closed with '\}'")
+            }
+            let c = next()
+            if c == '}' {
+                return frozen(table)
+            }
+            if c != ',' {
+                fail("expected ',' or '\}' in an inline table, but found '{c}'")
+            }
+        }
+        fail("unreachable")
+    }
+
+    // An inline table, which can't be added to later (nor the tables in it)
+    fn frozen(table: TomlBuilder): TomlBuilder {
+        let out = TomlBuilder("inline")
+        for key, value in table.fields {
+            out.fields[key] = if value is TomlBuilder && value.kind == "dotted" { frozen(value) } else { value }
+        }
+        return out
+    }
+
+    // After the opening quote: up to the closing one
+    fn basicString(): String {
+        let out = StringBuilder()
+        while true {
+            if atEnd() || peek() == '\n' {
+                fail("a string isn't closed with '\"'")
+            }
+            let c = next()
+            if c == '"' {
+                return out.toString()
+            }
+            if c == '\\' {
+                escape(out)
+            } else {
+                out.append(c)
+            }
+        }
+        fail("unreachable")
+    }
+
+    fn escape(out: StringBuilder) {
+        if atEnd() {
+            fail("a string ends with '\\'")
+        }
+        let e = next()
+        if e == 'n' {
+            out.append('\n')
+        } else if e == 't' {
+            out.append('\t')
+        } else if e == 'r' {
+            out.append('\r')
+        } else if e == '"' {
+            out.append('"')
+        } else if e == '\\' {
+            out.append('\\')
+        } else if e == 'b' {
+            out.append(8.toChar())
+        } else if e == 'f' {
+            out.append(12.toChar())
+        } else if e == 'e' {
+            out.append(27.toChar())
+        } else if e == 'u' || e == 'U' {
+            let size = if e == 'u' { 4 } else { 8 }
+            if i + size > chars.size {
+                fail("\\{e} needs {size} hex digits")
+            }
+            let hex = textOf(i, i + size)
+            let code = hex.toIntOrNull(16) ?? fail("\\{e}{hex} isn't a hex number")
+            i += size
+            out.append(code.toChar())
+        } else {
+            fail("'\\{e}' isn't an escape TOML has")
+        }
+    }
+
+    fn literalString(): String {
+        let start = i
+        while !atEnd() && peek() != '\'' && peek() != '\n' {
+            i += 1
+        }
+        if atEnd() || peek() == '\n' {
+            fail("a string isn't closed with \"'\"")
+        }
+        let text = textOf(start, i)
+        next()
+        return text
+    }
+
+    // After """: up to the closing """ (a line break right after the opening one is left out, and a \ at the end of
+    // a line leaves out the line break and the spaces after it)
+    fn multilineBasic(): String {
+        skipFirstNewline()
+        let out = StringBuilder()
+        while true {
+            if atEnd() {
+                fail("a multi-line string isn't closed with '\"\"\"'")
+            }
+            if peek() == '"' && peekAt(1) == '"' && peekAt(2) == '"' {
+                i += 3
+                // Up to two more quotes are part of the string
+                var extra = 0
+                while extra < 2 && peek() == '"' {
+                    out.append('"')
+                    next()
+                    extra += 1
+                }
+                return out.toString()
+            }
+            let c = next()
+            if c == '\\' {
+                // A line-ending backslash
+                var k = i
+                while k < chars.size && (chars[k] == ' ' || chars[k] == '\t') {
+                    k += 1
+                }
+                if k < chars.size && (chars[k] == '\n' || chars[k] == '\r') {
+                    while !atEnd() && (peek() == ' ' || peek() == '\t' || peek() == '\n' || peek() == '\r') {
+                        next()
+                    }
+                } else {
+                    escape(out)
+                }
+            } else if c == '\r' && peek() == '\n' {
+                // \r\n is a line break
+            } else {
+                out.append(c)
+            }
+        }
+        fail("unreachable")
+    }
+
+    fn multilineLiteral(): String {
+        skipFirstNewline()
+        let out = StringBuilder()
+        while true {
+            if atEnd() {
+                fail("a multi-line string isn't closed with \"'''\"")
+            }
+            if peek() == '\'' && peekAt(1) == '\'' && peekAt(2) == '\'' {
+                i += 3
+                var extra = 0
+                while extra < 2 && peek() == '\'' {
+                    out.append('\'')
+                    next()
+                    extra += 1
+                }
+                return out.toString()
+            }
+            let c = next()
+            if !(c == '\r' && peek() == '\n') {
+                out.append(c)
+            }
+        }
+        fail("unreachable")
+    }
+
+    fn skipFirstNewline() {
+        if peek() == '\r' && peekAt(1) == '\n' {
+            i += 2
+            line += 1
+        } else if peek() == '\n' {
+            next()
+        }
+    }
+
+    // A number (integer or float), or a date and time
+    fn numberOrDate(): Toml {
+        let start = i
+        while !atEnd() && !(peek() == ',' || peek() == ']' || peek() == '}' || peek() == '\n' || peek() == '\r' || peek() == '#' || peek() == '\t' || (peek() == ' ' && !isDateSpace(start))) {
+            i += 1
+        }
+        let text = textOf(start, i).trimEnd()
+        if text.isEmpty() {
+            fail(if atEnd() { "expected a value" } else { "expected a value, but found '{peek()}'" })
+        }
+        // A date: 1979-05-27, a time: 07:32:00, or both
+        if text.length >= 8 && text[2] == ':' || text.length >= 10 && text[4] == '-' && text[7] == '-' {
+            return TomlDateTime(text)
+        }
+        let number = text.replace("_", "")
+        let first = number[0]
+        if !(first.isDigit() || first == '+' || first == '-' || number == "inf" || number == "nan") {
+            fail("'{text}' isn't a value TOML has (a string needs quotes)")
+        }
+        if text.contains("__") || text.startsWith("_") || text.endsWith("_") {
+            fail("'{text}' isn't a number: '_' must be between digits")
+        }
+        if number == "inf" || number == "+inf" {
+            return TomlFloat(1.0 / 0.0)
+        }
+        if number == "-inf" {
+            return TomlFloat(-1.0 / 0.0)
+        }
+        if number == "nan" || number == "+nan" || number == "-nan" {
+            return TomlFloat(0.0 / 0.0)
+        }
+        for prefix, radix in mapOf("0x" to 16, "0o" to 8, "0b" to 2) {
+            if number.startsWith(prefix) {
+                return TomlInt(number.substring(2).toIntOrNull(radix) ?? fail("'{text}' isn't a number"))
+            }
+        }
+        let digits = if number.startsWith("+") || number.startsWith("-") { number.substring(1) } else { number }
+        if digits.length > 1 && digits.startsWith("0") && digits[1].isDigit() {
+            fail("'{text}' isn't a number: integers can't start with 0")
+        }
+        if number.contains(".") || number.contains("e") || number.contains("E") {
+            return TomlFloat(number.toFloatOrNull() ?? fail("'{text}' isn't a number"))
+        }
+        return TomlInt(number.toIntOrNull() ?? fail("'{text}' isn't a value TOML has (a string needs quotes)"))
+    }
+
+    // At a space in a value from [start]: true if it's the one between a date and its time (1979-05-27 07:32:00)
+    fn isDateSpace(start: Int): Bool = i - start == 10 && chars[start + 4] == '-' && peekAt(1).isDigit() && peekAt(3) == ':'
+}

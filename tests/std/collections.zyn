@@ -1,0 +1,80 @@
+import std.collections.{Deque, PriorityQueue, priorityQueueOf, sortedMapOf, sortedSetOf, dequeOf}
+
+fn check1() {
+    let d = Deque<Int>()
+    d.addLast(2)
+    d.addLast(3)
+    d.addFirst(1)
+    assertEq(d.toList(), [1, 2, 3])
+    assertEq(d[0], 1)
+    assertEq(d.size, 3)
+    assertEq(d.removeLast(), 3)
+    assertEq(d.removeLast(), 2)
+    assertEq(d.removeLast(), 1)
+    assert(d.isEmpty())
+    for i in 0..<10 {
+        d.addLast(i)
+    }
+    assertEq(d.removeFirst(), 0)
+    assertEq(d.removeLast(), 9)
+    assertEq(d.first(), 1)
+    assertEq(d.last(), 8)
+    assertEq(dequeOf(["a", "b"]).toString(), "Deque(a, b)")
+}
+
+fn check2() {
+    let q = priorityQueueOf([5, 1, 4, 2, 3])
+    assertEq(q.peek(), 1)
+    var out: List<Int> = []
+    while q.isNotEmpty() {
+        out = out + [q.poll() ?? 0]
+    }
+    assertEq(out, [1, 2, 3, 4, 5])
+    assertEq(q.poll(), null)
+    let longest = PriorityQueue<String>({ a, b -> b.length - a.length })
+    longest.addAll(["a", "ccc", "bb"])
+    assertEq(longest.poll(), "ccc")
+}
+
+fn check3() {
+    let m = sortedMapOf<String, Int>()
+    m["pear"] = 3
+    m["apple"] = 1
+    m["fig"] = 2
+    m["apple"] = 10
+    assertEq(m.keys(), ["apple", "fig", "pear"])
+    assertEq(m["apple"], 10)
+    assertEq(m["kiwi"], null)
+    assert("fig" in m)
+    assertEq(m.floorKey("grape"), "fig")
+    assertEq(m.ceilingKey("grape"), "pear")
+    assertEq(m.ceilingKey("zzz"), null)
+    assertEq(m.range("b", "p").map({ e -> e.first }), ["fig"])
+    assertEq(m.remove("fig"), 2)
+    assertEq(m.toString(), "SortedMap(apple=10, pear=3)")
+}
+
+fn check4() {
+    let s = sortedSetOf([5, 1, 3, 1])
+    assertEq(s.toList(), [1, 3, 5])
+    assert(!s.add(3))
+    assert(s.add(4))
+    assert(4 in s)
+    assertEq(s.floor(2), 1)
+    assertEq(s.ceiling(2), 3)
+    assertEq(s.range(3, 5), [3, 4])
+    assert(s.remove(1))
+    assertEq(s.first(), 3)
+    assertEq(s.last(), 5)
+}
+
+fn main() {
+    println("== deque")
+    check1()
+    println("== priority queue")
+    check2()
+    println("== sorted map")
+    check3()
+    println("== sorted set")
+    check4()
+}

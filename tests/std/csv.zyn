@@ -1,0 +1,41 @@
+import std.csv.{parseCsv, toCsv, parseCsvTable}
+
+fn check1() {
+    assertEq(parseCsv("a,b,c\n1,2,3\n").getOrNull(), [["a", "b", "c"], ["1", "2", "3"]])
+}
+fn check2() {
+    assertEq(parseCsv("\"x, y\",\"he said \"\"hi\"\"\"\r\n\"multi\nline\",z").getOrNull(), [["x, y", "he said \"hi\""], ["multi\nline", "z"]])
+}
+fn check3() {
+    assertEq(parseCsv("a,,\n\n,b").getOrNull(), [["a", "", ""], [""], ["", "b"]])
+}
+fn check4() {
+    assertEq(parseCsv("a\n\"oops").errorOrNull(), "Line 2: a quoted field isn't closed")
+    assertEq(parseCsv("\"a\"b").errorOrNull(), "Line 1: 'b' after a quoted field (put the whole field in quotes)")
+}
+fn check5() {
+    assertEq(toCsv([["a", "b,c"], ["q\"", ""]]), "a,\"b,c\"\n\"q\"\"\",\n")
+    let rows = [["x, y", "he said \"hi\""], ["multi\nline", "z"]]
+    assertEq(parseCsv(toCsv(rows)).getOrNull(), rows)
+}
+fn check6() {
+    let t = parseCsvTable("name;age\nAda;36\nBob", ';').getOrNull() ?? panic("no table")
+    assertEq(t.column("age"), ["36", ""])
+    assertEq(t.records()[0]["name"], "Ada")
+    assertEq(t.text(), "name,age\nAda,36\nBob,\n")
+}
+
+fn main() {
+    println("== basic")
+    check1()
+    println("== quotes")
+    check2()
+    println("== empty fields")
+    check3()
+    println("== errors")
+    check4()
+    println("== write")
+    check5()
+    println("== table")
+    check6()
+}

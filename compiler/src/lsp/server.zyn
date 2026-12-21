@@ -6183,12 +6183,12 @@ fn trimStart(s: String): String {
 // A std module's file (like "std/fs.zyn") written out where editors can open it: in Zyn's folder, by version.
 // Null if there's no such module or it can't be written
 fn stdSourceFile(file: String): String? {
-    let source = stdModuleSource(file.substring(4, file.length - 4))
+    let source = stdModuleSource(file.substring(4, file.length - 4).replace("/", "."))
     if source == null {
         return null
     }
-    let folder = "{zynHome()}/std/{ZYN_VERSION}"
-    let path = "{folder}/{file.substring(4)}"
+    let path = "{zynHome()}/std/{ZYN_VERSION}/{file.substring(4)}"
+    let folder = path.substring(0, path.lastIndexOf("/"))
     if readFile(path).getOrNull() != source {
         if makeDirectory(folder).isErr() || writeFile(path, source).isErr() {
             return null

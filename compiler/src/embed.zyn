@@ -10,7 +10,7 @@
 // Run it in compiler/src: `zyn run embed.zyn` writes the files that changed, and `--check` only says
 // which did (with exit code 1). compiler/bootstrap/build.sh runs it.
 
-import std.fs.{listFiles, readFile, writeFile}
+import std.fs.{isDirectory, listFiles, readFile, writeFile}
 import std.system.{exit}
 import json.{Json, parseJson, get, text, items}
 
@@ -90,7 +90,7 @@ fn builtinSources(): String {
         textValue("PRELUDE", lib("prelude.zyn")) + "\n" +
         "// The std modules' files, from lib/std/: `import std.fs` reads fs.zyn\n" +
         "data StdModule(name: String, source: String)\n\n" +
-        "let STD_MODULES = [\n" + stdModuleNames().map({ name -> "    StdModule(\"{name}\", " + zynText(lib("std/{name}.zyn"), "    ") + ")" }).joinToString(",\n") + ",\n]\n\n" +
+        "let STD_MODULES = [\n" + stdModuleNames().map({ name -> "    StdModule(\"{name}\", " + zynText(lib("std/{name.replace(".", "/")}.zyn"), "    ") + ")" }).joinToString(",\n") + ",\n]\n\n" +
         "// What each built-in function does (\"println\", \"String.trim\"), for hovers in editors\n" +
         docsMap("STDLIB_DOCS", functions) + "\n" +
         "// What each built-in property does (\"String.length\")\n" +
@@ -99,8 +99,22 @@ fn builtinSources(): String {
 
 data DocEntry(name: String, doc: String)
 
-// The std modules in lib/std/, by name ("fs" for fs.zyn), sorted
-fn stdModuleNames(): List<String> = listFiles("{ROOT}/lib/std").unwrap().filter({ f -> f.endsWith(".zyn") }).map({ f -> f.substring(0, f.length - 4) })
+// The std modules in lib/std/, by name ("fs" for fs.zyn, "config.toml" for config/toml.zyn), sorted
+fn stdModuleNames(): List<String> = stdModulesIn("")
+
+fn stdModulesIn(folder: String): List<String> {
+    let names = mutableListOf<String>()
+    let dir = if folder.isEmpty() { "{ROOT}/lib/std" } else { "{ROOT}/lib/std/{folder.replace(".", "/")}" }
+    for f in listFiles(dir).unwrap() {
+        let inner = if folder.isEmpty() { f } else { "{folder}.{f}" }
+        if f.endsWith(".zyn") {
+            names.add(inner.substring(0, inner.length - 4))
+        } else if isDirectory("{dir}/{f}") {
+            names.addAll(stdModulesIn(inner))
+        }
+    }
+    return names.sorted()
+}
 
 // gen/runtime.zyn
 fn runtimeSources(): String {

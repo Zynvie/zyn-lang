@@ -153,7 +153,7 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     }
 
     // True if `import` of [path] (in the file [from]) finds a .zyn file
-    fn exists(path: List<String>, from: String = ""): Bool = if path[0] == "std" { path.size == 2 && stdModuleSource(path[1]) != null } else { fileExistsFor(resolve(path, from).joinToString("/") + ".zyn") }
+    fn exists(path: List<String>, from: String = ""): Bool = if path[0] == "std" { path.size >= 2 && stdModuleSource(path.drop(1).joinToString(".")) != null } else { fileExistsFor(resolve(path, from).joinToString("/") + ".zyn") }
 
     // The module, or the message of the import error. [from]: the file the import is in
     fn load(asked: List<String>, from: String = ""): Result<Module, String> {
@@ -204,7 +204,7 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     // Zyn's standard library: std.fs is lib/std/fs.zyn, inside the compiler. A folder named std can't hold modules
     fn loadStd(path: List<String>, file: String): Result<Module, String> {
         let dotted = path.joinToString(".")
-        let source = if path.size == 2 { stdModuleSource(path[1]) } else { null }
+        let source = if path.size >= 2 { stdModuleSource(path.drop(1).joinToString(".")) } else { null }
         if source == null {
             let own = if fileExistsFor(file) { ". 'std' is Zyn's standard library, so a folder named std can't hold modules: rename it" } else { "" }
             return Err("Zyn's standard library has no module '{dotted}'. Its modules are {stdModuleNames().joinToString(", ")}{own}")

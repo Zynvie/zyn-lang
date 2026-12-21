@@ -9,6 +9,8 @@ public final class RecordShape {
     public final String name;
     public final String[] fields;
     public final boolean isVariant;
+    /** A toString() from the type's body, or null to print as Name(field=value, ...). */
+    public java.util.function.Function<Record, String> show;
 
     public RecordShape(String typeName, String name, String[] fields, boolean isVariant) {
         this.typeName = typeName;

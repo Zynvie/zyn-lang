@@ -129,6 +129,39 @@ println(1234567.format(" "))
 
 Math functions like `sqrt`, `pow`, `abs`, `minOf` and `maxOf`, and `PI`, are in `std.math`: `import std.math.{sqrt, PI}` (see [Modules](modules.md)).
 
+### Big and exact numbers
+
+An Int stops at 9,223,372,036,854,775,807, and a Float rounds to binary fractions, so `0.1 + 0.2` is `0.30000000000000004`. `std.bignum` has two numbers without those limits. A `BigInt` is a whole number of any size, and a `Decimal` an exact decimal number, which is what money needs. Both work with `+ - * / %` and comparisons, and print as their digits:
+
+```zyn
+import std.bignum.{bigIntOf, decimalOf, toBigInt}
+
+var factorial = 1.toBigInt()
+for i in 2..30 {
+    factorial = factorial * i.toBigInt()
+}
+println(factorial)
+println(bigIntOf("123456789012345678901234567890") % 97.toBigInt())
+println(2.toBigInt().pow(100))
+
+println(decimalOf("0.1") + decimalOf("0.2"))
+println(decimalOf("19.99") * decimalOf("3"))
+```
+
+A Decimal keeps its places: `1.50 + 1.25` is `2.75` and `1.5 * 1.5` is `2.25`. `/` works to 16 places, or more if one of the numbers has more. `divide` and `setScale` round to the places you ask for, in the way you ask (`Rounding.HalfEven` unless told otherwise, the way banks round):
+
+```zyn
+import std.bignum.{Rounding, decimalOf}
+
+println(decimalOf("1") / decimalOf("3"))
+println(decimalOf("10").divide(decimalOf("3"), 2))
+println(decimalOf("2.345").setScale(2))
+println(decimalOf("2.345").setScale(2, Rounding.HalfUp))
+println(decimalOf("7.10").stripped())
+```
+
+`bigIntOf` and `decimalOf` are for numbers written in the code: they stop the program if the text isn't a number. For text from outside, `"...".toBigInt()` and `"...".toDecimal()` give a `Result` instead.
+
 ## Booleans
 
 `Bool` is `true` or `false`, with `&&` (and), `||` (or) and `!` (not). `&&` and `||` only look at their right side when they need to.

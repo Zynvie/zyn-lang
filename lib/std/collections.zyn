@@ -1,0 +1,387 @@
+// std.collections: more kinds of collections than List, Set and Map.
+//
+//     import std.collections.{Deque, PriorityQueue, SortedMap, SortedSet, priorityQueueOf, sortedMapOf, sortedSetOf}
+//
+// Deque: a list that's quick to add to and take from at both ends. PriorityQueue: always gives back its smallest item
+// first. SortedMap and SortedSet: keep their keys in order, and can find the nearest key to any value.
+//
+// The ones that order their items take a compare function, which returns a negative number when its first argument
+// goes first, 0 when they're equal, and a positive number otherwise. priorityQueueOf, sortedMapOf and sortedSetOf
+// use the items' own order (for Int, Float, String, Char and Bool).
+
+import std.math.{maxOf}
+
+// The natural order of comparable values
+fn naturalOrder<T: Comparable<T>>(): (T, T) -> Int = { a, b -> if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+// ---- Deque ----
+
+// A double-ended queue: adds and takes items at either end in constant time (on average)
+class Deque<T> {
+    // The items at the front, the first one last; then the items at the back, in order
+    protected let front = mutableListOf<T>()
+    protected let back = mutableListOf<T>()
+
+    let size: Int get() = front.size + back.size
+
+    fn isEmpty(): Bool = size == 0
+
+    fn isNotEmpty(): Bool = size > 0
+
+    fn addFirst(item: T) {
+        front.add(item)
+    }
+
+    fn addLast(item: T) {
+        back.add(item)
+    }
+
+    // The first item, taken out. A panic if the deque is empty
+    fn removeFirst(): T {
+        if front.isEmpty() {
+            balance(true)
+        }
+        return front.removeAt(front.size - 1)
+    }
+
+    // The last item, taken out. A panic if the deque is empty
+    fn removeLast(): T {
+        if back.isEmpty() {
+            balance(false)
+        }
+        return back.removeAt(back.size - 1)
+    }
+
+    // The first item, or null if the deque is empty
+    fn first(): T? = if front.isNotEmpty() { front[front.size - 1] } else if back.isNotEmpty() { back[0] } else { null }
+
+    // The last item, or null if the deque is empty
+    fn last(): T? = if back.isNotEmpty() { back[back.size - 1] } else if front.isNotEmpty() { front[0] } else { null }
+
+    // The item at [index], counting from the front. A panic if there's none
+    operator fn get(index: Int): T {
+        if index < 0 || index >= size {
+            panic("Index {index} is out of the deque's bounds (its size is {size})")
+        }
+        return if index < front.size { front[front.size - 1 - index] } else { back[index - front.size] }
+    }
+
+    fn clear() {
+        front.clear()
+        back.clear()
+    }
+
+    // The items, first to last
+    fn toList(): List<T> = front.reversed() + back
+
+    // Moves half the items to the empty side (to [toFront] or the back), so it has some to take
+    protected fn balance(toFront: Bool) {
+        let items = toList()
+        if items.isEmpty() {
+            panic("The deque is empty")
+        }
+        // The side that's taken from gets the first (or last) half, at least one item
+        let half = if toFront { maxOf(1, items.size / 2) } else { items.size - maxOf(1, items.size / 2) }
+        front.clear()
+        back.clear()
+        for i in 0..<half {
+            front.add(items[half - 1 - i])
+        }
+        for i in half..<items.size {
+            back.add(items[i])
+        }
+    }
+
+    fn toString(): String = "Deque(" + toList().joinToString(", ") + ")"
+}
+
+// A deque of [items], in order
+fn dequeOf<T>(items: List<T>): Deque<T> {
+    let deque = Deque<T>()
+    for item in items {
+        deque.addLast(item)
+    }
+    return deque
+}
+
+// ---- PriorityQueue ----
+
+// A queue that gives back its smallest item first (by [compare]), whatever order they were added in. Adding and
+// taking an item take logarithmic time
+class PriorityQueue<T>(let compare: (T, T) -> Int) {
+    // A binary heap: each item is no bigger than the two at 2i+1 and 2i+2
+    protected let heap = mutableListOf<T>()
+
+    let size: Int get() = heap.size
+
+    fn isEmpty(): Bool = heap.isEmpty()
+
+    fn isNotEmpty(): Bool = heap.isNotEmpty()
+
+    fn add(item: T) {
+        heap.add(item)
+        var i = heap.size - 1
+        while i > 0 {
+            let parent = (i - 1) / 2
+            if compare(heap[i], heap[parent]) >= 0 {
+                break
+            }
+            swap(i, parent)
+            i = parent
+        }
+    }
+
+    fn addAll(items: List<T>) {
+        for item in items {
+            add(item)
+        }
+    }
+
+    // The smallest item, without taking it out, or null if the queue is empty
+    fn peek(): T? = if heap.isEmpty() { null } else { heap[0] }
+
+    // The smallest item, taken out, or null if the queue is empty
+    fn poll(): T? {
+        if heap.isEmpty() {
+            return null
+        }
+        let top = heap[0]
+        let last = heap.removeAt(heap.size - 1)
+        if heap.isNotEmpty() {
+            heap[0] = last
+            var i = 0
+            while true {
+                let left = 2 * i + 1
+                let right = left + 1
+                var smallest = i
+                if left < heap.size && compare(heap[left], heap[smallest]) < 0 {
+                    smallest = left
+                }
+                if right < heap.size && compare(heap[right], heap[smallest]) < 0 {
+                    smallest = right
+                }
+                if smallest == i {
+                    break
+                }
+                swap(i, smallest)
+                i = smallest
+            }
+        }
+        return top
+    }
+
+    fn clear() {
+        heap.clear()
+    }
+
+    // The items, smallest first (the queue keeps them)
+    fn toList(): List<T> {
+        let copy = PriorityQueue<T>(compare)
+        copy.heap.addAll(heap)
+        let out = mutableListOf<T>()
+        while copy.heap.isNotEmpty() {
+            out.add(copy.heap[0])
+            copy.poll()
+        }
+        return out
+    }
+
+    protected fn swap(a: Int, b: Int) {
+        let t = heap[a]
+        heap[a] = heap[b]
+        heap[b] = t
+    }
+
+    fn toString(): String = "PriorityQueue(" + toList().joinToString(", ") + ")"
+}
+
+// A priority queue of [items] that gives back the smallest first (for the biggest first: PriorityQueue with
+// { a, b -> b.compareTo(a) })
+fn priorityQueueOf<T: Comparable<T>>(items: List<T> = []): PriorityQueue<T> {
+    let queue = PriorityQueue<T>(naturalOrder<T>())
+    queue.addAll(items)
+    return queue
+}
+
+// ---- SortedMap ----
+
+// A map that keeps its keys in order (by [compare]). Finding a key takes logarithmic time; adding or removing one
+// takes time in proportion to the map's size
+class SortedMap<K, V>(let compare: (K, K) -> Int) {
+    protected let keyList = mutableListOf<K>()
+    protected let valueList = mutableListOf<V>()
+
+    let size: Int get() = keyList.size
+
+    fn isEmpty(): Bool = keyList.isEmpty()
+
+    fn isNotEmpty(): Bool = keyList.isNotEmpty()
+
+    // Where [key] is, or (when it isn't there) -(where it would go) - 1
+    protected fn find(key: K): Int {
+        var low = 0
+        var high = keyList.size - 1
+        while low <= high {
+            let middle = (low + high) / 2
+            let c = compare(keyList[middle], key)
+            if c < 0 {
+                low = middle + 1
+            } else if c > 0 {
+                high = middle - 1
+            } else {
+                return middle
+            }
+        }
+        return -low - 1
+    }
+
+    // The value of [key], or null if it has none
+    operator fn get(key: K): V? {
+        let i = find(key)
+        return if i >= 0 { valueList[i] } else { null }
+    }
+
+    // Sets [key]'s value (map[key] = value)
+    operator fn set(key: K, value: V) {
+        let i = find(key)
+        if i >= 0 {
+            valueList[i] = value
+        } else {
+            keyList.insert(-i - 1, key)
+            valueList.insert(-i - 1, value)
+        }
+    }
+
+    operator fn contains(key: K): Bool = find(key) >= 0
+
+    fn containsKey(key: K): Bool = find(key) >= 0
+
+    // Takes [key] out: its value, or null if it had none
+    fn remove(key: K): V? {
+        let i = find(key)
+        if i < 0 {
+            return null
+        }
+        keyList.removeAt(i)
+        return valueList.removeAt(i)
+    }
+
+    fn clear() {
+        keyList.clear()
+        valueList.clear()
+    }
+
+    // The keys, in order
+    fn keys(): List<K> = keyList.toList()
+
+    // The values, in their keys' order
+    fn values(): List<V> = valueList.toList()
+
+    // The keys and values, in order
+    fn entries(): List<Pair<K, V>> = (0..<keyList.size).map({ i -> Pair(keyList[i], valueList[i]) })
+
+    fn firstKey(): K? = if keyList.isEmpty() { null } else { keyList[0] }
+
+    fn lastKey(): K? = if keyList.isEmpty() { null } else { keyList[keyList.size - 1] }
+
+    // The biggest key that's no bigger than [key], or null
+    fn floorKey(key: K): K? {
+        let i = find(key)
+        return if i >= 0 { keyList[i] } else if -i - 2 >= 0 { keyList[-i - 2] } else { null }
+    }
+
+    // The smallest key that's no smaller than [key], or null
+    fn ceilingKey(key: K): K? {
+        let i = find(key)
+        return if i >= 0 { keyList[i] } else if -i - 1 < keyList.size { keyList[-i - 1] } else { null }
+    }
+
+    // The keys and values from [from] (included) up to [to] (not included), in order
+    fn range(from: K, to: K): List<Pair<K, V>> {
+        let start = find(from)
+        var i = if start >= 0 { start } else { -start - 1 }
+        let out = mutableListOf<Pair<K, V>>()
+        while i < keyList.size && compare(keyList[i], to) < 0 {
+            out.add(Pair(keyList[i], valueList[i]))
+            i += 1
+        }
+        return out
+    }
+
+    // The keys and values as an ordinary map (which keeps their order)
+    fn toMap(): Map<K, V> {
+        let map = mutableMapOf<K, V>()
+        for i in 0..<keyList.size {
+            map[keyList[i]] = valueList[i]
+        }
+        return map
+    }
+
+    fn toString(): String = "SortedMap(" + entries().map({ e -> "{e.first}={e.second}" }).joinToString(", ") + ")"
+}
+
+// An empty sorted map whose keys are in their own order
+fn sortedMapOf<K: Comparable<K>, V>(): SortedMap<K, V> = SortedMap<K, V>(naturalOrder<K>())
+
+// ---- SortedSet ----
+
+// A set that keeps its items in order (by [compare]): finding an item takes logarithmic time; adding or removing
+// one takes time in proportion to the set's size
+class SortedSet<T>(let compare: (T, T) -> Int) {
+    protected let map = SortedMap<T, Bool>(compare)
+
+    let size: Int get() = map.size
+
+    fn isEmpty(): Bool = map.isEmpty()
+
+    fn isNotEmpty(): Bool = map.isNotEmpty()
+
+    // Adds [item]: true if it wasn't there yet
+    fn add(item: T): Bool {
+        if map.containsKey(item) {
+            return false
+        }
+        map[item] = true
+        return true
+    }
+
+    fn addAll(items: List<T>) {
+        for item in items {
+            add(item)
+        }
+    }
+
+    // Takes [item] out: true if it was there
+    fn remove(item: T): Bool = map.remove(item) != null
+
+    operator fn contains(item: T): Bool = map.containsKey(item)
+
+    fn first(): T? = map.firstKey()
+
+    fn last(): T? = map.lastKey()
+
+    // The biggest item that's no bigger than [item], or null
+    fn floor(item: T): T? = map.floorKey(item)
+
+    // The smallest item that's no smaller than [item], or null
+    fn ceiling(item: T): T? = map.ceilingKey(item)
+
+    // The items from [from] (included) up to [to] (not included), in order
+    fn range(from: T, to: T): List<T> = map.range(from, to).map({ e -> e.first })
+
+    fn clear() {
+        map.clear()
+    }
+
+    // The items, in order
+    fn toList(): List<T> = map.keys()
+
+    fn toString(): String = "SortedSet(" + toList().joinToString(", ") + ")"
+}
+
+// A sorted set of [items], in their own order
+fn sortedSetOf<T: Comparable<T>>(items: List<T> = []): SortedSet<T> {
+    let set = SortedSet<T>(naturalOrder<T>())
+    set.addAll(items)
+    return set
+}

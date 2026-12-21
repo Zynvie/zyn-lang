@@ -343,6 +343,14 @@ int zyn_start(void (*run)(void)) {
 #ifdef _WIN32
     /* Windows prints UTF-8 correctly only when asked */
     SetConsoleOutputCP(CP_UTF8);
+    /* Colors and other escape codes (std.terminal) work as they do elsewhere */
+    {
+        DWORD mode;
+        HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (GetConsoleMode(out, &mode)) SetConsoleMode(out, mode | 0x0004 /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
+        HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+        if (GetConsoleMode(err, &mode)) SetConsoleMode(err, mode | 0x0004);
+    }
     /* "\n" is written as it is, not as "\r\n": output is the same on every system (and the compiler's C too) */
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);

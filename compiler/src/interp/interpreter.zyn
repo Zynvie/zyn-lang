@@ -11,6 +11,7 @@ import std.fs.{fileExists, isDirectory, joinPath}
 import std.io.{inputReady, readInput, readLine}
 import std.math.{abs, acos, asin, atan, atan2, ceil, cos, exp, floor, log, log10, maxOf, minOf, pow, round, sin, sqrt, tan}
 import std.system.{env, executablePath, exit}
+import std.terminal.{isTerminal, __terminalSize}
 import std.concurrent.{Condition, Lock, cpuCount, spawn}
 import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
@@ -1111,6 +1112,30 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
         }
         return "{obj.klass.name}(" + parts.joinToString(", ") + ")"
+    }
+
+    // A toString() from a data type's or enum's body (or beside it in its file), bound to [value]
+    fn recordToString(value: Record): Fn? {
+        let env = value.shape.env
+        if env == null {
+            return null
+        }
+        let here = env.values["toString"]
+        let group = if here != null { groupOf(here.value) } else { null }
+        if group == null {
+            return null
+        }
+        for f in group.functions {
+            let d = f.decl
+            let named = match d.receiver {
+                NamedType(n, _, _, _) -> n == value.shape.typeName
+                _ -> false
+            }
+            if named && d.params.isEmpty() {
+                return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(value, f.env, null)))
+            }
+        }
+        return null
     }
 
     // ---- Extension functions ----
@@ -2651,6 +2676,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         if value is Record {
             let shape = value.shape
+            let custom = recordToString(value)
+            if custom != null {
+                return stringify(callValue(custom, [], Pos(0, 0, ""), []))
+            }
             if shape.fields.isEmpty() && shape.isVariant {
                 return shape.name
             }
@@ -2812,6 +2841,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__whereFailed", 2, 2)
         function("env", 1, 1)
         function("executablePath", 0, 0)
+        function("isTerminal", 0, 0)
+        function("__terminalSize", 0, 0)
         function("readLine", 0, 0)
         function("inputReady", 0, 0)
         function("readInput", 0, 1)
@@ -3846,6 +3877,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             "env" -> return env(strArg(a[0], "env", p))
             "executablePath" -> return executablePath()
+            "isTerminal" -> return isTerminal()
+            "__terminalSize" -> return anyList(__terminalSize())
             // A debugger's messages come on the input, so the program sees it as ended
             "readLine" -> return if debugger != null { null } else { waitingOn(turns, { readLine() }) }
             "inputReady" -> return debugger == null && inputReady()

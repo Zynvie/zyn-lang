@@ -136,6 +136,12 @@ println(readFile("circle.txt").unwrap())
 | `std.log` | `logDebug`, `logInfo`, `logWarn`, `logError`, `setLogLevel`, `Logger`, `LogLevel` ([guide](logging.md)) |
 | `std.process` | `runCommand`, `runAttached`, `startProcess`, `Process`, `CommandResult` ([guide](files.md#running-other-programs)) |
 | `std.system` | `args`, `exit`, `env`, `executablePath` ([guide](files.md#the-program-itself)) |
+| `std.terminal` | `red`, `green`, `bold`, `styled` and the other colors and styles, `setColors`, `isTerminal`, `terminalSize`, `stripStyles`, `clearLine`, `Color` ([guide](terminal.md)) |
+| `std.collections` | `Deque`, `PriorityQueue`, `SortedMap`, `SortedSet`, `priorityQueueOf`, `sortedMapOf`, `sortedSetOf` ([guide](collections.md#more-collections)) |
+| `std.bignum` | `BigInt`, `Decimal`, `Rounding`, `bigIntOf`, `decimalOf`, `toBigInt`, `toDecimal` ([guide](types.md#big-and-exact-numbers)) |
+| `std.csv` | `parseCsv`, `toCsv`, `parseCsvTable`, `CsvTable` ([guide](data-formats.md#csv)) |
+| `std.config.toml` | `parseToml`, `Toml` ([guide](data-formats.md#toml)) |
+| `std.config.yaml` | `parseYaml`, `parseYamlDocuments`, `Yaml` ([guide](data-formats.md#yaml)) |
 
 A whole module can be imported too, and its names used through the module's last name:
 

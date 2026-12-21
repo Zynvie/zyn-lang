@@ -690,6 +690,10 @@ static void add_val(ZynBuilder* sb, ZynVal v) {
             /* User(name=Ada, age=36), Red, or Ok(42) for Results: like the interpreter */
             ZynRecord* r = v.p;
             const ZynShape* s = r->shape;
+            if (s->to_string) {
+                zyn_sb_add(sb, zyn_as_str(s->to_string(v, NULL)));
+                return;
+            }
             if (strcmp(s->type_name, "Pair") == 0 && s->nfields == 2) {
                 /* (1, a): like Kotlin */
                 zyn_sb_add_bytes(sb, "(", 1);

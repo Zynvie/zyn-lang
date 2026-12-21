@@ -31,6 +31,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
 #endif
 extern char** environ;
 #ifdef __APPLE__
@@ -278,6 +279,48 @@ bool zs_fn_inputReady__(int line) {
     } while (n < 0 && errno == EINTR);
     return n != 0;
 #endif
+}
+
+/* ---- The terminal ---- */
+
+/** True if the output goes to a terminal (not a file or a pipe). */
+bool zs_fn_isTerminal__(int line) {
+    (void)line;
+#ifdef _WIN32
+    DWORD mode;
+    return GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode) != 0;
+#elif defined(__wasi__)
+    return false;
+#else
+    return isatty(1) == 1;
+#endif
+}
+
+/** The terminal's columns and rows, or an empty list when there's no terminal to ask. */
+ZynVal zs_fn___terminalSize__(int line) {
+    (void)line;
+    ZynList* l = zyn_list_new(2);
+    int64_t columns = 0, rows = 0;
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+        columns = info.srWindow.Right - info.srWindow.Left + 1;
+        rows = info.srWindow.Bottom - info.srWindow.Top + 1;
+    }
+#elif !defined(__wasi__)
+    struct winsize ws;
+    for (int fd = 1; fd >= 0 && columns == 0; fd = fd == 1 ? 2 : fd == 2 ? 0 : -1) {
+        if (ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+            columns = ws.ws_col;
+            rows = ws.ws_row;
+        }
+    }
+#endif
+    if (columns > 0) {
+        zyn_list_push(l, zyn_v_int(columns));
+        zyn_list_push(l, zyn_v_int(rows));
+    }
+    return zyn_v_list(l);
 }
 
 uint32_t zs_int_toChar__(int64_t n, int line) {

@@ -1,0 +1,88 @@
+import std.config.yaml.{parseYaml, parseYamlDocuments}
+
+let doc = """
+# CI config
+name: build
+on:
+  push:
+    branches: [main, "release/*"]
+env: &defaults
+  JAVA: 25
+  DEBUG: false
+  RATIO: 0.5
+  NOTHING: ~
+  HEX: 0xff
+  QUOTED: "42"
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      <<: *defaults
+      DEBUG: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          zyn build
+          zyn test
+      - name: Folded
+        run: >-
+          one
+          two
+
+          three
+      - - nested
+        - list
+      - \{a: 1, b: [x, y], c: 'it''s'\}
+long: this is
+  a plain scalar
+  over lines
+escaped: "tab\\there \\u00e9 \\x41"
+"quoted key": yes
+empty:
+"""
+
+fn check1() {
+    let y = parseYaml(doc).unwrap()
+    println(y.get("name"))
+    println(y.lookup("on.push.branches"))
+    println(y.lookup("env.JAVA"))
+    println(y.lookup("jobs.test.env"))
+    println(y.lookup("jobs.test.steps.1.run")?.text())
+    println(y.lookup("jobs.test.steps.2.run")?.text())
+    println(y.lookup("jobs.test.steps.3"))
+    println(y.lookup("jobs.test.steps.4"))
+    println(y.get("long"))
+    println(y.get("escaped"))
+    println(y.get("quoted key"))
+    println(y.get("empty"))
+    println(y.keys())
+}
+
+fn check2() {
+    let y = parseYaml(doc).unwrap()
+    let text = y.toYaml()
+    println(text)
+    assertEq(parseYaml(text).unwrap(), y)
+}
+
+fn check3() {
+    println(parseYamlDocuments("a: 1\n---\n- x\n- y\n...\n--- text\n").unwrap())
+    println(parseYaml("a: 1\na: 2"))
+    println(parseYaml("a: 1\n  b: 2"))
+    println(parseYaml("a: [1, 2"))
+    println(parseYaml("x: *nope"))
+    println(parseYaml("- a\n- b: c\n  d: e\n-\n  - f"))
+    println(parseYaml("plain"))
+    println(parseYaml(""))
+    println(parseYaml("a: !!str 12\nb: !!float 3\nc: '  spaced '"))
+}
+
+fn main() {
+    println("== reading")
+    check1()
+    println("== writing")
+    check2()
+    println("== documents and errors")
+    check3()
+}

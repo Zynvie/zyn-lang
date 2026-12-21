@@ -32,6 +32,7 @@ public final class Record {
     /** User(name=Ada, age=36), Red, or Ok(42) for Results. Matches the interpreter. */
     @Override
     public String toString() {
+        if (shape.show != null) return shape.show.apply(this);
         if (values.length == 0 && shape.isVariant) return shape.name;
         if (shape.typeName.equals("Pair") && values.length == 2) return "(" + Zyn.str(values[0]) + ", " + Zyn.str(values[1]) + ")";
         if (shape.typeName.equals("Result") && values.length == 1) return shape.name + "(" + Zyn.str(values[0]) + ")";

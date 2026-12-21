@@ -2,7 +2,7 @@
 // checker uses), every function of the prelude (lib/prelude.zyn) and of the std modules (lib/std/), grouped by what
 // they work on or by module, each with its description from lib/docs.json. The page itself is made in markdown.zyn
 
-import std.fs.{listFiles, readFile}
+import std.fs.{isDirectory, listFiles, readFile}
 import json.{Json, parseJson, get, text, items}
 
 data RefEntry(key: String, group: String, signatures: List<String>, description: String?)
@@ -43,10 +43,16 @@ let REF_GROUPS = [
     RefGroup("std.log", "std.log", "Messages about what a program is doing, on the error output, each with the time and its level. Messages below the level set with `setLogLevel` (Info unless changed) are left out; a `Logger` puts its name in each line.\n\n```zyn check\nimport std.log.\{logInfo, Logger}\n```"),
     RefGroup("std.process", "std.process", "Running other programs. No shell is involved, so arguments need no quoting.\n\n```zyn check\nimport std.process.\{runCommand}\n```"),
     RefGroup("std.system", "std.system", "The program and the system it runs on.\n\n```zyn check\nimport std.system.\{args, exit}\n```"),
+    RefGroup("std.terminal", "std.terminal", "Colors and styles for text in a terminal, and the terminal's size. Colors are only added when the output goes to a terminal, so text piped into a file stays plain; `NO_COLOR` turns them off and `FORCE_COLOR` on. [Terminal](terminal.md) shows them in use.\n\n```zyn check\nimport std.terminal.\{red, bold, terminalSize}\n```"),
+    RefGroup("std.collections", "std.collections", "More kinds of collections: a `Deque` (quick at both ends), a `PriorityQueue` (smallest first), and a `SortedMap` and `SortedSet` (kept in order). Each orders its items by a comparison function, or with the `...Of` functions by the items' natural order. [Collections](collections.md#more-collections) shows them.\n\n```zyn check\nimport std.collections.\{Deque, PriorityQueue, sortedMapOf}\n```"),
+    RefGroup("std.bignum", "std.bignum", "Numbers beyond `Int` and `Float`: `BigInt`, a whole number of any size, and `Decimal`, an exact decimal number for money and the like. Both work with `+ - * / %` and the comparisons. [Numbers](types.md#big-and-exact-numbers) shows them.\n\n```zyn check\nimport std.bignum.\{BigInt, Decimal, bigIntOf, decimalOf}\n```"),
+    RefGroup("std.csv", "std.csv", "Reading and writing CSV, as RFC 4180 has it: fields in double quotes can hold the separator, quotes (doubled) and line breaks. [Config and data files](data-formats.md#csv) shows it in use.\n\n```zyn check\nimport std.csv.\{parseCsv, toCsv}\n```"),
+    RefGroup("std.config.toml", "std.config.toml", "Reading and writing TOML 1.0. `parseToml` reads a document into a `Toml` table, read with `get`, `lookup`, `text`, ... or with `match`; `toToml` writes one back. `Toml`'s functions come with it. [Config and data files](data-formats.md#toml) shows it in use.\n\n```zyn check\nimport std.config.toml.\{Toml, parseToml}\n```"),
+    RefGroup("std.config.yaml", "std.config.yaml", "Reading and writing YAML: block and flow style, quoted and block scalars, anchors and aliases (with `<<` merges) and several documents. `parseYaml` reads a document into a `Yaml` value, read with `get`, `lookup`, `text`, ... or with `match`; `toYaml` writes one back. `Yaml`'s functions come with it. [Config and data files](data-formats.md#yaml) shows it in use.\n\n```zyn check\nimport std.config.yaml.\{Yaml, parseYaml}\n```"),
 ]
 
 // The std modules, in the order the reference shows them
-let STD_ORDER = ["std.math", "std.io", "std.fs", "std.json", "std.regex", "std.encoding", "std.crypto", "std.time", "std.random", "std.concurrent", "std.http", "std.cli", "std.log", "std.process", "std.system"]
+let STD_ORDER = ["std.math", "std.io", "std.fs", "std.json", "std.regex", "std.encoding", "std.crypto", "std.time", "std.random", "std.concurrent", "std.http", "std.cli", "std.log", "std.process", "std.system", "std.terminal", "std.collections", "std.bignum", "std.csv", "std.config.toml", "std.config.yaml"]
 
 let JSON_SIGNATURES = [
     "enum Json",
@@ -153,6 +159,121 @@ let LOG_SIGNATURES = [
     "fn error(message: String)",
 ]
 
+let CSV_TABLE_SIGNATURES = ["data CsvTable(header: List<String>, rows: List<List<String>>)"]
+
+let DEQUE_SIGNATURES = [
+    "class Deque<T>",
+    "let size: Int",
+    "fn isEmpty(): Bool",
+    "fn isNotEmpty(): Bool",
+    "fn addFirst(item: T)",
+    "fn addLast(item: T)",
+    "fn removeFirst(): T",
+    "fn removeLast(): T",
+    "fn first(): T?",
+    "fn last(): T?",
+    "operator fn get(index: Int): T",
+    "fn clear()",
+    "fn toList(): List<T>",
+]
+
+let PRIORITY_QUEUE_SIGNATURES = [
+    "class PriorityQueue<T>(compare: (T, T) -> Int)",
+    "let size: Int",
+    "fn isEmpty(): Bool",
+    "fn isNotEmpty(): Bool",
+    "fn add(item: T)",
+    "fn addAll(items: List<T>)",
+    "fn peek(): T?",
+    "fn poll(): T?",
+    "fn clear()",
+    "fn toList(): List<T>",
+]
+
+let SORTED_MAP_SIGNATURES = [
+    "class SortedMap<K, V>(compare: (K, K) -> Int)",
+    "let size: Int",
+    "fn isEmpty(): Bool",
+    "fn isNotEmpty(): Bool",
+    "operator fn get(key: K): V?",
+    "operator fn set(key: K, value: V)",
+    "fn containsKey(key: K): Bool",
+    "fn remove(key: K): V?",
+    "fn clear()",
+    "fn keys(): List<K>",
+    "fn values(): List<V>",
+    "fn entries(): List<Pair<K, V>>",
+    "fn firstKey(): K?",
+    "fn lastKey(): K?",
+    "fn floorKey(key: K): K?",
+    "fn ceilingKey(key: K): K?",
+    "fn range(from: K, to: K): List<Pair<K, V>>",
+    "fn toMap(): Map<K, V>",
+]
+
+let SORTED_SET_SIGNATURES = [
+    "class SortedSet<T>(compare: (T, T) -> Int)",
+    "let size: Int",
+    "fn isEmpty(): Bool",
+    "fn isNotEmpty(): Bool",
+    "fn add(item: T): Bool",
+    "fn addAll(items: List<T>)",
+    "fn remove(item: T): Bool",
+    "fn first(): T?",
+    "fn last(): T?",
+    "fn floor(item: T): T?",
+    "fn ceiling(item: T): T?",
+    "fn range(from: T, to: T): List<T>",
+    "fn clear()",
+    "fn toList(): List<T>",
+]
+
+let BIG_INT_SIGNATURES = [
+    "data BigInt",
+    "+ - * / % and comparisons with another BigInt",
+    "let sign: Int",
+    "let isZero: Bool",
+    "fn abs(): BigInt",
+    "fn pow(exponent: Int): BigInt",
+    "fn gcd(other: BigInt): BigInt",
+    "fn toInt(): Int?",
+    "fn toFloat(): Float",
+]
+
+let DECIMAL_SIGNATURES = [
+    "data Decimal(unscaled: BigInt, scale: Int)",
+    "+ - * / % and comparisons with another Decimal",
+    "fn divide(other: Decimal, places: Int, rounding: Rounding = HalfEven): Decimal",
+    "fn setScale(places: Int, rounding: Rounding = HalfEven): Decimal",
+    "fn stripped(): Decimal",
+    "let sign: Int",
+    "fn abs(): Decimal",
+    "fn toBigInt(): BigInt",
+    "fn toFloat(): Float",
+]
+
+let TOML_SIGNATURES = [
+    "enum Toml",
+    "TomlString(value: String)",
+    "TomlInt(value: Int)",
+    "TomlFloat(value: Float)",
+    "TomlBool(value: Bool)",
+    "TomlDateTime(text: String)",
+    "TomlArray(items: List<Toml>)",
+    "TomlTable(fields: Map<String, Toml>)",
+]
+
+let YAML_SIGNATURES = [
+    "enum Yaml",
+    "YamlNull",
+    "YamlBool(value: Bool)",
+    "YamlInt(value: Int)",
+    "YamlFloat(value: Float)",
+    "YamlString(value: String)",
+    "YamlList(items: List<Yaml>)",
+    "YamlMap(fields: Map<String, Yaml>)",
+]
+
 let PROCESS_SIGNATURES = [
     "class Process",
     "fn write(text: String): Result<Unit, String>",
@@ -160,6 +281,21 @@ let PROCESS_SIGNATURES = [
     "fn closeInput()",
     "fn wait(): Int",
 ]
+
+// The std modules' files, like "fs.zyn" and "config/toml.zyn"
+fn stdFiles(lib: String, folder: String): List<String> {
+    let found = mutableListOf<String>()
+    let dir = if folder.isEmpty() { "{lib}/std" } else { "{lib}/std/{folder}" }
+    for f in listFiles(dir).unwrap() {
+        let path = if folder.isEmpty() { f } else { "{folder}/{f}" }
+        if f.endsWith(".zyn") {
+            found.add(path)
+        } else if isDirectory("{dir}/{f}") {
+            found.addAll(stdFiles(lib, path))
+        }
+    }
+    return found
+}
 
 fn readStdlibDocs(lib: String): StdlibDocs {
     let json = parseJson(readFile("{lib}/docs.json").unwrap()).unwrap()
@@ -230,8 +366,8 @@ fn refEntries(lib: String, docs: StdlibDocs): List<RefEntry> {
     for l in publicFunctions(readFile("{lib}/prelude.zyn").unwrap()) {
         lines.add([declaredSignature(l), ""])
     }
-    for file in listFiles("{lib}/std").unwrap().filter({ f -> f.endsWith(".zyn") }) {
-        let name = "std." + file.substring(0, file.length - 4)
+    for file in stdFiles(lib, "") {
+        let name = "std." + file.substring(0, file.length - 4).replace("/", ".")
         for l in publicFunctions(readFile("{lib}/std/{file}").unwrap()) {
             lines.add([declaredSignature(l), name])
         }

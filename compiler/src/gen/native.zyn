@@ -11,7 +11,7 @@ import std.math.{minOf}
 import std.system.{exit}
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, isRecordName, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
+import syntax.ast.{labels, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
 import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
@@ -498,7 +498,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         return name
     }
 
-    fn addShape(cName: String, key: ShapeKey, typeName: String, name: String, params: List<Param>, isVariant: Bool) {
+    fn addShape(cName: String, key: ShapeKey, typeName: String, name: String, params: List<Param>, isVariant: Bool, show: FnNode? = null) {
         shapes[key] = cName
         recordParams[key] = params
         var fields = "NULL"
@@ -506,7 +506,29 @@ class NativeCompiler(let checker: Checker, let file: String) {
             shapeText.appendLine("static const char* const {cName}_fields[] = \{{params.joinToString(", ", { p -> cString(p.name) })}\};")
             fields = "{cName}_fields"
         }
-        shapeText.appendLine("static const ZynShape {cName} = \{{cString(typeName)}, {cString(name)}, {params.size}, {fields}, {isVariant}\};")
+        var toString = ""
+        if show != null {
+            shapeText.appendLine("static ZynVal zts_{cName}(ZynVal self, ZynVal* args);")
+            shapeShows.add(Pair("zts_{cName}", show))
+            toString = ", zts_{cName}"
+        }
+        shapeText.appendLine("static const ZynShape {cName} = \{{cString(typeName)}, {cString(name)}, {params.size}, {fields}, {isVariant}{toString}\};")
+    }
+
+    // The toString()s of data types and enums, and the C functions that call them for printing
+    let shapeShows = mutableListOf<Pair<String, FnNode>>()
+
+    fn shapeShowFunctions(): String {
+        let sb = StringBuilder()
+        for item in shapeShows {
+            let wrapper = item.first
+            let f = item.second
+            let sig = fnSig(f)
+            let recv = sig.receiver ?? compileError("toString() has no receiver", f.pos)
+            let call = "{cName(f)}({adapt("self", "ZynVal", cType(recv, f.pos))})"
+            sb.appendLine("static ZynVal {wrapper}(ZynVal self, ZynVal* args) \{ (void)args; return {adapt(call, cReturn(sig.ret, f.pos), "ZynVal")}; \}")
+        }
+        return sb.toString()
     }
 
     fn shape(key: ShapeKey?, at: Pos): String {
@@ -614,6 +636,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         out.appendLine("")
         out.append(lambdaBodies.toString())
         out.append(classBodies.toString())
+        out.append(shapeShowFunctions())
         out.append(body.toString())
         out.appendLine("static const char* const zyn_file_names[] = \{{fileNames.joinToString(", ", { n -> cString(n) })}\};")
         out.appendLine("")
@@ -686,7 +709,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
                 // An anonymous record's shape is made once, by the first file that uses it, and printed without a name
                 DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
                     match checker.declInfos[d.id] {
-                        IsData(info) -> addShape("zshape_{pre}{d.name}", dataKey(info), info.key, if isRecordName(d.name) { "" } else { d.name }, d.fields, false)
+                        IsData(info) -> addShape("zshape_{pre}{d.name}", dataKey(info), info.key, if isRecordName(d.name) { "" } else { d.name }, d.fields, false, customToString(f.statements, d.name))
                         _ -> {}
                     }
                 }
@@ -695,7 +718,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
                         IsEnum(info) -> {
                             for i in 0..<minOf(info.variants.size, d.variants.size) {
                                 let v = info.variants[i]
-                                addShape("zshape_{pre}{d.name}_{v.name}", variantKey(v), info.key, v.name, d.variants[i].fields ?? [], true)
+                                addShape("zshape_{pre}{d.name}_{v.name}", variantKey(v), info.key, v.name, d.variants[i].fields ?? [], true, customToString(f.statements, d.name))
                             }
                         }
                         _ -> {}

@@ -1,0 +1,146 @@
+// std.csv: reading and writing CSV (comma-separated values), as RFC 4180 has it.
+//
+//     import std.csv.{parseCsv, toCsv, parseCsvTable}
+//
+// parseCsv(text) reads rows of fields; toCsv(rows) writes them back, quoting the fields that need it.
+// parseCsvTable(text) reads a header row too, so each row's fields can be had by their column's name.
+
+// The rows of [text], each a list of its fields. A field in double quotes can hold the separator, line breaks and
+// quotes (written twice: ""). Lines can end with \n or \r\n, and an empty line at the end is no row. An error says
+// what's wrong and where: "Line 3: a quoted field isn't closed"
+fn parseCsv(text: String, separator: Char = ','): Result<List<List<String>>, String> {
+    let rows = mutableListOf<List<String>>()
+    var row = mutableListOf<String>()
+    let field = StringBuilder()
+    let chars = text.toList()
+    var i = 0
+    var line = 1
+    // Whether the current row has anything yet (so a lone line break isn't a row of one empty field)
+    var started = false
+    while i < chars.size {
+        let c = chars[i]
+        if c == '"' && field.length == 0 {
+            // A quoted field: up to the quote that isn't doubled
+            let begun = line
+            i += 1
+            var closed = false
+            while i < chars.size {
+                let q = chars[i]
+                if q == '"' {
+                    if i + 1 < chars.size && chars[i + 1] == '"' {
+                        field.append('"')
+                        i += 2
+                        continue
+                    }
+                    closed = true
+                    i += 1
+                    break
+                }
+                if q == '\n' {
+                    line += 1
+                }
+                field.append(q)
+                i += 1
+            }
+            if !closed {
+                return Err("Line {begun}: a quoted field isn't closed")
+            }
+            started = true
+            // After the closing quote: the separator, the end of the line or the end of the text
+            if i < chars.size && chars[i] != separator && chars[i] != '\n' && chars[i] != '\r' {
+                return Err("Line {line}: '{chars[i]}' after a quoted field (put the whole field in quotes)")
+            }
+            continue
+        }
+        if c == separator {
+            row.add(field.toString())
+            field.clear()
+            started = true
+            i += 1
+        } else if c == '\r' && i + 1 < chars.size && chars[i + 1] == '\n' {
+            i += 1
+        } else if c == '\n' {
+            if started || field.length > 0 {
+                row.add(field.toString())
+                rows.add(row)
+            } else {
+                rows.add([""])
+            }
+            row = mutableListOf<String>()
+            field.clear()
+            started = false
+            line += 1
+            i += 1
+        } else {
+            field.append(c)
+            started = true
+            i += 1
+        }
+    }
+    if started || field.length > 0 {
+        row.add(field.toString())
+        rows.add(row)
+    }
+    return Ok(rows)
+}
+
+// [rows] as CSV text, a line for each row (each ending with \n). Fields that hold the separator, a quote or a line
+// break are put in quotes, with their quotes doubled
+fn toCsv(rows: List<List<String>>, separator: Char = ','): String {
+    let out = StringBuilder()
+    for row in rows {
+        out.append(row.map({ f -> csvField(f, separator) }).joinToString("{separator}"))
+        out.append("\n")
+    }
+    return out.toString()
+}
+
+// One field as CSV: in quotes if it needs them
+fn csvField(field: String, separator: Char = ','): String {
+    let needsQuotes = field.contains("{separator}") || field.contains("\"") || field.contains("\n") || field.contains("\r") || field.startsWith(" ") || field.endsWith(" ")
+    return if needsQuotes { "\"" + field.replace("\"", "\"\"") + "\"" } else { field }
+}
+
+// CSV with a header row: the columns' names, and the rows after it
+data CsvTable(header: List<String>, rows: List<List<String>>)
+
+// [text]'s first row as the header, and the rows after it. Rows can't have more fields than the header has columns;
+// ones with fewer are filled with empty fields
+fn parseCsvTable(text: String, separator: Char = ','): Result<CsvTable, String> {
+    let rows = try parseCsv(text, separator)
+    if rows.isEmpty() {
+        return Err("There's no header row")
+    }
+    let header = rows[0]
+    let body = mutableListOf<List<String>>()
+    for i in 1..<rows.size {
+        let row = rows[i]
+        if row.size > header.size {
+            return Err("Row {i + 1} has {row.size} fields, but the header has {header.size} columns")
+        }
+        let filled = row.toMutableList()
+        while filled.size < header.size {
+            filled.add("")
+        }
+        body.add(filled)
+    }
+    return Ok(CsvTable(header, body))
+}
+
+// The fields of the column [name], one from each row, or null if there's no such column
+fn CsvTable.column(name: String): List<String>? {
+    let index = header.indexOf(name)
+    return if index < 0 { null } else { rows.map({ r -> r[index] }) }
+}
+
+// Each row as a map from column name to field, in the header's order
+fn CsvTable.records(): List<Map<String, String>> = rows.map({ r ->
+    let record = mutableMapOf<String, String>()
+    for i in 0..<header.size {
+        record[header[i]] = r[i]
+    }
+    record
+})
+
+// The table as CSV text: the header, then the rows
+fn CsvTable.text(separator: Char = ','): String = toCsv([header] + rows, separator)

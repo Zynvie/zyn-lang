@@ -1,0 +1,206 @@
+// std.terminal: colors and styles for text in a terminal, and the terminal's size.
+//
+//     import std.terminal.{red, bold, terminalSize}
+//
+//     println("{red("error")}: {bold("disk full")}")
+//
+// Colors are only added when the output goes to a terminal: piped into a file or another program, the text stays
+// plain. The NO_COLOR environment variable turns them off and FORCE_COLOR on, and setColors() decides for the program.
+//
+// Built in: isTerminal() is true when the output goes to a terminal.
+
+import std.system.{env}
+
+// The colors a terminal knows. Rgb is any color, for the terminals that show 16 million (most of today's)
+enum Color {
+    Black
+    Red
+    Green
+    Yellow
+    Blue
+    Magenta
+    Cyan
+    White
+    Gray
+    BrightRed
+    BrightGreen
+    BrightYellow
+    BrightBlue
+    BrightMagenta
+    BrightCyan
+    BrightWhite
+    Rgb(red: Int, green: Int, blue: Int)
+}
+
+// A terminal's size in characters
+data TerminalSize(columns: Int, rows: Int)
+
+private let ESC = 27.toChar().toString()
+
+// What setColors() chose, and what was found out about the output
+private var colorChoice: Bool? = null
+private var colorsFound: Bool? = null
+
+// True if styles and colors are added to text: as setColors() chose, or else if NO_COLOR isn't set and the output goes
+// to a terminal (or FORCE_COLOR is set)
+fn colorsOn(): Bool {
+    let chosen = colorChoice
+    if chosen != null {
+        return chosen
+    }
+    let found = colorsFound
+    if found != null {
+        return found
+    }
+    let force = env("FORCE_COLOR")
+    let on = if (env("NO_COLOR") ?? "") != "" {
+        false
+    } else if force != null && force != "0" {
+        true
+    } else {
+        isTerminal() && env("TERM") != "dumb"
+    }
+    colorsFound = on
+    return on
+}
+
+// Turns colors and styles on or off for the rest of the program; null goes back to finding out
+fn setColors(on: Bool?) {
+    colorChoice = on
+}
+
+// [text] in the colors and styles given, like styled("Done", color = Green, bold = true). Plain text when colors are off
+fn styled(text: String, color: Color? = null, background: Color? = null, bold: Bool = false, dim: Bool = false, italic: Bool = false,
+          underline: Bool = false, inverse: Bool = false, strikethrough: Bool = false): String {
+    var result = text
+    if color != null {
+        result = wrapped(result, colorCode(color, false), "39")
+    }
+    if background != null {
+        result = wrapped(result, colorCode(background, true), "49")
+    }
+    if bold {
+        result = wrapped(result, "1", "22")
+    }
+    if dim {
+        result = wrapped(result, "2", "22")
+    }
+    if italic {
+        result = wrapped(result, "3", "23")
+    }
+    if underline {
+        result = wrapped(result, "4", "24")
+    }
+    if inverse {
+        result = wrapped(result, "7", "27")
+    }
+    if strikethrough {
+        result = wrapped(result, "9", "29")
+    }
+    return result
+}
+
+fn black(text: String): String = styled(text, color = Black)
+fn red(text: String): String = styled(text, color = Red)
+fn green(text: String): String = styled(text, color = Green)
+fn yellow(text: String): String = styled(text, color = Yellow)
+fn blue(text: String): String = styled(text, color = Blue)
+fn magenta(text: String): String = styled(text, color = Magenta)
+fn cyan(text: String): String = styled(text, color = Cyan)
+fn white(text: String): String = styled(text, color = White)
+fn gray(text: String): String = styled(text, color = Gray)
+fn bold(text: String): String = styled(text, bold = true)
+fn dim(text: String): String = styled(text, dim = true)
+fn italic(text: String): String = styled(text, italic = true)
+fn underline(text: String): String = styled(text, underline = true)
+
+// [text] between the codes that turn a style on and off. Where [text] already turns the same kind of style off (red
+// inside green), it's turned back on after, so green goes on after the red part
+private fn wrapped(text: String, on: String, off: String): String {
+    if !colorsOn() {
+        return text
+    }
+    let start = "{ESC}[{on}m"
+    let end = "{ESC}[{off}m"
+    return start + text.replace(end, end + start) + end
+}
+
+private fn colorCode(color: Color, background: Bool): String {
+    let shift = if background { 10 } else { 0 }
+    return match color {
+        Black -> "{30 + shift}"
+        Red -> "{31 + shift}"
+        Green -> "{32 + shift}"
+        Yellow -> "{33 + shift}"
+        Blue -> "{34 + shift}"
+        Magenta -> "{35 + shift}"
+        Cyan -> "{36 + shift}"
+        White -> "{37 + shift}"
+        Gray -> "{90 + shift}"
+        BrightRed -> "{91 + shift}"
+        BrightGreen -> "{92 + shift}"
+        BrightYellow -> "{93 + shift}"
+        BrightBlue -> "{94 + shift}"
+        BrightMagenta -> "{95 + shift}"
+        BrightCyan -> "{96 + shift}"
+        BrightWhite -> "{97 + shift}"
+        Rgb(r, g, b) -> "{38 + shift};2;{r};{g};{b}"
+    }
+}
+
+// [text] without the codes for colors, styles and the cursor
+fn stripStyles(text: String): String {
+    let out = StringBuilder()
+    let chars = text.toList()
+    var i = 0
+    while i < chars.size {
+        if chars[i] == ESC[0] && i + 1 < chars.size && chars[i + 1] == '[' {
+            // ESC [ then numbers and ; up to a letter
+            i += 2
+            while i < chars.size && !chars[i].isLetter() {
+                i += 1
+            }
+            i += 1
+        } else {
+            out.append(chars[i])
+            i += 1
+        }
+    }
+    return out.toString()
+}
+
+// How many characters [text] takes up on the screen: its length without the codes for colors and styles
+fn visibleLength(text: String): Int = stripStyles(text).length
+
+// The terminal's size, or null when the output doesn't go to one (or it can't be found out)
+fn terminalSize(): TerminalSize? {
+    let size = __terminalSize()
+    return if size.size == 2 { TerminalSize(size[0], size[1]) } else { null }
+}
+
+// How many columns the terminal has, or [default] when that can't be found out
+fn terminalWidth(default: Int = 80): Int = terminalSize()?.columns ?? default
+
+// Clears the screen and puts the cursor at the top left
+fn clearScreen() {
+    print("{ESC}[2J{ESC}[H")
+}
+
+// Clears the line the cursor is on, and puts the cursor at its start: for a line that's written again and again,
+// like a progress bar
+fn clearLine() {
+    print("\r{ESC}[2K")
+}
+
+// Puts the cursor at [column] and [row], counted from 1 at the top left
+fn moveCursor(column: Int, row: Int) {
+    print("{ESC}[{row};{column}H")
+}
+
+fn hideCursor() {
+    print("{ESC}[?25l")
+}
+
+fn showCursor() {
+    print("{ESC}[?25h")
+}

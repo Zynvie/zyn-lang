@@ -1,0 +1,72 @@
+exit 0
+stdout
+| == reading
+| YamlString(value=build)
+| YamlList(items=[YamlString(value=main), YamlString(value=release/*)])
+| YamlInt(value=25)
+| YamlMap(fields=[DEBUG: YamlBool(value=true), JAVA: YamlInt(value=25), RATIO: YamlFloat(value=0.5), NOTHING: YamlNull, HEX: YamlInt(value=255), QUOTED: YamlString(value=42)])
+| zyn build
+| zyn test
+|
+| one two
+| three
+| YamlList(items=[YamlString(value=nested), YamlString(value=list)])
+| YamlMap(fields=[a: YamlInt(value=1), b: YamlList(items=[YamlString(value=x), YamlString(value=y)]), c: YamlString(value=it's)])
+| YamlString(value=this is a plain scalar over lines)
+| YamlString(value=tab	here é A)
+| YamlString(value=yes)
+| YamlNull
+| [name, on, env, jobs, long, escaped, quoted key, empty]
+| == writing
+| name: build
+| on:
+|   push:
+|     branches:
+|       - main
+|       - release/*
+| env:
+|   JAVA: 25
+|   DEBUG: false
+|   RATIO: 0.5
+|   NOTHING: null
+|   HEX: 255
+|   QUOTED: "42"
+| jobs:
+|   test:
+|     runs-on: ubuntu-latest
+|     env:
+|       DEBUG: true
+|       JAVA: 25
+|       RATIO: 0.5
+|       NOTHING: null
+|       HEX: 255
+|       QUOTED: "42"
+|     steps:
+|       - uses: actions/checkout@v4
+|       - name: Build
+|         run: "zyn build\nzyn test\n"
+|       - name: Folded
+|         run: "one two\nthree"
+|       - - nested
+|         - list
+|       - a: 1
+|         b:
+|           - x
+|           - y
+|         c: it's
+| long: this is a plain scalar over lines
+| escaped: "tab\there é A"
+| quoted key: yes
+| empty: null
+|
+| == documents and errors
+| [YamlMap(fields=[a: YamlInt(value=1)]), YamlList(items=[YamlString(value=x), YamlString(value=y)]), YamlString(value=text)]
+| Err(Line 2: the key 'a' is there twice)
+| Err(Line 2: this line is indented more than the lines before it)
+| Err(Line 1: this value's brackets or quotes are never closed)
+| Err(Line 1: there's no anchor named 'nope' before this alias)
+| Ok(YamlList(items=[YamlString(value=a), YamlMap(fields=[b: YamlString(value=c), d: YamlString(value=e)]), YamlList(items=[YamlString(value=f)])]))
+| Ok(YamlString(value=plain))
+| Ok(YamlNull)
+| Ok(YamlMap(fields=[a: YamlString(value=12), b: YamlFloat(value=3.0), c: YamlString(value=  spaced )]))
+stderr

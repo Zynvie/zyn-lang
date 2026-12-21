@@ -64,6 +64,29 @@ println(c.next())
 
 `c.count` outside the class would be an error: `The property 'count' is private in Counter: only Counter itself can use it`.
 
+### Properties with a getter
+
+A property with `get()` stores nothing: it's worked out each time it's read, from the rest of the object. Its type has to be written:
+
+```zyn
+class Basket {
+    private let prices = mutableListOf<Int>()
+    let total: Int get() = prices.sum()
+    let isEmpty: Bool get() = prices.isEmpty()
+
+    fn add(price: Int) {
+        prices.add(price)
+    }
+}
+
+let basket = Basket()
+basket.add(3)
+basket.add(4)
+println("{basket.total} {basket.isEmpty}")
+```
+
+It's read like any property, without parentheses. Since there's nothing to set, it can't be a `var`. The getter can be a block too: `let total: Int get() { ... }`.
+
 ### Lazy properties
 
 A `lazy let` is worked out the first time it's read, not when the object is made, and then kept:

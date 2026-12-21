@@ -252,6 +252,8 @@ typedef struct ZynShape {
     int64_t nfields;
     const char* const* fields;
     bool is_variant;
+    /** A toString() from the type's body, or NULL to print as Name(field=value, ...). */
+    ZynVal (*to_string)(ZynVal self, ZynVal* args);
 } ZynShape;
 
 /** A value of a data type (User("Ada", 36)) or an enum variant (Circle(2.0), Red). Never changes. */

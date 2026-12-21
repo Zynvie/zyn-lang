@@ -304,6 +304,61 @@ for n in Countdown(3) {
 
 The iterator can also be a class of your own, with `operator fn hasNext(): Bool` and `operator fn next()` methods.
 
+## More collections
+
+`std.collections` has four more kinds of collection. A `Deque` is quick to add to and take from at both ends, so it works as a queue or a stack:
+
+```zyn
+import std.collections.{Deque}
+
+let queue = Deque<String>()
+queue.addLast("first")
+queue.addLast("second")
+queue.addFirst("urgent")
+println(queue.removeFirst())
+println(queue)
+println(queue.size)
+```
+
+A `PriorityQueue` always gives back its smallest item first, however many it holds and in whatever order they came. `priorityQueueOf` orders items the natural way. For any other order, give the comparison, which is negative when its first argument comes first:
+
+```zyn
+import std.collections.{PriorityQueue, priorityQueueOf}
+
+let numbers = priorityQueueOf([5, 1, 4, 2])
+println(numbers.poll())
+println(numbers.poll())
+
+data Job(name: String, priority: Int)
+
+let jobs = PriorityQueue<Job>({ a, b -> b.priority - a.priority })
+jobs.add(Job("backup", 1))
+jobs.add(Job("deploy", 9))
+jobs.add(Job("email", 5))
+while jobs.isNotEmpty() {
+    println(jobs.poll()?.name)
+}
+```
+
+A `SortedMap` keeps its keys in order, and a `SortedSet` its items. They can find the entries nearest a key, or the ones between two keys:
+
+```zyn
+import std.collections.{sortedMapOf, sortedSetOf}
+
+let prices = sortedMapOf<String, Int>()
+prices["pear"] = 3
+prices["apple"] = 10
+prices["fig"] = 7
+println(prices)
+println(prices.firstKey())
+println(prices.floorKey("grape"))
+println(prices.range("b", "g"))
+
+let scores = sortedSetOf([40, 10, 30, 10])
+println(scores)
+println(scores.ceiling(15))
+```
+
 ## Strings as collections
 
 A string's characters can be looped over, indexed and turned into a list:

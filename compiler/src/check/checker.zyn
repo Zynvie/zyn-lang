@@ -3565,6 +3565,9 @@ class Checker(let loader: ModuleLoader) {
         // An extension function
         if sig.receiver != null {
             bodyScope.thisType = sig.receiver
+            if decl.inClass {
+                bodyScope.memberOf = classInfoOf(norm(sig.receiver))
+            }
         }
         let saved = scope
         scope = bodyScope
@@ -3880,7 +3883,7 @@ class Checker(let loader: ModuleLoader) {
         var s: Scope? = scope
         while s != null {
             let current = s ?? scope
-            let c = current.classInfo
+            let c = current.classInfo ?? current.memberOf
             if c != null {
                 return c
             }
