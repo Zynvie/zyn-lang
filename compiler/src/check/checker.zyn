@@ -14,7 +14,7 @@ import syntax.token.{Pos, Token, TokenType, Literal}
 import syntax.ast.{TypeRef, Param, TypeParam, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, markTrail, undoTo, assignable, sameType}
+import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, markTrail, undoTo, assignable, sameType}
 import check.symbols.{SigParam, SigKind, Sig, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader, stdHint, isStdFile}
 import check.suggest.{didYouMean}
@@ -268,6 +268,12 @@ class Checker(let loader: ModuleLoader) {
     let letTypes = mutableMapOf<Int, Type>()
     // The signature of every fn (by its FnNode's id)
     let fnSigs = mutableMapOf<Int, Sig>()
+    // The bound of each type parameter that has one, like the Shape of <T: Shape>, by the parameter's position
+    let boundTypes = mutableMapOf<Pos, Type>()
+    // The type parameters of each data type, enum and class, by its key, for checking bounds in Shelf<Circle>
+    let declTypeParams = mutableMapOf<String, List<TypeParam>>()
+    // For an expression whose type is a type parameter with a bound, used before a dot: the bound, for editors
+    let receiverBounds = mutableMapOf<Int, Type>()
     // For each call, the signature it uses (which overload, for built-ins)
     let callSigs = mutableMapOf<Int, Sig>()
     // What each call that works on a Java array does: "new" (ByteArray(n)), "toList" or "toArray" (by its call's id)
@@ -746,6 +752,8 @@ class Checker(let loader: ModuleLoader) {
     fn startSession(prelude: List<Stmt>) {
         supertypeFinders.clear()
         supertypeFinders.add({ t -> supertypesOf(t) + builtinJavaSupers(t) })
+        paramBoundFinders.clear()
+        paramBoundFinders.add({ n -> scope.paramBound(n) })
         loadBuiltins()
         preludeScope = Scope(builtins)
         scope = preludeScope
@@ -795,6 +803,8 @@ class Checker(let loader: ModuleLoader) {
     fn check(program: List<Stmt>, prelude: List<Stmt>): List<Problem> {
         supertypeFinders.clear()
         supertypeFinders.add({ t -> supertypesOf(t) + builtinJavaSupers(t) })
+        paramBoundFinders.clear()
+        paramBoundFinders.add({ n -> scope.paramBound(n) })
         loadBuiltins()
         // The prelude (Result, toInt, ...) gets its own scope between the built-ins and the program
         preludeScope = Scope(builtins)
@@ -915,6 +925,66 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // A scope for the type parameters [names] inside the current one (or the current one if there are none)
+    // Gives the type parameters of [tps] that have a bound their bound in [s], resolving each bound once
+    fn addBounds(s: Scope, tps: List<TypeParam>) {
+        for tp in tps {
+            let known = boundTypes[tp.pos]
+            if known != null {
+                s.typeParamBounds[tp.name] = known
+                continue
+            }
+            let builtin = tp.bound
+            let ref = tp.boundRef
+            var t: Type = ErrorType
+            if builtin != null {
+                t = SimpleType(builtin, [])
+            } else if ref != null {
+                let saved = scope
+                scope = s
+                t = resolveType(ref)
+                scope = saved
+                if norm(t) is ParamType {
+                    error("The bound of '{tp.name}' must be a type, not another type parameter", ref.pos())
+                    t = ErrorType
+                }
+            } else {
+                continue
+            }
+            boundTypes[tp.pos] = t
+            s.typeParamBounds[tp.name] = t
+        }
+    }
+
+    // Whether each of [args] fits the bound of its type parameter in [tps]; [what] names the declaration for the error
+    fn checkBounds(what: String, tps: List<TypeParam>, args: List<Type>, map: Map<String, Type>, at: Pos) {
+        for i in 0..<tps.size {
+            if i >= args.size {
+                break
+            }
+            let tp = tps[i]
+            let bound = tp.bound
+            let actual = norm(args[i])
+            if actual is VarType || actual is ErrorType {
+                continue
+            }
+            if bound != null {
+                if !assignable(actual, SimpleType(bound, [])) {
+                    let needs = if bound == "Number" { "Int or Float" } else { "Int, Float, String, Char or Bool" }
+                    error("'{what}' needs {needs} here, but got {show(actual)}", at)
+                }
+                continue
+            }
+            let boundType = boundTypes[tp.pos]
+            if tp.boundRef == null || boundType == null || boundType is ErrorType {
+                continue
+            }
+            let wanted = substitute(boundType, map)
+            if !assignable(actual, wanted) {
+                error("'{what}' needs {tp.name} to be {aType(wanted)}, but got {show(actual)}", at)
+            }
+        }
+    }
+
     fn withTypeParams(names: List<String>): Scope {
         if names.isEmpty() {
             return scope
@@ -982,6 +1052,7 @@ class Checker(let loader: ModuleLoader) {
     fn signatureOf(decl: FnNode, allowBounds: Bool): Sig {
         let saved = scope
         scope = withTypeParams(decl.typeParams.map({ tp -> tp.name }))
+        addBounds(scope, decl.typeParams)
         let params = decl.params.map({ p -> SigParam(p.name, resolveType(typeRef(p.type), allowBounds), p.default != null, p.vararg) })
         let returnType = decl.returnType
         let ret = if returnType != null { resolveType(returnType, allowBounds) } else { tUnit }
@@ -1066,7 +1137,14 @@ class Checker(let loader: ModuleLoader) {
             return SimpleType(key, [])
         }
         let checked = expectArgs(name, args, typeParams.size, "{name}<{typeParams.joinToString(", ", { p -> "Int" })}>", at)
-        return if checked is ErrorType { checked } else { SimpleType(key, args) }
+        if checked is ErrorType {
+            return checked
+        }
+        let declared = declTypeParams[key]
+        if declared != null {
+            checkBounds(name, declared, args, zipMap(typeParams, args), at)
+        }
+        return SimpleType(key, args)
     }
 
     // The type a typealias [a] stands for, with [args] for its type parameters
@@ -2693,6 +2771,8 @@ class Checker(let loader: ModuleLoader) {
     fn defineData(decl: DataNode, info: DataInfo) {
         let outer = scope
         scope = withTypeParams(info.typeParams)
+        addBounds(scope, decl.typeParams)
+        declTypeParams[info.key] = decl.typeParams
         info.fields = fieldsOf(decl.fields)
         let params = mutableListOf<SigParam>()
         for i in 0..<decl.fields.size {
@@ -2713,6 +2793,8 @@ class Checker(let loader: ModuleLoader) {
     fn defineEnum(decl: EnumNode, info: EnumInfo) {
         let outer = scope
         scope = withTypeParams(info.typeParams)
+        addBounds(scope, decl.typeParams)
+        declTypeParams[info.key] = decl.typeParams
         info.variants = decl.variants.map({ v ->
             let fields = v.fields
             VariantInfo(info, v.name, if fields != null { fieldsOf(fields) } else { null }, v.pos)
@@ -3288,6 +3370,7 @@ class Checker(let loader: ModuleLoader) {
         let saved = scope
         scope = sym.declScope
         scope = withTypeParams(decl.typeParams.map({ tp -> tp.name }))
+        addBounds(scope, decl.typeParams)
         let params = decl.params.map({ p -> SigParam(p.name, resolveType(typeRef(p.type)), p.default != null, p.vararg) })
         let receiverRef = decl.receiver
         let receiver = if receiverRef != null { resolveType(receiverRef) } else { null }
@@ -3342,6 +3425,7 @@ class Checker(let loader: ModuleLoader) {
         let decl = sym.decl
         let bodyScope = Scope(sym.declScope)
         bodyScope.typeParams.addAll(decl.typeParams.map({ tp -> tp.name }))
+        addBounds(bodyScope, decl.typeParams)
         // An extension function
         if sig.receiver != null {
             bodyScope.thisType = sig.receiver
@@ -3826,7 +3910,7 @@ class Checker(let loader: ModuleLoader) {
             for tp in sig.typeParams {
                 renamed[tp.name] = ParamType("{tp.name}'")
             }
-            typeParams = sig.typeParams.map({ tp -> TypeParam("{tp.name}'", tp.bound, tp.pos) })
+            typeParams = sig.typeParams.map({ tp -> TypeParam("{tp.name}'", tp.bound, tp.pos, tp.boundRef) })
             full = renamed
         }
         return Sig(sig.name, typeParams, null, sig.params.map({ p -> SigParam(p.name, substitute(p.type, full), p.hasDefault, p.vararg) }),
@@ -3997,6 +4081,9 @@ class Checker(let loader: ModuleLoader) {
         let decl = info.decl
         let outer = scope
         scope = withTypeParams(info.typeParams)
+        addBounds(scope, decl.typeParams)
+        addBounds(info.classScope, decl.typeParams)
+        declTypeParams[info.key] = decl.typeParams
         for ref in decl.supers {
             let t = norm(resolveType(ref.type))
             let tName = simpleName(t)
@@ -4699,7 +4786,7 @@ class Checker(let loader: ModuleLoader) {
         let a = norm(left)
         let b = norm(right)
         let ok = a is ErrorType || b is ErrorType || (isNumber(a) && isNumber(b)) ||
-            (a == b && (a == tString || a == tChar || a == tBool))
+            (a == b && (a == tString || a == tChar || a == tBool)) || (a == b && comparableParam(a))
         if !ok {
             // `a < b` is `a.compareTo(b) < 0`
             let found = hasOperator(a, "compareTo", op.text, op.pos)
@@ -4709,10 +4796,23 @@ class Checker(let loader: ModuleLoader) {
                 loader.operatorCalls[binId] = comparison
                 checkSynthetic(comparison, [leftExpr, rightExpr])
             } else if found == null {
-                error("Cannot compare {show(a)} and {show(b)} with '{op.text}'", op.pos)
+                let hint = match a {
+                    ParamType(name) -> if a == b { ". To compare them, give {name} a bound: <{name}: Comparable<{name}>>" } else { "" }
+                    _ -> ""
+                }
+                error("Cannot compare {show(a)} and {show(b)} with '{op.text}'{hint}", op.pos)
             }
         }
         return tBool
+    }
+
+    // A type parameter with the bound Comparable or Number, whose values can be compared with < and >
+    fn comparableParam(t: Type): Bool = match t {
+        ParamType(name) -> {
+            let bound = scope.paramBound(name)
+            bound != null && builtinBound(bound)
+        }
+        _ -> false
     }
 
     // ---- Operator functions ----
@@ -4733,7 +4833,7 @@ class Checker(let loader: ModuleLoader) {
     // Whether [t] has the operator fn [name]: a method or extension function declared with `operator fn`. Null if it
     // has none; false if a fn with that name isn't marked operator, which is an error at [at] (where [symbol] is)
     fn hasOperator(t: Type, name: String, symbol: String, at: Pos): Bool? {
-        let n = norm(t)
+        let n = boundedNorm(t)
         if !(n is SimpleType) {
             return null
         }
@@ -5157,7 +5257,10 @@ class Checker(let loader: ModuleLoader) {
 
     // `x.name`, or `x?.name`. The receiver of a safe call may be null; the result then is too
     fn receiverType(objType: Type, name: String, safe: Bool, at: Pos, objId: Int): Type? {
-        let n = norm(objType)
+        let n = boundedNorm(objType)
+        if norm(objType) is ParamType && !(n is ParamType) {
+            receiverBounds[objId] = n
+        }
         if n is ErrorType {
             return null
         }
@@ -5177,6 +5280,21 @@ class Checker(let loader: ModuleLoader) {
         }
         return n
     }
+
+    // norm(), with a type parameter that has a bound replaced by its bound, for finding members: in fn f<T: Shape>(s: T), s.area()
+    fn boundedNorm(t: Type): Type {
+        let n = norm(t)
+        return match n {
+            ParamType(name) -> {
+                let bound = scope.paramBound(name)
+                if bound != null && !builtinBound(bound) { norm(bound) } else { n }
+            }
+            _ -> n
+        }
+    }
+
+    // The bounds Number and Comparable, which stand for some of the built-in types rather than being types themselves
+    fn builtinBound(t: Type): Bool = t == SimpleType("Number", []) || t == SimpleType("Comparable", [])
 
     // True for a type whose values can't be null (and that's known: not an error, a type parameter or a guess)
     fn neverNull(t: Type): Bool {
@@ -6248,21 +6366,8 @@ class Checker(let loader: ModuleLoader) {
             preChecked.remove(a.id())
         }
 
-        // Bounds like <N: Number>
-        for tp in sig.typeParams {
-            let bound = tp.bound
-            if bound == null {
-                continue
-            }
-            let actual = norm(map[tp.name] ?? ErrorType)
-            if actual is VarType || actual is ErrorType {
-                continue
-            }
-            if !assignable(actual, SimpleType(bound, [])) {
-                let what = if bound == "Number" { "Int or Float" } else { "Int, Float, String, Char or Bool" }
-                error("'{sig.name}' needs {what} here, but got {show(actual)}", call.pos)
-            }
-        }
+        // Bounds like <N: Number> and <T: Shape>
+        checkBounds(sig.name, sig.typeParams, sig.typeParams.map({ tp -> map[tp.name] ?? ErrorType }), map, call.pos)
 
         // Type parameters only used in the result, like the E of Ok(5): Result<Int, E>, become Nothing
         let ret = substitute(sig.ret, map)

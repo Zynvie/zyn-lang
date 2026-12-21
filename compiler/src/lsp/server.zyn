@@ -44,7 +44,7 @@ import lsp.fixes.{moreFixes}
 import lsp.completions.{keywordPlace, placeKeywords, placeTemplates}
 import lsp.refactorings.{refactoringsAt, projectRefactoringsAt, FileEdits, signatureAt, changeSignatureTo}
 import lsp.move.{movableAt, moveDeclarationTo, suggestedTarget, targetFile}
-import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, callSuffixOf, fnSignature}
+import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, typeParamsText, callSuffixOf, fnSignature}
 
 // ---- Messages ----
 
@@ -234,7 +234,7 @@ fn signature(name: String, sig: Sig, constructor: Bool = false, names: List<Stri
     }
     let receiver = sig.receiver
     let r = if receiver != null { show(receiver) + "." } else { "" }
-    let tps = if sig.typeParams.isEmpty() { "" } else { "<" + sig.typeParams.map({ tp -> tp.name }).joinToString(", ") + ">" }
+    let tps = typeParamsText(sig.typeParams)
     if decl != null && decl.isProperty {
         return modifier(decl.visibility) + "let {r}{name}: {show(sig.ret)}"
     }
@@ -1688,7 +1688,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                     "{f.name}: {if t != null { showRef(t) } else { "?" }}"
                 }).joinToString(", ") + ")"
                 EnumDecl(e) -> modifier(e.visibility) + "enum {e.name} \{ {e.variants.map({ v -> v.name }).joinToString(", ")} \}"
-                TypeAliasDecl(t) -> modifier(t.visibility) + "typealias {t.name}" + (if t.typeParams.isEmpty() { "" } else { "<" + t.typeParams.map({ tp -> tp.name }).joinToString(", ") + ">" }) + " = " + showRef(t.type)
+                TypeAliasDecl(t) -> modifier(t.visibility) + "typealias {t.name}" + typeParamsText(t.typeParams) + " = " + showRef(t.type)
                 _ -> null
             }
             VariantNode(v) -> v.name
@@ -4522,7 +4522,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 Get(o, _, _, _, _) -> o
                 _ -> t
             }
-            let type = c.exprTypes[obj.id()]
+            let type = c.receiverBounds[obj.id()] ?? c.exprTypes[obj.id()]
             var members: List<MemberInfo> = []
             if type != null {
                 members = c.memberDetails(type, t.id())

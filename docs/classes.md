@@ -224,6 +224,8 @@ println(stack.pop())
 println(stack.pop())
 ```
 
+Type parameters can have bounds, as in functions: `class Shelf<T: Shape>(let items: List<T>)` holds only shapes, and `Shelf<Int>` is an error.
+
 ## Type checks
 
 `is` checks whether an object is of a class, and smart-casts it:

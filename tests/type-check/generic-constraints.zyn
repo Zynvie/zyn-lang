@@ -1,0 +1,79 @@
+interface Shape {
+    fn area(): Float
+    fn name(): String = "shape"
+}
+
+class Circle(let r: Float) : Shape {
+    override fn area(): Float = 3.0 * r * r
+    override fn name(): String = "circle"
+}
+
+class Square(let side: Float) : Shape {
+    override fn area(): Float = side * side
+}
+
+interface Ordered<T> {
+    operator fn compareTo(other: T): Int
+}
+
+class Version(let major: Int, let minor: Int) : Ordered<Version> {
+    fn text(): String = "{major}.{minor}"
+    override operator fn compareTo(other: Version): Int =
+        if major != other.major { major - other.major } else { minor - other.minor }
+}
+
+// A function whose T must be a Shape
+fn biggest<T: Shape>(items: List<T>): T {
+    var best = items[0]
+    for item in items {
+        if item.area() > best.area() {
+            best = item
+        }
+    }
+    return best
+}
+
+fn describe<T: Shape>(s: T): String = "{s.name()} with area {s.area()}"
+
+fn maxOf2<T: Ordered<T>>(a: T, b: T): T = if a > b { a } else { b }
+
+fn total<S: Shape>(shapes: List<S>): Float {
+    var sum = 0.0
+    for s in shapes {
+        let asShape: Shape = s
+        sum = sum + asShape.area()
+    }
+    return sum
+}
+
+fn largest<T: Comparable<T>>(items: List<T>): T {
+    var best = items[0]
+    for item in items {
+        if item > best {
+            best = item
+        }
+    }
+    return best
+}
+
+// A class whose type parameter has a bound
+class Shelf<T: Shape>(let items: MutableList<T>) {
+    fn add(item: T) = items.add(item)
+    fn area(): Float = items.map({ i -> i.area() }).sum()
+}
+
+fn main() {
+    let circles = [Circle(1.0), Circle(2.0)]
+    let big: Circle = biggest(circles)
+    println(big.r)
+    println(describe(Square(2.0)))
+    println(describe(big))
+    println(maxOf2(Version(1, 2), Version(1, 10)).text())
+    println(largest([3, 9, 2]))
+    println(largest(["pear", "apple"]))
+    println(total([Circle(1.0), Square(1.0)]))
+    let shelf = Shelf(mutableListOf<Square>())
+    shelf.add(Square(3.0))
+    shelf.add(Square(1.0))
+    println(shelf.area())
+}

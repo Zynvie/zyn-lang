@@ -169,6 +169,17 @@ fn supertypes(t: Type): List<Type> {
     return find(t)
 }
 
+// The checker's way to find the bound of a type parameter in scope, like the Shape of <T: Shape>
+let paramBoundFinders = mutableListOf<(String) -> Type?>()
+
+fn paramBound(name: String): Type? {
+    if paramBoundFinders.isEmpty() {
+        return null
+    }
+    let find = paramBoundFinders[0]
+    return find(name)
+}
+
 fn markTrail(): Int = trail.size
 
 fn undoTo(mark: Int) {
@@ -261,9 +272,13 @@ fn sub(actual: Type, expected: Type): Bool {
             FnType(bParams, bRet) -> return aParams.size == bParams.size && allSub(bParams, aParams) && sub(aRet, bRet)
             _ -> return false
         }
-        ParamType(aName) -> match b {
-            ParamType(bName) -> return aName == bName
-            _ -> return false
+        ParamType(aName) -> {
+            if b is ParamType && b == a {
+                return true
+            }
+            // A T with a bound fits wherever its bound does
+            let bound = paramBound(aName)
+            return bound != null && sub(bound, b)
         }
         _ -> return false
     }

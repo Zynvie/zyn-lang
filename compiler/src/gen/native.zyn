@@ -2003,6 +2003,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let numeric = (lt == tInt || lt == tFloat) && (rt == tInt || rt == tFloat)
         let boxedCompare = cType(lt, at) == "ZynVal" || cType(rt, at) == "ZynVal"
         let not = if op == BANG_EQ { "!" } else { "" }
+        if boxedCompare && op != EQ_EQ && op != BANG_EQ {
+            // T < T, for a T with the bound Comparable
+            return "(zyn_compare({adapt(l, cType(lt, at), "ZynVal")}, {adapt(r, cType(rt, at), "ZynVal")}, {at.line}) {c} 0)"
+        }
         if boxedCompare {
             return "({not}zyn_eq({adapt(l, cType(lt, at), "ZynVal")}, {adapt(r, cType(rt, at), "ZynVal")}))"
         }

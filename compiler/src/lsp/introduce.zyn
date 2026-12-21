@@ -8,7 +8,7 @@ import syntax.ast.{Stmt, Expr, FnNode, ClassNode, TypeRef, Visibility, pos, id, 
 import check.checker.{Checker}
 import check.types.{Type, show, norm, nonNull, simpleName, isError, tUnit}
 import lsp.analysis.{Analysis}
-import lsp.imports.{TextChange}
+import lsp.imports.{TextChange, typeParamsText}
 import lsp.intentions.{Intention, Source, change, before, utf16Count}
 import lsp.features.{startOf, paramsEnd}
 import lsp.refactorings.{Refactoring, same, within, suggestedName, lowerFirst, binding}
@@ -429,7 +429,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
             }
             params.add("{p.name}: {src.slice(t.pos(), typeEnd(t.pos()) ?? t.pos())}")
         }
-        let tps = if f.typeParams.isEmpty() { "" } else { "<{f.typeParams.map({ tp -> tp.name }).joinToString(", ")}>" }
+        let tps = typeParamsText(f.typeParams)
         let written = f.returnType
         var ret = ""
         if written != null {

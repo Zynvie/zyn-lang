@@ -270,6 +270,60 @@ println(firstOrDefault([3, 4], 0))
 println(firstOrDefault(listOf<String>(), "none"))
 ```
 
+### Bounds
+
+A bound after a colon says what a type parameter must be. Inside the function, values of that type have the bound's members, and each call is checked:
+
+```zyn
+interface Shape {
+    fn area(): Float
+}
+
+class Circle(let r: Float) : Shape {
+    override fn area(): Float = 3.0 * r * r
+}
+
+class Square(let side: Float) : Shape {
+    override fn area(): Float = side * side
+}
+
+fn biggest<T: Shape>(items: List<T>): T {
+    var best = items[0]
+    for item in items {
+        if item.area() > best.area() {
+            best = item
+        }
+    }
+    return best
+}
+
+
+let big: Circle = biggest([Circle(1.0), Circle(2.0)])
+println(big.r)
+```
+
+`biggest([1, 2])` doesn't compile: `'biggest' needs T to be a Shape, but got Int`. The result keeps its own type, so `big` is a `Circle`, not just a `Shape`.
+
+`Comparable<T>` lets values be compared with `<` and `>`. It takes `Int`, `Float`, `String`, `Char` and `Bool`; `Number` takes `Int` and `Float`:
+
+```zyn
+fn largest<T: Comparable<T>>(items: List<T>): T {
+    var best = items[0]
+    for item in items {
+        if item > best {
+            best = item
+        }
+    }
+    return best
+}
+
+
+println(largest([3, 9, 2]))
+println(largest(["pear", "apple"]))
+```
+
+For your own types, put an `operator fn compareTo` in an interface and use that as the bound: `<T: Ordered<T>>`.
+
 ## Deprecating
 
 `@Deprecated` marks a function, class or property that's on its way out, with a message saying what to use instead. Using it still works, but gets a warning, and editors strike it out:

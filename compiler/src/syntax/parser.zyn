@@ -514,8 +514,20 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             if params.any({ p -> p.name == name.text }) {
                 syntaxError("Duplicate type parameter '{name.text}'", name.pos)
             }
-            let bound = if signatures && matches(COLON) { consume(IDENTIFIER, "Expected a bound").text } else { null }
-            params.add(TypeParam(name.text, bound, name.pos))
+            if signatures {
+                let bound = if matches(COLON) { consume(IDENTIFIER, "Expected a bound").text } else { null }
+                params.add(TypeParam(name.text, bound, name.pos))
+            } else if matches(COLON) {
+                // <T: Shape>; Comparable, Comparable<T> and Number are the built-in bounds
+                let ref = typeRef()
+                let builtin = match ref {
+                    NamedType(n, args, nullable, _) -> if nullable { null } else if (n == "Number" && args.isEmpty()) || (n == "Comparable" && args.size <= 1) { n } else { null }
+                    _ -> null
+                }
+                params.add(TypeParam(name.text, builtin, name.pos, if builtin == null { ref } else { null }))
+            } else {
+                params.add(TypeParam(name.text, null, name.pos))
+            }
             if !matches(COMMA) {
                 break
             }

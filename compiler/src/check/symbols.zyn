@@ -211,6 +211,7 @@ class Scope(let parent: Scope?) {
     let symbols = mutableMapOf<String, Sym>()
     let types = mutableMapOf<String, TypeInfo>()
     let typeParams = mutableListOf<String>()
+    let typeParamBounds = mutableMapOf<String, Type>()
     let pendingFunctions = mutableListOf<FnInfo>()
     let pendingClasses = mutableListOf<ClassInfo>()
     let pendingTests = mutableListOf<Block>()
@@ -245,6 +246,14 @@ class Scope(let parent: Scope?) {
             return t
         }
         return parent?.lookupType(name)
+    }
+
+    // The bound of the type parameter [name], like the Shape of <T: Shape>, from the scope that declares it
+    fn paramBound(name: String): Type? {
+        if typeParams.contains(name) {
+            return typeParamBounds[name]
+        }
+        return parent?.paramBound(name)
     }
 
     fn isTypeParam(name: String): Bool {

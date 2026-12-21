@@ -2,7 +2,7 @@
 
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import syntax.ast.{Stmt, TypeRef, Param, FnNode, Visibility, keyword}
+import syntax.ast.{Stmt, TypeRef, Param, TypeParam, FnNode, Visibility, keyword}
 import report.{catchingErrors}
 
 // What kind of declaration an importable name is
@@ -41,8 +41,21 @@ fn fnSignature(d: FnNode): String {
         p.name + (if t != null { ": " + showRef(t) } else { "" })
     }).joinToString(", ")
     let r = d.returnType
-    let tps = if d.typeParams.isEmpty() { "" } else { "<" + d.typeParams.map({ tp -> tp.name }).joinToString(", ") + ">" }
-    return "fn {d.name}{tps}({params})" + if r != null { ": " + showRef(r) } else { "" }
+    return "fn {d.name}{typeParamsText(d.typeParams)}({params})" + if r != null { ": " + showRef(r) } else { "" }
+}
+
+// <K, T: Shape>, or nothing when there are no type parameters
+fn typeParamsText(tps: List<TypeParam>): String {
+    if tps.isEmpty() {
+        return ""
+    }
+    return "<" + tps.map({ tp -> typeParamText(tp) }).joinToString(", ") + ">"
+}
+
+fn typeParamText(tp: TypeParam): String {
+    let ref = tp.boundRef
+    let bound = tp.bound
+    return if ref != null { "{tp.name}: {showRef(ref)}" } else if bound != null { "{tp.name}: {bound}" } else { tp.name }
 }
 
 fn showRef(t: TypeRef): String = match t {

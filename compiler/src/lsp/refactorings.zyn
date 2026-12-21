@@ -7,7 +7,7 @@ import syntax.ast.{Stmt, Expr, Block, NamedArg, CallNode, LetDecl, FnNode, Class
 import check.checker.{Checker, isBitOperator}
 import check.types.{Type, show, norm, isError, tUnit, tNothing}
 import lsp.analysis.{Analysis}
-import lsp.imports.{TextChange, importLines, renderAnyImport, isMultiline}
+import lsp.imports.{TextChange, typeParamsText, importLines, renderAnyImport, isMultiline}
 import lsp.index.{SymbolIndex, SymbolKey, Occurrence}
 import lsp.intentions.{Intention, Source, change, before, allExprs, unshifted, utf16Count, charIndex}
 import lsp.features.{startOf}
@@ -553,7 +553,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
         if used.isEmpty() {
             return ""
         }
-        return "<{used.map({ tp -> if tp.bound != null { "{tp.name}: {tp.bound}" } else { tp.name } }).joinToString(", ")}>"
+        return typeParamsText(used)
     }
 
     // Is [v] a use of what's declared at [decl]?
