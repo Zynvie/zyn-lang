@@ -520,6 +520,10 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn memberDetail(n: Type, typeName: String, name: String): MemberInfo {
+        let distinct = distinctOf(n)
+        if distinct != null && name == "value" {
+            return MemberInfo(name, distinct.target)
+        }
         let property = quietProperty(n, name)
         if property != null {
             return MemberInfo(name, property)
@@ -1092,6 +1096,11 @@ class Checker(let loader: ModuleLoader) {
                 error("A type parameter can't be part of a union: it isn't known at run time", at)
                 return ErrorType
             }
+            let distinct = distinctOf(n)
+            if distinct != null {
+                error("A distinct type can't be part of a union: at run time '{distinct.name}' is just {aType(distinct.target)}", at)
+                return ErrorType
+            }
             if isJavaType(n) {
                 error("A Java type can't be part of a union", at)
                 return ErrorType
@@ -1193,6 +1202,13 @@ class Checker(let loader: ModuleLoader) {
     // The type a typealias [a] stands for, with [args] for its type parameters
     fn aliasNamed(a: AliasInfo, args: List<Type>, at: Pos): Type {
         resolveAlias(a)
+        // `distinct type UserId = Int`: a type of its own, not the one it's stored as
+        if a.decl.distinct {
+            if args.isNotEmpty() {
+                error("'{a.name}' doesn't take type arguments", at)
+            }
+            return SimpleType(a.name, [])
+        }
         if args.size != a.typeParams.size {
             if a.typeParams.isEmpty() {
                 error("'{a.name}' doesn't take type arguments", at)
@@ -1609,7 +1625,7 @@ class Checker(let loader: ModuleLoader) {
                         IsEnum(_) -> "enum"
                         IsClass(c) -> if c.isInterface() { "interface" } else { "class" }
                         IsJavaClass(_) -> "Java class"
-                        IsAlias(_) -> "typealias"
+                        IsAlias(a) -> if a.decl.distinct { "distinct type" } else { "typealias" }
                     }
                 }
             }
@@ -1642,6 +1658,9 @@ class Checker(let loader: ModuleLoader) {
         let n = norm(nonNull(t))
         let name = simpleName(n) ?? return []
         let names = mutableListOf<String>()
+        if distinctOf(n) != null {
+            names.add("value")
+        }
         let info = classInfoOf(n)
         if info != null {
             addAllNew(names, info.properties.keys)
@@ -4676,6 +4695,18 @@ class Checker(let loader: ModuleLoader) {
             }
             _ -> {}
         }
+        // `value` in an extension of a distinct type: this.value, which is `this` itself at run time
+        if resolved == null && name == "value" {
+            let self = thisType()
+            let distinct = if self != null { distinctOf(self) } else { null }
+            if distinct != null {
+                let made = ThisExpr(at, nextId())
+                checkExpr(made)
+                loader.operatorCalls[varId] = made
+                define(at, distinct.decl.pos, name)
+                return distinct.target
+            }
+        }
         let sym = match resolved {
             SymRef(s) -> s
             _ -> null
@@ -4907,6 +4938,11 @@ class Checker(let loader: ModuleLoader) {
         if isNumber(a) && isNumber(b) {
             return tFloat
         }
+        let distinct = distinctOf(a)
+        if distinct != null {
+            error("Cannot use '{symbol}' on {show(a)} and {show(b)}: a distinct type doesn't get the operators of {show(distinct.target)}. Write 'operator fn {show(a)}.{operatorName(op)}(other: {show(b)}): {show(a)}' to allow it", at)
+            return ErrorType
+        }
         error("Cannot use '{symbol}' on {show(a)} and {show(b)}", at)
         return ErrorType
     }
@@ -5100,7 +5136,8 @@ class Checker(let loader: ModuleLoader) {
                     return
                 }
                 let a = allAliases[name]
-                if a != null {
+                // A distinct type's condition is checked as one is made, not wherever it goes
+                if a != null && !a.decl.distinct {
                     aliasConds(a.decl.type, found, depth + 1)
                     let c = a.decl.cond
                     if c != null {
@@ -5833,6 +5870,13 @@ class Checker(let loader: ModuleLoader) {
             _ -> {}
         }
         let o = receiverType(checkExpr(obj), name, safe, at, obj.id()) ?? return ErrorType
+        // `id.value`: what a distinct type's value is stored as. It's the same value at run time
+        let distinct = distinctOf(o)
+        if distinct != null && name == "value" {
+            define(at, distinct.decl.pos, name)
+            loader.operatorCalls[getId] = obj
+            return if safe { nullable(distinct.target) } else { distinct.target }
+        }
         recordJavaField(getId, o, name)
         define(at, memberPos(o, name), name)
         checkMemberAccess(o, name, at)
@@ -5980,7 +6024,13 @@ class Checker(let loader: ModuleLoader) {
                 } else if scope.isTypeParam(name) {
                     error("Can't check 'is {name}' for a generic type parameter", at)
                 } else {
-                    patternTargets[isId] = TypeTarget(resolveType(target))
+                    let t = resolveType(target)
+                    let distinct = distinctOf(t)
+                    if distinct != null {
+                        error("Can't check 'is {name}': {name} is a distinct type, and at run time its values are just {aType(distinct.target)}", at)
+                    } else {
+                        patternTargets[isId] = TypeTarget(t)
+                    }
                 }
             }
             _ -> {
@@ -6015,6 +6065,11 @@ class Checker(let loader: ModuleLoader) {
         }
         let t = resolveType(target)
         if norm(t) is ErrorType {
+            return ErrorType
+        }
+        let distinct = distinctOf(t)
+        if distinct != null {
+            error("Can't cast to '{name}': it's a distinct type, and at run time its values are just {aType(distinct.target)}. Make one with {name}(...)", at)
             return ErrorType
         }
         patternTargets[asId] = TypeTarget(t)
@@ -6550,10 +6605,66 @@ class Checker(let loader: ModuleLoader) {
         return checkExpr(made)
     }
 
+    // `UserId(42)`: makes a distinct type's value from what it's stored as, checking its where condition. At run time
+    // it's the value itself
+    fn distinctCall(a: AliasInfo, name: String, namePos: Pos, call: CallNode): Type {
+        resolveAlias(a)
+        define(namePos, a.decl.pos, name)
+        if call.args.size != 1 || call.named.isNotEmpty() {
+            error("'{name}' is made from one {show(a.target)}, like {name}(...)", call.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        let arg = call.args[0]
+        let given = checkExpr(arg, a.target)
+        if !isError(given) && !assignable(given, a.target) {
+            error("'{name}' is made from {aType(a.target)}, but got {aType(given)}", arg.pos())
+            return ErrorType
+        }
+        let cond = a.decl.cond
+        if cond != null {
+            wrapSlot(arg, [SlotCond(cond, "'{name}'")])
+        }
+        loader.operatorCalls[call.id] = arg
+        return SimpleType(name, [])
+    }
+
+    // The distinct type [t] is, if it's one
+    fn distinctOf(t: Type): AliasInfo? = match norm(t) {
+        SimpleType(n, args) -> {
+            let a = allAliases[n]
+            if a != null && a.decl.distinct && args.isEmpty() {
+                resolveAlias(a)
+                a
+            } else {
+                null
+            }
+        }
+        _ -> null
+    }
+
+    // How values of [t] are kept at run time: a distinct type's are the type it's stored as
+    fn representation(t: Type): Type {
+        var r = t
+        var depth = 0
+        while depth < 20 {
+            let a = distinctOf(r) ?? return r
+            r = a.target
+            depth += 1
+        }
+        return r
+    }
+
     // Calls a named thing (fn, constructor, built-in, ...). Returns null for a variable holding a function
     fn callSymbol(sym: Sym?, name: String, namePos: Pos, call: CallNode): Type? {
         match sym {
             null -> {
+                match scope.lookupType(name) {
+                    IsAlias(a) -> if a.decl.distinct {
+                        return distinctCall(a, name, namePos, call)
+                    }
+                    _ -> {}
+                }
                 let wanted = callExpected
                 error("Unknown function '{name}'{unknownHint(name, didYouMean(name, visibleNames()))}", namePos)
                 checkArgsLoosely(call)

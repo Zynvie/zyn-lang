@@ -734,7 +734,8 @@ class NativeCompiler(let checker: Checker, let file: String) {
     fn nc_usesC(): Bool = checker.cHeaders.isNotEmpty()
 
     fn cType(t: Type, at: Pos): String {
-        let n = plainParam(t)
+        // A distinct type's values are kept as the type it's stored as
+        let n = checker.representation(plainParam(t))
         if n == tInt {
             return "int64_t"
         }
@@ -1229,7 +1230,8 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
 
     fn cType(t: Type, at: Pos): String = nc.cType(t, at)
 
-    fn typeOf(e: Expr): Type = nc.checker.exprTypes[e.id()] ?? compileError("This expression was never type-checked", e.pos())
+    // A distinct type's values are the type it's stored as
+    fn typeOf(e: Expr): Type = nc.checker.representation(nc.checker.exprTypes[e.id()] ?? compileError("This expression was never type-checked", e.pos()))
 
     fn isNothing(e: Expr): Bool = norm(typeOf(e)) == tNothing
 

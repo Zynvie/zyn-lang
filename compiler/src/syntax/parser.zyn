@@ -448,6 +448,14 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
             return typeAliasDeclaration(keyword)
         }
+        if isDistinctKeyword() {
+            let keyword = advance()
+            advance()
+            if blockDepth > 0 {
+                problem("A distinct type must be declared at the top level of a file", keyword.pos)
+            }
+            return distinctDeclaration(keyword)
+        }
         if check(OPEN) || check(OVERRIDE) {
             syntaxError("'{peek().text}' can only be used inside a class", peek().pos)
         }
@@ -632,6 +640,25 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             hiddenFns.add(FnDecl(valueWhereFn(name.text, selfType(name.text, typeParams, name.pos), cond, cond.hidden, typeParams)))
         }
         return TypeAliasDecl(TypeAliasNode(name.text, typeParams, type, keyword.pos, nextId(), cond = cond))
+    }
+
+    // `distinct type UserId = Int`: both words are names anywhere else
+    fn isDistinctKeyword(): Bool = check(IDENTIFIER) && peek().text == "distinct" && tokens[current + 1].type == IDENTIFIER && tokens[current + 1].text == "type" && tokens[current + 2].type == IDENTIFIER
+
+    fn distinctDeclaration(keyword: Token): Stmt {
+        let name = consume(IDENTIFIER, "Expected a name after 'distinct type'")
+        if check(LT) {
+            problem("A distinct type can't have type parameters", peek().pos)
+            typeParameters()
+        }
+        consume(EQ, "Expected '=' and the type it's stored as, like: distinct type {name.text} = Int")
+        let type = typeRef()
+        let cond = whereCond()
+        // The condition is checked on the stored value, as it's made: UserId(-1)
+        if cond != null {
+            hiddenFns.add(FnDecl(valueWhereFn(name.text, type, cond, cond.hidden, [])))
+        }
+        return TypeAliasDecl(TypeAliasNode(name.text, [], type, keyword.pos, nextId(), cond = cond, distinct = true))
     }
 
     // `operator fn`: operator is a word only there, so it can still be a name elsewhere

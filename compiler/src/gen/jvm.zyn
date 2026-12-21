@@ -316,7 +316,8 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
 
     // Value types
     fn valueJT(t: Type, at: Pos): JT {
-        let n = plainParam(t)
+        // A distinct type's values are kept as the type it's stored as
+        let n = checker.representation(plainParam(t))
         if n == tInt {
             return TLong
         }
@@ -1341,7 +1342,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         out.add(JLine(indent + text, curLine))
     }
 
-    fn typeOf(e: Expr): Type = jc.checker.exprTypes[e.id()] ?? compileError("This expression was never type-checked", e.pos())
+    // A distinct type's values are the type it's stored as
+    fn typeOf(e: Expr): Type = jc.checker.representation(jc.checker.exprTypes[e.id()] ?? compileError("This expression was never type-checked", e.pos()))
 
     fn isNothing(e: Expr): Bool = norm(typeOf(e)) == tNothing
 

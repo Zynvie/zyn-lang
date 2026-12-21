@@ -384,3 +384,49 @@ println(volume)
 An alias of an alias keeps both conditions. A literal that doesn't fit, like `listen(0)`, is a type error.
 
 An alias can take type parameters (`Check<T>` above), and can be `private`. Other files import it like a type: `import scores.{Scores}`. It works in `is` and `as` too. Values are still made with the type's own name: `Point(1, 2)` for a `typealias Spot = Point`. An alias can't stand for itself, directly or through other aliases.
+
+## Distinct types
+
+A `typealias` is the same type under another name, so nothing stops a user id going where an order id belongs: both are just `Int`s. `distinct type` makes a new type instead. It is stored as the type on the right, but the checker keeps it apart from that type and from every other distinct type:
+
+```zyn
+distinct type UserId = Int
+distinct type OrderId = Int
+
+fn lookup(id: UserId): String = "user {id.value}"
+
+let user = UserId(42)
+let order = OrderId(42)
+println(lookup(user))
+println(user == UserId(42))
+```
+
+`lookup(order)` and `lookup(42)` are type errors. Make a value with the type's name, `UserId(42)`, and get the plain value back with `.value`. Inside an extension function on the type, `value` alone works too.
+
+At run time a distinct value is just its plain value: no wrapper, no extra memory, and it prints as `42`. Distinct types work as map keys, in lists and in data types, and compare with `==` like their plain values.
+
+A distinct type doesn't get the operators of the type it's made from, because they often make no sense (adding two user ids). Write [operator functions](functions.md#operator-functions) for the ones that do:
+
+```zyn
+distinct type Cents = Int
+
+operator fn Cents.plus(other: Cents): Cents = Cents(value + other.value)
+fn Cents.show(): String = "${value / 100}.{(value % 100).toString().padStart(2, '0')}"
+
+let total = Cents(1050) + Cents(299)
+println(total.show())
+```
+
+Like an alias, a distinct type can have a [`where` condition](functions.md#where-conditions). It's checked when a value is made, so every value of the type meets it:
+
+```zyn
+distinct type Email = String where it.contains("@")
+
+fn send(to: Email): String = "sending to {to.value}"
+
+println(send(Email("ada@example.com")))
+```
+
+`Email("nope")` with a literal is a type error. With text from outside it stops the program, so check it first when the text might not fit.
+
+Because a distinct value is its plain value at run time, `is UserId`, `as UserId` and unions with a distinct type are type errors: nothing at run time tells a `UserId` from an `Int`. A distinct type can't take type parameters.
