@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <signal.h>
 #include <time.h>
 
 #ifdef _WIN32
@@ -586,6 +587,10 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     return zyn_v_list(l);
 }
 
+static BOOL WINAPI ignore_ctrl(DWORD kind) {
+    return kind == CTRL_C_EVENT || kind == CTRL_BREAK_EVENT;
+}
+
 ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
     (void)line;
     ZynList* items = command.p;
@@ -611,9 +616,12 @@ ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
         if (startError == ERROR_FILE_NOT_FOUND || startError == ERROR_PATH_NOT_FOUND) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
         return err_list(message("Can't run '", name->data, "': ", win_reason(startError), NULL));
     }
+    /* Ctrl+C goes to the program too: this one waits for it to end */
+    SetConsoleCtrlHandler(ignore_ctrl, TRUE);
     bool parked = zyn_park();
     WaitForSingleObject(pi.hProcess, INFINITE);
     zyn_unpark(parked);
+    SetConsoleCtrlHandler(ignore_ctrl, FALSE);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
@@ -993,6 +1001,13 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     return zyn_v_list(l);
 }
 
+/* The program runAttached waits for, to pass SIGTERM on to */
+static volatile pid_t attached_child = 0;
+
+static void pass_signal(int sig) {
+    if (sig == SIGTERM && attached_child > 0) kill(attached_child, SIGTERM);
+}
+
 ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
     (void)line;
     ZynList* items = command.p;
@@ -1004,15 +1019,32 @@ ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
     argv[items->len] = NULL;
     fflush(stdout);
     fflush(stderr);
+    /* While it runs, Ctrl+C (which goes to it too) doesn't stop this program, and SIGTERM is passed on to it: it can
+       shut down in its own way, and this one waits for it. (Caught signals are back to normal in the program) */
+    struct sigaction passing, oldInt, oldTerm;
+    memset(&passing, 0, sizeof passing);
+    passing.sa_handler = pass_signal;
+    sigemptyset(&passing.sa_mask);
+    passing.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &passing, &oldInt);
+    sigaction(SIGTERM, &passing, &oldTerm);
     pid_t pid;
     int started = spawn_in(folder, &pid, name->data, NULL, argv);
     free(argv);
+    if (started != 0) {
+        sigaction(SIGINT, &oldInt, NULL);
+        sigaction(SIGTERM, &oldTerm, NULL);
+    }
     if (started == ENOENT) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
     if (started != 0) return err_list(message("Can't run '", name->data, "': ", reason(started), NULL));
+    attached_child = pid;
     int status = 0;
     bool waiting = zyn_park();
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     zyn_unpark(waiting);
+    attached_child = 0;
+    sigaction(SIGINT, &oldInt, NULL);
+    sigaction(SIGTERM, &oldTerm, NULL);
     return exit_code_list(WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
 }
 
@@ -1494,12 +1526,14 @@ typedef struct {
     Task* task;
     void* thread;
     int64_t depth;
+    bool background; /* not waited for when the program ends */
 } TaskStart;
 
 static void run_task(TaskStart* start) {
     Task* t = start->task;
     void* thread = start->thread;
     int64_t depth = start->depth;
+    bool background = start->background;
     free(start);
     zyn_gc_thread_begin(thread, __builtin_frame_address(0));
     zyn_depth = depth;
@@ -1524,7 +1558,7 @@ static void run_task(TaskStart* start) {
         if (failed_tasks == NULL) failed_tasks = zyn_list_new(4);
         zyn_list_push(failed_tasks, (ZynVal){.tag = ZYN_OBJECT, .p = t});
     }
-    live_tasks--;
+    if (!background) live_tasks--;
     zyn_cond_signal(&tasks_cond, true);
     zyn_mutex_unlock(&tasks_lock);
     zyn_gc_thread_end(thread);
@@ -1574,7 +1608,7 @@ static bool start_thread(TaskStart* start) {
     return false;
 }
 
-ZynVal zs_fn___spawn__v(ZynVal action, int line) {
+static ZynVal spawn_task(ZynVal action, bool background, int line) {
     Task* t = zyn_alloc(sizeof(Task));
     t->klass = &task_class;
     zyn_mutex_init(&t->mutex);
@@ -1583,20 +1617,64 @@ ZynVal zs_fn___spawn__v(ZynVal action, int line) {
     void* thread = zyn_gc_thread_new(t);
     zyn_mutex_lock(&tasks_lock);
     spawned = true;
-    live_tasks++;
+    if (!background) live_tasks++;
     zyn_mutex_unlock(&tasks_lock);
     TaskStart* start = malloc(sizeof(TaskStart));
     start->task = t;
     start->thread = thread;
+    start->background = background;
     if (!start_thread(start)) {
         free(start);
         zyn_gc_thread_end(thread);
         zyn_mutex_lock(&tasks_lock);
-        live_tasks--;
+        if (!background) live_tasks--;
         zyn_mutex_unlock(&tasks_lock);
         zyn_error("Runtime error", "Can't start a task: the system has no room for another thread", line);
     }
     return (ZynVal){.tag = ZYN_OBJECT, .p = t};
+}
+
+ZynVal zs_fn___spawn__v(ZynVal action, int line) {
+    return spawn_task(action, false, line);
+}
+
+/* A task the program doesn't wait for when it ends, like std.system's watch for Ctrl+C */
+void zs_fn___spawnBackground__v(ZynVal action, int line) {
+    spawn_task(action, true, line);
+}
+
+/* ---- Signals: Ctrl+C and SIGTERM, for std.system's onShutdown ---- */
+
+static volatile sig_atomic_t caught_signal = 0;
+static bool signals_caught = false;
+
+static void on_signal(int sig) {
+    /* A second one while the first is handled: stop now */
+    if (caught_signal != 0) _exit(128 + sig);
+    caught_signal = sig;
+#ifdef _WIN32
+    signal(sig, on_signal);
+#endif
+}
+
+/* Waits up to [millis] for Ctrl+C or SIGTERM: the signal's number once one came, 0 if none has yet, or -1 where
+   they can't be caught */
+int64_t zs_fn___signalWait__i(int64_t millis, int line) {
+#if defined(__wasi__)
+    (void)millis;
+    (void)line;
+    return -1;
+#else
+    zyn_mutex_lock(&tasks_lock);
+    if (!signals_caught) {
+        signals_caught = true;
+        signal(SIGINT, on_signal);
+        signal(SIGTERM, on_signal);
+    }
+    zyn_mutex_unlock(&tasks_lock);
+    for (int64_t waited = 0; caught_signal == 0 && waited < millis; waited += 10) zs_fn___sleepMillis__i(10, line);
+    return caught_signal;
+#endif
 }
 
 /* Waits for the task to end: null if it went well, or its error's message */

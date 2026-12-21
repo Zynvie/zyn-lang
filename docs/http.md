@@ -125,6 +125,8 @@ A server listens on `127.0.0.1` unless told otherwise, so only programs on the s
 
 Each connection is answered in a [task](concurrent.md) of its own, and kept open for the client's next request (HTTP keep-alive) until it has been quiet for 5 seconds, so a slow request doesn't hold up the others, and the handler can run in several tasks at once: guard data that handlers change with a `Lock`, or use an `AtomicInt`. If the handler fails, the client gets a 500 and the error is shown on the error output; the server keeps going.
 
+When `serve`'s program is asked to stop (Ctrl+C, or SIGTERM from `kill`, Docker or systemd), the server stops taking requests, answers the ones it has already taken (giving them up to 30 seconds), and then the program ends, after the program's own [`onShutdown`](files.md#shutting-down-cleanly) blocks. `server.stop()` does the same for a server from `startServer`.
+
 ```zyn
 import std.http.*
 import std.concurrent.{AtomicInt}

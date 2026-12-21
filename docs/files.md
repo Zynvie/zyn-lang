@@ -175,6 +175,7 @@ println("exit code {sort.wait()}")
 - `env(name)`: an environment variable, or `null` if it isn't set.
 - `exit(code)`: ends the program now, with that exit code. Without it, a program exits with 0, or 1 when it stops on an error.
 - `executablePath()`: the path of the running program, when the system says.
+- `onShutdown { ... }`: runs code when the program is asked to stop (see below).
 
 ```zyn check
 import std.system.{args, env, exit}
@@ -198,3 +199,24 @@ while name != null {
     name = readLine()
 }
 ```
+
+### Shutting down cleanly
+
+`onShutdown` runs code when the program is asked to stop: by Ctrl+C, or by SIGTERM, which `kill`, Docker and systemd send to stop a program. That's the place to finish writing a file, close connections or say goodbye:
+
+```zyn check
+import std.system.{onShutdown}
+import std.time.{sleep, seconds}
+
+fn main() {
+    onShutdown({ println("Saving the queue...") })
+    while true {
+        // work until stopped
+        sleep(1.seconds)
+    }
+}
+```
+
+The blocks run one after the other, the newest first, and then the program ends, with exit code 130 after Ctrl+C or 143 after SIGTERM (the codes shells use for those). A second Ctrl+C while they run stops it at once. They don't run when the program ends by itself or calls `exit()`: for code that runs whenever a function ends, use [`defer`](functions.md). `zyn run` passes SIGTERM on to the program it runs, and Ctrl+C reaches it directly, so it shuts down the same way. Windows has Ctrl+C but no SIGTERM.
+
+[`serve`](http.md#running-a-server) uses it to stop a server cleanly.

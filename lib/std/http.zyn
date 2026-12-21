@@ -13,7 +13,7 @@ import std.concurrent.{Lock, Task, spawn}
 import std.encoding.{encodeBase64}
 import std.fs.{fileExists, isDirectory, readBytes}
 import std.json.{Json, parseJson}
-import std.system.{env}
+import std.system.{env, onShutdown}
 import std.time.{Duration, seconds}
 
 // ---- Requests and responses ----
@@ -684,6 +684,8 @@ fn testClient(router: Router): TestClient = TestClient(router.handler())
 class HttpServer(let port: Int, protected let host: String, protected let listener: Int, protected let lock: Lock) {
     protected var stopped = false
     protected var loop: Task<Unit>? = null
+    // How many requests are being answered
+    protected var answering = 0
 
     // The address of the server on this computer, like http://127.0.0.1:8080 (an IP address, as localhost can mean
     // the IPv6 address ::1 first, which a server on 127.0.0.1 doesn't answer)
@@ -692,10 +694,14 @@ class HttpServer(let port: Int, protected let host: String, protected let listen
         return if address.contains(":") { "http://[{address}]:{port}" } else { "http://{address}:{port}" }
     }
 
-    // Stops taking requests (the ones it has already taken are answered), and waits until it has stopped
+    // Stops taking requests, and waits until the ones it has already taken are answered (for up to 30 seconds)
     fn stop(): Unit {
         lock.withLock({ stopped = true })
         await()
+        let deadline = __monotonicNanos() + 30_000_000_000
+        while lock.withLock({ answering }) > 0 && __monotonicNanos() < deadline {
+            __sleepMillis(10)
+        }
     }
 
     // Waits until the server is stopped
@@ -715,7 +721,7 @@ class HttpServer(let port: Int, protected let host: String, protected let listen
                 if r[0] == "ok" {
                     let connection = r[1].toIntOrNull() ?? -1
                     let address = r[2]
-                    spawn({ answer(connection, address, handler) })
+                    spawn({ answer(connection, address, handler, this) })
                 } else if r[0] == "err" {
                     eprintln(r[1])
                 }
@@ -740,13 +746,23 @@ fn startServer(port: Int, handler: (HttpRequest) -> HttpResponse, host: String =
 }
 
 // Runs a server on [port] until the program is stopped, answering each request with what [handler] returns (see
-// startServer). Err if it can't start (the port is in use, say).
+// startServer). Err if it can't start (the port is in use, say). Stopped by Ctrl+C or SIGTERM, it stops taking
+// requests and answers the ones it has taken before the program ends (see onShutdown in std.system).
 fn serve(port: Int, handler: (HttpRequest) -> HttpResponse, host: String = "127.0.0.1"): Result<Unit, String> {
     let server = match startServer(port, handler, host) {
         Ok(s) -> s
         Err(e) -> return Err(e)
     }
+    // Ctrl+C or SIGTERM: the requests being answered are answered first, then the program ends (serve doesn't return)
+    var shuttingDown = false
+    onShutdown({
+        shuttingDown = true
+        server.stop()
+    })
     server.await()
+    while shuttingDown {
+        __sleepMillis(1000)
+    }
     return Ok(nothing())
 }
 
@@ -754,14 +770,15 @@ private fn nothing(): Unit {}
 
 // Answers the requests that come on [connection], one after the other, until the client closes it, asks for it to
 // be closed, or sends nothing for 5 seconds; then closes it
-private fn answer(connection: Int, address: String, handler: (HttpRequest) -> HttpResponse) {
+private fn answer(connection: Int, address: String, handler: (HttpRequest) -> HttpResponse, server: HttpServer) {
     var first = true
     var keepOpen = true
-    while keepOpen {
+    while keepOpen && !server.isStopped() {
         keepOpen = false
         match runCatching({ readRequest(connection, address, if first { 30000 } else { 5000 }) }) {
             Ok(incoming) -> {
                 if incoming != null {
+                    server.lock.withLock({ server.answering += 1 })
                     let request = incoming.request
                     let response = match runCatching({ handler(request) }) {
                         Ok(r) -> r
@@ -771,6 +788,7 @@ private fn answer(connection: Int, address: String, handler: (HttpRequest) -> Ht
                         }
                     }
                     let sent = runCatching({ send(connection, response, request.method == "HEAD", incoming.keepAlive) })
+                    server.lock.withLock({ server.answering -= 1 })
                     keepOpen = incoming.keepAlive && match sent {
                         Ok(went) -> went
                         Err(_) -> false

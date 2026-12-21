@@ -67,6 +67,8 @@ int64_t zs_fn___rangeFirst__v(ZynVal range, int line);
 int64_t zs_fn___rangeLast__v(ZynVal range, int line);
 int64_t zs_fn___rangeStep__v(ZynVal range, int line);
 ZynVal zs_fn___spawn__v(ZynVal action, int line);
+void zs_fn___spawnBackground__v(ZynVal action, int line);
+int64_t zs_fn___signalWait__i(int64_t millis, int line);
 ZynVal zs_fn___join__v(ZynVal task, int line);
 bool zs_fn___taskDone__v(ZynVal task, int line);
 ZynVal zs_fn___lockNew__(int line);

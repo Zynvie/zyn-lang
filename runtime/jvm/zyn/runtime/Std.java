@@ -1335,6 +1335,80 @@ public final class Std {
         return t;
     }
 
+    /** A task the program doesn't wait for when it ends, like std.system's watch for Ctrl+C */
+    public static void fn___spawnBackground(Object action) {
+        Thread thread = new Thread(null, () -> {
+            try {
+                fn(action).call0();
+            } catch (ZynExit e) {
+                Zyn.flush();
+                System.exit(e.code);
+            } catch (RuntimeException | StackOverflowError e) {
+                Zyn.flush();
+                System.err.println(Zyn.describe(e));
+            }
+        }, "zyn-background", 1L << 29);
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static volatile int caughtSignal = 0;
+    private static int signalsCaught = 0; // 1 if they are, -1 if they can't be, under TASKS
+
+    /** Waits up to [millis] for Ctrl+C or SIGTERM: the signal's number once one came, 0 if none has yet, or -1 where they can't be caught */
+    public static long fn___signalWait(long millis) {
+        synchronized (TASKS) {
+            if (signalsCaught == 0) signalsCaught = catchSignals() ? 1 : -1;
+            if (signalsCaught < 0) return -1;
+        }
+        long end = System.nanoTime() + millis * 1_000_000L;
+        while (caughtSignal == 0 && System.nanoTime() < end) {
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return caughtSignal;
+    }
+
+    // Through sun.misc.Signal, found by reflection so compiling this doesn't warn about it
+    private static boolean catchSignals() {
+        try {
+            Class<?> signal = Class.forName("sun.misc.Signal");
+            Class<?> handlerType = Class.forName("sun.misc.SignalHandler");
+            java.lang.reflect.Method number = signal.getMethod("getNumber");
+            Object handler = java.lang.reflect.Proxy.newProxyInstance(handlerType.getClassLoader(), new Class<?>[] {handlerType}, (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "handle": {
+                        int n = (Integer) number.invoke(args[0]);
+                        // A second one while the first is handled: stop now
+                        if (caughtSignal != 0) Runtime.getRuntime().halt(128 + n);
+                        caughtSignal = n;
+                        return null;
+                    }
+                    case "hashCode": return System.identityHashCode(proxy);
+                    case "equals": return proxy == args[0];
+                    default: return "SignalHandler";
+                }
+            });
+            java.lang.reflect.Method handle = signal.getMethod("handle", signal, handlerType);
+            boolean any = false;
+            for (String name : new String[] {"INT", "TERM"}) {
+                try {
+                    handle.invoke(null, signal.getConstructor(String.class).newInstance(name), handler);
+                    any = true;
+                } catch (ReflectiveOperationException | RuntimeException e) {
+                    // Not a signal here (TERM on Windows)
+                }
+            }
+            return any;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            return false;
+        }
+    }
+
     public static Object fn___join(Object task) {
         Task t = handle(task, Task.class);
         synchronized (t) {

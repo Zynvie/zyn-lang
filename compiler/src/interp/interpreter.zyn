@@ -3030,6 +3030,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__spawn", 1, 1)
         function("__join", 1, 1)
         function("__taskDone", 1, 1)
+        function("__spawnBackground", 1, 1)
+        function("__signalWait", 1, 1)
         function("__lockNew", 0, 0)
         function("__lock", 1, 1)
         function("__tryLock", 1, 1)
@@ -4142,6 +4144,28 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 return waitingOn(turns, { t.task.await() })?.message
             }
             "__taskDone" -> return taskArg(a[0], p).task.isDone()
+            "__spawnBackground" -> {
+                let action = fnArg(a[0], "onShutdown", p)
+                if !turns.started {
+                    turns.started = true
+                    turns.take()
+                }
+                let child = Interpreter(loader, this)
+                turns.lastId += 1
+                child.taskId = turns.lastId
+                // Not one of the tasks the program waits for when it ends
+                __spawnBackground({
+                    let stopped = child.runTask(action, p)
+                    if stopped != null {
+                        eprintln(stopped.message)
+                    }
+                })
+                return UNIT
+            }
+            "__signalWait" -> {
+                let millis = intArg(a[0], "onShutdown", p)
+                return waitingOn(turns, { __signalWait(millis) })
+            }
             "__lockNew" -> return Lock()
             "__lock" -> {
                 let lock = lockArg(a[0], p)
