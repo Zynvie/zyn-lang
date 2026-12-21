@@ -11,7 +11,7 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{labels, TypeRef, Param, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, functionTypeText, RECEIVER}
+import syntax.ast.{labels, TypeRef, Param, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, functionTypeText, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
@@ -6361,12 +6361,29 @@ class Checker(let loader: ModuleLoader) {
                     } else if p.default == null {
                         error("A field with @Skip needs a default value: it's never read from data", a.pos)
                     }
+                } else if a.name == "Short" {
+                    let ok = a.args.size == 1 && a.args[0].name == "value" && match a.args[0].value {
+                        StringLit(text, _, _) -> text.length == 1 && text[0].isLetter()
+                        _ -> false
+                    }
+                    if !ok {
+                        error("@Short takes the option's one-letter name, as a string: @Short(\"v\") for -v", a.pos)
+                    }
+                } else if a.name == "Help" {
+                    let ok = a.args.size == 1 && a.args[0].name == "value" && a.args[0].value is StringLit
+                    if !ok {
+                        error("@Help takes what the option is for, as a string: @Help(\"Print more\")", a.pos)
+                    }
+                } else if a.name == "Positional" {
+                    if a.args.isNotEmpty() {
+                        error("@Positional takes no values", a.pos)
+                    }
                 } else {
-                    error("Unknown annotation '@{a.name}' on a field. Fields take @Name(\"key\") and @Skip", a.pos)
+                    error("Unknown annotation '@{a.name}' on a field. Fields take @Name(\"key\") and @Skip, and for parseArgs @Short(\"v\"), @Help(\"...\") and @Positional", a.pos)
                 }
             }
             let names = p.annotations.map({ a -> a.name })
-            if names.count({ n -> n == "Name" }) > 1 || names.count({ n -> n == "Skip" }) > 1 {
+            if names.distinct().size < names.size {
                 error("A field takes each annotation once", p.pos)
             }
         }
@@ -6433,9 +6450,59 @@ class Checker(let loader: ModuleLoader) {
                     Err(why) -> return Err(if why == "" { "" } else { "its field '{p.name}' can't be: {why}" })
                 }
             }
-            made.add(sCall("__SchemaField", [sStr(p.name, at), sStr(fieldKey(p), at), node, sBool(p.default != null, at), sBool(skip, at)], at))
+            let notes = mutableListOf<Expr>()
+            for a in p.annotations {
+                if a.name != "Name" && a.name != "Skip" {
+                    notes.add(sStr(a.name, at))
+                    notes.add(sStr(match a.args.firstOrNull()?.value {
+                        StringLit(text, _, _) -> text
+                        _ -> ""
+                    }, at))
+                }
+            }
+            // The comment above a field on its own line says what it's for, unless @Help does
+            var start = p.pos
+            for a in p.annotations {
+                if a.pos.line < start.line || (a.pos.line == start.line && a.pos.col < start.col) {
+                    start = a.pos
+                }
+            }
+            let comment = commentOver(start)
+            if comment != null && !p.annotations.any({ a -> a.name == "Help" }) {
+                notes.add(sStr("Help", at))
+                notes.add(sStr(comment, at))
+            }
+            made.add(sCall("__SchemaField", [sStr(p.name, at), sStr(fieldKey(p), at), node, sBool(p.default != null, at), sBool(skip, at), sList(notes, at)], at))
         }
         return Ok(made)
+    }
+
+    // The `//` comment right above [pos], when what's at [pos] starts its line: what a field or variant on a line of
+    // its own is for (with its annotations, [pos] is the first one's). Null without one
+    fn commentOver(pos: Pos): String? {
+        let source = sources[pos.file] ?? return null
+        let lines = source.lines()
+        if pos.line < 2 || pos.line > lines.size {
+            return null
+        }
+        if lines[pos.line - 1].substring(0, minOf(pos.col - 1, lines[pos.line - 1].length)).trim().isNotEmpty() {
+            return null
+        }
+        var i = pos.line - 2
+        let comment = mutableListOf<String>()
+        while i >= 0 && lines[i].trim().startsWith("//") && !lines[i].trim().startsWith("///") {
+            let text = lines[i].trim().substring(2)
+            comment.insert(0, if text.startsWith(" ") { text.substring(1) } else { text })
+            i -= 1
+        }
+        let text = comment.joinToString(" ").trim()
+        return if text.isEmpty() { null } else { text }
+    }
+
+    // A variant's notes, like a field's: its comment as "Help"
+    fn variantNotes(vd: EnumVariantDecl, at: Pos): Expr {
+        let comment = commentOver(vd.pos) ?? return sList([], at)
+        return sList([sStr("Help", at), sStr(comment, at)], at)
     }
 
     // fn __schema_User(): __SchemaNode = __schemaData("User", { -> [cases] }, make, read)
@@ -6493,7 +6560,7 @@ class Checker(let loader: ModuleLoader) {
             let declared = vd.fields
             let types = v.fields
             if declared == null || types == null {
-                caseNodes.add(sCall("__SchemaCase", [sStr(v.name, at), sStr(v.name, at), sBool(false, at), sList([], at)], at))
+                caseNodes.add(sCall("__SchemaCase", [sStr(v.name, at), sStr(v.name, at), sBool(false, at), sList([], at), variantNotes(vd, at)], at))
                 makeArms.add(sArm(sIntPattern(vi, at), sGet(sVar(info.name, at), v.name, at), at))
                 readArms.add(sArm(ConstructorPattern([info.name, v.name], null, at, nextId()), sCall("__SchemaRead", [sInt(vi, at), sList([], at)], at), at))
                 continue
@@ -6505,7 +6572,7 @@ class Checker(let loader: ModuleLoader) {
                 Ok(list) -> list
                 Err(why) -> return Err(if why == "" { "" } else { "its variant {v.name}: {why}" })
             }
-            caseNodes.add(sCall("__SchemaCase", [sStr(v.name, at), sStr(v.name, at), sBool(true, at), sList(fieldNodes, at)], at))
+            caseNodes.add(sCall("__SchemaCase", [sStr(v.name, at), sStr(v.name, at), sBool(true, at), sList(fieldNodes, at), variantNotes(vd, at)], at))
             let args = (0..<declared.size).map({ i -> fieldValue(sIndex(sVar("__a", at), i, at), types[i].type, declared[i].type ?? NamedType("Any", [], true, at), tps, at) })
             makeArms.add(sArm(sIntPattern(vi, at), sCallOf(sGet(sVar(info.name, at), v.name, at), args, at), at))
             let names = (0..<declared.size).map({ i -> "__f{i}" })

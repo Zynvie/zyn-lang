@@ -1,0 +1,35 @@
+import std.cli.{parseArgs, parseArgsOrExit}
+import std.system.{args}
+
+enum Level { debug, info, warn }
+
+distinct type Port = Int where it > 0
+
+data Options(
+    @Positional @Help("The logs to read") files: List<String>,
+    @Short("v") @Help("Say more") verbose: Bool = false,
+    @Help("How many lines to show") top: Int = 10,
+    level: Level = Level.info,
+    output: String? = null,
+    @Name("tag") tags: List<String> = [],
+    port: Port = Port(8080),
+    @Short("r") ratio: Float = 1.0,
+)
+
+data Serve(@Positional dir: String, port: Int, @Skip started: Bool = false)
+
+fn main() {
+    println(parseArgs<Options>(["a.log", "b.log", "-v", "--top", "5", "--level=warn", "--tag", "x", "--tag", "y", "-r", "0.5"]))
+    println(parseArgs<Options>(["a.log", "--output", "out.txt", "--port", "9000"]))
+    println(parseArgs<Options>(["a.log", "--top", "lots"]))
+    println(parseArgs<Options>(["a.log", "--level", "loud"]))
+    println(parseArgs<Options>(["a.log", "--port", "0"]))
+    println(parseArgs<Options>(["a.log", "--tpo", "3"]))
+    println(parseArgs<Options>([], name = "logs"))
+    println(parseArgs<Serve>(["site", "--port", "80"]))
+    println(parseArgs<Serve>(["site"]))
+    println(parseArgs<Serve>(["--port", "80", "site", "extra"]))
+    println(parseArgs<Serve>(["--help"], name = "serve", description = "Serves a folder."))
+    let options = parseArgsOrExit<Options>(args(), name = "logs", description = "Summarizes log files.")
+    println(options)
+}

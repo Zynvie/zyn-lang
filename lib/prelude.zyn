@@ -1070,12 +1070,27 @@ class __SchemaNode(
     }
 }
 
-// A data type, or a variant of an enum ([hasData]: written with parentheses)
-data __SchemaCase(name: String, key: String, hasData: Bool, fields: List<__SchemaField>)
+// A data type, or a variant of an enum ([hasData]: written with parentheses), with its [notes] like a field's
+data __SchemaCase(name: String, key: String, hasData: Bool, fields: List<__SchemaField>, notes: List<String> = [])
 
-// A field: its [name] in code and [key] in data (@Name), and if it can be left out (it has a default) or is never
-// written (@Skip)
-data __SchemaField(name: String, key: String, node: __SchemaNode, hasDefault: Bool, skip: Bool)
+// A field: its [name] in code and [key] in data (@Name), if it can be left out (it has a default) or is never
+// written (@Skip), and its other annotations ([notes]: each name, then its text or ""), like @Short("v")
+data __SchemaField(name: String, key: String, node: __SchemaNode, hasDefault: Bool, skip: Bool, notes: List<String> = [])
+
+// The text of [field]'s annotation [name] ("" if it takes none), or null without it
+fn __schemaNote(field: __SchemaField, name: String): String? = __noteIn(field.notes, name)
+
+// The text of note [name] in [notes] (names, each followed by its text), or null without it
+fn __noteIn(notes: List<String>, name: String): String? {
+    var i = 0
+    while i + 1 < notes.size {
+        if notes[i] == name {
+            return notes[i + 1]
+        }
+        i += 2
+    }
+    return null
+}
 
 data __SchemaRead(index: Int, values: List<Any?>)
 

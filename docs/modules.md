@@ -132,7 +132,7 @@ println(readFile("circle.txt").unwrap())
 | `std.random` | `randomInt`, `randomFloat`, `randomBool`, `random`, `shuffled`, `shuffle`, `randomUuid`, `Random` ([guide](random.md)) |
 | `std.concurrent` | `spawn`, `awaitAll`, `mapConcurrently`, `cpuCount`, `Task`, `Lock`, `Condition`, `Channel`, `AtomicInt` ([guide](concurrent.md)) |
 | `std.http` | `httpGet`, `httpPost`, `httpRequest`, `startServer`, `serve`, `textResponse`, `htmlResponse`, `jsonResponse`, `urlEncode`, `urlDecode`, `HttpResponse`, `HttpRequest` ([guide](http.md)) |
-| `std.cli` | `CommandLine`, `ParsedArgs` ([guide](command-line.md#reading-options)) |
+| `std.cli` | `CommandLine`, `ParsedArgs`, `parseArgs`, `parseArgsOrExit` ([guide](command-line.md#reading-options)) |
 | `std.log` | `logDebug`, `logInfo`, `logWarn`, `logError`, `setLogLevel`, `Logger`, `LogLevel` ([guide](logging.md)) |
 | `std.process` | `runCommand`, `runAttached`, `startProcess`, `Process`, `CommandResult` ([guide](files.md#running-other-programs)) |
 | `std.system` | `args`, `exit`, `env`, `executablePath` ([guide](files.md#the-program-itself)) |

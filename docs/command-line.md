@@ -157,6 +157,85 @@ match parsed.command {
 }
 ```
 
+### Options as a data type
+
+`parseArgs<Options>(args())` reads the options straight into a data type, whose fields are the options: `fontSize` is `--font-size`, a `Bool` field is a flag, and a list can be given more than once. Values are read as the fields' types, so a number that isn't one is a mistake, said as `--port: expected an Int, found "abc"`. A field with a default can be left out, and so can one that can be `null`; the others must be given. A field's comment says what it's for in the help (or `@Help("...")`, for a field that shares its line), `@Short("v")` gives it a one-letter name, and `@Positional` reads it from the positional arguments instead, in order (a list takes all that are left):
+
+```zyn args="access.log errors.log -v --top 5 --level warn"
+import std.cli.{parseArgsOrExit}
+import std.system.{args}
+
+enum Level { debug, info, warn }
+
+data Options(
+    // The logs to read
+    @Positional files: List<String>,
+    // Say more
+    @Short("v") verbose: Bool = false,
+    @Help("How many lines to show") top: Int = 10,
+    level: Level = Level.info,
+    output: String? = null,
+)
+
+let options = parseArgsOrExit<Options>(args(), name = "logs", description = "Summarizes log files.")
+println(options)
+```
+
+```
+Options(files=[access.log, errors.log], verbose=true, top=5, level=warn, output=null)
+```
+
+`-h` or `--help` shows the help made from the fields, and exits:
+
+```
+Usage: logs [options] <files>...
+
+Summarizes log files.
+
+Arguments:
+  <files>  The logs to read
+
+Options:
+  -v, --verbose                  Say more
+      --top <int>                How many lines to show
+      --level <debug|info|warn>
+      --output <text>
+  -h, --help                     Shows this help
+```
+
+A field of an enum whose variants hold data is a subcommand, like `git commit`: each variant is a command (`ClearAll` is `clear-all`), its fields are that command's own options, and its comment is the command's help:
+
+```zyn args="add \"buy milk\" --priority 5"
+import std.cli.{parseArgsOrExit}
+import std.system.{args}
+
+enum Action {
+    // Adds an item
+    Add(@Positional text: String, priority: Int = 3),
+    // Takes an item off the list
+    Remove(@Positional id: Int, force: Bool = false),
+    // Shows the list
+    List,
+}
+
+data Todo(file: String = "todo.txt", action: Action)
+
+let todo = parseArgsOrExit<Todo>(args(), name = "todo")
+match todo.action {
+    Add(text, priority) -> println("Adding {text} at {priority}")
+    Remove(id, _) -> println("Removing {id}")
+    List -> println("Listing {todo.file}")
+}
+```
+
+```
+Adding buy milk at 5
+```
+
+Options before the command are the program's own (`todo --file work.txt list`), and the ones after it are the command's. `todo --help` lists the commands, and `todo add --help` shows what `add` takes.
+
+`parseArgsOrExit` says what's wrong and exits with code 2 on a mistake, as `CommandLine.parseOrExit` does; `parseArgs` gives a `Result` instead. Settings that can also come from a config file or the environment are better read with [loadConfig](serialization.md#loading-settings), which reads flags too.
+
 ## Reading input
 
 `readLine()` reads the next line that's typed (or piped in: `zyn run app.zyn < names.txt`), without its line

@@ -1,0 +1,43 @@
+import std.cli.{parseArgs}
+
+// What the todo list program does
+enum Action {
+    // Adds an item
+    Add(
+        @Positional text: String,
+        // How much it matters, 1 to 5
+        priority: Int = 3,
+    ),
+    // Takes an item off the list
+    Remove(@Positional id: Int, force: Bool = false),
+    // Shows the list
+    List,
+    ClearAll,
+}
+
+data Todo(
+    // The list's file
+    file: String = "todo.txt",
+    // Say less
+    @Short("q") quiet: Bool = false,
+    @Help("How many to show") limit: Int = 10,
+    count: Int = 0,
+    action: Action,
+)
+
+data Maybe(verbose: Bool = false, action: Action? = null)
+
+fn main() {
+    println(parseArgs<Todo>(["add", "buy milk", "--priority", "5"]))
+    println(parseArgs<Todo>(["--file", "work.txt", "-q", "remove", "4", "--force"]))
+    println(parseArgs<Todo>(["list"]))
+    println(parseArgs<Todo>(["clear-all"]))
+    println(parseArgs<Todo>(["add", "tea", "--priority", "high"]))
+    println(parseArgs<Todo>(["remove"], name = "todo"))
+    println(parseArgs<Todo>(["delete", "4"]))
+    println(parseArgs<Todo>([]))
+    println(parseArgs<Maybe>([]))
+    println(parseArgs<Maybe>(["--verbose", "list"]))
+    println(parseArgs<Todo>(["--help"], name = "todo", description = "Keeps a todo list."))
+    println(parseArgs<Todo>(["add", "--help"], name = "todo"))
+}
