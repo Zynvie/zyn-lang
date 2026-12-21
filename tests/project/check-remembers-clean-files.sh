@@ -41,4 +41,6 @@ dir="$(pwd)"
     send '{"jsonrpc":"2.0","method":"exit"}'
 } | $ZYN lsp > /dev/null
 echo "lsp: $?"
-cache
+# main.zyn, which isn't open, is checked and remembered with what it imports (on Windows, where the URIs above don't
+# match the files' paths, text.zyn is too)
+cache | grep '^src/main.zyn'

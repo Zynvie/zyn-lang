@@ -40,7 +40,7 @@ $ZYN test --affected-by src/util/money.zyn
 echo "exit $?"
 $ZYN test --list 2>&1 | head -1
 echo "exit $?"
-git init -q . && git add -A && git -c user.email=a@b -c user.name=a commit -qm init
+git init -q . && git -c core.autocrlf=false add -A && git -c user.email=a@b -c user.name=a commit -qm init
 $ZYN test --changed
 echo "exit $?"
 echo "// more" >> src/util/text.zyn

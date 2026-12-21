@@ -26,10 +26,11 @@ while job.runCount() < 4 {
 }
 job.cancel()
 println("cancelled: {job.isCancelled()}")
+// (Runs that started: the one going on when it was cancelled may take a while to finish on a busy machine)
 sleep(100.milliseconds)
-let after = job.runCount()
+let after = lock.withLock({ runs })
 sleep(100.milliseconds)
-println("no runs after cancel: {job.runCount() == after}")
+println("no runs after cancel: {lock.withLock({ runs }) == after}")
 println("at least 4 runs: {after >= 4}")
 println("overlapped: {overlapped}")
 
