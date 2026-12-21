@@ -361,6 +361,9 @@ class Checker(let loader: ModuleLoader) {
     var probe: String? = null
     var probedScope: Map<String, Sym>? = null
     var probedThis: Type? = null
+    // ...and when a type's name holds the marker (`let x: Str|`), the types usable there: name -> what it is
+    // ("built-in", "type parameter", "data", "enum", "class", "interface", "Java class", "typealias")
+    var probedTypes: Map<String, String>? = null
     // `value.name` nodes (by id) inside a class's body -> the class
     let classAtNode = mutableMapOf<Int, ClassInfo>()
     // ...and the type wanted where the marker is (an argument's parameter type, a declared variable's type), if any
@@ -1139,6 +1142,11 @@ class Checker(let loader: ModuleLoader) {
 
     fn resolveNamed(name: String, argRefs: List<TypeRef>, at: Pos, allowBounds: Bool): Type {
         let args = argRefs.map({ a -> resolveType(a, allowBounds) })
+        let marker = probe
+        if marker != null && name.contains(marker) {
+            probedTypes = typeKinds()
+            return ErrorType
+        }
         if name == UNION {
             return unionType(args, at)
         }
@@ -1608,6 +1616,38 @@ class Checker(let loader: ModuleLoader) {
             s = current.parent
         }
         return names
+    }
+
+    // The types usable here, nearest first, with what each is (for completion)
+    fn typeKinds(): Map<String, String> {
+        let kinds = mutableMapOf<String, String>()
+        var s: Scope? = scope
+        while s != null {
+            let current = s ?? scope
+            for p in current.typeParams {
+                if !kinds.containsKey(p) {
+                    kinds[p] = "type parameter"
+                }
+            }
+            for n, info in current.types {
+                if !kinds.containsKey(n) {
+                    kinds[n] = match info {
+                        IsData(_) -> "data"
+                        IsEnum(_) -> "enum"
+                        IsClass(c) -> if c.isInterface() { "interface" } else { "class" }
+                        IsJavaClass(_) -> "Java class"
+                        IsAlias(_) -> "typealias"
+                    }
+                }
+            }
+            s = current.parent
+        }
+        for n in builtinTypes + genericBuiltins.keys {
+            if !kinds.containsKey(n) {
+                kinds[n] = "built-in"
+            }
+        }
+        return kinds
     }
 
     fn typeNames(): List<String> {

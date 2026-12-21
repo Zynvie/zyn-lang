@@ -318,3 +318,107 @@ fn placeTemplates(place: KeywordPlace): List<LiveTemplate> = LIVE_TEMPLATES.filt
         _ -> place.start && place.top() != "class" && place.top() != "match" && !place.modifiers && !place.afterFor
     }
 })
+
+// Whether the cursor is where a type goes, judging by the line's tokens before it: after `name:`, `):`, `is`, `as`,
+// `as?`, `Name<`, a `,` between type arguments, `|` in a union, `: (`, `(...) ->` in a function type and
+// `typealias X =`. For lines the parser can't make sense of yet (`let a: Str`), where the checker never sees the
+// type. Null if it isn't; otherwise the type parameters the line declares (`fn <T> f(x: |`)
+fn typePlace(text: String, cursor: Pos): List<String>? {
+    let ts = mutableListOf<Token>()
+    for t in Lexer(text, "", 1, 1, true).tokenize() {
+        if t.type == EOF || t.pos.line > cursor.line || (t.pos.line == cursor.line && t.pos.col >= cursor.col) {
+            break
+        }
+        if t.pos.line == cursor.line && t.type != NEWLINE {
+            ts.add(t)
+        }
+    }
+    if ts.isNotEmpty() {
+        let last = ts[ts.size - 1]
+        if (last.type == IDENTIFIER || keywordToken(last.type)) && last.pos.col + last.text.length == cursor.col {
+            ts.removeAt(ts.size - 1)
+        }
+    }
+    if ts.isEmpty() {
+        return null
+    }
+    // Where each `<` that opens type arguments (or type parameters) is, and which of them declare type parameters
+    let opens = mutableListOf<Int>()
+    let declaring = mutableListOf<Bool>()
+    let params = mutableListOf<String>()
+    var brackets = 0
+    for i in 0..<ts.size {
+        let t = ts[i]
+        match t.type {
+            LBRACKET -> brackets += 1
+            RBRACKET -> brackets -= 1
+            LT -> {
+                let before = if i > 0 { ts[i - 1] } else { null }
+                let twoBefore = if i > 1 { ts[i - 2] } else { null }
+                if before != null && before.type == FN {
+                    opens.add(i)
+                    declaring.add(true)
+                } else if before != null && before.type == IDENTIFIER {
+                    let declares = twoBefore != null && ([FN, CLASS, DATA, INTERFACE, ENUM].contains(twoBefore.type) || (twoBefore.type == IDENTIFIER && twoBefore.text == "typealias"))
+                    if declares || isUpperStart(before.text) || before.text.endsWith("Of") || before.text.startsWith("empty") {
+                        opens.add(i)
+                        declaring.add(declares)
+                    }
+                }
+            }
+            GT -> if opens.isNotEmpty() {
+                opens.removeAt(opens.size - 1)
+                declaring.removeAt(declaring.size - 1)
+            }
+            IDENTIFIER -> if declaring.isNotEmpty() && declaring[declaring.size - 1] && i > 0 && (ts[i - 1].type == LT || ts[i - 1].type == COMMA) {
+                params.add(t.text)
+            }
+            _ -> {}
+        }
+    }
+    let last = ts[ts.size - 1]
+    let prev = if ts.size > 1 { ts[ts.size - 2] } else { null }
+    let inArgs = opens.isNotEmpty() && !declaring[declaring.size - 1]
+    let yes = match last.type {
+        COLON -> brackets <= 0 && prev != null && prev.type != STRING
+        IS -> true
+        BAR -> true
+        LT -> inArgs
+        COMMA -> inArgs
+        LPAREN -> prev != null && (prev.type == COLON || prev.type == ARROW)
+        QUESTION -> prev != null && prev.type == IDENTIFIER && prev.text == "as"
+        IDENTIFIER -> last.text == "as"
+        EQ -> ts.size == 3 && ts[0].type == IDENTIFIER && ts[0].text == "typealias"
+        ARROW -> functionTypeArrow(ts)
+        _ -> false
+    }
+    return if yes { params } else { null }
+}
+
+// Whether the line's last token, `->`, follows a function type's parameters: `(Int, String)` after `:`, `<`, `,` or
+// another `->`
+private fn functionTypeArrow(ts: List<Token>): Bool {
+    var i = ts.size - 2
+    if i < 0 || ts[i].type != RPAREN {
+        return false
+    }
+    var depth = 0
+    while i >= 0 {
+        if ts[i].type == RPAREN {
+            depth += 1
+        } else if ts[i].type == LPAREN {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        }
+        i -= 1
+    }
+    if i < 1 {
+        return false
+    }
+    let before = ts[i - 1].type
+    return before == COLON || before == LT || before == COMMA || before == ARROW || before == DOT
+}
+
+private fn isUpperStart(text: String): Bool = text.isNotEmpty() && text[0] >= 'A' && text[0] <= 'Z'

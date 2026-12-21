@@ -17,7 +17,7 @@ import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader, javaClassesFor, stdBuiltinNames, stdModuleNames, isStdFile, stdModuleSource}
 import check.builtins.{STD_MODULES}
 import syntax.ast.{Stmt, Expr, Pattern, TypeRef, CallNode, ClassNode, FnNode, Visibility, keyword, pos, id, isHiddenName, isRecordName, writtenName, isObjectHolder}
-import check.checker.{Checker, checkInterrupt, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget}
+import check.checker.{Checker, checkInterrupt, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget, genericBuiltins}
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
 import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tInt, tUnit, tNothing}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
@@ -42,7 +42,7 @@ import lsp.intentions.{Intention, intentionsAt, createFromUsage, before}
 import lsp.rewrites.{moreIntentions}
 import lsp.introduce.{moreRefactorings}
 import lsp.fixes.{moreFixes}
-import lsp.completions.{keywordPlace, placeKeywords, placeTemplates}
+import lsp.completions.{keywordPlace, placeKeywords, placeTemplates, typePlace}
 import lsp.refactorings.{refactoringsAt, projectRefactoringsAt, FileEdits, signatureAt, changeSignatureTo}
 import lsp.move.{movableAt, moveDeclarationTo, suggestedTarget, targetFile}
 import lsp.imports.{ImportableDecl, ImportKind, TextChange, zynDeclarations, addImport, organizeImports, importName, importLines, showRef, typeParamsText, callSuffixOf, fnSignature}
@@ -4496,6 +4496,30 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
         }
         let t = target
+        // Where a type goes (`let x: Str|`, `List<|`, `fn f(): |`, `is |`): the types usable there
+        if c != null {
+            var typeKinds = c.probedTypes
+            if typeKinds == null && t == null {
+                // A line the parser dropped (`let a: Str`): the file's and imported types, and the line's type parameters
+                let declared = typePlace(source, p)
+                if declared != null {
+                    let kinds = mutableMapOf<String, String>()
+                    for name in declared {
+                        kinds[name] = "type parameter"
+                    }
+                    for name, what in c.typeKinds() {
+                        if !kinds.containsKey(name) {
+                            kinds[name] = what
+                        }
+                    }
+                    typeKinds = kinds
+                }
+            }
+            let kindsHere = typeKinds
+            if kindsHere != null {
+                return typeCompletion(uri, m, c, kindsHere, before, source)
+            }
+        }
         var typed = ""
         if t != null {
             typed = match t {
@@ -4875,6 +4899,83 @@ class LanguageServer(let output: (Json) -> Unit) {
         note("true", tBool, null, null)
         note("false", tBool, null, null)
         return jobj(["isIncomplete": JsonBool(incomplete), "items": jarray(finish())])
+    }
+
+    // Completion where a type goes: built-in types, the ones in scope (with type parameters first), other files'
+    // classes with their import, and Java classes whose name starts with what's typed
+    fn typeCompletion(uri: String, m: Analysis, c: Checker, kinds: Map<String, String>, before: String, source: String): Json {
+        let chars = before.toList()
+        var start = chars.size
+        while start > 0 && isWordPart(chars[start - 1]) {
+            start -= 1
+        }
+        let typed = before.substring(start)
+        let items = mutableMapOf<String, Json>()
+        for name, what in kinds {
+            if name.isEmpty() || name.startsWith("$") || name.startsWith("__") || name.contains(".") || name.contains(COMPLETION_MARKER) || isHiddenName(name) {
+                continue
+            }
+            let kind = match what {
+                "type parameter" -> 25
+                "data" -> 22
+                "enum" -> 13
+                "interface" -> 8
+                "typealias" -> 25
+                _ -> 7
+            }
+            let group = match what {
+                "type parameter" -> "1"
+                "built-in" -> "2"
+                _ -> "3"
+            }
+            var entry = jobj(["label": jstr(name), "kind": jint(kind), "detail": jstr(if what == "built-in" { "built-in type" } else { what }), "sortText": jstr("{group}{name}")])
+            if what == "built-in" {
+                let args = genericBuiltins[name]
+                if args != null {
+                    // `List<|>`, as IntelliJ does for generic classes
+                    entry = withField(withField(entry, "insertText", jstr("{name}<$0>")), "insertTextFormat", jint(2))
+                }
+                if STDLIB_DOCS.containsKey(name) {
+                    entry = withField(entry, "data", jobj(["doc": jstr(name)]))
+                }
+            }
+            items[name] = entry
+        }
+        for d in importables(uri, m) {
+            if items.containsKey(d.name) || c.builtinNames().contains(d.name) {
+                continue
+            }
+            let kind = match d.kind {
+                ImportClass -> 7
+                ImportInterface -> 8
+                ImportData -> 22
+                ImportEnum -> 13
+                _ -> 0
+            }
+            if kind == 0 || (typed.isNotEmpty() && !d.name.lowercase().startsWith(typed.lowercase())) {
+                continue
+            }
+            importItem(items, d.name, kind, d.module, addImport(source, d.module, d.importName(), false), "1", "{d.module}.{d.name}", d.signature)
+        }
+        var incomplete = false
+        if typed.isNotEmpty() {
+            let java = m.loader.java
+            let lower = typed.lowercase()
+            let candidates = mutableListOf<String>()
+            for short, fulls in java.bySimpleName() {
+                if short.lowercase().startsWith(lower) && !items.containsKey(short) {
+                    candidates.addAll(fulls)
+                }
+            }
+            let sorted = candidates.distinct().sortedBy({ f -> classSortKey(f) })
+            incomplete = sorted.size > 60
+            for full in java.publicOf(sorted.take(60)) {
+                let simple = classSimpleName(full)
+                let pkg = classPackage(full)
+                importItem(items, simple, 7, pkg, addImport(source, pkg, simple, true), "2{javaImportRank(full)}", full)
+            }
+        }
+        return jobj(["isIncomplete": JsonBool(incomplete), "items": jarray(items.map({ _, v -> v }))])
     }
 
     // ---- Imports: quick fixes and source actions ----
