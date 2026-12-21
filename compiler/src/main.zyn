@@ -41,7 +41,7 @@ import std.process.{CommandResult, runAttached, runCommand}
 import std.system.{env, executablePath, exit}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import report.{sources, formatError, catchingErrors, StopError, formatted}
+import report.{sources, formatError, catchingErrors, StopError, formatted, fullTrace}
 import deps.{Classpaths, projectClasspaths, expandClasspath, pathSeparator}
 import maven.{resolveAgain, dependencyTree, scopeOf, DepNode, label, conflictKey, outdatedLibraries, currentLock, lockPlace, localRepository}
 import testreport.{junitReport}
@@ -132,7 +132,18 @@ let coverageData = Coverage({ f -> null })
 // The warnings shown so far (zyn check of a project checks a file imported by others more than once)
 let shownWarnings = mutableMapOf<String, Bool>()
 
-fn command(all: List<String>) {
+fn command(given0: List<String>) {
+    // --full-trace (or ZYN_FULL_TRACE=1): runtime errors' traces show the standard library's frames too
+    let traced = match given0[0] {
+        "build" -> given0.contains("--full-trace")
+        "test" -> given0.contains("--full-trace")
+        "run" -> flagBeforeFile(given0, "--full-trace")
+        _ -> false
+    }
+    if traced || env("ZYN_FULL_TRACE") == "1" {
+        fullTrace = true
+    }
+    let all = if traced { withoutFirst(given0, "--full-trace") } else { given0 }
     let unchecked = match all[0] {
         "build" -> all.contains("--unchecked")
         "test" -> all.contains("--unchecked")
@@ -1185,7 +1196,8 @@ fn checkCommand(args: List<String>) {
 fn runZyn(given: List<String>, folder: String): Int {
     let withStrict = if strictFlag && ["build", "test", "run", "check"].contains(given[0]) { [given[0], "--strict"] + given.drop(1) } else { given }
     let withUnchecked = if uncheckedFlag && ["build", "test", "run"].contains(given[0]) { [given[0], "--unchecked"] + withStrict.drop(1) } else { withStrict }
-    let args = if updateSnapshotsFlag && given[0] == "test" { [given[0], "--update"] + withUnchecked.drop(1) } else { withUnchecked }
+    let withUpdate = if updateSnapshotsFlag && given[0] == "test" { [given[0], "--update"] + withUnchecked.drop(1) } else { withUnchecked }
+    let args = if fullTrace && ["build", "test", "run"].contains(given[0]) { [given[0], "--full-trace"] + withUpdate.drop(1) } else { withUpdate }
     return runZynWith(args, folder)
 }
 
@@ -1754,7 +1766,7 @@ fn run(args: List<String>, testMode: Bool) {
             exit(code)
         }
     }
-    let c = compileToC(program, testMode) ?? exit(65)
+    let c = compileToC(program, testMode, withPaths = !testMode) ?? exit(65)
     let exe = builtProgram(c, file, testMode)
     if testMode {
         // Captured, to show the line of code after each failure's location, as zyn test does
@@ -2056,10 +2068,13 @@ fn keepTest(statement: Stmt, only: String?): Bool {
 // of code, as zyn does
 fn withCodeLines(text: String): String {
     let lines = mutableListOf<String>()
-    for line in text.split("\n") {
+    let all = text.split("\n")
+    for i in 0..<all.size {
+        let line = all[i]
         lines.add(line)
         let code = codeLine(line)
-        if code != null {
+        // (Unless the program showed it: zyn run gives native programs their files' paths)
+        if code != null && !(i + 1 < all.size && all[i + 1].trim().startsWith("|")) {
             lines.add(code)
         }
     }
@@ -2082,7 +2097,8 @@ fn codeLine(location: String): String? {
     if source == null || n < 1 || n > source.lines().size {
         return null
     }
-    let indent = location.substring(0, arrow)
+    // As the interpreter shows it: the line number in the gutter, which the arrow is indented past
+    let indent = location.substring(0, maxOf(arrow - number.length - 1, 0))
     return "{indent}{" ".repeat(number.length)} |\n{indent}{n} | {source.lines()[n - 1]}"
 }
 
@@ -2359,7 +2375,8 @@ fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: Lis
     // Where the sources are, so errors can show their line of code
     let libraries = target.libraries.keys.map({ name -> "{name}={absolutePath(target.libraries[name] ?? "")}" })
     let sourcesAt = ["-Dzyn.sources={absolutePath(if target.root == "" { "." } else { target.root })}", "-Dzyn.mainName={target.name}", "-Dzyn.mainPath={absolutePath(target.path)}"] +
-        (if libraries.isEmpty() { [] } else { ["-Dzyn.libraries=" + libraries.joinToString("|")] })
+        (if libraries.isEmpty() { [] } else { ["-Dzyn.libraries=" + libraries.joinToString("|")] }) +
+        (if fullTrace { ["-Dzyn.fullTrace=true"] } else { [] })
     let start = (if utf8 { [] } else { ["env", "LC_ALL=C.UTF-8"] }) + [jdkCommand("java")] + sourcesAt + ["-cp", cp]
     return if testMode {
         start + ["zyn.runtime.Zyn", "--test", built.mainClass, target.name]
@@ -2369,7 +2386,7 @@ fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: Lis
 }
 
 // A program as C, or null after showing its errors. With [testMode], the program runs the main file's tests
-fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text -> eprintln(text) }): String? {
+fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text -> eprintln(text) }, withPaths: Bool = false): String? {
     let checked = check(target, true, say) ?? return null
     if checked.checker.usesJava {
         let firstImport = checked.program.find({ s -> s is ImportStmt })
@@ -2381,7 +2398,13 @@ fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text ->
         return null
     }
     let files = programFiles(checked.checker, checked.program, checked.prelude, target.name)
-    let c = NativeCompiler(checked.checker, target.name).compile(files, testMode)
+    let compiler = NativeCompiler(checked.checker, target.name)
+    if withPaths {
+        let loader = checked.checker.loader
+        compiler.withPaths = true
+        compiler.pathOf = { f -> if f.startsWith("std/") || f == PRELUDE_FILE { null } else if f == target.name { absolutePath(target.path) } else { absolutePath(loader.pathOf(f)) } }
+    }
+    let c = compiler.compile(files, testMode)
     if !checked.checker.usesC {
         nativeFlags = []
         return c

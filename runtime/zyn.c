@@ -1,6 +1,7 @@
 #include "zyn.h"
 
 #include <setjmp.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,9 @@ const char* zyn_file = "?";
 const char* const* zyn_files = NULL;
 int zyn_nfiles = 0;
 _Thread_local int64_t zyn_depth = 0;
+_Thread_local ZynFrame* zyn_top = NULL;
+const char* const* zyn_file_paths = NULL;
+bool zyn_full_trace = false;
 static int exit_code = 0;
 
 /*
@@ -47,34 +51,216 @@ _Noreturn void zyn_test_error(const char* message, int line) {
     zyn_error("Runtime error", message, line);
 }
 
+/* ---- Stack traces: written as zyn's interpreter writes them (traceLines and hintLine in report.zyn) ---- */
+
+typedef struct {
+    char* data;
+    size_t len;
+    size_t cap;
+} Text;
+
+static void text_add(Text* t, const char* bytes, size_t n) {
+    if (t->len + n + 1 > t->cap) {
+        t->cap = (t->len + n + 1) * 2;
+        t->data = realloc(t->data, t->cap);
+    }
+    memcpy(t->data + t->len, bytes, n);
+    t->len += n;
+    t->data[t->len] = '\0';
+}
+
+static void text_put(Text* t, const char* s) { text_add(t, s, strlen(s)); }
+
+static void text_printf(Text* t, const char* format, ...) {
+    char buf[512];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(buf, sizeof buf, format, args);
+    va_end(args);
+    if (n < 0) return;
+    if ((size_t)n < sizeof buf) {
+        text_add(t, buf, (size_t)n);
+        return;
+    }
+    char* big = malloc((size_t)n + 1);
+    va_start(args, format);
+    vsnprintf(big, (size_t)n + 1, format, args);
+    va_end(args);
+    text_add(t, big, (size_t)n);
+    free(big);
+}
+
+/* A frame of a trace: the function's name, and its file and line */
+typedef struct {
+    const char* name;
+    const char* file;
+    int file_index;
+    int line;
+} TraceLine;
+
+static const char* file_name(int f) { return f > 0 && f < zyn_nfiles ? zyn_files[f] : zyn_file; }
+
+static bool is_std_code(const char* file) { return strncmp(file, "std/", 4) == 0 || strcmp(file, "<prelude>") == 0; }
+
+/* Line [line] of file [f], if the file can be read: (malloc'd) */
+static char* code_line(int f, int line) {
+    /* (zyn run gives a program the paths: zyn test shows code lines itself, and built programs don't know them) */
+    if (zyn_file_paths == NULL || f < 0 || f >= zyn_nfiles) return NULL;
+    const char* path = zyn_file_paths[f];
+    if (path == NULL) return NULL;
+    FILE* in = fopen(path, "rb");
+    if (in == NULL) return NULL;
+    Text t = {0};
+    int n = 1;
+    int c;
+    while ((c = fgetc(in)) != EOF) {
+        if (c == '\n') {
+            if (n == line) break;
+            n++;
+            continue;
+        }
+        if (n == line && c != '\r') {
+            char ch = (char)c;
+            text_add(&t, &ch, 1);
+        }
+    }
+    fclose(in);
+    if (n != line) {
+        free(t.data);
+        return NULL;
+    }
+    return t.data != NULL ? t.data : strdup("");
+}
+
+static void add_hint(Text* t, const char* message) {
+    const char* bounds = " is out of bounds for a List of size ";
+    if (strncmp(message, "Index ", 6) == 0 && strstr(message, bounds) != NULL) {
+        const char* start = message + 6;
+        const char* end = strchr(start, ' ');
+        text_printf(t, "\n  hint: getOrNull(%.*s) gives null instead, for an index that might not be there", (int)(end - start), start);
+    } else if (strcmp(message, "Division by zero") == 0) {
+        text_put(t, "\n  hint: check that the number you divide by isn't 0 first");
+    } else if (strncmp(message, "Int overflow", 12) == 0) {
+        text_put(t, "\n  hint: BigInt in std.bignum has no size limit");
+    } else if (strncmp(message, "unwrap() was called on Err(", 27) == 0) {
+        text_put(t, "\n  hint: 'try' passes the error on to the caller instead, or match on Ok and Err to handle it");
+    } else if (strncmp(message, "Key ", 4) == 0) {
+        const char* tail = " is not in the map";
+        size_t n = strlen(message);
+        if (n >= strlen(tail) && strcmp(message + n - strlen(tail), tail) == 0) {
+            text_put(t, "\n  hint: set the key first, or use getOrDefault(key, default)");
+        }
+    }
+}
+
+/* The whole error, as it's shown: where it happened (in the program's code), its line, the trace and a hint */
+static char* describe_error(const char* kind, const char* message, int line) {
+    /* The frames, innermost first: that one is at the error's line, the others at the call they're in */
+    int total = 1;
+    for (ZynFrame* f = zyn_top; f != NULL; f = f->prev) total++;
+    TraceLine* frames = malloc(sizeof(TraceLine) * (size_t)total);
+    int count = 0;
+    /* The error's line goes with the innermost frame shown. A hidden function (a where condition's check, a test's
+       cases) isn't: the error is in the one that called it, at the hidden function's place in the program's code */
+    bool carried = true;
+    for (ZynFrame* f = zyn_top; f != NULL; f = f->prev) {
+        if (f->name[0] == '_' && f->name[1] == '_') {
+            /* (At its call, when it's the standard library's) */
+            if (carried && is_std_code(file_name(line / ZYN_FILE_LINES))) carried = false;
+            continue;
+        }
+        int whole = carried ? line : f->line;
+        carried = false;
+        int file = whole / ZYN_FILE_LINES;
+        /* (Line 0: not shown, like the top level while it calls main) */
+        if (whole % ZYN_FILE_LINES > 0) frames[count++] = (TraceLine){f->name, file_name(file), file, whole % ZYN_FILE_LINES};
+    }
+    int at = line;
+    TraceLine* shown = malloc(sizeof(TraceLine) * (size_t)(count + 1));
+    int nshown = 0;
+    for (int i = 0; i < count; i++) {
+        if (zyn_full_trace || !is_std_code(frames[i].file)) shown[nshown++] = frames[i];
+    }
+    int hidden = count - nshown;
+    /* An error in the standard library's code shows where the program called it */
+    TraceLine where = nshown > 0 ? shown[0] : count > 0 ? frames[0] : (TraceLine){"", file_name(at / ZYN_FILE_LINES), at / ZYN_FILE_LINES, at % ZYN_FILE_LINES};
+    Text t = {0};
+    char number[16];
+    snprintf(number, sizeof number, "%d", where.line);
+    char gutter[16];
+    memset(gutter, ' ', strlen(number));
+    gutter[strlen(number)] = '\0';
+    text_printf(&t, "%s: %s\n%s --> %s:%d", kind, message, gutter, where.file, where.line);
+    char* code = code_line(where.file_index, where.line);
+    if (code != NULL) {
+        text_printf(&t, "\n%s |\n%s | %s", gutter, number, code);
+        free(code);
+    }
+    /* The "at" lines: a recursion's same call shows once, and a long trace its start and its end */
+    if (nshown >= 2) {
+        Text lines = {0};
+        int nlines = 0;
+        for (int i = 0; i < nshown;) {
+            int same = 1;
+            while (i + same < nshown && strcmp(shown[i + same].name, shown[i].name) == 0 && shown[i + same].line == shown[i].line &&
+                   strcmp(shown[i + same].file, shown[i].file) == 0) {
+                same++;
+            }
+            text_printf(&lines, "\n  at %s (%s:%d)", shown[i].name, shown[i].file, shown[i].line);
+            nlines++;
+            if (same > 1) {
+                text_printf(&lines, "\n  ... the same call %d more time%s", same - 1, same == 2 ? "" : "s");
+                nlines++;
+            }
+            i += same;
+        }
+        if (nlines > 40) {
+            /* The first 30 lines, then the last 5 */
+            const char* p = lines.data;
+            for (int k = 0; k < 31; k++) p = strchr(p + 1, '\n') != NULL ? strchr(p + 1, '\n') : p + strlen(p);
+            text_add(&t, lines.data, (size_t)(p - lines.data));
+            text_printf(&t, "\n  ... %d more", nlines - 35);
+            const char* q = lines.data + lines.len;
+            for (int k = 0; k < 5; k++) {
+                q--;
+                while (q > lines.data && *q != '\n') q--;
+            }
+            text_put(&t, q);
+        } else if (lines.data != NULL) {
+            text_put(&t, lines.data);
+        }
+        free(lines.data);
+    }
+    if (hidden > 0) {
+        text_printf(&t, "\n  (%d frame%s in the standard library hidden: --full-trace shows %s)", hidden, hidden == 1 ? "" : "s", hidden == 1 ? "it" : "them");
+    }
+    add_hint(&t, message);
+    free(frames);
+    free(shown);
+    return t.data;
+}
+
 _Noreturn void zyn_error(const char* kind, const char* message, int line) {
-    /* Lines of imported files carry the file's number: ZYN_LINE(file, line) */
-    int f = line / ZYN_FILE_LINES;
-    const char* file = f > 0 && f < zyn_nfiles ? zyn_files[f] : zyn_file;
-    line %= ZYN_FILE_LINES;
     Catcher* c = catcher;
     if (skip_run_catching) {
         while (c != NULL && !c->test) c = c->outer;
         skip_run_catching = false;
     }
+    char* whole = describe_error(kind, message, line);
     if (c != NULL) {
         free(caught);
         free(caught_full);
-        int n = snprintf(NULL, 0, "%s: %s\n  --> %s:%d", kind, message, file, line);
-        caught_full = malloc((size_t)n + 1);
-        snprintf(caught_full, (size_t)n + 1, "%s: %s\n  --> %s:%d", kind, message, file, line);
+        caught_full = whole;
         if (c->test) {
-            caught = malloc((size_t)n + 1);
-            strcpy(caught, caught_full);
+            caught = strdup(whole);
         } else {
-            caught = malloc(strlen(message) + 1);
-            strcpy(caught, message);
+            caught = strdup(message);
         }
         catcher = c;
         longjmp(c->jump, 1);
     }
     fflush(stdout);
-    fprintf(stderr, "%s: %s\n  --> %s:%d\n", kind, message, file, line);
+    fprintf(stderr, "%s\n", whole);
     fflush(stderr);
     exit(70);
 }
@@ -317,6 +503,10 @@ static void (*program_run)(void);
 
 /* The program, then waiting for the tasks it started */
 static void run_program(void) {
+    ZynFrame root = {"top level", 0, NULL};
+    zyn_top = &root;
+    const char* full = getenv("ZYN_FULL_TRACE");
+    if (full != NULL && strcmp(full, "1") == 0) zyn_full_trace = true;
     program_run();
     zyn_tasks_wait_all();
 }
@@ -386,6 +576,7 @@ ZynVal zs_fn___catch__v(ZynVal action, int line) {
     frame.outer = catcher;
     frame.test = false;
     int64_t depth = zyn_depth;
+    ZynFrame* top = zyn_top;
     if (setjmp(frame.jump) == 0) {
         catcher = &frame;
         zyn_call(action, NULL, line);
@@ -394,6 +585,7 @@ ZynVal zs_fn___catch__v(ZynVal action, int line) {
     }
     catcher = frame.outer;
     zyn_depth = depth;
+    zyn_top = top;
     return zyn_v_str(zyn_string(caught, (int64_t)strlen(caught)));
 }
 
@@ -442,7 +634,15 @@ void zyn_set_test_hooks(void (*before)(void), void (*after)(void)) {
 static void run_tests(void) {
     tests_init();
     char** failures = zyn_alloc(sizeof(char*) * (size_t)(tests_count + 1));
+    ZynFrame* root = zyn_top;
     for (int64_t i = 0; i < tests_count; i++) {
+        /* The test's own frame, at the bottom of its errors' traces */
+        char* name = malloc(strlen(tests_names[i]) + 8);
+        sprintf(name, "test \"%s\"", tests_names[i]);
+        ZynFrame frame = {name, 0, root};
+        zyn_top = &frame;
+        /* (The top level's own calls, before the tests, aren't part of their traces) */
+        if (root != NULL) root->line = 0;
         Catcher test;
         test.outer = NULL;
         test.test = true;
@@ -463,6 +663,8 @@ static void run_tests(void) {
             cleanup.outer = NULL;
             cleanup.test = true;
             zyn_depth = 0;
+            frame.line = 0;
+            zyn_top = &frame;
             if (setjmp(cleanup.jump) == 0) {
                 catcher = &cleanup;
                 testing = true;
@@ -474,6 +676,8 @@ static void run_tests(void) {
         }
         catcher = NULL;
         testing = false;
+        zyn_top = root;
+        free(name);
     }
     ZynBuilder sb;
     zyn_sb_init(&sb);

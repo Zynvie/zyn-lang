@@ -18,7 +18,7 @@ import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.cheaders.{CFunction, CConstant, CKind}
 import gen.freevars.{usedNames, usedNamesIn, capturedInside}
-import report.{formatError}
+import report.{formatError, fullTrace, traceTypeName}
 import paths.{absolutePath}
 import std.fs.{fileExists}
 import gen.zig.{nativeDebug}
@@ -444,6 +444,9 @@ fn indexOfName(names: List<String>, name: String): Int = names.indexOf(name)
 // ---- The compiler ----
 
 class NativeCompiler(let checker: Checker, let file: String) {
+    // Where each file is (by its name), for zyn run: errors then show their line of code
+    var pathOf: (String) -> String? = { f -> null }
+    var withPaths = false
     let out = StringBuilder()
     // C names of cached string literals
     let literals = mutableListOf<String>()
@@ -642,6 +645,14 @@ class NativeCompiler(let checker: Checker, let file: String) {
         out.appendLine("    zyn_file = {cString(file)};")
         out.appendLine("    zyn_files = zyn_file_names;")
         out.appendLine("    zyn_nfiles = {fileNames.size};")
+        if withPaths {
+            let known = fileNames.map({ n -> pathOf(n) })
+            out.appendLine("    static const char* const paths[] = \{{known.joinToString(", ", { p -> if p == null { "NULL" } else { cString(p) } })}\};")
+            out.appendLine("    zyn_file_paths = paths;")
+        }
+        if fullTrace {
+            out.appendLine("    zyn_full_trace = true;")
+        }
         // Globals that may point into the heap, for the garbage collector
         for lit in literals {
             out.appendLine("    zyn_gc_root(&{lit}, sizeof {lit});")
@@ -849,13 +860,16 @@ class NativeCompiler(let checker: Checker, let file: String) {
         }
         let args = argList.joinToString(", ")
         sb.appendLine(prototype(f, "") + " \{")
+        sb.appendLine("    ZYN_PUSH(frame, {cString(f.name)});")
         sb.appendLine("    zyn_enter({ln(f.pos)});")
         if ret == "void" {
             sb.appendLine("    {cName(f)}_body({args});")
             sb.appendLine("    zyn_depth--;")
+            sb.appendLine("    ZYN_POP(frame);")
         } else {
             sb.appendLine("    {ret} result = {cName(f)}_body({args});")
             sb.appendLine("    zyn_depth--;")
+            sb.appendLine("    ZYN_POP(frame);")
             sb.appendLine("    return result;")
         }
         sb.appendLine("\}")
@@ -907,6 +921,8 @@ class NativeCompiler(let checker: Checker, let file: String) {
             let main = functions["main"]
             if main != null {
                 // fn main() or fn main(args: List<String>)
+                // (Line 0: traces don't show the top level calling main)
+                sb.appendLine("    zyn_at(0);")
                 sb.appendLine(if main.params.size == 1 { "    (void)zf_main(zs_fn_args__(0));" } else { "    (void)zf_main();" })
             }
         }
@@ -1079,7 +1095,15 @@ class NativeCompiler(let checker: Checker, let file: String) {
         let gen = newGen(decl.name, returnCType = "ZynVal", cellNames = capturedInside(decl.body.statements), boxedReturn = true, unitReturn = unit)
         gen.thisVar = NVar("self", info.type(), "ZynVal")
         let sb = classBodies
+        // The method's frame for traces: the wrapper keeps it while the body runs
+        sb.appendLine("static ZynVal {methodFn(m)}_body(ZynVal self, ZynVal* args);")
         sb.appendLine("static ZynVal {methodFn(m)}(ZynVal self, ZynVal* args) \{")
+        sb.appendLine("    ZYN_PUSH(frame, {cString(traceTypeName(info.decl.name) + "." + decl.name)});")
+        sb.appendLine("    ZynVal result = {methodFn(m)}_body(self, args);")
+        sb.appendLine("    ZYN_POP(frame);")
+        sb.appendLine("    return result;")
+        sb.appendLine("\}")
+        sb.appendLine("static ZynVal {methodFn(m)}_body(ZynVal self, ZynVal* args) \{")
         sb.appendLine("    (void)self; (void)args;")
         for i in 0..<decl.params.size {
             let p = decl.params[i]
@@ -1123,7 +1147,14 @@ class NativeCompiler(let checker: Checker, let file: String) {
         let gen = newGen(n, cellNames = capturedInside(code))
         gen.thisVar = NVar("self", info.type(), "ZynVal")
         let sb = classBodies
+        // The constructor's frame for traces, named after the class
+        sb.appendLine("static void zi_{n}_body(ZynVal self, ZynVal* args);")
         sb.appendLine("static void zi_{n}(ZynVal self, ZynVal* args) \{")
+        sb.appendLine("    ZYN_PUSH(frame, {cString(traceTypeName(decl.name))});")
+        sb.appendLine("    zi_{n}_body(self, args);")
+        sb.appendLine("    ZYN_POP(frame);")
+        sb.appendLine("\}")
+        sb.appendLine("static void zi_{n}_body(ZynVal self, ZynVal* args) \{")
         sb.appendLine("    (void)args;")
         for i in 0..<decl.params.size {
             let name = decl.params[i].param.name
@@ -1142,7 +1173,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         if ref != null && sup != null {
             let supSig = sup.ctorSig ?? compileError("This class was never type-checked", sup.decl.pos)
             let superArgs = gen.orderedArgs(supSig.params.map({ p -> p.name }), ref.args ?? [], ref.named, sup.decl.params.map({ cp -> cp.param.default }), ref.pos)
-            sb.appendLine("    {superArgs.text}zi_{cls(sup)}(self, {superArgs.ctype});")
+            sb.appendLine("    {superArgs.text}zyn_at({ln(ref.pos)}); zi_{cls(sup)}(self, {superArgs.ctype});")
         }
         for i in 0..<decl.params.size {
             let cp = decl.params[i]
@@ -2197,7 +2228,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 ClassTarget(info) -> {
                     let ctor = info.ctorSig ?? compileError("This class was never type-checked", c.pos)
                     let args = orderedArgs(ctor.params.map({ p -> p.name }), c.args, c.named, info.decl.params.map({ cp -> cp.param.default }), c.pos)
-                    return Code("(\{ {args.text}zc_{nc.cls(info)}({args.ctype}); \})", "ZynVal")
+                    return Code("(\{ {args.text}zyn_at({ln(c.pos)}); zc_{nc.cls(info)}({args.ctype}); \})", "ZynVal")
                 }
                 _ -> return Code(constructorCall(c, targetKey(target)), "ZynVal")
             }
@@ -2347,11 +2378,11 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         if !safe {
             let callText = "{f}({([r] + values).joinToString(", ")})"
-            return Code("(\{ {recvC} {r} = {receiver}; {setup.toString()}{callText}; \})", ret)
+            return Code("(\{ {recvC} {r} = {receiver}; {setup.toString()}zyn_at({ln(c.pos)}); {callText}; \})", ret)
         }
         let callText = "{f}({([adapt(r, "ZynVal", recvC)] + values).joinToString(", ")})"
         let result = if ret == "void" { "(\{ {callText}; ZYN_NULLV; \})" } else { adapt(callText, ret, "ZynVal") }
-        return Code("(\{ ZynVal {r} = {receiver}; zyn_is_null({r}) ? ZYN_NULLV : (\{ {setup.toString()}{result}; \}); \})", "ZynVal")
+        return Code("(\{ ZynVal {r} = {receiver}; zyn_is_null({r}) ? ZYN_NULLV : (\{ {setup.toString()}zyn_at({ln(c.pos)}); {result}; \}); \})", "ZynVal")
     }
 
     // An argument for parameter [i] of a fn with C-typed parameters, into a temporary
@@ -2475,7 +2506,15 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             }
         }
         let sb = StringBuilder()
+        // The lambda's frame for traces (a nested fn's has its name)
+        sb.appendLine("static ZynVal {cName}_body(ZynFn* self, ZynVal* args);")
         sb.appendLine("static ZynVal {cName}(ZynFn* self, ZynVal* args) \{")
+        sb.appendLine("    ZYN_PUSH(frame, {cString(if decl != null { decl.name } else { "lambda" })});")
+        sb.appendLine("    ZynVal result = {cName}_body(self, args);")
+        sb.appendLine("    ZYN_POP(frame);")
+        sb.appendLine("    return result;")
+        sb.appendLine("\}")
+        sb.appendLine("static ZynVal {cName}_body(ZynFn* self, ZynVal* args) \{")
         sb.appendLine("    (void)self; (void)args;")
         for i in 0..<paramNames.size {
             let p = paramNames[i]
@@ -2985,7 +3024,8 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         let callText = "{nc.cName(f)}({argList.joinToString(", ")})"
         let ret = nc.cReturn(sig.ret, c.pos)
-        return Code(if setup.isEmpty() { callText } else { "(\{ {setup.toString()}{callText}; \})" }, ret)
+        // (zyn_at: the line of the call, for traces)
+        return Code("(\{ {setup.toString()}zyn_at({ln(c.pos)}); {callText}; \})", ret)
     }
 }
 

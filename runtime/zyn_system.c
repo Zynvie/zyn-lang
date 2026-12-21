@@ -1503,6 +1503,9 @@ static void run_task(TaskStart* start) {
     free(start);
     zyn_gc_thread_begin(thread, __builtin_frame_address(0));
     zyn_depth = depth;
+    /* The task's trace starts at the function it runs */
+    ZynFrame root = {"task", 0, NULL};
+    zyn_top = &root;
     char* full = NULL;
     char* error = zyn_run_task(t->action, &full);
     ZynString* message = error != NULL ? str(error) : NULL;

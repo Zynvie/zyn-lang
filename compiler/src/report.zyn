@@ -30,8 +30,15 @@ fn formatError(kind: String, message: String, pos: Pos): String {
 }
 
 // An error that stops the work: a syntax error (the lexer and the parser stop at the first one), or a
-// mistake in build.zyn
-data StopError(kind: String, message: String, pos: Pos)
+// mistake in build.zyn. A runtime error has its [trace]: the functions that were running, innermost first
+data StopError(kind: String, message: String, pos: Pos, trace: List<TraceFrame> = [])
+
+// A function that was running when a runtime error happened: its name, and where it was (the innermost one at
+// the error, the others at the call they were in). Line 0: a frame that isn't shown (the top level calling main)
+data TraceFrame(name: String, pos: Pos)
+
+// zyn run --full-trace (or ZYN_FULL_TRACE=1): traces show the frames in the standard library too
+var fullTrace = false
 
 // The error being reported, while stop's panic goes up to catchingErrors
 var lastStopError: StopError? = null
@@ -63,5 +70,72 @@ fn catchingErrors<T>(work: () -> T): Result<T, StopError> {
     }
 }
 
-// The error as it's shown
-fn StopError.formatted(): String = formatError(kind, message, pos)
+// The error as it's shown, with its stack trace
+fn StopError.formatted(): String {
+    if trace.isEmpty() {
+        return formatError(kind, message, pos)
+    }
+    let frames = trace.filter({ f -> f.pos.line > 0 })
+    let shown = if fullTrace { frames } else { frames.filter({ f -> !isStdCode(f.pos.file) }) }
+    // An error in the standard library's code shows where the program called it
+    let at = if shown.isEmpty() { pos } else { shown[0].pos }
+    return formatError(kind, message, at) + traceLines(shown.map({ f -> f.name }), shown.map({ f -> "{f.pos.file}:{f.pos.line}" }), frames.size - shown.size) + hintLine(message)
+}
+
+// A type's name as traces show it: an object's class is __Object_Name, and a companion object's
+// __Object___companion_Class (its methods are called as Class.method)
+fn traceTypeName(name: String): String = match name {
+    "__Object___companion_" + rest -> rest
+    "__Object_" + rest -> rest
+    _ -> name
+}
+
+// Code from the standard library or the prelude, which traces hide unless --full-trace asks for it
+fn isStdCode(file: String): Bool = file.startsWith("std/") || file == "<prelude>"
+
+// The "at" lines of a stack trace (only when there are two frames or more: one is where the error is), then how
+// many frames were hidden. The C and Java runtimes write traces the same way (zyn_trace in zyn.c, Zyn.trace)
+fn traceLines(names: List<String>, places: List<String>, hidden: Int): String {
+    let lines = mutableListOf<String>()
+    if names.size >= 2 {
+        var i = 0
+        while i < names.size {
+            // The same call again and again (a recursion) shows once
+            var same = 1
+            while i + same < names.size && names[i + same] == names[i] && places[i + same] == places[i] {
+                same += 1
+            }
+            lines.add("  at {names[i]} ({places[i]})")
+            if same > 1 {
+                lines.add("  ... the same call {same - 1} more time{if same == 2 { "" } else { "s" }}")
+            }
+            i += same
+        }
+    }
+    // A long trace shows its start and its end
+    let cut = if lines.size > 40 { lines.take(30) + ["  ... {lines.size - 35} more"] + lines.drop(lines.size - 5) } else { lines }
+    let text = StringBuilder()
+    for line in cut {
+        text.append("\n" + line)
+    }
+    if hidden > 0 {
+        text.append("\n  ({hidden} frame{if hidden == 1 { "" } else { "s" }} in the standard library hidden: --full-trace shows {if hidden == 1 { "it" } else { "them" }})")
+    }
+    return text.toString()
+}
+
+// What to try, for a few common runtime errors
+fn hintLine(message: String): String {
+    let hint = match message {
+        "Index " + rest -> {
+            let words = rest.split(" ")
+            if rest.contains(" is out of bounds for a List of size ") { "getOrNull({words[0]}) gives null instead, for an index that might not be there" } else { "" }
+        }
+        "Division by zero" -> "check that the number you divide by isn't 0 first"
+        "Int overflow" + _ -> "BigInt in std.bignum has no size limit"
+        "unwrap() was called on Err(" + _ -> "'try' passes the error on to the caller instead, or match on Ok and Err to handle it"
+        "Key " + rest -> if rest.endsWith(" is not in the map") { "set the key first, or use getOrDefault(key, default)" } else { "" }
+        _ -> ""
+    }
+    return if hint == "" { "" } else { "\n  hint: {hint}" }
+}

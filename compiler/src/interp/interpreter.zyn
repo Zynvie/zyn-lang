@@ -5,7 +5,7 @@
 
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{labels, isRecordName, Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, functionTypeText}
-import report.{stop, catchingErrors, StopError}
+import report.{stop, catchingErrors, StopError, TraceFrame, traceTypeName, isStdCode}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
 import std.io.{inputReady, readInput, readLine}
@@ -86,6 +86,13 @@ class Frame(let name: String, var scope: Env, var pos: Pos) {
     var file = ""
     // Set once its first statement runs (for breakpoints on a function)
     var entered = false
+}
+
+// A function running, for a runtime error's stack trace: its name, and where it is (the call it's in, once it
+// makes one)
+class Running(let name: String, var pos: Pos) {
+    // Left out of traces: the top level calling main, or a task starting
+    var quiet = false
 }
 
 // The result of one test block. [error] is the failure, or null if it passed
@@ -169,8 +176,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     let frames = mutableListOf<Frame>()
     // How many runCatching calls the code running is in
     var catching = 0
+    // The functions running, outermost first, for a runtime error's stack trace. The first is the top level
+    let trace = mutableListOf<Running>()
 
     init {
+        trace.add(Running("top level", Pos(0, 0, "")))
         if parent == null {
             installBuiltins()
         }
@@ -192,13 +202,15 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // On a task's thread: runs [action] in its turns. The error that stopped it, if any
     fn runTask(action: Any?, pos: Pos): StopError? {
         turns.take()
+        // (The task's trace starts at the function it runs)
+        trace[0].quiet = true
         let ran = runCatching({ catchingErrors({ callValue(action, [], pos, []) }) })
         debugger?.taskEnded(this)
         turns.give()
         return match ran {
             Ok(result) -> match result {
                 Ok(_) -> null
-                Err(e) -> e
+                Err(e) -> withTrace(e)
             }
             Err(message) -> panic(message)
         }
@@ -336,7 +348,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             let args: List<Any?> = if mainFn.params.size == 1 { [anyList(programArgs)] } else { [] }
             let binding = globals.values["main"]
             if binding != null {
+                // (The trace doesn't show the top level calling main)
+                trace[0].quiet = true
                 callValue(binding.value, args, mainFn.pos, [])
+                trace[0].quiet = false
             }
         }
     }
@@ -359,6 +374,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     if debugger != null {
                         frames.add(Frame("test \"{name}\"", scope, at))
                     }
+                    // (The top level's own calls, before the tests, aren't part of their traces)
+                    trace[0].pos = Pos(0, 0, "")
+                    trace.add(Running("test \"{name}\"", at))
                     // beforeEach runs first, as part of the test; afterEach runs after it whatever happened
                     let before = globals.values["__beforeEach"]
                     let after = globals.values["__afterEach"]
@@ -368,13 +386,23 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                         }
                         executeBlock(body, scope)
                     })
+                    ran = match ran {
+                        Err(e) -> Err(withTrace(e))
+                        _ -> ran
+                    }
                     dropFrames(depth)
+                    dropTrace(1)
                     if ran is Err {
                         recover()
                     }
                     if after != null {
                         here = globals
-                        let cleanup = catchingErrors({ callValue(after.value, [], at, []) })
+                        trace.add(Running("test \"{name}\"", at))
+                        let cleanup = match catchingErrors({ callValue(after.value, [], at, []) }) {
+                            Err(e) -> Err(withTrace(e))
+                            Ok(v) -> Ok(v)
+                        }
+                        dropTrace(1)
                         if cleanup is Err {
                             recover()
                             if ran is Ok {
@@ -399,6 +427,41 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         callDepth = 0
         flow = 0
         dropFrames(minOf(frames.size, 1))
+        dropTrace(1)
+    }
+
+    // Back to [depth] functions running, for the trace (after an error, or a call that ended)
+    fn dropTrace(depth: Int) {
+        while trace.size > depth {
+            trace.removeAt(trace.size - 1)
+        }
+    }
+
+    // [e] with the stack trace of where it happened: right after the error, the trace still has the functions that
+    // were running
+    fn withTrace(e: StopError): StopError {
+        if e.trace.isNotEmpty() {
+            return e
+        }
+        let frames = mutableListOf<TraceFrame>()
+        // The error's place goes with the innermost frame shown. A hidden function (a where condition's check, a
+        // test's cases) isn't: the error is in the one that called it, at the hidden function's place in the
+        // program's code, or at its call when it's the standard library's
+        var carried: Pos? = e.pos
+        for i in (0..<trace.size).reversed() {
+            if trace[i].quiet {
+                continue
+            }
+            if trace[i].name.startsWith("__") {
+                if isStdCode(carried?.file ?? "") {
+                    carried = null
+                }
+                continue
+            }
+            frames.add(TraceFrame(trace[i].name, carried ?? trace[i].pos))
+            carried = null
+        }
+        return StopError(e.kind, e.message, e.pos, frames)
     }
 
     // Runs [statements] in a new scope inside [scope], for a debugger (to evaluate an expression while the program
@@ -409,6 +472,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         let savedReturn = returnValue
         let savedDepth = callDepth
         let savedFrames = frames.size
+        let savedTrace = trace.size
         here = newEnv(scope)
         flow = 0
         let result = catchingErrors({ executeStatements(statements) })
@@ -417,6 +481,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         returnValue = savedReturn
         callDepth = savedDepth
         dropFrames(savedFrames)
+        dropTrace(savedTrace)
         return result
     }
 
@@ -439,10 +504,13 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 here = entry
                 flow = 0
             }
-            Err(_) -> {
+            Err(e) -> {
+                let traced = withTrace(e)
                 here = previous
                 callDepth = 0
                 flow = 0
+                dropTrace(1)
+                return Err(traced)
             }
         }
         return result
@@ -1059,6 +1127,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // Runs a class's constructor on [obj]: the superclass's first, then properties and init blocks in order
     fn initialize(klass: ZClass, obj: ZObject, args: List<Any?>, pos: Pos) {
+        trace[trace.size - 1].pos = pos
+        trace.add(Running(traceTypeName(klass.name), pos))
         let ctorScope = thisScope(obj, klass.env, klass)
         let params = klass.decl.params
         for i in 0..<minOf(params.size, args.size) {
@@ -1096,6 +1166,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 _ -> {}
             }
         }
+        trace.removeAt(trace.size - 1)
     }
 
     // How objects print: their toString() method if they have one, otherwise `Dog(name=Rex, energy=10)`
@@ -1431,6 +1502,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         callDepth += 1
         tick()
+        let owner = closure.ownerClass
+        trace[trace.size - 1].pos = pos
+        trace.add(Running(if name == "<lambda>" || name == RECEIVER_LAMBDA { "lambda" } else if owner != null { "{traceTypeName(owner.name)}.{name}" } else { name }, pos))
         let depth = frames.size
         if debugger != null {
             // (The program's own frame doesn't move to the prelude's code, which sets up objects as it starts)
@@ -1458,6 +1532,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         fnDefers = outerDefers
         dropFrames(depth)
+        trace.removeAt(trace.size - 1)
         var result: Any? = value
         if flow == FLOW_RETURN {
             result = returnValue
@@ -4187,6 +4262,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let savedEnv = here
                 let savedDepth = callDepth
                 let savedFrames = frames.size
+                let savedTrace = trace.size
                 catching += 1
                 let caught = catchingErrors({ callValue(action, [], p, []) })
                 catching -= 1
@@ -4199,6 +4275,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                         here = savedEnv
                         callDepth = savedDepth
                         dropFrames(savedFrames)
+                        dropTrace(savedTrace)
                         flow = 0
                         return e.message
                     }

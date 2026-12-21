@@ -30,6 +30,14 @@ let letters = ["a", "b"]
 println(letters[2])
 ```
 
+`getOrNull(index)` gives `null` instead, for an index that might not be there:
+
+```zyn
+let letters = ["a", "b"]
+println(letters.getOrNull(1))
+println(letters.getOrNull(2) ?? "none")
+```
+
 ### Lists that change
 
 `mutableListOf()` makes a list you can add to, remove from and change. When it starts empty, say what it will hold:

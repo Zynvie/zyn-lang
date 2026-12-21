@@ -174,6 +174,41 @@ println(percent(1, 0))
 
 Errors while running show the line they happened on, in every way of running a program: interpreted, as a jar and native. Other runtime errors work the same way: an index out of bounds, dividing an `Int` by zero, a too-big `Int`, a failed `assert`, endless recursion.
 
+## Stack traces
+
+When the error happened inside a function, the message also shows how the program got there, innermost call first, with the file and line of each call:
+
+```zyn error
+fn average(numbers: List<Int>): Int = numbers.sum() / numbers.size
+
+fn report(scores: List<Int>) {
+    println("average: {average(scores)}")
+}
+
+fn main() {
+    report([])
+}
+```
+
+```
+Runtime error: Division by zero
+  --> average.zyn:1:53
+  |
+1 | fn average(numbers: List<Int>): Int = numbers.sum() / numbers.size
+  |                                                     ^
+  at average (average.zyn:1)
+  at report (average.zyn:4)
+  at main (average.zyn:8)
+  hint: check that the number you divide by isn't 0 first
+```
+
+The trace looks the same interpreted, as a jar and native; the jar and the native binary leave out the column.
+
+- A method shows as `Type.method`, a constructor as the type's name, a lambda as `lambda` and a test as `test "its name"`. Code at the top of a script shows as `top level`.
+- A function that calls itself over and over shows once, then `... the same call N more times`. A very long trace shows its first 30 and last 5 lines.
+- Calls inside the standard library are left out, so the trace starts in your own code. A line at the end says how many were hidden. `--full-trace` shows them (`zyn run --full-trace app.zyn`, `zyn test --full-trace`, or `ZYN_FULL_TRACE=1` for a built program).
+- For common errors a `hint:` line says what usually fixes it. An index out of bounds suggests `getOrNull(index)`, which gives `null` for an index that isn't in the list. A missing map key suggests `getOrDefault`, an `Int` overflow suggests `BigInt`, and `unwrap()` on an `Err` suggests `try`.
+
 ## Catching runtime errors
 
 A bug stops the program, but sometimes one piece of work shouldn't take everything down with it: one bad request to a server, one plugin, one file of many. `runCatching { }` runs its block and gives `Ok` with its value, or `Err` with the message of the runtime error that stopped it: a `panic`, a failed `assert`, an index out of bounds, dividing by zero:

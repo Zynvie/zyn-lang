@@ -259,6 +259,7 @@ ZynVal zyn_object(const ZynClass* klass) {
 
 ZynVal zyn_method(ZynVal self, int64_t slot, ZynVal* args, int line) {
     ZynMethod m = ((ZynObject*)self.p)->klass->vtable[slot];
+    if (line != 0 && zyn_top != NULL) zyn_top->line = line;
     zyn_enter(line);
     ZynVal result = m(self, args);
     zyn_depth--;
@@ -266,6 +267,7 @@ ZynVal zyn_method(ZynVal self, int64_t slot, ZynVal* args, int line) {
 }
 
 ZynVal zyn_invoke(ZynMethod m, ZynVal self, ZynVal* args, int line) {
+    if (line != 0 && zyn_top != NULL) zyn_top->line = line;
     zyn_enter(line);
     ZynVal result = m(self, args);
     zyn_depth--;
@@ -312,6 +314,7 @@ bool zyn_in_range(ZynVal v, ZynVal start, ZynVal end, bool inclusive, int line) 
 }
 
 ZynVal zyn_call(ZynVal f, ZynVal* args, int line) {
+    if (line != 0 && zyn_top != NULL) zyn_top->line = line;
     zyn_enter(line);
     ZynFn* fn = f.p;
     ZynVal result = fn->call(fn, args);

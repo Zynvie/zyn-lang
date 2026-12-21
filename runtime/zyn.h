@@ -34,6 +34,25 @@ extern _Thread_local int64_t zyn_depth;
 /** Line numbers of imported files are file * ZYN_FILE_LINES + line, so errors can name the file. */
 #define ZYN_FILE_LINES 1000000
 
+/**
+ * A function running, for a runtime error's stack trace: its name, and the line it's at (of the call it's in, set
+ * just before the call). Each thread has a chain of them, innermost first; the first is the top level.
+ */
+typedef struct ZynFrame {
+    const char* name;
+    int line;
+    struct ZynFrame* prev;
+} ZynFrame;
+extern _Thread_local ZynFrame* zyn_top;
+/** Where each file is, to show an error's line of code (NULL: the names in zyn_files, from where it runs) */
+extern const char* const* zyn_file_paths;
+/** Traces show the standard library's frames too (zyn build --full-trace, or ZYN_FULL_TRACE=1) */
+extern bool zyn_full_trace;
+/** The running function is at [line]: about to make a call */
+static inline void zyn_at(int line) { zyn_top->line = line; }
+#define ZYN_PUSH(frame, name) ZynFrame frame = {name, 0, zyn_top}; zyn_top = &frame
+#define ZYN_POP(frame) zyn_top = frame.prev
+
 #define ZYN_MAX_DEPTH 200000
 
 _Noreturn void zyn_error(const char* kind, const char* message, int line);

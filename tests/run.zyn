@@ -39,6 +39,7 @@
 //
 // Native executables (and JVM programs) must end with the same exit code and print the same output, but their errors
 // aren't compared: they only know an error's line, not its column. They collect garbage very often, to test the collector too.
+// A case with a <name>.trace file compares their errors too (its stack trace), without the columns.
 //
 // It runs programs with `sh`, so it needs a Unix-like system.
 
@@ -150,17 +151,20 @@ fn runCases(cases: List<Case>, mine: (Int) -> Bool, native: Bool, jvm: Bool, upd
                 continue
             }
             var problem = compare("{c.path} ({mode})", expected, actual, true)
+            // A .trace case: native programs and the JVM show the same error and trace, without its column
+            let traced = fileExists("tests/{c.path}.trace")
+            let expectedErrors = if traced { withoutColumns(expected.errorOutput) } else { "" }
             // Programs that use Java can't be native
             if problem == null && native && expected.exitCode != 65 && c.kind != COMMAND && c.kind != SCRIPT && !usesJava(c) {
                 let built = runCase(c, prepare(c), compiler, [mode, "--native"])
-                problem = compare("{c.path} ({mode} --native)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
-                    Ran(built.exitCode, withoutCode(built.output, mode), ""), false)
+                problem = compare("{c.path} ({mode} --native)", Ran(expected.exitCode, withoutCode(expected.output, mode), expectedErrors),
+                    Ran(built.exitCode, withoutCode(built.output, mode), if traced { built.errorOutput } else { "" }), false)
             }
             // Programs that use C headers can only be native
             if problem == null && jvm && expected.exitCode != 65 && c.kind != COMMAND && c.kind != SCRIPT && !usesC(c) {
                 let ran = runCase(c, prepare(c), jvmCompiler, [mode, "--jvm"])
-                problem = compare("{c.path} ({mode} --jvm)", Ran(expected.exitCode, withoutCode(expected.output, mode), ""),
-                    Ran(ran.exitCode, withoutCode(ran.output, mode), ""), false)
+                problem = compare("{c.path} ({mode} --jvm)", Ran(expected.exitCode, withoutCode(expected.output, mode), expectedErrors),
+                    Ran(ran.exitCode, withoutCode(ran.output, mode), if traced { ran.errorOutput } else { "" }), false)
             }
             let found = problem
             if found != null {
@@ -420,6 +424,18 @@ fn difference(expected: String, actual: String): String {
 }
 
 fn indent(text: String): String = text.lines().map({ line -> "    " + line }).joinToString("\n")
+
+// An error as native programs and the JVM show it: "--> file:line" without ":column", and no line with a ^ under
+// the code
+fn withoutColumns(errors: String): String = errors.split("\n").filter({ line -> !(line.trim().startsWith("|") && line.trim().endsWith("^")) }).map({ line ->
+    match line.trim() {
+        "--> " + place -> {
+            let parts = place.split(":")
+            if parts.size >= 3 { line.substring(0, line.indexOf("-->")) + "--> " + parts.take(parts.size - 1).joinToString(":") } else { line }
+        }
+        _ -> line
+    }
+}).joinToString("\n")
 
 // Test results show failures with the code where they happened, which native programs don't know
 fn withoutCode(output: String, mode: String): String =

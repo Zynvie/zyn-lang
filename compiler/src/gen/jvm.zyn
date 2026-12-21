@@ -2508,7 +2508,14 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let arity = paramNames.size
         let prefix = fresh("a") + "x"
         let f = fresh("fn")
-        emit("zyn.runtime.Fn {f} = new zyn.runtime.Fn({javaString(if decl != null { name } else { "<lambda>" })}) \{")
+        // A nested fn is a local class named after it, so stack traces can name it (zyn.runtime.Zyn.frameName)
+        let localClass = "fn${name}${f}"
+        if decl != null {
+            emit("final class {localClass} extends zyn.runtime.Fn \{")
+            emit("    {localClass}() \{ super({javaString(name)}); \}")
+        } else {
+            emit("zyn.runtime.Fn {f} = new zyn.runtime.Fn({javaString("<lambda>")}) \{")
+        }
         emit("    public java.lang.Object {callMethod(arity)}({callParams(arity, prefix)}) \{")
         for i in 0..<arity {
             let t = valueJT(paramTypes[i], body.pos)
@@ -2543,7 +2550,12 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         }
         out.addAll(g.out)
         emit("    \}")
-        emit("\};")
+        if decl != null {
+            emit("\}")
+            emit("zyn.runtime.Fn {f} = new {localClass}();")
+        } else {
+            emit("\};")
+        }
         return simpleCode(f, TObj)
     }
 
