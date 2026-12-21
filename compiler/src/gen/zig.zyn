@@ -196,14 +196,8 @@ fn installZig(dir: String): Result<String, String> {
     if ready != null {
         return Ok(ready)
     }
-    let platform = zigPlatform()
-    if platform == null {
-        return Err("Zyn can't download Zig for this system")
-    }
-    let wheel = ZIG_WHEELS[platform]
-    if wheel == null {
-        return Err("Zyn can't download Zig for this system")
-    }
+    let platform = zigPlatform() ?? return Err("Zyn can't download Zig for this system")
+    let wheel = ZIG_WHEELS[platform] ?? return Err("Zyn can't download Zig for this system")
     eprintln("Native builds need Zig, which isn't installed. Downloading Zig {ZIG_VERSION} for {platform} ({wheel.size / 1000000} MB), once, to {dir} ...")
     let partial = "{dir}.download"
     let zip = "{dir}.zip"
@@ -227,10 +221,7 @@ fn unpackZig(wheel: ZigWheel, zip: String, partial: String, dir: String): Result
     if !downloaded {
         return Err("The download failed (with curl and wget) from files.pythonhosted.org")
     }
-    let sum = sha256Of(zip)
-    if sum == null {
-        return Err("Couldn't check the download: there's no sha256sum, shasum or certutil")
-    }
+    let sum = sha256Of(zip) ?? return Err("Couldn't check the download: there's no sha256sum, shasum or certutil")
     if sum != wheel.sha256 {
         return Err("The downloaded file isn't the expected one (its SHA-256 is {sum})")
     }

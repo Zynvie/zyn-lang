@@ -195,10 +195,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
         if others.isNotEmpty() {
             let all = (others + [e]).sortedBy({ x -> startOf(x).col }).sortedBy({ x -> startOf(x).line })
             // The constant goes above the first place
-            let first = topStatementOf(startOf(all[0]))
-            if first == null {
-                return
-            }
+            let first = topStatementOf(startOf(all[0])) ?? return
             let firstAt = lineAbove(first)
             let edits = mutableListOf<TextChange>(change(firstAt, firstAt, "let {name} = {text}\n\n"))
             for x in all {
@@ -230,10 +227,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
         if !usesOnly(e, { d -> isTopLevel(d) }, false) {
             return
         }
-        let close = paramsEnd(src.tokens, f.pos)
-        if close == null {
-            return
-        }
+        let close = paramsEnd(src.tokens, f.pos) ?? return
         let names = r.taken()
         var name = lowerFirst(contextName(e) ?? suggestedName(e, type))
         var n = 1
@@ -256,10 +250,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
 
     // True if [name] is written anywhere in [f]
     fn usesName(f: FnNode, name: String): Bool {
-        let end = src.a.ends[f.id]
-        if end == null {
-            return true
-        }
+        let end = src.a.ends[f.id] ?? return true
         return src.tokens.any({ t -> t.type == IDENTIFIER && t.text == name && before(f.pos, t.pos) && before(t.pos, end) })
     }
 
@@ -362,10 +353,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
 
     // The whole lines of a method, comments above included, and where they end (the start of the next line)
     fn methodLines(f: FnNode): MethodText? {
-        let end = src.a.ends[f.id]
-        if end == null {
-            return null
-        }
+        let end = src.a.ends[f.id] ?? return null
         let start = methodStart(f)
         let after = Pos(end.line + 1, 1, src.a.file)
         let text = src.lines.drop(start.line - 1).take(end.line - start.line + 1).joinToString("\n")
@@ -394,10 +382,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
                     for m in methods {
                         match m {
                             FnDecl(f) -> {
-                                let sig = signatureOf(f)
-                                if sig == null {
-                                    return
-                                }
+                                let sig = signatureOf(f) ?? return
                                 lines.add("{indent}    {sig}")
                                 edits.add(change(f.pos, f.pos, "override "))
                             }
@@ -406,10 +391,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
                     }
                     let at = lineAbove(s)
                     edits.add(change(at, at, "{indent}interface {name} \{\n{lines.joinToString("\n")}\n{indent}}\n\n"))
-                    let header = headerEnd(k)
-                    if header == null {
-                        return
-                    }
+                    let header = headerEnd(k) ?? return
                     edits.add(change(header, header, if k.supers.isEmpty() { " : {name}" } else { ", {name}" }))
                     out.add(Intention("Extract interface '{name}'", "refactor.extract", edits.sortedBy({ t -> t.startCol }).sortedBy({ t -> t.startLine })))
                     return
@@ -423,10 +405,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
     fn signatureOf(f: FnNode): String? {
         let params = mutableListOf<String>()
         for p in f.params {
-            let t = p.type
-            if t == null {
-                return null
-            }
+            let t = p.type ?? return null
             params.add("{p.name}: {src.slice(t.pos(), typeEnd(t.pos()) ?? t.pos())}")
         }
         let tps = typeParamsText(f.typeParams)
@@ -633,10 +612,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
 
     // True if [f] uses something private to [k], which a class extending [k] couldn't
     fn usesPrivateOf(f: FnNode, k: ClassNode): Bool {
-        let fEnd = src.a.ends[f.id]
-        if fEnd == null {
-            return true
-        }
+        let fEnd = src.a.ends[f.id] ?? return true
         for at, decl in c.definitions {
             if at.file != src.a.file || decl.file != src.a.file {
                 continue
@@ -664,10 +640,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
     // Where a new member goes at the end of class [k]: the start of the line of its closing `}`, and the indent of
     // its members; null if it has no `{ }`
     fn classEnd(k: ClassNode): Pos? {
-        let end = src.a.ends[k.id]
-        if end == null {
-            return null
-        }
+        let end = src.a.ends[k.id] ?? return null
         let close = src.indexAt(Pos(end.line, end.col - 1, end.file))
         if close < 0 || src.tokens[close].type != RBRACE {
             return null
@@ -694,10 +667,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
                 continue
             }
             let t = target
-            let at = classEnd(t)
-            if at == null {
-                continue
-            }
+            let at = classEnd(t) ?? continue
             let indent = src.indentOf(t.pos.line) + "    "
             if t.isInterface {
                 let sig = signatureOf(f)
@@ -713,10 +683,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
                 if subclassesOf(t).any({ sub -> sub.name != k.name && methodNamed(sub, f.name) != null }) || usesMembersOf(f, k, t) {
                     continue
                 }
-                let moved = methodLines(f)
-                if moved == null {
-                    continue
-                }
+                let moved = methodLines(f) ?? continue
                 let text = moved.text
                 out.add(Intention("Pull '{f.name}' up into '{t.name}'", "refactor.rewrite", [
                     change(at, at, "{reindent(text, src.indentOf(f.pos.line), indent)}\n"), change(moved.start, moved.end, ""),
@@ -742,8 +709,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
             return
         }
         // Uses of it outside the classes it goes to
-        let fEnd = src.a.ends[f.id]
-        if fEnd == null {
+        if src.a.ends[f.id] == null {
             return
         }
         for at, decl in c.definitions {
@@ -754,10 +720,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
                 return
             }
         }
-        let moved = methodLines(f)
-        if moved == null {
-            return
-        }
+        let moved = methodLines(f) ?? return
         let hasBody = !f.isAbstract
         if hasBody && usesPrivateOf(f, k) {
             return
@@ -778,10 +741,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
                     j -= 1
                 }
             } else if hasBody {
-                let at = classEnd(sub)
-                if at == null {
-                    return
-                }
+                let at = classEnd(sub) ?? return
                 edits.add(change(at, at, "{reindent(plain, src.indentOf(f.pos.line), src.indentOf(sub.pos.line) + "    ")}\n"))
             } else {
                 // An interface's method that a class doesn't have would leave it without one
@@ -866,10 +826,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
             if given == null {
                 return
             }
-            let text = src.textOf(given)
-            if text == null {
-                return
-            }
+            let text = src.textOf(given) ?? return
             values.add(if binding(given) < 12 { "({text})" } else { text })
         }
         // The names the body declares mustn't be taken where it goes
@@ -889,10 +846,7 @@ class More(let r: Refactoring, let c: Checker, let program: List<Stmt>) {
         }
         // The body's text, with each use of a parameter replaced
         let first = stmtStart(body[0])
-        let last = src.a.ends[stmtId(body[body.size - 1])]
-        if last == null {
-            return
-        }
+        let last = src.a.ends[stmtId(body[body.size - 1])] ?? return
         let replaced = mutableListOf<Replacement>()
         for at, decl in c.definitions {
             if at.file != src.a.file || decl.file != src.a.file {

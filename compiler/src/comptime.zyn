@@ -63,10 +63,7 @@ fn runComptime(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, base:
         replace(checker, c.id, value, checker.exprTypes[c.id], c.pos, "This call", problems)
     }
     for id in tagged {
-        let parts = checker.partsOf[id]
-        if parts == null {
-            continue
-        }
+        let parts = checker.partsOf[id] ?? continue
         interpreter.here = interpreter.envOf(checker.comptimeFiles[id] ?? "")
         match catchingErrors({ interpreter.evaluate(parts) }) {
             Err(e) -> problems.add(Problem("Error", e.message, errorPos(e.pos, parts.pos())))
@@ -112,10 +109,7 @@ fn literalOf(value: Any?, at: Pos): Expr? {
     if value is MutableList<Any?> {
         let items = mutableListOf<Expr>()
         for v in value {
-            let item = literalOf(v, at)
-            if item == null {
-                return null
-            }
+            let item = literalOf(v, at) ?? return null
             items.add(item)
         }
         return ListLit(items, at, nextId())
@@ -151,10 +145,7 @@ fn literalOf(value: Any?, at: Pos): Expr? {
 fn made(name: String, args: List<Any?>, at: Pos): Expr? {
     let literals = mutableListOf<Expr>()
     for a in args {
-        let literal = literalOf(a, at)
-        if literal == null {
-            return null
-        }
+        let literal = literalOf(a, at) ?? return null
         literals.add(literal)
     }
     return Call(CallNode(Variable(name, at, nextId()), literals, at, [], [], [], nextId()))

@@ -777,10 +777,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             // Importing an enum brings its variants too
             if value is EnumType {
                 for variant in value.variants.keys {
-                    let v = menv.values[variant]
-                    if v == null {
-                        continue
-                    }
+                    let v = menv.values[variant] ?? continue
                     let existing = here.values[variant]
                     if existing == null {
                         define(here, variant, v.value, false, n.pos, null)
@@ -1119,10 +1116,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // A toString() from a data type's or enum's body (or beside it in its file), bound to [value]
     fn recordToString(value: Record): Fn? {
-        let env = value.shape.env
-        if env == null {
-            return null
-        }
+        let env = value.shape.env ?? return null
         let here = env.values["toString"]
         let group = if here != null { groupOf(here.value) } else { null }
         if group == null {
@@ -1236,10 +1230,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 if loopBody(names, row, body, at, label) {
                     return
                 }
-                let next = iterable.after(i)
-                if next == null {
-                    return
-                }
+                let next = iterable.after(i) ?? return
                 i = next
                 index += 1
             }
@@ -1960,6 +1951,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 } else {
                     err("Can't cast {if v == null { "null" } else { typeName(v) }} to {typeRefText(target)}", pos)
                 }
+            }
+            JumpExpr(stmt, _, _) -> {
+                // `?? return x`: sets the flow, which ends the expression around it
+                execute(stmt)
+                null
             }
             TryExpr(valueExpr, pos, _) -> {
                 let result = evaluate(valueExpr)
@@ -2954,14 +2950,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // A built-in method for `obj.name`, already bound to obj
     fn bindBuiltin(obj: Any?, name: String): Fn? {
-        let versions = methods[name]
-        if versions == null {
-            return null
-        }
-        let a = versions[kindOf(obj)]
-        if a == null {
-            return null
-        }
+        let versions = methods[name] ?? return null
+        let a = versions[kindOf(obj)] ?? return null
         return Fn(Method(name, obj, a.min, a.max))
     }
 
@@ -3065,10 +3055,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             var i = v.first
             while true {
                 out.add(i)
-                let next = v.after(i)
-                if next == null {
-                    return out
-                }
+                let next = v.after(i) ?? return out
                 i = next
             }
         }
@@ -3345,10 +3332,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                         _ -> if hit { return i }
                     }
                 }
-                let next = r.after(i)
-                if next == null {
-                    break
-                }
+                let next = r.after(i) ?? break
                 i = next
             }
         }

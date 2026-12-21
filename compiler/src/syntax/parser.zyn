@@ -1946,10 +1946,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         let members = mutableListOf<TypeRef>(first)
         while matches(BAR) {
-            let next = trySingleTypeRef()
-            if next == null {
-                return null
-            }
+            let next = trySingleTypeRef() ?? return null
             members.add(next)
         }
         return NamedType("|", members, false, first.pos())
@@ -1991,10 +1988,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             if !matches(RPAREN) || !matches(ARROW) {
                 return null
             }
-            let returns = tryTypeRef()
-            if returns == null {
-                return null
-            }
+            let returns = tryTypeRef() ?? return null
             return FunctionType(params, returns, openBrace.pos)
         }
         if !check(IDENTIFIER) {
@@ -2034,10 +2028,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             if !matches(RPAREN) || !matches(ARROW) {
                 return null
             }
-            let returns = tryTypeRef()
-            if returns == null {
-                return null
-            }
+            let returns = tryTypeRef() ?? return null
             return FunctionType(params, returns, name.pos)
         }
         return named
@@ -2045,10 +2036,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     // Adds the type that comes next to [types], if there is one
     fn tryTypeInto(types: MutableList<TypeRef>): Bool {
-        let t = tryTypeRef()
-        if t == null {
-            return false
-        }
+        let t = tryTypeRef() ?? return false
         types.add(t)
         return true
     }
@@ -2155,6 +2143,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if check(QUESTION_QUESTION) {
             let op = advance()
             skipNewlines()
+            // `name ?? return Err(...)`, `?? continue`, `?? break`
+            if matches(RETURN) {
+                let keyword = previous()
+                return Binary(left, op, JumpExpr(returnStatement(), keyword.pos, nextId()), op.pos, nextId())
+            }
+            if check(BREAK) || check(CONTINUE) {
+                let keyword = peek()
+                return Binary(left, op, JumpExpr(breakOrContinue(), keyword.pos, nextId()), op.pos, nextId())
+            }
             return Binary(left, op, elvis(), op.pos, nextId())
         }
         return left
@@ -2181,10 +2178,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 left = Call(CallNode(callee, [right], word.pos, [], [], [], nextId(), false, true))
                 continue
             }
-            let type = bitOperator(peek())
-            if type == null {
-                return left
-            }
+            let type = bitOperator(peek()) ?? return left
             let word = advance()
             skipNewlines()
             left = Binary(left, Token(type, word.text, NoValue, word.pos), range(), word.pos, nextId())
@@ -2260,10 +2254,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             if check(LPAREN) {
                 expr = Call(finishCall(expr, listOf()))
             } else if check(LT) && isVariable(expr) {
-                let typeArgs = typeArguments()
-                if typeArgs == null {
-                    return expr
-                }
+                let typeArgs = typeArguments() ?? return expr
                 if check(LBRACE) {
                     // `catching<IOException> \{ ... \}`: type arguments, then only a lambda
                     let pos = peek().pos

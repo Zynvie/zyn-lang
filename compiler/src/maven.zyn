@@ -133,10 +133,7 @@ fn writeSection(place: LockPlace, lines: List<String>?) {
 }
 
 fn readLock(place: LockPlace): Lock? {
-    let lines = lockSections(place.file)[place.section]
-    if lines == null {
-        return null
-    }
+    let lines = lockSections(place.file)[place.section] ?? return null
     var key: String? = null
     let artifacts = mutableListOf<LockedArtifact>()
     let downloads = mutableListOf<LockedDownload>()
@@ -158,10 +155,7 @@ fn readLock(place: LockPlace): Lock? {
         if parts.size != 5 {
             return null
         }
-        let size = parts[2].toIntOrNull()
-        if size == null {
-            return null
-        }
+        let size = parts[2].toIntOrNull() ?? return null
         artifacts.add(LockedArtifact(parts[0], parts[1], size, parts[3], parts[4]))
     }
     let k = key
@@ -685,10 +679,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
 
     // True if a profile's activation (by JDK, OS or property) holds. Profiles activated by files never are
     fn isActive(profile: XmlElement): Bool {
-        let activation = profile.child("activation")
-        if activation == null {
-            return false
-        }
+        let activation = profile.child("activation") ?? return false
         var any = false
         let jdk = activation.childText("jdk")
         if jdk != null {
@@ -782,10 +773,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
         lineage.add(pom)
         var p = pom.parent
         while lineage.size < 30 {
-            let gav = p
-            if gav == null {
-                break
-            }
+            let gav = p ?? break
             let parentPom = rawPom(gav.group, gav.artifact, gav.version)
             lineage.insert(0, parentPom)
             p = parentPom.parent
@@ -872,10 +860,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
         substitutions = project.substitutions.filter({ x -> !x.git() })
         // The BOMs first: the versions they manage are used for the libraries without one, and for libraries of libraries
         for d in project.dependencies.filter({ d -> d.platform }) {
-            let c = d.coordinates
-            if c == null {
-                continue
-            }
+            let c = d.coordinates ?? continue
             currentPos = d.pos
             let version = if c.version.endsWith("+") { newestMatching(c, d.pos) } else if isVersionRange(c.version) { versionInRange(c.group, c.artifact, c.version) } else { c.version }
             for m in effectivePom(c.group, c.artifact, version).managed {
@@ -961,10 +946,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
         }
         for _ in 0..<8 {
             for key in winners.keys {
-                let winner = winners[key]
-                if winner == null {
-                    continue
-                }
+                let winner = winners[key] ?? continue
                 let items = candidates[key] ?? []
                 let direct = items.find({ i -> i.depth == 1 })
                 winner.finalScope = if direct != null { direct.scope } else {
@@ -1023,10 +1005,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
         var replaced = ""
         let x = if substitute { substitutionOf(group, artifact) } else { null }
         if x != null {
-            let c = x.coordinates
-            if c == null {
-                return substitutedNode(parent, group, artifact, dep.scope ?? "compile", depth, x, pos)
-            }
+            let c = x.coordinates ?? return substitutedNode(parent, group, artifact, dep.scope ?? "compile", depth, x, pos)
             replaced = "{group}:{artifact}:{version}"
             group = c.group
             artifact = c.artifact
@@ -1042,10 +1021,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
         // A relocated artifact is used under its new name
         var moves = 0
         while moves < 5 {
-            let r = pom.relocation
-            if r == null {
-                break
-            }
+            let r = pom.relocation ?? break
             let g = if r.group == "" { group } else { r.group }
             let a = if r.artifact == "" { artifact } else { r.artifact }
             let v = if r.version == "" { version } else { r.version }
@@ -1089,10 +1065,7 @@ fn preorder(n: DepNode, out: MutableList<DepNode>) {
 fn rootOf(n: DepNode): DepNode {
     var r = n
     while true {
-        let p = r.parent
-        if p == null {
-            return r
-        }
+        let p = r.parent ?? return r
         r = p
     }
     return r

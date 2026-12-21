@@ -195,6 +195,8 @@ enum Expr {
     Lambda(params: List<Param>?, body: Block, pos: Pos, id: Int)
     // `match subject { ... }`, or without a subject: `match { x > 0 -> ... }`
     MatchExpr(subject: Expr?, arms: List<MatchArm>, pos: Pos, id: Int)
+    // `?? return x`, `?? break` or `?? continue` on the right of `??`: leaves instead of giving a value (Nothing)
+    JumpExpr(stmt: Stmt, pos: Pos, id: Int)
 }
 
 // [namedPos] is where each named argument's name is written
@@ -239,6 +241,7 @@ fn Expr.pos(): Pos = match this {
     IfExpr(_, _, _, p, _) -> p
     Lambda(_, _, p, _) -> p
     MatchExpr(_, _, p, _) -> p
+    JumpExpr(_, p, _) -> p
 }
 
 fn Expr.id(): Int = match this {
@@ -266,6 +269,7 @@ fn Expr.id(): Int = match this {
     IfExpr(_, _, _, _, i) -> i
     Lambda(_, _, _, i) -> i
     MatchExpr(_, _, _, i) -> i
+    JumpExpr(_, _, i) -> i
 }
 
 // ---- Patterns (used by match) ----

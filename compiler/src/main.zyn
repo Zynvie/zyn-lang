@@ -379,10 +379,7 @@ fn usageError(message: String): Nothing {
 
 // The project [start] (a file or folder) is in, or null. Mistakes in its build.zyn are shown, and end the command
 fn projectAt(start: String): Project? {
-    let dir = findProjectDir(start)
-    if dir == null {
-        return null
-    }
+    let dir = findProjectDir(start) ?? return null
     let buildFile = "{dir}/{BUILD_FILE}"
     let text = match readFile(buildFile) {
         Ok(t) -> t
@@ -824,10 +821,7 @@ data Workspace(project: Project?, classpaths: Classpaths?)
 // The workspace around [start] (a file or folder). Mistakes in build.zyn, and dependencies that can't be had, are
 // shown, and end the command
 fn workspaceAt(start: String, offline: Bool): Workspace {
-    let project = projectAt(start)
-    if project == null {
-        return Workspace(null, null)
-    }
+    let project = projectAt(start) ?? return Workspace(null, null)
     match catchingErrors({ projectClasspaths(project, offline, false, true, { message -> eprintln(message) }) }) {
         Ok(classpaths) -> return Workspace(project, classpaths)
         Err(error) -> {
@@ -1575,10 +1569,7 @@ fn debugTarget(launch: Launch, say: (String) -> Unit): Result<Prepared, String> 
     if launch.attach {
         return Ok(OnJvm(JvmTarget([], 0, program.name, normalize(path), root)))
     }
-    let checked = check(program, true, { text -> say(text + "\n") })
-    if checked == null {
-        return Err("{program.name} has errors: see the debug console")
-    }
+    let checked = check(program, true, { text -> say(text + "\n") }) ?? return Err("{program.name} has errors: see the debug console")
     if checked.checker.usesC {
         return Err("{program.name} uses C (cimport), which the debugger can't run: build it with zyn build --native --debug and use lldb or gdb")
     }
@@ -1960,10 +1951,7 @@ fn testFiles(ws: Workspace, sources: List<String>, base: String, reports: String
 // and exit code. Null if it has errors found before running
 fn testFile(target: Program, backend: String, say: (String) -> Unit): CommandResult? {
     if backend != "native" {
-        let checked = check(target, true, say)
-        if checked == null {
-            return null
-        }
+        let checked = check(target, true, say) ?? return null
         if checked.checker.usesC {
             if backend == "jvm" {
                 say(cOnlyNative(target.name))
@@ -1979,10 +1967,7 @@ fn testFile(target: Program, backend: String, say: (String) -> Unit): CommandRes
             return CommandResult(r.exitCode, r.output, "")
         }
     }
-    let c = compileToC(target, true, say)
-    if c == null {
-        return null
-    }
+    let c = compileToC(target, true, say) ?? return null
     let r = runCaptured(builtProgram(c, target.path, true))
     return CommandResult(r.exitCode, withCodeLines(r.output), r.errorOutput)
 }
@@ -2382,10 +2367,7 @@ fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: Lis
 
 // A program as C, or null after showing its errors. With [testMode], the program runs the main file's tests
 fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text -> eprintln(text) }): String? {
-    let checked = check(target, true, say)
-    if checked == null {
-        return null
-    }
+    let checked = check(target, true, say) ?? return null
     if checked.checker.usesJava {
         let firstImport = checked.program.find({ s -> s is ImportStmt })
         let at = match firstImport {

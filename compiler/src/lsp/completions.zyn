@@ -10,7 +10,7 @@ import syntax.lexer.{Lexer}
 // "block". [start] is true where a statement starts; [afterValue] where an operator could come next (`x i|` → is,
 // in); [afterBrace] right after a `}` (for else); [afterFor] after `for x` (for in); [topImports] before anything
 // but imports at the top of the file
-data KeywordPlace(braces: List<String>, start: Bool, afterValue: Bool, afterBrace: Bool, afterFor: Bool, modifiers: Bool, topImports: Bool, afterElse: Bool, afterArrow: Bool)
+data KeywordPlace(braces: List<String>, start: Bool, afterValue: Bool, afterBrace: Bool, afterFor: Bool, modifiers: Bool, topImports: Bool, afterElse: Bool, afterArrow: Bool, afterElvis: Bool = false)
 
 fn KeywordPlace.top(): String = if braces.isEmpty() { "" } else { braces[braces.size - 1] }
 
@@ -114,7 +114,8 @@ fn keywordPlace(text: String, cursor: Pos): KeywordPlace {
     let last = if real.isEmpty() { null } else { real[real.size - 1] }
     let afterValue = last != null && endsValue(last)
     let afterFor = real.size >= 2 && real[0].type == FOR && !real.any({ t -> t.type == IN })
-    return KeywordPlace(braces, start, afterValue && !afterFor, afterBrace, afterFor, modifiers, topImports, afterElse, afterArrow)
+    let afterElvis = real.isNotEmpty() && real[real.size - 1].type == QUESTION_QUESTION
+    return KeywordPlace(braces, start, afterValue && !afterFor, afterBrace, afterFor, modifiers, topImports, afterElse, afterArrow, afterElvis)
 }
 
 fn keywordToken(t: TokenType): Bool = match t {
@@ -246,6 +247,15 @@ fn placeKeywords(place: KeywordPlace, hasThis: Bool): List<String> {
     }
     if place.start && top == "match" {
         return ["is", "null", "true", "false"]
+    }
+    // `name ?? |`: a default, or return, break and continue
+    if place.afterElvis {
+        if place.braces.filter({ b -> b == "fn" || b == "lambda" }).lastOrNull() == "fn" {
+            out.add("return")
+        }
+        if place.inLoop() {
+            out.addAll(["break", "continue"])
+        }
     }
     if place.afterArrow && top == "match" {
         // A match arm's result: a value, or return, break and continue

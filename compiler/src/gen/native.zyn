@@ -72,10 +72,7 @@ fn mainProblem(stmts: List<Stmt>): MainProblem? {
             _ -> {}
         }
     }
-    let main = found
-    if main == null {
-        return null
-    }
+    let main = found ?? return null
     for s in stmts {
         let declares = match s {
             FnDecl(_) -> true
@@ -955,10 +952,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
     // ---- Classes ----
 
     fn superInfo(info: ClassInfo): ClassInfo? {
-        let s = info.superclass
-        if s == null {
-            return null
-        }
+        let s = info.superclass ?? return null
         return checker.classInfo(simpleName(s) ?? "")
     }
 
@@ -1014,10 +1008,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         if m != null && m.decl().params.isEmpty() && !m.decl().isAbstract {
             return m
         }
-        let sup = superInfo(info)
-        if sup == null {
-            return null
-        }
+        let sup = superInfo(info) ?? return null
         return toStringOf(sup)
     }
 
@@ -1768,6 +1759,8 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             }
             NullLit(_, _) -> return Code("ZYN_NULLV", "ZynVal")
             TryExpr(value, at, _) -> return tryValue(value, at)
+            // `?? return x`: the jump, in a block of its own; its value is never used
+            JumpExpr(stmt, at, _) -> return Code("(\{ {blockText(Block([stmt], at), null, "")} ZYN_NULLV; \})", "ZynVal")
             Index(obj, index, at, _) -> return indexValue(obj, index, at)
             Get(obj, name, at, safe, getId) -> {
                 let constant = nc.checker.cConstants[getId]

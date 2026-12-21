@@ -186,10 +186,7 @@ class JsonReader(let chars: List<Char>) {
 
     fn value(): Json {
         skipSpace()
-        let c = at()
-        if c == null {
-            return fail("Unexpected end")
-        }
+        let c = at() ?? return fail("Unexpected end")
         if c == '\{' {
             return obj()
         }
@@ -236,10 +233,7 @@ class JsonReader(let chars: List<Char>) {
         }
         while problem == null {
             skipSpace()
-            let k = str()
-            if k == null {
-                return JsonNull
-            }
+            let k = str() ?? return JsonNull
             skipSpace()
             if at() != ':' {
                 return fail("Expected ':'")
@@ -323,18 +317,12 @@ class JsonReader(let chars: List<Char>) {
             } else if e == 'f' {
                 out.append(12.toChar())
             } else if e == 'u' {
-                let code = hex4()
-                if code == null {
-                    return null
-                }
+                let code = hex4() ?? return null
                 if code >= HIGH_HALF && code < LOW_HALF && at() == '\\' && i + 1 < chars.size && chars[i + 1] == 'u' {
                     // A pair of UTF-16 halves: one character
                     let start = i
                     i += 2
-                    let low = hex4()
-                    if low == null {
-                        return null
-                    }
+                    let low = hex4() ?? return null
                     if low >= LOW_HALF && low < HALVES_END {
                         out.append((65536 + (code - HIGH_HALF) * 1024 + (low - LOW_HALF)).toChar())
                     } else {

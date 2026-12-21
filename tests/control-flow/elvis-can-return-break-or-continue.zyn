@@ -1,0 +1,76 @@
+data User(id: Int, name: String)
+
+let users = [User(1, "Ada"), User(2, "Grace")]
+
+fn find(id: Int): User? = users.find({ it.id == id })
+
+// `?? return`: leaves the function when the left side is null
+fn nameOf(text: String): Result<String, String> {
+    let id = text.toIntOrNull() ?? return Err("'{text}' isn't a number")
+    let user = find(id) ?? return Err("no user {id}")
+    // user is a User here, not a User?
+    return Ok(user.name)
+}
+
+println(nameOf("1"))
+println(nameOf("x"))
+println(nameOf("9"))
+
+// A function that returns nothing
+fn greet(id: Int) {
+    let user = find(id) ?? return
+    println("Hello, {user.name}")
+}
+
+greet(2)
+greet(3)
+
+// `?? continue` and `?? break`
+fn valueOf(line: String): String? {
+    let parts = line.split("=")
+    return if parts.size == 2 { parts[1] } else { null }
+}
+
+let lines = ["a=1", "junk", "b=2", "stop", "c=3"]
+for line in lines {
+    if line == "stop" {
+        break
+    }
+    let value = valueOf(line) ?? continue
+    println("value {value}")
+}
+for line in lines {
+    let value = valueOf(line) ?? break
+    println("first values {value}")
+}
+
+// With a label, from an inner loop
+outer@ for row in [[1, 2], [3, -1], [5, 6]] {
+    for n in row {
+        let positive = (if n > 0 { n } else { null }) ?? break@outer
+        print("{positive} ")
+    }
+}
+println()
+
+// The left side runs once, and the right side only when it's null
+var calls = 0
+fn counted(): Int? {
+    calls += 1
+    return 7
+}
+fn once(): Int {
+    let n = counted() ?? return 0
+    return n
+}
+println("{once()} after {calls} call")
+
+// In a lambda's loop
+let total = listOf("1", "x", "3").sumOf({ s ->
+    var sum = 0
+    for c in [s] {
+        sum += c.toIntOrNull() ?? continue
+    }
+    sum
+})
+println(total)

@@ -258,6 +258,7 @@ class NodeVisitor(let onExpr: (Expr) -> Unit, let onType: (TypeRef) -> Unit, let
                 }
             }
             TryExpr(v, _, _) -> expr(v)
+            JumpExpr(js, _, _) -> stmt(js)
             RangeExpr(a, b, _, _, _) -> {
                 expr(a)
                 expr(b)
@@ -417,6 +418,7 @@ fn shapeOf(e: Expr): String = match e {
     MapLit(entries, _, _) -> "[" + entries.map({ x -> shapeOf(x.key) + ":" + shapeOf(x.value) }).joinToString(",") + ":]"
     NullLit(_, _) -> "null"
     TryExpr(v, _, _) -> "try " + shapeOf(v)
+    JumpExpr(js, _, _) -> stmtShape(js)
     ThisExpr(_, _) -> "this"
     SuperExpr(_, _) -> "super"
     RangeExpr(a, b, inclusive, _, _) -> "(" + shapeOf(a) + (if inclusive { ".." } else { "..<" }) + shapeOf(b) + ")"
@@ -714,10 +716,7 @@ class Inspector(
 
     // [e]'s code, in parentheses unless it's a single term
     fn termText(e: Expr): String? {
-        let t = textOf(e)
-        if t == null {
-            return null
-        }
+        let t = textOf(e) ?? return null
         return if isTerm(e) || parenthesized.containsKey(e.id()) { t } else { "({t})" }
     }
 
@@ -1372,6 +1371,7 @@ class Inspector(
                 }
             }
             TryExpr(v, _, _) -> expr(v)
+            JumpExpr(js, _, _) -> stmt(js, true, false)
             RangeExpr(a, b, inclusive, _, _) -> {
                 expr(a)
                 expr(b)
@@ -1817,10 +1817,7 @@ class Inspector(
     }
 
     fn ifSimplerForms(e: Expr, parts: IfParts) {
-        let el = parts.elseBlock
-        if el == null {
-            return
-        }
+        let el = parts.elseBlock ?? return
         let c = parts.condition
         // Both branches the same
         if !isElseIf(el) && parts.thenBlock.statements.isNotEmpty() && blockShape(parts.thenBlock) == blockShape(el) {
@@ -1992,10 +1989,7 @@ class Inspector(
         }
         let lastBlock = last
         if lastBlock != null {
-            let body = blockText(lastBlock, null, e.id())
-            if body == null {
-                return null
-            }
+            let body = blockText(lastBlock, null, e.id()) ?? return null
             out.append("{indent}    _ -> {body.replace("\n", "\n    ")}\n")
         } else {
             out.append("{indent}    _ -> \{\}\n")

@@ -100,10 +100,7 @@ fn readMessage(): Json? {
         var length = -1
         var reading = true
         while reading {
-            let line = readLine()
-            if line == null {
-                return null
-            }
+            let line = readLine() ?? return null
             let header = line
             if header.isEmpty() {
                 reading = false
@@ -114,10 +111,7 @@ fn readMessage(): Json? {
         if length < 0 {
             continue
         }
-        let body = readInput(length)
-        if body == null {
-            return null
-        }
+        let body = readInput(length) ?? return null
         match parseJson(body) {
             Ok(message) -> return message
             Err(_) -> {}
@@ -287,10 +281,7 @@ class ProjectState(let dir: String, let project: Project?, let error: StopError?
         if known != null {
             return known
         }
-        let p = project
-        if p == null {
-            return null
-        }
+        let p = project ?? return null
         let made = p.buildInfoSource()
         buildInfo = made
         return made
@@ -665,18 +656,12 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             "textDocument/foldingRange" -> {
                 let uri = uriOfParams(params)
-                let text = docs[uri]
-                if text == null {
-                    return jarray([])
-                }
+                let text = docs[uri] ?? return jarray([])
                 return foldingRangesOf(text, current(uri))
             }
             "textDocument/formatting" -> {
                 let uri = uriOfParams(params)
-                let text = docs[uri]
-                if text == null {
-                    return jarray([])
-                }
+                let text = docs[uri] ?? return jarray([])
                 return formattingEdits(text, uri)
             }
             "textDocument/rangeFormatting" -> {
@@ -694,19 +679,13 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             "textDocument/onTypeFormatting" -> {
                 let uri = uriOfParams(params)
-                let source = docs[uri]
-                if source == null {
-                    return jarray([])
-                }
+                let source = docs[uri] ?? return jarray([])
                 let at = params.get("position")
                 return onTypeFormattingEdits(source, uri, params.get("ch")?.text() ?? "", at?.get("line")?.int() ?? 0, at?.get("character")?.int() ?? 0)
             }
             "textDocument/selectionRange" -> {
                 let uri = uriOfParams(params)
-                let text = docs[uri]
-                if text == null {
-                    return jarray([])
-                }
+                let text = docs[uri] ?? return jarray([])
                 return selectionRangesOf(text, current(uri)?.tokens ?? [], params.get("positions")?.items() ?? [])
             }
             "workspace/symbol" -> return workspaceSymbols(params)
@@ -747,10 +726,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             return JsonNull
         }
         let uri = args[0].text() ?? ""
-        let a = current(uri)
-        if a == null {
-            return jobj(["error": jstr("The file isn't open")])
-        }
+        let a = current(uri) ?? return jobj(["error": jstr("The file isn't open")])
         let cursor = Pos((args[1].int() ?? 0) + 1, (args[2].int() ?? 0) + 1, a.file)
         return match changeSignatureTo(a, cursor, args[3].text() ?? "", { -> projectIndex(uri) }, { u -> analysisOf(u) }) {
             Ok(files) -> {
@@ -772,10 +748,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             return jobj(["error": jstr("The file isn't open")])
         }
         let cursor = Pos((args[1].int() ?? 0) + 1, (args[2].int() ?? 0) + 1, a.file)
-        let target = targetFile(absolutePath(importBase(file)), args[3].text() ?? "")
-        if target == null {
-            return jobj(["error": jstr("Write the file as a path like util/shapes.zyn, or a module like util.shapes")])
-        }
+        let target = targetFile(absolutePath(importBase(file)), args[3].text() ?? "") ?? return jobj(["error": jstr("Write the file as a path like util/shapes.zyn, or a module like util.shapes")])
         let path = absolutePath(target)
         let exists = fileExists(path) || docs.containsKey(uriOf(path))
         let targetText = if exists { textOf(uriOf(path)) } else { null }
@@ -1104,10 +1077,7 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // The document's latest check: checked now if it changed since
     fn current(uri: String): Analysis? {
-        let text = docs[uri]
-        if text == null {
-            return analyses[uri]
-        }
+        let text = docs[uri] ?? return analyses[uri]
         let known = analyses[uri]
         if known != null && known.text == text {
             return known
@@ -1122,10 +1092,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if file == null {
             return null
         }
-        let dir = findProjectDir(file)
-        if dir == null {
-            return null
-        }
+        let dir = findProjectDir(file) ?? return null
         let known = projects[dir]
         if known != null {
             return known
@@ -1224,10 +1191,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 if u == uri {
                     continue
                 }
-                let f = fileOf(u)
-                if f == null {
-                    continue
-                }
+                let f = fileOf(u) ?? continue
                 let rel = relativeTo(f, baseDir)
                 if rel != null {
                     virtual[rel] = t
@@ -1401,10 +1365,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if level == "off" {
             return []
         }
-        let whole = projectIndexes[project.dir] ?? lastProjectIndexes[project.dir]
-        if whole == null {
-            return []
-        }
+        let whole = projectIndexes[project.dir] ?? lastProjectIndexes[project.dir] ?? return []
         let suppressions = mutableListOf<Suppression>()
         suppressionsIn(program, suppressions)
         let own = a.index()
@@ -1549,10 +1510,7 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // An operator at the cursor that calls an `operator fn` (`a + b` calling `plus`): the call the checker made for it
     fn operatorAt(a: Analysis, p: Pos): OperatorUse? {
-        let c = a.checker
-        if c == null {
-            return null
-        }
+        let c = a.checker ?? return null
         var found: OperatorUse? = null
         NodeVisitor({ e ->
             let opToken = match e {
@@ -1613,10 +1571,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 return node
             }
         }
-        let i = tokenAt(a, p)
-        if i == null {
-            return null
-        }
+        let i = tokenAt(a, p) ?? return null
         let tokens = a.tokens ?? []
         let index = i
         let token = tokens[index]
@@ -1644,10 +1599,7 @@ class LanguageServer(let output: (Json) -> Unit) {
     }
 
     fn hoverText(a: Analysis, node: Node, names: List<String>? = null): String? {
-        let c = a.checker
-        if c == null {
-            return null
-        }
+        let c = a.checker ?? return null
         let call = callOf(a, node)
         if call != null {
             // catching<IOException> \{ ... \}: Result<String, IOException>
@@ -1656,10 +1608,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 let t = c.exprTypes[call.id]
                 return "catching<{show(caught)}> \{ ... \}" + if t != null { ": {show(t)}" } else { "" }
             }
-            let sig = c.callSigs[call.id]
-            if sig == null {
-                return null
-            }
+            let sig = c.callSigs[call.id] ?? return null
             // `(min: 1, max: 5)`: the record's type
             if isRecordName(sig.name) {
                 let t = c.exprTypes[call.id]
@@ -1767,20 +1716,11 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // The hover of a type's name written in a type: its declaration, and where it's from
     fn typeNameHover(a: Analysis, p: Pos): String? {
-        let decl = typeDeclAt(a, p)
-        if decl == null {
-            return null
-        }
+        let decl = typeDeclAt(a, p) ?? return null
         let here = decl.file.isEmpty() || decl.file == a.file
         let program = if here { a.program } else { a.loader.cache[decl.file]?.program }
-        let s = (program ?? []).find({ st -> st.pos().line == decl.line && st.pos().col == decl.col })
-        if s == null {
-            return null
-        }
-        let text = hoverText(a, StmtNode(s), null)
-        if text == null {
-            return null
-        }
+        let s = (program ?? []).find({ st -> st.pos().line == decl.line && st.pos().col == decl.col }) ?? return null
+        let text = hoverText(a, StmtNode(s), null) ?? return null
         var value = "```zyn\n{text}\n```"
         if !here {
             value += "\n\n*In* `{moduleOfFile(decl.file)}`"
@@ -1842,10 +1782,7 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // Where the thing at [node] comes from, when that's not this file: "In `app.util`", "In `std.fs`", "Built in"
     fn hoverOrigin(a: Analysis, node: Node): String? {
-        let c = a.checker
-        if c == null {
-            return null
-        }
+        let c = a.checker ?? return null
         let call = callOf(a, node)
         if call != null {
             let header = c.cCallHeaders[call.id]
@@ -1878,14 +1815,8 @@ class LanguageServer(let output: (Json) -> Unit) {
     // A Java class, method, constructor or field: how it looks in Zyn (null: as for Zyn things), where it's from, its
     // Javadoc, and its parameters' real names
     fn javaHover(a: Analysis, node: Node?, p: Pos): JavaHover? {
-        let c = a.checker
-        if c == null {
-            return null
-        }
-        let wanted = javaTargetAt(a, node, p)
-        if wanted == null {
-            return null
-        }
+        let c = a.checker ?? return null
+        let wanted = javaTargetAt(a, node, p) ?? return null
         let doc = javaDocOf(a, wanted)
         let docs = doc?.markdown
         let names = doc?.paramNames ?? []
@@ -1937,10 +1868,7 @@ class LanguageServer(let output: (Json) -> Unit) {
     }
 
     fn hoverDocs(a: Analysis, node: Node): String? {
-        let c = a.checker
-        if c == null {
-            return null
-        }
+        let c = a.checker ?? return null
         let call = callOf(a, node)
         if call != null && c.cCallHeaders.containsKey(call.id) {
             return null
@@ -1971,10 +1899,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if c.catchingTypes.containsKey(call.id) {
                 return plainLinks(CATCHING_DOC)
             }
-            let sig = c.callSigs[call.id]
-            if sig == null {
-                return null
-            }
+            let sig = c.callSigs[call.id] ?? return null
             let doc = STDLIB_DOCS[stdlibKey(sig)]
             return if doc != null { plainLinks(doc) } else { null }
         }
@@ -2033,10 +1958,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if target.col < 1 {
             return JsonNull
         }
-        let uri = targetUri(a, target)
-        if uri == null {
-            return JsonNull
-        }
+        let uri = targetUri(a, target) ?? return JsonNull
         let line = target.line - 1
         let col = target.col - 1
         return jobj(["uri": jstr(uri), "range": range(line, col, line, col)])
@@ -2047,14 +1969,10 @@ class LanguageServer(let output: (Json) -> Unit) {
     // Where the Java class, method, constructor or field at the cursor is declared: in the JDK's sources, a library's
     // -sources.jar (downloaded from the project's repositories when it isn't there yet), or a stub of its signatures
     fn javaDefinition(a: Analysis, node: Node?, p: Pos): Json? {
-        let c = a.checker
-        if c == null {
+        if a.checker == null {
             return null
         }
-        let wanted = javaTargetAt(a, node, p)
-        if wanted == null {
-            return null
-        }
+        let wanted = javaTargetAt(a, node, p) ?? return null
         let java = a.loader.java
         let cache = "{zynHome()}/java-sources"
         let first = java.source(wanted.className, wanted.kind, wanted.member, wanted.descriptor, cache)
@@ -2070,10 +1988,7 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // The Java thing at the cursor, as the Java helper's `source` request wants it
     fn javaTargetAt(a: Analysis, node: Node?, p: Pos): JavaTargetRef? {
-        let c = a.checker
-        if c == null {
-            return null
-        }
+        let c = a.checker ?? return null
         if node != null {
             let call = callOf(a, node)
             let javaCall = if call != null { c.javaCalls[call.id] } else { null }
@@ -2098,10 +2013,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
             }
         }
-        let i = tokenAt(a, p)
-        if i == null {
-            return null
-        }
+        let i = tokenAt(a, p) ?? return null
         let tokens = a.tokens ?? []
         let t = tokens[i]
         for at, name in c.javaClassUses {
@@ -2115,10 +2027,7 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // The Java class named at [p] in [uri]: a type, a constructor call or a `jimport`
     fn javaClassAt(uri: String, p: Pos): String? {
-        let a = current(uri)
-        if a == null {
-            return null
-        }
+        let a = current(uri) ?? return null
         let t = javaTargetAt(a, nodeAt(a, p), p)
         return if t != null && (t.kind == "class" || t.kind == "constructor") { t.className } else { null }
     }
@@ -2177,10 +2086,7 @@ class LanguageServer(let output: (Json) -> Unit) {
     fn javaClassImplementations(uri: String, name: String): List<Json> {
         let direct = mutableListOf<String>()
         for _, a in projectFileAnalyses(uri) {
-            let c = a.checker
-            if c == null {
-                continue
-            }
+            let c = a.checker ?? continue
             for s in a.program ?? [] {
                 match s {
                     ClassDecl(d) -> if d.supers.any({ sup -> c.javaClassUses[sup.type.pos()] == name }) {
@@ -2442,10 +2348,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         let changes = mutableMapOf<String, Json>()
         for file in candidates {
             let uri = uriOf(file)
-            let text = textOf(uri)
-            if text == null {
-                continue
-            }
+            let text = textOf(uri) ?? continue
             let movedTo = moves[file]
             let project = projectOf(file)?.project
             let lines = text.lines()
@@ -2471,10 +2374,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                         dir = parentOf(d)
                     }
                 }
-                let oldBase = base
-                if oldBase == null {
-                    continue
-                }
+                let oldBase = base ?? continue
                 // A moved file imports from its new place if it's the program, or in a project
                 var newBase = oldBase
                 if movedTo != null && project != null {
@@ -2523,10 +2423,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 return flow
             }
         }
-        let key = symbolAt(uri, where(params))
-        if key == null {
-            return JsonNull
-        }
+        let key = symbolAt(uri, where(params)) ?? return JsonNull
         let a = current(uri)
         let found = (a?.index()?.of(key) ?? []).filter({ o -> o.uri == uri }).sortedBy({ o -> o.col }).sortedBy({ o -> o.line })
         return jarray(found.map({ o -> jobj([
@@ -2933,10 +2830,7 @@ class LanguageServer(let output: (Json) -> Unit) {
     // The function at the cursor, as the starting point of a call hierarchy
     fn prepareCallHierarchy(params: Json): Json {
         let uri = uriOfParams(params)
-        let key = symbolAt(uri, where(params))
-        if key == null {
-            return JsonNull
-        }
+        let key = symbolAt(uri, where(params)) ?? return JsonNull
         let k = key
         let ownKinds = current(uri)?.index()?.kinds
         let kind = projectIndex(uri).kinds[k] ?? (if ownKinds != null { ownKinds[k] } else { null })
@@ -3016,17 +2910,11 @@ class LanguageServer(let output: (Json) -> Unit) {
         let key = keyOf(params.get("item"))
         var a = current(key.uri)
         if a == null {
-            let text = textOf(key.uri)
-            if text == null {
-                return jarray([])
-            }
+            let text = textOf(key.uri) ?? return jarray([])
             a = analyzeDocument(key.uri, text, docs, null)
         }
         let analysis = a ?? panic("unreachable")
-        let span = fnSpans(analysis.program ?? [], analysis.text).find({ s -> s.decl.name == key.name && s.start.line == key.line })
-        if span == null {
-            return jarray([])
-        }
+        let span = fnSpans(analysis.program ?? [], analysis.text).find({ s -> s.decl.name == key.name && s.start.line == key.line }) ?? return jarray([])
         let index = projectIndex(key.uri)
         let own = analysis.index()
         let targets = mutableListOf<SymbolKey>()
@@ -3053,10 +2941,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if at.line == 0 {
                 continue
             }
-            let target = own.keyAt(key.uri, at.line, at.col)
-            if target == null {
-                continue
-            }
+            let target = own.keyAt(key.uri, at.line, at.col) ?? continue
             let t = target
             let kind = index.kinds[t] ?? own.kinds[t]
             if kind == null || (kind.type != "function" && kind.type != "method") {
@@ -3110,10 +2995,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if declarations.isNotEmpty() {
                 let project = projectIndex(uri)
                 for k in declarations.sortedBy({ k -> k.col }).sortedBy({ k -> k.line }) {
-                    let declaration = own.of(k).find({ o -> o.isDeclaration && o.uri == uri })
-                    if declaration == null {
-                        continue
-                    }
+                    let declaration = own.of(k).find({ o -> o.isDeclaration && o.uri == uri }) ?? continue
                     let uses = project.of(k).count({ o -> !o.isDeclaration })
                     let title = if uses == 0 { "no references" } else if uses == 1 { "1 reference" } else { "{uses} references" }
                     lens(declaration.line, title, "zyn.showReferences", [jstr(uri), jint(declaration.line - 1), jint(declaration.col - 1)])
@@ -3181,10 +3063,7 @@ class LanguageServer(let output: (Json) -> Unit) {
     fn signatureHelp(params: Json): Json {
         let uri = uriOfParams(params)
         let p = where(params)
-        let text = docs[uri]
-        if text == null {
-            return JsonNull
-        }
+        let text = docs[uri] ?? return JsonNull
         let lines = text.lines()
         if p.line - 1 >= lines.size {
             return JsonNull
@@ -3198,10 +3077,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
         }).joinToString("\n")
         let m = analyzeDocument(uri, marked, docs, COMPLETION_MARKER)
-        let c = m.checker
-        if c == null {
-            return JsonNull
-        }
+        let c = m.checker ?? return JsonNull
         var markerId = -1
         for node in m.nodes().all {
             if markerId >= 0 {
@@ -3245,10 +3121,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 i += 1
             }
             if index < 0 {
-                let n = candidate.named.find({ a -> holds(a.value) })
-                if n == null {
-                    continue
-                }
+                let n = candidate.named.find({ a -> holds(a.value) }) ?? continue
                 name = n.name
             }
             let best = call
@@ -3258,10 +3131,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 named = name
             }
         }
-        let found = call
-        if found == null {
-            return JsonNull
-        }
+        let found = call ?? return JsonNull
         let chosen = c.callSigs[found.id]
         let fallback = if chosen != null { [chosen] } else { [] }
         var candidates: List<Sig> = fallback
@@ -3415,18 +3285,9 @@ class LanguageServer(let output: (Json) -> Unit) {
     // Where the type of the value at the cursor is declared
     fn typeDefinition(params: Json): Json {
         let uri = uriOfParams(params)
-        let a = current(uri)
-        if a == null {
-            return JsonNull
-        }
-        let c = a.checker
-        if c == null {
-            return JsonNull
-        }
-        let node = nodeAt(a, where(params))
-        if node == null {
-            return JsonNull
-        }
+        let a = current(uri) ?? return JsonNull
+        let c = a.checker ?? return JsonNull
+        let node = nodeAt(a, where(params)) ?? return JsonNull
         let type = match node {
             ExprNode(e) -> c.exprTypes[e.id()]
             ParamNode(p) -> c.paramTypes[p.pos]
@@ -3444,10 +3305,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if type == null {
             return JsonNull
         }
-        let decl = c.typeDeclaration(type)
-        if decl == null {
-            return JsonNull
-        }
+        let decl = c.typeDeclaration(type) ?? return JsonNull
         let name = match norm(nonNull(type)) {
             SimpleType(n, _) -> n
             _ -> null
@@ -3457,10 +3315,7 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // A location for [target] (a declaration's position); with [name], at the name rather than the keyword
     fn locationOf(a: Analysis, target: Pos, name: String?): Json {
-        let uri = targetUri(a, target)
-        if uri == null {
-            return JsonNull
-        }
+        let uri = targetUri(a, target) ?? return JsonNull
         var col = target.col - 1
         if name != null {
             let lines = (textOf(uri) ?? "").lines()
@@ -3663,10 +3518,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if a == null {
                 return jarray([])
             }
-            let c = a.loader.java.find(javaName)
-            if c == null {
-                return jarray([])
-            }
+            let c = a.loader.java.find(javaName) ?? return jarray([])
             let result = mutableListOf<Json>()
             for sup in c.supers {
                 match sup {
@@ -3679,10 +3531,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             return jarray(result)
         }
         let classes = projectClasses(k.uri)
-        let found = classes.find({ f -> f.uri == k.uri && f.decl.pos.line == k.line && f.decl.pos.col == k.col })
-        if found == null {
-            return jarray([])
-        }
+        let found = classes.find({ f -> f.uri == k.uri && f.decl.pos.line == k.line && f.decl.pos.col == k.col }) ?? return jarray([])
         let result = mutableListOf<Json>()
         for s in found.decl.supers {
             match s.type {
@@ -3846,10 +3695,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             if !module.split(".").all({ part -> isModulePart(part) }) {
                 continue
             }
-            let text = docs[uriOf(abs)] ?? readFile(abs).getOrNull()
-            if text == null {
-                continue
-            }
+            let text = docs[uriOf(abs)] ?? readFile(abs).getOrNull() ?? continue
             // Not what [uri] can't use: private declarations, and protected ones of a folder it isn't in
             let selfRel = relativeTo(self, root) ?? ""
             let selfParts = selfRel.split("/")
@@ -4095,10 +3941,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 _ -> {}
             }
         }
-        let classPos = found
-        if classPos == null {
-            return null
-        }
+        let classPos = found ?? return null
         for span in fnSpans(program, text) {
             if span.holds(cursor.line, cursor.col) && (span.start.line > classPos.line || (span.start.line == classPos.line && span.start.col > classPos.col)) {
                 return null
@@ -4185,10 +4028,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             }
             return if STDLIB_PROPERTY_DOCS.containsKey("{base}.{mem.name}") { jobj(["property": jstr("{base}.{mem.name}")]) } else { null }
         }
-        let sig = mem.sigs.firstOrNull()
-        if sig == null {
-            return null
-        }
+        let sig = mem.sigs.firstOrNull() ?? return null
         let decl = sig.decl
         if decl != null {
             return declData(uri, decl.pos)
@@ -4218,20 +4058,14 @@ class LanguageServer(let output: (Json) -> Unit) {
                 ref = JavaTargetRef(m.declaring, "method", m.name, m.descriptor)
             }
         }
-        let r = ref
-        if r == null {
-            return null
-        }
+        let r = ref ?? return null
         return jobj(["uri": jstr(uri), "javaClass": jstr(r.className), "javaKind": jstr(r.kind), "javaMember": jstr(r.member), "javaDescriptor": jstr(r.descriptor)])
     }
 
     // A completion item with its docs: the comment above its declaration, a built-in's description, or a Java
     // thing's Javadoc
     fn resolveCompletion(item: Json): Json {
-        let extra = item.get("data")
-        if extra == null {
-            return item
-        }
+        let extra = item.get("data") ?? return item
         var doc: String? = null
         let key = extra.get("doc")?.text()
         let property = extra.get("property")?.text()
@@ -4270,10 +4104,7 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // `import util.|`: what can come next; inside `{ }`, what the module offers
     fn importCompletion(uri: String, path: String, inBraces: Bool, java: Bool): Json {
-        let a = analyses[uri] ?? current(uri)
-        if a == null {
-            return jarray([])
-        }
+        let a = analyses[uri] ?? current(uri) ?? return jarray([])
         let items = mutableMapOf<String, Json>()
         let add = { label: String, kind: Int, detail: String ->
             if !items.containsKey(label) {
@@ -4353,10 +4184,7 @@ class LanguageServer(let output: (Json) -> Unit) {
     fn completion(params: Json): Json {
         let uri = uriOfParams(params)
         let p = where(params)
-        let source = docs[uri]
-        if source == null {
-            return jarray([])
-        }
+        let source = docs[uri] ?? return jarray([])
         let lines = source.lines()
         let lineText = if p.line - 1 < lines.size { lines[p.line - 1] } else { "" }
         let cut = charIndex(lineText, maxOf(p.col - 1, 0))
@@ -5025,14 +4853,8 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     fn codeActions(params: Json): Json {
         let uri = uriOfParams(params)
-        let source = docs[uri]
-        if source == null {
-            return jarray([])
-        }
-        let a = current(uri)
-        if a == null {
-            return jarray([])
-        }
+        let source = docs[uri] ?? return jarray([])
+        let a = current(uri) ?? return jarray([])
         let analysis = a
         let context = params.get("context")
         let onlyJson = context?.get("only")
@@ -5050,14 +4872,8 @@ class LanguageServer(let output: (Json) -> Unit) {
                         actions.add(f)
                     }
                 }
-                let message = d.get("message")?.text()
-                if message == null {
-                    continue
-                }
-                let unknown = unknownName(message)
-                if unknown == null {
-                    continue
-                }
+                let message = d.get("message")?.text() ?? continue
+                let unknown = unknownName(message) ?? continue
                 let receiver = unknown.receiver
                 var choices: List<ImportChoice> = []
                 if receiver != null {
@@ -5202,10 +5018,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if tokens == null || before == null {
             return null
         }
-        let at = tokens.find({ t -> t.type == IDENTIFIER && t.pos.line == cursor.line && cursor.col >= t.pos.col && cursor.col <= t.pos.col + utf16Length(t.text) })
-        if at == null {
-            return null
-        }
+        let at = tokens.find({ t -> t.type == IDENTIFIER && t.pos.line == cursor.line && cursor.col >= t.pos.col && cursor.col <= t.pos.col + utf16Length(t.text) }) ?? return null
         // On the declaration, or on one of its uses (now an unknown name)
         let declared = before.find({ p -> p.pos.line == at.pos.line && p.pos.col == at.pos.col })
         let place = declared ?? before.find({ p -> p.name == at.text && p.uses.any({ u -> u.line == at.pos.line && u.col == at.pos.col }) })
@@ -5282,10 +5095,7 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // Quick fixes for one diagnostic (other than imports)
     fn fixes(uri: String, source: String, a: Analysis, d: Json): List<Json> {
-        let message = d.get("message")?.text()
-        if message == null {
-            return []
-        }
+        let message = d.get("message")?.text() ?? return []
         let msg = message
         let start = d.get("range")?.get("start")
         let line0 = start?.get("line")?.int() ?? 0
@@ -5485,10 +5295,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         if f != null && nameOf(f) == BUILD_FILE {
             return jarray([])
         }
-        let text = docs[uri]
-        if text == null {
-            return jarray([])
-        }
+        let text = docs[uri] ?? return jarray([])
         let change = organizeImports(text)
         return jarray(if change != null { [textEdit(change)] } else { [] })
     }
@@ -6284,10 +6091,7 @@ fn trimStart(s: String): String {
 // A std module's file (like "std/fs.zyn") written out where editors can open it: in Zyn's folder, by version.
 // Null if there's no such module or it can't be written
 fn stdSourceFile(file: String): String? {
-    let source = stdModuleSource(file.substring(4, file.length - 4).replace("/", "."))
-    if source == null {
-        return null
-    }
+    let source = stdModuleSource(file.substring(4, file.length - 4).replace("/", ".")) ?? return null
     let path = "{zynHome()}/std/{ZYN_VERSION}/{file.substring(4)}"
     let folder = path.substring(0, path.lastIndexOf("/"))
     if readFile(path).getOrNull() != source {

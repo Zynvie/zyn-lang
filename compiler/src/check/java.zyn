@@ -257,10 +257,7 @@ fn javaConstructors(c: JavaClass, forSubclass: Bool): List<JConstructor> = c.con
 
 // The one abstract method of a functional interface (Runnable.run, Comparator.compare, ...), or null
 fn javaSamMethod(c: JavaClass): JMethod? {
-    let sam = c.sam
-    if sam == null {
-        return null
-    }
+    let sam = c.sam ?? return null
     return c.methods.find({ m -> m.name + m.descriptor == sam })
 }
 
@@ -466,10 +463,7 @@ class JavaClasses(let classpath: List<String>) {
     // [release] if given. Err has javac's messages
     fn compile(out: String, classpath: List<String>, files: List<String>, release: Int?): Result<Bool, String> {
         let separator = if onWindows() { ";" } else { ":" }
-        let answer = ask("compile " + ([out, classpath.joinToString(separator), if release != null { "{release}" } else { "" }] + files).joinToString("\t"))
-        if answer == null {
-            return Err(problem ?? "The Java helper stopped working")
-        }
+        let answer = ask("compile " + ([out, classpath.joinToString(separator), if release != null { "{release}" } else { "" }] + files).joinToString("\t")) ?? return Err(problem ?? "The Java helper stopped working")
         if answer.get("ok")?.bool() == true {
             return Ok(true)
         }
@@ -481,10 +475,7 @@ class JavaClasses(let classpath: List<String>) {
     // "P:<key>=<value>" (a placeholder), "X:<glob>" (paths to leave out) and "M:<name>=<value>" (a manifest entry).
     // Ok: the classes that were given more than once
     fn jar(out: String, mainClass: String, createdBy: String, sources: List<String>): Result<List<String>, String> {
-        let answer = ask("jar " + ([out, mainClass, createdBy] + sources).joinToString("\t"))
-        if answer == null {
-            return Err(problem ?? "The Java helper stopped working")
-        }
+        let answer = ask("jar " + ([out, mainClass, createdBy] + sources).joinToString("\t")) ?? return Err(problem ?? "The Java helper stopped working")
         if answer.get("ok")?.bool() == true {
             return Ok((answer.get("duplicates")?.items() ?? []).map({ d -> d.text() ?? "" }))
         }
@@ -494,10 +485,7 @@ class JavaClasses(let classpath: List<String>) {
     // Downloads [url] into the file [out]. Ok(true) when it's there, Ok(false) when the server doesn't have it.
     // [auth]: the credentials to send, as "basic:user:password" or "bearer:token" (or "")
     fn fetch(url: String, out: String, userAgent: String, auth: String = ""): Result<Bool, String> {
-        let answer = ask("fetch {url}\t{out}\t{userAgent}\t{auth}")
-        if answer == null {
-            return Err(problem ?? "The Java helper stopped working")
-        }
+        let answer = ask("fetch {url}\t{out}\t{userAgent}\t{auth}") ?? return Err(problem ?? "The Java helper stopped working")
         if answer.get("ok")?.bool() == true {
             return Ok(true)
         }
@@ -520,10 +508,7 @@ class JavaClasses(let classpath: List<String>) {
 
     // Uploads the file [file] to [url] (HTTP PUT; a file: URL gets a copy), sending [auth] like fetch
     fn put(url: String, file: String, userAgent: String, auth: String): Result<Bool, String> {
-        let answer = ask("put {url}\t{file}\t{userAgent}\t{auth}")
-        if answer == null {
-            return Err(problem ?? "The Java helper stopped working")
-        }
+        let answer = ask("put {url}\t{file}\t{userAgent}\t{auth}") ?? return Err(problem ?? "The Java helper stopped working")
         return if answer.get("ok")?.bool() == true { Ok(true) } else { Err(answer.get("error")?.text() ?? "Couldn't upload to {url}") }
     }
 
@@ -532,10 +517,7 @@ class JavaClasses(let classpath: List<String>) {
 
     // The MD5, SHA-1, SHA-256 and SHA-512 of a file, in hex, by "md5", "sha1", "sha256" and "sha512"
     fn digests(file: String): Result<Map<String, String>, String> {
-        let answer = ask("digest {file}")
-        if answer == null {
-            return Err(problem ?? "The Java helper stopped working")
-        }
+        let answer = ask("digest {file}") ?? return Err(problem ?? "The Java helper stopped working")
         if answer.get("ok")?.bool() != true {
             return Err(answer.get("error")?.text() ?? "Couldn't read {file}")
         }
@@ -548,10 +530,7 @@ class JavaClasses(let classpath: List<String>) {
 
     // The SHA-256 of a file, in hex, and its size
     fn sha256(file: String): Result<FileHash, String> {
-        let answer = ask("sha256 {file}")
-        if answer == null {
-            return Err(problem ?? "The Java helper stopped working")
-        }
+        let answer = ask("sha256 {file}") ?? return Err(problem ?? "The Java helper stopped working")
         return match answer.get("sha256")?.text() {
             null -> Err(answer.get("error")?.text() ?? "Couldn't read {file}")
             hex -> Ok(FileHash(hex, answer.get("size")?.int() ?? 0))
@@ -560,19 +539,13 @@ class JavaClasses(let classpath: List<String>) {
 
     // Extracts the zip (or jar) [zip] into the folder [to]
     fn unzip(zip: String, to: String): Result<Bool, String> {
-        let answer = ask("unzip {zip}\t{to}")
-        if answer == null {
-            return Err(problem ?? "The Java helper stopped working")
-        }
+        let answer = ask("unzip {zip}\t{to}") ?? return Err(problem ?? "The Java helper stopped working")
         return if answer.get("ok")?.bool() == true { Ok(true) } else { Err(answer.get("error")?.text() ?? "Couldn't unzip {zip}") }
     }
 
     // Copies a file
     fn copy(from: String, to: String): Result<Bool, String> {
-        let answer = ask("copy {from}\t{to}")
-        if answer == null {
-            return Err(problem ?? "The Java helper stopped working")
-        }
+        let answer = ask("copy {from}\t{to}") ?? return Err(problem ?? "The Java helper stopped working")
         return if answer.get("ok")?.bool() == true { Ok(true) } else { Err(answer.get("error")?.text() ?? "Couldn't copy {from}") }
     }
 
@@ -604,17 +577,11 @@ class JavaClasses(let classpath: List<String>) {
     }
 
     fn ask(request: String): Json? {
-        let h = start()
-        if h == null {
-            return null
-        }
+        let h = start() ?? return null
         if h.write(request + "\n").isErr() {
             return stopped()
         }
-        let line = h.readLine()
-        if line == null {
-            return stopped()
-        }
+        let line = h.readLine() ?? return stopped()
         return match parseJson(line) {
             Ok(json) -> json
             Err(_) -> stopped()
@@ -647,10 +614,7 @@ class JavaClasses(let classpath: List<String>) {
 
     // If [name] is a Java class too new for the Java running the helper, says so (instead of "can't find")
     fn tooNewMessage(name: String): String? {
-        let needed = tooNew[name]
-        if needed == null {
-            return null
-        }
+        let needed = tooNew[name] ?? return null
         return "The Java class {name} needs Java {needed}, but Zyn is running on Java {running}. " +
             "Run Zyn with Java {needed} or newer (set JAVA_HOME to it), or use a version of the library made for an older Java"
     }

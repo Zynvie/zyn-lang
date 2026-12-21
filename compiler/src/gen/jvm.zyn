@@ -548,10 +548,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
     }
 
     fn superInfo(info: ClassInfo): ClassInfo? {
-        let s = info.superclass
-        if s == null {
-            return null
-        }
+        let s = info.superclass ?? return null
         return checker.classInfo(simpleName(s) ?? "")
     }
 
@@ -566,10 +563,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
     }
 
     fn extendsJava(info: ClassInfo): Bool {
-        let s = info.superclass
-        if s == null {
-            return false
-        }
+        let s = info.superclass ?? return false
         if isJavaType(s) {
             return true
         }
@@ -989,10 +983,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         if isJavaType(t) {
             return canon(n)
         }
-        let si = checker.classInfo(n)
-        if si == null {
-            return canon(n)
-        }
+        let si = checker.classInfo(n) ?? return canon(n)
         return jc.javaClassName(si)
     }
 
@@ -2118,6 +2109,11 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             IsExpr(value, _, at, isId) -> return isCheck(value, at, isId)
             AsExpr(value, _, safe, at, asId) -> return castValue(value, safe, at, asId)
             TryExpr(value, at, _) -> return tryValue(value, at)
+            // `?? return x`: the jump's statements go where the right side's would, and its value is never used
+            JumpExpr(stmt, _, _) -> {
+                statement(stmt)
+                return plainCode("null", TObj)
+            }
             _ -> {}
         }
         jvmNotYet("this expression", e.pos())
@@ -2272,10 +2268,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             indented({ blockInto(elseBlock, t, r) })
         }
         emit("\}")
-        let name = r
-        if name == null {
-            return voidCode
-        }
+        let name = r ?? return voidCode
         return simpleCode(name, t)
     }
 
@@ -3012,10 +3005,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         emit("if (true) throw new zyn.runtime.ZynException(\"No branch of 'match' matched\");")
         indent = saved
         emit("\}")
-        let name = r
-        if name == null {
-            return voidCode
-        }
+        let name = r ?? return voidCode
         return simpleCode(name, t)
     }
 

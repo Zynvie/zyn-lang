@@ -115,6 +115,33 @@ fn initial(name: String?): Char {
 println(initial("Zyn"))
 ```
 
+### Leaving early: `?? return`
+
+The right side can also be `return`, `continue` or `break`. When the left side is `null`, the function returns (or the loop moves on, or ends) right there; otherwise you get the value, which is no longer nullable. It saves an `if x == null` for each value a function needs:
+
+```zyn
+data User(id: Int, name: String)
+
+let users = [User(1, "Ada"), User(2, "Grace")]
+
+fn nameOf(text: String): Result<String, String> {
+    let id = text.toIntOrNull() ?? return Err("'{text}' isn't a number")
+    let user = users.find({ it.id == id }) ?? return Err("no user {id}")
+    return Ok(user.name)
+}
+
+println(nameOf("2"))
+println(nameOf("two"))
+println(nameOf("7"))
+
+for text in ["1", "x", "2"] {
+    let n = text.toIntOrNull() ?? continue
+    println(n * 10)
+}
+```
+
+In a function that returns nothing, it's `?? return`, and a labeled loop takes `?? break@outer` or `?? continue@outer`. As everywhere, `return` can't be used in a lambda.
+
 ## Where nulls come from
 
 - **Map lookups**: `map[key]` is `null` when the key isn't there, so its type is `V?`.

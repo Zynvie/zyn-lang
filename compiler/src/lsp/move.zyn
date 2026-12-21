@@ -47,10 +47,7 @@ fn movableOf(src: Source, s: Stmt): Movable? {
     if found == null {
         return null
     }
-    let namePos = nameAfter(src, found.namePos, found.name)
-    if namePos == null {
-        return null
-    }
+    let namePos = nameAfter(src, found.namePos, found.name) ?? return null
     return Movable(found.stmt, found.name, namePos, found.start, found.isPrivate, found.what)
 }
 
@@ -99,10 +96,7 @@ fn targetFile(base: String, typed: String): String? {
 // Moves the declaration at [cursor] to [target] (whose text is [targetText], null if there's no such file).
 // [moduleOf] gives the module a file is imported as (null if the project can't import it)
 fn moveDeclarationTo(a: Analysis, cursor: Pos, target: String, targetText: String?, moduleOf: (String) -> String?, index: () -> SymbolIndex, analysisOf: (String) -> Analysis?): Result<Moved, String> {
-    let m = movableAt(a, cursor)
-    if m == null {
-        return Err("Put the cursor on the name of a top-level function, class, type or value")
-    }
+    let m = movableAt(a, cursor) ?? return Err("Put the cursor on the name of a top-level function, class, type or value")
     let program = a.program ?? []
     let src = Source(a)
     let sourceFile = fileOf(a.uri) ?? a.file
@@ -117,10 +111,7 @@ fn moveDeclarationTo(a: Analysis, cursor: Pos, target: String, targetText: Strin
     if sourceModule == null || targetModule == null {
         return Err("The project can't import {target}: it has to be in the project's source folder")
     }
-    let end = a.ends[stmtId(m.stmt)]
-    if end == null {
-        return Err("'{m.name}' isn't finished")
-    }
+    let end = a.ends[stmtId(m.stmt)] ?? return Err("'{m.name}' isn't finished")
     let lines = src.lines
     let lead = lines[m.start.line - 1].substring(0, charIndex(lines[m.start.line - 1], m.start.col - 1))
     if !lead.isBlank() || lines[end.line - 1].substring(charIndex(lines[end.line - 1], end.col - 1)).trim().isNotEmpty() {
@@ -148,10 +139,7 @@ fn moveDeclarationTo(a: Analysis, cursor: Pos, target: String, targetText: Strin
         }
     }
     var sourceText = kept.joinToString("\n")
-    let key = src.a.index().keyAt(a.uri, m.namePos.line, m.namePos.col)
-    if key == null {
-        return Err("'{m.name}' isn't known yet: save the file and try again")
-    }
+    let key = src.a.index().keyAt(a.uri, m.namePos.line, m.namePos.col) ?? return Err("'{m.name}' isn't known yet: save the file and try again")
     let uses = index().of(key).filter({ o -> !o.isDeclaration })
     let usedHere = uses.any({ o -> o.uri == a.uri && (o.line < first || o.line > end.line) && !isImportLine(lines, o.line) })
     if m.isPrivate && usedHere {
@@ -230,10 +218,7 @@ fn moveDeclarationTo(a: Analysis, cursor: Pos, target: String, targetText: Strin
         }
     }
     for uri in others {
-        let text = analysisOf(uri)?.text
-        if text == null {
-            continue
-        }
+        let text = analysisOf(uri)?.text ?? continue
         let path = sourceModule.split(".")
         let imports = importLines(text)
         let named = imports.find({ l -> !l.java && l.path == path && (l.names ?? []).contains(m.name) })
@@ -350,10 +335,7 @@ fn withoutImportLines(text: String): String {
 // [text] without [name] in its import from [module] (the whole import line goes if that's all it imports)
 fn withoutImported(text: String, module: String, name: String, java: Bool = false): String {
     let path = module.split(".")
-    let line = importLines(text).find({ l -> l.java == java && l.path == path && (l.names ?? []).contains(name) })
-    if line == null {
-        return text
-    }
+    let line = importLines(text).find({ l -> l.java == java && l.path == path && (l.names ?? []).contains(name) }) ?? return text
     let lines = text.lines()
     let rest = (line.names ?? []).filter({ n -> n != name })
     if rest.isEmpty() {

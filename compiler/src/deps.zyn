@@ -96,10 +96,7 @@ fn projectClasspaths(own: Project, offline: Bool, update: Bool, mayPrepare: Bool
     }
     let local = mutableMapOf<String, MutableList<String>>()
     for d in project.dependencies {
-        let paths = d.files
-        if paths == null {
-            continue
-        }
+        let paths = d.files ?? continue
         for path in paths {
             let entries = expandClasspath(path, project.dir)
             if entries.missing.isNotEmpty() {
@@ -136,10 +133,7 @@ fn projectClasspaths(own: Project, offline: Bool, update: Bool, mayPrepare: Bool
     let runtime = of(["implementation", "runtimeOnly"], ["compile", "runtime"])
     let tests = of(["implementation", "compileOnly", "runtimeOnly", "testImplementation"], ["compile", "provided", "system", "runtime", "test"])
     // The project's Java files come first: the Zyn code is compiled against them, and they run with it
-    let java = javaSourceClasses(project, compile, mayPrepare, log)
-    if java == null {
-        return Classpaths(compile, runtime, tests, libraries)
-    }
+    let java = javaSourceClasses(project, compile, mayPrepare, log) ?? return Classpaths(compile, runtime, tests, libraries)
     return Classpaths([java] + compile, [java] + runtime, [java] + tests, libraries)
 }
 

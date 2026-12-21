@@ -354,10 +354,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
         if conditional.any({ s -> within(start, s.start, s.end) }) {
             return
         }
-        let host = statementAround(start, end)
-        if host == null {
-            return
-        }
+        let host = statementAround(start, end) ?? return
         let s = host.stmt
         match s {
             // A loop's condition runs every time round
@@ -458,10 +455,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
                 _ -> {}
             }
         }
-        let inputs = inputsOf(span, ownerStmt)
-        if inputs == null {
-            return
-        }
+        let inputs = inputsOf(span, ownerStmt) ?? return
         let declared = output
         var returns = ""
         if declared != null {
@@ -497,10 +491,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
         }
         let owner = ownerOf(span)
         let ownerStmt = owner?.owner
-        let inputs = inputsOf(span, ownerStmt)
-        if inputs == null {
-            return
-        }
+        let inputs = inputsOf(span, ownerStmt) ?? return
         let returns = ": {show(type)}"
         let fnIndent = if ownerStmt != null { src.indentOf(stmtStart(ownerStmt).line) } else { "" }
         let name = freshName("extracted")
@@ -537,10 +528,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
 
     // The generic parameters the new function needs: the enclosing function's, if its types use them
     fn typeParamsFor(owner: Place?, inputs: List<Input>, returns: String): String {
-        let ownerStmt = owner?.owner
-        if ownerStmt == null {
-            return ""
-        }
+        let ownerStmt = owner?.owner ?? return ""
         let f: FnNode? = match ownerStmt {
             FnDecl(d) -> d
             _ -> null
@@ -620,10 +608,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
         if owner == null {
             owner = program.find({ s -> before(stmtStart(s), span.start) && before(span.end, stmtEnd(s) ?? span.start) })
         }
-        let o = owner
-        if o == null {
-            return null
-        }
+        let o = owner ?? return null
         let end = stmtEnd(o)
         return if end != null { Span(stmtStart(o), end) } else { null }
     }
@@ -757,10 +742,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
     }
 
     fn inlineThisCall(callExpr: Expr, args: List<Expr>, named: List<NamedArg>, name: String, at: Pos, out: MutableList<Intention>) {
-        let decl = c.definitions[at]
-        if decl == null {
-            return
-        }
+        let decl = c.definitions[at] ?? return
         // A top-level function of this file, with one expression for its body
         var target: FnNode? = null
         for s in program {
@@ -786,10 +768,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
             return
         }
         let bodyStart = startOf(body)
-        let bodyEnd = endOf(body)
-        if bodyEnd == null {
-            return
-        }
+        let bodyEnd = endOf(body) ?? return
         // Each parameter's argument
         let argTexts = mutableListOf<String>()
         let argExprs = mutableListOf<Expr?>()
@@ -803,10 +782,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
             }
             let given = arg
             if given != null {
-                let t = src.textOf(given)
-                if t == null {
-                    return
-                }
+                let t = src.textOf(given) ?? return
                 argTexts.add(t)
                 argExprs.add(given)
             } else {
@@ -897,6 +873,12 @@ fn children(e: Expr): List<Expr> {
             out.add(entry.value)
         }
         TryExpr(value, _, _) -> out.add(value)
+        JumpExpr(s, _, _) -> match s {
+            ReturnStmt(value, _, _) -> if value != null {
+                out.add(value)
+            }
+            _ -> {}
+        }
         IsExpr(value, _, _, _) -> out.add(value)
         AsExpr(value, _, _, _, _) -> out.add(value)
         StringTemplate(parts, _, _) -> for part in parts {
@@ -945,6 +927,7 @@ fn binding(e: Expr): Int = match e {
     MatchExpr(_, _, _, _) -> 0
     Lambda(_, _, _, _) -> 0
     TryExpr(_, _, _) -> 0
+    JumpExpr(_, _, _) -> 0
     _ -> 100
 }
 
@@ -1157,29 +1140,20 @@ fn callSites(key: SymbolKey, index: SymbolIndex, analysisOf: (String) -> Analysi
                 _ -> {}
             }
         }
-        let found = site
-        if found == null {
-            return null
-        }
+        let found = site ?? return null
         result.add(found)
     }
     return result
 }
 
 fn callSite(uri: String, src: Source, call: CallNode): CallSite? {
-    let close = callClose(src, call)
-    if close == null {
-        return null
-    }
+    let close = callClose(src, call) ?? return null
     let piped = src.indexAt(call.pos) >= 0 && src.tokens[src.indexAt(call.pos)].type == PIPE
     let args = mutableListOf<ArgAt>()
     var trailing = false
     for i in 0..<call.args.size {
         let arg = call.args[i]
-        let end = src.endOf(arg)
-        if end == null {
-            return null
-        }
+        let end = src.endOf(arg) ?? return null
         let start = startOf(arg)
         if piped && i == 0 {
             continue
@@ -1202,10 +1176,7 @@ fn callSite(uri: String, src: Source, call: CallNode): CallSite? {
 
 // The ')' that ends [call]'s arguments
 fn callClose(src: Source, call: CallNode): Pos? {
-    let calleeEnd = src.endOf(call.callee)
-    if calleeEnd == null {
-        return null
-    }
+    let calleeEnd = src.endOf(call.callee) ?? return null
     var i = src.indexFrom(calleeEnd)
     if i < 0 || src.tokens[i].type != LPAREN {
         return null
@@ -1263,26 +1234,14 @@ fn changeSignature(src: Source, c: Checker, f: FnNode, klass: ClassNode?, cursor
     if at < 0 || f.isOverride || f.isOpen || f.isAbstract || inInterface || f.params.any({ p -> p.vararg }) {
         return
     }
-    let namePos = nameAfter(src, f.pos, f.name)
-    if namePos == null {
-        return
-    }
-    let key = src.a.index().keyAt(src.a.uri, namePos.line, namePos.col)
-    if key == null {
-        return
-    }
+    let namePos = nameAfter(src, f.pos, f.name) ?? return
+    let key = src.a.index().keyAt(src.a.uri, namePos.line, namePos.col) ?? return
     let spans = mutableListOf<Span>()
     for p in f.params {
-        let end = paramEnd(src, p.pos)
-        if end == null {
-            return
-        }
+        let end = paramEnd(src, p.pos) ?? return
         spans.add(Span(p.pos, end))
     }
-    let sites = callSites(key, index(), analysisOf)
-    if sites == null {
-        return
-    }
+    let sites = callSites(key, index(), analysisOf) ?? return
     let name = f.params[at].name
     if at > 0 {
         offer(moveParameter(src, f, spans, sites, at - 1), "Move parameter '{name}' left", out)
@@ -1513,10 +1472,7 @@ fn signatureAt(a: Analysis, cursor: Pos): SignatureAt? {
 }
 
 fn signatureOf(src: Source, f: FnNode, klass: ClassNode?, cursor: Pos): SignatureAt? {
-    let namePos = nameAfter(src, f.pos, f.name)
-    if namePos == null {
-        return null
-    }
+    let namePos = nameAfter(src, f.pos, f.name) ?? return null
     let onIt = onName(cursor, namePos, f.name) || f.params.any({ p -> onName(cursor, p.pos, p.name) })
     if !onIt || f.isOverride || f.isOpen || f.isAbstract || (klass != null && klass.isInterface) || f.params.any({ p -> p.vararg }) || f.isOperator || f.isProperty {
         return null
@@ -1552,10 +1508,7 @@ fn signatureOf(src: Source, f: FnNode, klass: ClassNode?, cursor: Pos): Signatur
     let closeParen = src.tokens[closeIndex].pos
     let spans = mutableListOf<Span>()
     for p in f.params {
-        let end = paramEnd(src, p.pos)
-        if end == null {
-            return null
-        }
+        let end = paramEnd(src, p.pos) ?? return null
         spans.add(Span(p.pos, end))
     }
     // `: Type` after the parentheses, up to the body
@@ -1751,10 +1704,7 @@ fn changeSignatureTo(a: Analysis, cursor: Pos, typed: String, index: () -> Symbo
     if key == null {
         return Err("'{f.name}' couldn't be found in the project's index")
     }
-    let sites = callSites(key, index(), analysisOf)
-    if sites == null {
-        return Err("'{f.name}' is used in a way that isn't a call (passed as a value, say), which can't be changed with it")
-    }
+    let sites = callSites(key, index(), analysisOf) ?? return Err("'{f.name}' is used in a way that isn't a call (passed as a value, say), which can't be changed with it")
     let edits = EditsByFile()
     // The declaration
     edits.add(a.uri, change(Pos(at.openParen.line, at.openParen.col + 1, at.openParen.file), at.closeParen, signature.params.map({ p -> p.text }).joinToString(", ")))
@@ -1819,10 +1769,7 @@ fn changeSignatureTo(a: Analysis, cursor: Pos, typed: String, index: () -> Symbo
                 parts.add(value)
             }
         }
-        let close = callClose(site.src, site.call)
-        if close == null {
-            return Err("A call of '{f.name}' couldn't be read ({where})")
-        }
+        let close = callClose(site.src, site.call) ?? return Err("A call of '{f.name}' couldn't be read ({where})")
         let text = parts.joinToString(", ")
         if site.args.isNotEmpty() {
             edits.add(site.uri, change(site.args.first().start, site.args.last().end, text))

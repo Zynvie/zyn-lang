@@ -43,10 +43,7 @@ data SemanticToken(line: Int, col: Int, length: Int, type: String, mods: List<St
 // whether it's being declared, whether it can't change, and whether it's built in
 // The tokens of lines [fromLine] to [toLine] (counting from 1), all of them unless given
 fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2147483647): Json {
-    let c = a.checker
-    if c == null {
-        return jobj(["data": jarray([])])
-    }
+    let c = a.checker ?? return jobj(["data": jarray([])])
     // "line:col" -> the token; the first classification of a place wins
     let tokens = mutableMapOf<String, SemanticToken>()
     let put = { line: Int, col: Int, length: Int, type: String, mods: List<String> ->
@@ -58,10 +55,7 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
     // Names of Zyn declarations: from the index, with what they are
     let index = a.index()
     for key, occurrences in index.occurrences {
-        let kind = index.kinds[key]
-        if kind == null {
-            continue
-        }
+        let kind = index.kinds[key] ?? continue
         for o in occurrences {
             if o.uri != uri {
                 continue
@@ -314,10 +308,7 @@ fn formatted(text: String, uri: String): String? {
 // is changed if it ends on one of the lines (the line breaks and indentation before a line belong to it, and
 // spaces at the end of the last line to the line after it)
 fn rangeFormattingEdits(text: String, uri: String, fromLine: Int, toLine: Int): Json {
-    let f = formatted(text, uri)
-    if f == null {
-        return jarray([])
-    }
+    let f = formatted(text, uri) ?? return jarray([])
     let old = text.toList()
     let new = f.toList()
     let edits = mutableListOf<Json>()
@@ -598,10 +589,7 @@ data Hint(line: Int, col: Int, label: String, kind: Int)
 // Hints between the code: `: Type` after names whose type is inferred (let and var without a type, lambda
 // parameters, loop variables), unless the value makes it obvious; and `name:` before literal arguments
 fn inlayHintsOf(a: Analysis, params: Json, typeHints: Bool, parameterHints: Bool): Json {
-    let c = a.checker
-    if c == null {
-        return jarray([])
-    }
+    let c = a.checker ?? return jarray([])
     let r = params.get("range")
     let firstLine = (r?.get("start")?.get("line")?.int() ?? 0) + 1
     let endLine = r?.get("end")?.get("line")?.int()

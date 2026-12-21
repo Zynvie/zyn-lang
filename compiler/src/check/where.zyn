@@ -61,10 +61,7 @@ fn evaluateKnown(e: Expr, names: Map<String, Known>): Known? = match e {
             match part {
                 TextChunk(text) -> sb.append(text)
                 ExprChunk(inner) -> {
-                    let v = evaluateKnown(inner, names)
-                    if v == null {
-                        return null
-                    }
+                    let v = evaluateKnown(inner, names) ?? return null
                     sb.append(match v {
                         KnownString(s) -> s
                         KnownChar(c) -> "{c}"
@@ -109,10 +106,7 @@ fn evaluateKnown(e: Expr, names: Map<String, Known>): Known? = match e {
                 let receiver = evaluateKnown(obj, names)
                 let args = mutableListOf<Known>()
                 for a in c.args {
-                    let v = evaluateKnown(a, names)
-                    if v == null {
-                        return null
-                    }
+                    let v = evaluateKnown(a, names) ?? return null
                     args.add(v)
                 }
                 match receiver {
@@ -210,10 +204,7 @@ fn binaryKnown(leftExpr: Expr, op: TokenType, rightExpr: Expr, names: Map<String
         _ -> {}
     }
     if op == LT || op == LT_EQ || op == GT || op == GT_EQ {
-        let c = compareKnown(a, b)
-        if c == null {
-            return null
-        }
+        let c = compareKnown(a, b) ?? return null
         return KnownBool(match op {
             LT -> c < 0
             LT_EQ -> c <= 0

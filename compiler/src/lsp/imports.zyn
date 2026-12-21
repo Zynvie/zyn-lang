@@ -208,10 +208,7 @@ fn addImport(text: String, module: String, name: String, java: Bool): TextChange
         let blankAfter = first < lines.size && !lines[first].isBlank()
         return TextChange(first, 0, first, 0, newLine + "\n" + (if blankAfter { "\n" } else { "" }))
     }
-    let after = imports.filter({ l -> lines[l.line].trim() < newLine }).lastOrNull()
-    if after == null {
-        return TextChange(imports.first().line, 0, imports.first().line, 0, newLine + "\n")
-    }
+    let after = imports.filter({ l -> lines[l.line].trim() < newLine }).lastOrNull() ?? return TextChange(imports.first().line, 0, imports.first().line, 0, newLine + "\n")
     let end = utf16Units(lines[after.endLine])
     return TextChange(after.endLine, end, after.endLine, end, "\n" + newLine)
 }

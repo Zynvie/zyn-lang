@@ -133,10 +133,7 @@ let PREVIEW_LENGTH = 300
 fn runDebugAdapter(prepare: (Launch, (String) -> Unit) -> Result<Prepared, String>): Int {
     let adapter = DebugAdapter(prepare)
     while true {
-        let message = adapter.next()
-        if message == null {
-            return 0
-        }
+        let message = adapter.next() ?? return 0
         adapter.handle(message)
     }
     return 0
@@ -254,10 +251,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         while true {
             var length = -1
             while true {
-                let line = readLine()
-                if line == null {
-                    return null
-                }
+                let line = readLine() ?? return null
                 if line.isEmpty() {
                     break
                 }
@@ -268,10 +262,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             if length < 0 {
                 continue
             }
-            let body = readInput(length)
-            if body == null {
-                return null
-            }
+            let body = readInput(length) ?? return null
             match parseJson(body) {
                 Ok(message) -> return message
                 Err(_) -> {}
@@ -891,10 +882,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             if owner != null {
                 return "{owner.name}.{frame.name}" == name
             }
-            let up = scope.parent
-            if up == null {
-                return false
-            }
+            let up = scope.parent ?? return false
             scope = up
         }
         return false
@@ -1130,10 +1118,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         var env: Env? = frame.scope
         var top: Env? = null
         while true {
-            let e = env
-            if e == null {
-                break
-            }
+            let e = env ?? break
             if isFileScope(i, e) {
                 top = e
                 break
@@ -1316,10 +1301,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     // A value as the editor shows it: strings in quotes, long ones cut short
     fn preview(value: Any?): String {
-        let i = interpreter
-        if i == null {
-            return ""
-        }
+        let i = interpreter ?? return ""
         let text = i.show(value).replace("\n", "\\n")
         return if text.length > PREVIEW_LENGTH { text.substring(0, PREVIEW_LENGTH) + "…" } else { text }
     }
@@ -1682,10 +1664,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     // The frame of the past with the editor's [id], or null in the present
     fn pastFrame(id: Int?): FrameShot? {
-        let step = pastStep()
-        if step == null {
-            return null
-        }
+        let step = pastStep() ?? return null
         let n = if id == null { 1 } else { id % FRAME_IDS }
         return if n >= 1 && n <= step.frames.size { step.frames[n - 1] } else { null }
     }
@@ -1699,10 +1678,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     // out), or a line with a breakpoint (RUN). Breakpoints' conditions can't be worked out in the past
     fn stopsAt(step: Step, how: Int, thread: Int, depth: Int): Bool {
         if how == RUN {
-            let f = step.frames.firstOrNull()
-            if f == null {
-                return false
-            }
+            let f = step.frames.firstOrNull() ?? return false
             return (breakpoints[pathKey(fileOf(f.pos.file))] ?? []).any({ b -> b.line == f.pos.line && b.logMessage == null })
         }
         if step.threadId != thread {
@@ -1791,10 +1767,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
 
     // The path of a file in positions ("main.zyn", or a module's "utils/text.zyn")
     fn fileOf(file: String): String {
-        let t = target
-        if t == null {
-            return file
-        }
+        let t = target ?? return file
         return if file == t.name { t.path } else { normalize("{t.root}/{file}") }
     }
 }
@@ -1816,10 +1789,7 @@ fn hitFits(condition: String, hits: Int): Bool {
     let c = condition.trim()
     for op in [">=", "<=", "==", ">", "<", "%", "="] {
         if c.startsWith(op) {
-            let n = c.substring(op.length).trim().toIntOrNull()
-            if n == null {
-                return true
-            }
+            let n = c.substring(op.length).trim().toIntOrNull() ?? return true
             return match op {
                 ">=" -> hits >= n
                 "<=" -> hits <= n

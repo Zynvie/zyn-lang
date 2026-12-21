@@ -104,10 +104,7 @@ fn outerText(src: Source, e: Expr): String? {
 
 // The text of [e], in parentheses unless it's a single term
 fn asOperand(src: Source, e: Expr): String? {
-    let t = outerText(src, e)
-    if t == null {
-        return null
-    }
+    let t = outerText(src, e) ?? return null
     return if parenthesized.containsKey(e.id()) || isTerm(e) { t } else { "({t})" }
 }
 
@@ -135,10 +132,7 @@ fn blockSpan(src: Source, b: Block): BlockText? {
     if k < 0 || src.tokens[k].type != LBRACE {
         return null
     }
-    let span = src.braces(b.pos)
-    if span == null {
-        return null
-    }
+    let span = src.braces(b.pos) ?? return null
     return BlockText(span.start, span.end, span.text)
 }
 
@@ -217,10 +211,7 @@ fn flipBinary(src: Source, c: Checker, l: Expr, op: Token, r: Expr, out: Mutable
 }
 
 fn isNumber(c: Checker, e: Expr): Bool {
-    let t = c.exprTypes[e.id()]
-    if t == null {
-        return false
-    }
+    let t = c.exprTypes[e.id()] ?? return false
     let n = norm(t)
     return n == tInt || n == tFloat
 }
@@ -379,10 +370,7 @@ fn ifRewrites(src: Source, e: Expr, condition: Expr, thenBlock: Block, elseBlock
 
 // [e] as one side of `&&`: in parentheses if it's an `||`
 fn andOperand(src: Source, e: Expr): String? {
-    let t = outerText(src, e)
-    if t == null {
-        return null
-    }
+    let t = outerText(src, e) ?? return null
     if !parenthesized.containsKey(e.id()) {
         match e {
             Binary(_, op, _, _, _) -> if op.type == OR_OR {
@@ -444,10 +432,7 @@ fn elseIfRewrite(src: Source, elseBlock: Block, out: MutableList<Intention>) {
     if span == null || inner == null || !(inner is IfExpr) {
         return
     }
-    let innerText = src.textOf(inner)
-    if innerText == null {
-        return
-    }
+    let innerText = src.textOf(inner) ?? return
     out.add(Intention("Replace with 'else if'", "refactor.rewrite", [change(span.start, span.end, indentLess(innerText, 4))]))
 }
 
@@ -580,10 +565,7 @@ fn forEachToFor(src: Source, callee: Expr, args: List<Expr>, out: MutableList<In
                 }
                 out.add(Intention("Replace 'forEach' with 'for'", "refactor.rewrite", edits))
             } else if params.size == 1 && params[0].type == null {
-                let arrow = arrowAfter(src, params[0].pos)
-                if arrow == null {
-                    return
-                }
+                let arrow = arrowAfter(src, params[0].pos) ?? return
                 out.add(Intention("Replace 'forEach' with 'for'", "refactor.rewrite",
                     [change(start, arrow, "for {params[0].name} in {objText} \{")]))
             }
@@ -727,6 +709,7 @@ fn itInExpr(e: Expr, out: MutableList<Pos>) {
             }
         }
         TryExpr(x, _, _) -> itInExpr(x, out)
+        JumpExpr(s, _, _) -> itInStmt(s, out)
         IsExpr(x, _, _, _) -> itInExpr(x, out)
         AsExpr(x, _, _, _, _) -> itInExpr(x, out)
         _ -> {}
@@ -756,10 +739,7 @@ fn lambdaRewrites(src: Source, c: Checker, e: Expr, params: List<Param>?, body: 
         return
     }
     let name = params[0].name
-    let arrow = arrowAfter(src, params[0].pos)
-    if arrow == null {
-        return
-    }
+    let arrow = arrowAfter(src, params[0].pos) ?? return
     // Its uses: the variables with its name, unless a lambda inside has its own `it` (which would change meaning)
     let all = mutableListOf<Expr>()
     for s in body.statements {
@@ -1064,10 +1044,7 @@ fn bodyRewrites(src: Source, d: FnNode, out: MutableList<Intention>) {
     }
     let indent = src.indentOf(d.pos.line)
     if d.expressionBody {
-        let value = onlyExpr(d.body)
-        if value == null {
-            return
-        }
+        let value = onlyExpr(d.body) ?? return
         let start = outerStart(value)
         let end = outerEnd(src, value)
         let text = outerText(src, value)
@@ -1093,9 +1070,6 @@ fn bodyRewrites(src: Source, d: FnNode, out: MutableList<Intention>) {
     if value == null || span == null {
         return
     }
-    let text = outerText(src, value)
-    if text == null {
-        return
-    }
+    let text = outerText(src, value) ?? return
     out.add(Intention("Convert to expression body", "refactor.rewrite", [change(span.start, span.end, "= " + indentLess(text, 4))]))
 }

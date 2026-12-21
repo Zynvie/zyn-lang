@@ -80,10 +80,7 @@ class Source(let a: Analysis) {
 
     // The whole `{ ... }` that starts at the `{` at [open]: its text and where it ends (just after the `}`)
     fn braces(start: Pos): BraceSpan? {
-        let close = closingBrace(tokens, start.line, start.col)
-        if close == null {
-            return null
-        }
+        let close = closingBrace(tokens, start.line, start.col) ?? return null
         let end = Pos(close.line, close.col + 1, start.file)
         return BraceSpan(start, end, slice(start, end))
     }
@@ -205,6 +202,7 @@ fn walkExpr(e: Expr, out: MutableList<Expr>) {
             }
         }
         TryExpr(value, _, _) -> walkExpr(value, out)
+        JumpExpr(s, _, _) -> walkStmt(s, out)
         IsExpr(value, _, _, _) -> walkExpr(value, out)
         AsExpr(value, _, _, _, _) -> walkExpr(value, out)
         _ -> {}
@@ -279,10 +277,7 @@ fn letTypeIntentions(src: Source, c: Checker, d: LetDecl, cursor: Pos, out: Muta
         return
     }
     let nameEnd = tokenEnd(src.tokens[k + 1])
-    let t = c.exprTypes[d.value.id()]
-    if t == null {
-        return
-    }
+    let t = c.exprTypes[d.value.id()] ?? return
     let type = t
     let written = d.type
     if written == null {
@@ -344,10 +339,7 @@ fn returnTypeIntention(src: Source, c: Checker, f: FnNode, cursor: Pos, out: Mut
     if cursor.col > eqAt.col {
         return
     }
-    let sig = c.fnSigs[f.id]
-    if sig == null {
-        return
-    }
+    let sig = c.fnSigs[f.id] ?? return
     let ret = sig.ret
     if c.hasUnknowns(ret) || norm(ret) == tUnit || norm(ret) == tNothing {
         return
@@ -371,10 +363,7 @@ fn interpolationIntention(src: Source, c: Checker, exprs: List<Expr>, cursor: Po
             outer = e
         }
     }
-    let whole = outer
-    if whole == null {
-        return
-    }
+    let whole = outer ?? return
     let parts = mutableListOf<Expr>()
     collectConcat(whole, isConcat, parts)
     let text = StringBuilder()
@@ -438,10 +427,7 @@ fn invertIfIntention(src: Source, e: Expr, cursor: Pos, out: MutableList<Intenti
     if elseBlock == null || p.elseIf {
         return
     }
-    let negated = negation(src, p.condition)
-    if negated == null {
-        return
-    }
+    let negated = negation(src, p.condition) ?? return
     let other = elseBlock
     out.add(Intention("Invert the 'if' condition", "refactor.rewrite", [
         change(startOf(p.condition), p.conditionEnd, negated),
@@ -456,18 +442,12 @@ class IfParts(let condition: Expr, let conditionEnd: Pos, let thenBlock: BraceSp
 fn ifParts(src: Source, e: Expr): IfParts? {
     match e {
         IfExpr(condition, _, elseBlock, _, _) -> {
-            let condEnd = src.endOf(condition)
-            if condEnd == null {
-                return null
-            }
+            let condEnd = src.endOf(condition) ?? return null
             let brace = src.indexFrom(condEnd)
             if brace < 0 || src.tokens[brace].type != LBRACE {
                 return null
             }
-            let thenBlock = src.braces(src.tokens[brace].pos)
-            if thenBlock == null {
-                return null
-            }
+            let thenBlock = src.braces(src.tokens[brace].pos) ?? return null
             let then = thenBlock
             if elseBlock == null {
                 return IfParts(condition, condEnd, then, null, false, null)
@@ -500,10 +480,7 @@ fn ifParts(src: Source, e: Expr): IfParts? {
 
 // The opposite of a condition, as code: `a == b` -> `a != b`, `!x` -> `x`, `ready` -> `!ready`, others in `!( )`
 fn negation(src: Source, e: Expr): String? {
-    let code = src.textOf(e)
-    if code == null {
-        return null
-    }
+    let code = src.textOf(e) ?? return null
     match e {
         Binary(left, op, right, _, _) -> {
             let opposite = match op.type {
@@ -553,10 +530,7 @@ fn ifToMatchIntention(src: Source, c: Checker, e: Expr, cursor: Pos, out: Mutabl
     var finished = false
     while !finished {
         let p = parts ?? panic("unreachable")
-        let found = equalityTest(src, c, p.condition)
-        if found == null {
-            return
-        }
+        let found = equalityTest(src, c, p.condition) ?? return
         let t = found
         if subject == null {
             subject = t.subject
@@ -566,10 +540,7 @@ fn ifToMatchIntention(src: Source, c: Checker, e: Expr, cursor: Pos, out: Mutabl
         arms.add("{t.pattern} -> {shifted(p.thenBlock.text, "    ")}")
         let elseBlock = p.elseBlock
         if p.elseIf {
-            let inner = p.elseIfExpr
-            if inner == null {
-                return
-            }
+            let inner = p.elseIfExpr ?? return
             parts = ifParts(src, inner)
             if parts == null {
                 return
@@ -684,10 +655,7 @@ fn matchToIfIntention(src: Source, c: Checker, e: Expr, out: MutableList<Intenti
                 if arrow < 0 {
                     return
                 }
-                let body = armBody(src, arm, arrow, indent)
-                if body == null {
-                    return
-                }
+                let body = armBody(src, arm, arrow, indent) ?? return
                 if wildcard {
                     out2.append(" else ").append(body)
                     continue
@@ -736,10 +704,7 @@ fn armBody(src: Source, arm: MatchArm, arrow: Int, indent: String): String? {
     if statements.size != 1 {
         return null
     }
-    let end = src.a.ends[stmtId(statements[0])]
-    if end == null {
-        return null
-    }
+    let end = src.a.ends[stmtId(statements[0])] ?? return null
     let code = src.slice(src.tokens[next].pos, end)
     return "\{\n{indent}    {code}\n{indent}\}"
 }
@@ -771,10 +736,7 @@ fn overrideIntentions(src: Source, c: Checker, program: List<Stmt>, cursor: Pos,
             _ -> {}
         }
     }
-    let klass = found
-    if klass == null {
-        return
-    }
+    let klass = found ?? return
     let info = match c.declInfos[klass.id] {
         IsClass(i) -> i
         _ -> null
@@ -800,10 +762,7 @@ fn overrideIntentions(src: Source, c: Checker, program: List<Stmt>, cursor: Pos,
 // The quick fix for a call of a function that doesn't exist: `fn name(...)` (or a class, for a capitalized name),
 // after the declaration the call is in
 fn createFromUsage(a: Analysis, call: UnknownCall, at: Pos): Intention? {
-    let program = a.program
-    if program == null {
-        return null
-    }
+    let program = a.program ?? return null
     let lines = a.text.lines()
     // The top-level declaration the call is in
     var after: Pos? = null

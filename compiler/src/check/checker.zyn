@@ -409,10 +409,7 @@ class Checker(let loader: ModuleLoader) {
 
     // Where property or method [name] of class type [t] is declared
     fn memberPos(t: Type, name: String): Pos? {
-        let typeName = simpleName(nonNull(t))
-        if typeName == null {
-            return null
-        }
+        let typeName = simpleName(nonNull(t)) ?? return null
         let found = findMethod(nonNull(t), name)
         if found != null {
             return found.method.decl().pos
@@ -490,10 +487,7 @@ class Checker(let loader: ModuleLoader) {
     // Everything that can follow `value.` for a value of type [t]: properties and methods
     fn memberDetails(t: Type, nodeId: Int = -1): List<MemberInfo> {
         let n = norm(nonNull(t))
-        let typeName = simpleName(n)
-        if typeName == null {
-            return []
-        }
+        let typeName = simpleName(n) ?? return []
         let names = mutableListOf<String>()
         addAllNew(names, memberNames(n))
         // Java getters read like properties: getServer() is also `server`, isOp() is `isOp`
@@ -568,27 +562,18 @@ class Checker(let loader: ModuleLoader) {
 
     // Where the type of a value of type [t] is declared (for "go to type definition"), if it's a Zyn type
     fn typeDeclaration(t: Type): Pos? {
-        let name = simpleName(nonNull(t))
-        if name == null {
-            return null
-        }
+        let name = simpleName(nonNull(t)) ?? return null
         return typeDeclPos(zynType(name))
     }
 
     // The patterns a `match` on a [t] needs, one per case: an enum's variants (with their fields named, like
     // `Circle(radius)`), or true and false. Null for types whose values can't all be listed
     fn matchCases(t: Type): List<String>? {
-        let name = simpleName(t)
-        if name == null {
-            return null
-        }
+        let name = simpleName(t) ?? return null
         if name == "Bool" {
             return ["true", "false"]
         }
-        let info = enumOf(zynType(name))
-        if info == null {
-            return null
-        }
+        let info = enumOf(zynType(name)) ?? return null
         return info.variants.map({ v ->
             let fields = v.fields
             if fields == null { v.name } else { "{v.name}({fields.map({ f -> f.name }).joinToString(", ")})" }
@@ -742,17 +727,11 @@ class Checker(let loader: ModuleLoader) {
 
     // The class that declares property [name] of class type [t] (which may inherit it)
     fn propertyOwner(t: Type, name: String): ClassInfo? {
-        let info = classInfoOf(t)
-        if info == null {
-            return null
-        }
+        let info = classInfoOf(t) ?? return null
         if info.properties.containsKey(name) {
             return info
         }
-        let superclass = info.superclass
-        if superclass == null {
-            return null
-        }
+        let superclass = info.superclass ?? return null
         return propertyOwner(superclass, name)
     }
 
@@ -929,10 +908,7 @@ class Checker(let loader: ModuleLoader) {
         for stmt in program {
             match stmt {
                 FnDecl(main) if main.name == "main" && main.receiver == null -> {
-                    let sig = fnSigs[main.id]
-                    if sig == null {
-                        return
-                    }
+                    let sig = fnSigs[main.id] ?? return
                     let ok = match sig.params.size {
                         0 -> true
                         1 -> sameType(sig.params[0].type, listOfType(tString)) && !main.params[0].vararg
@@ -1391,10 +1367,7 @@ class Checker(let loader: ModuleLoader) {
             return
         }
         for sym in s.symbols.values {
-            let v = varOf(sym)
-            if v == null {
-                continue
-            }
+            let v = varOf(sym) ?? continue
             let kind = v.warnAs
             let at = v.pos
             if kind == null || v.origin != null || v.name.startsWith("_") || at == null {
@@ -1667,10 +1640,7 @@ class Checker(let loader: ModuleLoader) {
     // The properties and methods a value of type [t] has
     fn memberNames(t: Type): List<String> {
         let n = norm(nonNull(t))
-        let name = simpleName(n)
-        if name == null {
-            return []
-        }
+        let name = simpleName(n) ?? return []
         let names = mutableListOf<String>()
         let info = classInfoOf(n)
         if info != null {
@@ -1744,10 +1714,7 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn extensionFits(n: Type, f: FnInfo): Bool {
-        let receiver = sigOf(f).receiver
-        if receiver == null {
-            return false
-        }
+        let receiver = sigOf(f).receiver ?? return false
         return receiverFits(n, receiver, sigOf(f))
     }
 
@@ -1792,10 +1759,7 @@ class Checker(let loader: ModuleLoader) {
 
     // The Java class with this name, or null. Stops if it uses a class that isn't on the classpath
     fn javaClass(name: String): JavaClass? {
-        let c = loader.java.find(name)
-        if c == null {
-            return null
-        }
+        let c = loader.java.find(name) ?? return null
         let needs = c.needs
         if needs != null {
             stop("Import error", "Java's {javaShortName(c.name)} needs the class {needs}, which isn't on the classpath. Add the jar that has it to --classpath", javaPos)
@@ -2217,24 +2181,15 @@ class Checker(let loader: ModuleLoader) {
     // For a Java interface with one abstract method (Runnable, Comparator<T>, ...): the interface and the function type it stands for
     fn samFor(expected: Type): JavaSam? {
         let t = norm(nonNull(expected))
-        let c = javaClassOf(t)
-        if c == null {
-            return null
-        }
-        let m = javaSamMethod(c)
-        if m == null {
-            return null
-        }
+        let c = javaClassOf(t) ?? return null
+        let m = javaSamMethod(c) ?? return null
         let vars = varsFor(t, m.declaring)
         return JavaSam(c, FnType(m.params.map({ p -> javaType(p.type, vars) }), javaType(m.returns, vars)))
     }
 
     // `class MyPlugin : JavaPlugin()` or `class Handler : Listener`
     fn javaSuper(info: ClassInfo, t: Type, ref: SuperRef) {
-        let c = javaClassOf(t)
-        if c == null {
-            return
-        }
+        let c = javaClassOf(t) ?? return
         usesJava = true
         if c.isInterface {
             if ref.args != null {
@@ -2255,10 +2210,7 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn javaSuperConstructor(info: ClassInfo, superclass: Type, ref: SuperRef) {
-        let c = javaClassOf(superclass)
-        if c == null {
-            return
-        }
+        let c = javaClassOf(superclass) ?? return
         let ctors = javaConstructors(c, true)
         if ctors.isEmpty() {
             error("'{show(superclass)}' has no constructor a subclass can call", ref.pos)
@@ -2514,10 +2466,7 @@ class Checker(let loader: ModuleLoader) {
             }
             let result = mutableListOf<AnnValue>()
             for item in items {
-                let v = annotationValue(item, itemType)
-                if v == null {
-                    return null
-                }
+                let v = annotationValue(item, itemType) ?? return null
                 result.add(v)
             }
             return AnnList(result)
@@ -2823,10 +2772,7 @@ class Checker(let loader: ModuleLoader) {
             let enumInfo = enumOf(type)
             if enumInfo != null {
                 for v in enumInfo.variants {
-                    let vSym = ms.symbols[v.name]
-                    if vSym == null {
-                        continue
-                    }
+                    let vSym = ms.symbols[v.name] ?? continue
                     let existing = scope.symbols[v.name]
                     if existing == vSym {
                         continue
@@ -2964,10 +2910,7 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn variantSym(v: VariantInfo, params: List<Param>, decl: EnumNode): Sym {
-        let fields = v.fields
-        if fields == null {
-            return UnitVariantSym(v)
-        }
+        let fields = v.fields ?? return UnitVariantSym(v)
         let sigParams = mutableListOf<SigParam>()
         for i in 0..<minOf(params.size, fields.size) {
             sigParams.add(SigParam(fields[i].name, fields[i].type, params[i].default != null, false))
@@ -2979,10 +2922,7 @@ class Checker(let loader: ModuleLoader) {
     fn checkDefaults(params: List<Param>, fields: List<Field>) {
         for i in 0..<minOf(params.size, fields.size) {
             let p = params[i]
-            let d = p.default
-            if d == null {
-                continue
-            }
+            let d = p.default ?? continue
             let t = checkExpr(d, fields[i].type)
             if !assignable(t, fields[i].type) {
                 error("The default for '{p.name}' must be {show(fields[i].type)}, but got {show(t)}", d.pos())
@@ -3770,6 +3710,10 @@ class Checker(let loader: ModuleLoader) {
         }
         AsExpr(value, target, safe, at, asId) -> castType(value, target, safe, at, asId)
         TryExpr(value, at, _) -> tryType(value, at)
+        JumpExpr(stmt, _, _) -> {
+            checkStatement(stmt)
+            tNothing
+        }
         ThisExpr(at, _) -> {
             let t = thisType()
             if t == null {
@@ -4032,10 +3976,7 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn classInfoOf(t: Type): ClassInfo? {
-        let name = simpleName(t)
-        if name == null {
-            return null
-        }
+        let name = simpleName(t) ?? return null
         return classOf(zynType(name))
     }
 
@@ -4047,10 +3988,7 @@ class Checker(let loader: ModuleLoader) {
         if javaC != null {
             return javaSupertypes(javaC, t)
         }
-        let info = classInfoOf(t)
-        if info == null {
-            return []
-        }
+        let info = classInfoOf(t) ?? return []
         let map = argsMap(info, t)
         let result = mutableListOf<Type>()
         let superclass = info.superclass
@@ -4065,27 +4003,18 @@ class Checker(let loader: ModuleLoader) {
 
     // A property of a class type (including inherited ones), with its type
     fn findProperty(t: Type, name: String): FoundProperty? {
-        let info = classInfoOf(t)
-        if info == null {
-            return null
-        }
+        let info = classInfoOf(t) ?? return null
         let p = info.properties[name]
         if p != null {
             return FoundProperty(p, substitute(propertyType(info, p), argsMap(info, t)))
         }
-        let superclass = info.superclass
-        if superclass == null {
-            return null
-        }
+        let superclass = info.superclass ?? return null
         return findProperty(substitute(superclass, argsMap(info, t)), name)
     }
 
     // A method of a class type: its own, its superclass's, or an interface's. Includes the type arguments
     fn findMethod(t: Type, name: String): FoundMethod? {
-        let info = classInfoOf(t)
-        if info == null {
-            return null
-        }
+        let info = classInfoOf(t) ?? return null
         let map = argsMap(info, t)
         let m = info.methods[name]
         if m != null {
@@ -4159,10 +4088,7 @@ class Checker(let loader: ModuleLoader) {
     // Where property initializers, init blocks and the superclass call run: constructor parameters are visible
     fn constructorScope(info: ClassInfo): Scope {
         let s = Scope(info.classScope)
-        let sig = info.ctorSig
-        if sig == null {
-            return s
-        }
+        let sig = info.ctorSig ?? return s
         for i in 0..<minOf(sig.params.size, info.decl.params.size) {
             let p = sig.params[i]
             s.symbols[p.name] = VarSym(VarInfo(p.type, false, true, null, null, p.name, info.decl.params[i].param.pos))
@@ -4214,10 +4140,7 @@ class Checker(let loader: ModuleLoader) {
     // module of o's own type, which work like its members without an import (std.json's fn Json.text() on any Json)
     fn extensionsOn(o: Type, name: String): List<Sig> {
         let inScope = extensionSigs(name)
-        let ms = homeScope(o)
-        if ms == null {
-            return inScope
-        }
+        let ms = homeScope(o) ?? return inScope
         match ms.symbols[name] {
             ExtensionSym(functions) -> {
                 let result = inScope.toMutableList()
@@ -4319,10 +4242,7 @@ class Checker(let loader: ModuleLoader) {
         declTypeParams[info.key] = decl.typeParams
         for ref in decl.supers {
             let t = norm(resolveType(ref.type))
-            let tName = simpleName(t)
-            if tName == null {
-                continue
-            }
+            let tName = simpleName(t) ?? continue
             if isJavaType(t) {
                 javaSuper(info, t, ref)
                 continue
@@ -4400,10 +4320,7 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn directSupers(info: ClassInfo): List<Type> {
-        let superclass = info.superclass
-        if superclass == null {
-            return info.interfaces
-        }
+        let superclass = info.superclass ?? return info.interfaces
         return [superclass] + info.interfaces
     }
 
@@ -4661,10 +4578,7 @@ class Checker(let loader: ModuleLoader) {
         // Java's: public methods that aren't static or final (not Object's)
         let objectMethods = (javaClass("java.lang.Object")?.methods ?? []).map({ jm -> javaMethodKey(jm) })
         for js in javaSupers(info.type()) {
-            let c = javaClass(simpleName(js) ?? "")
-            if c == null {
-                continue
-            }
+            let c = javaClass(simpleName(js) ?? "") ?? continue
             for jm in javaPublicMethods(c).sortedBy({ m -> javaMethodKey(m) }) {
                 let key = javaMethodKey(jm)
                 if jm.isStatic || jm.isFinal || own.contains(jm.name) || seen.contains(key) || objectMethods.contains(key) {
@@ -4687,10 +4601,7 @@ class Checker(let loader: ModuleLoader) {
 
     // Interface methods without a body, from all interfaces a type has
     fn abstractMethods(t: Type): List<FoundMethod> {
-        let info = classInfoOf(t)
-        if info == null {
-            return []
-        }
+        let info = classInfoOf(t) ?? return []
         let result = mutableListOf<FoundMethod>()
         if info.isInterface() || info.decl.isAbstract {
             for m in info.methods.values {
@@ -5387,10 +5298,7 @@ class Checker(let loader: ModuleLoader) {
         }
         var result = real[0]
         for i in 1..<real.size {
-            let joined = join2(result, real[i])
-            if joined == null {
-                return null
-            }
+            let joined = join2(result, real[i]) ?? return null
             result = joined
         }
         return result
@@ -5406,10 +5314,7 @@ class Checker(let loader: ModuleLoader) {
         let na = norm(a)
         let nb = norm(b)
         if na is NullableType || nb is NullableType {
-            let inner = join2(nonNull(na), nonNull(nb))
-            if inner == null {
-                return null
-            }
+            let inner = join2(nonNull(na), nonNull(nb)) ?? return null
             return nullable(inner)
         }
         // Ok(1) and Err("x") join to Result<Int, String>; [1] and [] to List<Int>
@@ -5492,10 +5397,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn immutableProperty(o: Type, name: String): Bool {
         let t = nonNull(o)
-        let n = simpleName(t)
-        if n == null {
-            return false
-        }
+        let n = simpleName(t) ?? return false
         let info = dataOf(zynType(n))
         if info != null {
             return info.fields.any({ f -> f.name == name })
@@ -5506,10 +5408,7 @@ class Checker(let loader: ModuleLoader) {
 
     // The narrowed type of a stable property path, if a smart cast applies to it here
     fn narrowedPath(e: Expr): Type? {
-        let path = stablePath(e)
-        if path == null {
-            return null
-        }
+        let path = stablePath(e) ?? return null
         let v = varOf(scope.lookup(path.key))
         if v == null || v.origin != path.root {
             return null
@@ -5817,10 +5716,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn property(o: Type, name: String, at: Pos): Type? {
         let n = norm(o)
-        let typeName = simpleName(n)
-        if typeName == null {
-            return null
-        }
+        let typeName = simpleName(n) ?? return null
         let args = simpleArgs(n)
         if classInfoOf(n) != null {
             return findProperty(n, name)?.type ?? javaPropertyType(n, name)
@@ -5936,10 +5832,7 @@ class Checker(let loader: ModuleLoader) {
             }
             _ -> {}
         }
-        let o = receiverType(checkExpr(obj), name, safe, at, obj.id())
-        if o == null {
-            return ErrorType
-        }
+        let o = receiverType(checkExpr(obj), name, safe, at, obj.id()) ?? return ErrorType
         recordJavaField(getId, o, name)
         define(at, memberPos(o, name), name)
         checkMemberAccess(o, name, at)
@@ -6467,6 +6360,7 @@ class Checker(let loader: ModuleLoader) {
     // Whether [e] can go inside a lambda as it is: no `try`, and no blocks that could return or break
     fn powerAssertable(e: Expr, top: Bool): Bool = match e {
         TryExpr(_, _, _) -> false
+        JumpExpr(_, _, _) -> false
         IfExpr(_, _, _, _, _) -> false
         MatchExpr(_, _, _, _) -> false
         // Something to show: a literal alone has nothing
