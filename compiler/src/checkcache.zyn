@@ -1,0 +1,162 @@
+// What zyn check remembers between runs: the files it found nothing to say about (no errors, warnings or hints), and
+// what their checks read. Such a file isn't checked again until one of those files changes, so checking a big project
+// again takes only the files a change can affect. The language server adds the files it finds clean too.
+//
+// It's .zyn/check-cache in the project's folder:
+//
+//     zyn check cache 1
+//     <key>                          everything every file depends on: the compiler, build.zyn, zyn.lock, Java files
+//     <file>\t<read>\t<hash>\t...    a clean file, and each file its check read (itself first), with its hash
+//
+// Paths are relative to the project's folder (unless they're outside it).
+//
+// A different key (a new zyn, a changed build.zyn) forgets every file.
+
+import std.fs.{fileExists, makeDirectory, readFile, walkFiles, writeFile}
+import check.builtins.{ZYN_VERSION, PRELUDE, STDLIB_SIGNATURES, STD_MODULES}
+import gen.zig.{hashName}
+import project.{Project, commandLineProperties, sourceDir, lockFile, buildFile}
+import check.modules.{ModuleLoader}
+import paths.{absolutePath, isAbsolute, relativeTo}
+
+let CACHE_HEADER = "zyn check cache 1"
+
+class CheckCache(let project: Project) {
+    let path = "{project.dir}/.zyn/check-cache"
+    let key = cacheKey(project)
+    // A clean file's path, and the files its check read with their hashes
+    let clean = mutableMapOf<String, List<Pair<String, String>>>()
+    // The hashes of the files read in this run, so that each is read once
+    let hashes = mutableMapOf<String, String?>()
+    var changed = false
+
+    init {
+        let lines = readFile(path).getOrElse("").lines()
+        if lines.size >= 2 && lines[0] == CACHE_HEADER && lines[1] == key {
+            for line in lines.drop(2) {
+                let parts = line.split("\t")
+                if parts.size >= 3 && parts.size % 2 == 1 {
+                    let read = mutableListOf<Pair<String, String>>()
+                    var i = 1
+                    while i + 1 < parts.size {
+                        read.add(Pair(full(parts[i]), parts[i + 1]))
+                        i += 2
+                    }
+                    clean[full(parts[0])] = read
+                }
+            }
+        } else if lines.isNotEmpty() && lines[0].isNotEmpty() {
+            // Made for another zyn or another build.zyn: what it says may not hold now
+            changed = true
+        }
+    }
+
+    // True if [file] was clean, and nothing its check read has changed since
+    fn isClean(given: String): Bool {
+        let read = clean[absolutePath(given)] ?? return false
+        return read.all({ p -> hashNow(p.first) == p.second })
+    }
+
+    // Remembers that [file] is clean: its check read [sources] (each file's path and the text that was checked). Not
+    // when a text isn't what the file now has (a file being edited), or when the code runs at compile time (comptime
+    // code can read anything)
+    fn rememberClean(given: String, sources: Map<String, String>) {
+        let file = absolutePath(given)
+        let read = mutableListOf<Pair<String, String>>()
+        let own = sources[file] ?? return
+        for p in [Pair(file, own)] + sources.keys.filter({ k -> k != file }).sorted().map({ k -> Pair(k, sources[k] ?? "") }) {
+            if p.second.contains("comptime") || p.first.contains("\t") || p.first.contains("\n") {
+                return
+            }
+            let hash = hashName(p.second)
+            if hashNow(p.first) != hash {
+                return
+            }
+            read.add(Pair(p.first, hash))
+        }
+        clean[file] = read
+        changed = true
+    }
+
+    fn forget(file: String) {
+        if clean.remove(absolutePath(file)) != null {
+            changed = true
+        }
+    }
+
+    // Writes the cache, if it changed
+    fn save() {
+        if !changed {
+            return
+        }
+        let out = StringBuilder()
+        out.append(CACHE_HEADER + "\n" + key + "\n")
+        for file in clean.keys.sorted() {
+            let read = clean[file] ?? []
+            out.append(short(file))
+            for p in read {
+                out.append("\t" + short(p.first) + "\t" + p.second)
+            }
+            out.append("\n")
+        }
+        makeDirectory("{project.dir}/.zyn")
+        writeFile(path, out.toString())
+        changed = false
+    }
+
+    // A path as the cache file has it, and back
+    fn short(path: String): String = relativeTo(path, absolutePath(project.dir)) ?? path
+
+    fn full(path: String): String = if isAbsolute(path) { path } else { absolutePath(project.dir) + "/" + path }
+
+    // The hash of [file] as it is now: null if it can't be read
+    fn hashNow(file: String): String? {
+        if hashes.containsKey(file) {
+            return hashes[file]
+        }
+        let hash = match readFile(file) {
+            Ok(text) -> hashName(text)
+            Err(_) -> null
+        }
+        hashes[file] = hash
+        return hash
+    }
+}
+
+// The files a check of [file] (whose text was [text]) read through [loader], by their paths, with the text it read: the
+// file itself and the modules it imported (an editor's open ones too, with their text there), but not std's (they're
+// part of zyn) or the ones zyn makes (buildinfo, which isn't a file)
+fn sourcesRead(file: String, text: String, loader: ModuleLoader): Map<String, String> {
+    let read = mutableMapOf<String, String>()
+    read[absolutePath(file)] = text
+    for module, source in loader.loadedSources {
+        let path = absolutePath(loader.pathOf(module))
+        if !module.startsWith("std/") && (!loader.virtualFiles.containsKey(module) || fileExists(path)) {
+            read[path] = source
+        }
+    }
+    return read
+}
+
+// What every check in [project] depends on: zyn (its version, prelude and std modules), the build files, zyn.lock, the
+// properties given with -P, and the project's Java files
+fn cacheKey(project: Project): String {
+    let parts = StringBuilder()
+    parts.append(ZYN_VERSION + "\n" + compilerKey + "\n")
+    let root = project.rootDir
+    for file in [project.buildFile(), project.lockFile()] + (if root != null { ["{root}/build.zyn"] } else { [] }) {
+        parts.append(file + "\n" + readFile(file).getOrElse("") + "\n")
+    }
+    for k in commandLineProperties.keys.sorted() {
+        parts.append("-P{k}={commandLineProperties[k] ?? ""}\n")
+    }
+    for f in walkFiles(project.sourceDir()).getOrElse([]) {
+        if f.endsWith(".java") {
+            parts.append(f + "\n" + readFile("{project.sourceDir()}/{f}").getOrElse("") + "\n")
+        }
+    }
+    return hashName(parts.toString())
+}
+
+// The compiler's own code that checks depend on: the prelude, the built-ins' signatures and the std modules
+lazy let compilerKey = hashName(PRELUDE + STDLIB_SIGNATURES + STD_MODULES.map({ m -> m.name + m.source }).joinToString(""))

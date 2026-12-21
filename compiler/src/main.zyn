@@ -82,6 +82,7 @@ import coverage.{coverageOf, coverageTable, writeLcov}
 import interp.interpreter.{Interpreter, Coverage}
 import script.{scriptClasspaths}
 import explain.{EXPLANATIONS, explanationOf, explanationFor, explanationText, explanationList}
+import checkcache.{CheckCache, sourcesRead}
 import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral, Publishing, Repository, DEFAULT_GROUP, auth}
 
 fn main(given: List<String>) {
@@ -1188,11 +1189,23 @@ fn checkCommand(args: List<String>) {
     }
     let ws = workspaceAt(currentFolder(), false)
     var failed = false
+    // Files found clean before, with nothing they read changed since, aren't checked again
+    let cache = CheckCache(project)
     for file in project.sourceFiles() {
-        if check(programIn(ws, file, false, [], true, null), true, { text -> eprintln(text) }, true) == null {
+        if cache.isClean(file) {
+            continue
+        }
+        let checked = check(programIn(ws, file, false, [], true, null), true, { text -> eprintln(text) }, true)
+        if checked == null {
             failed = true
+            cache.forget(file)
+        } else if checked.checker.warnings.isEmpty() {
+            cache.rememberClean(file, sourcesRead(file, sources[nameOf(file)] ?? "", checked.checker.loader))
+        } else {
+            cache.forget(file)
         }
     }
+    cache.save()
     if failed {
         exit(65)
     }

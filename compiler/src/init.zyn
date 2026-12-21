@@ -1,5 +1,5 @@
 // `zyn init [name]`: makes a project: a build.zyn, src/main.zyn with a
-// test, and build/ in .gitignore
+// test, and build/ and .zyn/ in .gitignore
 
 import std.fs.{fileExists, isDirectory, listFiles, makeDirectory, readFile, writeFile}
 import std.io.{readLine}
@@ -76,9 +76,11 @@ fn initProject(given: List<String>) {
     }
     let ignore = "{dir}/.gitignore"
     let old = if fileExists(ignore) && !isDirectory(ignore) { readFile(ignore).getOrElse("") } else { "" }
+    // build/, and .zyn/ (what zyn check remembers)
     let ignored = old.lines().map({ l -> l.trim() })
-    if !ignored.contains("build/") && !ignored.contains("build") && !ignored.contains("/build") && !ignored.contains("/build/") {
-        write(ignore, old + (if old.isNotEmpty() && !old.endsWith("\n") { "\n" } else { "" }) + "build/\n")
+    let missing = ["build", ".zyn"].filter({ f -> !ignored.contains("{f}/") && !ignored.contains(f) && !ignored.contains("/{f}") && !ignored.contains("/{f}/") })
+    if missing.isNotEmpty() {
+        write(ignore, old + (if old.isNotEmpty() && !old.endsWith("\n") { "\n" } else { "" }) + missing.map({ f -> "{f}/\n" }).joinToString(""))
     }
     let where = if args.isEmpty() { "" } else { "cd {args[0]}\n  " }
     println("Made the project '{name}' in {dir}:")

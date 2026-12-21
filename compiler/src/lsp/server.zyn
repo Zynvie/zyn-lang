@@ -21,6 +21,7 @@ import check.checker.{Checker, checkInterrupt, CATCHING_DOC, JavaMethodTarget, J
 import check.symbols.{Sig, SigKind, Sym, Problem, MemberInfo}
 import check.types.{Type, show, norm, nonNull, simpleName, isError, markTrail, undoTo, sub, tAny, tBool, tInt, tUnit, tNothing}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION, STDLIB_DOCS, STDLIB_PROPERTY_DOCS}
+import checkcache.{CheckCache, sourcesRead}
 import json.{Json, parseJson, write, get, text, int, bool, items, isNull}
 import paths.{absolutePath, normalize, nameOf, parentOf, relativeTo}
 import project.{Project, BUILD_FILE, BUILD_INFO_FILE, BLOCKS, PROJECT_PROPERTIES, REPOSITORY_FUNCTIONS, DEPENDENCY_KINDS, JAVA_PROPERTIES, RESOURCES_PROPERTIES, RESOURCES_FUNCTIONS, JAR_PROPERTIES, VALUE_FUNCTIONS, PREPARE_FUNCTIONS, TASK_FUNCTIONS, readProject, findProjectDir, importRoot, sourceFiles, addFilesIn, buildInfoSource}
@@ -521,6 +522,13 @@ class LanguageServer(let output: (Json) -> Unit) {
                 } else if file != null && file.endsWith(".java") && forgetProjectOf(file) {
                     projectAnalyses.clear()
                     changed(docs.keys)
+                } else if file != null && file.endsWith(".zyn") {
+                    // Found clean as saved: zyn check needn't check it again
+                    let uri = params.get("textDocument")?.get("uri")?.text() ?? ""
+                    let a = analyses[uri]
+                    if a != null && a.text == docs[uri] {
+                        rememberClean([a])
+                    }
                 }
                 return null
             }
@@ -2190,6 +2198,24 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // The index of a whole project: every source file is checked (open documents as they are in the editor), and
     // their indexes merged. Kept until a document changes or is saved. Files outside projects: just the open ones
+    // Adds the files of [checked] that have no problems to zyn check's cache (.zyn/check-cache) of their project, so
+    // that zyn check doesn't check them again while they (and what they import) stay as they are
+    fn rememberClean(checked: List<Analysis>) {
+        let clean = checked.filter({ a -> a.diagnostics.isEmpty() && a.checker != null && fileOf(a.uri) != null })
+        if clean.isEmpty() {
+            return
+        }
+        let project = projectOf(fileOf(clean[0].uri))?.project ?? return
+        let cache = CheckCache(project)
+        for a in clean {
+            let path = fileOf(a.uri) ?? ""
+            if (findProjectDir(path) ?? "") == project.dir {
+                cache.rememberClean(path, sourcesRead(path, a.text, a.loader))
+            }
+        }
+        cache.save()
+    }
+
     fn projectIndex(uri: String): SymbolIndex {
         let project = projectOf(fileOf(uri))?.project
         let key = project?.dir ?? ""
@@ -2215,6 +2241,8 @@ class LanguageServer(let output: (Json) -> Unit) {
                 programs[u] = a.program ?? []
             }
         }
+        // The files checked now, for zyn check's cache
+        let checkedNow = mutableListOf<Analysis>()
         if project != null {
             let files = project.sourceFiles()
             let present = mutableMapOf<String, Bool>()
@@ -2234,6 +2262,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                     let made = analyzeDocument(u, readFile(f).getOrElse(""), docs, null)
                     closed[u] = made
                     publishClosed(made)
+                    checkedNow.add(made)
                     a = made
                 }
                 let known = a ?? panic("unreachable")
@@ -2259,6 +2288,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 }
             }
         }
+        rememberClean(checkedNow)
         projectIndexes[key] = index
         projectPrograms[key] = programs
         lastProjectIndexes[key] = index
