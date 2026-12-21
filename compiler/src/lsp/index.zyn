@@ -6,7 +6,7 @@
 
 import syntax.token.{Pos, Token, TokenType}
 import syntax.lexer.{Lexer}
-import syntax.ast.{Stmt, Param, Expr, Pattern, CallNode, DataNode, Annotation, pos, id, isHiddenName}
+import syntax.ast.{Stmt, Param, Expr, Pattern, CallNode, DataNode, Annotation, pos, id, isHiddenName, writtenName, isObjectHolder}
 import check.checker.{Checker}
 import check.builtins.{PRELUDE_FILE}
 import check.modules.{isStdFile}
@@ -186,14 +186,14 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
                         kind = SymbolKind(type, f.isProperty, isDeprecated(f.annotations))
                     }
                     // The parser's hidden names, like the value of `let (a, b) = ...`
-                    LetStmt(l) -> if !l.name.startsWith("__") {
+                    LetStmt(l) -> if !l.name.startsWith("__") || (l.name.startsWith("__lazy_") && !isObjectHolder(l)) {
                         found.add(l.pos)
-                        names.add(l.name)
+                        names.add(writtenName(l.name))
                         kind = SymbolKind(if properties.containsKey(l.id) { "property" } else { "variable" }, !l.mutable, isDeprecated(l.annotations))
                     }
                     ClassDecl(c) -> {
                         found.add(c.pos)
-                        names.add(c.name)
+                        names.add(writtenName(c.name))
                         kind = SymbolKind(if c.isInterface { "interface" } else { "class" }, false, isDeprecated(c.annotations))
                     }
                     DataDecl(d) -> if !isHiddenName(d.name) {

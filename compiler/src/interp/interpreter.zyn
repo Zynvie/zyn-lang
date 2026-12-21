@@ -74,6 +74,9 @@ data TestResult(name: String, error: StopError?)
 // A named argument, evaluated
 data NamedValue(name: String, value: Any?)
 
+// A `defer` that ran: its block and the scope it was in
+data Deferred(body: Block, scope: Env)
+
 // The items as a list of any values
 fn anyList(items: List<Any?>): MutableList<Any?> {
     let out = mutableListOf<Any?>()
@@ -118,6 +121,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // program's error, not the interpreter's
     let processes: MutableList<Int> = parent?.processes ?? mutableListOf<Int>()
     var returnValue: Any? = null
+    // The defers of the function running now, in the order they ran
+    var fnDefers = mutableListOf<Deferred>()
     // Names of data types, enums and classes declared by the program
     let userTypes: MutableMap<String, Bool> = parent?.userTypes ?? mutableMapOf<String, Bool>()
     // While compiling (see comptime.zyn): only declarations and comptime lets run, and files are read from the
@@ -569,6 +574,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 flow = FLOW_CONTINUE
                 flowLabel = labels[jumpId]
             }
+            DeferStmt(body, _, _) -> fnDefers.add(Deferred(body, here))
             _ -> {}
         }
     }
@@ -1367,7 +1373,24 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             frames.add(Frame(name, scope, pos))
         }
+        let outerDefers = fnDefers
+        fnDefers = mutableListOf<Deferred>()
         let value = executeBlock(body, scope)
+        if fnDefers.isNotEmpty() {
+            // The defers run last first, whatever ended the function
+            let savedFlow = flow
+            let savedValue = returnValue
+            let savedLabel = flowLabel
+            flow = 0
+            for d in fnDefers.reversed() {
+                executeBlock(d.body, newEnv(d.scope))
+                flow = 0
+            }
+            flow = savedFlow
+            returnValue = savedValue
+            flowLabel = savedLabel
+        }
+        fnDefers = outerDefers
         dropFrames(depth)
         var result: Any? = value
         if flow == FLOW_RETURN {

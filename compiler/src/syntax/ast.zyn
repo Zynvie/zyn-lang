@@ -88,6 +88,27 @@ data WhereCond(expr: Expr, text: String, hidden: String, pos: Pos)
 // anonymous records: not shown in editors
 fn isHiddenName(name: String): Bool = name.startsWith("__where") || isRecordName(name)
 
+// A declaration's name as it's written: `object X` is the class __Object_X (its companion object
+// __Object___companion_X), and `lazy let x` is kept in __lazy_x
+fn writtenName(name: String): String = if name.startsWith("__Object___companion_") {
+    name.substring(21) + ".Companion"
+} else if name.startsWith("__Object_") {
+    name.substring(9)
+} else if name.startsWith("__lazy_") {
+    name.substring(7)
+} else {
+    name
+}
+
+// Whether [d] holds an object (`object X` or a companion object): the object is shown from its class
+fn isObjectHolder(d: LetDecl): Bool = d.name.startsWith("__lazy___companion_") || (d.name.startsWith("__lazy_") && match d.type {
+    NamedType(n, args, _, _) -> n == "__Lazy" && args.size == 1 && match args[0] {
+        NamedType(inner, _, _, _) -> inner.startsWith("__Object_")
+        _ -> false
+    }
+    _ -> false
+})
+
 // An anonymous record like `(min: 1, max: 5)` is a value of a hidden generic data type, one for each list of
 // field names: `data __Record_3min_3max<T1, T2>(min: T1, max: T2)`. Every file that uses the shape declares it,
 // and the checker makes them all the same type
@@ -303,6 +324,8 @@ enum Stmt {
     CImportStmt(header: String, alias: String, pos: Pos, aliasPos: Pos, id: Int)
     // `test "name" { ... }`
     TestDecl(name: String, body: Block, pos: Pos, id: Int)
+    // `defer { ... }` in a function's body: runs when the function returns, the last one first
+    DeferStmt(body: Block, pos: Pos, id: Int)
 }
 
 // [comptime]: `comptime let`, whose value is worked out while compiling
@@ -404,6 +427,10 @@ data ClassNode(
     visibility: Visibility = Public,
     // `class Range(var min: Int, var max: Int) where min <= max`: checked when one is made and when a field changes
     invariant: WhereCond? = null,
+    // `abstract class Shape`: can't be made itself, and can have methods without a body
+    isAbstract: Bool = false,
+    // `sealed interface Expr` or `sealed class Node`: only the file it's in can extend it, so a match can cover them all
+    isSealed: Bool = false,
 )
 
 // A constructor parameter. With `let`/`var` it's also a property
@@ -433,6 +460,7 @@ fn Stmt.pos(): Pos = match this {
     CImportStmt(_, _, p, _, _) -> p
     FileAnnotation(a, _) -> a.pos
     TestDecl(_, _, p, _) -> p
+    DeferStmt(_, p, _) -> p
 }
 
 // A statement's node id
@@ -455,6 +483,7 @@ fn stmtId(s: Stmt): Int = match s {
     CImportStmt(_, _, _, _, i) -> i
     FileAnnotation(_, i) -> i
     TestDecl(_, _, _, i) -> i
+    DeferStmt(_, _, i) -> i
 }
 
 // True for a declaration: it's hoisted, so where it's written doesn't matter

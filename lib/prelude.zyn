@@ -773,3 +773,25 @@ fn T.takeUnless<T>(predicate: (T) -> Bool): T? = if predicate(this) { null } els
 
 // `Color.valueOf(name)` (the checker turns it into this): the case of [entries] with that name, or null
 fn __valueOf<T>(entries: List<T>, name: String): T? = entries.find({ e -> "{e}" == name })
+
+// ---- Lazy values, objects and use ----
+
+// What a `lazy let` (and an object) keeps: the value, worked out by [make] the first time it's asked for
+class __Lazy<T>(private let make: () -> T) {
+    private let made = mutableListOf<T>()
+
+    fn get(): T {
+        if made.isEmpty() {
+            made.add(make())
+        }
+        return made[0]
+    }
+}
+
+// `x.use { ... }` (the checker turns it into this): [block] with the value, then [close], even on a return
+fn __use<T, R>(value: T, close: (T) -> Unit, block: (T) -> R): R {
+    defer {
+        close(value)
+    }
+    return block(value)
+}

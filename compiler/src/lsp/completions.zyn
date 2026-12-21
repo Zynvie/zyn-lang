@@ -236,7 +236,7 @@ fn placeKeywords(place: KeywordPlace, hasThis: Bool): List<String> {
     }
     if place.modifiers {
         // After `private`, `open` or `override`: what they can go on
-        return if top == "class" { ["fn", "let", "var", "open", "override", "infix", "operator", "private", "protected"] } else { ["fn", "let", "var", "class", "data", "enum", "interface", "typealias", "comptime", "tag", "infix", "operator", "open", "private", "protected"] }
+        return if top == "class" { ["fn", "let", "var", "open", "override", "abstract", "lazy", "infix", "operator", "private", "protected"] } else { ["fn", "let", "var", "class", "data", "enum", "interface", "typealias", "object", "abstract", "sealed", "lazy", "comptime", "tag", "infix", "operator", "open", "private", "protected"] }
     }
     if place.afterValue {
         return ["is", "in", "and", "or", "xor", "shl", "shr", "ushr"]
@@ -258,20 +258,23 @@ fn placeKeywords(place: KeywordPlace, hasThis: Bool): List<String> {
     }
     if place.start {
         if top == "class" {
-            out.addAll(["fn", "let", "var", "init", "open", "override", "private", "protected"])
+            out.addAll(["fn", "let", "var", "init", "open", "override", "abstract", "lazy", "companion", "private", "protected"])
             return out
         }
         if place.braces.isEmpty() {
             if place.topImports {
                 out.addAll(["import", "jimport", "cimport"])
             }
-            out.addAll(["fn", "class", "data", "enum", "interface", "typealias", "test", "open", "private", "protected"])
+            out.addAll(["fn", "class", "data", "enum", "interface", "typealias", "object", "abstract", "sealed", "lazy", "test", "open", "private", "protected"])
         } else {
             out.add("fn")
         }
         out.addAll(["let", "var", "if", "for", "while", "match"])
         if place.inFunction() {
             out.add("return")
+            if top == "fn" {
+                out.add("defer")
+            }
         }
         if place.inLoop() {
             out.addAll(["break", "continue"])

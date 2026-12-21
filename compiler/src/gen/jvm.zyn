@@ -983,7 +983,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
             let s = info.superclass
             let ext = if s == null { "" } else { " extends " + superJavaName(s) }
             let impl = if interfaces.isEmpty() { "" } else { " implements " + interfaces.joinToString(", ") }
-            text.add("public {if decl.isOpen { "" } else { "final " }}class {shortName}{ext}{impl} \{", at)
+            text.add("public {if decl.isAbstract { "abstract " } else if decl.isOpen { "" } else { "final " }}class {shortName}{ext}{impl} \{", at)
         }
         if fg.file.key != PRELUDE_FILE {
             // Using the class (from Java too) first sets up its file's top-level values
@@ -1301,6 +1301,9 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     var curLine = 0
     let scopes = mutableListOf<MutableMap<String, JVar>>()
     let loops = mutableListOf<JLoop>()
+    // The function's `defer` blocks: each one is a try whose finally runs it, closed at the end of the body
+    let defers = mutableListOf<Block>()
+    var statementsDepth = 0
     // `this`: the object in a method or constructor (in [thisClass]), the receiver in an extension function
     var thisVar: JVar? = null
     var thisType: Type? = null
@@ -1534,6 +1537,22 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     }
 
     fn statements(list: List<Stmt>) {
+        statementsDepth += 1
+        let outerDefers = defers.size
+        bodyStatements(list)
+        statementsDepth -= 1
+        if statementsDepth == 0 {
+            while defers.size > outerDefers {
+                let d = defers.removeAt(defers.size - 1)
+                indent = indent.substring(4)
+                emit("\} finally \{")
+                block(d)
+                emit("\}")
+            }
+        }
+    }
+
+    fn bodyStatements(list: List<Stmt>) {
         // Nested fns can be called before their line, and can call each other: make all their cells first
         let nestedFns = mutableListOf<FnNode>()
         for s in list {
@@ -1622,6 +1641,11 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 }
             }
             BreakStmt(_, jumpId) -> emit("if (true) break {jumpTarget(jumpId).breakLabel};")
+            DeferStmt(body, _, _) -> {
+                emit("try \{")
+                indent = indent + "    "
+                defers.add(body)
+            }
             ContinueStmt(_, jumpId) -> emit("if (true) break {jumpTarget(jumpId).continueLabel};")
             FnDecl(_) -> {} // done by statements()
             TestDecl(_, _, _, _) -> {}

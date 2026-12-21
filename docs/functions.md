@@ -245,7 +245,7 @@ println(Rect(3, 4).area)
 println("hey".shouted)
 ```
 
-Another file's extension functions are imported by name, like its other functions (`import text.{shout}`). The ones a module declares for its own types are the exception: they come with the type, like members, so `json.stringify()` works on any [std.json](stdlib.md) `Json` without importing `stringify`. Data types have no bodies, so this is how they get methods.
+Another file's extension functions are imported by name, like its other functions (`import text.{shout}`). The ones a module declares for its own types are the exception: they come with the type, like members, so `json.stringify()` works on any [std.json](stdlib.md) `Json` without importing `stringify`.
 
 ## Operator functions
 
@@ -337,6 +337,52 @@ println(port)
 let list = mutableListOf(1, 2).also({ println("made {it}") })
 list.add(3)
 println(list)
+```
+
+## Defer
+
+A `defer { ... }` block runs when the function returns, however it returns: at its end, from a `return`, or when [`try`](errors.md#passing-errors-on-with-try) passes an error on. It keeps cleanup next to the code that needs it:
+
+```zyn
+fn work(n: Int): Int {
+    println("start {n}")
+    defer {
+        println("cleanup 1")
+    }
+    defer {
+        println("cleanup 2")
+    }
+    if n > 1 {
+        return n * 10
+    }
+    println("end {n}")
+    return 0
+}
+
+println(work(1))
+println(work(2))
+```
+
+Several defers run in reverse order, the last one first, so things are undone in the opposite order to how they were set up. A `defer` goes directly in a function's body (not in an `if`, a loop or a lambda), and can't `return` itself.
+
+### use
+
+`x.use { ... }` runs a block with a value that has a `close()` method, and closes it afterwards, even when the block returns early. Any class with `close()` works, and so do Java's closeable classes:
+
+```zyn
+class Connection(let name: String) {
+    fn send(text: String): Int {
+        println("{name} <- {text}")
+        return text.length
+    }
+
+    fn close() {
+        println("closed {name}")
+    }
+}
+
+let sent = Connection("db").use { c -> c.send("hello") }
+println(sent)
 ```
 
 ## Generic functions

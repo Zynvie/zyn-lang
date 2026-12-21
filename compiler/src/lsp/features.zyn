@@ -206,6 +206,12 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
             "comptime" -> next?.type == LET || next?.type == VAR || next?.type == FN
             "tag" -> next?.type == FN
             "infix" -> next?.type == FN
+            "abstract" -> next?.type == CLASS || next?.type == FN
+            "sealed" -> next?.type == CLASS || next?.type == INTERFACE
+            "lazy" -> next?.type == LET || next?.type == VAR
+            "companion" -> next?.text == "object"
+            "object" -> (next?.type == IDENTIFIER || next?.type == LBRACE) && (before == null || before.type == NEWLINE || before.type == PRIVATE || before.type == PROTECTED || before.text == "companion")
+            "defer" -> next?.type == LBRACE && (before == null || before.type == NEWLINE || before.type == LBRACE)
             // `count: Int where it > 0`, `class Span(...) where start <= end`
             "where" -> before != null && (before.type == IDENTIFIER || before.type == GT || before.type == QUESTION || before.type == RPAREN) && next != null && next.type != EQ && next.type != RPAREN && next.type != COMMA && next.type != DOT
             "typealias" -> next?.type == IDENTIFIER && (before == null || before.type == NEWLINE || before.type == PRIVATE || before.type == PROTECTED)

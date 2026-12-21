@@ -50,20 +50,36 @@ println(Config("example.com", debug = true))
 
 ### Methods for data types
 
-Data types have no body. Functions for them are [extension functions](functions.md#extension-functions), and [operator functions](functions.md#operator-functions) give them operators:
+A data type can have a body with methods, properties worked out by a getter, and [operator functions](functions.md#operator-functions). Inside them, the fields are in scope, and `this` is the value the method was called on:
 
 ```zyn
-import std.math.{pow, sqrt}
+import std.math.{sqrt}
 
-data Point(x: Float, y: Float)
+data Point(x: Float, y: Float) {
+    fn distanceTo(other: Point): Float = sqrt((x - other.x) * (x - other.x) + (y - other.y) * (y - other.y))
 
-fn Point.distanceTo(other: Point): Float = sqrt(pow(x - other.x, 2) + pow(y - other.y, 2))
-operator fn Point.plus(other: Point): Point = Point(x + other.x, y + other.y)
+    let isOrigin: Bool get() = x == 0.0 && y == 0.0
+
+    operator fn plus(other: Point): Point = Point(x + other.x, y + other.y)
+}
 
 let a = Point(0.0, 0.0)
 let b = Point(3.0, 4.0)
 println(a.distanceTo(b))
+println(a.isOrigin)
 println(a + b + b)
+```
+
+A data type's values are made from its fields alone, so its body holds no stored properties, `init` blocks or `var`s: a property in the body always has a getter.
+
+[Extension functions](functions.md#extension-functions) add methods from outside the body, which is how another file adds functions to a data type it didn't write:
+
+```zyn
+data Size(width: Int, height: Int)
+
+fn Size.area(): Int = width * height
+
+println(Size(3, 4).area())
 ```
 
 ### Destructuring
@@ -221,6 +237,19 @@ enum Direction {
 
 println(North.opposite())
 println(West.turnRight())
+```
+
+Properties with a getter go there too:
+
+```zyn
+enum Planet {
+    Mercury, Venus, Earth
+
+    let isHome: Bool get() = this == Earth
+}
+
+println(Earth.isHome)
+println(Venus.isHome)
 ```
 
 They work the same in enums with data and generic enums, where the enum's type parameters can be used:

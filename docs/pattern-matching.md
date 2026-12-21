@@ -174,3 +174,23 @@ fn sound(a: Animal): String = match a {
 println(sound(Dog("Rex")))
 println(sound(Cat("Tom")))
 ```
+
+### Sealed types
+
+When the value's type is a [sealed interface or class](classes.md#sealed-interfaces-and-classes), the compiler knows every type it can be, so covering each of them is enough, with no `_ ->`:
+
+```zyn
+sealed interface Shape
+class Circle(let r: Float) : Shape
+class Square(let side: Float) : Shape
+
+fn area(s: Shape): Float = match s {
+    c: Circle -> 3.14 * c.r * c.r
+    q: Square -> q.side * q.side
+}
+
+println(area(Square(2.0)))
+```
+
+Leaving one out is an error that names it: `'match' doesn't cover every case. Missing: is Square. Add it or a '_ ->' branch`.
+

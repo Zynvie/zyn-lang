@@ -181,7 +181,10 @@ fn showTypeName(name: String): String {
         return name.split(".").last().replace("$", ".")
     }
     let at = name.indexOf("@")
-    return if at < 0 { name } else { name.substring(at + 1).replace("/", ".") + "." + name.substring(0, at) }
+    let own = if at < 0 { name } else { name.substring(0, at) }
+    // An object's hidden class: `object Settings` is __Object_Settings, a companion object __Object___companion_User
+    let shownOwn = if own.startsWith("__Object___companion_") { own.substring(21) + ".Companion" } else if own.startsWith("__Object_") { own.substring(9) } else { own }
+    return if at < 0 { shownOwn } else { name.substring(at + 1).replace("/", ".") + "." + shownOwn }
 }
 
 fn show(t: Type): String = match norm(t) {

@@ -1,0 +1,123 @@
+import std.math.{sqrt}
+
+data Point(x: Float, y: Float) {
+    fn length(): Float = sqrt(x * x + y * y)
+    let isOrigin: Bool get() = x == 0.0 && y == 0.0
+    operator fn plus(other: Point): Point = Point(x + other.x, y + other.y)
+}
+
+enum Planet {
+    Mercury, Venus, Earth
+
+    let isHome: Bool get() = this == Earth
+}
+
+abstract class Shape(let name: String) {
+    abstract fn area(): Float
+    fn describe(): String = "{name} with area {area()}"
+}
+
+class Square(let side: Float) : Shape("square") {
+    override fn area(): Float = side * side
+}
+
+sealed interface Expr
+
+class Num(let value: Int) : Expr
+class Add(let left: Expr, let right: Expr) : Expr
+class Neg(let inner: Expr) : Expr
+
+fn eval(e: Expr): Int = match e {
+    n: Num -> n.value
+    a: Add -> eval(a.left) + eval(a.right)
+    n: Neg -> -eval(n.inner)
+}
+
+var loads = 0
+lazy let config = makeConfig()
+
+fn makeConfig(): String {
+    loads += 1
+    return "config #{loads}"
+}
+
+class Cache {
+    lazy let table: List<Int> = buildTable()
+    fn buildTable(): List<Int> {
+        println("building")
+        return [1, 2, 3]
+    }
+}
+
+fn work(n: Int): Int {
+    println("start {n}")
+    defer {
+        println("cleanup 1 for {n}")
+    }
+    defer {
+        println("cleanup 2 for {n}")
+    }
+    if n > 1 {
+        return n * 10
+    }
+    println("end {n}")
+    return 0
+}
+
+fn firstOk(r: Result<Int, String>): Result<Int, String> {
+    defer {
+        println("leaving firstOk")
+    }
+    let v = try r
+    return Ok(v + 1)
+}
+
+class Resource(let name: String) {
+    fn close() {
+        println("closed {name}")
+    }
+}
+
+object Counter {
+    var count = 0
+    fn next(): Int {
+        count += 1
+        return count
+    }
+}
+
+class User(let name: String) {
+    companion object {
+        let defaultName = "guest"
+        fn guest(): User = User(defaultName)
+    }
+}
+
+println(Point(3.0, 4.0).length())
+println(Point(0.0, 0.0).isOrigin)
+println(Point(1.0, 2.0) + Point(1.0, 1.0))
+println(Earth.isHome)
+println(Venus.isHome)
+println(Square(3.0).describe())
+let s: Shape = Square(2.0)
+println(s.area())
+println(eval(Add(Num(2), Neg(Num(5)))))
+println(loads)
+println(config)
+println(config)
+println(loads)
+let cache = Cache()
+println("made cache")
+println(cache.table)
+println(cache.table.size)
+println(work(1))
+println(work(2))
+println(firstOk(Ok(1)))
+println(firstOk(Err("bad")))
+let len = Resource("file").use({ r -> r.name.length })
+println(len)
+println(Counter.next())
+println(Counter.next())
+println(Counter.count)
+println(User.guest().name)
+println(User.defaultName)

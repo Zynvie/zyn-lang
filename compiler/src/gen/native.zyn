@@ -1184,6 +1184,10 @@ class NativeCompiler(let checker: Checker, let file: String) {
 class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let returnCType: String, let cellNames: Map<String, Bool>, let boxedReturn: Bool, let unitReturn: Bool, let fileKey: String) {
     let scopes = mutableListOf<MutableMap<String, NVar>>()
     let loops = mutableListOf<Loop>()
+    // The function's `defer` blocks so far. A return after the n-th one sets zyn_ret and goes to zyn_defer_n, where
+    // they run, the last one first
+    let defers = mutableListOf<Block>()
+    var statementsDepth = 0
 
     // `this`: the object in a method or constructor, the receiver in an extension function
     var thisVar: NVar? = null
@@ -1303,6 +1307,33 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     // ---- Statements ----
 
     fn statements(list: List<Stmt>, sb: StringBuilder, indent: String) {
+        if statementsDepth == 0 && list.any({ st -> st is DeferStmt }) {
+            // A function body with defers: its returns go to the defers at the end
+            statementsDepth += 1
+            let body = StringBuilder()
+            bodyStatements(list, body, indent)
+            statementsDepth -= 1
+            if returnCType != "void" {
+                sb.appendLine("{indent}{returnCType} zyn_ret = {if boxedReturn { "zyn_v_unit()" } else { "({returnCType})\{0\}" }};")
+            }
+            sb.append(body.toString())
+            for i in 0..<defers.size {
+                let n = defers.size - i
+                sb.appendLine("{indent}zyn_defer_{n}: ;")
+                block(defers[n - 1], sb, indent)
+            }
+            sb.appendLine(if returnCType != "void" { "{indent}return zyn_ret;" } else { "{indent}return;" })
+            return
+        }
+        statementsDepth += 1
+        bodyStatements(list, sb, indent)
+        statementsDepth -= 1
+    }
+
+    // Where a return goes: the defers that have run so far, or null for none
+    fn deferExit(): String? = if defers.isEmpty() { null } else { "zyn_defer_{defers.size}" }
+
+    fn bodyStatements(list: List<Stmt>, sb: StringBuilder, indent: String) {
         // Nested fns can be called before their line, and can call each other: make all their cells first
         let nested = mutableListOf<FnNode>()
         for s in list {
@@ -1378,6 +1409,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 }
             }
             BreakStmt(_, jumpId) -> sb.appendLine("{indent}goto {jumpTarget(jumpId).breakLabel};")
+            DeferStmt(body, _, _) -> defers.add(body)
             ContinueStmt(_, jumpId) -> sb.appendLine("{indent}goto {jumpTarget(jumpId).continueLabel};")
             FnDecl(_) -> {} // handled by statements()
             TestDecl(_, _, _, _) -> {}
@@ -1407,6 +1439,19 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     }
 
     fn returnStatement(value: Expr?, sb: StringBuilder, indent: String) {
+        let exit = deferExit()
+        if exit != null {
+            // The value first, then the defers
+            if value != null && isUnitType(typeOf(value)) {
+                sb.appendLine("{indent}(void)({expr(value)});")
+            } else if value != null && !(boxedReturn && unitReturn) {
+                sb.appendLine("{indent}zyn_ret = {adapt(expr(value), wanted(value), returnCType)};")
+            } else if value != null {
+                sb.appendLine("{indent}(void)({expr(value)});")
+            }
+            sb.appendLine("{indent}goto {exit};")
+            return
+        }
         if boxedReturn {
             if value != null && !unitReturn {
                 sb.appendLine("{indent}return {adapt(expr(value), wanted(value), "ZynVal")};")
@@ -1824,7 +1869,9 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let errVariant = err ?? compileError("This type was never declared", at)
         let r = fresh("res")
         let ret = if boxedReturn { r } else { adapt(r, "ZynVal", returnCType) }
-        return Code("(\{ ZynVal {r} = {boxed(value)}; if (zyn_has_shape({r}, &{nc.shape(variantKey(errVariant), at)})) return {ret}; zyn_field({r}, 0); \})", "ZynVal")
+        let exit = deferExit()
+        let leave = if exit != null { "\{ zyn_ret = {ret}; goto {exit}; \}" } else { "return {ret};" }
+        return Code("(\{ ZynVal {r} = {boxed(value)}; if (zyn_has_shape({r}, &{nc.shape(variantKey(errVariant), at)})) {leave} zyn_field({r}, 0); \})", "ZynVal")
     }
 
     // obj.name, or obj?.name: null when obj is null

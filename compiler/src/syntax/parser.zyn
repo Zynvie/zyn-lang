@@ -130,6 +130,17 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // The type parameters of the class whose body is being parsed: its methods' where conditions may use them
     var classTypeParams: List<TypeParam> = listOf()
 
+    // The class whose body is being parsed, and whether it's abstract (it can have abstract methods)
+    var className = ""
+    var inAbstractClass = false
+
+    // The block depth of the function body being parsed, where `defer` can go (-1: none, like in a lambda)
+    var deferDepth = -1
+    var inDefer = false
+
+    // The objects' `lazy let`s: they go first, so an object can be used anywhere in the file
+    let objectLets = mutableListOf<Stmt>()
+
     fn parseProgram(): List<Stmt> {
         let statements = mutableListOf<Stmt>()
         skipNewlines()
@@ -147,6 +158,20 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         statements.addAll(hiddenFns)
         hiddenFns.clear()
+        if objectLets.isNotEmpty() {
+            // After the imports
+            var at = 0
+            while at < statements.size && isImport(statements[at]) {
+                at += 1
+            }
+            let rest = statements.drop(at)
+            let start = statements.take(at)
+            statements.clear()
+            statements.addAll(start)
+            statements.addAll(objectLets)
+            statements.addAll(rest)
+            objectLets.clear()
+        }
         for name, fields in recordShapes {
             let at = Pos(1, 0, peek().pos.file)
             let typeParams = (1..fields.size).map({ i -> TypeParam("T{i}", null, at) })
@@ -316,6 +341,37 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if check(TEST) {
             return testDeclaration()
         }
+        // `abstract class Shape`, `sealed interface Expr`, `sealed class Node`
+        if isSoftWord("abstract") && tokens[current + 1].type == CLASS || isSoftWord("sealed") && (tokens[current + 1].type == CLASS || tokens[current + 1].type == INTERFACE) {
+            let modifier = advance()
+            let keyword = advance()
+            if blockDepth > 0 {
+                problem("'{modifier.text} {keyword.text}' types must be declared at the top level of a file", modifier.pos)
+            }
+            let isInterface = keyword.type == INTERFACE
+            let sealed = modifier.text == "sealed"
+            let made = classDeclaration(modifier, !isInterface, isInterface, !isInterface)
+            return match made {
+                ClassDecl(d) -> ClassDecl(d.copy(isSealed = sealed))
+                other -> other
+            }
+        }
+        // `object Settings \{ ... \}`: a class with one object, made the first time it's used
+        if isSoftWord("object") && tokens[current + 1].type == IDENTIFIER {
+            let keyword = advance()
+            if blockDepth > 0 {
+                problem("An object must be declared at the top level of a file", keyword.pos)
+            }
+            return objectDeclaration(keyword, null)
+        }
+        // `lazy let config = load()`: worked out the first time it's read
+        if isSoftWord("lazy") && (tokens[current + 1].type == LET || tokens[current + 1].type == VAR) {
+            return lazyLet(advance())
+        }
+        // `defer \{ file.close() \}`: runs when the function returns
+        if isSoftWord("defer") && tokens[current + 1].type == LBRACE {
+            return deferStatement(advance())
+        }
         if check(DATA) || check(ENUM) || check(CLASS) || check(INTERFACE) || (check(OPEN) && tokens[current + 1].type == CLASS) {
             let keyword = advance()
             if blockDepth > 0 {
@@ -326,10 +382,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 ENUM -> enumDeclaration()
                 OPEN -> {
                     advance()
-                    classDeclaration(keyword, true, false)
+                    classDeclaration(keyword, true, false, false)
                 }
-                CLASS -> classDeclaration(keyword, false, false)
-                _ -> classDeclaration(keyword, false, true)
+                CLASS -> classDeclaration(keyword, false, false, false)
+                _ -> classDeclaration(keyword, false, true, false)
             }
         }
         if isTypeAliasKeyword() {
@@ -528,6 +584,108 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // `operator fn`: operator is a word only there, so it can still be a name elsewhere
     // `comptime let` or `comptime fn` (comptime is a name anywhere else)
     fn isComptimeKeyword(): Bool = check(IDENTIFIER) && peek().text == "comptime" && (tokens[current + 1].type == LET || tokens[current + 1].type == VAR || tokens[current + 1].type == FN)
+
+    fn companionObject(isInterface: Bool) {
+        let keyword = advance()
+        advance()
+        if isInterface || className.startsWith("__") {
+            problem("Only a class can have a companion object", keyword.pos)
+        }
+        if !check(LBRACE) {
+            syntaxError("Expected '\{' after 'companion object'", peek().pos)
+        }
+        let owner = className
+        let outerTypeParams = classTypeParams
+        classTypeParams = []
+        hiddenFns.add(objectDeclaration(keyword, owner))
+        classTypeParams = outerTypeParams
+    }
+
+    fn isSoftWord(word: String): Bool = check(IDENTIFIER) && peek().text == word
+
+    // `object Name : Super \{ ... \}` is a class `__Object_Name` and `lazy let Name = __Object_Name()`, which goes at
+    // the start of the file. A companion object is `object __companion_Class`
+    fn objectDeclaration(keyword: Token, companionOf: String?): Stmt {
+        let outerClass = className
+        let outerAbstract = inAbstractClass
+        let made = if companionOf != null {
+            // `companion object \{ ... \}`: the name is made up, so the class parses with the next token as its name
+            classDeclaration(keyword, false, false, false, "__companion_{companionOf}")
+        } else {
+            classDeclaration(keyword, false, false, false)
+        }
+        className = outerClass
+        inAbstractClass = outerAbstract
+        let decl = match made {
+            ClassDecl(d) -> d
+            _ -> return made
+        }
+        if decl.params.isNotEmpty() {
+            problem("An object has no constructor: it's made without arguments the first time it's used", keyword.pos)
+        }
+        let hidden = "__Object_{decl.name}"
+        let at = keyword.pos
+        let make = Call(CallNode(Variable(hidden, at, nextId()), [], at, [], [], [], nextId()))
+        let lambda = Lambda([], Block([ExprStmt(make, at, nextId())], at), at, nextId())
+        let holder = Call(CallNode(Variable("__Lazy", at, nextId()), [lambda], at, [], [], [], nextId()))
+        let type = NamedType("__Lazy", [NamedType(hidden, [], false, at)], false, at)
+        objectLets.add(LetStmt(LetDecl("__lazy_{decl.name}", false, type, holder, decl.pos, [], nextId(), visibility = decl.visibility)))
+        return ClassDecl(decl.copy(name = hidden))
+    }
+
+    // `lazy let x: T = value` is `let __lazy_x: __Lazy<T> = __Lazy(\{ -> value \})`, and the checker reads `x` as
+    // `__lazy_x.get()`
+    fn lazyLet(keyword: Token): Stmt {
+        if check(VAR) {
+            problem("A lazy value is worked out once, so it's a 'lazy let', not a 'lazy var'", peek().pos)
+        }
+        advance()
+        if check(LPAREN) {
+            syntaxError("A lazy let takes one name", peek().pos)
+        }
+        let name = consume(IDENTIFIER, "Expected a name after 'lazy let'")
+        let type = if matches(COLON) { typeRef() } else { null }
+        if isWhere() {
+            problem("A lazy let can't have a where condition", peek().pos)
+        }
+        consume(EQ, "A lazy let needs its value, like: lazy let {name.text} = ...")
+        skipNewlines()
+        let wasInLambda = inLambda
+        let outerLoopDepth = loopDepth
+        let outerDefer = deferDepth
+        inLambda = true
+        loopDepth = 0
+        deferDepth = -1
+        let value = expression()
+        inLambda = wasInLambda
+        loopDepth = outerLoopDepth
+        deferDepth = outerDefer
+        let at = value.pos()
+        let lambda = Lambda([], Block([ExprStmt(value, at, nextId())], at), at, nextId())
+        let holder = Call(CallNode(Variable("__Lazy", keyword.pos, nextId()), [lambda], keyword.pos, [], [], [], nextId()))
+        let holderType = if type != null { NamedType("__Lazy", [type], false, type.pos()) } else { null }
+        return LetStmt(LetDecl("__lazy_{name.text}", false, holderType, holder, name.pos, [], nextId()))
+    }
+
+    fn deferStatement(keyword: Token): Stmt {
+        if deferDepth < 0 || blockDepth != deferDepth {
+            problem(if inLambda && deferDepth < 0 { "A defer goes in a function's body, not a lambda's" } else { "A defer goes directly in a function's body, where it runs when the function returns" }, keyword.pos)
+        }
+        let wasInDefer = inDefer
+        let outerLoopDepth = loopDepth
+        let outerLabels = activeLabels
+        let outerDefer = deferDepth
+        inDefer = true
+        loopDepth = 0
+        activeLabels = mutableListOf<String>()
+        deferDepth = -1
+        let body = block()
+        inDefer = wasInDefer
+        loopDepth = outerLoopDepth
+        activeLabels = outerLabels
+        deferDepth = outerDefer
+        return DeferStmt(body, keyword.pos, nextId())
+    }
 
     fn isInfixKeyword(): Bool = check(IDENTIFIER) && peek().text == "infix" && tokens[current + 1].type == FN
 
@@ -764,10 +922,14 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let wasInLambda = inLambda
         let outerLoopDepth = loopDepth
         let outerLabels = activeLabels
+        let outerDefer = deferDepth
+        let wasInDefer = inDefer
         activeLabels = mutableListOf<String>()
         inFunction = true
         inLambda = false
+        inDefer = false
         loopDepth = 0
+        deferDepth = if check(LBRACE) { blockDepth + 1 } else { -1 }
         var result: FnNode? = null
         if matches(EQ) {
             skipNewlines()
@@ -782,8 +944,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         inFunction = wasInFunction
         inLambda = wasInLambda
+        inDefer = wasInDefer
         loopDepth = outerLoopDepth
         activeLabels = outerLabels
+        deferDepth = outerDefer
         let made = result ?? syntaxError("unreachable", keyword.pos)
         return if returnCond != null { made.copy(returnCond = returnCond) } else { made }
     }
@@ -890,7 +1054,23 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         addWhereFns(name.text, fields, typeParams, null, null)
         let invariant = whereCond()
         if check(LBRACE) {
-            syntaxError("Data types can't have a body. Add methods with extension functions: fn {name.text}.describe(): String = ...", peek().pos)
+            // Methods and computed properties in the body: extension functions and properties of the type
+            let openBrace = advance()
+            skipNewlines()
+            while !check(RBRACE) {
+                if check(EOF) {
+                    syntaxError("This '\{' is never closed", openBrace.pos)
+                }
+                if !isBodyMember() {
+                    syntaxError("A data type's body can only contain methods (fn) and properties with a getter (let x: Int get() = ...): its fields go in the ( )", peek().pos)
+                }
+                hiddenFns.add(bodyMember(name.text, typeParams, "a data type"))
+                if !check(RBRACE) {
+                    endOfStatement()
+                }
+                skipNewlines()
+            }
+            advance()
         }
         if invariant != null {
             // fn __where12(it: Span, at: String): Span { let start: Int = it.start; ... }: the fields by their names
@@ -917,8 +1097,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 syntaxError("This '\{' is never closed", openBrace.pos)
             }
             // A method in the enum's body: an extension function of the enum
-            if check(FN) || check(PRIVATE) || check(PROTECTED) || isOperatorKeyword() || isInfixKeyword() {
-                pending.add(enumMethod(name.text, typeParams))
+            if isBodyMember() {
+                hiddenFns.add(bodyMember(name.text, typeParams, "an enum"))
                 skipNewlines()
                 continue
             }
@@ -940,9 +1120,31 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return EnumDecl(EnumNode(name.text, variants, keyword.pos, typeParams, nextId()))
     }
 
-    // `fn opposite(): Direction = ...` in `enum Direction \{ ... \}` is `fn Direction.opposite(): Direction`
-    fn enumMethod(enumName: String, typeParams: List<TypeParam>): Stmt {
+    fn isBodyMember(): Bool = check(FN) || check(LET) || check(VAR) || check(PRIVATE) || check(PROTECTED) || isOperatorKeyword() || isInfixKeyword()
+
+    // `fn opposite(): Direction = ...` in `enum Direction \{ ... \}` is `fn Direction.opposite(): Direction`, and
+    // `let isHome: Bool get() = ...` is `let Planet.isHome: Bool get() = ...`. The same in a data type's body
+    fn bodyMember(typeName: String, typeParams: List<TypeParam>, what: String): Stmt {
         let modifier = if check(PRIVATE) || check(PROTECTED) { advance() } else { null }
+        if check(LET) || check(VAR) {
+            let keyword = advance()
+            let self = selfType(typeName, typeParams, keyword.pos)
+            if receiverType() != null {
+                problem("A property in {what} is already on it, so it has no type before its name", keyword.pos)
+            }
+            if !(check(IDENTIFIER) && tokens[current + 1].type == COLON) {
+                syntaxError("A property in {what}'s body is worked out by a getter, like: let {if check(IDENTIFIER) { peek().text } else { "size" }}: Int get() = ...", peek().pos)
+            }
+            let outer = classTypeParams
+            classTypeParams = typeParams
+            let made = extensionProperty(keyword, keyword.type == VAR, self)
+            classTypeParams = outer
+            let prop = match made {
+                FnDecl(f) -> FnDecl(f.copy(typeParams = typeParams + f.typeParams))
+                _ -> made
+            }
+            return if modifier != null { withVisibility(prop, modifier) } else { prop }
+        }
         let isOperator = isOperatorKeyword()
         let isInfix = !isOperator && isInfixKeyword()
         if isOperator || isInfix {
@@ -954,9 +1156,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         var f = function(false, false, false, false)
         classTypeParams = outer
         if f.receiver != null {
-            problem("A method in an enum is already on the enum, so it has no type before its name", f.pos)
+            problem("A method in {what} is already on it, so it has no type before its name", f.pos)
         }
-        f = f.copy(receiver = selfType(enumName, typeParams, f.pos), typeParams = typeParams + f.typeParams)
+        f = f.copy(receiver = selfType(typeName, typeParams, f.pos), typeParams = typeParams + f.typeParams)
         if isOperator {
             f = operatorChecked(f, false)
         } else if isInfix {
@@ -968,12 +1170,16 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     // ---- Classes ----
 
-    fn classDeclaration(keyword: Token, isOpen: Bool, isInterface: Bool): Stmt {
+    fn classDeclaration(keyword: Token, isOpen: Bool, isInterface: Bool, isAbstract: Bool, madeName: String? = null): Stmt {
         let what = if isInterface { "interface" } else { "class" }
-        let name = consume(IDENTIFIER, "Expected a name after '{what}'")
+        let name = if madeName != null { Token(IDENTIFIER, madeName, NoValue, keyword.pos) } else { consume(IDENTIFIER, "Expected a name after '{what}'") }
         let typeParams = typeParameters()
         let outerClassTypeParams = classTypeParams
         classTypeParams = typeParams
+        let outerClassName = className
+        let outerAbstract = inAbstractClass
+        className = name.text
+        inAbstractClass = isAbstract
 
         let params = mutableListOf<ClassParam>()
         if check(LPAREN) {
@@ -1039,7 +1245,12 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 if check(EOF) {
                     syntaxError("This '\{' is never closed", openBrace.pos)
                 }
-                members.add(classMember(isInterface))
+                // `companion object \{ ... \}`: members used through the class's name, like User.guest()
+                if isSoftWord("companion") && tokens[current + 1].type == IDENTIFIER && tokens[current + 1].text == "object" {
+                    companionObject(isInterface)
+                } else {
+                    members.add(classMember(isInterface))
+                }
                 if !check(RBRACE) {
                     endOfStatement()
                 }
@@ -1051,7 +1262,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             members.addAll(invariantFns(name.text, typeParams, params, members, invariant))
         }
         classTypeParams = outerClassTypeParams
-        return ClassDecl(ClassNode(name.text, typeParams, params, supers, members, isOpen, isInterface, keyword.pos, listOf(), nextId(), invariant = invariant))
+        className = outerClassName
+        inAbstractClass = outerAbstract
+        return ClassDecl(ClassNode(name.text, typeParams, params, supers, members, isOpen, isInterface, keyword.pos, listOf(), nextId(), invariant = invariant, isAbstract = isAbstract))
     }
 
     // The hidden methods that check a class's where condition: `fn __where12(at: String): Range` for a new object, and
@@ -1113,6 +1326,19 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
         }
         let token = peek()
+        // `abstract fn area(): Float`: no body, and every subclass must have it
+        if isSoftWord("abstract") && tokens[current + 1].type == FN {
+            let keyword = advance()
+            advance()
+            if !inAbstractClass {
+                problem(if isInterface { "An interface's methods without a body are already abstract: leave out 'abstract'" } else { "Only an abstract class can have abstract methods: declare it as 'abstract class {className}'" }, keyword.pos)
+            }
+            let f = function(true, false, true, true)
+            if !f.isAbstract {
+                problem("An abstract method has no body: every subclass has its own", f.pos)
+            }
+            return FnDecl(f)
+        }
         var isOperator = isOperatorKeyword()
         if isOperator {
             advance()
@@ -1143,6 +1369,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         if (check(LET) || check(VAR)) && tokens[current + 1].type == LPAREN {
             syntaxError("Properties can't be destructured: declare each one", peek().pos)
+        }
+        if isSoftWord("lazy") && (tokens[current + 1].type == LET || tokens[current + 1].type == VAR) {
+            return lazyLet(advance())
         }
         if matches(LET) {
             return letStatement(false)
@@ -1274,7 +1503,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     fn returnStatement(): Stmt {
         let keyword = previous()
-        if inLambda {
+        if inDefer {
+            problem("A defer runs as the function returns, so it can't return itself", keyword.pos)
+        } else if inLambda {
             problem("'return' can't be used in a lambda. The last expression is the lambda's value", keyword.pos)
         } else if !inFunction {
             problem("'return' can only be used inside a function", keyword.pos)
@@ -1883,13 +2114,19 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let wasInLambda = inLambda
         let outerLoopDepth = loopDepth
         let outerLabels = activeLabels
+        let outerDefer = deferDepth
+        let wasInDefer = inDefer
         activeLabels = mutableListOf<String>()
         inLambda = true
+        inDefer = false
         loopDepth = 0
+        deferDepth = -1
         let body = Block(statementsUntilBrace(openBrace), openBrace.pos)
         inLambda = wasInLambda
+        inDefer = wasInDefer
         loopDepth = outerLoopDepth
         activeLabels = outerLabels
+        deferDepth = outerDefer
         return Lambda(params, body, openBrace.pos, nextId())
     }
 

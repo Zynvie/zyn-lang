@@ -2738,6 +2738,18 @@ class Checker(let loader: ModuleLoader) {
             let namePos = importName.pos
             let type = ms.types[name]
             let sym = ms.symbols[name]
+            // An object or lazy let: what keeps it
+            let holder = ms.symbols["__lazy_{name}"]
+            if type == null && sym == null && holder != null {
+                checkTopLevelAccess(ms, "__lazy_{name}", holder, namePos)
+                defineSymbol(scope, "__lazy_{name}", holder, namePos)
+                continue
+            }
+            // A class's companion object comes with it
+            let companion = ms.symbols["__lazy___companion_{name}"]
+            if type != null && companion != null {
+                scope.symbols["__lazy___companion_{name}"] = companion
+            }
             if type == null && sym == null {
                 error("'{module.name}' has nothing named '{name}'{didYouMean(name, (ms.symbols.keys + ms.types.keys.filter({ k -> !ms.symbols.containsKey(k) })).filter({ k -> canUseTopLevel(ms, k, sym) }))}", namePos)
                 continue
@@ -3056,6 +3068,7 @@ class Checker(let loader: ModuleLoader) {
                 checkBlock(body, null, false, narrowedScope(factsOf(condition).whenTrue))
             }
             ForStmt(names, iterable, body, at, forId) -> checkFor(names, iterable, body, at, forId)
+            DeferStmt(body, _, _) -> checkBlock(body, null, false)
             // Declarations are handled by hoist, init blocks with their class
             _ -> {}
         }
@@ -3148,7 +3161,11 @@ class Checker(let loader: ModuleLoader) {
                 }
                 match sym {
                     null -> {
-                        error("Unknown variable '{name}'{unknownHint(name, didYouMean(name, visibleNames(false)))}", namePos)
+                        if resolve("__lazy_{name}") != null {
+                            error("'{name}' is lazy, so it's set once, by its value: it can't be changed", namePos)
+                        } else {
+                            error("Unknown variable '{name}'{unknownHint(name, didYouMean(name, visibleNames(false)))}", namePos)
+                        }
                         checkExpr(value)
                     }
                     VarSym(v) -> {
@@ -4219,6 +4236,34 @@ class Checker(let loader: ModuleLoader) {
         return result
     }
 
+    // A class or interface that extends a sealed one: it must be in the same file, which keeps the list complete
+    fn sealedSub(parent: ClassInfo, sub: ClassInfo, at: Pos) {
+        if !parent.decl.isSealed {
+            return
+        }
+        if parent.file != sub.file || parent.decl.pos.file != sub.decl.pos.file {
+            error("'{parent.name}' is sealed, so only its own file can extend it", at)
+        } else if !parent.sealedSubs.contains(sub) {
+            parent.sealedSubs.add(sub)
+        }
+    }
+
+    // What a match on a sealed type must cover: its subtypes, with a sealed one's own subtypes in its place when the
+    // match doesn't cover it as a whole
+    fn sealedMissing(info: ClassInfo, coverage: Coverage, missing: MutableList<String>) {
+        for sub in info.sealedSubs {
+            let t = sub.type()
+            if coverage.types.any({ c -> assignable(t, c) }) {
+                continue
+            }
+            if sub.decl.isSealed && sub.sealedSubs.isNotEmpty() {
+                sealedMissing(sub, coverage, missing)
+            } else {
+                missing.add("is {show(t)}")
+            }
+        }
+    }
+
     fn defineClass(info: ClassInfo) {
         let decl = info.decl
         let outer = scope
@@ -4243,6 +4288,7 @@ class Checker(let loader: ModuleLoader) {
                 if ref.args != null {
                     error("'{tName}' is an interface, so it has no constructor. Remove the ( )", ref.pos)
                 }
+                sealedSub(target, info, ref.pos)
                 info.interfaces = info.interfaces + [t]
             } else if decl.isInterface {
                 error("An interface can only extend other interfaces", ref.pos)
@@ -4254,6 +4300,7 @@ class Checker(let loader: ModuleLoader) {
                 if !target.decl.isOpen {
                     error("'{tName}' isn't open, so it can't be extended. Declare it as 'open class {tName}'", ref.pos)
                 }
+                sealedSub(target, info, ref.pos)
                 // Even if it isn't open, to avoid follow-up errors
                 info.superclass = t
             }
@@ -4518,8 +4565,8 @@ class Checker(let loader: ModuleLoader) {
             }
         }
 
-        // A class must implement every interface method that has no default body
-        if info.isInterface() {
+        // A class must implement every interface method that has no default body, and an abstract class's methods
+        if info.isInterface() || info.decl.isAbstract {
             return
         }
         checkJavaAbstract(info)
@@ -4599,7 +4646,7 @@ class Checker(let loader: ModuleLoader) {
             return []
         }
         let result = mutableListOf<FoundMethod>()
-        if info.isInterface() {
+        if info.isInterface() || info.decl.isAbstract {
             for m in info.methods.values {
                 if m.decl().isAbstract {
                     result.add(FoundMethod(m, argsMap(info, t)))
@@ -4642,6 +4689,14 @@ class Checker(let loader: ModuleLoader) {
             return ErrorType
         }
         let resolved = resolve(name)
+        // `lazy let x` and `object X` keep their value in __lazy_x: reading x is __lazy_x.get()
+        if resolved == null && resolve("__lazy_{name}") != null {
+            let holder = resolve("__lazy_{name}")
+            return lazyRead(Variable("__lazy_{name}", at, nextId()), varId, at, false, name, declPos(match holder {
+                SymRef(s) -> s
+                _ -> null
+            }))
+        }
         match resolved {
             MemberRef(thisType, _) -> {
                 implicitThis[varId] = thisType
@@ -4691,7 +4746,30 @@ class Checker(let loader: ModuleLoader) {
                 s = here.parent
             }
         }
+        // A class's name as a value is its companion object: User.guest()
+        match sym {
+            ConstructorSym(_, _, _, klass) if klass != null -> {
+                let companion = "__lazy___companion_{klass?.decl?.name ?? ""}"
+                if resolve(companion) != null {
+                    return lazyRead(Variable(companion, at, nextId()), varId, at, false, name, declPos(sym))
+                }
+            }
+            _ -> {}
+        }
         return symbolType(sym, name, at, varId)
+    }
+
+    // `x` for a `lazy let x`: [holder].get(), compiled in place of the expression [replaced]
+    fn lazyRead(holder: Expr, replaced: Int, at: Pos, safe: Bool, name: String, decl: Pos?): Type {
+        let made = Call(CallNode(Get(holder, "get", at, safe, nextId()), [], at, [], [], [], nextId()))
+        loader.replacements[replaced] = made
+        operatorPositions[made.pos()] = true
+        let t = checkExpr(made)
+        // Go to definition and rename see the name as written, not the holder it reads
+        operatorPositions.remove(at)
+        operatorDefinitions.remove(at)
+        define(at, decl, name)
+        return t
     }
 
     // The type of `this.name` as a value (not a call), or null if it's a method
@@ -5820,6 +5898,12 @@ class Checker(let loader: ModuleLoader) {
         define(at, memberPos(o, name), name)
         checkMemberAccess(o, name, at)
         let result = property(o, name, at)
+        if result == null && o is SimpleType && quietProperty(o, "__lazy_{name}") != null {
+            preChecked[obj.id()] = true
+            let t = lazyRead(Get(obj, "__lazy_{name}", at, safe, nextId()), getId, at, safe, name, memberPos(o, "__lazy_{name}"))
+            preChecked.remove(obj.id())
+            return t
+        }
         if result == null {
             let viaGetter = extensionProperty(obj, o, name, at, safe, getId)
             if viaGetter != null {
@@ -6228,6 +6312,16 @@ class Checker(let loader: ModuleLoader) {
                     }
                     _ -> {}
                 }
+                // `file.use \{ f -> ... \}` on anything with a close(): closes it after the lambda, even on a return or try
+                if name == "use" && !safe && call.args.size == 1 && call.named.isEmpty() && call.args[0] is Lambda {
+                    let ot = norm(checkExpr(obj))
+                    preChecked[obj.id()] = true
+                    let closable = ot is SimpleType && findMethod(ot, "use") == null && extensionsOn(ot, "use").isEmpty() &&
+                        (findMethod(ot, "close") != null || javaMethods(ot, "close").isNotEmpty())
+                    let t = if closable { useCall(obj, call, namePos) } else { methodCall(obj, name, safe, namePos, call, null) }
+                    preChecked.remove(obj.id())
+                    return t
+                }
                 return methodCall(obj, name, safe, namePos, call, null)
             }
             _ -> {}
@@ -6245,6 +6339,16 @@ class Checker(let loader: ModuleLoader) {
                 return ErrorType
             }
         }
+    }
+
+    // `x.use(block)` is `__use(x, \{ v -> v.close() \}, block)`
+    fn useCall(obj: Expr, call: CallNode, at: Pos): Type {
+        let closing = Call(CallNode(Get(Variable("__closing", at, nextId()), "close", at, false, nextId()), [], at, [], [], [], nextId()))
+        let closer = Lambda([Param("__closing", null, at, null, false)], Block([ExprStmt(closing, at, nextId())], at), at, nextId())
+        let made = Call(CallNode(Variable("__use", at, nextId()), [obj, closer, call.args[0]], call.pos, [], [], [], nextId()))
+        loader.replacements[call.id] = made
+        operatorPositions[made.pos()] = true
+        return checkExpr(made)
     }
 
     // Calls a named thing (fn, constructor, built-in, ...). Returns null for a variable holding a function
@@ -6277,6 +6381,9 @@ class Checker(let loader: ModuleLoader) {
                     constructorTargets[call.id] = VariantTarget(variant)
                 } else if klass != null {
                     constructorTargets[call.id] = ClassTarget(klass)
+                    if klass.decl.isAbstract {
+                        error("'{name}' is {if klass.decl.isSealed { "sealed" } else { "abstract" }}, so it can't be made itself: make one of its subclasses", call.pos)
+                    }
                 }
                 let made = callSig(sig, null, call, false)
                 exprTypes[call.id] = made
@@ -7217,6 +7324,9 @@ class Checker(let loader: ModuleLoader) {
             if !coverage.variants.contains(name) {
                 missing.add(name)
             }
+        } else if name != null && (classOf(zynType(name))?.decl?.isSealed ?? false) {
+            let info = classOf(zynType(name)) ?? panic("Not a class")
+            sealedMissing(info, coverage, missing)
         } else {
             return "'match' doesn't cover every {show(s)}{if missing.isEmpty() { "" } else { " or null" }}. Add a '_ ->' branch"
         }

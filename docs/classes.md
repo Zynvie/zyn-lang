@@ -64,6 +64,28 @@ println(c.next())
 
 `c.count` outside the class would be an error: `The property 'count' is private in Counter: only Counter itself can use it`.
 
+### Lazy properties
+
+A `lazy let` is worked out the first time it's read, not when the object is made, and then kept:
+
+```zyn
+class Report(let rows: List<Int>) {
+    lazy let total: Int = sum()
+
+    fn sum(): Int {
+        println("adding up")
+        return rows.sum()
+    }
+}
+
+let report = Report([3, 4, 5])
+println("made")
+println(report.total)
+println(report.total)
+```
+
+`lazy let` works at the top level of a file too, for a value that's costly to make and may not be needed. A lazy value is set once, by its value, so there's no `lazy var`, and assigning to one is an error.
+
 ### Init blocks
 
 `init { }` runs when an object is made, after the properties above it are set:
@@ -187,6 +209,32 @@ class LoudGreeter : Greeter() {
 println(LoudGreeter().greet("Ada"))
 ```
 
+### Abstract classes
+
+An `abstract class` is a superclass that can't be made itself, only extended. Its `abstract fn`s have no body, and every subclass must implement them, while its other methods can use them:
+
+```zyn
+abstract class Shape(let name: String) {
+    abstract fn area(): Float
+    fn describe(): String = "{name} with area {area()}"
+}
+
+class Square(let side: Float) : Shape("square") {
+    override fn area(): Float = side * side
+}
+
+class Rect(let w: Float, let h: Float) : Shape("rectangle") {
+    override fn area(): Float = w * h
+}
+
+let shapes: List<Shape> = [Square(3.0), Rect(2.0, 5.0)]
+for s in shapes {
+    println(s.describe())
+}
+```
+
+An abstract class is open, so it doesn't need `open`. Unlike an interface, it can have a constructor, properties and `init` blocks. `Shape("x")` is an error: `'Shape' is abstract, so it can't be made itself: make one of its subclasses`.
+
 ## Interfaces
 
 An interface lists methods a class promises to have. Methods can have a default body:
@@ -223,6 +271,65 @@ interface Speaker {
 
 class Mute : Speaker {
 }
+```
+
+### Sealed interfaces and classes
+
+A `sealed interface` (or `sealed class`) can only be implemented in its own file, so the compiler knows every type that implements it. A [`match`](pattern-matching.md#sealed-types) over it then needs no `_ ->` branch, and adding a new subtype makes every match that misses it an error:
+
+```zyn
+sealed interface Expr
+
+class Num(let value: Int) : Expr
+class Add(let left: Expr, let right: Expr) : Expr
+class Neg(let inner: Expr) : Expr
+
+fn eval(e: Expr): Int = match e {
+    n: Num -> n.value
+    a: Add -> eval(a.left) + eval(a.right)
+    n: Neg -> -eval(n.inner)
+}
+
+println(eval(Add(Num(2), Neg(Num(5)))))
+```
+
+A sealed class is abstract: only its subclasses are made. A sealed interface can extend another, and a match over the outer one covers the inner one's types by covering it or each of them.
+
+## Objects
+
+An `object` is a class with exactly one value, made the first time it's used. Its name is that value:
+
+```zyn
+object Counter {
+    var count = 0
+
+    fn next(): Int {
+        count += 1
+        return count
+    }
+}
+
+println(Counter.next())
+println(Counter.next())
+println(Counter.count)
+```
+
+An object can implement interfaces and extend classes like any class (`object Quiet : Logger { ... }`), and can be passed where they're expected. It has no constructor: there's only one, and nobody calls it.
+
+### Companion objects
+
+A class's `companion object` holds what belongs to the class rather than to each value, like factory functions and shared constants. They're used through the class's name:
+
+```zyn
+class User(let name: String) {
+    companion object {
+        let defaultName = "guest"
+        fn guest(): User = User(defaultName)
+    }
+}
+
+println(User.guest().name)
+println(User.defaultName)
 ```
 
 ## Generic classes
@@ -273,6 +380,6 @@ println(v is Vehicle)
 |---|---|---|
 | Can change | No (use `copy`) | Yes, with `var` properties |
 | `==` compares | The values | Identity (the same object) |
-| Methods | Extension functions | In the body |
+| Methods | In the body, or extension functions | In the body, or extension functions |
 | Inheritance | No | `open` classes and interfaces |
 | In `match` patterns | Yes | No (use `is`) |
