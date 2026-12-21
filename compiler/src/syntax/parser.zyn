@@ -1618,6 +1618,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             problem("Tests must be at the top level of a file", keyword.pos)
         }
         let nameToken = consume(STRING, "Expected the test's name as a string, like: test \"adds numbers\" \{ ... \}")
+        if check(FOR) && current + 2 < tokens.size && tokens[current + 1].type == IDENTIFIER && tokens[current + 1].text == "all" && tokens[current + 2].type == LPAREN {
+            return propertyTest(keyword, nameToken)
+        }
         if check(FOR) {
             return parameterizedTest(keyword, nameToken)
         }
@@ -1728,6 +1731,59 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         extraTests.addAll(tests.drop(1))
         return tests[0]
+    }
+
+    // `test "reversing twice changes nothing" for all (items: List<Int>) \{ ... \}`: a property test, tried with many
+    // values made for the types. The body is the hidden function __property<id>(items: List<Int>), and the test calls
+    // __forAll(names, [__schemaNodeOf<T>(), ...], \{ v -> __property<id>(...) \}), to which the checker adds the seed, how
+    // many tries and how to fail
+    fn propertyTest(keyword: Token, nameToken: Token): Stmt {
+        advance()
+        advance()
+        let paren = advance()
+        let names = mutableListOf<Token>()
+        let types = mutableListOf<TypeRef>()
+        skipNewlines()
+        while !check(RPAREN) && !check(EOF) {
+            names.add(consume(IDENTIFIER, "Expected a name, like: test \"...\" for all (items: List<Int>) \{ ... \}"))
+            consume(COLON, "Expected ':' and the type of '{names.last().text}': property tests make values of it")
+            types.add(typeRef())
+            skipNewlines()
+            if !matches(COMMA) {
+                break
+            }
+            skipNewlines()
+        }
+        close(RPAREN, "Expected ')' after the values")
+        if names.isEmpty() {
+            problem("A property test needs at least one value, like: for all (n: Int)", paren.pos)
+        }
+        let name = match stringLiteral(nameToken) {
+            StringLit(value, _, _) -> value
+            _ -> syntaxError("A property test's name can't contain \{interpolation\}", nameToken.pos)
+        }
+        if !check(LBRACE) {
+            syntaxError("Expected '\{' to start the test", peek().pos)
+        }
+        snapshotTest = name
+        snapshotCount = 0
+        let body = block()
+        snapshotTest = null
+        let at = keyword.pos
+        let hidden = "__property{nextId()}"
+        let params = (0..<names.size).map({ i -> Param(names[i].text, types[i], names[i].pos, null, false) })
+        hiddenFns.add(FnDecl(FnNode(hidden, params, null, body, false, at, [], null, false, false, false, listOf(), nextId())))
+        let nameList = ListLit(names.map({ n -> StringLit(n.text, n.pos, nextId()) }), at, nextId())
+        let nodes = ListLit((0..<types.size).map({ i -> Call(CallNode(Variable("__schemaNodeOf", types[i].pos(), nextId()), [], types[i].pos(), [], [types[i]], [], nextId())) }), at, nextId())
+        // \{ __v -> __property<id>(__unchecked<T1>(__v[0]), ...) \}
+        let values = (0..<names.size).map({ i ->
+            let value = Index(Variable("__v", at, nextId()), IntLit(i, at, nextId()), at, nextId())
+            Call(CallNode(Variable("__unchecked", at, nextId()), [value], at, [], [types[i]], [], nextId()))
+        })
+        let run = Call(CallNode(Variable(hidden, at, nextId()), values, at, [], [], [], nextId()))
+        let check = Lambda([Param("__v", null, at, null, false)], Block([ExprStmt(run, at, nextId())], at), at, nextId())
+        let call = Call(CallNode(Variable("__forAll", at, nextId()), [nameList, nodes, check], at, [], [], [], nextId()))
+        return TestDecl(name, Block([ExprStmt(call, at, nextId())], at), at, nextId())
     }
 
     // The arguments' code of a call or record written from token [from] to [to] (`Pair(1, 2)`: "1", "2"), or none

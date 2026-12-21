@@ -1115,3 +1115,340 @@ fn __schemaDistinct(name: String, inner: __SchemaNode, wrap: (Any?) -> Any?): __
     __SchemaNode("Distinct", name, [inner], wrap = wrap)
 
 fn __schemaOrNull<T>(value: Any?, make: (Any?) -> T): T? = if value == null { null } else { make(value) }
+
+// ---- Property tests ----
+// `test "..." for all (items: List<Int>) { ... }` runs its body with many values made for the types (from their
+// schemas), smallest first. When one fails, the values are made smaller while it still fails, and the test fails
+// showing them and the seed that makes them again
+
+// [value] as T, which the schema has made sure it is
+fn __unchecked<T>(value: Any?): T = ([value] as List<T>)[0]
+
+// The node of T's schema, filled in by the compiler
+fn __schemaNodeOf<T>(schema: Schema<T>): __SchemaNode = schema.node
+
+// Makes values from SplitMix64 numbers; [size] (1 to 100) says how big they get
+class __Maker(let seed: Int) {
+    private var count = 0
+    var size = 1
+
+    fn bits(): Int {
+        let b = __splitMix(seed, count)
+        count = count + 1
+        return b
+    }
+
+    // From 0 up to (not including) [n]
+    fn below(n: Int): Int {
+        if n <= 1 {
+            return 0
+        }
+        let b = bits() % n
+        return if b < 0 { b + n } else { b }
+    }
+
+    fn chance(oneIn: Int): Bool = below(oneIn) == 0
+}
+
+private let __EDGE_INTS = [0, 1, -1, 9_223_372_036_854_775_807, -9_223_372_036_854_775_807 - 1]
+private let __CHARS = "abcxyzABZ0189 _-.,!?/\\\"'\téüжß中".toList()
+
+// A value of [node]'s type, [depth] levels inside another
+fn __makeValue(maker: __Maker, node: __SchemaNode, depth: Int): Any? {
+    let size = maker.size
+    return match node.kind {
+        "Int" -> if maker.chance(20) { __EDGE_INTS[maker.below(__EDGE_INTS.size)] } else { maker.below(2 * size + 1) - size }
+        "Any" -> maker.below(2 * size + 1) - size
+        "Float" -> if maker.chance(20) { 0.0 } else { (maker.below(2_000_001) - 1_000_000).toFloat() / 1_000_000.0 * size.toFloat() }
+        "Bool" -> maker.chance(2)
+        "Char" -> __CHARS[maker.below(__CHARS.size)]
+        "String" -> {
+            let text = StringBuilder()
+            for _ in 0..<maker.below(size + 1) {
+                text.append(__CHARS[maker.below(__CHARS.size)])
+            }
+            text.toString()
+        }
+        "Nullable" -> if maker.chance(if depth >= 3 { 1 } else { 5 }) { null } else { __makeValue(maker, node.parts[0], depth) }
+        "List" -> __makeItems(maker, node.parts[0], depth)
+        "Set" -> __makeItems(maker, node.parts[0], depth).toSet()
+        "Map" -> {
+            let entries = mutableMapOf<Any?, Any?>()
+            for _ in 0..<__itemCount(maker, depth) {
+                entries[__makeValue(maker, node.parts[0], depth + 1)] = __makeValue(maker, node.parts[1], depth + 1)
+            }
+            entries
+        }
+        "Distinct" -> {
+            var tries = 0
+            while tries < 1000 {
+                let plain = __makeValue(maker, node.parts[0], depth)
+                var made: Any? = null
+                if __catch({ made = node.wrap(plain) }) == null {
+                    return made
+                }
+                tries += 1
+            }
+            panic("Couldn't make a {node.name} for the property test: its where condition held for none of 1000 values tried")
+        }
+        "Data" -> __makeMember(maker, node, 0, depth)
+        "Enum" -> {
+            let cases = node.members()
+            let plain = (0..<cases.size).filter({ i -> !cases[i].hasData })
+            // Deep inside, variants without data, so that types that hold themselves end
+            let index = if depth >= 3 && plain.isNotEmpty() { plain[maker.below(plain.size)] } else { maker.below(cases.size) }
+            __makeMember(maker, node, index, depth)
+        }
+        _ -> panic("A property test can't make values of {node.name}")
+    }
+}
+
+private fn __itemCount(maker: __Maker, depth: Int): Int =
+    if depth >= 3 { maker.below(2) } else { maker.below(__least(maker.size, 20 / (depth + 1)) + 1) }
+
+private fn __makeItems(maker: __Maker, item: __SchemaNode, depth: Int): List<Any?> {
+    let items = mutableListOf<Any?>()
+    for _ in 0..<__itemCount(maker, depth) {
+        items.add(__makeValue(maker, item, depth + 1))
+    }
+    return items
+}
+
+private fn __makeMember(maker: __Maker, node: __SchemaNode, index: Int, depth: Int): Any? {
+    let member = node.members()[index]
+    let values = mutableListOf<Any?>()
+    let given = mutableListOf<Bool>()
+    for field in member.fields {
+        values.add(if field.skip { null } else { __makeValue(maker, field.node, depth + 1) })
+        given.add(!field.skip)
+    }
+    return node.make(index, values, given)
+}
+
+// Values a bit simpler than [value], the simplest first
+fn __smaller(node: __SchemaNode, value: Any?): List<Any?> {
+    if value == null {
+        return []
+    }
+    let out = mutableListOf<Any?>()
+    let add = { candidate: Any? ->
+        if candidate != value && !out.contains(candidate) {
+            out.add(candidate)
+        }
+    }
+    match node.kind {
+        "Int" -> {
+            let n = value as Int
+            if n != 0 {
+                add(0)
+                if n < 0 && n != -9_223_372_036_854_775_807 - 1 {
+                    add(-n)
+                }
+                add(n / 2)
+                add(if n > 0 { n - 1 } else { n + 1 })
+            }
+        }
+        "Any" -> if value is Int {
+            for c in __smaller(__schemaBasic("Int"), value) {
+                add(c)
+            }
+        }
+        "Float" -> {
+            // Whole numbers, then halves of them, so that it ends
+            let x = value as Float
+            if x != 0.0 {
+                add(0.0)
+                let whole = x.toInt()
+                if whole.toFloat() != x {
+                    add(whole.toFloat())
+                } else {
+                    add((whole / 2).toFloat())
+                    add((if whole > 0 { whole - 1 } else { whole + 1 }).toFloat())
+                }
+            }
+        }
+        "Bool" -> add(false)
+        "Char" -> add('a')
+        "String" -> {
+            let text = value as String
+            add("")
+            add(text.substring(0, text.length / 2))
+            add(text.substring(text.length / 2))
+            for i in 0..<__least(text.length, 16) {
+                add(text.substring(0, i) + text.substring(i + 1))
+            }
+            for i in 0..<__least(text.length, 16) {
+                if text[i] != 'a' {
+                    add(text.substring(0, i) + "a" + text.substring(i + 1))
+                }
+            }
+        }
+        "Nullable" -> {
+            add(null)
+            for c in __smaller(node.parts[0], value) {
+                add(c)
+            }
+        }
+        "List" -> for c in __smallerItems(node.parts[0], value as List<Any?>) {
+            add(c)
+        }
+        "Set" -> for c in __smallerItems(node.parts[0], (value as Set<Any?>).toList()) {
+            add((c as List<Any?>).toSet())
+        }
+        "Map" -> {
+            let entries = value as Map<Any?, Any?>
+            add(mutableMapOf<Any?, Any?>())
+            for k, _ in entries {
+                let fewer = mutableMapOf<Any?, Any?>()
+                for k2, v2 in entries {
+                    if k2 != k {
+                        fewer[k2] = v2
+                    }
+                }
+                add(fewer)
+            }
+            for k, v in entries {
+                for c in __smaller(node.parts[1], v).take(3) {
+                    let changed = mutableMapOf<Any?, Any?>()
+                    for k2, v2 in entries {
+                        changed[k2] = if k2 == k { c } else { v2 }
+                    }
+                    add(changed)
+                }
+            }
+        }
+        "Distinct" -> for c in __smaller(node.parts[0], value) {
+            var made: Any? = null
+            if __catch({ made = node.wrap(c) }) == null {
+                add(made)
+            }
+        }
+        "Data" -> for c in __smallerMember(node, value, false) {
+            add(c)
+        }
+        "Enum" -> for c in __smallerMember(node, value, true) {
+            add(c)
+        }
+        _ -> {}
+    }
+    return out
+}
+
+private fn __smallerItems(item: __SchemaNode, items: List<Any?>): List<Any?> {
+    let out = mutableListOf<Any?>()
+    out.add(listOf<Any?>())
+    out.add(items.take(items.size / 2))
+    out.add(items.drop(items.size / 2))
+    for i in 0..<__least(items.size, 32) {
+        out.add(items.take(i) + items.drop(i + 1))
+    }
+    for i in 0..<__least(items.size, 32) {
+        for c in __smaller(item, items[i]).take(4) {
+            let changed = items.toMutableList()
+            changed[i] = c
+            out.add(changed)
+        }
+    }
+    return out
+}
+
+private fn __smallerMember(node: __SchemaNode, value: Any?, isEnum: Bool): List<Any?> {
+    let out = mutableListOf<Any?>()
+    let read = node.read(value)
+    let cases = node.members()
+    if isEnum {
+        // Variants without data are simpler than ones with data, and earlier ones than later ones
+        let limit = if cases[read.index].hasData { cases.size } else { read.index }
+        for j in 0..<limit {
+            if !cases[j].hasData {
+                out.add(node.make(j, [], []))
+            }
+        }
+    }
+    let member = cases[read.index]
+    let given = member.fields.map({ f -> !f.skip })
+    for i in 0..<member.fields.size {
+        if member.fields[i].skip {
+            continue
+        }
+        for c in __smaller(member.fields[i].node, read.values[i]).take(6) {
+            let changed = read.values.toMutableList()
+            changed[i] = c
+            out.add(node.make(read.index, changed, given))
+        }
+    }
+    return out
+}
+
+// A value as a property test shows it: text in quotes
+fn __shownValue(value: Any?): String {
+    if value is String {
+        return "\"{value}\""
+    }
+    if value is Char {
+        return "'{value}'"
+    }
+    if value is List<Any?> {
+        return "[" + value.map({ v -> __shownValue(v) }).joinToString(", ") + "]"
+    }
+    return "{value}"
+}
+
+// Runs a property test: [check] with [tries] sets of values for [nodes] (named [names]), made from [seed] (or a new
+// one without [hasSeed]). The first that fails is made as small as it can be while failing, and [fail] says so
+fn __forAll(names: List<String>, nodes: List<__SchemaNode>, check: (List<Any?>) -> Unit, seed: Int, hasSeed: Bool,
+    tries: Int, fail: (String) -> Unit) {
+    let start = if hasSeed { seed } else { __randomSeed() }
+    let maker = __Maker(start)
+    for attempt in 0..<tries {
+        maker.size = 1 + attempt * 99 / (if tries > 1 { tries - 1 } else { 1 })
+        let values = mutableListOf<Any?>()
+        for node in nodes {
+            values.add(__makeValue(maker, node, 0))
+        }
+        let firstFailure = __catch({ check(values) }) ?? continue
+        // Smaller values while it still fails
+        var current: List<Any?> = values
+        var failure = firstFailure
+        var steps = 0
+        var runs = 0
+        var smaller = true
+        while smaller && runs < 2000 {
+            smaller = false
+            for i in 0..<current.size {
+                for candidate in __smaller(nodes[i], current[i]) {
+                    runs += 1
+                    let tried = current.toMutableList()
+                    tried[i] = candidate
+                    let message = __catch({ check(tried) })
+                    if message != null {
+                        current = tried
+                        failure = message
+                        steps += 1
+                        smaller = true
+                        break
+                    }
+                    if runs >= 2000 {
+                        break
+                    }
+                }
+                if smaller || runs >= 2000 {
+                    break
+                }
+            }
+        }
+        let text = StringBuilder()
+        text.append("Failed for:")
+        for i in 0..<names.size {
+            text.append("\n    {names[i]} = {__shownValue(current[i])}")
+        }
+        let tryWord = if attempt == 0 { "the first try" } else { "try {attempt + 1}" }
+        text.append("\n(on {tryWord}{if steps > 0 { ", then made smaller {steps} time{if steps == 1 { "" } else { "s" }}" } else { "" }})")
+        text.append("\n{failure}")
+        text.append("\nSeed {start}: zyn test --seed {start} makes the same values again")
+        fail(text.toString())
+        return
+    }
+}
+
+private fn __least(a: Int, b: Int): Int = if a < b { a } else { b }

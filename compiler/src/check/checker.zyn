@@ -6147,7 +6147,11 @@ class Checker(let loader: ModuleLoader) {
                 Ok(node) -> named.add(NamedArg(p.name, sCall("__schema", [node], call.pos)))
                 Err(why) -> {
                     if why != "" {
-                        error("'{sig.name}' needs the fields of {show(of)}, but {why}", call.pos)
+                        if sig.name == "__schemaNodeOf" {
+                            error("A property test can't make values of {show(of)}: {why}", call.pos)
+                        } else {
+                            error("'{sig.name}' needs the fields of {show(of)}, but {why}", call.pos)
+                        }
                     }
                     return null
                 }
@@ -6670,6 +6674,9 @@ class Checker(let loader: ModuleLoader) {
             Variable(n, at, _) if n == "assertSnapshot" && call.named.isEmpty() && isPreludeFn("assertSnapshot") -> {
                 return snapshotCall(call, at)
             }
+            Variable(n, at, _) if n == "__forAll" && call.args.size == 3 && isPreludeFn("__forAll") -> {
+                return propertyCall(call, at)
+            }
             _ -> {}
         }
         // assert(condition): checked as written, then made to show its parts' values if it fails
@@ -6923,6 +6930,37 @@ class Checker(let loader: ModuleLoader) {
             SymRef(sym) -> sym
             _ -> null
         }), "assertSnapshot")
+        return t
+    }
+
+    // ---- Property tests ----
+    // `test "..." for all (x: T) \{ ... \}` is parsed as a test calling __forAll(names, nodes, check), which gets the
+    // seed (zyn test --seed), how many tries (--tries) and how to fail added here
+
+    // The seed to make values from (null: a new one each run), and how many sets of values each property test tries
+    var propertySeed: Int? = null
+    var propertyTries = 100
+
+    fn propertyCall(call: CallNode, at: Pos): Type {
+        let at2 = call.pos
+        let failing = Call(CallNode(Variable("assert", at2, nextId()), [BoolLit(false, at2, nextId()), Variable("__m", at2, nextId())], at2, [], [], [], nextId()))
+        let fail = Lambda([Param("__m", null, at2, null, false)], Block([ExprStmt(failing, at2, nextId())], at2), at2, nextId())
+        let seed = propertySeed
+        let args = call.args + [IntLit(seed ?? 0, at2, nextId()), BoolLit(seed != null, at2, nextId()), IntLit(propertyTries, at2, nextId()), fail]
+        let made = Call(CallNode(Variable("__forAll", at, nextId()), args, at2, [], [], [], nextId()))
+        loader.replacements[call.id] = made
+        // (Nothing here is written in the file: the __schemaNodeOf<T>() calls sit at the types)
+        let hidden = [made.pos()] + match call.args[1] {
+            ListLit(items, _, _) -> items.map({ item -> item.pos() })
+            _ -> []
+        }
+        for p in hidden {
+            operatorPositions[p] = true
+        }
+        let t = checkExpr(made)
+        for p in hidden {
+            operatorPositions.remove(p)
+        }
         return t
     }
 

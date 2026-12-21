@@ -113,7 +113,8 @@ let MODULE_COMMANDS = ["build", "run", "test", "check", "deps", "clean", "prepar
 var strictFlag = false
 // --unchecked: where conditions aren't checked when the program runs
 var uncheckedFlag = false
-// zyn test --update: snapshots (assertSnapshot) that changed are written anew
+// zyn test --update: snapshots (assertSnapshot) that changed are written anew. --seed N and --tries N are for
+// property tests (test "..." for all (x: T))
 // --offline, for a script's libraries
 var offlineFlag = false
 // zyn bench: time the bench blocks instead of running main, for about this many seconds each
@@ -122,6 +123,9 @@ var benchSeconds = 1.0
 // zyn test: run the examples in doc comments too
 var docTestsFlag = false
 var updateSnapshotsFlag = false
+// zyn test --seed N and --tries N, for property tests
+var seedFlag: Int? = null
+var triesFlag = 100
 // zyn test --changed and --affected-by FILE: only the test files those changes affect. --list names them instead
 var changedFlag = false
 let affectedBy = mutableListOf<String>()
@@ -154,11 +158,12 @@ fn command(given0: List<String>) {
         uncheckedFlag = true
     }
     let afterUnchecked = if unchecked { withoutFirst(all, "--unchecked") } else { all }
-    let given = if afterUnchecked[0] == "test" && afterUnchecked.contains("--update") {
+    let afterProperty = if afterUnchecked[0] == "test" { withoutPropertyFlags(afterUnchecked) } else { afterUnchecked }
+    let given = if afterProperty[0] == "test" && afterProperty.contains("--update") {
         updateSnapshotsFlag = true
-        withoutFirst(afterUnchecked, "--update")
+        withoutFirst(afterProperty, "--update")
     } else {
-        afterUnchecked
+        afterProperty
     }
     let strict = match given[0] {
         "build" -> given.contains("--strict")
@@ -320,7 +325,7 @@ fn withoutFirst(list: List<String>, item: String): List<String> {
 let USAGE = [
     "Usage: zyn [run] [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [FILE] [ARGS...]",
     "       zyn test [--jvm|--native] [--offline] [--classpath JARS] [-Pkey=value] [--only NAME] [--update]",
-    "                [--coverage] [--changed | --affected-by FILE] [--list] [FILE]",
+    "                [--seed N] [--tries N] [--coverage] [--changed | --affected-by FILE] [--list] [FILE]",
     "       zyn build [FILE] [-o OUT] [--offline] [--classpath JARS] [-Pkey=value] [--no-runtime]",
     "       zyn build --native [FILE] [-o OUT] [--target SYSTEM[,SYSTEM...]|all] [--debug]",
     "       zyn deps [--update] [--offline] [--outdated] [--why LIBRARY] [-Pkey=value]",
@@ -1192,12 +1197,41 @@ fn checkCommand(args: List<String>) {
     }
 }
 
+// [given] without zyn test's --seed N and --tries N, which set seedFlag and triesFlag
+fn withoutPropertyFlags(given: List<String>): List<String> {
+    let kept = mutableListOf<String>()
+    var i = 0
+    while i < given.size {
+        let flag = given[i]
+        if (flag == "--seed" || flag == "--tries") && i + 1 < given.size {
+            let number = given[i + 1].toIntOrNull()
+            if number == null || (flag == "--tries" && number < 1) {
+                eprintln("Error: {flag} takes a number{if flag == "--tries" { " above 0" } else { "" }}, but got '{given[i + 1]}'")
+                exit(64)
+            }
+            if flag == "--seed" {
+                seedFlag = number
+            } else {
+                triesFlag = number
+            }
+            i += 2
+            continue
+        }
+        kept.add(flag)
+        i += 1
+    }
+    return kept
+}
+
 // Runs zyn (this program) with [args] in [folder]: its exit code
 fn runZyn(given: List<String>, folder: String): Int {
     let withStrict = if strictFlag && ["build", "test", "run", "check"].contains(given[0]) { [given[0], "--strict"] + given.drop(1) } else { given }
     let withUnchecked = if uncheckedFlag && ["build", "test", "run"].contains(given[0]) { [given[0], "--unchecked"] + withStrict.drop(1) } else { withStrict }
     let withUpdate = if updateSnapshotsFlag && given[0] == "test" { [given[0], "--update"] + withUnchecked.drop(1) } else { withUnchecked }
-    let args = if fullTrace && ["build", "test", "run"].contains(given[0]) { [given[0], "--full-trace"] + withUpdate.drop(1) } else { withUpdate }
+    let seed = seedFlag
+    let withSeed = if seed != null && given[0] == "test" { [given[0], "--seed", "{seed}"] + withUpdate.drop(1) } else { withUpdate }
+    let withTries = if triesFlag != 100 && given[0] == "test" { [given[0], "--tries", "{triesFlag}"] + withSeed.drop(1) } else { withSeed }
+    let args = if fullTrace && ["build", "test", "run"].contains(given[0]) { [given[0], "--full-trace"] + withTries.drop(1) } else { withTries }
     return runZynWith(args, folder)
 }
 
@@ -2192,6 +2226,8 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         checker.snapshotFile = "{folder}__snapshots__/{nameOf(target.path)}.snap"
         checker.updateSnapshots = updateSnapshotsFlag
     }
+    checker.propertySeed = seedFlag
+    checker.propertyTries = triesFlag
     checker.mainFile = if target.path.isEmpty() { "" } else { relativeTo(target.path, if target.root.isEmpty() { "." } else { target.root }) ?? nameOf(target.path) }
     let checking = catchingErrors({ checker.check(program, prelude) })
     let errors = match checking {

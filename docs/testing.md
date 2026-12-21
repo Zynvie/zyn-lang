@@ -146,6 +146,57 @@ test "{a} + {b} is {sum}" for (a, b, sum) in [(a: 1, b: 2, sum: 3), (a: 2, b: 2,
 
 Without `{...}` in the name, each test's name ends with its case, like `adds [Pair(1, 2)]`. The cases are written as a list (`[...]`) so the tests are known before they run.
 
+## Property tests
+
+A test with `for all` names values instead of listing them: Zyn makes them, and runs the test with 100 sets of them, small ones first. It checks a *property*, something true of every value, rather than a few examples:
+
+```zyn test
+test "reversing twice gives the list back" for all (items: List<Int>) {
+    assertEq(items.reversed().reversed(), items)
+}
+
+test "a word is as long as its letters" for all (word: String) {
+    assertEq(word.toList().size, word.length)
+}
+```
+
+Values are made from the types: numbers (with edge cases like `0`, `-1` and the largest `Int`), text (with letters beyond ASCII), lists, sets, maps, nullable types, and your own data types, enums and distinct types, which are made field by field, the same way [serialization](serialization.md) reads them (a distinct type's values are only ones its `where` condition holds for).
+
+When the test fails, the values are made smaller, as long as it still fails, so the failure shows the simplest values it fails for:
+
+```zyn test
+fn largest(items: List<Int>): Int {
+    var best = 0
+    for i in items {
+        if i > best {
+            best = i
+        }
+    }
+    return best
+}
+
+test "largest is in the list" for all (items: List<Int>) {
+    if items.isNotEmpty() {
+        assert(items.contains(largest(items)))
+    }
+}
+```
+
+```text
+  ✗ largest is in the list
+      Assertion failed: Failed for:
+          items = [-1]
+      (on try 12, then made smaller 1 time)
+      items.contains(largest(items))
+          items = [-1]
+          largest(items) = 0
+      Seed 7: zyn test --seed 7 makes the same values again
+```
+
+Each run makes new values, so a run can find what an earlier one missed. The seed shown makes the same values again, to check a fix with: `zyn test --seed 7 shapes.zyn`. `--tries 1000` tries more values in each property test (100 by default).
+
+Classes and functions can't be made: a property test that names one is a compile error.
+
 ## Examples in doc comments
 
 A ```` ```zyn ```` example in a `///` comment is a test too: `zyn test` runs each one, so the examples in your docs can't go out of date.

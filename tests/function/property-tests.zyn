@@ -1,0 +1,75 @@
+// Property tests: values made for the types, made smaller when a test fails
+
+data Point(x: Int, y: Int)
+
+enum Shape { Circle(radius: Float), Square(side: Int), Dot }
+
+enum Level { low, high }
+
+distinct type Even = Int where it % 2 == 0
+
+data Order(id: Int, items: List<String>, note: String? = null, level: Level = Level.low, @Skip seen: Bool = false)
+
+test "reversing twice gives the list back" for all (items: List<Int>) {
+    assertEq(items.reversed().reversed(), items)
+}
+
+test "sorting keeps every item" for all (words: List<String>, letter: Char) {
+    assertEq("{letter}".length, 1)
+    let sorted = words.sorted()
+    assertEq(sorted.size, words.size)
+    for w in words {
+        assert(sorted.contains(w))
+    }
+}
+
+test "made values fit their types" for all (order: Order, even: Even, shapes: Set<Shape>, counts: Map<String, Int>, maybe: Int?) {
+    assert(even.value % 2 == 0)
+    assert(!order.seen)
+    for s in shapes {
+        match s {
+            Circle(r) -> assert(r >= -100.0 && r <= 100.0)
+            Square(_) -> {}
+            Dot -> {}
+        }
+    }
+    assert(counts.size <= 20)
+    if maybe != null {
+        assert(maybe * 0 == 0)
+    }
+}
+
+// Fails: the smallest list it fails for is one negative number
+test "a max that starts from 0" for all (items: List<Int>) {
+    if items.isNotEmpty() {
+        var best = 0
+        for i in items {
+            if i > best {
+                best = i
+            }
+        }
+        assertEq(best, items.max())
+    }
+}
+
+// Fails: made smaller to x = 50, y = 0, and no shapes
+test "points stay close" for all (p: Point, shapes: List<Shape>) {
+    assert(p.x < 50 || shapes.size > 100)
+}
+
+// Fails: three shapes, each as simple as can be
+test "few shapes" for all (shapes: List<Shape>) {
+    assert(shapes.size < 3)
+}
+
+// Fails: the shortest text with a "z"
+test "no z" for all (text: String) {
+    assert(!text.contains("z"))
+}
+
+// Fails with a crash, not an assert
+test "crashes on long lists" for all (items: List<Int>) {
+    if items.size >= 4 {
+        println([1][items.size])
+    }
+}

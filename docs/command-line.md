@@ -56,6 +56,8 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | `--list` | `test` | With `--changed` or `--affected-by`: print the test files that would run, instead of running them |
 | `--time <seconds>` | `bench` | Time each bench for about this long (1 second by default) |
 | `--update` | `test` | Write the [snapshots](testing.md#snapshots) of `assertSnapshot` that changed anew, instead of failing |
+| `--seed <number>` | `test` | Make the same values for [property tests](testing.md#property-tests) as the run that showed this seed |
+| `--tries <number>` | `test` | How many sets of values each [property test](testing.md#property-tests) tries (100 by default) |
 | `--native` | `run`, `test`, `build` | Compile to a native executable (Zig is downloaded if needed, see [Native programs](native.md)) |
 | `--classpath <jars>` | `run`, `test`, `build` | Java libraries to use, separated by `:` (`;` on Windows). `libs/*` means every jar in `libs`, `libs/**` also those in its subfolders |
 | `-o <file>` | `build` | Where to write the jar or executable (by default next to the `.zyn` file) |
