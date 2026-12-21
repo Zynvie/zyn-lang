@@ -127,6 +127,31 @@ for i in 1..10 {
 println()
 ```
 
+### Labels
+
+A loop can get a label, a name followed by `@`. `break@name` and `continue@name` then jump out of, or on with, that loop, not just the innermost one:
+
+```zyn
+let grid = [[1, 3, 5], [0, -1, 2], [7, -8, 9]]
+
+outer@ for row in grid {
+    for cell in row {
+        if cell == 0 {
+            continue@outer
+        }
+        if cell < 0 {
+            println("found {cell}")
+            break@outer
+        }
+        print("{cell} ")
+    }
+}
+```
+
+The row with a 0 is skipped, and the search stops at the first negative number after that.
+
+Labels work on `while` loops too. A label is only seen inside its loop, so `break@outer` outside of it, or inside a lambda in it, is an error.
+
 ## Return
 
 `return` leaves a function, with a value if the function returns one. In a function with `= expression` there's no `return`: the expression is the value.

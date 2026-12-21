@@ -11,7 +11,7 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
+import syntax.ast.{labels, TypeRef, Param, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType}
@@ -3462,6 +3462,10 @@ class Checker(let loader: ModuleLoader) {
         let next = Call(CallNode(Get(Variable(hidden, p, nextId()), "next", p, false, nextId()), [], p, [], [], [], nextId()))
         let first = if names[0] == "_" { ExprStmt(next, p, nextId()) } else { LetStmt(LetDecl(names[0], false, null, next, at, listOf(), nextId())) }
         let loop = WhileStmt(hasNext, Block([first] + body.statements, body.pos), at, nextId())
+        let label = labels[forId]
+        if label != null {
+            labels[stmtId(loop)] = label
+        }
         let start = LetStmt(LetDecl(hidden, false, null, makeIterator, p, listOf(), nextId()))
         let wrapper = ExprStmt(IfExpr(BoolLit(true, at, nextId()), Block([start, loop], at), null, at, nextId()), at, nextId())
         loader.operatorStmts[forId] = wrapper
@@ -4051,6 +4055,7 @@ class Checker(let loader: ModuleLoader) {
             substitute(sig.ret, full), KindMethod)
         // For the where conditions of its parameters
         made.declParams = m.decl().params
+        made.isInfix = m.decl().isInfix
         return made
     }
 
@@ -5820,6 +5825,12 @@ class Checker(let loader: ModuleLoader) {
             if viaGetter != null {
                 return viaGetter
             }
+            if !safe {
+                let enumValue = enumValueMember(obj, o, name, at, getId)
+                if enumValue != null {
+                    return enumValue
+                }
+            }
             let isMethod = methods.containsKey(name) || (name == "copy" && isData(o)) ||
                 (o is SimpleType && findMethod(o, name) != null) || extensionsOn(o, name).isNotEmpty() ||
                 (o is SimpleType && javaMethods(o, name).isNotEmpty())
@@ -5856,6 +5867,56 @@ class Checker(let loader: ModuleLoader) {
     fn isData(t: Type): Bool {
         let name = simpleName(t)
         return name != null && zynType(name) is IsData
+    }
+
+    // An enum whose cases carry no data, and that has no type parameters: its values have a name and an ordinal
+    fn isSimpleEnum(info: EnumInfo): Bool = info.typeParams.isEmpty() && info.variants.all({ v -> v.fields == null })
+
+    // `Color.valueOf(text)` is `__valueOf(Color.entries, text)`
+    fn enumValueOf(call: CallNode, enumRef: Expr, at: Pos): Type {
+        if call.args.size != 1 || call.named.isNotEmpty() {
+            error("valueOf takes the name of a case, like valueOf(\"Red\")", call.pos)
+            checkArgsLoosely(call)
+            return ErrorType
+        }
+        let entries = Get(enumRef, "entries", at, false, nextId())
+        let made = Call(CallNode(Variable("__valueOf", at, nextId()), [entries, call.args[0]], call.pos, [], [], [], nextId()))
+        loader.replacements[call.id] = made
+        operatorPositions[made.pos()] = true
+        return checkExpr(made)
+    }
+
+    // `color.name` and `color.ordinal` for a simple enum: its case's name, and its place in the enum from 0
+    fn enumValueMember(obj: Expr, o: Type, name: String, at: Pos, getId: Int): Type? {
+        if name != "name" && name != "ordinal" {
+            return null
+        }
+        let info = match zynType(simpleName(o) ?? "") {
+            IsEnum(found) -> found
+            _ -> return null
+        }
+        if !isSimpleEnum(info) {
+            error("'{name}' is for enums whose cases carry no data, and {info.name}'s do", at)
+            return ErrorType
+        }
+        let made = if name == "name" {
+            StringTemplate([ExprChunk(obj)], at, nextId())
+        } else {
+            match scope.lookup(info.name) {
+                EnumTypeSym(found) if found == info -> {}
+                _ -> {
+                    error("'ordinal' needs {info.name} by name here: import it", at)
+                    return ErrorType
+                }
+            }
+            Call(CallNode(Get(Get(Variable(info.name, at, nextId()), "entries", at, false, nextId()), "indexOf", at, false, nextId()), [obj], at, [], [], [], nextId()))
+        }
+        preChecked[obj.id()] = true
+        loader.replacements[getId] = made
+        operatorPositions[made.pos()] = true
+        let t = checkExpr(made)
+        preChecked.remove(obj.id())
+        return t
     }
 
     fn enumMember(info: EnumInfo, name: String, at: Pos): Type {
@@ -6141,6 +6202,15 @@ class Checker(let loader: ModuleLoader) {
                         match scope.lookup(objName) {
                             EnumTypeSym(info) -> {
                                 let v = info.variants.find({ v -> v.name == name })
+                                // Color.valueOf("Red"): the case with that name, or null
+                                if v == null && name == "valueOf" {
+                                    if isSimpleEnum(info) {
+                                        return enumValueOf(call, obj, namePos)
+                                    }
+                                    error("valueOf finds a case by its name, so it's for enums whose cases carry no data, and {info.name}'s do", namePos)
+                                    checkArgsLoosely(call)
+                                    return ErrorType
+                                }
                                 if v == null {
                                     error("{info.name} has no variant '{name}'", namePos)
                                     checkArgsLoosely(call)
@@ -6659,7 +6729,7 @@ class Checker(let loader: ModuleLoader) {
         }
         scope = savedScope
         currentFile = savedFile
-        loader.comptimeValues[id] = value
+        loader.replacements[id] = value
         return errors.drop(before)
     }
 
@@ -6734,6 +6804,10 @@ class Checker(let loader: ModuleLoader) {
 
     fn callSig(sig: Sig, receiver: Type?, call: CallNode, receiverChecked: Bool): Type {
         callSigs[call.id] = sig
+        // `a pow b`: a call of an infix fn
+        if call.infix && sig.decl?.isInfix != true && !sig.isInfix {
+            error("'{sig.name}' isn't an infix fn, so it can't go between two values: call it as .{sig.name}(...), or declare it with infix fn", call.pos)
+        }
         // A tagged string, sql"...": a call of a tag fn. Its text parts are known while compiling, so a where
         // condition on them is checked then (see runComptime)
         if call.tagged {

@@ -11,7 +11,7 @@ import std.math.{minOf}
 import std.system.{exit}
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{isRecordName, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
+import syntax.ast.{labels, isRecordName, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
 import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
@@ -24,7 +24,8 @@ import std.fs.{fileExists}
 import gen.zig.{nativeDebug}
 
 // Where `continue` and `break` jump to in a loop
-data Loop(continueLabel: String, breakLabel: String)
+// [label]: the loop's own label, `outer@ for`, that `break@outer` names
+data Loop(continueLabel: String, breakLabel: String, label: String? = null)
 
 // A variable in the generated C: [c] reads or writes it, [storage] is the C type it's kept as (ZynVal for cells),
 // [cell] is its ZynVal* for a `var` that lambdas share, and [nested] is set for a fn declared inside another
@@ -1355,8 +1356,8 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 }
             }
             ReturnStmt(value, _, _) -> returnStatement(value, sb, indent)
-            WhileStmt(condition, body, _, _) -> {
-                let loop = Loop(fresh("cont"), fresh("brk"))
+            WhileStmt(condition, body, _, whileId) -> {
+                let loop = Loop(fresh("cont"), fresh("brk"), labels[whileId])
                 sb.appendLine("{indent}while (1) \{")
                 sb.appendLine("{indent}    ZYN_POLL();")
                 sb.appendLine("{indent}    if (!({expr(condition)})) break;")
@@ -1373,11 +1374,11 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 if replaced != null {
                     statement(replaced, sb, indent)
                 } else {
-                    forLoop(names, iterable, body, at, sb, indent)
+                    forLoop(names, iterable, body, at, sb, indent, labels[forId])
                 }
             }
-            BreakStmt(_, _) -> sb.appendLine("{indent}goto {loops[loops.size - 1].breakLabel};")
-            ContinueStmt(_, _) -> sb.appendLine("{indent}goto {loops[loops.size - 1].continueLabel};")
+            BreakStmt(_, jumpId) -> sb.appendLine("{indent}goto {jumpTarget(jumpId).breakLabel};")
+            ContinueStmt(_, jumpId) -> sb.appendLine("{indent}goto {jumpTarget(jumpId).continueLabel};")
             FnDecl(_) -> {} // handled by statements()
             TestDecl(_, _, _, _) -> {}
             DataDecl(_) -> {} // types are set up as C shapes and classes
@@ -1509,8 +1510,21 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         sb.appendLine("{indent}{v.c} = {adapt(result, cType(v.type, at), v.storage)};")
     }
 
+    // The loop a break or continue leaves: the one its label names, or the innermost
+    fn jumpTarget(jumpId: Int): Loop {
+        let label = labels[jumpId]
+        if label != null {
+            for i in (0..<loops.size).reversed() {
+                if loops[i].label == label {
+                    return loops[i]
+                }
+            }
+        }
+        return loops[loops.size - 1]
+    }
+
     // for x in list / string / range, for i, x in list, for key, value in map
-    fn iteratorLoop(names: List<String>, iterable: Expr, body: Block, at: Pos, sb: StringBuilder, indent: String) {
+    fn iteratorLoop(names: List<String>, iterable: Expr, body: Block, at: Pos, sb: StringBuilder, indent: String, label: String?) {
         let iterType = norm(typeOf(iterable))
         let iterName = simpleName(iterType) ?? ""
         let isMap = isMapName(iterName)
@@ -1519,7 +1533,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let k = fresh("key")
         let v = fresh("val")
         let index = fresh("n")
-        let loop = Loop(fresh("cont"), fresh("brk"))
+        let loop = Loop(fresh("cont"), fresh("brk"), label)
         let withIndex = names.size == 2 && !isMap
         sb.appendLine("{indent}\{")
         sb.appendLine("{indent}    ZynIter {it};")
@@ -1561,13 +1575,13 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     }
 
     // for i in a..b / a..<b is a plain counting loop; anything else goes through ZynIter
-    fn forLoop(names: List<String>, iterable: Expr, body: Block, at: Pos, sb: StringBuilder, indent: String) {
+    fn forLoop(names: List<String>, iterable: Expr, body: Block, at: Pos, sb: StringBuilder, indent: String, label: String?) {
         match iterable {
             RangeExpr(start, end, inclusive, rangePos, _) -> {
                 if names.size == 1 {
                     let counter = fresh("i")
                     let endName = fresh("end")
-                    let loop = Loop(fresh("cont"), fresh("brk"))
+                    let loop = Loop(fresh("cont"), fresh("brk"), label)
                     let endValue = if inclusive { expr(end) } else { "zyn_sub({expr(end)}, 1, {ln(rangePos)})" }
                     sb.appendLine("{indent}\{")
                     sb.appendLine("{indent}    int64_t {counter} = {expr(start)};")
@@ -1592,7 +1606,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             }
             _ -> {}
         }
-        iteratorLoop(names, iterable, body, at, sb, indent)
+        iteratorLoop(names, iterable, body, at, sb, indent, label)
     }
 
     // ---- Expressions: each becomes a C expression ----
@@ -1625,7 +1639,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             }
         }
         // Worked out while compiling: the literal of its value
-        let known = nc.checker.loader.comptimeValues[e.id()]
+        let known = nc.checker.loader.replacements[e.id()]
         if known != null {
             return raw(known)
         }

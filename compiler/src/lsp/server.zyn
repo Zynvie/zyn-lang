@@ -4683,6 +4683,10 @@ class LanguageServer(let output: (Json) -> Unit) {
                     BuiltinSym(sigs) -> if sigs.isNotEmpty() && sigs.all({ sig -> sig.receiver != null }) {
                         continue
                     }
+                    // Nor extension functions (`x.let \{ \}`, `fn String.shout()`), unless the cursor is where `this` is their receiver
+                    ExtensionSym(_) -> if c.probedThis == null || items.containsKey(name) {
+                        continue
+                    }
                     _ -> {}
                 }
                 let declaredAt = c.declPos(sym)

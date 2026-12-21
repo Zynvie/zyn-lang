@@ -245,7 +245,7 @@ println(Rect(3, 4).area)
 println("hey".shouted)
 ```
 
-Another file's extension functions are imported by name, like its other functions (`import text.{shout}`). The ones a module declares for its own types are the exception: they come with the type, like members, so `json.stringify()` works on any [std.json](stdlib.md) `Json` without importing `stringify`. Data types and enums have no bodies, so this is how they get methods.
+Another file's extension functions are imported by name, like its other functions (`import text.{shout}`). The ones a module declares for its own types are the exception: they come with the type, like members, so `json.stringify()` works on any [std.json](stdlib.md) `Json` without importing `stringify`. Data types have no bodies, so this is how they get methods.
 
 ## Operator functions
 
@@ -286,6 +286,58 @@ println(Money(150) + Money(250) > Money(300))
 `a += b` works too, as `a = a + b`. `==` isn't an operator fn: data types compare their fields, and classes compare identity.
 
 `in` also works on lists, sets, maps (their keys), strings and ranges: `3 in [1, 2, 3]`, `"ell" in "hello"`, `age in 18..65`.
+
+## Infix functions
+
+An extension function or method with one parameter can be marked `infix`, and then go between two values without the dot and parentheses:
+
+```zyn
+infix fn Int.pow(exponent: Int): Int {
+    var result = 1
+    for _ in 0..<exponent {
+        result *= this
+    }
+    return result
+}
+
+infix fn String.repeatedTimes(n: Int): String = this.repeat(n)
+
+println(2 pow 10)
+println(2.pow(10))
+println("ab" repeatedTimes 3)
+```
+
+Infix calls bind tighter than comparisons and `&&`, and looser than `+` and `*`, so `2 pow 3 + 1` is `2 pow 4`, and `x pow 2 > 10` compares the result. Only functions declared `infix` can be called this way. `to` (`"a" to 1`) and the bit operations (`a shl 2`, `a and b`) work the same.
+
+## Scope functions
+
+Four small functions from the prelude work on any value:
+
+| Function | Gives |
+|---|---|
+| `x.let { ... }` | what the lambda gives; `it` is `x` |
+| `x.also { ... }` | `x` itself, after running the lambda with `it` as `x` |
+| `x.takeIf { ... }` | `x` when the lambda gives `true`, otherwise `null` |
+| `x.takeUnless { ... }` | `x` when the lambda gives `false`, otherwise `null` |
+
+They are most useful with `?.`, to do something only when a value isn't `null`, and in chains:
+
+```zyn
+fn findUser(id: Int): String? = if id == 1 { "ada" } else { null }
+
+findUser(1)?.let({ println("hello, {it}") })
+findUser(2)?.let({ println("hello, {it}") })
+
+let length = findUser(1)?.let({ it.length }) ?? 0
+println(length)
+
+let port = "8080".toIntOrNull()?.takeIf({ it in 1..65535 }) ?? 80
+println(port)
+
+let list = mutableListOf(1, 2).also({ println("made {it}") })
+list.add(3)
+println(list)
+```
 
 ## Generic functions
 

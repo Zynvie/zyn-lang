@@ -7,7 +7,7 @@
 import std.math.{maxOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
 import syntax.lexer.{Lexer}
-import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, recordName, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id}
+import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, recordName, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id, labels, stmtId}
 import report.{syntaxError, catchingErrors, StopError}
 
 // [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
@@ -39,6 +39,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         let start = current
         let savedLoop = loopDepth
+        let savedLabels = activeLabels.toMutableList()
         let savedBlock = blockDepth
         let savedFunction = inFunction
         let savedLambda = inLambda
@@ -49,6 +50,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 pending.clear()
                 note(error)
                 loopDepth = savedLoop
+                activeLabels = savedLabels
                 blockDepth = savedBlock
                 inFunction = savedFunction
                 inLambda = savedLambda
@@ -109,6 +111,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     // What kind of code we're inside, so `break` and `return` can be checked
     var loopDepth = 0
+    // The labels of the loops around the code being parsed ("" for one without a label)
+    var activeLabels = mutableListOf<String>()
     var inFunction = false
     var inLambda = false
     var blockDepth = 0
@@ -269,6 +273,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             advance()
             return FnDecl(operatorChecked(function(false, false, false, false), false))
         }
+        if isInfixKeyword() {
+            advance()
+            advance()
+            return FnDecl(infixChecked(function(false, false, false, false), false))
+        }
         if isTagKeyword() {
             let keyword = advance()
             advance()
@@ -337,10 +346,23 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             return returnStatement()
         }
         if matches(WHILE) {
-            return whileStatement()
+            return whileStatement(null)
         }
         if matches(FOR) {
-            return forStatement()
+            return forStatement(null)
+        }
+        // `outer@ for ...`: a loop that `break@outer` and `continue@outer` can name from a loop inside it
+        if check(IDENTIFIER) && tokens[current + 1].type == AT && (tokens[current + 2].type == FOR || tokens[current + 2].type == WHILE) {
+            let label = advance()
+            advance()
+            if activeLabels.contains(label.text) {
+                problem("A loop around this one is already labeled '{label.text}'", label.pos)
+            }
+            let isFor = check(FOR)
+            advance()
+            let loop = if isFor { forStatement(label.text) } else { whileStatement(label.text) }
+            labels[stmtId(loop)] = label.text
+            return loop
         }
         if check(BREAK) || check(CONTINUE) {
             return breakOrContinue()
@@ -507,6 +529,19 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // `comptime let` or `comptime fn` (comptime is a name anywhere else)
     fn isComptimeKeyword(): Bool = check(IDENTIFIER) && peek().text == "comptime" && (tokens[current + 1].type == LET || tokens[current + 1].type == VAR || tokens[current + 1].type == FN)
 
+    fn isInfixKeyword(): Bool = check(IDENTIFIER) && peek().text == "infix" && tokens[current + 1].type == FN
+
+    // `infix fn Int.pow(e: Int)`: a method or extension with one parameter, called as `2 pow 10`
+    fn infixChecked(f: FnNode, inClass: Bool): FnNode {
+        if !inClass && f.receiver == null {
+            problem("An infix fn goes between a value and its argument, so it's a method or an extension, like infix fn Int.pow(e: Int)", f.pos)
+        }
+        if f.params.size != 1 || f.params[0].vararg || f.params[0].default != null {
+            problem("An infix fn takes exactly one parameter, with no default: the value after its name", f.pos)
+        }
+        return f.copy(isInfix = true)
+    }
+
     fn isTagKeyword(): Bool = check(IDENTIFIER) && peek().text == "tag" && tokens[current + 1].type == FN
 
     fn isOperatorKeyword(): Bool = check(IDENTIFIER) && peek().text == "operator" && tokens[current + 1].type == FN
@@ -629,6 +664,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let wasInFunction = inFunction
         let wasInLambda = inLambda
         let outerLoopDepth = loopDepth
+        let outerLabels = activeLabels
+        activeLabels = mutableListOf<String>()
         inFunction = true
         inLambda = false
         loopDepth = 0
@@ -643,6 +680,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         inFunction = wasInFunction
         inLambda = wasInLambda
         loopDepth = outerLoopDepth
+        activeLabels = outerLabels
         return FnDecl(FnNode(name.text, [], type, body, expressionBody, keyword.pos, typeParams, receiver, false, false, false, listOf(), nextId(), isProperty = true))
     }
 
@@ -701,7 +739,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if receiver != null && inClass {
             syntaxError("Extension functions can't be declared inside a class", receiver.pos())
         }
-        let name = consume(IDENTIFIER, "Expected a function name after 'fn'")
+        // `fn T.let<T, R>(...)`: an extension can be named let, as `x.let \{ \}` calls it
+        let name = if receiver != null && check(LET) { advance() } else { consume(IDENTIFIER, "Expected a function name after 'fn'") }
         let typeParams = typeParameters()
 
         consume(LPAREN, "Expected '(' after the function name")
@@ -724,6 +763,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let wasInFunction = inFunction
         let wasInLambda = inLambda
         let outerLoopDepth = loopDepth
+        let outerLabels = activeLabels
+        activeLabels = mutableListOf<String>()
         inFunction = true
         inLambda = false
         loopDepth = 0
@@ -742,6 +783,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         inFunction = wasInFunction
         inLambda = wasInLambda
         loopDepth = outerLoopDepth
+        activeLabels = outerLabels
         let made = result ?? syntaxError("unreachable", keyword.pos)
         return if returnCond != null { made.copy(returnCond = returnCond) } else { made }
     }
@@ -874,6 +916,12 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             if check(EOF) {
                 syntaxError("This '\{' is never closed", openBrace.pos)
             }
+            // A method in the enum's body: an extension function of the enum
+            if check(FN) || check(PRIVATE) || check(PROTECTED) || isOperatorKeyword() || isInfixKeyword() {
+                pending.add(enumMethod(name.text, typeParams))
+                skipNewlines()
+                continue
+            }
             let variant = consume(IDENTIFIER, "Expected a variant name")
             if variants.any({ v -> v.name == variant.text }) {
                 syntaxError("Duplicate variant '{variant.text}'", variant.pos)
@@ -890,6 +938,32 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             syntaxError("An enum needs at least one variant", openBrace.pos)
         }
         return EnumDecl(EnumNode(name.text, variants, keyword.pos, typeParams, nextId()))
+    }
+
+    // `fn opposite(): Direction = ...` in `enum Direction \{ ... \}` is `fn Direction.opposite(): Direction`
+    fn enumMethod(enumName: String, typeParams: List<TypeParam>): Stmt {
+        let modifier = if check(PRIVATE) || check(PROTECTED) { advance() } else { null }
+        let isOperator = isOperatorKeyword()
+        let isInfix = !isOperator && isInfixKeyword()
+        if isOperator || isInfix {
+            advance()
+        }
+        consume(FN, "Expected fn")
+        let outer = classTypeParams
+        classTypeParams = typeParams
+        var f = function(false, false, false, false)
+        classTypeParams = outer
+        if f.receiver != null {
+            problem("A method in an enum is already on the enum, so it has no type before its name", f.pos)
+        }
+        f = f.copy(receiver = selfType(enumName, typeParams, f.pos), typeParams = typeParams + f.typeParams)
+        if isOperator {
+            f = operatorChecked(f, false)
+        } else if isInfix {
+            f = infixChecked(f, false)
+        }
+        let decl = FnDecl(f)
+        return if modifier != null { withVisibility(decl, modifier) } else { decl }
     }
 
     // ---- Classes ----
@@ -1049,13 +1123,17 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             isOperator = true
             advance()
         }
+        let isInfix = !isOperator && isInfixKeyword()
+        if isInfix {
+            advance()
+        }
         // Class members are parsed like the inside of a function (types can't be declared in a class body)
         if matches(FN) {
             let outerDepth = blockDepth
             blockDepth = 1
             let f = function(isOpen, isOverride, isInterface, true)
             blockDepth = outerDepth
-            return FnDecl(if isOperator { operatorChecked(f, true) } else { f })
+            return FnDecl(if isOperator { operatorChecked(f, true) } else if isInfix { infixChecked(f, true) } else { f })
         }
         if isOpen || isOverride {
             syntaxError("Expected 'fn' after '{token.text}'", peek().pos)
@@ -1205,13 +1283,13 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return ReturnStmt(value, keyword.pos, nextId())
     }
 
-    fn whileStatement(): Stmt {
+    fn whileStatement(label: String?): Stmt {
         let keyword = previous()
         let condition = headerExpression()
-        return WhileStmt(condition, loopBody(), keyword.pos, nextId())
+        return WhileStmt(condition, loopBody(label), keyword.pos, nextId())
     }
 
-    fn forStatement(): Stmt {
+    fn forStatement(label: String?): Stmt {
         let keyword = previous()
         if check(LPAREN) {
             // `for (name, age) in people`
@@ -1220,7 +1298,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             consume(IN, "Expected 'in' after the loop variables")
             let iterable = headerExpression()
             let hidden = "__destructured{nextId()}"
-            let body = loopBody()
+            let body = loopBody(label)
             return ForStmt([hidden], iterable, Block(componentLets(hidden, names, false, openParen.pos) + body.statements, body.pos), keyword.pos, nextId())
         }
         let names = mutableListOf(consume(IDENTIFIER, "Expected a variable name after 'for'").text)
@@ -1229,22 +1307,34 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         consume(IN, "Expected 'in' after the loop variable, like: for {names[0]} in 0..10")
         let iterable = headerExpression()
-        return ForStmt(names, iterable, loopBody(), keyword.pos, nextId())
+        return ForStmt(names, iterable, loopBody(label), keyword.pos, nextId())
     }
 
-    fn loopBody(): Block {
+    fn loopBody(label: String?): Block {
         loopDepth += 1
+        activeLabels.add(label ?? "")
         let body = block()
+        activeLabels.removeAt(activeLabels.size - 1)
         loopDepth -= 1
         return body
     }
 
+    // `break`, or `break@outer` for the loop labeled outer@ around it
     fn breakOrContinue(): Stmt {
         let keyword = advance()
         if loopDepth == 0 {
             problem("'{keyword.text}' can only be used inside a loop", keyword.pos)
         }
-        return if keyword.type == BREAK { BreakStmt(keyword.pos, nextId()) } else { ContinueStmt(keyword.pos, nextId()) }
+        let stmt = if keyword.type == BREAK { BreakStmt(keyword.pos, nextId()) } else { ContinueStmt(keyword.pos, nextId()) }
+        if check(AT) && tokens[current + 1].type == IDENTIFIER {
+            advance()
+            let name = advance()
+            if !activeLabels.contains(name.text) {
+                problem("There's no loop labeled '{name.text}' around this '{keyword.text}'", name.pos)
+            }
+            labels[stmtId(stmt)] = name.text
+        }
+        return stmt
     }
 
     fn expressionOrAssignment(): Stmt {
@@ -1584,6 +1674,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 left = Call(CallNode(pair, listOf(left, range()), word.pos, listOf(), listOf(), listOf(), nextId()))
                 continue
             }
+            // `2 pow 10`: an infix fn, called on the value before it with the value after it
+            if isInfixCall() {
+                let word = advance()
+                skipNewlines()
+                let right = range()
+                let callee = Get(left, word.text, word.pos, false, nextId())
+                left = Call(CallNode(callee, [right], word.pos, [], [], [], nextId(), false, true))
+                continue
+            }
             let type = bitOperator(peek())
             if type == null {
                 return left
@@ -1593,6 +1692,17 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             left = Binary(left, Token(type, word.text, NoValue, word.pos), range(), word.pos, nextId())
         }
         return left
+    }
+
+    // A name between two values, on the same line as what follows it: `a pow b`. The soft keywords that are
+    // operators (and, to, as, ...) and `where` aren't
+    fn isInfixCall(): Bool {
+        if !check(IDENTIFIER) || bitOperator(peek()) != null || ["to", "as", "where"].contains(peek().text) {
+            return false
+        }
+        let next = tokens[current + 1].type
+        return next == IDENTIFIER || next == INT || next == FLOAT || next == STRING || next == CHAR || next == TRUE ||
+            next == FALSE || next == NULL || next == THIS || next == LPAREN || next == LBRACKET
     }
 
     fn range(): Expr {
@@ -1666,13 +1776,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             } else if check(DOT) || check(QUESTION_DOT) {
                 let dot = advance()
                 let safe = dot.type == QUESTION_DOT
-                if tolerant && !check(IDENTIFIER) {
+                // `x.let \{ ... \}`, but a `let` on the next line starts a new statement
+                let letMember = check(LET) && peek().pos.line == dot.pos.line
+                if tolerant && !check(IDENTIFIER) && !letMember {
                     // `user.` with nothing after it yet: a member with an empty name, right after the dot
                     let at = Pos(dot.pos.line, dot.pos.col + dot.text.length, dot.pos.file)
                     problem("Expected a name after '{dot.text}'", at)
                     return Get(expr, "", at, safe, nextId())
                 }
-                let name = consume(IDENTIFIER, "Expected a name after '{if safe { "?." } else { "." }}'")
+                let name = if letMember { advance() } else { consume(IDENTIFIER, "Expected a name after '{if safe { "?." } else { "." }}'") }
                 expr = Get(expr, name.text, name.pos, safe, nextId())
             } else if check(LBRACKET) {
                 let openBrace = advance()
@@ -1770,11 +1882,14 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
         let wasInLambda = inLambda
         let outerLoopDepth = loopDepth
+        let outerLabels = activeLabels
+        activeLabels = mutableListOf<String>()
         inLambda = true
         loopDepth = 0
         let body = Block(statementsUntilBrace(openBrace), openBrace.pos)
         inLambda = wasInLambda
         loopDepth = outerLoopDepth
+        activeLabels = outerLabels
         return Lambda(params, body, openBrace.pos, nextId())
     }
 

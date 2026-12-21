@@ -4,7 +4,7 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{isRecordName, Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName}
+import syntax.ast.{labels, isRecordName, Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName}
 import report.{stop, catchingErrors, StopError}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
@@ -108,6 +108,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     var callDepth = 0
     // Set by break, continue and return (FLOW_...), until the loop or function they leave sees it
     var flow = 0
+    // The label a break or continue names (flow says which), until the loop it names gets it
+    var flowLabel: String? = null
+    // The label of the for loop about to run (forLoop takes it)
+    var loopLabel: String? = null
     // Set when exit() is called in a test, so runCatching lets the error through
     var exitedInTest = false
     // The numbers of the processes the program started (startProcess): this program's own, so a wrong number is the
@@ -529,7 +533,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
             }
             ExprStmt(e, _, _) -> evaluate(e)
-            WhileStmt(condition, body, _, _) -> {
+            WhileStmt(condition, body, _, whileId) -> {
+                let label = labels[whileId]
                 while true {
                     let c = evaluate(condition)
                     if flow != 0 {
@@ -541,14 +546,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     debugger?.loop(this)
                     tick()
                     executeBlock(body, newEnv(here))
-                    if flow == FLOW_BREAK {
-                        flow = 0
-                        return
-                    }
-                    if flow == FLOW_CONTINUE {
-                        flow = 0
-                    }
-                    if flow != 0 {
+                    if endOfBody(label) {
                         return
                     }
                 }
@@ -559,11 +557,18 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 if replaced != null {
                     execute(replaced)
                 } else {
+                    loopLabel = labels[forId]
                     forLoop(names, iterable, body, pos)
                 }
             }
-            BreakStmt(_, _) -> flow = FLOW_BREAK
-            ContinueStmt(_, _) -> flow = FLOW_CONTINUE
+            BreakStmt(_, jumpId) -> {
+                flow = FLOW_BREAK
+                flowLabel = labels[jumpId]
+            }
+            ContinueStmt(_, jumpId) -> {
+                flow = FLOW_CONTINUE
+                flowLabel = labels[jumpId]
+            }
             _ -> {}
         }
     }
@@ -1123,6 +1128,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     fn forLoop(names: List<String>, iterableExpr: Expr, body: Block, at: Pos) {
+        let label = loopLabel
+        loopLabel = null
         let iterable = evaluate(iterableExpr)
         if flow != 0 {
             return
@@ -1135,7 +1142,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             let keys = iterable.keys.toList()
             let values = iterable.values.toList()
             for i in 0..<keys.size {
-                if loopBody(names, [keys[i], values[i]], body, at) {
+                if loopBody(names, [keys[i], values[i]], body, at, label) {
                     return
                 }
             }
@@ -1149,7 +1156,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             var index = 0
             while true {
                 let row: List<Any?> = if twoNames { [index, i] } else { [i] }
-                if loopBody(names, row, body, at) {
+                if loopBody(names, row, body, at, label) {
                     return
                 }
                 let next = iterable.after(i)
@@ -1175,14 +1182,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         for i in 0..<items.size {
             let row: List<Any?> = if twoNames { [i, items[i]] } else { [items[i]] }
-            if loopBody(names, row, body, at) {
+            if loopBody(names, row, body, at, label) {
                 return
             }
         }
     }
 
     // Runs a loop's body once. True if the loop ends here (break, or return)
-    fn loopBody(names: List<String>, row: List<Any?>, body: Block, pos: Pos): Bool {
+    fn loopBody(names: List<String>, row: List<Any?>, body: Block, pos: Pos, label: String?): Bool {
         let scope = newEnv(here)
         for i in 0..<minOf(names.size, row.size) {
             define(scope, names[i], row[i], false, pos, null)
@@ -1190,12 +1197,21 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         debugger?.loop(this)
         tick()
         executeBlock(body, scope)
-        if flow == FLOW_BREAK {
+        return endOfBody(label)
+    }
+
+    // After a pass of the body of the loop labeled [label] (or null): true if the loop ends, for a break, or for a
+    // break or continue that leaves a loop around it (which goes on to that loop)
+    fn endOfBody(label: String?): Bool {
+        if flow == FLOW_BREAK || flow == FLOW_CONTINUE {
+            let target = flowLabel
+            if target != null && target != label {
+                return true
+            }
+            let stops = flow == FLOW_BREAK
             flow = 0
-            return true
-        }
-        if flow == FLOW_CONTINUE {
-            flow = 0
+            flowLabel = null
+            return stops
         }
         return flow != 0
     }
@@ -1672,7 +1688,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     fn evaluateInner(expr: Expr): Any? {
         // Worked out while compiling: the literal of its value
-        let known = loader.comptimeValues[expr.id()]
+        let known = loader.replacements[expr.id()]
         if known != null {
             return evaluateInner(known)
         }

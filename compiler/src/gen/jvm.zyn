@@ -23,7 +23,7 @@
 import std.math.{minOf}
 import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{isRecordName, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
+import syntax.ast.{labels, isRecordName, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
 import check.types.{Type, isUnion, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, AnnValue}
@@ -93,7 +93,8 @@ data JavaFile(path: String, zynFile: String, lines: List<JLine>)
 data JVar(code: String, type: JT, cell: Bool, nested: FnNode?)
 
 // Where `break` and `continue` go in a loop: breaking out of the loop, or out of the block that is its body
-data JLoop(breakLabel: String, continueLabel: String)
+// [label]: the loop's own label, `outer@ for`, that `break@outer` names
+data JLoop(breakLabel: String, continueLabel: String, label: String? = null)
 
 // Something the type checker allows but this compiler can't handle: a gap in Zyn
 fn jvmNotYet(what: String, at: Pos): Nothing =
@@ -1600,8 +1601,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     returnValue(expr(value), value)
                 }
             }
-            WhileStmt(condition, body, _, _) -> {
-                let loop = JLoop(fresh("loop"), fresh("next"))
+            WhileStmt(condition, body, _, whileId) -> {
+                let loop = JLoop(fresh("loop"), fresh("next"), labels[whileId])
                 emit("{loop.breakLabel}: while (true) \{")
                 let saved = indent
                 indent = indent + "    "
@@ -1617,11 +1618,11 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 if replaced != null {
                     statement(replaced)
                 } else {
-                    forLoop(names, iterable, body, at)
+                    forLoop(names, iterable, body, at, labels[forId])
                 }
             }
-            BreakStmt(_, _) -> emit("if (true) break {loops[loops.size - 1].breakLabel};")
-            ContinueStmt(_, _) -> emit("if (true) break {loops[loops.size - 1].continueLabel};")
+            BreakStmt(_, jumpId) -> emit("if (true) break {jumpTarget(jumpId).breakLabel};")
+            ContinueStmt(_, jumpId) -> emit("if (true) break {jumpTarget(jumpId).continueLabel};")
             FnDecl(_) -> {} // done by statements()
             TestDecl(_, _, _, _) -> {}
             DataDecl(_) -> {} // types are set up when the class loads
@@ -1817,7 +1818,20 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     }
 
     // for x in list / string / range, for i, x in list, for key, value in map
-    fn iteratorLoop(names: List<String>, iterable: Expr, body: Block, at: Pos) {
+    // The loop a break or continue leaves: the one its label names, or the innermost
+    fn jumpTarget(jumpId: Int): JLoop {
+        let label = labels[jumpId]
+        if label != null {
+            for i in (0..<loops.size).reversed() {
+                if loops[i].label == label {
+                    return loops[i]
+                }
+            }
+        }
+        return loops[loops.size - 1]
+    }
+
+    fn iteratorLoop(names: List<String>, iterable: Expr, body: Block, at: Pos, label: String?) {
         let iterType = norm(typeOf(iterable))
         let isMap = isMapName(simpleName(iterType) ?? "")
         let types = loopTypes(iterType, names.size).map({ t -> valueJT(t, at) })
@@ -1828,7 +1842,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         if withIndex {
             emit("long {index} = 0L;")
         }
-        let loop = JLoop(fresh("loop"), fresh("next"))
+        let loop = JLoop(fresh("loop"), fresh("next"), label)
         emit("{loop.breakLabel}: while ({it}.hasNext()) \{")
         let saved = indent
         indent = indent + "    "
@@ -1863,7 +1877,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     }
 
     // for i in a..b / a..<b is a plain counting loop; anything else uses an iterator
-    fn forLoop(names: List<String>, iterable: Expr, body: Block, at: Pos) {
+    fn forLoop(names: List<String>, iterable: Expr, body: Block, at: Pos, label: String?) {
         match iterable {
             RangeExpr(start, end, inclusive, _, _) -> {
                 if names.size == 1 {
@@ -1873,7 +1887,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     emit("long {counter} = {bounds[0].text};")
                     let endValue = if inclusive { bounds[1].text } else { "zyn.runtime.Zyn.sub({bounds[1].text}, 1L)" }
                     emit("long {endName} = {endValue};")
-                    let loop = JLoop(fresh("loop"), fresh("next"))
+                    let loop = JLoop(fresh("loop"), fresh("next"), label)
                     emit("if ({counter} <= {endName}) {loop.breakLabel}: while (true) \{")
                     let saved = indent
                     indent = indent + "    "
@@ -1893,7 +1907,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
             _ -> {}
         }
-        iteratorLoop(names, iterable, body, at)
+        iteratorLoop(names, iterable, body, at, label)
     }
 
     // ---- Expressions ----
@@ -1919,7 +1933,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
         }
         // Worked out while compiling: the literal of its value
-        let known = ch.loader.comptimeValues[id]
+        let known = ch.loader.replacements[id]
         if known != null {
             return exprRaw(known, sam)
         }

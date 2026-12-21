@@ -15,6 +15,9 @@ var lastTokenEnd = Pos(0, 0, "")
 
 // Expressions written in parentheses, by id: where the ( and ) are (for the inspection of ones that aren't needed)
 let parenthesized = mutableMapOf<Int, Parens>()
+
+// `outer@ for ...` and `break@outer`: the label of a loop, or of the loop a break or continue leaves, by its node id
+let labels = mutableMapOf<Int, String>()
 data Parens(left: Pos, right: Pos)
 
 // A new node id
@@ -159,7 +162,7 @@ enum Expr {
 
 // [namedPos] is where each named argument's name is written
 // [tagged]: made from a tagged string, re"\d+", as a call of the tag fn with its text parts and values
-data CallNode(callee: Expr, args: List<Expr>, pos: Pos, named: List<NamedArg>, typeArgs: List<TypeRef>, namedPos: List<Pos>, id: Int, tagged: Bool = false)
+data CallNode(callee: Expr, args: List<Expr>, pos: Pos, named: List<NamedArg>, typeArgs: List<TypeRef>, namedPos: List<Pos>, id: Int, tagged: Bool = false, infix: Bool = false)
 
 enum TemplatePart {
     TextChunk(text: String)
@@ -350,6 +353,8 @@ data FnNode(
     isComptime: Bool = false,
     // `tag fn sql(parts: List<String>, values: List<Any>)`: used by tagged strings, sql"..."
     isTag: Bool = false,
+    // `infix fn Int.pow(e: Int)`: can be called as `2 pow 10`
+    isInfix: Bool = false,
 )
 
 // The functions `operator fn` can declare, and the operators that use them

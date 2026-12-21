@@ -203,20 +203,61 @@ The built-in [`Result`](errors.md) is an enum like this, written in Zyn: `enum R
 
 ### Methods for enums
 
-Like data types, enums get functions through extension functions:
+Functions can go in the enum's body, after its cases. Inside them, `this` is the value the method was called on:
 
 ```zyn
-enum Direction { North, East, South, West }
+enum Direction {
+    North, East, South, West
 
-fn Direction.opposite(): Direction = match this {
-    North -> South
-    East -> West
-    South -> North
-    West -> East
+    fn opposite(): Direction = match this {
+        North -> South
+        East -> West
+        South -> North
+        West -> East
+    }
+
+    fn turnRight(): Direction = Direction.entries[(this.ordinal + 1) % 4]
 }
 
 println(North.opposite())
+println(West.turnRight())
 ```
+
+They work the same in enums with data and generic enums, where the enum's type parameters can be used:
+
+```zyn
+enum Tree<T> {
+    Leaf(value: T)
+    Node(left: Tree<T>, right: Tree<T>)
+
+    fn size(): Int = match this {
+        Leaf(_) -> 1
+        Node(l, r) -> l.size() + r.size()
+    }
+}
+
+println(Node(Leaf("a"), Node(Leaf("b"), Leaf("c"))).size())
+```
+
+[Extension functions](functions.md#extension-functions) work too (`fn Direction.opposite(): Direction = ...`), which is how another file adds functions to an enum it didn't write.
+
+### Names and positions
+
+For an enum whose cases carry no data, each case knows its `name` and its `ordinal` (its position, from 0), and `valueOf` finds a case by its name, giving `null` when there's no such case:
+
+```zyn
+enum Level { Debug, Info, Warn, Error }
+
+println(Warn.name)
+println(Warn.ordinal)
+println(Level.valueOf("Info"))
+println(Level.valueOf("Loud"))
+
+let level = Level.valueOf("Error") ?? Info
+println(level.ordinal > Info.ordinal)
+```
+
+`Level.entries` lists every case, in order. Cases that carry data have no single name to go by, so `name`, `ordinal` and `valueOf` are for enums without data.
 
 ## Where they go
 
