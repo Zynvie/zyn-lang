@@ -17,6 +17,8 @@ private var watching = false
 // and 143 after SIGTERM. A second Ctrl+C while they run stops the program at once. They don't run when the program
 // ends by itself or calls exit()
 fn onShutdown(block: () -> Unit) {
+    // Catches the signals now, not when the watching task first runs, so one that comes right away isn't missed
+    __signalWait(0)
     __lock(shutdownLock)
     shutdownBlocks.add(block)
     if !watching {
