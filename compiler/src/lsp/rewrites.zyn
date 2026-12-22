@@ -500,6 +500,7 @@ fn stmtsOf(s: Stmt, out: MutableList<Stmt>) {
         ClassDecl(d) -> d.members
         TestDecl(_, body, _, _) -> body.statements
         InitBlock(body, _, _) -> body.statements
+        DeferStmt(body, _, _) -> body.statements
         WhileStmt(_, body, _, _) -> body.statements
         ForStmt(_, _, body, _, _) -> body.statements
         _ -> []
@@ -624,6 +625,9 @@ fn itInStmt(s: Stmt, out: MutableList<Pos>) {
             for x in body.statements {
                 itInStmt(x, out)
             }
+        }
+        DeferStmt(body, _, _) -> for x in body.statements {
+            itInStmt(x, out)
         }
         _ -> {}
     }

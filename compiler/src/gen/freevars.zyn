@@ -5,7 +5,8 @@
 //
 // Sets of names are maps to true, which keep the order names were first added in.
 
-import syntax.ast.{Expr, TemplatePart, Block, Stmt, FnNode, LetDecl}
+import syntax.ast.{Expr, TemplatePart, Block, Stmt, FnNode, LetDecl, TypeRef, Pattern, writtenName}
+import check.inspections.{NodeVisitor}
 
 // Every name read or assigned anywhere inside [stmts], including inside nested lambdas
 fn usedNames(stmts: List<Stmt>): MutableMap<String, Bool> {
@@ -56,6 +57,141 @@ fn sharedWithNested(list: List<Stmt>, nested: List<FnNode>): List<LetDecl> {
         }
     }
     return shared
+}
+
+// ---- Top-level variables that are used before their line ----
+//
+// A function can run before all of its file's top-level lets have their values:
+//
+//     let a = f()
+//     let b = 5
+//     fn f(): Int = b + 1
+//
+// That's an error when it happens. Checking each use of a variable for it would cost time, so this finds the variables it
+// can happen to: those that the functions and types reached from an earlier line use. Like the rest of this file it goes
+// by names, and may find one it can't happen to, which only costs a check.
+
+// Runs whatever the code around it does: the program doesn't have to name it to call it
+fn runsUnnamed(f: FnNode): Bool = f.isOperator || f.isInfix || f.isTag || ["toString", "equals", "hashCode", "compareTo"].contains(f.name)
+
+// True if a let with this value runs no code of the program's
+fn isPlain(e: Expr): Bool = match e {
+    IntLit(_, _, _) -> true
+    FloatLit(_, _, _) -> true
+    StringLit(_, _, _) -> true
+    CharLit(_, _, _) -> true
+    BoolLit(_, _, _) -> true
+    NullLit(_, _) -> true
+    ListLit(items, _, _) -> items.all({ x -> isPlain(x) })
+    MapLit(entries, _, _) -> entries.all({ x -> isPlain(x.key) && isPlain(x.value) })
+    _ -> false
+}
+
+fn earlyLets(statements: List<Stmt>): MutableMap<Int, Bool> {
+    let early = mutableMapOf<Int, Bool>()
+    // What each name stands for
+    let named = mutableMapOf<String, MutableList<Stmt>>()
+    let unnamed = mutableListOf<Stmt>()
+    let conditions = mutableListOf<Stmt>()
+    let declare = { name: String, s: Stmt ->
+        let known = named[name]
+        if known != null {
+            known.add(s)
+        } else {
+            named[name] = mutableListOf(s)
+        }
+    }
+    for s in statements {
+        match s {
+            FnDecl(f) -> {
+                declare(f.name, s)
+                match f.receiver {
+                    NamedType(name, _, _, _) -> declare(name, s)
+                    _ -> {}
+                }
+                if f.name.startsWith("__where") {
+                    conditions.add(s)
+                } else if runsUnnamed(f) {
+                    unnamed.add(s)
+                }
+            }
+            ClassDecl(c) -> declare(c.name, s)
+            DataDecl(d) -> declare(d.name, s)
+            EnumDecl(d) -> {
+                declare(d.name, s)
+                for v in d.variants {
+                    declare(v.name, s)
+                }
+            }
+            _ -> {}
+        }
+    }
+    // The names used by the declarations reached so far
+    let inside = mutableMapOf<String, Bool>()
+    let waiting = mutableListOf<Stmt>()
+    let reach = { name: String ->
+        let found = named[name]
+        if found != null {
+            waiting.addAll(found)
+            named.remove(name)
+        }
+    }
+    let visitor = { note: (String) -> Unit ->
+        NodeVisitor({ e ->
+            match e {
+                Variable(name, _, _) -> note(name)
+                Get(_, name, _, _, _) -> note(name)
+                MatchExpr(_, arms, _, _) -> {
+                    for arm in arms {
+                        namesInPattern(arm.pattern, note)
+                    }
+                }
+                _ -> {}
+            }
+        }, { t ->
+            match t {
+                NamedType(name, _, _, _) -> note(name)
+                _ -> {}
+            }
+        })
+    }
+    let fromTop = visitor({ name -> reach(name) })
+    let fromInside = visitor({ name ->
+        inside[name] = true
+        reach(name)
+    })
+    for s in statements {
+        let runs = match s {
+            LetStmt(d) -> !isPlain(d.value)
+            ExprStmt(_, _, _) -> true
+            AssignStmt(_, _, _, _, _) -> true
+            WhileStmt(_, _, _, _) -> true
+            ForStmt(_, _, _, _, _) -> true
+            _ -> false
+        }
+        let typed = match s {
+            LetStmt(d) -> d.type != null
+            _ -> false
+        }
+        if runs {
+            waiting.addAll(unnamed)
+            unnamed.clear()
+        }
+        // A type can have a condition for its values
+        if runs || typed {
+            waiting.addAll(conditions)
+            conditions.clear()
+            fromTop.stmt(s)
+            while waiting.isNotEmpty() {
+                fromInside.stmt(waiting.removeAt(waiting.size - 1))
+            }
+        }
+        match s {
+            LetStmt(d) if inside.containsKey(d.name) || inside.containsKey(writtenName(d.name)) -> early[d.id] = true
+            _ -> {}
+        }
+    }
+    return early
 }
 
 fn usedNamesIn(e: Expr): MutableMap<String, Bool> {
@@ -127,9 +263,32 @@ fn namesInExpr(e: Expr, names: MutableMap<String, Bool>) {
                     namesInStmt(s, names)
                 }
             }
+            MatchExpr(_, arms, _, _) -> {
+                for arm in arms {
+                    namesInPattern(arm.pattern, { name -> names[name] = true })
+                }
+            }
             _ -> {}
         }
     })
+}
+
+// Calls [note] with each name in [p] that may be a constant, like LIMIT in `LIMIT -> ...`
+fn namesInPattern(p: Pattern?, note: (String) -> Unit) {
+    match p {
+        NamePattern(name, _, _) -> note(name)
+        ConstructorPattern(_, args, _, _) -> {
+            for a in args ?? [] {
+                namesInPattern(a, note)
+            }
+        }
+        ListPattern(items, _, _, _, _) -> {
+            for a in items {
+                namesInPattern(a, note)
+            }
+        }
+        _ -> {}
+    }
 }
 
 // Calls [visit] on [e] and every expression inside it (not inside lambda bodies; those are statements)
@@ -264,6 +423,11 @@ fn walkStmt(s: Stmt, onExpr: (Expr) -> Unit, onStmt: (Stmt) -> Unit) {
             }
         }
         InitBlock(body, _, _) -> {
+            for inner in body.statements {
+                onStmt(inner)
+            }
+        }
+        DeferStmt(body, _, _) -> {
             for inner in body.statements {
                 onStmt(inner)
             }

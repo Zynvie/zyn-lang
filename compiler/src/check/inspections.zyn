@@ -205,6 +205,7 @@ class NodeVisitor(let onExpr: (Expr) -> Unit, let onType: (TypeRef) -> Unit, let
                 stmts(c.members)
             }
             InitBlock(body, _, _) -> block(body)
+            DeferStmt(body, _, _) -> block(body)
             TestDecl(_, body, _, _) -> block(body)
             _ -> {}
         }
@@ -1284,6 +1285,7 @@ class Inspector(
                     report("redundant-return", "'return' isn't needed at the end of a function that returns nothing", at, 0, deletingLine("Remove 'return'", at.line))
                 }
             }
+            DeferStmt(body, _, _) -> block(body, false)
             FnDecl(f) -> fnDecl(f, null)
             ClassDecl(c) -> classDecl(c)
             DataDecl(_) -> topStmt(s)

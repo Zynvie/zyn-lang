@@ -34,6 +34,22 @@ println(distance(origin, Point(6.0, 8.0)))
 
 Everything public at a module's top level can be imported: functions, `let`s and `var`s, data types, enums (with their cases), classes and interfaces. Types are imported by name, like `Point` above. Extension functions a module declares for its own types come with them and need no import (see [Extension functions](functions.md#extension-functions)).
 
+A module's `var` is shared by every file that uses it, and any of them can change it, through the module's name or after importing it by name. Say `settings.zyn` has:
+
+```zyn file=settings.zyn
+var volume = 5
+var theme = "light"
+```
+
+```zyn
+import settings
+import settings.{theme}
+
+settings.volume += 3
+theme = "dark"
+println("{settings.volume} {settings.theme}")
+```
+
 A long list of names can go over several lines:
 
 ```zyn

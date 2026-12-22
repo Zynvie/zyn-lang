@@ -97,6 +97,18 @@ fn writtenName(name: String): String = match name {
     _ -> name
 }
 
+// A file's statements in the order they run: each `lazy let` is ready from the start, since its value waits for the first
+// use anyway. (Functions called by the lines above it can use it)
+fn runOrder(statements: List<Stmt>): List<Stmt> {
+    let isLazy = { s: Stmt ->
+        match s {
+            LetStmt(d) -> d.name.startsWith("__lazy_")
+            _ -> false
+        }
+    }
+    return if statements.any(isLazy) { statements.filter(isLazy) + statements.filter({ s -> !isLazy(s) }) } else { statements }
+}
+
 // Whether [d] holds an object (`object X` or a companion object): the object is shown from its class
 fn isObjectHolder(d: LetDecl): Bool = d.name.startsWith("__lazy___companion_") || (d.name.startsWith("__lazy_") && match d.type {
     NamedType(n, args, _, _) -> n == "__Lazy" && args.size == 1 && match args[0] {

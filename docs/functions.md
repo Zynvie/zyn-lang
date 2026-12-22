@@ -110,6 +110,17 @@ println(isEven(10))
 fn isEven(n: Int): Bool = n % 2 == 0
 ```
 
+Top-level variables get their values in order, though, from top to bottom. A function that uses one before its line has run stops the program with an error:
+
+```zyn error
+let price = withTax(100.0)
+let taxRate = 0.2
+
+fn withTax(amount: Float): Float = amount * (1.0 + taxRate)
+```
+
+Here `taxRate` has to come first. (A `lazy let` can be anywhere: it's worked out the first time it's used.)
+
 ## Recursion
 
 ```zyn

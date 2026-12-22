@@ -4,7 +4,7 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, isRecordName, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, functionTypeText}
+import syntax.ast.{labels, writtenName, isRecordName, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, functionTypeText}
 import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, isStdCode}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
@@ -161,6 +161,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // While compiling (see comptime.zyn): only declarations and comptime lets run, and files are read from the
     // folder of the code that reads them
     var comptimeOnly = false
+    // True while a debugger works out an expression
+    var evaluating = false
     let comptimeFailures = mutableMapOf<Int, StopError>()
     var fileBase = ""
     // The constructors of anonymous records, by hidden name, shared by every file that uses the shape
@@ -478,7 +480,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         let savedTrace = trace.size
         here = newEnv(scope)
         flow = 0
+        evaluating = true
         let result = catchingErrors({ executeStatements(statements) })
+        evaluating = false
         here = savedHere
         flow = savedFlow
         returnValue = savedReturn
@@ -1402,7 +1406,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     fn assign(target: Expr, op: Token, value: Expr, pos: Pos) {
         match target {
-            Variable(name, _, _) -> assignVariable(name, op, value, pos)
+            Variable(name, _, id) -> assignVariable(name, op, value, pos, id)
             Index(obj, index, ipos, _) -> assignIndex(obj, index, ipos, op, value)
             Get(obj, name, gpos, _, _) -> assignProperty(obj, name, gpos, op, value)
             _ -> err("Invalid assignment target", pos)
@@ -1419,11 +1423,29 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         _ -> right
     }
 
-    fn assignVariable(name: String, op: Token, valueExpr: Expr, at: Pos) {
+    fn assignVariable(name: String, op: Token, valueExpr: Expr, at: Pos, targetId: Int) {
         let binding = lookup(here, name)
-        if binding == null {
+        if binding == null || isHidden(binding, name, targetId) {
+            notSet(name, at)
+        }
+        assignSlot(binding, name, op, valueExpr, at, here)
+    }
+
+    // The program has a variable with this name (it was checked), but its line hasn't run yet. While a debugger works out
+    // an expression, it may have none
+    fn notSet(name: String, at: Pos): Nothing {
+        if evaluating {
             err("Unknown variable '{name}'", at)
         }
+        err("'{writtenName(name)}' is used before it has a value: the line that declares it hasn't run yet", at)
+    }
+
+    // True if [found], what the prelude calls [name], isn't what the code means: a top-level variable with that name, which
+    // has no value yet
+    fn isHidden(found: Slot, name: String, useId: Int): Bool = loader.hidesPrelude.contains(useId) && found == lookup(prelude, name)
+
+    // Sets the variable [name], declared in [scope] or around it
+    fn assignSlot(binding: Slot, name: String, op: Token, valueExpr: Expr, at: Pos, scope: Env) {
         if !binding.mutable {
             err("Cannot change '{name}' because it was declared with 'let'. Use 'var' if it needs to change", at)
         }
@@ -1436,7 +1458,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         // type, null may come and go: `var line = readLine()` is a String? that holds a String for now
         let t = binding.type
         if t != null {
-            checkType(t, newValue, valueExpr.pos(), "'{name}' has type ")
+            checkType(t, newValue, valueExpr.pos(), "'{name}' has type ", scope)
         } else if newValue != null && binding.value != null && typeName(newValue) != typeName(binding.value) {
             err("'{name}' is {typeName(binding.value)}, so it can't hold {typeName(newValue)}", valueExpr.pos())
         }
@@ -1470,6 +1492,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         if obj is Record {
             err("Fields of data types can't be changed. Use copy({name} = ...)", at)
+        }
+        if obj is ZModule {
+            let binding = obj.env.values[name]
+            if binding == null {
+                err("'{obj.name}' has nothing named '{name}'", at)
+            }
+            assignSlot(binding, name, op, valueExpr, at, obj.env)
+            return
         }
         err("Cannot set '{name}' on a {typeName(obj)}", at)
     }
@@ -1946,11 +1976,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 let b = lookup(here, name)
                 if b == null {
-                    err("Unknown variable '{name}'", pos)
+                    notSet(name, pos)
                 }
                 let v = b.value
                 if v is Ambiguous {
                     ambiguous(v, pos)
+                }
+                if v is Fn && isHidden(b, name, varId) {
+                    notSet(name, pos)
                 }
                 v
             }
@@ -2276,7 +2309,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             } else {
                 let found = lookup(here, name)
                 if found == null {
-                    err("Unknown variant or type '{name}' in pattern", pos)
+                    // (A constant)
+                    notSet(name, pos)
                 }
                 let known = found.value
                 if known is Ambiguous {
@@ -2793,10 +2827,13 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         var callee: Any? = null
         match c.callee {
-            Variable(name, pos, _) -> {
+            Variable(name, pos, varId) -> {
                 let found = lookup(here, name) ?? (if isHiddenName(name) { hiddenFns[name] } else { null })
-                if found == null {
-                    err("Unknown function '{name}'", pos)
+                if found == null || isHidden(found, name, varId) {
+                    if evaluating {
+                        err("Unknown function '{name}'", pos)
+                    }
+                    notSet(name, pos)
                 }
                 callee = found.value
             }

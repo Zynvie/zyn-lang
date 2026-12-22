@@ -3,7 +3,7 @@
 
 import std.fs.{fileExists, isDirectory, readFile}
 import std.math.{minOf}
-import syntax.ast.{Stmt, Expr, CallNode}
+import syntax.ast.{Stmt, Expr, CallNode, runOrder}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, StopError}
@@ -149,14 +149,18 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     // Arguments the checker made that are only given when a condition holds, `if __g[1] { value } else { ... }`, by the
     // id of that expression: when it doesn't hold, the parameter gets its default (see optionalArg)
     let optionalArgs = mutableSetOf<Int>()
+    // The uses of a top-level variable with the name of something in the prelude, so that the interpreter doesn't take the
+    // prelude's when the variable has no value yet
+    let hidesPrelude = mutableSetOf<Int>()
     // Declarations the checker made, by the file they belong to ("" for the program's own): the hidden functions that
     // give a type's schema (see Schema<T> in the prelude). The code generators compile them before the file's own
     let generated = mutableMapOf<String, MutableList<Stmt>>()
 
-    // [file]'s statements, after the declarations the checker made for it
+    // [file]'s statements in the order they run, after the declarations the checker made for it
     fn withGenerated(file: String, statements: List<Stmt>): List<Stmt> {
-        let made = generated[file] ?? return statements
-        return made + statements
+        let ordered = runOrder(statements)
+        let made = generated[file] ?? return ordered
+        return made + ordered
     }
 
     fn pathOf(file: String): String {

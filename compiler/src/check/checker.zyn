@@ -14,7 +14,7 @@ import syntax.token.{Pos, Token, TokenType, Literal}
 import syntax.ast.{labels, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, isLiteral, functionTypeText, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, withA, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
+import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, boundOf, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, withA, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
 import check.symbols.{SigParam, SigKind, Sig, SlotCond, hiddenSyms, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, defaultMethodName, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader, stdHint, isStdFile}
 import check.suggest.{didYouMean}
@@ -403,6 +403,11 @@ class Checker(let loader: ModuleLoader) {
     let unknownCalls = mutableMapOf<Pos, UnknownCall>()
     // The type wanted for the call being checked
     var callExpected: Type? = null
+    // The types wanted for generic calls, by the call's id, until the call is checked
+    let callWants = mutableMapOf<Int, Type>()
+    // What the type parameters of the calls being checked would be going by the types wanted for them, by VarType id:
+    // Any for the T of Box(...) where a Box<Any> goes. Used when the arguments alone have no type in common
+    let wishes = mutableMapOf<Int, Type>()
 
     // Where a data type, enum or class is declared
     fn typeDeclPos(info: TypeInfo?): Pos? = match info {
@@ -780,6 +785,9 @@ class Checker(let loader: ModuleLoader) {
                 let decl = v.original().topDecl
                 if decl != null {
                     topRefs[node] = TopLet(decl)
+                    if preludeScope.lookup(decl.name) != null {
+                        loader.hidesPrelude.add(node)
+                    }
                 }
             }
             FnSym(f) -> {
@@ -3237,6 +3245,12 @@ class Checker(let loader: ModuleLoader) {
         this.assignPos = at
         match target {
             Get(obj, name, namePos, _, _) -> {
+                // settings.volume = 5: a variable of a module
+                let module = moduleNamed(obj)
+                if module != null {
+                    assignInModule(module, name, namePos, target, op, value, at, assignId)
+                    return
+                }
                 let objType = if obj is SuperExpr { ErrorType } else { checkExpr(obj) }
                 assignProperty(objType, name, op, value, namePos, assignId)
             }
@@ -3268,29 +3282,7 @@ class Checker(let loader: ModuleLoader) {
                         }
                         checkExpr(value)
                     }
-                    VarSym(v) -> {
-                        recordRef(assignId, sym)
-                        define(namePos, declPos(sym), name)
-                        exprTypes[targetId] = v.type
-                        v.markAssigned()
-                        // x += 1 reads x
-                        if op.type != EQ {
-                            v.markUsed()
-                        }
-                        if !v.mutable {
-                            error("Cannot change '{name}' because it was declared with 'let'. Use 'var' if it needs to change", at)
-                        }
-                        let newType = assignedType(op, value, v.type)
-                        if !assignable(newType, v.type) {
-                            if v.declaredType {
-                                error("'{name}' has type {show(v.type)}, so it can't hold {showValue(newType)}", value.pos())
-                            } else {
-                                error("'{name}' is {show(v.type)}, so it can't hold {showValue(newType)}", value.pos())
-                            }
-                        } else {
-                            whereAssign(v.original().conds, target, op, value, at, assignId)
-                        }
-                    }
+                    VarSym(v) -> assignVariable(v, name, namePos, target, op, value, at, assignId)
                     _ -> {
                         error("Only variables can be assigned to, and '{name}' isn't one", namePos)
                         checkExpr(value)
@@ -3340,6 +3332,75 @@ class Checker(let loader: ModuleLoader) {
             }
             _ -> checkExpr(value)
         }
+    }
+
+    fn assignVariable(v: VarInfo, name: String, namePos: Pos, target: Expr, op: Token, value: Expr, at: Pos, assignId: Int) {
+        let sym = VarSym(v)
+        recordRef(assignId, sym)
+        recordRef(target.id(), sym)
+        define(namePos, declPos(sym), name)
+        exprTypes[target.id()] = v.type
+        v.markAssigned()
+        // x += 1 reads x
+        if op.type != EQ {
+            v.markUsed()
+        }
+        if !v.mutable {
+            error("Cannot change '{name}' because it was declared with 'let'. Use 'var' if it needs to change", at)
+        }
+        let newType = assignedType(op, value, v.type)
+        if !assignable(newType, v.type) {
+            if v.declaredType {
+                error("'{name}' has type {show(v.type)}, so it can't hold {showValue(newType)}", value.pos())
+            } else {
+                error("'{name}' is {show(v.type)}, so it can't hold {showValue(newType)}", value.pos())
+            }
+        } else {
+            whereAssign(v.original().conds, target, op, value, at, assignId)
+        }
+    }
+
+    // The module [e] names, if it's one's name
+    fn moduleNamed(e: Expr): Sym? {
+        match e {
+            Variable(name, _, _) -> match resolve(name) {
+                SymRef(sym) -> if sym is ModuleSym {
+                    return sym
+                }
+                _ -> {}
+            }
+            _ -> {}
+        }
+        return null
+    }
+
+    fn assignInModule(module: Sym, name: String, namePos: Pos, target: Expr, op: Token, value: Expr, at: Pos, assignId: Int) {
+        match module {
+            ModuleSym(moduleName, moduleScope) -> {
+                let member = moduleScope.symbols[name]
+                match member {
+                    VarSym(v) -> if checkTopLevelAccess(moduleScope, name, member, namePos) {
+                        assignVariable(v, name, namePos, target, op, value, at, assignId)
+                        return
+                    }
+                    null -> {
+                        if moduleScope.symbols.containsKey("__lazy_{name}") {
+                            error("'{name}' is lazy, so it's set once, by its value: it can't be changed", namePos)
+                        } else {
+                            nothingInModule(moduleName, moduleScope, name, namePos)
+                        }
+                    }
+                    _ -> error("Only variables can be assigned to, and '{moduleName}.{name}' isn't one", namePos)
+                }
+            }
+            _ -> {}
+        }
+        checkExpr(value)
+    }
+
+    fn nothingInModule(moduleName: String, moduleScope: Scope, name: String, at: Pos) {
+        let usable = moduleScope.symbols.keys.filter({ k -> canUseTopLevel(moduleScope, k, moduleScope.symbols[k]) })
+        error("'{moduleName}' has nothing named '{name}'{didYouMean(name, usable)}", at)
     }
 
     fn assignProperty(objType: Type, name: String, op: Token, value: Expr, at: Pos, assignId: Int) {
@@ -5141,7 +5202,7 @@ class Checker(let loader: ModuleLoader) {
             }
             let l = nonNull(left)
             guessFrom(l, right)
-            let joined = join([l, right])
+            let joined = join([l, right]) ?? wishedFor(expected, [l, right])
             if joined == null {
                 error("The two sides of '??' have different types: {show(l)} and {show(right)}", at)
                 return ErrorType
@@ -5723,7 +5784,7 @@ class Checker(let loader: ModuleLoader) {
         if expected != null && !hasUnknowns(expected) && assignable(thenType, expected) && assignable(elseType, expected) {
             return expected
         }
-        let joined = join([thenType, elseType])
+        let joined = join([thenType, elseType]) ?? wishedFor(expected, [thenType, elseType])
         if joined == null {
             error("The branches of 'if' have different types: {show(thenType)} and {show(elseType)}", at)
             return ErrorType
@@ -5751,6 +5812,88 @@ class Checker(let loader: ModuleLoader) {
         return null
     }
 
+    // The type wanted where [expected] is, going by the types wanted for the calls around it, if [types] all fit it:
+    // in Box(if c { 1 } else { "x" }) where a Box<Any> goes, Any
+    fn wishedFor(expected: Type?, types: List<Type>): Type? {
+        if expected == null {
+            return null
+        }
+        let wish = wished(expected)
+        return if !hasUnknowns(wish) && types.all({ t -> assignable(t, wish) }) { wish } else { null }
+    }
+
+    // The same for the items of a literal: the type argument [index] of the List or Map wanted
+    fn wishedItems(expected: Type?, a: String, b: String, index: Int, types: List<Type>): Type? {
+        if expected == null || wishes.isEmpty() {
+            return null
+        }
+        let items = elementExpected(wished(expected), a, b)
+        return if items != null { wishedFor(items[index], types) } else { null }
+    }
+
+    // [t] with what's wished for each of its unknown parts
+    fn wished(t: Type): Type {
+        let n = norm(t)
+        return match n {
+            VarType(id) -> wishes[id] ?? n
+            SimpleType(name, args) -> if args.isEmpty() { n } else { SimpleType(name, args.map({ a -> wished(a) })) }
+            FnType(params, ret) -> FnType(params.map({ p -> wished(p) }), wished(ret))
+            NullableType(inner) -> nullable(wished(inner))
+            _ -> n
+        }
+    }
+
+    // Notes what the type parameters of [sig], as in [map], would be if its call gives a [wanted]
+    fn wishFor(sig: Sig, map: Map<String, Type>, wanted: Type) {
+        if hasUnknowns(wanted) {
+            return
+        }
+        let m = markTrail()
+        let fresh = freshMap(sig.typeParams)
+        if assignable(substitute(sig.ret, fresh), wanted) {
+            for tp in sig.typeParams {
+                let wish = norm(fresh[tp.name] ?? ErrorType)
+                match map[tp.name] ?? ErrorType {
+                    VarType(id) -> if !hasUnknowns(wish) {
+                        wishes[id] = wish
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        undoTo(m)
+    }
+
+    // Makes the type parameters in [map] what's wished for them, when the arguments checked so far ([given], each
+    // with its parameter's type) all fit then: false, with nothing changed, if they don't
+    fn takeWishes(map: Map<String, Type>, given: List<Pair<Type, Type>>): Bool {
+        let before = mutableListOf<Pair<Type, Type?>>()
+        for v in map.values {
+            match v {
+                VarType(id) -> {
+                    let wish = wishes[id]
+                    if wish != null {
+                        before.add(Pair(v, boundOf(v)))
+                        settle(v, wish)
+                    }
+                }
+                _ -> {}
+            }
+        }
+        if before.isEmpty() {
+            return false
+        }
+        let m = markTrail()
+        if given.all({ g -> assignable(g.first, substitute(g.second, map)) }) {
+            return true
+        }
+        undoTo(m)
+        for (v, was) in before {
+            settle(v, was)
+        }
+        return false
+    }
+
     // The type of a literal's items: theirs if they share one, else the one wanted, if they all fit it
     fn joinItems(types: List<Type>, wanted: Type?): Type? {
         let joined = join(types)
@@ -5770,7 +5913,7 @@ class Checker(let loader: ModuleLoader) {
             return listOfType(elemExpected ?? freshVar())
         }
         let types = items.map({ item -> checkExpr(item, elemExpected) })
-        let elem = joinItems(types, elemExpected)
+        let elem = joinItems(types, elemExpected) ?? wishedItems(expected, "List", "MutableList", 0, types)
         if elem == null {
             error("List items have different types: {types.map({ t -> show(t) }).distinct().joinToString(" and ")}", at)
             return listOfType(ErrorType)
@@ -5787,12 +5930,12 @@ class Checker(let loader: ModuleLoader) {
         }
         let keys = entries.map({ e -> checkExpr(e.key, keyExpected) })
         let values = entries.map({ e -> checkExpr(e.value, valueExpected) })
-        var k = joinItems(keys, keyExpected)
+        var k = joinItems(keys, keyExpected) ?? wishedItems(expected, "Map", "MutableMap", 0, keys)
         if k == null {
             error("Map keys have different types", at)
             k = ErrorType
         }
-        var v = joinItems(values, valueExpected)
+        var v = joinItems(values, valueExpected) ?? wishedItems(expected, "Map", "MutableMap", 1, values)
         if v == null {
             error("Map values have different types", at)
             v = ErrorType
@@ -6022,7 +6165,7 @@ class Checker(let loader: ModuleLoader) {
                     ModuleSym(moduleName, moduleScope) -> {
                         let member = moduleScope.symbols[name]
                         if member == null {
-                            error("'{moduleName}' has nothing named '{name}'{didYouMean(name, moduleScope.symbols.keys.filter({ k -> canUseTopLevel(moduleScope, k, moduleScope.symbols[k]) }))}", at)
+                            nothingInModule(moduleName, moduleScope, name, at)
                             return ErrorType
                         }
                         if !checkTopLevelAccess(moduleScope, name, member, at) {
@@ -7024,6 +7167,9 @@ class Checker(let loader: ModuleLoader) {
 
     fn callTypeInner(call: CallNode, expected: Type?): Type {
         callExpected = expected
+        if expected != null {
+            callWants[call.id] = expected
+        }
         let callee = call.callee
         match callee {
             // geometry.distance(a, b): a function from a module
@@ -7038,7 +7184,7 @@ class Checker(let loader: ModuleLoader) {
                     ModuleSym(moduleName, moduleScope) -> {
                         let member = moduleScope.symbols[name]
                         if member == null {
-                            error("'{moduleName}' has nothing named '{name}'{didYouMean(name, moduleScope.symbols.keys.filter({ k -> canUseTopLevel(moduleScope, k, moduleScope.symbols[k]) }))}", namePos)
+                            nothingInModule(moduleName, moduleScope, name, namePos)
                             checkArgsLoosely(call)
                             return ErrorType
                         }
@@ -8389,6 +8535,11 @@ class Checker(let loader: ModuleLoader) {
         }
         let map = freshMap(sig.typeParams)
 
+        let wanted = callWants.remove(given.id)
+        if wanted != null && sig.typeParams.isNotEmpty() {
+            wishFor(sig, map, wanted)
+        }
+
         // Type arguments go to the first type parameters, and the rest are worked out from the arguments:
         // router.post<NewUser>(...) { request, user -> ... } gives the body's type, and the reply's comes from the lambda
         if call.typeArgs.isNotEmpty() {
@@ -8430,9 +8581,11 @@ class Checker(let loader: ModuleLoader) {
         if last >= 0 && sig.params[last].vararg && isVar(substitute(sig.params[last].type, map)) {
             let rest = binding.args[last] ?? listOf<Expr>()
             if rest.size > 1 && !rest.any({ a -> isLambda(a) }) {
-                let common = join(rest.map({ a -> checkExpr(a) }))
+                let itemType = substitute(sig.params[last].type, map)
+                let types = rest.map({ a -> checkExpr(a, itemType) })
+                let common = join(types) ?? wishedFor(itemType, types)
                 if common != null {
-                    assignable(common, substitute(sig.params[last].type, map))
+                    assignable(common, itemType)
                 }
                 for a in rest {
                     preChecked[a.id()] = true
@@ -8449,6 +8602,8 @@ class Checker(let loader: ModuleLoader) {
             }
         }
         let ordered = entries.sortedBy({ e -> if isLambda(e.arg) { 1 } else { 0 } })
+        // The arguments' types, with their parameters'
+        let checked = mutableListOf<Pair<Type, Type>>()
         for entry in ordered {
             let param = sig.params[entry.index]
             let expected = substitute(param.type, map)
@@ -8469,7 +8624,10 @@ class Checker(let loader: ModuleLoader) {
                 samConversions[entry.arg.id()] = sam.c
                 continue
             }
-            if !assignable(t, expected) {
+            if sig.typeParams.isNotEmpty() {
+                checked.add(Pair(t, param.type))
+            }
+            if !assignable(t, expected) && !takeWishes(map, checked) {
                 if sig.kind == KindConstructor {
                     error("Field '{param.name}' of '{sig.name}' must be {show(expected)}, but got {showValue(t)}", entry.arg.pos())
                 } else {
@@ -8711,7 +8869,7 @@ class Checker(let loader: ModuleLoader) {
         if expected != null && !hasUnknowns(expected) && armTypes.all({ t -> assignable(t, expected) }) {
             return expected
         }
-        let joined = join(armTypes)
+        let joined = join(armTypes) ?? wishedFor(expected, armTypes)
         if joined == null {
             let shown = armTypes.filter({ t -> norm(t) != tNothing }).map({ t -> show(t) }).distinct().joinToString(" and ")
             error("The branches of 'match' have different types: {shown}", at)

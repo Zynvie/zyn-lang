@@ -23,14 +23,14 @@
 import std.math.{minOf}
 import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, OptionalArg, pos, id}
+import syntax.ast.{labels, writtenName, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, OptionalArg, pos, id}
 import check.types.{Type, isUnion, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, defaultMethodName, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, AnnValue}
 import check.java.{JavaClass, JMethod, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.modules.{isStdFile}
-import gen.freevars.{capturedInside, sharedWithNested}
+import gen.freevars.{earlyLets, capturedInside, sharedWithNested}
 import gen.native.{ProgramFile, mainProblem, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
 
 // How a Zyn value is kept in Java: Int is long, Float double, Bool boolean, Char char, String String, and everything
@@ -240,6 +240,8 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
     // Top-level fns and lets (by the node's id) → the Java class of the file declaring them
     let fnOwners = mutableMapOf<Int, String>()
     let letOwners = mutableMapOf<Int, String>()
+    // For the top-level lets that functions may use before their line has run: what says whether it has
+    let setFlags = mutableMapOf<Int, String>()
     // Top-level fns and extension functions → their method names
     let methodNames = mutableMapOf<Int, String>()
     // Zyn classes (by name) → the class of the file declaring them
@@ -406,6 +408,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         let fns = mutableMapOf<String, FnNode>()
         fileLets[f.key] = lets
         fileFns[f.key] = fns
+        let early = earlyLets(f.statements)
         var extensions = 0
         for stmt in f.statements {
             match stmt {
@@ -421,6 +424,9 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
                 }
                 LetStmt(d) -> {
                     letOwners[d.id] = owner
+                    if early.containsKey(d.id) {
+                        setFlags[d.id] = "{owner}.zyn$set${javaIdent(d.name)}"
+                    }
                     lets[d.name] = d
                 }
                 DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
@@ -679,6 +685,9 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
                 LetStmt(d) -> {
                     let t = jc.valueJT(checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos), d.pos)
                     members.add("    public static {javaTypeName(t)} {javaIdent(d.name)};", d.pos.line)
+                    if jc.setFlags.containsKey(d.id) {
+                        members.add("    public static boolean zyn$set${javaIdent(d.name)};", d.pos.line)
+                    }
                 }
                 // An anonymous record's shape is made once, by the first file that uses it, and printed without a name
                 DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
@@ -1600,7 +1609,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             let cell = javaLocal(d.name)
             emit("zyn.runtime.Ref {cell} = new zyn.runtime.Ref(zyn.runtime.Fn.MISSING);")
             let type = valueJT(jc.checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos), d.pos)
-            bind(d.name, JVar("{cell}.ready({javaString(d.name)})", type, true, null))
+            bind(d.name, JVar("{cell}.ready({javaString(writtenName(d.name))})", type, true, null))
             earlyCells[d.id] = cell
         }
         for f in nestedFns {
@@ -1638,6 +1647,10 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 let early = earlyCells[d.id]
                 if topLevel && scopes.size == 1 {
                     emit("{fg.className}.{javaIdent(d.name)} = {value.text};")
+                    let flag = jc.setFlags[d.id]
+                    if flag != null {
+                        emit("{flag} = true;")
+                    }
                 } else if early != null {
                     emit("{early}.value = {coerce(value, TObj).text};")
                     bind(d.name, JVar(early, type, true, null))
@@ -1846,24 +1859,27 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
             return assignProperty(op, value, implicit, name, { thisCode(at) }, at)
         }
-        match target {
-            Get(obj, name, _, _, _) -> return assignProperty(op, value, typeOf(obj), name, { expr(obj) }, at)
-            _ -> {}
-        }
-        let targetName = match target {
-            Variable(n, _, _) -> n
-            _ -> jvmNotYet("this assignment", at)
-        }
-        var place = ""
-        var type = TObj
-        var cell = false
         var topDecl: LetDecl? = null
         match jc.checker.topRefs[assignId] {
             TopLet(d) -> topDecl = d
             _ -> {}
         }
+        let targetName = match target {
+            Variable(n, _, _) -> n
+            // settings.volume = 5: a variable of a module
+            Get(_, n, _, _, _) if topDecl != null -> n
+            Get(obj, name, _, _, _) -> return assignProperty(op, value, typeOf(obj), name, { expr(obj) }, at)
+            _ -> jvmNotYet("this assignment", at)
+        }
+        var place = ""
+        var type = TObj
+        var cell = false
         let td = topDecl
         if td != null {
+            let flag = setFlag(td)
+            if flag != null {
+                emit("zyn.runtime.Ref.checkSet({flag}, {javaString(td.name)});")
+            }
             place = "{jc.letOwners[td.id] ?? fg.className}.{javaIdent(td.name)}"
             type = valueJT(jc.checker.letTypes[td.id] ?? tAny, td.pos)
         } else {
@@ -2495,9 +2511,16 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         }
     }
 
+    // What says whether the line of a top-level variable has run, if this code may use it before that
+    fn setFlag(d: LetDecl): String? = if topLevel { null } else { jc.setFlags[d.id] }
+
     // A top-level let/var (a static field) or fn (a function value), from this file or another
     fn loadTop(decl: TopDecl): JCode = match decl {
-        TopLet(d) -> plainCode("{jc.letOwners[d.id] ?? fg.className}.{javaIdent(d.name)}", valueJT(jc.checker.letTypes[d.id] ?? tAny, d.pos))
+        TopLet(d) -> {
+            let place = "{jc.letOwners[d.id] ?? fg.className}.{javaIdent(d.name)}"
+            let flag = setFlag(d)
+            plainCode(if flag != null { "zyn.runtime.Ref.checked({flag}, {javaString(writtenName(d.name))}, {place})" } else { place }, valueJT(jc.checker.letTypes[d.id] ?? tAny, d.pos))
+        }
         TopFn(f) -> callCode("new {fg.fnRef(f)}()", TObj)
     }
 
@@ -3208,6 +3231,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                         emit("if (!zyn.runtime.Zyn.hasShape({boxed}, {jc.shape(key, at)})) break {fail};")
                     } else {
                         // A constant like PI
+                        curLine = at.line
                         emit("if (!zyn.runtime.Zyn.eq({boxed}, {coerce(loadVariable(name, at), TObj).text})) break {fail};")
                     }
                 }

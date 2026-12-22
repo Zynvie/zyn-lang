@@ -349,6 +349,10 @@ ZynVal zyn_call(ZynVal f, ZynVal* args, int line);
 ZynVal* zyn_cell(ZynVal initial);
 _Noreturn void zyn_not_declared(const char* name, int line);
 /** The cell of a variable that a nested fn uses, which the fn may be called before (its `let` fills in the cell). */
+// For a top-level variable that a function may use before its line has run: [set] says whether it has
+static inline void zyn_check_set(bool set, const char* name, int line) {
+    if (!set) zyn_not_declared(name, line);
+}
 static inline ZynVal* zyn_ready(ZynVal* cell, const char* name, int line) {
     if (cell->tag == ZYN_MISSING) zyn_not_declared(name, line);
     return cell;

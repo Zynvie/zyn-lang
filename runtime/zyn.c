@@ -291,8 +291,8 @@ _Noreturn void zs_fn___whereFailed__ss(ZynString* message, ZynString* at, int li
 }
 
 _Noreturn void zyn_not_declared(const char* name, int line) {
-    char message[200];
-    snprintf(message, sizeof message, "Unknown variable '%.100s'", name);
+    char message[250];
+    snprintf(message, sizeof message, "'%.100s' is used before it has a value: the line that declares it hasn't run yet", name);
     zyn_error("Runtime error", message, line);
 }
 

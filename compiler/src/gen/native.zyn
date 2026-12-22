@@ -11,14 +11,14 @@ import std.math.{minOf}
 import std.system.{exit}
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, pos, id}
+import syntax.ast.{labels, writtenName, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, pos, id}
 import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, defaultMethodName, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.cheaders.{CFunction, CConstant, CKind}
 import gen.runtime.{RuntimeFile}
-import gen.freevars.{usedNames, outsideNames, sharedWithNested, capturedInside}
+import gen.freevars.{earlyLets, usedNames, outsideNames, sharedWithNested, capturedInside}
 import report.{formatError, fullTrace, traceTypeName}
 import paths.{absolutePath}
 import std.fs.{fileExists}
@@ -31,7 +31,7 @@ data Loop(continueLabel: String, breakLabel: String, label: String? = null)
 // A variable in the generated C: [c] reads or writes it, [storage] is the C type it's kept as (ZynVal for cells),
 // [cell] is its ZynVal* for a `var` that lambdas share, and [nested] is set for a fn declared inside another
 // [early] is set in a nested fn, for a variable that's declared after the fn is made
-data NVar(c: String, type: Type, storage: String, cell: String? = null, nested: FnNode? = null, early: Bool = false)
+data NVar(c: String, type: Type, storage: String, cell: String? = null, nested: FnNode? = null, early: Bool = false, flag: String? = null)
 
 // C code and its C type
 data Code(text: String, ctype: String)
@@ -498,6 +498,8 @@ class NativeCompiler(let checker: Checker, let file: String) {
 
     // Top-level let/vars of every file (by the LetDecl's id) -> their C global, and each file's by name
     let globals = mutableMapOf<Int, NVar>()
+    // For the top-level lets that functions may use before their line has run: what says whether it has
+    let setFlags = mutableMapOf<Int, String>()
     let fileGlobals = mutableMapOf<String, MutableMap<String, Int>>()
 
     // The program's files: an error's line number says which one (see ZYN_FILE_LINES in zyn.h)
@@ -669,7 +671,13 @@ class NativeCompiler(let checker: Checker, let file: String) {
             for s in f.statements {
                 match s {
                     FnDecl(fnNode) -> declareC(cName(fnNode), prototype(fnNode, ""))
-                    LetStmt(d) -> declareC(global(d).c, "{global(d).storage} {global(d).c}")
+                    LetStmt(d) -> {
+                        declareC(global(d).c, "{global(d).storage} {global(d).c}")
+                        let flag = setFlags[d.id]
+                        if flag != null {
+                            declareC(flag, "bool {flag}")
+                        }
+                    }
                     _ -> {}
                 }
             }
@@ -688,7 +696,13 @@ class NativeCompiler(let checker: Checker, let file: String) {
                         let code = function(fnNode)
                         part.code.append(code)
                     }
-                    LetStmt(d) -> part.globals.add(global(d))
+                    LetStmt(d) -> {
+                        part.globals.add(global(d))
+                        let flag = setFlags[d.id]
+                        if flag != null {
+                            part.globals.add(NVar(flag, tBool, "bool"))
+                        }
+                    }
                     _ -> {}
                 }
             }
@@ -865,6 +879,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
             fileGlobals[f.key] = mutableMapOf<String, Int>()
         }
         let fileLets = fileGlobals[f.key] ?? mutableMapOf<String, Int>()
+        let early = earlyLets(f.statements)
         for stmt in f.statements {
             match stmt {
                 FnDecl(fnNode) -> {
@@ -884,6 +899,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
                 LetStmt(d) -> {
                     let type = checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos)
                     globals[d.id] = NVar("zg_{pre}{d.name}", type, cType(type, d.pos))
+                    if early.containsKey(d.id) {
+                        setFlags[d.id] = "zgs_{pre}{d.name}"
+                    }
                     fileLets[d.name] = d.id
                 }
                 // An anonymous record's shape is made once, by the first file that uses it, and printed without a name
@@ -1560,7 +1578,15 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     }
 
     // Where the value of [v] is
-    fn place(v: NVar, name: String, at: Pos): String = if v.early { "(*zyn_ready({v.cell ?? ""}, {cString(name)}, {ln(at)}))" } else { v.c }
+    fn place(v: NVar, name: String, at: Pos): String {
+        let flag = v.flag
+        if flag != null {
+            return "({checkSet(flag, name, at)}, {v.c})"
+        }
+        return if v.early { "(*zyn_ready({v.cell ?? ""}, {cString(writtenName(name))}, {ln(at)}))" } else { v.c }
+    }
+
+    fn checkSet(flag: String, name: String, at: Pos): String = "zyn_check_set({flag}, {cString(writtenName(name))}, {ln(at)})"
 
     // Every Zyn variable gets a unique C name, so `let x = x + 1` in a nested block works
     fn declare(name: String, type: Type): String {
@@ -1577,7 +1603,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let id = (nc.fileGlobals[fileKey] ?? mutableMapOf<String, Int>())[name]
         let global = nc.globals[id ?? return null] ?? return null
         nc.used(global.c)
-        return global
+        return flagged(global, id ?? 0)
     }
 
     // Local variables (not globals) that a lambda may capture
@@ -1601,7 +1627,13 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         scopes.removeAt(scopes.size - 1)
     }
 
-    fn global(d: LetDecl): NVar = nc.global(d)
+    fn global(d: LetDecl): NVar = flagged(nc.global(d), d.id)
+
+    // [v] with what says whether its line has run, if it's a top-level variable that this code may use before that
+    fn flagged(v: NVar, declId: Int): NVar {
+        let flag = nc.setFlags[declId]
+        return if flag != null && !topLevel { v.copy(flag = nc.used(flag)) } else { v }
+    }
 
     // ---- Statements ----
 
@@ -1737,6 +1769,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let value = adapt(valueOf(d.value), valueCType(d.value), type)
         if topLevel && scopes.size == 1 {
             sb.appendLine("{indent}{global(d).c} = {value};")
+            let flag = nc.setFlags[d.id]
+            if flag != null {
+                sb.appendLine("{indent}{nc.used(flag)} = true;")
+            }
             return
         }
         let early = earlyCells[d.id]
@@ -1847,21 +1883,24 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             }
             return assignProperty(op, value, at, implicit, name, thisBoxed(at), sb, indent)
         }
-        match target {
-            Get(obj, name, _, _, _) -> return assignProperty(op, value, at, typeOf(obj), name, boxed(obj), sb, indent)
+        var found: NVar? = null
+        match nc.checker.topRefs[assignId] {
+            TopLet(d) -> found = global(d)
             _ -> {}
         }
         let targetName = match target {
             Variable(n, _, _) -> n
+            // settings.volume = 5: a variable of a module
+            Get(_, n, _, _, _) if found != null -> n
+            Get(obj, name, _, _, _) -> return assignProperty(op, value, at, typeOf(obj), name, boxed(obj), sb, indent)
             _ -> nativeNotYet("this assignment", at)
         }
-        var found: NVar? = null
-        match nc.checker.topRefs[assignId] {
-            TopLet(d) -> found = global(d)
-            _ -> found = lookupTyped(targetName)
+        let v = found ?? lookupTyped(targetName) ?? compileError("Unknown variable '{targetName}'", target.pos())
+        let flag = v.flag
+        if flag != null {
+            sb.appendLine("{indent}{checkSet(flag, targetName, target.pos())};")
         }
-        let v = found ?? compileError("Unknown variable '{targetName}'", target.pos())
-        let c = place(v, targetName, at)
+        let c = place(v.copy(flag = null), targetName, at)
         if op.type == EQ {
             sb.appendLine("{indent}{c} = {adapt(valueOf(value), valueCType(value), v.storage)};")
             return
@@ -2028,10 +2067,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     }
 
     // A top-level let/var or fn, from this file or another
-    fn top(decl: TopDecl, name: String): Code = match decl {
+    fn top(decl: TopDecl, name: String, at: Pos): Code = match decl {
         TopLet(d) -> {
             let g = global(d)
-            Code(g.c, g.storage)
+            Code(place(g, name, at), g.storage)
         }
         TopFn(f) -> Code("zyn_closure({nc.fnRef(f)}, {cString(name)}, 0, NULL)", "ZynVal")
     }
@@ -2042,7 +2081,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 let v = lookupTyped(name)
                 let topDecl = nc.checker.topRefs[varId]
                 if topDecl != null {
-                    return top(topDecl, name)
+                    return top(topDecl, name, at)
                 }
                 if v != null {
                     return Code(place(v, name, at), v.storage)
@@ -2210,7 +2249,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     fn get(obj: Expr, name: String, at: Pos, safe: Bool, getId: Int): Code {
         let topDecl = nc.checker.topRefs[getId]
         if topDecl != null {
-            return top(topDecl, name) // geometry.origin
+            return top(topDecl, name, at) // geometry.origin
         }
         if name == "entries" {
             match obj {
@@ -2549,7 +2588,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     return nestedCall(c, v)
                 }
                 if v != null {
-                    return callValue(adapt(v.c, v.storage, "ZynVal"), c.args, c.pos)
+                    return callValue(adapt(place(v, name, c.pos), v.storage, "ZynVal"), c.args, c.pos)
                 }
                 match nc.checker.topRefs[calleeId] {
                     TopLet(_) -> return callValue(boxed(c.callee), c.args, c.pos)
@@ -2952,7 +2991,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     } else {
                         // A constant like PI
                         let v = lookupTyped(name) ?? compileError("Unknown variable '{name}'", at)
-                        sb.append("if (!zyn_eq({boxedSubj}, {adapt(v.c, v.storage, "ZynVal")})) goto {fail}; ")
+                        sb.append("if (!zyn_eq({boxedSubj}, {adapt(place(v, name, at), v.storage, "ZynVal")})) goto {fail}; ")
                     }
                 }
             }
