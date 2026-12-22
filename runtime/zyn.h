@@ -291,6 +291,8 @@ typedef struct ZynShape {
     bool is_variant;
     /** A toString() from the type's body, or NULL to print as Name(field=value, ...). */
     ZynVal (*to_string)(ZynVal self, ZynVal* args);
+    /** The type's own compareTo(other), used for sorting, or NULL. */
+    ZynVal (*compare)(ZynVal self, ZynVal* args);
 } ZynShape;
 
 /** A value of a data type (User("Ada", 36)) or an enum variant (Circle(2.0), Red). Never changes. */
@@ -325,6 +327,8 @@ typedef struct ZynClass {
     const ZynMethod* vtable;
     /** Its toString(), or NULL to print as Name(field=value, ...). */
     ZynMethod to_string;
+    /** Its compareTo(other), used for sorting, or NULL. */
+    ZynMethod compare;
 } ZynClass;
 
 typedef struct ZynObject {
@@ -349,13 +353,17 @@ ZynVal zyn_call(ZynVal f, ZynVal* args, int line);
 ZynVal* zyn_cell(ZynVal initial);
 _Noreturn void zyn_not_declared(const char* name, int line);
 /** The cell of a variable that a nested fn uses, which the fn may be called before (its `let` fills in the cell). */
-// For a top-level variable that a function may use before its line has run: [set] says whether it has
-static inline void zyn_check_set(bool set, const char* name, int line) {
-    if (!set) zyn_not_declared(name, line);
-}
 static inline ZynVal* zyn_ready(ZynVal* cell, const char* name, int line) {
     if (cell->tag == ZYN_MISSING) zyn_not_declared(name, line);
     return cell;
+}
+/** A property that may be used before its line in the constructor has run. */
+static inline ZynVal* zyn_oready(ZynVal obj, int64_t i, const char* name, int line) {
+    return zyn_ready(&((ZynObject*)obj.p)->fields[i], name, line);
+}
+/** For a top-level variable that a function may use before its line has run: [set] says whether it has. */
+static inline void zyn_check_set(bool set, const char* name, int line) {
+    if (!set) zyn_not_declared(name, line);
 }
 
 /** Runs a task's action on its thread: null, or its error's message, with the whole error in [*full] (malloc'd). */

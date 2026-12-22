@@ -4,7 +4,8 @@
 // Extra syntax used only here:
 //   fn Iterable<T>.map<T, R>(...)   a method on a receiver (Iterable covers List, MutableList, Set, MutableSet and Range)
 //   vararg items: T                any number of arguments
-//   <N: Number>                    N must be Int or Float;  <T: Comparable>  T must be Int, Float, String, Char or Bool
+//   <N: Number>                    N must be Int or Float;  <T: Comparable>  T must have an order: Int, Float, String,
+//                                  Char, Bool, and types with their own compareTo
 //   Several lines with the same name are overloads; the first that fits is used.
 //
 // The functions after a `// module std.x` line belong to that std module (lib/std/x.zyn): programs import them.
@@ -28,6 +29,10 @@ fn __writeFile(path: String, text: String): String?
 fn __listFiles(path: String): List<String>
 fn __makeDirectory(path: String): String?
 fn __deleteFile(path: String): String?
+fn __appendFile(path: String, text: String): String?
+fn __moveFile(from: String, to: String): String?
+// Its size and when it last changed, in milliseconds since 1970; empty if there's no such file
+fn __fileInfo(path: String): List<Int>
 fn __runCommand(command: List<String>, folder: String): List<String>
 fn __runAttached(command: List<String>, folder: String): List<String>
 fn __startProcess(command: List<String>, folder: String): List<String>
@@ -62,6 +67,8 @@ fn __conditionNotify(condition: Any, all: Bool): Unit
 fn __cpuCount(): Int
 // The task running this code: an id no other task running has (for std.concurrent's values tasks pass on)
 fn __taskId(): Int
+// Makes what this task has written so far visible to the others before what it writes next
+fn __fence(): Unit
 fn __netConnect(host: String, port: Int, timeoutMillis: Int): List<String>
 fn __netSetTimeout(connection: Int, millis: Int): Unit
 fn __netStartTls(connection: Int, host: String): String?

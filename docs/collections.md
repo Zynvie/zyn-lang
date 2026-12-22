@@ -38,6 +38,15 @@ println(letters.getOrNull(1))
 println(letters.getOrNull(2) ?? "none")
 ```
 
+A range between the brackets gives a part of the list. `take`, `drop`, `takeLast` and `dropLast` count from an end, and don't mind a list that's too short:
+
+```zyn
+let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+println(days[1..3])
+println(days.takeLast(2))
+println(days.dropLast(5))
+```
+
 ### Lists that change
 
 `mutableListOf()` makes a list you can add to, remove from and change. When it starts empty, say what it will hold:
@@ -53,6 +62,17 @@ tasks.removeAt(0)
 println(tasks)
 println(tasks.remove("write docs"))
 println(tasks)
+```
+
+`removeFirst` and `removeLast` take an item off an end and give it, `removeAll` removes the items that match, and `sort` and `sortBy` put the list itself in order:
+
+```zyn
+let scores = mutableListOf(12, 3, 45, 7, 30)
+scores.removeAll { it < 10 }
+println(scores)
+scores.sort()
+println(scores.removeLast())
+println(scores)
 ```
 
 The variable is a `let` (it always points at the same list), but the list itself can change. `toMutableList()` makes a changeable copy of any list:
@@ -108,6 +128,8 @@ println(people.fold(0) { total, p -> total + p.age })
 println([[1, 2], [3]].flatten())
 println(["a b", "c"].flatMap { it.split(" ") })
 println([1, 1, 2, 3, 3].distinct())
+println(people.distinctBy { it.city }.map { it.name })
+println(people.countBy { it.city })
 println(["x", "y"].mapIndexed { i, s -> "{i}{s}" })
 println(people.associateBy { it.name }.keys)
 println(people.partition { it.age > 40 }.first.map { it.name })
@@ -115,6 +137,41 @@ println([1, 2, 3].zip(["a", "b", "c"]))
 println((1..5).windowed(2))
 println([3, 4, 1, 5].takeWhile { it > 2 })
 ```
+
+### Sorting
+
+`sorted` puts numbers, text, characters and `Bool`s in order (`false` first), and `sortedBy` any items, by what the lambda gives for each. To sort by two things, give a [pair](#pairs) of them: the second one decides when the first ones are equal. `descending` from `std.collections` turns one of them around:
+
+```zyn
+import std.collections.{descending}
+
+data Person(name: String, city: String, age: Int)
+
+let people = [
+    Person("Grace", "London", 45),
+    Person("Alan", "Paris", 41),
+    Person("Ada", "London", 36),
+]
+
+println(people.sortedBy { it.city to it.name }.map { it.name })
+println(people.sortedBy { it.city to descending(it.age) }.map { it.name })
+```
+
+Your own types can be sorted too, once they say how two of them compare: with an `operator fn compareTo` that gives a negative number when the first one comes first, 0 when they're equal and a positive number otherwise. `sorted`, `min`, `max`, `<` and `>`, sorting by one of its values, and the [sorted collections](#more-collections) all use it. The dates and durations of [std.time](time.md) have one:
+
+```zyn
+data Version(major: Int, minor: Int) {
+    operator fn compareTo(other: Version): Int =
+        if major != other.major { major - other.major } else { minor - other.minor }
+}
+
+let releases = [Version(1, 10), Version(2, 0), Version(1, 9)]
+println(releases.sorted())
+println(releases.max())
+println(Version(1, 9) < Version(1, 10))
+```
+
+`sortedWith` takes such a comparison as a lambda, for an order that's needed once: `words.sortedWith { a, b -> a.length - b.length }`.
 
 ### Pipes
 
@@ -201,6 +258,18 @@ println(stock)
 
 `toMutableMap()` makes a changeable copy of any map.
 
+`getOrPut` gives a key's value, and first sets one if there's none. `removeAll` removes the entries that match, and `putAll` sets all of another map's:
+
+```zyn
+let groups = mutableMapOf<Char, MutableList<String>>()
+for name in ["Ada", "Alan", "Grace"] {
+    groups.getOrPut(name[0], { mutableListOf<String>() }).add(name)
+}
+println(groups)
+groups.removeAll { _, names -> names.size == 1 }
+println(groups)
+```
+
 ### Going through a map
 
 `for key, value in map` loops over the entries, in the order they were added. Map functions take lambdas with a key and a value:
@@ -213,12 +282,21 @@ for name, score in scores {
 println(scores.filter { _, score -> score > 80 })
 println(scores.map { name, score -> "{name[0]}{score}" })
 println(scores.count { _, score -> score < 80 })
+println(scores.mapValues { _, score -> score / 10 })
+println(scores.filterKeys { it.startsWith("A") })
+println(scores + ["Bo": 90])
 ```
+
+`a + b` is a map with the entries of both, where a key in both gets `b`'s value.
 
 ### Counting with a map
 
+`countBy` counts items by what a lambda gives for each. Counting by hand works too:
+
 ```zyn
 let text = "the cat and the hat and the bat"
+println(text.split(" ").countBy { it })
+
 let counts = mutableMapOf<String, Int>()
 for word in text.split(" ") {
     counts[word] = (counts[word] ?? 0) + 1
@@ -276,8 +354,9 @@ println(squares.find { it > 50 })
 println(squares.takeWhile { it < 30 }.toList())
 ```
 
-`map`, `filter`, `mapNotNull`, `take`, `takeWhile`, `drop` and `dropWhile` give a new sequence without doing any work
-yet. `toList`, `first`, `firstOrNull`, `find`, `forEach`, `count`, `any`, `all` and `joinToString` go through it.
+`map`, `mapIndexed`, `flatMap`, `filter`, `mapNotNull`, `distinct`, `chunked`, `take`, `takeWhile`, `drop` and
+`dropWhile` give a new sequence without doing any work yet. `toList`, `first`, `firstOrNull`, `last`, `find`, `forEach`,
+`count`, `any`, `all`, `none`, `fold` and `joinToString` go through it.
 `asSequence()` turns a list, set or range into one, and `sequenceOf` makes one from values. A `for` loop goes over a
 sequence like over a list:
 
@@ -353,9 +432,7 @@ A `SortedMap` keeps its keys in order, and a `SortedSet` its items. They can fin
 ```zyn
 import std.collections.{sortedMapOf, sortedSetOf}
 
-let prices = sortedMapOf<String, Int>()
-prices["pear"] = 3
-prices["apple"] = 10
+let prices = sortedMapOf(["pear": 3, "apple": 10])
 prices["fig"] = 7
 println(prices)
 println(prices.firstKey())

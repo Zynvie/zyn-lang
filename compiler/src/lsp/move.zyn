@@ -38,9 +38,9 @@ fn movableOf(src: Source, s: Stmt): Movable? {
     let found: Movable? = match s {
         FnDecl(f) -> if f.name == "main" { null } else { Movable(s, f.name, f.pos, firstOf(f.pos, f.annotations.map({ x -> x.pos })), f.visibility == Private, "function") }
         ClassDecl(k) -> Movable(s, k.name, k.pos, firstOf(k.pos, k.annotations.map({ x -> x.pos })), k.visibility == Private, if k.isInterface { "interface" } else { "class" })
-        DataDecl(d) -> Movable(s, d.name, d.pos, d.pos, d.visibility == Private, "type")
+        DataDecl(d) -> Movable(s, d.name, d.pos, firstOf(d.pos, d.annotations.map({ x -> x.pos })), d.visibility == Private, "type")
         TypeAliasDecl(t) -> Movable(s, t.name, t.pos, t.pos, t.visibility == Private, "typealias")
-        EnumDecl(d) -> Movable(s, d.name, d.pos, d.pos, d.visibility == Private, "enum")
+        EnumDecl(d) -> Movable(s, d.name, d.pos, firstOf(d.pos, d.annotations.map({ x -> x.pos })), d.visibility == Private, "enum")
         LetStmt(d) -> if d.name.startsWith("__") { null } else { Movable(s, d.name, d.pos, firstOf(d.pos, d.annotations.map({ x -> x.pos })), d.visibility == Private, "value") }
         _ -> null
     }

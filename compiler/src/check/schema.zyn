@@ -1,7 +1,7 @@
 // Code the checker writes for schemas (see Schema<T> in the prelude): small builders of syntax trees, so the hidden
 // functions that give a type's schema read like the code they stand for
 
-import syntax.ast.{Expr, Stmt, Block, Param, CallNode, NamedArg, MatchArm, Pattern, LitValue, LetDecl, TypeRef, nextId}
+import syntax.ast.{Expr, Stmt, Block, Param, CallNode, NamedArg, MatchArm, Pattern, LitValue, LetDecl, TypeRef, Annotation, nextId}
 import syntax.token.{Pos}
 
 // The hidden function giving the schema of the type with [key], like __schema_User, or __schema_Point_grid for
@@ -52,3 +52,17 @@ fn sArm(pattern: Pattern, value: Expr, at: Pos): MatchArm = MatchArm(pattern, nu
 fn sIntPattern(n: Int, at: Pos): Pattern = LiteralPattern(IntVal(n), at)
 
 fn sNamed(name: String, value: Expr): NamedArg = NamedArg(name, value)
+
+// The function that @AsText(...) in [annotations] names, as a new expression for each use: a function, or one of a
+// type's companion object (Color.parse). Null without @AsText, or if it names none
+fn textReader(annotations: List<Annotation>): Expr? {
+    let a = annotations.find({ x -> x.name == "AsText" }) ?? return null
+    if a.args.size != 1 || a.args[0].name != "value" {
+        return null
+    }
+    return match a.args[0].value {
+        Variable(name, at, _) -> sVar(name, at)
+        Get(Variable(owner, ownerAt, _), name, at, false, _) -> sGet(sVar(owner, ownerAt), name, at)
+        _ -> null
+    }
+}

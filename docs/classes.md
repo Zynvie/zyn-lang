@@ -85,7 +85,21 @@ basket.add(4)
 println("{basket.total} {basket.isEmpty}")
 ```
 
-It's read like any property, without parentheses. Since there's nothing to set, it can't be a `var`. The getter can be a block too: `let total: Int get() { ... }`.
+It's read like any property, without parentheses. Since there's nothing to set, it can't be a `var`. The getter can be a block too, and go on a line of its own:
+
+```zyn
+class Rect(let width: Int, let height: Int) {
+    let shape: String
+        get() {
+            if width == height {
+                return "square"
+            }
+            return "rectangle"
+        }
+}
+
+println(Rect(2, 3).shape)
+```
 
 ### Lazy properties
 
@@ -107,7 +121,7 @@ println(report.total)
 println(report.total)
 ```
 
-`lazy let` works at the top level of a file too, for a value that's costly to make and may not be needed. A lazy value is set once, by its value, so there's no `lazy var`, and assigning to one is an error.
+`lazy let` works at the top level of a file too, for a value that's costly to make and may not be needed. A lazy value is set once, by its value, so there's no `lazy var`, and assigning to one is an error. It's worked out once even when several [tasks](concurrent.md) read it at the same moment: the others wait for the first one.
 
 ### Init blocks
 
@@ -126,6 +140,34 @@ class Temperature(let celsius: Float) {
 
 println(Temperature(21.0).fahrenheit())
 ```
+
+### The order things are set in
+
+Making an object runs its superclass's constructor, and then its own properties and `init` blocks, from top to bottom. So a line can't use a property that's declared below it:
+
+```zyn error
+class Page(let words: List<String>) {
+    let title = "{mark} {words.first()}"
+    let mark = "#"
+}
+```
+
+A method can use every property, wherever it's declared. If a line of the constructor calls it too early, the program stops with an error that says which property has no value yet:
+
+```zyn error
+open class Widget {
+    let label = describe()
+    open fn describe(): String = "a widget"
+}
+
+class Button(let text: String) : Widget() {
+    override fn describe(): String = "a button that says {text}"
+}
+
+println(Button("OK").label)
+```
+
+Here `Widget`'s constructor runs before `text` is set. Making `label` a property with a getter, or a `lazy let`, solves it. A `lazy let` can be used from any line, since it's worked out when it's needed.
 
 ### This
 
@@ -165,6 +207,8 @@ println(p == same)
 println(p == Point(1, 2))
 println(Money(1250))
 ```
+
+An `operator fn compareTo` gives a class an order, for `<` and `>` and for [sorting](collections.md#sorting).
 
 ### Where conditions
 

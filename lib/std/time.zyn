@@ -4,12 +4,14 @@
 //
 // An Instant is a moment (milliseconds since 1970 UTC); a Duration a length of time; a Date a day on the calendar; a
 // DateTime a date and time of day at an offset from UTC, as clocks somewhere show it. format() writes each as text
-// (ISO 8601 unless given a pattern) and parseDate, parseDateTime and parseInstant read them back.
+// (ISO 8601 unless given a pattern) and parseDate, parseDateTime, parseInstant and parseDuration read them back. That
+// text is also how they're written to JSON, TOML, YAML and CSV, and read from a config file or a flag: "2026-12-19", "30s".
 
 // ---- Durations ----
 
 // A length of time, in nanoseconds (up to about 292 years either way). Make one with 5.seconds, 200.milliseconds,
 // ...
+@AsText(parseDuration)
 data Duration(nanos: Int)
 
 private let NANOS_PER_MICRO = 1_000
@@ -82,13 +84,82 @@ fn Duration.inSeconds(): Float = nanos.toFloat() / NANOS_PER_SECOND.toFloat()
 // True if it's below zero
 fn Duration.isNegative(): Bool = nanos < 0
 
+// How it prints: like format(), with every digit: "1.234567s", "2h 5m 30s"
+fn Duration.toString(): String = written(9)
+
 // As text for people: "250ms", "1.5s", "2h 5m 30s", "3d 4h"
-fn Duration.format(): String {
+fn Duration.format(): String = written(3)
+
+// The parts of the text that parseDuration reads: a number and its unit
+private let DURATION_UNITS = ["d": NANOS_PER_DAY, "h": NANOS_PER_HOUR, "m": NANOS_PER_MINUTE, "s": NANOS_PER_SECOND, "ms": NANOS_PER_MILLI, "µs": NANOS_PER_MICRO, "us": NANOS_PER_MICRO, "ns": 1]
+
+// The length of time in "1h 30m", "90s", "1.5h" or "250ms" (the units are d, h, m, s, ms, µs or us, and ns), or what's
+// wrong with it
+fn parseDuration(text: String): Result<Duration, String> {
+    let chars = text.trim().toList()
+    var i = 0
+    let negative = chars.isNotEmpty() && chars[0] == '-'
+    if negative {
+        i = 1
+    }
+    var total = 0
+    var parts = 0
+    while i < chars.size {
+        if chars[i] == ' ' && parts > 0 {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < chars.size && (chars[i].isDigit() || chars[i] == '.') {
+            i += 1
+        }
+        let number = chars.slice(start..<i).joinToString("")
+        while i < chars.size && chars[i] == ' ' {
+            i += 1
+        }
+        let unitStart = i
+        while i < chars.size && chars[i].isLetter() {
+            i += 1
+        }
+        let unit = chars.slice(unitStart..<i).joinToString("")
+        let nanos = DURATION_UNITS[unit]
+        if number.toFloatOrNull() == null || (nanos == null && unit.isNotEmpty()) {
+            return Err("'{text}' isn't a length of time, like 1h 30m, 90s or 250ms")
+        }
+        if nanos == null {
+            return Err("'{text}' needs a unit, like {number}s or {number}ms")
+        }
+        let whole = number.substringBefore(".")
+        let fraction = if number.contains(".") { number.substringAfter(".") } else { "" }
+        var part = (if whole.isEmpty() { 0 } else { whole.toIntOrNull() ?? return Err("'{text}' is too long a time") })
+        if part > (9_223_372_036_854_775_807 - total) / nanos {
+            return Err("'{text}' is too long a time")
+        }
+        part *= nanos
+        var scale = nanos
+        for digit in fraction.toList() {
+            scale /= 10
+            part += scale * (digit.code - '0'.code)
+        }
+        if part > 9_223_372_036_854_775_807 - total {
+            return Err("'{text}' is too long a time")
+        }
+        total += part
+        parts += 1
+    }
+    if parts == 0 {
+        return Err("'{text}' isn't a length of time, like 1h 30m, 90s or 250ms")
+    }
+    return Ok(Duration(if negative { -total } else { total }))
+}
+
+// The text of format() and toString(), with at most [digits] digits after a point
+private fn Duration.written(digits: Int): String {
     if nanos == 0 {
         return "0s"
     }
     if nanos < 0 {
-        return "-" + Duration(-nanos).format()
+        return "-" + Duration(-nanos).written(digits)
     }
     if nanos < NANOS_PER_MICRO {
         return "{nanos}ns"
@@ -97,7 +168,7 @@ fn Duration.format(): String {
         return decimal(nanos, NANOS_PER_MICRO, 3) + "µs"
     }
     if nanos < NANOS_PER_SECOND {
-        return decimal(nanos, NANOS_PER_MILLI, 3) + "ms"
+        return decimal(nanos, NANOS_PER_MILLI, if digits > 3 { 6 } else { 3 }) + "ms"
     }
     let parts = mutableListOf<String>()
     var rest = nanos
@@ -117,7 +188,7 @@ fn Duration.format(): String {
         parts.add("{m}m")
     }
     if rest > 0 {
-        parts.add(decimal(rest, NANOS_PER_SECOND, 3) + "s")
+        parts.add(decimal(rest, NANOS_PER_SECOND, digits) + "s")
     }
     return parts.joinToString(" ")
 }
@@ -143,6 +214,7 @@ private fn decimal(value: Int, unit: Int, digits: Int): String {
 // ---- The clock ----
 
 // A moment in time: milliseconds since the start of 1970 in UTC
+@AsText(parseInstant)
 data Instant(epochMillis: Int)
 
 // The time now, from the system's clock
@@ -208,6 +280,9 @@ fn Instant.atOffset(offsetSeconds: Int): DateTime {
     return DateTime(date.year, date.month, date.day, hour, minute, second, ms - second * 1000, offsetSeconds)
 }
 
+// How it prints: as format() gives it
+fn Instant.toString(): String = format()
+
 // As ISO 8601 text in UTC: "2026-12-19T10:15:30Z", with milliseconds if it has any ("...30.250Z")
 fn Instant.format(): String = toUtc().format()
 
@@ -234,6 +309,7 @@ enum Weekday {
 // A day on the calendar (the Gregorian one, also before it was used), with no time of day or time zone. [month] and
 // [day] count from 1. parseDate checks a date's numbers; Date(2026, 2, 30) is taken as it is, and plusDays and the
 // others move on from it as from March 2nd
+@AsText(parseDate)
 data Date(year: Int, month: Int, day: Int)
 
 private let MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
@@ -306,6 +382,9 @@ fn Date.at(hour: Int, minute: Int, second: Int = 0): DateTime {
     return DateTime(year, month, day, hour, minute, second, 0, offset)
 }
 
+// How it prints: as format() gives it
+fn Date.toString(): String = format()
+
 // As text: "2026-12-19" (ISO 8601), or in [pattern] (see DateTime.format)
 fn Date.format(pattern: String = "yyyy-MM-dd"): String = DateTime(year, month, day, 0, 0, 0, 0, 0).format(pattern)
 
@@ -340,6 +419,7 @@ private fn dateOfEpochDay(days: Int): Date {
 
 // A date and a time of day, at [offsetSeconds] ahead of UTC (negative: behind), as clocks show it somewhere:
 // localNow(), utcNow(), instant.toLocal(), date.at(9, 30), parseDateTime(...)
+@AsText(parseDateTime)
 data DateTime(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, millis: Int, offsetSeconds: Int)
 
 // Its date
@@ -362,6 +442,9 @@ operator fn DateTime.minus(duration: Duration): DateTime = toInstant().minus(dur
 
 // The same moment as clocks show it [offsetSeconds] ahead of UTC
 fn DateTime.atOffset(offsetSeconds: Int): DateTime = toInstant().atOffset(offsetSeconds)
+
+// How it prints: as format() gives it
+fn DateTime.toString(): String = format()
 
 // As text: ISO 8601 ("2026-12-19T10:15:30+01:00", with milliseconds if it has any), or in [pattern], where
 //

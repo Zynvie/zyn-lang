@@ -101,7 +101,7 @@ fn formatCode(source: String, file: String): String {
                 // `a xor` at the end of a line: the lexer took `xor` for a name, so it put a NEWLINE after it
                 let bitWord = isBitWordOperator(tokens, code, i - 1)
                 let continues = !closing && ((joined && p.type != COMMA && !lambdaArrow && (isBinary(p.type) || startsContinuation(t))) || bitWord)
-                if continues {
+                if continues || (!closing && isGetterLine(tokens, code, i)) {
                     indent += 1
                 }
                 writeGap(out, gap, if closing { indent + 1 } else { indent }, p, t) // comments before `}` belong inside
@@ -316,6 +316,27 @@ fn formatGapOnly(chars: List<Char>): String {
     writeLeadingGap(out, chars, 0)
     let s = trimEnd(out.toString())
     return if s.isEmpty() { "" } else { s + "\n" }
+}
+
+// At the `get` of a property's getter on the line below it:
+//     let area: Int
+//         get() = width * height
+fn isGetterLine(tokens: List<Token>, code: List<Int>, i: Int): Bool {
+    let at = { k: Int -> tokens[code[k]].type }
+    if i == 0 || i + 3 >= code.size || tokens[code[i]].text != "get" || at(i + 1) != LPAREN || at(i + 2) != RPAREN || (at(i + 3) != EQ && at(i + 3) != LBRACE) {
+        return false
+    }
+    var k = i - 1
+    while k >= 0 && (k == i - 1 || tokens[code[k] + 1].type != NEWLINE) {
+        if at(k) == LET || at(k) == VAR {
+            return true
+        }
+        if at(k) == EQ || at(k) == LBRACE {
+            return false
+        }
+        k -= 1
+    }
+    return false
 }
 
 // A line starting with one of these continues the line before

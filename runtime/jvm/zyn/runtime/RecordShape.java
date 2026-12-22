@@ -11,6 +11,8 @@ public final class RecordShape {
     public final boolean isVariant;
     /** A toString() from the type's body, or null to print as Name(field=value, ...). */
     public java.util.function.Function<Record, String> show;
+    /** The type's own compareTo(other), used for sorting, or null. */
+    public java.util.function.ToLongBiFunction<Record, Object> compare;
 
     public RecordShape(String typeName, String name, String[] fields, boolean isVariant) {
         this.typeName = typeName;

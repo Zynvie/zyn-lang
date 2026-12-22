@@ -55,22 +55,25 @@ static int64_t count_arg(int64_t n, const char* name, int line) {
 
 static ZynString* cstr(const char* s) { return zyn_string(s, (int64_t)strlen(s)); }
 
-/** Stable merge sort, like Java's List.sort. */
-static _Thread_local int sort_line;
-static _Thread_local bool sort_descending;
+/** How to compare while sorting. (Not kept in variables of the thread: a compareTo may itself sort something.) */
+typedef struct {
+    int line;
+    bool descending;
+} SortOrder;
 
-static int cmp(ZynVal a, ZynVal b) {
-    int c = zyn_compare(a, b, sort_line);
-    return sort_descending ? -c : c;
+static int cmp(ZynVal a, ZynVal b, SortOrder order) {
+    int c = zyn_compare(a, b, order.line);
+    return order.descending ? -c : c;
 }
 
-static void merge_sort(ZynVal* a, ZynVal* tmp, int64_t n) {
+/** Stable merge sort, like Java's List.sort. */
+static void merge_sort(ZynVal* a, ZynVal* tmp, int64_t n, SortOrder order) {
     if (n < 2) return;
     int64_t mid = n / 2;
-    merge_sort(a, tmp, mid);
-    merge_sort(a + mid, tmp, n - mid);
+    merge_sort(a, tmp, mid, order);
+    merge_sort(a + mid, tmp, n - mid, order);
     int64_t i = 0, j = mid, k = 0;
-    while (i < mid && j < n) tmp[k++] = cmp(a[j], a[i]) < 0 ? a[j++] : a[i++];
+    while (i < mid && j < n) tmp[k++] = cmp(a[j], a[i], order) < 0 ? a[j++] : a[i++];
     while (i < mid) tmp[k++] = a[i++];
     while (j < n) tmp[k++] = a[j++];
     memcpy(a, tmp, sizeof(ZynVal) * (size_t)n);
@@ -79,9 +82,7 @@ static void merge_sort(ZynVal* a, ZynVal* tmp, int64_t n) {
 static ZynVal sorted(ZynVal seq, bool descending, int line) {
     ZynList* c = copy(items(seq));
     ZynVal* tmp = zyn_alloc(sizeof(ZynVal) * (size_t)(c->len + 1));
-    sort_line = line;
-    sort_descending = descending;
-    merge_sort(c->items, tmp, c->len);
+    merge_sort(c->items, tmp, c->len, (SortOrder){line, descending});
     zyn_free(tmp);
     return zyn_v_list(c);
 }
@@ -1496,21 +1497,16 @@ ZynVal zs_seq_minByOrNull__v(ZynVal s, ZynVal f, int line) { return best_by(s, f
 ZynVal zs_seq_maxByOrNull__v(ZynVal s, ZynVal f, int line) { return best_by(s, f, "maxByOrNull", true, true, line); }
 
 /* Sorting by a key: sort (key, item) pairs, stored as 2-item lists, by their keys */
-static _Thread_local int pair_cmp_line;
-static _Thread_local bool pair_descending;
-
-static void merge_pairs(ZynVal* a, ZynVal* tmp, int64_t n) {
+static void merge_pairs(ZynVal* a, ZynVal* tmp, int64_t n, SortOrder order) {
     if (n < 2) return;
     int64_t mid = n / 2;
-    merge_pairs(a, tmp, mid);
-    merge_pairs(a + mid, tmp, n - mid);
+    merge_pairs(a, tmp, mid, order);
+    merge_pairs(a + mid, tmp, n - mid, order);
     int64_t i = 0, j = mid, k = 0;
     while (i < mid && j < n) {
         ZynVal ka = ((ZynList*)a[i].p)->items[0];
         ZynVal kb = ((ZynList*)a[j].p)->items[0];
-        int c = zyn_compare(kb, ka, pair_cmp_line);
-        if (pair_descending) c = -c;
-        tmp[k++] = c < 0 ? a[j++] : a[i++];
+        tmp[k++] = cmp(kb, ka, order) < 0 ? a[j++] : a[i++];
     }
     while (i < mid) tmp[k++] = a[i++];
     while (j < n) tmp[k++] = a[j++];
@@ -1525,9 +1521,7 @@ static ZynVal sorted_by(ZynVal s, ZynVal f, bool descending, int line) {
         ZynVal pair[2] = {call1(f, l->items[i], line), l->items[i]};
         pairs[i] = zyn_list_lit(2, pair);
     }
-    pair_cmp_line = line;
-    pair_descending = descending;
-    merge_pairs(pairs, tmp, l->len);
+    merge_pairs(pairs, tmp, l->len, (SortOrder){line, descending});
     ZynList* r = zyn_list_new(l->len);
     for (int64_t i = 0; i < l->len; i++) zyn_list_push(r, ((ZynList*)pairs[i].p)->items[1]);
     zyn_free(pairs);

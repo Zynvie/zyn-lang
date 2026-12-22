@@ -829,7 +829,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
             ClassDecl(c) -> ClassDecl(c.copy(annotations = annotations))
             LetStmt(l) -> LetStmt(l.copy(annotations = annotations))
-            _ -> syntaxError("Annotations can only go before fn, class, interface, let or var", annotations.first().pos)
+            DataDecl(d) -> DataDecl(d.copy(annotations = annotations))
+            EnumDecl(e) -> EnumDecl(e.copy(annotations = annotations))
+            _ -> syntaxError("Annotations can only go before fn, class, interface, data, enum, let or var", annotations.first().pos)
         }
     }
 
@@ -944,6 +946,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         advance()
         let type = typeRef()
+        if getterBelow(current) {
+            skipNewlines()
+        }
         if !(check(IDENTIFIER) && peek().text == "get") {
             syntaxError("An extension property has nothing to store a value in, so it needs a getter, like: get() = ...", peek().pos)
         }
@@ -1474,6 +1479,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return fns
     }
 
+    // At the end of the line `let name: Type`: whether its getter is on the next one
+    fn getterBelow(end: Int): Bool {
+        var i = end
+        while tokens[i].type == NEWLINE {
+            i += 1
+        }
+        return i > end && i + 3 < tokens.size && tokens[i].type == IDENTIFIER && tokens[i].text == "get" && tokens[i + 1].type == LPAREN && tokens[i + 2].type == RPAREN && (tokens[i + 3].type == EQ || tokens[i + 3].type == LBRACE)
+    }
+
     // At `let name: Type get()`: a property with a getter, not a value
     fn isGetterProperty(): Bool {
         if tokens[current + 1].type != IDENTIFIER || tokens[current + 2].type != COLON {
@@ -1482,7 +1496,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         var i = current + 3
         while i + 1 < tokens.size {
             let t = tokens[i]
-            if t.type == NEWLINE || t.type == EOF || t.type == EQ || t.type == LBRACE || t.type == RBRACE {
+            if t.type == NEWLINE {
+                return getterBelow(i)
+            }
+            if t.type == EOF || t.type == EQ || t.type == LBRACE || t.type == RBRACE {
                 return false
             }
             if t.type == IDENTIFIER && t.text == "get" && tokens[i + 1].type == LPAREN {

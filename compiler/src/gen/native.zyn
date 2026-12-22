@@ -11,14 +11,14 @@ import std.math.{minOf}
 import std.system.{exit}
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, writtenName, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, pos, id}
+import syntax.ast.{labels, runOrder, writtenName, isRecordName, customToString, customCompareTo, comparesOwnType, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, pos, id}
 import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, defaultMethodName, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.cheaders.{CFunction, CConstant, CKind}
 import gen.runtime.{RuntimeFile}
-import gen.freevars.{earlyLets, usedNames, outsideNames, sharedWithNested, capturedInside}
+import gen.freevars.{earlyLets, EarlyProperties, usedNames, outsideNames, sharedWithNested, capturedInside}
 import report.{formatError, fullTrace, traceTypeName}
 import paths.{absolutePath}
 import std.fs.{fileExists}
@@ -520,6 +520,8 @@ class NativeCompiler(let checker: Checker, let file: String) {
 
     // Classes and interfaces, and the C text made for them
     let classDecls = mutableListOf<ClassNode>()
+    // The properties of each class that code may use before their line in the constructor has run
+    let earlyProperties = mutableMapOf<Int, Set<String>>()
     let classTables = StringBuilder()
 
     // Each method name in the program gets a vtable slot
@@ -563,7 +565,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         parts.add(part)
     }
 
-    fn addShape(cName: String, key: ShapeKey, typeName: String, name: String, params: List<Param>, isVariant: Bool, show: FnNode? = null) {
+    fn addShape(cName: String, key: ShapeKey, typeName: String, name: String, params: List<Param>, isVariant: Bool, show: FnNode? = null, compare: FnNode? = null) {
         shapes[key] = cName
         recordParams[key] = params
         var fields = "NULL"
@@ -576,6 +578,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
             shapeText.appendLine("static ZynVal zts_{cName}(ZynVal self, ZynVal* args);")
             shapeShows.add(Pair("zts_{cName}", show))
             toString = ", zts_{cName}"
+        }
+        if compare != null {
+            toString = "{if show == null { ", NULL" } else { toString }}, {compareWrapper(cName, compare, shapeText)}"
         }
         declareC(cName, "const ZynShape {cName}")
         shapeText.appendLine("ZYN_DEF const ZynShape {cName} = \{{cString(typeName)}, {cString(name)}, {params.size}, {fields}, {isVariant}{toString}\};")
@@ -591,6 +596,16 @@ class NativeCompiler(let checker: Checker, let file: String) {
 
     // The toString()s of data types and enums, and the C functions that call them for printing
     let shapeShows = mutableListOf<Pair<String, FnNode>>()
+    // And their compareTo()s, for sorting. For classes, the compareTo beside each in its file, by the class's id
+    let shapeCompares = mutableListOf<Pair<String, FnNode>>()
+    let classCompares = mutableMapOf<Int, FnNode>()
+
+    // The C function that compares two values with [f], an extension function: for the tables of [cName]
+    fn compareWrapper(cName: String, f: FnNode, declarations: StringBuilder): String {
+        declarations.appendLine("static ZynVal ztc_{cName}(ZynVal self, ZynVal* args);")
+        shapeCompares.add(Pair("ztc_{cName}", f))
+        return "ztc_{cName}"
+    }
 
     fn shapeShowFunctions(): String {
         let sb = StringBuilder()
@@ -601,6 +616,13 @@ class NativeCompiler(let checker: Checker, let file: String) {
             let recv = sig.receiver ?? compileError("toString() has no receiver", f.pos)
             let call = "{cName(f)}({adapt("self", "ZynVal", cType(recv, f.pos))})"
             sb.appendLine("static ZynVal {wrapper}(ZynVal self, ZynVal* args) \{ (void)args; return {adapt(call, cReturn(sig.ret, f.pos), "ZynVal")}; \}")
+        }
+        for item in shapeCompares {
+            let f = item.second
+            let sig = fnSig(f)
+            let recv = sig.receiver ?? compileError("compareTo() has no receiver", f.pos)
+            let call = "{cName(f)}({adapt("self", "ZynVal", cType(recv, f.pos))}, {adapt("args[0]", "ZynVal", cType(sig.params[0].type, f.pos))})"
+            sb.appendLine("static ZynVal {item.first}(ZynVal self, ZynVal* args) \{ return {adapt(call, cReturn(sig.ret, f.pos), "ZynVal")}; \}")
         }
         return sb.toString()
     }
@@ -655,8 +677,13 @@ class NativeCompiler(let checker: Checker, let file: String) {
                 fileNames.add(f.name)
             }
         }
+        let earlyFinder = EarlyProperties({ c -> superInfo(classOfDecl(c))?.decl }, { _ -> false })
         for f in files {
             declare(f)
+            earlyFinder.declare(f.statements)
+        }
+        for c in classDecls {
+            earlyProperties[c.id] = earlyFinder.of(c)
         }
 
         for c in classDecls {
@@ -907,7 +934,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
                 // An anonymous record's shape is made once, by the first file that uses it, and printed without a name
                 DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
                     match checker.declInfos[d.id] {
-                        IsData(info) -> addShape("zshape_{pre}{d.name}", dataKey(info), info.key, if isRecordName(d.name) { "" } else { d.name }, d.fields, false, customToString(f.statements, d.name))
+                        IsData(info) -> addShape("zshape_{pre}{d.name}", dataKey(info), info.key, if isRecordName(d.name) { "" } else { d.name }, d.fields, false, customToString(f.statements, d.name), customCompareTo(f.statements, d.name))
                         _ -> {}
                     }
                 }
@@ -916,13 +943,19 @@ class NativeCompiler(let checker: Checker, let file: String) {
                         IsEnum(info) -> {
                             for i in 0..<minOf(info.variants.size, d.variants.size) {
                                 let v = info.variants[i]
-                                addShape("zshape_{pre}{d.name}_{v.name}", variantKey(v), info.key, v.name, d.variants[i].fields ?? [], true, customToString(f.statements, d.name))
+                                addShape("zshape_{pre}{d.name}_{v.name}", variantKey(v), info.key, v.name, d.variants[i].fields ?? [], true, customToString(f.statements, d.name), customCompareTo(f.statements, d.name))
                             }
                         }
                         _ -> {}
                     }
                 }
-                ClassDecl(c) -> classDecls.add(c)
+                ClassDecl(c) -> {
+                    classDecls.add(c)
+                    let compare = customCompareTo(f.statements, c.name)
+                    if compare != null {
+                        classCompares[c.id] = compare
+                    }
+                }
                 _ -> {}
             }
         }
@@ -1177,6 +1210,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
     }
 
     fn fieldIndex(owner: ClassInfo, name: String): Int = allFields(owner).indexOf(name)
+    fn isEarly(owner: ClassInfo, name: String): Bool = earlyProperties[owner.decl.id]?.contains(name) ?? false
 
     // Every class and interface [info] extends, directly or not
     fn ancestors(info: ClassInfo): List<String> {
@@ -1220,6 +1254,25 @@ class NativeCompiler(let checker: Checker, let file: String) {
         }
         let sup = superInfo(info) ?? return null
         return toStringOf(sup)
+    }
+
+    // The C function that compares two of a class's objects for sorting, or NULL: its compareTo method (which it may
+    // inherit), or an extension function beside the class
+    fn compareOf(info: ClassInfo, declarations: StringBuilder): String {
+        let m = checker.findMethodInfo(info.type(), "compareTo")
+        if m != null {
+            return if comparesOwnType(m.decl(), info.name, true) && !m.decl().isAbstract { methodFn(m) } else { "NULL" }
+        }
+        var at: ClassInfo? = info
+        while at != null {
+            let here = at ?? info
+            let f = classCompares[here.decl.id]
+            if f != null {
+                return compareWrapper("zclass_{cls(info)}", f, declarations)
+            }
+            at = superInfo(here)
+        }
+        return "NULL"
     }
 
     fn compileClasses() {
@@ -1284,7 +1337,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         let fieldsName = if fields.isEmpty() { "NULL" } else { "zclass_{n}_fields" }
         let ts = toStringOf(info)
         let toString = if ts != null { methodFn(ts) } else { "NULL" }
-        t.appendLine("ZYN_DEF const ZynClass zclass_{n} = \{{cString(info.key)}, {supers.size}, {supersName}, {fields.size}, {fieldsName}, zclass_{n}_vtable, {toString}\};")
+        t.appendLine("ZYN_DEF const ZynClass zclass_{n} = \{{cString(info.key)}, {supers.size}, {supersName}, {fields.size}, {fieldsName}, zclass_{n}_vtable, {toString}, {compareOf(info, t)}\};")
         part = codePart
     }
 
@@ -1363,6 +1416,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
         sb.appendLine("\}")
         sb.appendLine("static void zi_{n}_body(ZynVal self, ZynVal* args) \{")
         sb.appendLine("    (void)args;")
+        for name in earlyProperties[decl.id] ?? setOf<String>() {
+            sb.appendLine("    zyn_oset(self, {fieldIndex(info, name)}, ZYN_MISSINGV);")
+        }
         for i in 0..<decl.params.size {
             let name = decl.params[i].param.name
             let pc = cType(sig.params[i].type, decl.pos)
@@ -1388,7 +1444,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
                 sb.appendLine("    zyn_oset(self, {fieldIndex(info, cp.param.name)}, {adapt("zl_{cp.param.name}_{i}", cType(sig.params[i].type, decl.pos), "ZynVal")});")
             }
         }
-        for member in decl.members {
+        for member in runOrder(decl.members) {
             match member {
                 LetStmt(d) -> sb.appendLine("    zyn_oset(self, {fieldIndex(info, d.name)}, {gen.boxed(d.value)});")
                 InitBlock(body, _, _) -> gen.block(body, sb, "    ")
@@ -1849,6 +1905,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         sb.appendLine("{indent}\}")
     }
 
+    // The value of an object's property. An [early] one is checked: its line in the constructor may not have run yet
+    fn readProperty(obj: String, index: Int, name: String, early: Bool, at: Pos): String =
+        if early { "(*zyn_oready({obj}, {index}, {cString(writtenName(name))}, {ln(at)}))" } else { "zyn_oget({obj}, {index})" }
+
     // obj.prop = value, obj.prop += value, or a bare prop inside a method
     fn assignProperty(op: Token, value: Expr, at: Pos, objType: Type, name: String, obj: String, sb: StringBuilder, indent: String) {
         let t = norm(nonNull(objType))
@@ -1859,12 +1919,17 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let o = fresh("o")
         sb.appendLine("{indent}\{")
         sb.appendLine("{indent}    ZynVal {o} = {obj};")
+        let early = nc.isEarly(owner, name)
+        let place = readProperty(o, index, name, early, at)
+        if early {
+            sb.appendLine("{indent}    (void){place};")
+        }
         var v = ""
         if op.type == EQ {
             v = boxed(value)
         } else {
             let pc = cType(propType, at)
-            v = adapt(arithmetic(opOf(op.type), adapt("zyn_oget({o}, {index})", "ZynVal", pc), propType, expr(value), typeOf(value), propType, at), pc, "ZynVal")
+            v = adapt(arithmetic(opOf(op.type), adapt(place, "ZynVal", pc), propType, expr(value), typeOf(value), propType, at), pc, "ZynVal")
         }
         sb.appendLine("{indent}    zyn_oset({o}, {index}, {v});")
         sb.appendLine("{indent}\}")
@@ -2292,7 +2357,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         let owner = nc.checker.propertyOwner(t, name)
         if owner != null {
-            return Code("zyn_oget({obj}, {nc.fieldIndex(owner, name)})", "ZynVal")
+            return Code(readProperty(obj, nc.fieldIndex(owner, name), name, nc.isEarly(owner, name), at), "ZynVal")
         }
         return match "{typeName}.{name}" {
             "String.length" -> Code("zyn_str_length({obj})", "int64_t")

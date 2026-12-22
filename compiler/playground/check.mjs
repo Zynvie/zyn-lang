@@ -23,6 +23,7 @@ const SKIPPED = {
   "std/concurrent-channels": THREADS,
   "std/concurrent-locks": THREADS,
   "std/concurrent-scheduling": THREADS,
+  "std/fs-append-move-and-temp-folders": FILES,
   "std/fs-walking-globs-and-paths": FILES,
   "std/http-client-and-server": NETWORK,
   "std/http-errors-say-what-went-wrong": NETWORK,

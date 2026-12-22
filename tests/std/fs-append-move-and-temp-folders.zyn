@@ -1,0 +1,31 @@
+import std.fs.{makeTempFolder, writeFile, appendFile, readFile, fileSize, lastModified, moveFile, fileExists, isDirectory, joinPath, makeDirectory, deleteRecursively, listFiles}
+import std.time.{now, minutes}
+
+fn main() {
+    let folder = makeTempFolder("zyn-test").unwrap()
+    defer {
+        deleteRecursively(folder)
+    }
+    let hide = { r: Result<Unit, String> -> r.mapErr({ e -> e.replace(folder, "TEMP") }) }
+    println("{isDirectory(folder)} {listFiles(folder)}")
+    let log = joinPath(folder, "log.txt")
+    println(appendFile(log, "one\n"))
+    println(appendFile(log, "twö\n"))
+    print(readFile(log).unwrap())
+    println(fileSize(log))
+    println(lastModified(log).unwrap() > now() - 5.minutes)
+    let kept = joinPath(folder, "kept.txt")
+    writeFile(kept, "old").unwrap()
+    println(moveFile(log, kept))
+    println("{fileExists(log)} {fileSize(kept)}")
+    println(hide(moveFile(log, kept)))
+    makeDirectory(joinPath(folder, "a")).unwrap()
+    println(hide(moveFile(kept, joinPath(folder, "a"))))
+    println(moveFile(joinPath(folder, "a"), joinPath(folder, "b")))
+    println(hide(moveFile(kept, joinPath(folder, "no", "x"))).isErr())
+    println(listFiles(folder))
+    println(hide(appendFile(joinPath(folder, "b"), "x")))
+    println(fileSize(joinPath(folder, "b")).isErr())
+    println(fileSize("no such file"))
+    println(lastModified("no such file"))
+}

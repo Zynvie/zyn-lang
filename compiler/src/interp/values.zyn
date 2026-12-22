@@ -79,6 +79,15 @@ class ZClass(let name: String, let decl: ClassNode, let superclass: ZClass?, let
     let ownMethods = methodsOf(decl)
     let ctorParams = decl.params.map({ p -> p.param })
 
+    // Whether objects of this class have the property [name] once they're made
+    fn declares(name: String): Bool =
+        decl.params.any({ cp -> cp.property && cp.param.name == name }) || decl.members.any({ m ->
+            match m {
+                LetStmt(d) -> d.name == name
+                _ -> false
+            }
+        }) || (superclass?.declares(name) ?? false)
+
     // The method objects of this class use for [name]: own, then the superclass's, then interface defaults
     fn findMethod(name: String): MethodRef? {
         let own = ownMethods[name]

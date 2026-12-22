@@ -5,7 +5,7 @@
 //
 // Sets of names are maps to true, which keep the order names were first added in.
 
-import syntax.ast.{Expr, TemplatePart, Block, Stmt, FnNode, LetDecl, TypeRef, Pattern, writtenName}
+import syntax.ast.{Expr, TemplatePart, Block, Stmt, FnNode, ClassNode, LetDecl, TypeRef, Pattern, writtenName, runOrder}
 import check.inspections.{NodeVisitor}
 
 // Every name read or assigned anywhere inside [stmts], including inside nested lambdas
@@ -192,6 +192,142 @@ fn earlyLets(statements: List<Stmt>): MutableMap<Int, Bool> {
         }
     }
     return early
+}
+
+// ---- Properties that are used before their line ----
+//
+// A class's properties get their values in the order they're written, after its superclass's constructor. A method that
+// one of those lines calls can use a property that has none yet:
+//
+//     class Page(let words: List<String>) {
+//         let title = heading()
+//         let mark = "#"
+//         fn heading(): String = "{mark} {words.first()}"
+//     }
+//
+// As with top-level variables, that's an error when it happens, and this finds the properties it can happen to.
+
+// What some code does with `this`: the names it uses, and whether it hands `this` on to code that may use anything
+class OwnUse {
+    let names = mutableSetOf<String>()
+    var handsOn = false
+}
+
+class EarlyProperties(let superOf: (ClassNode) -> ClassNode?, let extendsOther: (ClassNode) -> Bool) {
+    // The methods of all classes, and the extension functions
+    let methods = mutableMapOf<String, MutableList<FnNode>>()
+    let constructed = mutableMapOf<Int, OwnUse>()
+
+    fn declare(statements: List<Stmt>) {
+        for s in statements {
+            match s {
+                FnDecl(f) if f.receiver != null -> addMethod(f)
+                ClassDecl(c) -> for m in c.members {
+                    match m {
+                        FnDecl(f) -> addMethod(f)
+                        _ -> {}
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    fn addMethod(f: FnNode) {
+        methods.getOrPut(f.name, { -> mutableListOf<FnNode>() }).add(f)
+    }
+
+    // Adds what [visit] goes through to [use], with the methods it calls
+    fn follow(use: OwnUse, visit: (NodeVisitor) -> Unit) {
+        if use.handsOn {
+            return
+        }
+        let waiting = mutableListOf<FnNode>()
+        var uses = 0
+        var members = 0
+        let note = { name: String ->
+            if use.names.add(name) {
+                waiting.addAll(methods[name] ?? [])
+                // An object without a toString() of its own shows its properties
+                if name == "toString" {
+                    use.handsOn = true
+                }
+            }
+        }
+        let visitor = NodeVisitor({ e ->
+            match e {
+                Variable(name, _, _) -> note(name)
+                ThisExpr(_, _) -> uses += 1
+                Get(ThisExpr(_, _), name, _, _, _) -> {
+                    members += 1
+                    note(name)
+                }
+                Get(SuperExpr(_, _), name, _, _, _) -> note(name)
+                _ -> {}
+            }
+        }, { _ -> })
+        visit(visitor)
+        while waiting.isNotEmpty() {
+            visitor.fnNode(waiting.removeAt(waiting.size - 1))
+        }
+        if uses > members {
+            use.handsOn = true
+        }
+    }
+
+    // What runs before the lines of [c] itself: its superclass's constructor
+    fn before(c: ClassNode): OwnUse {
+        let use = OwnUse()
+        // A Java class's constructor can call any method
+        if extendsOther(c) {
+            use.handsOn = true
+        }
+        let above = superOf(c) ?? return use
+        let known = constructed[above.id]
+        if known != null {
+            return known
+        }
+        let earlier = before(above)
+        use.names.addAll(earlier.names)
+        use.handsOn = earlier.handsOn
+        for m in above.members {
+            followMember(use, m)
+        }
+        constructed[above.id] = use
+        return use
+    }
+
+    fn followMember(use: OwnUse, m: Stmt) {
+        match m {
+            LetStmt(d) -> follow(use, { v -> v.expr(d.value) })
+            InitBlock(body, _, _) -> follow(use, { v -> v.block(body) })
+            _ -> {}
+        }
+    }
+
+    // The properties of [c] that code may use before they have a value
+    fn of(c: ClassNode): Set<String> {
+        let early = mutableSetOf<String>()
+        let first = before(c)
+        let use = OwnUse()
+        use.names.addAll(first.names)
+        use.handsOn = first.handsOn
+        for cp in c.params {
+            if cp.property && (use.handsOn || use.names.contains(cp.param.name)) {
+                early.add(cp.param.name)
+            }
+        }
+        for m in runOrder(c.members) {
+            followMember(use, m)
+            match m {
+                LetStmt(d) -> if use.handsOn || use.names.contains(d.name) || use.names.contains(writtenName(d.name)) {
+                    early.add(d.name)
+                }
+                _ -> {}
+            }
+        }
+        return early
+    }
 }
 
 fn usedNamesIn(e: Expr): MutableMap<String, Bool> {

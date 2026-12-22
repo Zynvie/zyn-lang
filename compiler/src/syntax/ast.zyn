@@ -448,9 +448,9 @@ fn operatorArity(name: String): Int? = match name {
 data TypeAliasNode(name: String, typeParams: List<TypeParam>, type: TypeRef, pos: Pos, id: Int, visibility: Visibility = Public, cond: WhereCond? = null, distinct: Bool = false)
 
 // [invariant]: `data Span(start: Int, end: Int) where start <= end`, checked each time one is made
-data DataNode(name: String, fields: List<Param>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public, invariant: WhereCond? = null)
+data DataNode(name: String, fields: List<Param>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public, invariant: WhereCond? = null, annotations: List<Annotation> = [])
 
-data EnumNode(name: String, variants: List<EnumVariantDecl>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public)
+data EnumNode(name: String, variants: List<EnumVariantDecl>, pos: Pos, typeParams: List<TypeParam>, id: Int, visibility: Visibility = Public, annotations: List<Annotation> = [])
 
 // One variant. [fields] is null for a variant without data, like `Red`
 data EnumVariantDecl(name: String, fields: List<Param>?, pos: Pos)
@@ -563,6 +563,16 @@ fn stmtStart(s: Stmt): Pos = match s {
     _ -> s.pos()
 }
 
+// The annotations before the declaration [s]
+fn annotationsOf(s: Stmt): List<Annotation> = match s {
+    FnDecl(f) -> f.annotations
+    LetStmt(l) -> l.annotations
+    ClassDecl(c) -> c.annotations
+    DataDecl(d) -> d.annotations
+    EnumDecl(e) -> e.annotations
+    _ -> []
+}
+
 // The toString() that prints values of the data type or enum [typeName]: one without parameters in its body (or
 // beside it, as an extension function in the same file)
 fn customToString(statements: List<Stmt>, typeName: String): FnNode? {
@@ -576,6 +586,32 @@ fn customToString(statements: List<Stmt>, typeName: String): FnNode? {
                 if named && f.name == "toString" && f.params.isEmpty() {
                     return f
                 }
+            }
+            _ -> {}
+        }
+    }
+    return null
+}
+
+// Whether [f] is the `operator fn compareTo(other: X): Int` that sorts values of its own type X, [typeName]: an
+// extension function of X, or (with [isMethod]) a method of the class X
+fn comparesOwnType(f: FnNode, typeName: String, isMethod: Bool = false): Bool {
+    let onIt = isMethod || match f.receiver {
+        NamedType(n, _, nullable, _) -> n == typeName && !nullable
+        _ -> false
+    }
+    return onIt && f.name == "compareTo" && f.isOperator && f.params.size == 1 && (isMethod || match f.params[0].type {
+        NamedType(n, _, nullable, _) -> n == typeName && !nullable
+        _ -> false
+    })
+}
+
+// The compareTo that sorts values of the type [typeName]: one in its body, or beside it in the same file
+fn customCompareTo(statements: List<Stmt>, typeName: String): FnNode? {
+    for s in statements {
+        match s {
+            FnDecl(f) -> if comparesOwnType(f, typeName) {
+                return f
             }
             _ -> {}
         }

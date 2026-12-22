@@ -1,0 +1,56 @@
+import std.concurrent.*
+import std.time.*
+
+let tries = AtomicInt(0)
+let made = AtomicInt(0)
+
+fn risky(): Int {
+    if tries.incrementAndGet() < 3 {
+        panic("not yet")
+    }
+    return 42
+}
+lazy let value = risky()
+
+fn slow(): Int {
+    made.incrementAndGet()
+    sleep(30.milliseconds)
+    return 7
+}
+lazy let shared = slow()
+
+object Registry {
+    let id = made.incrementAndGet()
+    fn name(): String = "registry {id}"
+}
+
+fn selfNeeding(): Int = loop + 1
+lazy let loop: Int = selfNeeding()
+
+fn leftValue(): Int {
+    sleep(20.milliseconds)
+    return right + 1
+}
+fn rightValue(): Int {
+    sleep(20.milliseconds)
+    return left + 1
+}
+lazy let left: Int = leftValue()
+lazy let right: Int = rightValue()
+
+fn main() {
+    println(runCatching({ value }))
+    println(runCatching({ value }))
+    println(runCatching({ value }))
+    println(value)
+    println(tries.get())
+    let all = awaitAll((1..8).map({ _ -> spawn({ shared }) }))
+    println("{all} {made.get()}")
+    let names = awaitAll((1..8).map({ _ -> spawn({ Registry.name() }) }))
+    println(names.toSet())
+    println(runCatching({ loop }))
+    println(runCatching({ loop }))
+    let a = spawn({ runCatching({ left }) })
+    let b = spawn({ runCatching({ right }) })
+    println(a.await() is Err || b.await() is Err)
+}

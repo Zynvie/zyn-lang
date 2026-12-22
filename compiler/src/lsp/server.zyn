@@ -2635,9 +2635,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                     let t = f.type
                     fields.add(nameSymbol(f.name, 8, f.pos, if t != null { showRef(t) } else { "" }))
                 }
-                declSymbol(a, d.name, d.name, 23, d.pos, d.id, "data", false, fields)
+                declSymbol(a, d.name, d.name, 23, d.pos, d.id, "data", isDeprecated(d.annotations), fields)
             }
-            EnumDecl(e) -> declSymbol(a, e.name, e.name, 10, e.pos, e.id, "enum", false, e.variants.map({ v -> nameSymbol(v.name, 22, v.pos, "") }))
+            EnumDecl(e) -> declSymbol(a, e.name, e.name, 10, e.pos, e.id, "enum", isDeprecated(e.annotations), e.variants.map({ v -> nameSymbol(v.name, 22, v.pos, "") }))
             TypeAliasDecl(t) -> declSymbol(a, t.name, t.name, 26, t.pos, t.id, "= " + showRef(t.type), false, [])
             ClassDecl(k) -> {
                 let children = mutableListOf<Json>()
@@ -5411,6 +5411,7 @@ let ZYN_ANNOTATIONS = [
     ["Short", "Short(\"$1\")", "the one-letter name of a parseArgs option: @Short(\"v\") for -v"],
     ["Help", "Help(\"$1\")", "what a parseArgs option or argument is for, in the help text"],
     ["Positional", "Positional", "a parseArgs field read from the positional arguments, in order, not from an option"],
+    ["AsText", "AsText($1)", "a type that's written to data as its toString() gives it, and read back by this function"],
     ["Deprecated", "Deprecated(\"$1\")", "marks a declaration deprecated, saying what to use instead"],
     ["Suppress", "Suppress(\"$1\")", "turns off an inspection's warnings here, like @Suppress(\"unused-parameter\")"],
 ]

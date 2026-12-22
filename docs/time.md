@@ -45,7 +45,18 @@ println((timeout - 2.minutes).isNegative())
 println(timeout > 1.minutes)
 ```
 
-`format()` writes a duration the short way, like `1.5s`, `2h 5m 30s` or `250µs`.
+`format()` writes a duration the short way for people, like `1.5s`, `2h 5m 30s` or `250µs`, leaving out digits nobody would miss. `"{timeout}"` writes it exactly, and `parseDuration` reads both back, for a timeout in a config file or one that's typed:
+
+```zyn
+import std.time.*
+
+println(parseDuration("1h 30m"))
+println(parseDuration("90s").unwrap() == 1.minutes + 30.seconds)
+println(parseDuration("1.5h").unwrap().inWholeMinutes())
+println(parseDuration("soon"))
+```
+
+The units are `d`, `h`, `m`, `s`, `ms`, `us` (or `µs`) and `ns`.
 
 ## Dates
 
@@ -63,6 +74,8 @@ println(launch < Date(2027, 1, 1))
 println(isLeapYear(2028))
 println(daysInMonth(2028, 2))
 ```
+
+Dates sort from the earliest to the latest, and so do the other types here: `dates.sorted()`, `tasks.sortedBy { it.due }`.
 
 `dayOfWeek()` gives a `Weekday` (`Monday` to `Sunday`), `dayOfYear()` the day's number in its year (from 1), and `epochDay()` the number of days since 1970-01-01, handy for storing or comparing dates. `plusMonths` and `plusYears` keep the day when they can, and use the month's last day when they can't: a month after January 31 is February 28 (or 29).
 
@@ -126,5 +139,7 @@ println(parseDateTime("2026-12-19 10:15Z").map { t -> t.format() })
 println(parseDateTime("2026-12-19T10:15:30.5-08:00").map { t -> t.format("HH:mm:ss.SS X") })
 println(parseInstant("2026-12-19T10:15:30+01:00").map { i -> i.epochMillis })
 ```
+
+Printed or put in a string, the types here show the same ISO forms (`"{today()}"` is like `2026-12-19`), and that's also how they're written to and read from [JSON, config files and command lines](serialization.md): a data type can have a `Date` or a `Duration` among its fields.
 
 The time can follow a `T` or a space, the seconds and their fraction can be left out, and the offset can be `Z`, `+01:00` or `+0100`. Without an offset, the time is taken to be in the computer's time zone.

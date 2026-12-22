@@ -821,12 +821,21 @@ public final class Std {
 
     /** null, or what went wrong. */
     public static Object fn___writeFile(String p, String text) {
+        return writeText(p, text, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING);
+    }
+
+    public static Object fn___appendFile(String p, String text) {
+        return writeText(p, text, java.nio.file.StandardOpenOption.APPEND);
+    }
+
+    private static Object writeText(String p, String text, java.nio.file.OpenOption how) {
         java.nio.file.Path f = path(p);
         if (java.nio.file.Files.isDirectory(f)) return "'" + p + "' is a folder, not a file";
         java.nio.file.Path parent = f.toAbsolutePath().getParent();
         if (parent != null && !java.nio.file.Files.isDirectory(parent)) return "Can't write '" + p + "': the folder it's in doesn't exist";
         try {
-            java.nio.file.Files.write(f, text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.write(f, text.getBytes(java.nio.charset.StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.WRITE, how);
             return null;
         } catch (Exception e) {
             return "Can't write '" + p + "': " + reason(e);
@@ -991,6 +1000,28 @@ public final class Std {
         } catch (Exception e) {
             return "Can't delete '" + p + "': " + reason(e);
         }
+    }
+
+    public static Object fn___moveFile(String from, String to) {
+        try {
+            java.nio.file.Files.move(path(from), path(to), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return null;
+        } catch (Exception e) {
+            return "Can't move '" + from + "' to '" + to + "': " + reason(e);
+        }
+    }
+
+    public static Object fn___fileInfo(String p) {
+        List<Object> l = new ArrayList<>();
+        try {
+            java.nio.file.attribute.BasicFileAttributes a =
+                java.nio.file.Files.readAttributes(path(p), java.nio.file.attribute.BasicFileAttributes.class);
+            l.add(a.size());
+            l.add(a.lastModifiedTime().toMillis());
+        } catch (Exception e) {
+            // Not there (or it can't be read): an empty list
+        }
+        return l;
     }
 
     /** A program to start, in [folder] ("" for this one's). */
@@ -1550,6 +1581,11 @@ public final class Std {
     // The task this thread runs, for __taskId: its thread's id (getId, as threadId is Java 19's)
     @SuppressWarnings("deprecation")
     public static long fn___taskId() { return Thread.currentThread().getId(); }
+
+    public static void fn___fence() {
+        java.lang.invoke.VarHandle.acquireFence();
+        java.lang.invoke.VarHandle.releaseFence();
+    }
 
     // ---- Network (std.http) ----------------------------------------------------------
     // Mirrors runtime/zyn_net.c and zyn_tls.c: same results, same messages.

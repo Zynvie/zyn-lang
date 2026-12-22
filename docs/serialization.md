@@ -33,12 +33,15 @@ The compiler knows `User`'s fields, so nothing has to be declared for this: no a
 | `String`, `Int`, `Float`, `Bool` | a string, a whole number, a number (whole numbers too), true or false |
 | `Char` | a string of one character |
 | `List<T>`, `Set<T>` | an array |
-| `Map<K, V>` | an object, with `String`, `Int`, enum (without data) or distinct keys |
+| `Map<K, V>` | an object, with keys that are a `String`, an `Int`, an enum (without data), a distinct type or a type that's written as text |
 | `T?` | `null`, or a `T` |
 | a data type | an object, with a key for each field |
 | an enum without data | its variant's name: `"Admin"` |
 | an enum with data | an object, with the variant's name under `"type"` and its fields beside it: `{"type": "Circle", "radius": 2.5}` |
 | a distinct type | what it's made from, checked against its `where` condition |
+| `Date`, `DateTime`, `Instant`, `Duration` from [std.time](time.md) | a string: `"2026-12-24"`, `"2026-12-24T18:30:00Z"`, `"1h 30m"` |
+| `BigInt`, `Decimal` from [std.bignum](types.md#big-and-exact-numbers) | a string (numbers are read too): `"19.99"` |
+| a type of yours with [`@AsText`](#types-written-as-text) | a string, as its `toString()` writes it |
 | `Any?` | whatever is there, as maps, lists, strings, numbers, true/false and null |
 
 A field that's missing is fine if it has a default (which it gets) or can be `null` (it's then `null`). Keys that no field has are skipped, so a document can hold more than you read.
@@ -93,6 +96,41 @@ println(account.toJson())
 Account(name=ada, created=2026-12-21, loggedIn=false)
 {"user_name":"ada","created-at":"2026-12-21"}
 ```
+
+## Types written as text
+
+Some values are better written as one piece of text than field by field: a color as `"#ff8800"`, not as three numbers. `@AsText` on a data type, an enum or a class says so. Its `toString()` writes the text, and the function that `@AsText` names reads it back, giving a `Result`:
+
+```zyn
+import std.json.{decodeJson, toJson}
+
+@AsText(parseColor)
+data Color(red: Int, green: Int, blue: Int) {
+    fn toString(): String = "#" + [red, green, blue].map({ n -> n.toString(16).padStart(2, '0') }).joinToString("")
+}
+
+fn parseColor(text: String): Result<Color, String> {
+    let parts = text.removePrefix("#").toList().chunked(2).mapNotNull { it.joinToString("").toIntOrNull(16) }
+    if !text.startsWith("#") || text.length != 7 || parts.size != 3 {
+        return Err("'{text}' isn't a color, like #ff8800")
+    }
+    return Ok(Color(parts[0], parts[1], parts[2]))
+}
+
+data Theme(name: String, accent: Color)
+
+println(Theme("dusk", Color(255, 136, 0)).toJson())
+println(decodeJson<Theme>("""\{"name": "dawn", "accent": "#ffd1a4"\}"""))
+println(decodeJson<Theme>("""\{"name": "dawn", "accent": "orange"\}"""))
+```
+
+```
+{"name":"dusk","accent":"#ff8800"}
+Ok(Theme(name=dawn, accent=#ffd1a4))
+Err(accent: 'orange' isn't a color, like #ff8800)
+```
+
+That holds for every format here, and for config files and command lines too. The function can also be one of the type's companion: `@AsText(Color.parse)`. Classes can only be read and written this way.
 
 ## TOML, YAML and CSV
 
@@ -233,7 +271,17 @@ Err(name: missing: set it with --name)
 - **A `.env` file** in the folder the program runs in, if there is one, adds variables of its own when `envPrefix` is given: a line for each, like `SHOP_API_KEY=sk-test-4f9a`, with `#` comments. The real environment goes over it. It's where the keys for running a program on your own computer go, kept out of git with a `.gitignore` line; `envFile = "dev.env"` reads another file, and `envFile = ""` none. `readEnvFile(path)` reads one into a map.
 - **Flags** come from `flags`, usually `args()`: `--database.pool-size=50`, `--database.pool-size 50`, or `--debug` alone for `true`. An unknown flag is an error that lists the ones there are.
 
-Text from the environment and flags is read as the number, `Bool`, enum or list (split at commas) the field needs, and an error says where the bad value came from.
+Text from the environment and flags is read as the number, `Bool`, enum or list (split at commas) the field needs, and an error says where the bad value came from. A field that's a `Duration` or a `Date`, or another type that's [written as text](#types-written-as-text), reads its text from any of the three:
+
+```zyn
+import std.config.{loadConfig}
+import std.time.*
+
+data Backup(folder: String, every: Duration = 1.days, keep: Duration = 30.days, from: Date? = null)
+
+println(loadConfig<Backup>(flags = ["--folder=/data", "--every", "90m", "--from=2027-01-01"]))
+println(loadConfig<Backup>(flags = ["--folder=/data", "--every=often"]))
+```
 
 ## Secrets
 
@@ -281,7 +329,7 @@ Two `Secret`s are equal only if they're the same one: `a.reveal() == b.reveal()`
 
 ## What can't be serialized
 
-Classes and interfaces can't: their state is private to them, and they're built by their own code. Neither can functions, nor the prelude's own types, like `Result`. Using one is a compile error that says which field is the problem:
+Classes and interfaces can't: their state is private to them, and they're built by their own code. (A class with [`@AsText`](#types-written-as-text) can, as its text.) Neither can functions, nor the prelude's own types, like `Result`. Using one is a compile error that says which field is the problem:
 
 ```
 'decodeJson' needs the fields of Order, but its field 'customer' can't be: Customer is a class: only data types, enums and distinct types have fields that can be read and written

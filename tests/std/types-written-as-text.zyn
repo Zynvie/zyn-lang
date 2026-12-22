@@ -1,0 +1,84 @@
+import std.time.{Date, DateTime, Duration, Instant, parseDuration, seconds, minutes, nanoseconds, hours, minus}
+import std.json.{toJson, decodeJson}
+import std.config.toml.{toToml, decodeToml}
+import std.config.yaml.{toYaml, decodeYaml}
+import std.csv.{toCsv, decodeCsv}
+import std.bignum.{BigInt, Decimal, bigIntOf, decimalOf}
+import std.cli.{parseArgs}
+
+@AsText(parseColor)
+data Color(r: Int, g: Int, b: Int) {
+    fn toString(): String = "#" + [r, g, b].map({ n -> n.toString(16).padStart(2, '0') }).joinToString("")
+}
+
+fn parseColor(text: String): Result<Color, String> {
+    if text.length != 7 || text[0] != '#' {
+        return Err("'{text}' isn't a color like #ff8800")
+    }
+    let value = text.drop(1).toIntOrNull(16) ?? return Err("'{text}' isn't a color like #ff8800")
+    return Ok(Color(value shr 16, value shr 8 and 255, value and 255))
+}
+
+@AsText(parseLevel)
+enum Level {
+    Low
+    High
+
+    fn toString(): String = match this {
+        Low -> "low!"
+        High -> "high!"
+    }
+}
+
+fn parseLevel(text: String): Result<Level, String> = match text {
+    "low!" -> Ok(Low)
+    "high!" -> Ok(High)
+    _ -> Err("no level '{text}'")
+}
+
+@AsText(Path.read)
+class Path(let parts: List<String>) {
+    fn toString(): String = parts.joinToString("/")
+
+    companion object {
+        fn read(text: String): Result<Path, String> = Ok(Path(text.split("/")))
+    }
+}
+
+data Event(name: String, day: Date, starts: DateTime?, length: Duration, color: Color = Color(0, 0, 0), level: Level = Low)
+data Bill(total: Decimal, account: BigInt, made: Instant, home: Path)
+data Options(timeout: Duration = 30.seconds, day: Date, @Positional colors: List<Color> = [])
+
+fn main() {
+    let e = Event("launch", Date(2026, 5, 1), DateTime(2026, 5, 1, 10, 30, 0, 0, 7200), 90.seconds, Color(255, 136, 0), High)
+    println(e.toJson())
+    println(decodeJson<Event>(e.toJson()) == Ok(e))
+    println(e.toToml())
+    println(decodeToml<Event>(e.toToml()) == Ok(e))
+    println(decodeToml<Event>("name = 'x'\nday = 2026-05-01\nstarts = 2026-05-01T10:30:00+02:00\nlength = '1.5h'"))
+    println(e.toYaml())
+    println(decodeYaml<Event>(e.toYaml()) == Ok(e))
+    println([e].toCsv())
+    println(decodeCsv<Event>([e].toCsv()) == Ok([e]))
+    let b = Bill(decimalOf("12.50"), bigIntOf("123456789012345678901"), Instant(1_700_000_000_250), Path(["a", "b"]))
+    println(b.toJson())
+    println(decodeJson<Bill>(b.toJson()))
+    println(decodeJson<Bill>("\{\"total\": 12.5, \"account\": 7, \"made\": \"2026-01-01T00:00:00Z\", \"home\": \"x\"\}"))
+    println(["2026-01-01"].toJson() + " " + [Date(2026, 1, 1): 1].toJson())
+    println(decodeJson<Map<Date, Int>>("\{\"2026-01-01\": 1\}"))
+    println(decodeJson<Map<Date, Int>>("\{\"2026-1\": 1\}"))
+    println(decodeJson<List<Color>>("[\"#ff\"]"))
+    println(decodeJson<List<Date>>("[1]"))
+    println(decodeJson<List<Date>>("[true]"))
+    println(decodeJson<List<Instant>>("[[]]"))
+    println(decodeJson<Event>("\{\"name\": \"x\", \"day\": \"2026-02-30\", \"length\": \"5\"\}"))
+    println(parseArgs<Options>(["--timeout", "1m 5s", "--day", "2026-03-04", "#010203"]))
+    println(parseArgs<Options>(["--timeout", "5", "--day", "2026-03-04"]))
+    println(parseArgs<Options>(["--help"], "tool"))
+    for text in ["1h 30m", "90s", "1.5h", "250ms", "-2m", "1d2h", "3us", "4µs", "5ns", "0.25s", ".5s", "", "x", "5", "5 minutes", "1.2.3s", "99999999999d", "-", "1h -5m", "106751d", "106752d"] {
+        println("{text} -> {parseDuration(text)}")
+    }
+    for d in [1_234_567.nanoseconds, 1_234_567_891.nanoseconds, 90.minutes, 1.hours - 1.nanoseconds, 0.seconds] {
+        println("{d} {d.format()} {parseDuration("{d}") == Ok(d)}")
+    }
+}

@@ -511,6 +511,26 @@ ZynVal zs_fn___deleteFile__s(ZynString* path, int line) {
     return zyn_v_str(message("Can't delete '", path->data, "': ", win_reason(GetLastError()), NULL));
 }
 
+ZynVal zs_fn___moveFile__ss(ZynString* from, ZynString* to, int line) {
+    (void)line;
+    if (MoveFileExW(wide(from->data), wide(to->data), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) return ZYN_NULLV;
+    return zyn_v_str(message("Can't move '", from->data, "' to '", to->data, "': ", win_reason(GetLastError()), NULL));
+}
+
+ZynVal zs_fn___fileInfo__s(ZynString* path, int line) {
+    (void)line;
+    ZynList* l = zyn_list_new(2);
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (GetFileAttributesExW(wide(path->data), GetFileExInfoStandard, &d)) {
+        int64_t size = ((int64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
+        /* In 100 ns since 1601 */
+        int64_t time = ((int64_t)d.ftLastWriteTime.dwHighDateTime << 32) | d.ftLastWriteTime.dwLowDateTime;
+        zyn_list_push(l, zyn_v_int(size));
+        zyn_list_push(l, zyn_v_int(time / 10000 - 11644473600000LL));
+    }
+    return zyn_v_list(l);
+}
+
 /* ---- Windows: running programs ---- */
 
 /** Adds [arg] to a command line, quoted the way programs' CommandLineToArgvW reads it back. */
@@ -871,6 +891,30 @@ ZynVal zs_fn___deleteFile__s(ZynString* path, int line) {
         return ZYN_NULLV;
     }
     return zyn_v_str(message("Can't delete '", path->data, "': ", reason(errno), NULL));
+}
+
+/* Gives "" for a file on another disk, which can only be copied */
+ZynVal zs_fn___moveFile__ss(ZynString* from, ZynString* to, int line) {
+    (void)line;
+    if (rename(from->data, to->data) == 0) return ZYN_NULLV;
+    if (errno == EXDEV) return zyn_v_str(str(""));
+    return zyn_v_str(message("Can't move '", from->data, "' to '", to->data, "': ", reason(errno), NULL));
+}
+
+ZynVal zs_fn___fileInfo__s(ZynString* path, int line) {
+    (void)line;
+    ZynList* l = zyn_list_new(2);
+    struct stat st;
+    if (stat(path->data, &st) == 0) {
+#ifdef __APPLE__
+        struct timespec t = st.st_mtimespec;
+#else
+        struct timespec t = st.st_mtim;
+#endif
+        zyn_list_push(l, zyn_v_int((int64_t)st.st_size));
+        zyn_list_push(l, zyn_v_int((int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000));
+    }
+    return zyn_v_list(l);
 }
 
 /* ---- POSIX: running programs ---- */
@@ -1315,10 +1359,14 @@ int64_t zs_fn___processWait__i(int64_t id, int line) {
 #ifdef _WIN32
 #define READ_MODE L"rb"
 #define WRITE_MODE L"wb"
+#define APPEND_MODE L"ab"
+typedef const wchar_t* FileMode;
 #define IS_DIR(p) zs_fn_isDirectory__s((p), 0)
 #else
 #define READ_MODE "rb"
 #define WRITE_MODE "wb"
+#define APPEND_MODE "ab"
+typedef const char* FileMode;
 #define IS_DIR(p) zs_fn_isDirectory__s((p), 0)
 #endif
 
@@ -1343,17 +1391,26 @@ ZynVal zs_fn___readFile__s(ZynString* path, int line) {
     return zyn_v_list(l);
 }
 
-ZynVal zs_fn___writeFile__ss(ZynString* path, ZynString* text, int line) {
-    (void)line;
+static ZynVal write_text(ZynString* path, ZynString* text, FileMode mode) {
     if (IS_DIR(path)) return zyn_v_str(message("'", path->data, "' is a folder, not a file", NULL));
     if (parent_missing(path)) return zyn_v_str(message("Can't write '", path->data, "': the folder it's in doesn't exist", NULL));
-    FILE* f = open_file(path, WRITE_MODE);
+    FILE* f = open_file(path, mode);
     if (f == NULL) return zyn_v_str(message("Can't write '", path->data, "': ", reason(errno), NULL));
     bool ok = fwrite(text->data, 1, (size_t)text->len, f) == (size_t)text->len;
     int e = errno;
     if (fclose(f) != 0) ok = false;
     if (!ok) return zyn_v_str(message("Can't write '", path->data, "': ", reason(e), NULL));
     return ZYN_NULLV;
+}
+
+ZynVal zs_fn___writeFile__ss(ZynString* path, ZynString* text, int line) {
+    (void)line;
+    return write_text(path, text, WRITE_MODE);
+}
+
+ZynVal zs_fn___appendFile__ss(ZynString* path, ZynString* text, int line) {
+    (void)line;
+    return write_text(path, text, APPEND_MODE);
 }
 
 /* ["ok", bytes] or ["err", message]. Bytes are kept like strings, so this reads the file as __readFile does */
@@ -1530,9 +1587,9 @@ int64_t zs_fn___randomSeed__(int line) {
  * it as an Any. The collector frees it like any other object (mutexes and condition variables need no freeing).
  */
 
-static const ZynClass task_class = {"TaskHandle", 0, NULL, 0, NULL, NULL, NULL};
-static const ZynClass lock_class = {"LockHandle", 0, NULL, 0, NULL, NULL, NULL};
-static const ZynClass condition_class = {"ConditionHandle", 0, NULL, 0, NULL, NULL, NULL};
+static const ZynClass task_class = {"TaskHandle", 0, NULL, 0, NULL, NULL, NULL, NULL};
+static const ZynClass lock_class = {"LockHandle", 0, NULL, 0, NULL, NULL, NULL, NULL};
+static const ZynClass condition_class = {"ConditionHandle", 0, NULL, 0, NULL, NULL, NULL, NULL};
 
 /* Its address tells threads apart */
 static _Thread_local char me;
@@ -1868,6 +1925,11 @@ void zs_fn___conditionNotify__vb(ZynVal condition, bool all, int line) {
 int64_t zs_fn___taskId__(int line) {
     (void)line;
     return current_task;
+}
+
+void zs_fn___fence__(int line) {
+    (void)line;
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
 }
 
 int64_t zs_fn___cpuCount__(int line) {

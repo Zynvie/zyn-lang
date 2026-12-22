@@ -15,6 +15,7 @@ private let LIMB = 1_000_000_000
 
 // A whole number of any size. [limbs] are its digits in base 1,000,000,000, the lowest first, with no zero limbs at
 // the top (zero has none). Two BigInts with the same value are equal (==)
+@AsText(bigIntFrom)
 data BigInt(negative: Bool, limbs: List<Int>) {
     operator fn plus(other: BigInt): BigInt = if negative == other.negative {
         BigInt(negative, addLimbs(limbs, other.limbs))
@@ -166,6 +167,8 @@ fn String.toBigInt(): Result<BigInt, String> {
     }
     return Ok(made(negative, limbs))
 }
+
+private fn bigIntFrom(text: String): Result<BigInt, String> = text.toBigInt()
 
 // The BigInt [text] has. A panic if it isn't a whole number
 fn bigIntOf(text: String): BigInt = match text.toBigInt() {
@@ -338,6 +341,7 @@ enum Rounding {
 // An exact decimal number: [unscaled] / 10^[scale], like 12.50 (1250 with 2 places). The places stay as they
 // were written or worked out, so 1.50 + 1.25 is 2.75 and 1.5 * 1.5 is 2.25; == compares those too (1.0 isn't
 // 1.00), while compareTo (and < >) compares only the values
+@AsText(decimalFrom)
 data Decimal(unscaled: BigInt, scale: Int) {
     operator fn plus(other: Decimal): Decimal {
         let s = maxOf(scale, other.scale)
@@ -451,6 +455,8 @@ private fn roundedQuotient(a: BigInt, b: BigInt, rounding: Rounding): BigInt {
     }
     return if !awayFromZero { q } else if positive { q + 1.toBigInt() } else { q - 1.toBigInt() }
 }
+
+private fn decimalFrom(text: String): Result<Decimal, String> = text.toDecimal()
 
 // The Decimal this text has: digits with a decimal point if it likes, a sign, and an exponent (1.5e3), or what's wrong
 fn String.toDecimal(): Result<Decimal, String> {

@@ -205,6 +205,8 @@ Options:
   -h, --help                     Shows this help
 ```
 
+A field can also be a type that's [written as text](serialization.md#types-written-as-text), like a `Duration` (`--every 90s`) or a `Date` (`--since 2026-12-01`) of [std.time](time.md).
+
 A field of an enum whose variants hold data is a subcommand, like `git commit`: each variant is a command (`ClearAll` is `clear-all`), its fields are that command's own options, and its comment is the command's help:
 
 ```zyn args="add 'buy milk' --priority 5"

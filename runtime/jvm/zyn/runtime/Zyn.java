@@ -122,12 +122,14 @@ public final class Zyn {
         return java.util.Objects.equals(a, b);
     }
 
-    /** Compares numbers, strings, chars and bools: used by sorting, min and max. */
+    /** Compares numbers, strings, chars, bools and values with a compareTo of their own: used by sorting, min and max. */
     @SuppressWarnings("unchecked")
     public static int compare(Object a, Object b) {
         if (a instanceof Long x && b instanceof Long y) return Long.compare(x, y);
         if (a instanceof Number x && b instanceof Number y) return Double.compare(x.doubleValue(), y.doubleValue());
-        if (a instanceof Comparable && a.getClass() == b.getClass()) return ((Comparable<Object>) a).compareTo(b);
+        if (a instanceof Comparable && b != null && a.getClass() == b.getClass()) return ((Comparable<Object>) a).compareTo(b);
+        if (a instanceof Record r && r.shape.compare != null) return Long.signum(r.shape.compare.applyAsLong(r, b));
+        if (a instanceof Compares c) return Long.signum(c.zyn$compareTo(b));
         throw new ZynException("Cannot compare " + typeName(a) + " and " + typeName(b));
     }
 
@@ -718,6 +720,8 @@ public final class Zyn {
         String simple = cls.substring(cls.lastIndexOf('.') + 1);
         String method = frame.getMethodName();
         if (method.equals("zyn$run") || method.equals("zyn$initialized") || method.equals("<clinit>") || method.equals("zyn$testNames")) return null;
+        // What reads a property that may not have a value yet
+        if (method.startsWith("zyn$get$")) return null;
         if (method.equals("zyn$init") || method.equals("zyn$testInit")) return "top level";
         // A nested fn is a local class named after it (fn$NAME$fn_N), a lambda an anonymous class
         java.util.regex.Matcher local = java.util.regex.Pattern.compile("\\$\\d+fn\\$(.*)\\$fn_\\d+$").matcher(simple);

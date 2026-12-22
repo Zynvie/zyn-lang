@@ -546,7 +546,7 @@ println(big.r)
 
 `biggest([1, 2])` doesn't compile: `'biggest' needs T to be a Shape, but got Int`. The result keeps its own type, so `big` is a `Circle`, not just a `Shape`.
 
-`Comparable<T>` lets values be compared with `<` and `>`. It takes `Int`, `Float`, `String`, `Char` and `Bool`; `Number` takes `Int` and `Float`:
+`Comparable<T>` lets values be compared with `<` and `>`. It takes `Int`, `Float`, `String`, `Char`, `Bool`, and every type with an `operator fn compareTo` for its own values, like the dates of [std.time](time.md) and [your own types](collections.md#sorting). `Number` takes `Int` and `Float`:
 
 ```zyn
 fn largest<T: Comparable<T>>(items: List<T>): T {
@@ -562,9 +562,14 @@ fn largest<T: Comparable<T>>(items: List<T>): T {
 
 println(largest([3, 9, 2]))
 println(largest(["pear", "apple"]))
-```
 
-For your own types, put an `operator fn compareTo` in an interface and use that as the bound: `<T: Ordered<T>>`.
+data Version(major: Int, minor: Int) {
+    operator fn compareTo(other: Version): Int =
+        if major != other.major { major - other.major } else { minor - other.minor }
+}
+
+println(largest([Version(1, 2), Version(1, 10)]))
+```
 
 ## Working things out while compiling
 

@@ -1882,7 +1882,7 @@ public class ZynDebug {
         }
         for (ReferenceType t : chain) {
             for (Field f : t.fields()) {
-                if (f.isStatic() || f.isSynthetic()) continue;
+                if (f.isStatic() || f.isSynthetic() || f.name().startsWith("zyn$")) continue;
                 String name = f.name();
                 if (name.endsWith("$")) name = name.substring(0, name.length() - 1);
                 result.add(new Var(name, o.getValue(f)));

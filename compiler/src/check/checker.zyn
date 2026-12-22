@@ -11,7 +11,7 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{labels, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, isLiteral, functionTypeText, RECEIVER}
+import syntax.ast.{labels, writtenName, runOrder, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, comparesOwnType, customToString, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, isLiteral, functionTypeText, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, boundOf, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, withA, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
@@ -24,9 +24,9 @@ import paths.{absolutePath, parentOf}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
 import check.java.{isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop, sources}
-import gen.freevars.{usedNamesIn}
-import check.schema.{schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sExprBlock, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed}
-import check.inspections.{Inspector, usesByFile, Fix, Deprecation, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
+import gen.freevars.{usedNamesIn, walkExpr, walkStmt}
+import check.schema.{schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sExprBlock, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed, textReader}
+import check.inspections.{NodeVisitor, Inspector, usesByFile, Fix, Deprecation, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
 
 // A narrowed type for a name, from a check like `x != null`
 data Fact(name: String, type: Type, original: VarInfo?)
@@ -317,6 +317,8 @@ class Checker(let loader: ModuleLoader) {
     let patternTargets = mutableMapOf<Int, Target>()
     // Names that mean a member of `this`: a Variable (read), a Call (method call) or an AssignStmt -> the type of `this`
     let implicitThis = mutableMapOf<Int, Type>()
+    // The blocks around what's being checked, the innermost last
+    let beingChecked = mutableListOf<List<Stmt>>()
     // Class method calls: the method found (the compiler dispatches on it)
     let methodTargets = mutableMapOf<Int, MethodInfo>()
 
@@ -1025,9 +1027,15 @@ class Checker(let loader: ModuleLoader) {
                 continue
             }
             if bound != null {
-                if !assignable(actual, SimpleType(bound, [])) {
+                if !assignable(actual, SimpleType(bound, [])) && !(bound == "Comparable" && comparesItself(actual)) {
                     let needs = if bound == "Number" { "Int or Float" } else { "Int, Float, String, Char or Bool" }
-                    error("'{what}' needs {needs} here, but got {show(actual)}", at)
+                    if bound == "Comparable" && declaredFile(actual) != null {
+                        let t = show(actual)
+                        let how = if t.startsWith("Pair<") { "Pairs compare when both their values do" } else { "Declare 'operator fn compareTo(other: {t}): Int' in its body or its file" }
+                        error("'{what}' needs values it can compare here, but got {t}. {how}", at)
+                    } else {
+                        error("'{what}' needs {needs} here, but got {show(actual)}", at)
+                    }
                 }
                 continue
             }
@@ -1040,6 +1048,52 @@ class Checker(let loader: ModuleLoader) {
                 error("'{what}' needs {tp.name} to be {aType(wanted)}, but got {show(actual)}", at)
             }
         }
+    }
+
+    // The file that declares the data type, enum, class or interface [t]; null for other types
+    fn declaredFile(t: Type): String? {
+        let name = simpleName(t) ?? return null
+        if isJavaType(t) || distinctOf(t) != null {
+            return null
+        }
+        return match zynType(name) {
+            IsData(info) -> info.decl?.pos?.file
+            IsEnum(info) -> info.decl?.pos?.file
+            IsClass(info) -> info.decl.pos.file
+            _ -> null
+        }
+    }
+
+    // Whether values of [t] can be sorted by a compareTo of their own: a method of the class, or for any type an
+    // extension function in its body or its file (see comparesOwnType)
+    fn comparesItself(t: Type): Bool {
+        let n = boundedNorm(t)
+        if declaredFile(n) == null {
+            return false
+        }
+        let m = findMethod(n, "compareTo")
+        if m != null {
+            let sig = methodSig(m.method, m.map)
+            return m.method.decl().isOperator && sig.params.size == 1 && norm(sig.ret) == tInt && assignable(n, sig.params[0].type)
+        }
+        return extensionsOn(n, "compareTo").any({ sig -> comparesHere(n, sig) }) || supertypesOf(n).any({ s -> !(isJavaType(s)) && comparesItself(s) })
+    }
+
+    fn comparesHere(n: Type, sig: Sig): Bool {
+        let d = sig.decl ?? return false
+        let name = (simpleName(n) ?? "").split("@")[0]
+        if d.pos.file != declaredFile(n) || !comparesOwnType(d, name) || norm(sig.ret) != tInt {
+            return false
+        }
+        // What its type parameters stand for must fit their bounds: Pair<A, B> sorts when A and B do
+        let map = freshMap(sig.typeParams)
+        let m = markTrail()
+        let fits = assignable(n, substitute(sig.receiver ?? tUnit, map)) && sig.typeParams.all({ tp ->
+            let given = norm(map[tp.name] ?? ErrorType)
+            tp.bound != "Comparable" || assignable(given, SimpleType("Comparable", [])) || comparesItself(given)
+        })
+        undoTo(m)
+        return fits
     }
 
     fn withTypeParams(names: List<String>): Scope {
@@ -1297,6 +1351,8 @@ class Checker(let loader: ModuleLoader) {
     // Nothing if the statements never finish (return, break, ...), and Unit otherwise
     fn checkStatements(statements: List<Stmt>, expected: Type?, used: Bool): Type {
         let base = scope
+        beingChecked.add(statements)
+        defer { beingChecked.removeAt(beingChecked.size - 1) }
         hoist(statements)
         var result = tUnit
         var diverges = false
@@ -1648,6 +1704,11 @@ class Checker(let loader: ModuleLoader) {
             match stmt {
                 FnDecl(f) -> checkAnnotations(f.id, f.pos, f.annotations, "METHOD", f.params.map({ p -> p.name }))
                 LetStmt(l) -> checkAnnotations(l.id, l.pos, l.annotations, "FIELD")
+                DataDecl(d) -> checkTypeAnnotations(d.name, d.pos, d.annotations, "a data type", declInfos[d.id], statements)
+                EnumDecl(e) -> checkTypeAnnotations(e.name, e.pos, e.annotations, "an enum", declInfos[e.id], statements)
+                ClassDecl(c) -> if c.annotations.any({ a -> isAsText(a) }) {
+                    checkTypeAnnotations(c.name, c.pos, c.annotations.filter({ a -> isAsText(a) }), "a class", declInfos[c.id], c.members)
+                }
                 _ -> {}
             }
         }
@@ -2453,6 +2514,68 @@ class Checker(let loader: ModuleLoader) {
 
     // ---- Annotations ----
 
+    // The annotations before a data type or enum ([what]), or a class's @AsText. They're Zyn's own: a data type or enum
+    // isn't a Java class of its own. [declarations] is where its toString() can be
+    fn checkTypeAnnotations(name: String, at: Pos, annotations: List<Annotation>, what: String, info: TypeInfo?, declarations: List<Stmt>) {
+        for a in annotations {
+            if isAsText(a) {
+                checkAsText(a, name, info, what == "a class", declarations)
+            } else if a.name == "Suppress" {
+                checkSuppress(a)
+            } else if a.name == "Deprecated" {
+                deprecatedDecls[at] = deprecationOf(a, [])
+            } else {
+                error("@{a.name} can't be used on {what}, which takes @AsText, @Deprecated and @Suppress", a.pos)
+            }
+        }
+    }
+
+    fn isAsText(a: Annotation): Bool = a.name == "AsText" && !(scope.lookup(a.name) is JavaClassSym)
+
+    // @AsText(parseColor): values of the type are written to data as its toString() gives them, and parseColor reads one
+    // back, so it's a (String) -> Result<Color, String>
+    fn checkAsText(a: Annotation, name: String, info: TypeInfo?, isClass: Bool, declarations: List<Stmt>) {
+        let reader = textReader([a])
+        if reader == null {
+            error("@AsText takes the function that reads the type's text, like @AsText(parse{name})", a.pos)
+            return
+        }
+        let type = match info {
+            IsData(d) -> d.type()
+            IsEnum(e) -> e.type()
+            IsClass(c) -> c.type()
+            _ -> return
+        }
+        if simpleArgs(type).isNotEmpty() {
+            error("@AsText is for types without type parameters", a.pos)
+            return
+        }
+        let shows = if isClass {
+            declarations.any({ s ->
+                match s {
+                    FnDecl(f) -> f.name == "toString" && f.params.isEmpty()
+                    _ -> false
+                }
+            })
+        } else {
+            customToString(declarations, name) != null
+        }
+        if !shows {
+            error("@AsText writes {name} as its toString() gives it, so it needs its own: fn toString(): String", a.pos)
+        }
+        let typeScope = scope
+        let wanted = SimpleType("Result", [type, tString])
+        scope.pendingDefaults.add({ ->
+            let before = scope
+            scope = typeScope
+            let given = checkExpr(sCallOf(reader, [sStr("", reader.pos())], reader.pos()), wanted)
+            if norm(given) != ErrorType && !assignable(given, wanted) {
+                error("@AsText needs a function that reads the text of a {name}, (String) -> {show(wanted)}, but this one gives {show(given)}", reader.pos())
+            }
+            scope = before
+        })
+    }
+
     // [target] is where they are: "TYPE" (a class), "METHOD" (a method or function) or "FIELD" (a property)
     fn checkAnnotations(declId: Int, at: Pos, annotations: List<Annotation>, target: String, params: List<String> = []) {
         if annotations.isEmpty() {
@@ -2463,6 +2586,13 @@ class Checker(let loader: ModuleLoader) {
             // @Suppress("unused-parameter") is for zyn's inspections, not a Java annotation
             if a.name == "Suppress" && !(scope.lookup(a.name) is JavaClassSym) {
                 checkSuppress(a)
+                continue
+            }
+            // @AsText is Zyn's own (see checkTypeAnnotations)
+            if isAsText(a) {
+                if target != "TYPE" {
+                    error("@AsText is for types: a data type, an enum or a class", a.pos)
+                }
                 continue
             }
             // @Memo is Zyn's own: the parser has made the function keep its results
@@ -3122,8 +3252,26 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
-    // What an error about the unknown [name] adds: that two `import x.*` bring it, where in std it is, or
-    // [otherwise] (a "did you mean")
+    // [name] is no variable here: it's declared further down, or not at all
+    fn unknownVariable(name: String, at: Pos) {
+        for statements in beingChecked.reversed() {
+            for s in statements {
+                match s {
+                    LetStmt(d) if d.name == name && d.pos.file == at.file && (d.pos.line > at.line || (d.pos.line == at.line && d.pos.col >= at.col)) -> {
+                        usedBelow(name, at, d.pos)
+                        return
+                    }
+                    _ -> {}
+                }
+            }
+        }
+        error("Unknown variable '{name}'{unknownVariableHint(name)}", at)
+    }
+
+    fn usedBelow(name: String, at: Pos, declared: Pos) {
+        error("'{writtenName(name)}' is used before it has a value: it's declared below, on line {declared.line}", at)
+    }
+
     // What an error about the unknown variable [name] adds, like a "did you mean"
     fn unknownVariableHint(name: String): String {
         if builtinTypes.contains(name) || genericBuiltins.containsKey(name) {
@@ -3133,6 +3281,8 @@ class Checker(let loader: ModuleLoader) {
         return unknownHint(name, didYouMean(name, visibleNames(false)))
     }
 
+    // What an error about the unknown [name] adds: that two `import x.*` bring it, where in std it is, or
+    // [otherwise] (a "did you mean")
     fn unknownHint(name: String, otherwise: String): String {
         var s: Scope? = scope
         while s != null {
@@ -3203,7 +3353,7 @@ class Checker(let loader: ModuleLoader) {
         let conds = slotConds("'{stmt.name}'", stmt.cond, typeAnnotation)
         if declared != null {
             if !assignable(t, declared) {
-                error("Expected a value of type {show(declared)}, but got {showValue(t)}", stmt.value.pos())
+                wrongValue(stmt, declared, t)
             } else {
                 wrapSlot(stmt.value, conds)
             }
@@ -3238,6 +3388,26 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn showValue(t: Type): String = if norm(t) == tNull { "null" } else { show(t) }
+
+    // A variable's value has another type than the one declared. (A `lazy let x: Int` holds a __Lazy<Int>, made from a
+    // lambda that gives the value: this is about the value)
+    fn wrongValue(d: LetDecl, declared: Type, t: Type) {
+        var at = d.value.pos()
+        var wanted = declared
+        var got = t
+        if d.name.startsWith("__lazy_") {
+            at = match d.value {
+                Call(c) if c.args.size == 1 -> match c.args[0] {
+                    Lambda(_, body, _, _) if body.statements.size == 1 -> body.statements[0].pos()
+                    _ -> at
+                }
+                _ -> at
+            }
+            wanted = simpleArgs(declared).firstOrNull() ?? declared
+            got = simpleArgs(t).firstOrNull() ?? t
+        }
+        error("Expected a value of type {show(wanted)}, but got {showValue(got)}", at)
+    }
 
     fn checkAssign(target: Expr, op: Token, value: Expr, at: Pos, assignId: Int) {
         this.assignTarget = target
@@ -3278,7 +3448,7 @@ class Checker(let loader: ModuleLoader) {
                         if resolve("__lazy_{name}") != null {
                             error("'{name}' is lazy, so it's set once, by its value: it can't be changed", namePos)
                         } else {
-                            error("Unknown variable '{name}'{unknownVariableHint(name)}", namePos)
+                            unknownVariable(name, namePos)
                         }
                         checkExpr(value)
                     }
@@ -4593,7 +4763,7 @@ class Checker(let loader: ModuleLoader) {
                         if declared != null {
                             let t = checkExpr(l.value, declared)
                             if !assignable(t, declared) {
-                                error("Expected a value of type {show(declared)}, but got {showValue(t)}", l.value.pos())
+                                wrongValue(l, declared, t)
                             } else {
                                 wrapSlot(l.value, prop.conds)
                             }
@@ -4615,6 +4785,7 @@ class Checker(let loader: ModuleLoader) {
                 _ -> {}
             }
         }
+        checkConstructorOrder(decl)
         scope = saved
         for m in info.methods.values {
             checkFunctionBody(m.sym)
@@ -4628,6 +4799,91 @@ class Checker(let loader: ModuleLoader) {
                 _ -> {}
             }
         }
+    }
+
+    // The object isn't there yet for the superclass's arguments, and its properties get their values in the order they're
+    // written. (Lambdas and methods can run later: when one runs too early, that's an error then)
+    fn checkConstructorOrder(decl: ClassNode) {
+        for s in decl.supers {
+            let visitor = NodeVisitor({ e ->
+                match e {
+                    ThisExpr(at, _) -> error("The superclass's constructor runs first, so its arguments can't use 'this'", at)
+                    Variable(name, at, id) if implicitThis.containsKey(id) -> error("The superclass's constructor runs first, so its arguments can't use '{name}'", at)
+                    Call(c) if implicitThis.containsKey(c.id) -> match c.callee {
+                        Variable(name, at, _) -> error("The superclass's constructor runs first, so its arguments can't use '{name}'", at)
+                        _ -> {}
+                    }
+                    _ -> {}
+                }
+            }, { _ -> })
+            for a in s.args ?? [] {
+                visitor.expr(a)
+            }
+            for n in s.named {
+                visitor.expr(n.value)
+            }
+        }
+        let below = mutableMapOf<String, Pos>()
+        let members = runOrder(decl.members)
+        for m in members {
+            match m {
+                LetStmt(d) -> below[d.name] = d.pos
+                _ -> {}
+            }
+        }
+        if below.isEmpty() {
+            return
+        }
+        // What nested functions use: like a lambda, one can run later
+        lazy let nested = nestedUses(members)
+        let use = { name: String, at: Pos ->
+            let declared = below[name]
+            if declared != null && !nested.contains(at) {
+                usedBelow(name, at, declared)
+            }
+        }
+        let inExpr = { e: Expr ->
+            walkExpr(e, { x ->
+                match x {
+                    Variable(name, at, id) if implicitThis.containsKey(id) -> use(name, at)
+                    Get(ThisExpr(_, _), name, at, _, _) -> use(name, at)
+                    _ -> {}
+                }
+            })
+        }
+        fn inStmt(s: Stmt) {
+            match s {
+                FnDecl(_) -> return
+                AssignStmt(Variable(name, at, _), _, _, _, id) if implicitThis.containsKey(id) -> use(name, at)
+                _ -> {}
+            }
+            walkStmt(s, inExpr, { inner -> inStmt(inner) })
+        }
+        for m in members {
+            inStmt(m)
+            match m {
+                LetStmt(d) -> below.remove(d.name)
+                _ -> {}
+            }
+        }
+    }
+
+    fn nestedUses(members: List<Stmt>): Set<Pos> {
+        let uses = mutableSetOf<Pos>()
+        let inNested = NodeVisitor({ e -> uses.add(e.pos()) }, { _ -> })
+        let visitor = NodeVisitor({ _ -> }, { _ -> }, { s ->
+            match s {
+                FnDecl(f) -> inNested.fnNode(f)
+                _ -> {}
+            }
+        })
+        for m in members {
+            match m {
+                FnDecl(_) -> {}
+                _ -> visitor.stmt(m)
+            }
+        }
+        return uses
     }
 
     // What a function made for a call of an unknown one would look like: a parameter for each argument (named after
@@ -4991,7 +5247,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn symbolType(sym: Sym?, name: String, at: Pos, nodeId: Int): Type = match sym {
         null -> {
-            error("Unknown variable '{name}'{unknownVariableHint(name)}", at)
+            unknownVariable(name, at)
             ErrorType
         }
         InterfaceSym(_) -> {
@@ -5960,12 +6216,24 @@ class Checker(let loader: ModuleLoader) {
                 return ErrorType
             }
             SimpleType(name, args) if name == "List" || name == "MutableList" -> {
-                requireType(checkExpr(index, tInt), tInt, "List index", index.pos())
+                let i = checkExpr(index, tInt)
+                if norm(i) == tRange {
+                    return operatorCall("slice", obj, [index], at, indexId)
+                }
+                requireType(i, tInt, "List index", index.pos())
                 return args[0]
             }
             SimpleType("String", _) -> {
-                requireType(checkExpr(index, tInt), tInt, "String index", index.pos())
+                let i = checkExpr(index, tInt)
+                if norm(i) == tRange {
+                    return operatorCall("slice", obj, [index], at, indexId)
+                }
+                requireType(i, tInt, "String index", index.pos())
                 return tChar
+            }
+            SimpleType("Bytes", _) -> {
+                let i = checkExpr(index, tInt)
+                return operatorCall(if norm(i) == tRange { "slice" } else { "get" }, obj, [index], at, indexId)
             }
             SimpleType(name, _) if isArrayName(name) -> {
                 requireType(checkExpr(index, tInt), tInt, "Array index", index.pos())
@@ -6585,8 +6853,8 @@ class Checker(let loader: ModuleLoader) {
                         IsEnum(e) -> e.variants.all({ v -> v.fields == null })
                         _ -> false
                     }
-                    if isNullable(k) || !(keyName == "String" || keyName == "Int" || plainEnum || distinctOf(k) != null) {
-                        return Err("a map's keys must be Strings, Ints, enums without data or distinct types of them, not {show(k)}")
+                    if isNullable(k) || !(keyName == "String" || keyName == "Int" || plainEnum || isTextType(keyName) || distinctOf(k) != null) {
+                        return Err("a map's keys must be Strings, Ints, enums without data, types with @AsText or distinct types of them, not {show(k)}")
                     }
                     let key = try schemaNode(k, at, params)
                     let value = try schemaNode(args[1], at, params)
@@ -6603,7 +6871,9 @@ class Checker(let loader: ModuleLoader) {
                 match allTypes[name] {
                     IsData(_) -> {}
                     IsEnum(_) -> {}
-                    IsClass(c) -> return Err("{name} is {if c.isInterface() { "an interface" } else { "a class" }}: only data types, enums and distinct types have fields that can be read and written")
+                    IsClass(c) -> if !isTextType(name) {
+                        return Err("{name} is {if c.isInterface() { "an interface" } else { "a class" }}: only data types, enums and distinct types have fields that can be read and written")
+                    }
                     _ -> return Err("{show(n)} can't be turned into data")
                 }
                 let made = schemaFnFor(name)
@@ -6675,6 +6945,7 @@ class Checker(let loader: ModuleLoader) {
         let made = match allTypes[key] {
             IsData(info) -> dataSchemaFn(info)
             IsEnum(info) -> enumSchemaFn(info)
+            IsClass(info) -> classSchemaFn(info)
             _ -> {
                 let alias = allAliases[key]
                 if alias != null { distinctSchemaFns(alias) } else { Err("{key} can't be turned into data") }
@@ -6738,6 +7009,34 @@ class Checker(let loader: ModuleLoader) {
             }
         }
         return p.name
+    }
+
+    // Whether the type with [key] is written to data as text (@AsText)
+    fn isTextType(key: String): Bool = match allTypes[key] {
+        IsData(info) -> info.decl?.annotations?.any({ a -> isAsText(a) }) ?? false
+        IsEnum(info) -> info.decl?.annotations?.any({ a -> isAsText(a) }) ?? false
+        IsClass(info) -> info.decl.annotations.any({ a -> isAsText(a) })
+        _ -> false
+    }
+
+    // The schema node of a type with @AsText: [whole], what its fields give (if they can), and how its text is read:
+    // __schemaText("Color", [whole], { __v -> __textMade(parseColor(__v as String)) }). Without @AsText, [whole]
+    fn asTextNode(name: String, annotations: List<Annotation>, whole: Result<Expr, String>, at: Pos): Result<Expr, String> {
+        let reader = textReader(annotations) ?? return whole
+        let parts = match whole {
+            Ok(node) -> [node]
+            Err(_) -> []
+        }
+        let text = sAs(sVar("__v", at), NamedType("String", [], false, at), at)
+        let read = sLambda(["__v"], sCall("__textMade", [sCallOf(reader, [text], at)], at), at)
+        return Ok(sCall("__schemaText", [sStr(name, at), sList(parts, at), read], at))
+    }
+
+    // A class with @AsText, the only classes that can be data
+    fn classSchemaFn(info: ClassInfo): Result<List<FnNode>, String> {
+        let at = info.decl.pos
+        let body = try asTextNode(info.name, info.decl.annotations, Err("{info.name} can't be turned into data"), at)
+        return Ok([schemaFnDecl(schemaFnName(info.key), [], "__SchemaNode", body, at)])
     }
 
     fn isSkipped(p: Param): Bool = p.annotations.any({ a -> a.name == "Skip" })
@@ -6937,6 +7236,11 @@ class Checker(let loader: ModuleLoader) {
     // fn __schema_User(): __SchemaNode = __schemaData("User", { -> [cases] }, make, read, false, [])
     fn dataSchemaFn(info: DataInfo): Result<List<FnNode>, String> {
         let decl = info.decl ?? return Err("{info.name} can't be turned into data")
+        let body = try asTextNode(info.name, decl.annotations, dataSchemaNode(info, decl), decl.pos)
+        return Ok([schemaFnDecl(schemaFnName(info.key), schemaParams(info.typeParams, decl.pos), "__SchemaNode", body, decl.pos)])
+    }
+
+    fn dataSchemaNode(info: DataInfo, decl: DataNode): Result<Expr, String> {
         let at = decl.pos
         let tps = info.typeParams
         let fields = decl.fields
@@ -6952,13 +7256,17 @@ class Checker(let loader: ModuleLoader) {
         let read = sLambda(["__v"], sCall("__SchemaRead", [sInt(0, at), sList(reads, at)], at), at, [sLet("__x", sAs(sVar("__v", at), selfErased(info.name, tps, at), at), at)])
         let secret = sBool(holdsSecret(info.key, tps), at)
         let args = sList((0..<tps.size).map({ i -> sVar("__s{i}", at) }), at)
-        let body = sCall("__schemaData", [sStr(info.name, at), cases, make, read, secret, args], at)
-        return Ok([schemaFnDecl(schemaFnName(info.key), schemaParams(tps, at), "__SchemaNode", body, at)])
+        return Ok(sCall("__schemaData", [sStr(info.name, at), cases, make, read, secret, args], at))
     }
 
     // fn __schema_Shape(): __SchemaNode = __schemaEnum("Shape", { -> [a case per variant] }, make, read, false, [])
     fn enumSchemaFn(info: EnumInfo): Result<List<FnNode>, String> {
         let decl = info.decl ?? return Err("{info.name} can't be turned into data")
+        let body = try asTextNode(info.name, decl.annotations, enumSchemaNode(info, decl), decl.pos)
+        return Ok([schemaFnDecl(schemaFnName(info.key), schemaParams(info.typeParams, decl.pos), "__SchemaNode", body, decl.pos)])
+    }
+
+    fn enumSchemaNode(info: EnumInfo, decl: EnumNode): Result<Expr, String> {
         let at = decl.pos
         let tps = info.typeParams
         let caseNodes = mutableListOf<Expr>()
@@ -6994,8 +7302,7 @@ class Checker(let loader: ModuleLoader) {
         let read = sLambda(["__v"], sMatch(sAs(sVar("__v", at), selfErased(info.name, tps, at), at), readArms, at), at)
         let secret = sBool(holdsSecret(info.key, tps), at)
         let args = sList((0..<tps.size).map({ i -> sVar("__s{i}", at) }), at)
-        let body = sCall("__schemaEnum", [sStr(info.name, at), cases, make, read, secret, args], at)
-        return Ok([schemaFnDecl(schemaFnName(info.key), schemaParams(tps, at), "__SchemaNode", body, at)])
+        return Ok(sCall("__schemaEnum", [sStr(info.name, at), cases, make, read, secret, args], at))
     }
 
     // fn __cast_UserId(__v: Any?): UserId = UserId(__v as Int), and
@@ -9195,6 +9502,8 @@ class Checker(let loader: ModuleLoader) {
                 checkVariantSubject(owner, name, subject, at)
             }
             VarSym(v) -> {
+                v.markUsed()
+                define(at, declPos(sym), name)
                 let firstTime = !patternTargets.containsKey(patternId)
                 patternTargets[patternId] = TypeTarget(v.type)
                 if firstTime && !assignable(v.type, nonNull(subject)) && !assignable(nonNull(subject), v.type) {

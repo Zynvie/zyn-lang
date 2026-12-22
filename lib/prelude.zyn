@@ -109,6 +109,88 @@ fn String.toFloat(): Result<Float, String> {
 
 // ---- Strings ----
 
+// True if the string has at least one character that isn't whitespace
+fn String.isNotBlank(): Bool = !isBlank()
+
+// The string without [prefix] at the start; as it is if it doesn't start with that
+fn String.removePrefix(prefix: String): String = if startsWith(prefix) { substring(prefix.length) } else { this }
+
+// The string without [suffix] at the end; as it is if it doesn't end with that
+fn String.removeSuffix(suffix: String): String = if endsWith(suffix) { substring(0, this.length - suffix.length) } else { this }
+
+// The part before the first [separator]: "key=a=b".substringBefore("=") is "key". The whole string if it has none
+fn String.substringBefore(separator: String): String {
+    let at = indexOf(separator)
+    return if at < 0 { this } else { substring(0, at) }
+}
+
+// The part after the first [separator]: "key=a=b".substringAfter("=") is "a=b". The whole string if it has none
+fn String.substringAfter(separator: String): String {
+    let at = indexOf(separator)
+    return if at < 0 { this } else { substring(at + separator.length) }
+}
+
+// The part before the last [separator]: "a.tar.gz".substringBeforeLast(".") is "a.tar". The whole string if it has none
+fn String.substringBeforeLast(separator: String): String {
+    let at = lastIndexOf(separator)
+    return if at < 0 { this } else { substring(0, at) }
+}
+
+// The part after the last [separator]: "a.tar.gz".substringAfterLast(".") is "gz". The whole string if it has none
+fn String.substringAfterLast(separator: String): String {
+    let at = lastIndexOf(separator)
+    return if at < 0 { this } else { substring(at + separator.length) }
+}
+
+// The first [count] characters, or all of them if there are fewer
+fn String.take(count: Int): String = substring(0, __countArg("take", count).clamp(0, this.length))
+
+// The string without the first [count] characters
+fn String.drop(count: Int): String = substring(__countArg("drop", count).clamp(0, this.length))
+
+// The last [count] characters, or all of them if there are fewer
+fn String.takeLast(count: Int): String = substring((this.length - __countArg("takeLast", count)).clamp(0, this.length))
+
+// The string without the last [count] characters
+fn String.dropLast(count: Int): String = substring(0, (this.length - __countArg("dropLast", count)).clamp(0, this.length))
+
+// The string with its first letter in upper case, and the rest as it is
+fn String.capitalized(): String = if isEmpty() { this } else { substring(0, 1).uppercase() + substring(1) }
+
+// The characters at the places in [range]: "hello".slice(1..3) is "ell". `"hello"[1..3]` is the same
+fn String.slice(range: Range): String {
+    let last = __sliceEnd(range, this.length, "string", "characters") ?? return ""
+    if __rangeStep(range) == 1 {
+        return substring(__rangeFirst(range), last + 1)
+    }
+    let out = StringBuilder()
+    for i in range {
+        out.append(this[i])
+    }
+    return out.toString()
+}
+
+// The last index in [range], which must be in a [what] of [size]; null if the range is empty
+fn __sliceEnd(range: Range, size: Int, what: String, items: String): Int? {
+    if range.isEmpty() {
+        return null
+    }
+    let first = __rangeFirst(range)
+    let last = __rangeLast(range)
+    if first < 0 || last < 0 || first >= size || last >= size {
+        panic("The range {range} isn't all inside the {what}, which has {size} {items}")
+    }
+    return last
+}
+
+// True for a letter in upper case, like A or É
+fn Char.isUpperCase(): Bool = isLetter() && uppercase() == this && lowercase() != this
+
+// True for a letter in lower case, like a or é
+fn Char.isLowerCase(): Bool = isLetter() && lowercase() == this && uppercase() != this
+
+fn Char.isLetterOrDigit(): Bool = isLetter() || isDigit()
+
 // The string with [padChar] added at the start until it's [length] characters long
 fn String.padStart(length: Int, padChar: Char = ' '): String =
     if this.length >= length { this } else { padChar.toString().repeat(length - this.length) + this }
@@ -126,18 +208,15 @@ fn String.words(): List<String> {
     let chars = this.toList()
     for i in 0..<chars.size {
         let c = chars[i]
-        if !c.isLetter() && !c.isDigit() {
+        if !c.isLetterOrDigit() {
             if word.length > 0 {
                 words.add(word.toString())
                 word.clear()
             }
             continue
         }
-        if word.length > 0 && c.isLetter() && c.uppercase() == c && c.lowercase() != c {
-            let before = chars[i - 1]
-            let beforeIsUpper = before.isLetter() && before.uppercase() == before && before.lowercase() != before
-            let nextIsLower = i + 1 < chars.size && chars[i + 1].isLetter() && chars[i + 1].lowercase() == chars[i + 1] && chars[i + 1].uppercase() != chars[i + 1]
-            if !beforeIsUpper || nextIsLower {
+        if word.length > 0 && c.isUpperCase() {
+            if !chars[i - 1].isUpperCase() || (i + 1 < chars.size && chars[i + 1].isLowerCase()) {
                 words.add(word.toString())
                 word.clear()
             }
@@ -172,14 +251,28 @@ fn __capitalized(word: String): String {
 
 // ---- Numbers ----
 
+// This value, or [min] if it's less than that, or [max] if it's more: `percent.clamp(0, 100)`
+fn T.clamp<T: Comparable<T>>(min: T, max: T): T {
+    if min > max {
+        panic("clamp() needs a min that isn't above the max, but got {min} and {max}")
+    }
+    return if this < min { min } else if this > max { max } else { this }
+}
+
+// True for the Float that stands for no number at all, like 0.0 / 0.0. It isn't equal to anything, not even itself
+fn Float.isNaN(): Bool = this != this
+
+// True for a number: not NaN, and not one of the infinities
+fn Float.isFinite(): Bool = this - this == 0.0
+
 // The number with [decimals] digits after the point, rounded half away from zero: `3.14159.format(2)` is "3.14".
 // With [thousands], it goes between each group of three digits before the point: `1234567.891.format(2, ",")` is
 // "1,234,567.89". Numbers too large to show that many decimals of come out as toString() does
 fn Float.format(decimals: Int = 2, thousands: String = ""): String {
-    if this != this {
+    if isNaN() {
         return "NaN"
     }
-    if this - this != 0.0 {
+    if !isFinite() {
         return if this > 0.0 { "Infinity" } else { "-Infinity" }
     }
     if decimals < 0 || decimals > 18 {
@@ -233,6 +326,21 @@ private fn groupDigits(digits: String, separator: String): String {
 // Two values together. `a to b` makes one, and it prints as `(a, b)`
 data Pair<A, B>(first: A, second: B)
 
+// Pairs compare by their first values, and by their second ones when those are the same. So sorting by a pair sorts by
+// two things: `people.sortedBy({ p -> p.lastName to p.firstName })`
+operator fn Pair<A, B>.compareTo<A: Comparable<A>, B: Comparable<B>>(other: Pair<A, B>): Int =
+    if first < other.first {
+        -1
+    } else if first > other.first {
+        1
+    } else if second < other.second {
+        -1
+    } else if second > other.second {
+        1
+    } else {
+        0
+    }
+
 // A map that can change, with the keys and values of [pairs]. A later pair with the same key wins
 fn mutableMapOf<K, V>(vararg pairs: Pair<K, V>): MutableMap<K, V> {
     let empty: Map<K, V> = [:]
@@ -270,12 +378,201 @@ fn List<Pair<K, V>>.toMap<K, V>(): Map<K, V> {
     return result
 }
 
+// ---- More map functions ----
+
+// The value of [key]. If the map has none, [make] gives it, and the map keeps it:
+// `groups.getOrPut(name, { mutableListOf<String>() }).add(item)`
+fn MutableMap<K, V>.getOrPut<K, V>(key: K, make: () -> V): V {
+    let found = this[key]
+    if found != null {
+        return found
+    }
+    let value = make()
+    this[key] = value
+    return value
+}
+
+// Sets every key of [other] to its value there
+fn MutableMap<K, V>.putAll<K, V>(other: Map<K, V>) {
+    for k, v in other {
+        this[k] = v
+    }
+}
+
+// Removes the entries that match [predicate]. True if there were any
+fn MutableMap<K, V>.removeAll<K, V>(predicate: (K, V) -> Bool): Bool {
+    let gone = mutableListOf<K>()
+    for k, v in this {
+        if predicate(k, v) {
+            gone.add(k)
+        }
+    }
+    for k in gone {
+        remove(k)
+    }
+    return gone.isNotEmpty()
+}
+
+// The entries of both maps. Where both have a key, its value is [other]'s
+operator fn Map<K, V>.plus<K, V>(other: Map<K, V>): Map<K, V> {
+    let result = toMutableMap()
+    result.putAll(other)
+    return result
+}
+
+// The same keys, each with what [transform] gives for its entry: `prices.mapValues({ _, price -> price * 2 })`
+fn Map<K, V>.mapValues<K, V, R>(transform: (K, V) -> R): Map<K, R> {
+    let result = mutableMapOf<K, R>()
+    for k, v in this {
+        result[k] = transform(k, v)
+    }
+    return result
+}
+
+// The same values, each with the key that [transform] gives for its entry. The last one wins when keys are the same
+fn Map<K, V>.mapKeys<K, V, R>(transform: (K, V) -> R): Map<R, V> {
+    let result = mutableMapOf<R, V>()
+    for k, v in this {
+        result[transform(k, v)] = v
+    }
+    return result
+}
+
+// The entries whose key matches [predicate]
+fn Map<K, V>.filterKeys<K, V>(predicate: (K) -> Bool): Map<K, V> = filter({ k, _ -> predicate(k) })
+
+// The entries whose value matches [predicate]
+fn Map<K, V>.filterValues<K, V>(predicate: (V) -> Bool): Map<K, V> = filter({ _, v -> predicate(v) })
+
 // ---- More collection functions ----
 
-// Pairs of the items at the same place in this and [other], as many as the shorter one has
 // The item at [index], or null if the list has no such index
 fn List<T>.getOrNull<T>(index: Int): T? = if index >= 0 && index < size { this[index] } else { null }
 
+// The items at the places in [range]: `items.slice(1..3)`, which `items[1..3]` is short for
+fn List<T>.slice<T>(range: Range): List<T> {
+    __sliceEnd(range, size, "list", "items") ?? return []
+    return range.map({ i -> this[i] })
+}
+
+// The place of the first item that matches [predicate], or -1 if none does
+fn List<T>.indexOfFirst<T>(predicate: (T) -> Bool): Int {
+    for i in 0..<size {
+        if predicate(this[i]) {
+            return i
+        }
+    }
+    return -1
+}
+
+// The place of the last item that matches [predicate], or -1 if none does
+fn List<T>.indexOfLast<T>(predicate: (T) -> Bool): Int {
+    var i = size - 1
+    while i >= 0 && !predicate(this[i]) {
+        i -= 1
+    }
+    return i
+}
+
+// The place of the last item equal to [item], or -1 if the list has none
+fn List<T>.lastIndexOf<T>(item: T): Int = indexOfLast({ x -> x == item })
+
+// The last [count] items, or all of them if there are fewer
+fn List<T>.takeLast<T>(count: Int): List<T> = drop((size - __countArg("takeLast", count)).clamp(0, size))
+
+// The items without the last [count]
+fn List<T>.dropLast<T>(count: Int): List<T> = take((size - __countArg("dropLast", count)).clamp(0, size))
+
+fn __countArg(name: String, count: Int): Int = if count >= 0 { count } else { panic("'{name}' needs a count of 0 or more, but got {count}") }
+
+// The items, without the ones whose [selector] gives the same as an earlier item's: `people.distinctBy({ p -> p.email })`
+fn Iterable<T>.distinctBy<T, K>(selector: (T) -> K): List<T> {
+    let seen = mutableSetOf<K>()
+    return filter({ item -> seen.add(selector(item)) })
+}
+
+// How many items have each key that [selector] gives: `words.countBy({ w -> w.length })` is [3: 2, 5: 1] when two words
+// have 3 letters and one has 5
+fn Iterable<T>.countBy<T, K>(selector: (T) -> K): Map<K, Int> {
+    let result = mutableMapOf<K, Int>()
+    for item in this {
+        let key = selector(item)
+        result[key] = (result[key] ?? 0) + 1
+    }
+    return result
+}
+
+// Runs [action] with each item's place and the item
+fn Iterable<T>.forEachIndexed<T>(action: (Int, T) -> Unit) {
+    var i = 0
+    for item in this {
+        action(i, item)
+        i += 1
+    }
+}
+
+// An item that sorts the way [order] says (for sortedWith)
+data __Ordered<T>(item: T, order: (T, T) -> Int) {
+    operator fn compareTo(other: __Ordered<T>): Int = order(item, other.item)
+}
+
+// The items sorted by [compare], which gives a negative number when its first item goes before the second, 0 when they
+// can go either way (they then stay in the order they had), and a positive number otherwise
+fn Iterable<T>.sortedWith<T>(compare: (T, T) -> Int): List<T> =
+    map({ item -> __Ordered(item, compare) }).sorted().map({ o -> o.item })
+
+// ---- Changing a list ----
+
+// Puts the list's items in order, the smallest first (sorted() gives a new list instead)
+fn MutableList<T>.sort<T: Comparable<T>>() {
+    __setItems(this, sorted())
+}
+
+// Puts the list's items in order of what [selector] gives for each
+fn MutableList<T>.sortBy<T, C: Comparable<C>>(selector: (T) -> C) {
+    __setItems(this, sortedBy(selector))
+}
+
+// Puts the list's items in the order [compare] says (see sortedWith)
+fn MutableList<T>.sortWith<T>(compare: (T, T) -> Int) {
+    __setItems(this, sortedWith(compare))
+}
+
+fn __setItems<T>(list: MutableList<T>, items: List<T>) {
+    for i in 0..<items.size {
+        list[i] = items[i]
+    }
+}
+
+// Takes the first item off the list, and gives it. Stops the program if the list is empty
+fn MutableList<T>.removeFirst<T>(): T = if isEmpty() { panic("'removeFirst' was called on an empty list") } else { removeAt(0) }
+
+// Takes the last item off the list, and gives it. Stops the program if the list is empty
+fn MutableList<T>.removeLast<T>(): T = if isEmpty() { panic("'removeLast' was called on an empty list") } else { removeAt(size - 1) }
+
+// Removes the items that match [predicate]. True if there were any
+fn MutableList<T>.removeAll<T>(predicate: (T) -> Bool): Bool {
+    let kept = filterNot(predicate)
+    if kept.size == size {
+        return false
+    }
+    clear()
+    addAll(kept)
+    return true
+}
+
+// Removes the items that match [predicate]. True if there were any
+fn MutableSet<T>.removeAll<T>(predicate: (T) -> Bool): Bool {
+    let gone = filter(predicate)
+    for item in gone {
+        remove(item)
+    }
+    return gone.isNotEmpty()
+}
+
+// ---- Putting collections together and taking them apart ----
+
+// Pairs of the items at the same place in this and [other], as many as the shorter one has
 fn Iterable<T>.zip<T, R>(other: Iterable<R>): List<Pair<T, R>> {
     let a = this.toList()
     let b = other.toList()
@@ -523,6 +820,73 @@ class Sequence<T>(private let start: () -> Iterator<T>) {
     fn mapNotNull<R>(transform: (T) -> R?): Sequence<R> =
         map(transform).filter({ value -> value != null }).map({ value -> value ?? panic("Can't happen: null was left out") })
 
+    // The sequence with [transform] applied to each value's place (from 0) and the value
+    fn mapIndexed<R>(transform: (Int, T) -> R): Sequence<R> {
+        let source = start
+        return Sequence({
+            let values = source()
+            var i = -1
+            Iterator({ values.hasNext() }, {
+                i += 1
+                transform(i, values.next())
+            })
+        })
+    }
+
+    // The items of the lists that [transform] gives, one list after the other
+    fn flatMap<R>(transform: (T) -> List<R>): Sequence<R> {
+        let source = start
+        return Sequence({
+            let values = source()
+            var items: List<R> = []
+            var i = 0
+            let fill = {
+                while i == items.size && values.hasNext() {
+                    items = transform(values.next())
+                    i = 0
+                }
+            }
+            Iterator({
+                fill()
+                i < items.size
+            }, {
+                fill()
+                if i == items.size {
+                    panic("This sequence has no more values")
+                }
+                i += 1
+                items[i - 1]
+            })
+        })
+    }
+
+    // The values, each only the first time it comes
+    fn distinct(): Sequence<T> {
+        let source = this
+        return Sequence({
+            let seen = mutableSetOf<T>()
+            source.filter({ value -> seen.add(value) }).iterator()
+        })
+    }
+
+    // Lists of [size] values next to each other. The last one is shorter if they don't divide evenly
+    fn chunked(size: Int): Sequence<List<T>> {
+        if size <= 0 {
+            panic("chunked needs a size above 0, but got {size}")
+        }
+        let source = start
+        return Sequence({
+            let values = source()
+            Iterator({ values.hasNext() }, {
+                let chunk = [values.next()].toMutableList()
+                while chunk.size < size && values.hasNext() {
+                    chunk.add(values.next())
+                }
+                chunk
+            })
+        })
+    }
+
     // The first [count] values
     fn take(count: Int): Sequence<T> {
         let source = start
@@ -669,6 +1033,29 @@ class Sequence<T>(private let start: () -> Iterator<T>) {
         return if values.hasNext() { values.next() } else { null }
     }
 
+    // The last value. Stops the program if there are none
+    fn last(): T {
+        let values = start()
+        if !values.hasNext() {
+            panic("last() was called on an empty sequence")
+        }
+        var value = values.next()
+        while values.hasNext() {
+            value = values.next()
+        }
+        return value
+    }
+
+    // Starts with [initial], and puts each value into it with [operation]
+    fn fold<R>(initial: R, operation: (R, T) -> R): R {
+        var result = initial
+        let values = start()
+        while values.hasNext() {
+            result = operation(result, values.next())
+        }
+        return result
+    }
+
     // How many values there are
     fn count(): Int {
         var n = 0
@@ -693,6 +1080,9 @@ class Sequence<T>(private let start: () -> Iterator<T>) {
 
     // True if [predicate] is true for every value. Stops at the first one it's false for
     fn all(predicate: (T) -> Bool): Bool = !any({ value -> !predicate(value) })
+
+    // True if [predicate] is false for every value. Stops at the first one it's true for
+    fn none(predicate: (T) -> Bool): Bool = !any(predicate)
 
     // The values as text, with [separator] between them
     fn joinToString(separator: String = ", "): String = toList().joinToString(separator)
@@ -737,13 +1127,25 @@ fn Range.asSequence(): Sequence<Int> {
 fn sequenceOf<T>(vararg values: T): Sequence<T> = values.asSequence()
 
 // [seed], then [next] of it, then [next] of that, and so on until [next] gives null (or forever if it never does):
-// `generateSequence(1, { n -> n * 2 })` is 1, 2, 4, 8, ...
+// `generateSequence(1, { n -> n * 2 })` is 1, 2, 4, 8, ... Each value is worked out only when it's asked for
 fn generateSequence<T>(seed: T, next: (T) -> T?): Sequence<T> = Sequence({
     var current: T? = seed
-    Iterator({ current != null }, {
-        let value = current ?? panic("This sequence has no more values")
-        current = next(value)
-        value
+    // Whether [current] was given already, so the one after it is next
+    var given = false
+    let advance = {
+        let last = current
+        if given && last != null {
+            current = next(last)
+        }
+        given = false
+    }
+    Iterator({
+        advance()
+        current != null
+    }, {
+        advance()
+        given = true
+        current ?? panic("This sequence has no more values")
     })
 })
 
@@ -781,13 +1183,17 @@ fn Bytes.isNotEmpty(): Bool = __bytesSize(this) > 0
 // The bytes from [from] up to (not including) [to]
 fn Bytes.slice(from: Int, to: Int): Bytes = __bytesSlice(this, from, to)
 
+// The bytes at the places in [range]: `data.slice(0..3)`, which `data[0..3]` is short for
+fn Bytes.slice(range: Range): Bytes {
+    let last = __sliceEnd(range, __bytesSize(this), "Bytes", "bytes") ?? return bytesOf()
+    return if __rangeStep(range) == 1 { __bytesSlice(this, __rangeFirst(range), last + 1) } else { __bytesOf(range.map({ i -> this[i] })) }
+}
+
 // The first [count] bytes, or all of them if there are fewer
-fn Bytes.take(count: Int): Bytes = __bytesSlice(this, 0, clampTo(count, __bytesSize(this)))
+fn Bytes.take(count: Int): Bytes = __bytesSlice(this, 0, count.clamp(0, __bytesSize(this)))
 
 // The bytes after the first [count]
-fn Bytes.drop(count: Int): Bytes = __bytesSlice(this, clampTo(count, __bytesSize(this)), __bytesSize(this))
-
-private fn clampTo(n: Int, max: Int): Int = if n < 0 { 0 } else if n > max { max } else { n }
+fn Bytes.drop(count: Int): Bytes = __bytesSlice(this, count.clamp(0, __bytesSize(this)), __bytesSize(this))
 
 // The bytes as numbers from 0 to 255
 fn Bytes.toList(): List<Int> = __bytesToList(this)
@@ -871,7 +1277,7 @@ fn T.apply<T>(block: T.() -> Unit): T {
     return this
 }
 
-// This value if [predicate] holds for it, or else null: `input.takeIf { it.isNotBlank() } ?? "none"`
+// This value if [predicate] holds for it, or else null: `name.takeIf({ n -> n.isNotBlank() }) ?? "none"`
 fn T.takeIf<T>(predicate: (T) -> Bool): T? = if predicate(this) { this } else { null }
 
 // This value if [predicate] doesn't hold for it, or else null
@@ -908,16 +1314,68 @@ interface __Revealable {
 
 // ---- Lazy values, objects and use ----
 
-// What a `lazy let` (and an object) keeps: the value, worked out by [make] the first time it's asked for
+// What a `lazy let` (and an object) keeps: the value, worked out by [make] the first time it's asked for. When several
+// tasks ask for it at once, one works it out and the others wait
 class __Lazy<T>(private let make: () -> T) {
     private let made = mutableListOf<T>()
+    private var ready = false
+    // The task working the value out, or null
+    private var maker: Int? = null
 
     fn get(): T {
-        if made.isEmpty() {
-            made.add(make())
+        if !ready {
+            work()
         }
+        // (Whoever sees `ready` also sees what was put in `made` before it was set)
+        __fence()
         return made[0]
     }
+
+    private fn work() {
+        let me = __taskId()
+        __lock(__lazyLock)
+        while !ready {
+            let other = maker ?? break
+            if __waitsFor(other, me) {
+                __unlock(__lazyLock)
+                panic("This lazy value needs itself to be worked out")
+            }
+            __lazyWaits[me] = other
+            __conditionWait(__lazyChange, -1)
+            __lazyWaits.remove(me)
+        }
+        if ready {
+            __unlock(__lazyLock)
+            return
+        }
+        maker = me
+        __unlock(__lazyLock)
+        __ensure({
+            made.add(make())
+            __fence()
+            ready = true
+        }, {
+            // (After an error, the next one to ask for it tries again)
+            __lock(__lazyLock)
+            maker = null
+            __conditionNotify(__lazyChange, true)
+            __unlock(__lazyLock)
+        })
+    }
+}
+
+// Guards who works out which lazy value, and which task waits for which other one's
+let __lazyLock = __lockNew()
+let __lazyChange = __conditionNew(__lazyLock)
+let __lazyWaits = mutableMapOf<Int, Int>()
+
+// Whether [task] is [other], or waits for it: then [other] can't wait for [task], as neither would ever go on
+fn __waitsFor(task: Int, other: Int): Bool {
+    if task == other {
+        return true
+    }
+    let next = __lazyWaits[task] ?? return false
+    return __waitsFor(next, other)
 }
 
 // `x.use { ... }` (the checker turns it into this): [block] with the value, then [close], even on a return
@@ -1124,7 +1582,8 @@ class Schema<T>(let node: __SchemaNode) {
 }
 
 // A type as a schema sees it. [kind] is String, Int, Float, Bool, Char, Any, Nullable, List, Set, Map (with [parts]
-// the types inside), Distinct (parts: the plain type), Secret (parts: the type it holds), Data or Enum (see [members])
+// the types inside), Distinct (parts: the plain type), Secret (parts: the type it holds), Text (a type with @AsText;
+// parts: what its fields give, if they can be data), Data or Enum (see [members])
 class __SchemaNode(
     let kind: String,
     let name: String,
@@ -1134,7 +1593,7 @@ class __SchemaNode(
     let make: (Int, List<Any?>, List<Bool>) -> Any? = { _, _, _ -> null },
     // Which member a value is, and its field values
     let read: (Any?) -> __SchemaRead = { _ -> __SchemaRead(0, []) },
-    // A distinct type: makes one from its plain value, checking its where condition
+    // A distinct type: makes one from its plain value, checking its where condition. A type with @AsText: from its text
     let wrap: (Any?) -> Any? = { v -> v },
     // Whether a field of a data type or enum holds a Secret, however deep
     private let secret: Bool = false,
@@ -1201,6 +1660,16 @@ fn __schemaEnum(name: String, cases: () -> List<__SchemaCase>, make: (Int, List<
 
 fn __schemaDistinct(name: String, inner: __SchemaNode, wrap: (Any?) -> Any?): __SchemaNode =
     __SchemaNode("Distinct", name, [inner], wrap = wrap)
+
+// A type with @AsText(parseColor): written as its toString() gives it, and made from that text by [read]
+fn __schemaText(name: String, whole: List<__SchemaNode>, read: (Any?) -> Any?): __SchemaNode =
+    __SchemaNode("Text", name, whole, wrap = read)
+
+// What the function in @AsText made, or its error
+fn __textMade<T>(made: Result<T, String>): T = match made {
+    Ok(value) -> value
+    Err(message) -> panic(message)
+}
 
 // A secret: its node reads the plain value it's made from (from a config file, an environment variable or a flag)
 // and wraps it, and writing one gives its value only where revealSecrets = true says to
@@ -1307,6 +1776,7 @@ fn __makeValue(maker: __Maker, node: __SchemaNode, depth: Int): Any? {
             }
             panic("Couldn't make a {node.name} for the property test: its where condition held for none of 1000 values tried")
         }
+        "Text" if node.parts.isNotEmpty() -> __makeValue(maker, node.parts[0], depth)
         "Data" -> __makeMember(maker, node, 0, depth)
         "Enum" -> {
             let cases = node.members()
@@ -1441,6 +1911,9 @@ fn __smaller(node: __SchemaNode, value: Any?): List<Any?> {
             if __catch({ made = node.wrap(c) }) == null {
                 add(made)
             }
+        }
+        "Text" if node.parts.isNotEmpty() -> for c in __smaller(node.parts[0], value) {
+            add(c)
         }
         "Data" -> for c in __smallerMember(node, value, false) {
             add(c)

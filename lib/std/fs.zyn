@@ -5,6 +5,9 @@
 // Built in: fileExists(path) and isDirectory(path). readResource and readResourceText read the files that come with
 // the program, from its resources/ folder.
 
+import std.time.{Instant}
+import std.system.{env}
+
 // Unit, the value of Ok in Result<Unit, String>
 private fn done(): Unit {}
 
@@ -59,6 +62,63 @@ fn writeBytes(path: String, bytes: Bytes): Result<Unit, String> {
         return Err(error)
     }
     return Ok(done())
+}
+
+// Adds [text] at the end of a file, which is made if it isn't there: for logs and other files that grow
+fn appendFile(path: String, text: String): Result<Unit, String> {
+    let error = __appendFile(path, text)
+    if error != null {
+        return Err(error)
+    }
+    return Ok(done())
+}
+
+// How many bytes a file has
+fn fileSize(path: String): Result<Int, String> {
+    if isDirectory(path) {
+        return Err("'{path}' is a folder, not a file")
+    }
+    let info = __fileInfo(path)
+    return if info.isEmpty() { Err("'{path}' doesn't exist") } else { Ok(info[0]) }
+}
+
+// When a file (or what's directly in a folder) last changed
+fn lastModified(path: String): Result<Instant, String> {
+    let info = __fileInfo(path)
+    return if info.isEmpty() { Err("'{path}' doesn't exist") } else { Ok(Instant(info[1])) }
+}
+
+// Moves a file or folder, or gives it another name. A file that's already at [to] is replaced; a folder isn't
+fn moveFile(from: String, to: String): Result<Unit, String> {
+    if !fileExists(from) {
+        return Err("'{from}' doesn't exist")
+    }
+    if isDirectory(to) {
+        return Err("Can't move '{from}' to '{to}': there's a folder with that name already")
+    }
+    let error = __moveFile(from, to)
+    if error == "" {
+        // On another disk, so it's copied there
+        if isDirectory(from) {
+            return Err("Can't move '{from}' to '{to}': it's on another disk, and only files can be moved there")
+        }
+        try copyFile(from, to)
+        return deleteFile(from)
+    }
+    if error != null {
+        return Err(error)
+    }
+    return Ok(done())
+}
+
+// Makes a new empty folder, with a name no other has, where the system keeps temporary files. It isn't deleted by itself:
+// `defer { deleteRecursively(folder) }`
+fn makeTempFolder(prefix: String = "zyn"): Result<String, String> {
+    let inside = env("TMPDIR") ?? env("TEMP") ?? env("TMP") ?? "/tmp"
+    let unique = __bytesToList(__secureRandomBytes(8)).map({ b -> b.toString(16).padStart(2, '0') }).joinToString("")
+    let folder = joinPath(inside, "{prefix}-{unique}")
+    try makeDirectory(folder)
+    return Ok(folder)
 }
 
 // The names of the files and folders in a folder, sorted

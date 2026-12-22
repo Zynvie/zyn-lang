@@ -9,7 +9,7 @@
 
 import syntax.token.{Pos, Token, TokenType}
 import syntax.lexer.{Lexer}
-import syntax.ast.{operatorArity, TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, ClassNode, pos, id, stmtId, nodeEnds, parenthesized, Parens, isHiddenName}
+import syntax.ast.{operatorArity, TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, ClassNode, pos, id, stmtId, nodeEnds, parenthesized, Parens, isHiddenName, annotationsOf}
 import check.types.{Type, simpleName, isNullable}
 import check.symbols.{Problem}
 
@@ -371,7 +371,12 @@ fn suppressionsInStmt(s: Stmt, into: MutableList<Suppression>) {
                 suppressionsInStmt(m, into)
             }
         }
-        _ -> {}
+        _ -> {
+            let annotations = annotationsOf(s)
+            if annotations.isNotEmpty() {
+                suppressionsOf(annotations, file, s.pos().line, lastLineOf(s), into)
+            }
+        }
     }
 }
 
@@ -650,22 +655,11 @@ class Inspector(
                 Variable(_, p, _) -> assignedAt[p] = op.type != EQ
                 _ -> {}
             }
-            FnDecl(f) -> {
-                for a in f.annotations {
+            _ -> {
+                for a in annotationsOf(s) {
                     names[a.name] = true
                 }
             }
-            ClassDecl(c) -> {
-                for a in c.annotations {
-                    names[a.name] = true
-                }
-            }
-            LetStmt(d) -> {
-                for a in d.annotations {
-                    names[a.name] = true
-                }
-            }
-            _ -> {}
         }
     }
 

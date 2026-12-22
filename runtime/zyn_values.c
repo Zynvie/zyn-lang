@@ -650,7 +650,7 @@ _Noreturn void zyn_cast_failed(ZynVal v, const char* type, int line) {
     zyn_error("Runtime error", msg, line);
 }
 
-/** Compares numbers, strings, chars and bools: used by sorting, min and max. */
+/** Compares numbers, strings, chars, bools and values with a compareTo of their own: used by sorting, min and max. */
 int zyn_compare(ZynVal a, ZynVal b, int line) {
     if (a.tag == ZYN_INT && b.tag == ZYN_INT) return a.i < b.i ? -1 : (a.i > b.i ? 1 : 0);
     bool an = a.tag == ZYN_INT || a.tag == ZYN_FLOAT;
@@ -663,6 +663,13 @@ int zyn_compare(ZynVal a, ZynVal b, int line) {
         if (a.tag == ZYN_STRING) return zyn_str_cmp(a.p, b.p);
         if (a.tag == ZYN_CHAR) return a.c < b.c ? -1 : (a.c > b.c ? 1 : 0);
         if (a.tag == ZYN_BOOL) return (int)a.b - (int)b.b;
+        ZynMethod own = NULL;
+        if (a.tag == ZYN_RECORD) own = ((ZynRecord*)a.p)->shape->compare;
+        if (a.tag == ZYN_OBJECT) own = ((ZynObject*)a.p)->klass->compare;
+        if (own != NULL) {
+            int64_t c = zyn_as_int(zyn_invoke(own, a, &b, line));
+            return c < 0 ? -1 : (c > 0 ? 1 : 0);
+        }
     }
     char msg[120];
     snprintf(msg, sizeof msg, "Cannot compare %s and %s", zyn_type_name(a), zyn_type_name(b));
@@ -797,8 +804,12 @@ static void add_val(ZynBuilder* sb, ZynVal v) {
             /* The name without what tells it from another file's class of that name (Box@grid) */
             zyn_sb_add_bytes(sb, k->name, (int64_t)strcspn(k->name, "@"));
             zyn_sb_add_bytes(sb, "(", 1);
+            bool first = true;
             for (int64_t i = 0; i < k->nfields; i++) {
-                if (i > 0) zyn_sb_add_bytes(sb, ", ", 2);
+                /* (While its constructor runs, a property may not have a value yet) */
+                if (o->fields[i].tag == ZYN_MISSING) continue;
+                if (!first) zyn_sb_add_bytes(sb, ", ", 2);
+                first = false;
                 zyn_sb_add_bytes(sb, k->fields[i], (int64_t)strlen(k->fields[i]));
                 zyn_sb_add_bytes(sb, "=", 1);
                 add_val(sb, o->fields[i]);

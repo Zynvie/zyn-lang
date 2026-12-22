@@ -30,15 +30,28 @@ println(bytes.size)
 println(bytes[3])
 ```
 
-`fileExists` and `isDirectory` are built in and answer with a `Bool`. They still need an import from `std.fs` to be used:
+`appendFile` adds text at the end of a file, and makes the file if there's none:
 
 ```zyn
-import std.fs.{fileExists, isDirectory, writeFile}
+import std.fs.{appendFile, readFile}
 
-writeFile("here.txt", "").unwrap()
+appendFile("today.log", "started\n").unwrap()
+appendFile("today.log", "stopped\n").unwrap()
+print(readFile("today.log").unwrap())
+```
+
+`fileExists` and `isDirectory` answer with a `Bool`. `fileSize` gives a file's size in bytes, and `lastModified` when it last changed, as an `Instant` of [std.time](time.md):
+
+```zyn
+import std.fs.{fileExists, isDirectory, fileSize, lastModified, writeFile}
+import std.time.{now, minutes}
+
+writeFile("here.txt", "héllo").unwrap()
 println(fileExists("here.txt"))
 println(fileExists("gone.txt"))
 println(isDirectory("."))
+println(fileSize("here.txt"))
+println(lastModified("here.txt").unwrap() > now() - 1.minutes)
 ```
 
 ## Resources
@@ -66,17 +79,33 @@ They come with the program however it's built: `zyn run` reads them from the fol
 
 ## Folders
 
-`makeDirectory` makes a folder, and the folders it's in if they're missing (it's fine if it's already there). `listFiles` gives the names in a folder, sorted. `copyFile` copies a file, `deleteFile` deletes a file or an empty folder, and `deleteRecursively` deletes a folder with everything in it:
+`makeDirectory` makes a folder, and the folders it's in if they're missing (it's fine if it's already there). `listFiles` gives the names in a folder, sorted. `copyFile` copies a file, `moveFile` moves or renames a file or folder, `deleteFile` deletes a file or an empty folder, and `deleteRecursively` deletes a folder with everything in it:
 
 ```zyn
-import std.fs.{makeDirectory, writeFile, listFiles, copyFile, deleteRecursively, fileExists}
+import std.fs.{makeDirectory, writeFile, listFiles, copyFile, moveFile, deleteRecursively, fileExists}
 
 makeDirectory("out/logs").unwrap()
 writeFile("out/a.txt", "a").unwrap()
 copyFile("out/a.txt", "out/b.txt").unwrap()
+moveFile("out/b.txt", "out/logs/b.txt").unwrap()
 println(listFiles("out").unwrap())
+println(listFiles("out/logs").unwrap())
 deleteRecursively("out").unwrap()
 println(fileExists("out"))
+```
+
+`makeTempFolder` makes a new, empty folder among the system's temporary files and gives its path. It stays until something deletes it, so a [`defer`](functions.md#defer) right after it helps:
+
+```zyn
+import std.fs.{makeTempFolder, writeFile, readFile, deleteRecursively, joinPath}
+
+fn main() {
+    let folder = makeTempFolder().unwrap()
+    defer { deleteRecursively(folder) }
+    let file = joinPath(folder, "draft.txt")
+    writeFile(file, "only for now").unwrap()
+    println(readFile(file).unwrap())
+}
 ```
 
 ## Finding files

@@ -1,0 +1,56 @@
+import std.json.{toJson}
+
+@AsText(parsePoint)
+data Point(x: Int, y: Int)
+
+fn parsePoint(text: String): Result<Point, String> = Err(text)
+
+@AsText
+data A(x: Int) {
+    fn toString(): String = "a"
+}
+
+@AsText("parseB")
+data B(x: Int) {
+    fn toString(): String = "b"
+}
+
+@AsText(parsePoint)
+data C(x: Int) {
+    fn toString(): String = "c"
+}
+
+@AsText(parseD)
+data D<T>(x: T) {
+    fn toString(): String = "d"
+}
+
+fn parseD(text: String): Result<D<Int>, String> = Err(text)
+
+@AsText(parsePoint)
+fn f() {
+}
+
+@Foo
+data G(x: Int)
+
+@AsText(parsePoint)
+class H(let x: Int)
+
+@Memo
+enum I {
+    One
+}
+
+@Suppress("unused-variable") @Deprecated("use Point")
+data J(x: Int)
+
+@AsText(missing)
+data K(x: Int) {
+    fn toString(): String = "k"
+}
+
+fn main() {
+    println(J(1))
+    println(H(1).toJson())
+}

@@ -1,0 +1,93 @@
+import std.math.{maxOf, minOf}
+import std.time.{Date, seconds, minutes}
+
+data Version(major: Int, minor: Int) {
+    operator fn compareTo(other: Version): Int = if major != other.major { major - other.major } else { minor - other.minor }
+    fn toString(): String = "v{major}.{minor}"
+}
+
+// Beside the type, in its file
+data Money(cents: Int)
+
+operator fn Money.compareTo(other: Money): Int = cents - other.cents
+
+enum Size { Small, Large(extra: Int), Medium }
+
+fn Size.rank(): Int = match this {
+    Small -> 0
+    Medium -> 1
+    Large(extra) -> 2 + extra
+}
+
+operator fn Size.compareTo(other: Size): Int = rank() - other.rank()
+
+open class Animal(let name: String, let age: Int) {
+    operator fn compareTo(other: Animal): Int = age - other.age
+}
+
+class Dog(name: String, age: Int): Animal(name, age)
+
+interface Ranked {
+    fn rank(): Int
+    operator fn compareTo(other: Ranked): Int = rank() - other.rank()
+}
+
+class Player(let name: String, let points: Int): Ranked {
+    override fn rank(): Int = points
+}
+
+class Team(let name: String, let wins: Int): Ranked {
+    override fn rank(): Int = wins * 10
+}
+
+class Box(let n: Int)
+
+operator fn Box.compareTo(other: Box): Int = other.n - n
+
+data Wrapped<T>(value: T, order: Int)
+
+operator fn Wrapped<T>.compareTo<T>(other: Wrapped<T>): Int = order - other.order
+
+fn largest<T: Comparable<T>>(items: List<T>): T {
+    var best = items[0]
+    for item in items {
+        if item > best {
+            best = item
+        }
+    }
+    return best
+}
+
+// A compareTo that sorts something itself
+data Bag(items: List<Int>) {
+    operator fn compareTo(other: Bag): Int = items.sortedDescending()[0] - other.items.sortedDescending()[0]
+}
+
+fn main() {
+    let versions = [Version(1, 2), Version(1, 0), Version(0, 9)]
+    println(versions.sorted())
+    println(versions.sortedDescending())
+    println("{versions.min()} {versions.max()} {versions.minOrNull()} {largest(versions)}")
+    println(maxOf(Version(2, 0), Version(1, 9)))
+    println([Money(5), Money(1)].sorted())
+    println([Medium, Large(3), Small, Large(1)].sorted())
+    let animals: List<Animal> = [Dog("Rex", 5), Animal("Cat", 2), Dog("Bo", 9)]
+    println(animals.sorted().map({ a -> a.name }))
+    println([Dog("Rex", 5), Dog("Bo", 1)].sorted().map({ d -> d.name }))
+    let ranked: List<Ranked> = [Player("Ada", 25), Team("Reds", 2), Player("Bo", 3)]
+    println(ranked.sorted().map({ r -> r.rank() }))
+    println([Player("Ada", 25), Player("Cy", 3)].max().name)
+    println([Box(1), Box(3), Box(2)].sorted().map({ b -> b.n }))
+    println([Wrapped("a", 2), Wrapped("b", 1)].sorted())
+    println([Bag([1, 9]), Bag([5, 3]), Bag([7])].sorted())
+    println([Bag([1, 9]), Bag([5, 3]), Bag([7])].sortedBy({ b -> b }))
+    println([Date(2026, 5, 1), Date(2025, 1, 2)].sorted().map({ d -> d.year }))
+    println([1.minutes, 5.seconds].max() == 1.minutes)
+    let people = [("Bo" to "Lee") to 3, ("Al" to "Lee") to 4, ("Cy" to "Day") to 5]
+    println(people.sortedBy({ p -> p.first.second to p.first.first }).map({ p -> p.second }))
+    println([2 to "b", 1 to "z", 2 to "a"].sorted())
+    println(["bb", "a", "cc", "d"].sortedWith({ a, b -> b.length - a.length }))
+    println(Version(1, 5).clamp(Version(1, 0), Version(1, 3)))
+    println("{5.clamp(0, 3)} {(-1).clamp(0, 3)} {2.clamp(0, 3)} {0.5.clamp(1.0, 2.0)}")
+    println(runCatching({ 1.clamp(3, 2) }))
+}

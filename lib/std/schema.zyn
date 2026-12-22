@@ -10,7 +10,8 @@
 // Data types become maps of their fields (a field's key is its name, or the one @Name("...") gives it; @Skip leaves
 // it out, using its default when read back). Enums without data become the variant's name; a variant with data
 // becomes a map with the variant's name under "type" and its fields beside it. Distinct types become the type they're
-// made from, and are checked against their where condition when read back.
+// made from, and are checked against their where condition when read back. A type with @AsText(parseColor) becomes the
+// text its toString() gives, which parseColor reads back; dates, durations and big numbers do so too.
 
 // [value] as a plain value. A Secret in it is a compile error, unless [revealSecrets] says to write its value
 fn T.toPlain<T>(revealSecrets: Bool = false, schema: Schema<T>): Any? = plainOf(schema.node, this, revealSecrets)
@@ -34,6 +35,7 @@ private fn plainOf(node: __SchemaNode, value: Any?, reveal: Bool): Any? {
         "Nullable" -> return plainOf(node.parts[0], value, reveal)
         "Secret" -> return plainOf(node.parts[0], revealed(value, reveal), reveal)
         "Char" -> return "{value}"
+        "Text" -> return "{value}"
         "Any" -> return anyPlain(value, reveal)
         "List" -> {
             let items = mutableListOf<Any?>()
@@ -251,6 +253,15 @@ private class Decoder(let lenient: Bool) {
                 secrets -= 1
                 return node.wrap(inner)
             }
+            "Text" -> {
+                // A number too: 12 for a BigInt
+                if value is String || value is Int || value is Float {
+                    match runCatching({ node.wrap("{value}") }) {
+                        Ok(made) -> return made
+                        Err(message) -> fail(path, notMade(node, message))
+                    }
+                }
+            }
             "Distinct" -> {
                 let inner = decode(node.parts[0], value, path)
                 match runCatching({ node.wrap(inner) }) {
@@ -346,6 +357,7 @@ private fn wanted(node: __SchemaNode): String = match node.kind {
     "Distinct" -> wanted(node.parts[0])
     "Secret" -> wanted(node.parts[0])
     "Int" -> "an Int"
+    "Text" -> if "AEIOU".contains(node.name[0]) { "an {node.name}" } else { "a {node.name}" }
     "List" -> "a list"
     "Set" -> "a list"
     "Map" -> "a map"

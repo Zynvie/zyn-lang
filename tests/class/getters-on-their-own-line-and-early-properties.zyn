@@ -1,0 +1,74 @@
+class Z {
+    let n: Int get() = m * 2
+    let first = n
+    let m = 21
+}
+class W(let v: Int) {
+    let list = items()
+    let base = [1, 2]
+    fn items(): List<Int> = base + [v]
+}
+class Box(let width: Int, let height: Int) {
+    let area: Int
+        get() = width * height
+    let half: Int
+        get() {
+            return area / 2
+        }
+
+    // With a blank line between
+    let around: Int
+
+        get() = 2 * (width + height)
+}
+let String.shout: String
+    get() = this.uppercase() + "!"
+class Counter {
+    let tick = { ->
+        count += 1
+        count
+    }
+    var count = 10
+    var name: String? = null
+    var ratio = 0.5
+    var letter = 'a'
+    var on = false
+    fn show(): String = "{count} {name} {ratio} {letter} {on}"
+    let shown = { -> show() }
+}
+class Lazy {
+    let first = big + 1
+    lazy let big = 41
+    let jobs = mutableListOf<() -> Int>()
+    init {
+        fn later(): Int = after * 2
+        jobs.add({ -> later() })
+    }
+    let after = 4
+}
+open class Base(let name: String) {
+    let greeting = greet()
+    open fn greet(): String = "hi {name}"
+}
+class Loud(name: String, let mark: String = "!"): Base(name) {
+    override fn greet(): String = "HI {name}{mark}"
+}
+class Quiet(name: String): Base(name)
+fn main() {
+    println(runCatching({ Z().first }))
+    println(runCatching({ W(3).list }))
+    let b = Box(3, 4)
+    println("{b.area} {b.half} {b.around} {"hey".shout}")
+    let c = Counter()
+    c.tick()
+    c.ratio += 1.0
+    c.letter = 'z'
+    c.on = !c.on
+    c.name = "n"
+    println("{c.tick()} {c.shown()} {c.count}")
+    println(runCatching({ Lazy().first }))
+    println(Lazy().jobs[0]())
+    println(runCatching({ Loud("a") }))
+    println(Quiet("b"))
+    println(runCatching({ Loud("a").greeting }))
+}

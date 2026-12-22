@@ -4,7 +4,7 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, writtenName, isRecordName, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, functionTypeText}
+import syntax.ast.{labels, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, functionTypeText}
 import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, isStdCode}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
@@ -1205,7 +1205,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 obj.fields[cp.param.name] = Slot(args[i], cp.mutable, cp.param.type)
             }
         }
-        for member in klass.decl.members {
+        for member in runOrder(klass.decl.members) {
             match member {
                 LetStmt(d) -> obj.fields[d.name] = Slot(evaluateIn(ctorScope, d.value), d.mutable, d.type)
                 InitBlock(body, _, _) -> executeBlock(body, newEnv(ctorScope))
@@ -1232,21 +1232,51 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     // A toString() from a data type's or enum's body (or beside it in its file), bound to [value]
-    fn recordToString(value: Record): Fn? {
-        let own = value.shape.env ?? return null
+    fn recordToString(value: Record): Fn? = besideType(value, value.shape.env, "toString", { d ->
+        d.params.isEmpty() && match d.receiver {
+            NamedType(n, _, _, _) -> n == value.shape.typeName
+            _ -> false
+        }
+    })
+
+    // The compareTo that sorts values like [value]: its type's own, bound to it
+    fn ownCompareTo(value: Any?): Fn? {
+        if value is Record {
+            return besideType(value, value.shape.env, "compareTo", { d -> comparesOwnType(d, value.shape.typeName) })
+        }
+        if value is ZObject {
+            let m = value.klass.findMethod("compareTo")
+            if m != null {
+                return if comparesOwnType(m.decl, m.owner.name, true) { bindMethod(value, m) } else { null }
+            }
+            var klass: ZClass? = value.klass
+            while klass != null {
+                let k = klass ?? value.klass
+                let found = besideType(value, k.env, "compareTo", { d -> comparesOwnType(d, k.name) })
+                if found != null {
+                    return found
+                }
+                klass = k.superclass
+            }
+        }
+        return null
+    }
+
+    // The extension function [name] that [wanted] is true for, from the file that declares the type of [value] (in
+    // the scope [own]), bound to it
+    fn besideType(value: Any?, own: Env?, name: String, wanted: (FnNode) -> Bool): Fn? {
+        if own == null {
+            return null
+        }
         let env = if own.typeParams.isEmpty() { own } else { own.parent ?? own }
-        let here = env.values["toString"]
+        let here = env.values[name]
         let group = if here != null { groupOf(here.value) } else { null }
         if group == null {
             return null
         }
         for f in group.functions {
             let d = f.decl
-            let named = match d.receiver {
-                NamedType(n, _, _, _) -> n == value.shape.typeName
-                _ -> false
-            }
-            if named && d.params.isEmpty() {
+            if wanted(d) {
                 return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(value, f.env, null)))
             }
         }
@@ -1256,18 +1286,29 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // ---- Extension functions ----
 
     // The extension function [name] for [receiver], already bound to it. Looks through outer scopes too, then in
-    // the module of the receiver's own type, whose extension functions work like its members without an import
-    fn findExtension(name: String, receiver: Any?, scope: Env): Fn? {
-        let found = findExtensionFrom(name, receiver, scope)
+    // the module of the receiver's own type, whose extension functions work like its members without an import. With
+    // [given], how many arguments the call has, one that takes that many wins over others with the same name
+    fn findExtension(name: String, receiver: Any?, scope: Env, given: Int? = null): Fn? {
+        wrongCount = false
+        let found = findExtensionFrom(name, receiver, scope, given)
         if found != null {
             return found
         }
         let home = if receiver is Record { receiver.shape.env } else if receiver is ZObject { receiver.klass.env } else { null }
-        return if home != null { findExtensionFrom(name, receiver, home) } else { null }
+        let there = if home != null { findExtensionFrom(name, receiver, home, given) } else { null }
+        // (Calling one that takes another number gives the error that says so)
+        return there ?? (if wrongCount { findExtension(name, receiver, scope) } else { null })
     }
 
+    // Whether the last search for an extension function left one out because it takes another number of arguments
+    var wrongCount = false
+
+    // Whether [f] can be called with [given] arguments
+    fn takes(f: FnNode, given: Int): Bool =
+        (given <= f.params.size || f.params.any({ p -> p.vararg })) && given >= f.params.count({ p -> p.default == null && !p.vararg })
+
     // Other names don't hide extension functions: a local variable named text doesn't stop x.text()
-    fn findExtensionFrom(name: String, receiver: Any?, scope: Env): Fn? {
+    fn findExtensionFrom(name: String, receiver: Any?, scope: Env, given: Int?): Fn? {
         var current: Env? = scope
         while current != null {
             let e = current ?? scope
@@ -1279,6 +1320,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 for f in group.functions {
                     let r = f.decl.receiver
                     if r != null && matchesType(r, receiver, f.env) {
+                        if given != null && !takes(f.decl, given) {
+                            wrongCount = true
+                            continue
+                        }
                         let exact = match r {
                             NamedType(n, _, _, _) -> n == typeName(receiver)
                             _ -> false
@@ -1473,6 +1518,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         if obj is ZObject {
             let binding = obj.fields[name]
             if binding == null {
+                if obj.klass.declares(name) {
+                    notSet(name, at)
+                }
                 err("{obj.klass.name} has no property '{name}'", at)
             }
             if !binding.mutable {
@@ -2539,7 +2587,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         return ABSENT
     }
 
-    fn getMember(obj: Any?, name: String, pos: Pos): Any? {
+    // The member [name] of [obj]. With [given], it's called with that many arguments
+    fn getMember(obj: Any?, name: String, pos: Pos, given: Int? = null): Any? {
         if obj == null {
             err("Cannot use '.{name}' on null. Use '?.{name}' to get null instead, or '??' for a default", pos)
         }
@@ -2571,13 +2620,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         if !(p is Absent) {
             return p
         }
-        let ext = findExtension(name, obj, here)
+        let ext = findExtension(name, obj, here, given)
         if ext != null {
             return ext
         }
         let method = bindBuiltin(obj, name)
         if method != null {
             return method
+        }
+        if obj is ZObject && obj.klass.declares(name) {
+            notSet(name, pos)
         }
         err("{typeName(obj)} has no member '{name}'", pos)
     }
@@ -2796,7 +2848,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         return if b > 0 { a < MIN_INT / b } else { b < MAX_INT / a }
     }
 
-    // Compares numbers, strings, chars and bools. Used by < > and by sorting
+    // Compares numbers, strings, chars, bools and values with a compareTo of their own. Used by < > and by sorting
     fn compareValues(a: Any?, b: Any?, pos: Pos, op: String): Int {
         if a is Int && b is Int {
             return if a < b { -1 } else if a > b { 1 } else { 0 }
@@ -2814,6 +2866,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         if a is Bool && b is Bool {
             return if a == b { 0 } else if a { 1 } else { -1 }
+        }
+        let own = ownCompareTo(a)
+        if own != null {
+            return intArg(call1(own, b, pos), "compareTo", pos)
         }
         let how = if op == "compare" { "" } else { " with '{op}'" }
         err("Cannot compare {typeName(a)} and {typeName(b)}{how}", pos)
@@ -2850,10 +2906,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 // even when the variant has a field with that name (as the type checker decided)
                 var ext: Fn? = null
                 if (obj is Record && obj.shape.isVariant) || loader.extensionOverMethod.contains(c.id) {
-                    ext = findExtension(name, obj, here)
+                    ext = findExtension(name, obj, here, c.args.size + c.named.size)
                 }
                 let e = ext
-                callee = e ?? getMember(obj, name, pos)
+                callee = e ?? getMember(obj, name, pos, c.args.size + c.named.size)
             }
             _ -> {
                 callee = evaluate(c.callee)
@@ -3122,6 +3178,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__listFiles", 1, 1)
         function("__makeDirectory", 1, 1)
         function("__deleteFile", 1, 1)
+        function("__appendFile", 2, 2)
+        function("__moveFile", 2, 2)
+        function("__fileInfo", 1, 1)
         function("__runCommand", 2, 2)
         function("__catch", 1, 1)
         function("__ensure", 2, 2)
@@ -3154,6 +3213,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__conditionNotify", 2, 2)
         function("__cpuCount", 0, 0)
         function("__taskId", 0, 0)
+        function("__fence", 0, 0)
         function("__netConnect", 3, 3)
         function("__netSetTimeout", 2, 2)
         function("__netStartTls", 2, 2)
@@ -4197,6 +4257,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__listFiles" -> return listOfStrings(__listFiles(atBase(strArg(a[0], "listFiles", p))))
             "__makeDirectory" -> return __makeDirectory(strArg(a[0], "makeDirectory", p))
             "__deleteFile" -> return __deleteFile(strArg(a[0], "deleteFile", p))
+            "__appendFile" -> return __appendFile(strArg(a[0], "appendFile", p), strArg(a[1], "appendFile", p))
+            "__moveFile" -> return __moveFile(strArg(a[0], "moveFile", p), strArg(a[1], "moveFile", p))
+            "__fileInfo" -> return __fileInfo(strArg(a[0], "fileInfo", p)).toMutableList()
             "__runCommand" -> {
                 let command = stringsOf(a[0], "runCommand", p)
                 let folder = strArg(a[1], "runCommand", p)
@@ -4323,6 +4386,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             "__cpuCount" -> return cpuCount()
             "__taskId" -> return taskId
+            // (The interpreter's tasks take turns, so each sees what the others wrote)
+            "__fence" -> return UNIT
             "__netConnect" -> {
                 let host = strArg(a[0], "connect", p)
                 let port = intArg(a[1], "connect", p)

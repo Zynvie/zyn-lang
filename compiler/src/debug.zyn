@@ -298,7 +298,12 @@ class TreePrinter {
             }
             ReturnStmt(value, p, _) -> node(label, "Return {at(p)}") { optExpr("value", value) }
             DeferStmt(body, p, _) -> node(label, "Defer {at(p)}") { block("body", body) }
-            DataDecl(d) -> node(label, "Data {d.name} {at(d.pos)} typeParams={typeParamsText(d.typeParams)}") { params("fields", d.fields) }
+            DataDecl(d) -> node(label, "Data {d.name} {at(d.pos)} typeParams={typeParamsText(d.typeParams)}") {
+                params("fields", d.fields)
+                if d.annotations.isNotEmpty() {
+                    annotations(d.annotations)
+                }
+            }
             TypeAliasDecl(d) -> node(label, "TypeAlias {d.name} = {typeText(d.type)} {at(d.pos)} typeParams={typeParamsText(d.typeParams)}") {}
             EnumDecl(d) -> node(label, "Enum {d.name} {at(d.pos)} typeParams={typeParamsText(d.typeParams)}") {
                 for v in d.variants {
@@ -310,6 +315,9 @@ class TreePrinter {
                             params("fields", fields)
                         }
                     }
+                }
+                if d.annotations.isNotEmpty() {
+                    annotations(d.annotations)
                 }
             }
             ClassDecl(c) -> node(label, "Class {c.name} {at(c.pos)} open={c.isOpen} interface={c.isInterface} typeParams={typeParamsText(c.typeParams)}") {

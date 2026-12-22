@@ -7,12 +7,27 @@
 //
 // The ones that order their items take a compare function, which returns a negative number when its first argument
 // goes first, 0 when they're equal, and a positive number otherwise. priorityQueueOf, sortedMapOf and sortedSetOf
-// use the items' own order (for Int, Float, String, Char and Bool).
+// use the items' own order (of numbers, text, and types with their own compareTo, like dates).
+//
+// descending(value): the opposite order, for one of several keys to sort by.
 
 import std.math.{maxOf}
 
 // The natural order of comparable values
 fn naturalOrder<T: Comparable<T>>(): (T, T) -> Int = { a, b -> if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+// ---- Sorting ----
+
+// [value] in the opposite order, for a key to sort by. sortedByDescending turns the whole order around; this does it for
+// one of several keys, here by city, and the oldest first in each: people.sortedBy({ p -> p.city to descending(p.age) })
+fn descending<T: Comparable<T>>(value: T): Descending<T> = Descending(value)
+
+// A value that sorts the other way around: see descending
+data Descending<T>(value: T)
+
+// Compares the values the other way around
+operator fn Descending<T>.compareTo<T: Comparable<T>>(other: Descending<T>): Int =
+    if value < other.value { 1 } else if value > other.value { -1 } else { 0 }
 
 // ---- Deque ----
 
@@ -320,8 +335,14 @@ class SortedMap<K, V>(let compare: (K, K) -> Int) {
     fn toString(): String = "SortedMap(" + entries().map({ e -> "{e.first}={e.second}" }).joinToString(", ") + ")"
 }
 
-// An empty sorted map whose keys are in their own order
-fn sortedMapOf<K: Comparable<K>, V>(): SortedMap<K, V> = SortedMap<K, V>(naturalOrder<K>())
+// A sorted map with the entries of [entries], its keys in their own order: sortedMapOf(["b": 2, "a": 1])
+fn sortedMapOf<K: Comparable<K>, V>(entries: Map<K, V> = [:]): SortedMap<K, V> {
+    let map = SortedMap<K, V>(naturalOrder<K>())
+    for key, value in entries {
+        map[key] = value
+    }
+    return map
+}
 
 // ---- SortedSet ----
 

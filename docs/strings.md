@@ -140,6 +140,16 @@ println()
 println(word.toList())
 ```
 
+A range between the brackets gives a part of the string, and `take`, `drop`, `takeLast` and `dropLast` count from an end:
+
+```zyn
+let word = "headline"
+println(word[0..3])
+println(word.take(4))
+println(word.drop(4))
+println(word.takeLast(3))
+```
+
 ## Common functions
 
 ```zyn
@@ -159,6 +169,19 @@ println("[" + s.trimStart() + "]")
 println("[" + s.trimEnd() + "]")
 println("7".padStart(3, '0'))
 println("ab".padEnd(4) + "|")
+println("zyn".capitalized())
+```
+
+`substringBefore` and `substringAfter` cut a string at a separator, and `substringBeforeLast` and `substringAfterLast` at the last one it has. `removePrefix` and `removeSuffix` take off a start or an end, if it's there:
+
+```zyn
+let path = "src/app/main.zyn"
+println(path.substringBefore("/"))
+println(path.substringAfterLast("/"))
+println(path.substringBeforeLast("/"))
+println("name=a=b".substringAfter("="))
+println("https://zyn.dev".removePrefix("https://"))
+println(path.removeSuffix(".zyn"))
 ```
 
 The full list is in the [standard library](stdlib.md#strings).

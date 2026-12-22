@@ -23,14 +23,14 @@
 import std.math.{minOf}
 import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, writtenName, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, OptionalArg, pos, id}
+import syntax.ast.{labels, runOrder, writtenName, isRecordName, customToString, customCompareTo, comparesOwnType, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, OptionalArg, pos, id}
 import check.types.{Type, isUnion, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, defaultMethodName, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, AnnValue}
 import check.java.{JavaClass, JMethod, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.modules.{isStdFile}
-import gen.freevars.{earlyLets, capturedInside, sharedWithNested}
+import gen.freevars.{earlyLets, EarlyProperties, capturedInside, sharedWithNested}
 import gen.native.{ProgramFile, mainProblem, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
 
 // How a Zyn value is kept in Java: Int is long, Float double, Bool boolean, Char char, String String, and everything
@@ -242,6 +242,8 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
     let letOwners = mutableMapOf<Int, String>()
     // For the top-level lets that functions may use before their line has run: what says whether it has
     let setFlags = mutableMapOf<Int, String>()
+    // The properties of each class that code may use before their line in the constructor has run
+    let earlyProperties = mutableMapOf<Int, Set<String>>()
     // Top-level fns and extension functions → their method names
     let methodNames = mutableMapOf<Int, String>()
     // Zyn classes (by name) → the class of the file declaring them
@@ -360,8 +362,21 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
             classes[f.key] = classFor(f.key)
         }
         checkClassNames(programFiles)
+        let earlyFinder = EarlyProperties({ c -> superInfo(classOfDecl(c))?.decl }, { c ->
+            let s = classOfDecl(c).superclass
+            s != null && isJavaType(s)
+        })
         for f in programFiles {
             declare(f)
+            earlyFinder.declare(f.statements)
+        }
+        for f in programFiles {
+            for s in f.statements {
+                match s {
+                    ClassDecl(c) -> earlyProperties[c.id] = earlyFinder.of(c)
+                    _ -> {}
+                }
+            }
         }
         for f in programFiles {
             FileGen(this, f).compile()
@@ -559,6 +574,8 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         return checker.classInfo(simpleName(s) ?? "")
     }
 
+    fn isEarly(owner: ClassInfo, name: String): Bool = earlyProperties[owner.decl.id]?.contains(name) ?? false
+
     // True if [info] or a class it extends has a toString() of its own
     fn hasToString(info: ClassInfo): Bool {
         let m = info.methods["toString"]
@@ -693,12 +710,15 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
                 DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
                     shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name} = {newShape(jc.typeKeyOf(d.id, d.name), if isRecordName(d.name) { "" } else { d.name }, d.fields, false)};", d.pos.line))
                     showWith(shapesText, "shape${d.name}", customToString(file.statements, d.name))
+                    compareWith(shapesText, "shape${d.name}", customCompareTo(file.statements, d.name))
                 }
                 EnumDecl(d) -> {
                     let show = customToString(file.statements, d.name)
+                    let compare = customCompareTo(file.statements, d.name)
                     for v in d.variants {
                         shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name}${v.name} = {newShape(jc.typeKeyOf(d.id, d.name), v.name, v.fields ?? [], true)};", v.pos.line))
                         showWith(shapesText, "shape${d.name}${v.name}", show)
+                        compareWith(shapesText, "shape${d.name}${v.name}", compare)
                     }
                 }
                 ClassDecl(c) -> ClassGen(this, c).compile()
@@ -729,6 +749,22 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         let recv = sig.receiver ?? compileError("toString() has no receiver", f.pos)
         let name = jc.methodNames[f.id] ?? f.name
         lines.add(JLine("    static \{ {shape}.show = r -> zyn.runtime.Zyn.str({name}(({javaTypeName(jc.valueJT(recv, f.pos))}) r)); \}", f.pos.line))
+    }
+
+    // Sorting compares records of [shape] with [f], the type's own compareTo
+    fn compareWith(lines: MutableList<JLine>, shape: String, f: FnNode?) {
+        if f == null {
+            return
+        }
+        lines.add(JLine("    static \{ {shape}.compare = (a, b) -> {compareCall(f, "a", "b")}; \}", f.pos.line))
+    }
+
+    // [f], a compareTo that's an extension function, called on the Java values [a] and [b]
+    fn compareCall(f: FnNode, a: String, b: String): String {
+        let sig = jc.fnSig(f)
+        let recv = sig.receiver ?? compileError("compareTo() has no receiver", f.pos)
+        let name = jc.methodNames[f.id] ?? f.name
+        return "{name}(({javaTypeName(jc.valueJT(recv, f.pos))}) {a}, ({javaTypeName(jc.valueJT(sig.params[0].type, f.pos))}) {b})"
     }
 
     fn newShape(typeName: String, name: String, fields: List<Param>, isVariant: Bool): String {
@@ -1003,7 +1039,8 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         for a in jc.annotations(decl.id) {
             text.add(a, at)
         }
-        let interfaces = info.interfaces.map({ t -> superJavaName(t) })
+        let comparing = compareMethod()
+        let interfaces = info.interfaces.map({ t -> superJavaName(t) }) + if comparing != null { ["zyn.runtime.Compares"] } else { [] }
         if decl.isInterface {
             let ext = if interfaces.isEmpty() { "" } else { " extends " + interfaces.joinToString(", ") }
             text.add("public interface {shortName}{ext} \{", at)
@@ -1037,6 +1074,11 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
                     }
                 }
                 text.add("    public {javaTypeName(t)} {javaIdent(prop.name)};", line)
+                if jc.isEarly(info, prop.name) {
+                    let id = javaIdent(prop.name)
+                    text.add("    public boolean zyn$set${id};", line)
+                    text.add("    public static {javaTypeName(t)} zyn$get${id}({shortName} o) \{ return zyn.runtime.Ref.checked(o.zyn$set${id}, {javaString(writtenName(prop.name))}, o.{id}); \}", line)
+                }
             }
             constructor()
         }
@@ -1049,9 +1091,25 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         if !decl.isInterface && !jc.hasToString(info) && !jc.extendsJava(info) {
             toStringMethod()
         }
+        if comparing != null {
+            text.add("    public {if decl.isInterface { "default " } else { "" }}long zyn$compareTo(java.lang.Object other) \{ return {comparing}; \}", at)
+        }
         text.add("\}", at)
         let path = if packageOf(javaName).isEmpty() { "{shortName}.java" } else { packageOf(javaName).replace(".", "/") + "/{shortName}.java" }
         jc.files.add(JavaFile(path, fg.file.name, text.lines))
+    }
+
+    // For a class or interface with a compareTo for its own type: how sorting calls it, on `this` and `other`
+    fn compareMethod(): String? {
+        let own = info.methods["compareTo"]
+        if own != null {
+            if !comparesOwnType(own.decl(), info.name, true) {
+                return null
+            }
+            return "{jc.methodName(own)}(({javaTypeName(jc.methodParams(own)[0])}) other)"
+        }
+        let beside = customCompareTo(fg.file.statements, info.name) ?? return null
+        return "{fg.className}.{fg.compareCall(beside, "this", "other")}"
     }
 
     fn newGen(name: String, returnType: JT, cellNames: Map<String, Bool>): JavaFnGen {
@@ -1155,9 +1213,10 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
                 let t = jc.valueJT(prop.type ?? tAny, decl.pos)
                 let v = gen.lookupVar(cp.param.name) ?? compileError("Unknown variable '{cp.param.name}'", decl.pos)
                 gen.emit("this.{javaIdent(cp.param.name)} = {gen.coerce(gen.readVar(v), t).text};")
+                isSet(gen, cp.param.name)
             }
         }
-        for member in decl.members {
+        for member in runOrder(decl.members) {
             match member {
                 LetStmt(d) -> {
                     gen.curLine = d.pos.line
@@ -1165,6 +1224,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
                     let t = jc.valueJT(prop.type ?? tAny, d.pos)
                     let v = gen.coerce(gen.expr(d.value), t)
                     gen.emit("this.{javaIdent(d.name)} = {v.text};")
+                    isSet(gen, d.name)
                 }
                 InitBlock(body, at2, _) -> {
                     gen.curLine = at2.line
@@ -1175,6 +1235,13 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         }
         text.addAll(gen.out)
         text.add("    \}", at)
+    }
+
+    // Notes that a property has its value, if code may ask
+    fn isSet(gen: JavaFnGen, name: String) {
+        if jc.isEarly(info, name) {
+            gen.emit("this.zyn$set${javaIdent(name)} = true;")
+        }
     }
 
     // A method. Its parameters have the root method's types, and are converted to this one's
@@ -1295,12 +1362,26 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         let at = decl.pos.line
         let parts = mutableListOf<String>()
         let fields = jc.allFields(info)
+        let shown = { f: ClassField ->
+            let t = jc.valueJT(f.prop.type ?? tAny, decl.pos)
+            "zyn.runtime.Zyn.str({if t == TStr { "(java.lang.Object) " } else { "" }}(({jc.javaClassName(f.owner)}) this).{javaIdent(f.prop.name)})"
+        }
+        if fields.any({ f -> jc.isEarly(f.owner, f.prop.name) }) {
+            // While the constructor runs, a property may not have a value yet
+            text.add("    public java.lang.String toString() \{", at)
+            text.add("        java.util.StringJoiner all = new java.util.StringJoiner(\", \", {javaString(info.name + "(")}, \")\");", at)
+            for f in fields {
+                let unless = if jc.isEarly(f.owner, f.prop.name) { "if ((({jc.javaClassName(f.owner)}) this).zyn$set${javaIdent(f.prop.name)}) " } else { "" }
+                text.add("        {unless}all.add({javaString(f.prop.name + "=")} + {shown(f)});", at)
+            }
+            text.add("        return all.toString();", at)
+            text.add("    \}", at)
+            return
+        }
         for i in 0..<fields.size {
             let f = fields[i]
-            let t = jc.valueJT(f.prop.type ?? tAny, decl.pos)
-            let read = "(({jc.javaClassName(f.owner)}) this).{javaIdent(f.prop.name)}"
             parts.add(javaString((if i > 0 { ", " } else { "" }) + f.prop.name + "="))
-            parts.add("zyn.runtime.Zyn.str({if t == TStr { "(java.lang.Object) " } else { "" }}{read})")
+            parts.add(shown(f))
         }
         parts.add(javaString(")"))
         text.add("    public java.lang.String toString() \{", at)
@@ -1822,12 +1903,19 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let owner = jc.checker.propertyOwner(t, name) ?? compileError("No property '{name}'", at)
         let prop = owner.properties[name] ?? compileError("No property '{name}'", at)
         let ft = valueJT(prop.type ?? tAny, at)
+        var self = obj
+        if jc.isEarly(owner, name) {
+            let made = temp(coerce(obj(), TObj))
+            emit("zyn.runtime.Ref.checkSet((({jc.javaClassName(owner)}) ({made.text})).zyn$set${javaIdent(name)}, {javaString(writtenName(name))});")
+            self = { -> made }
+        }
+        let from = self
         if op.type == EQ {
-            let parts = inOrder(2, { i -> if i == 0 { coerce(obj(), TObj) } else { coerce(expr(value), ft) } })
+            let parts = inOrder(2, { i -> if i == 0 { coerce(from(), TObj) } else { coerce(expr(value), ft) } })
             emit("(({jc.javaClassName(owner)}) ({parts[0].text})).{javaIdent(name)} = {parts[1].text};")
             return
         }
-        let o = temp(coerce(obj(), TObj))
+        let o = temp(coerce(from(), TObj))
         let read = "(({jc.javaClassName(owner)}) ({o.text})).{javaIdent(name)}"
         let vs = inOrder(2, { i -> if i == 0 { plainCode(read, ft) } else { expr(value) } })
         var left = vs[0]
@@ -2487,7 +2575,11 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         if owner != null {
             let prop = owner.properties[name] ?? compileError("No property '{name}'", at)
             let ft = valueJT(prop.type ?? tAny, at)
-            return plainCode("(({jc.javaClassName(owner)}) ({o.text})).{javaIdent(name)}", ft)
+            let klass = jc.javaClassName(owner)
+            if jc.isEarly(owner, name) {
+                return callCode("{klass}.zyn$get${javaIdent(name)}(({klass}) ({o.text}))", ft)
+            }
+            return plainCode("(({klass}) ({o.text})).{javaIdent(name)}", ft)
         }
         return match "{typeName}.{name}" {
             "String.length" -> plainCode("((long) ({o.text}).length())", TLong)
