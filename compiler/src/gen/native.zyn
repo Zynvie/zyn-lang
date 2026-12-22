@@ -11,14 +11,14 @@ import std.math.{minOf}
 import std.system.{exit}
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
+import syntax.ast.{labels, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, pos, id}
 import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
-import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, TypeInfo, Target, TopDecl}
+import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, defaultMethodName, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.cheaders.{CFunction, CConstant, CKind}
 import gen.runtime.{RuntimeFile}
-import gen.freevars.{usedNames, usedNamesIn, capturedInside}
+import gen.freevars.{usedNames, outsideNames, sharedWithNested, capturedInside}
 import report.{formatError, fullTrace, traceTypeName}
 import paths.{absolutePath}
 import std.fs.{fileExists}
@@ -30,7 +30,8 @@ data Loop(continueLabel: String, breakLabel: String, label: String? = null)
 
 // A variable in the generated C: [c] reads or writes it, [storage] is the C type it's kept as (ZynVal for cells),
 // [cell] is its ZynVal* for a `var` that lambdas share, and [nested] is set for a fn declared inside another
-data NVar(c: String, type: Type, storage: String, cell: String? = null, nested: FnNode? = null)
+// [early] is set in a nested fn, for a variable that's declared after the fn is made
+data NVar(c: String, type: Type, storage: String, cell: String? = null, nested: FnNode? = null, early: Bool = false)
 
 // C code and its C type
 data Code(text: String, ctype: String)
@@ -658,9 +659,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
 
         for c in classDecls {
             let info = classOfDecl(c)
-            for name, _ in info.methods {
-                if !slots.containsKey(name) {
-                    slots[name] = slots.size
+            for m in allMethods(info) {
+                if !slots.containsKey(m.decl().name) {
+                    slots[m.decl().name] = slots.size
                 }
             }
         }
@@ -1184,6 +1185,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
         return result
     }
 
+    // A class's own methods, and the hidden ones that give their parameters' defaults
+    fn allMethods(info: ClassInfo): List<MethodInfo> = info.methods.values.toList() + info.defaultMethods.values.toList()
+
     fn methodFn(m: MethodInfo): String = used("zm_{cls(m.owner)}_{m.decl().name}")
 
     // A class's part of its C names: its name, or for a class whose name another file's class has, its key
@@ -1212,14 +1216,14 @@ class NativeCompiler(let checker: Checker, let file: String) {
                 declareC("zc_{n}", "ZynVal zc_{n}(ZynVal* args)")
                 declareC("zi_{n}", "void zi_{n}(ZynVal self, ZynVal* args)")
             }
-            for _, m in info.methods {
+            for m in allMethods(info) {
                 if !m.decl().isAbstract {
                     declareC(methodFn(m), "ZynVal {methodFn(m)}(ZynVal self, ZynVal* args)")
                 }
             }
         }
         for info in infos {
-            for _, m in info.methods {
+            for m in allMethods(info) {
                 if !m.decl().isAbstract {
                     startPart(fileNumbers[m.decl().pos.file] ?? 0)
                     let code = method(info, m)
@@ -1274,15 +1278,20 @@ class NativeCompiler(let checker: Checker, let file: String) {
         let gen = newGen(decl.name, returnCType = "ZynVal", cellNames = capturedInside(decl.body.statements), boxedReturn = true, unitReturn = unit)
         gen.thisVar = NVar("self", info.type(), "ZynVal")
         let sb = StringBuilder()
-        // The method's frame for traces: the wrapper keeps it while the body runs
-        sb.appendLine("static ZynVal {methodFn(m)}_body(ZynVal self, ZynVal* args);")
-        sb.appendLine("ZYN_DEF ZynVal {methodFn(m)}(ZynVal self, ZynVal* args) \{")
-        sb.appendLine("    ZYN_PUSH(frame, {cString(traceTypeName(info.decl.name) + "." + decl.name)});")
-        sb.appendLine("    ZynVal result = {methodFn(m)}_body(self, args);")
-        sb.appendLine("    ZYN_POP(frame);")
-        sb.appendLine("    return result;")
-        sb.appendLine("\}")
-        sb.appendLine("static ZynVal {methodFn(m)}_body(ZynVal self, ZynVal* args) \{")
+        if info.defaultMethods.containsKey(decl.name) {
+            // A default is worked out as a part of the call, so it has no frame
+            sb.appendLine("ZYN_DEF ZynVal {methodFn(m)}(ZynVal self, ZynVal* args) \{")
+        } else {
+            // The method's frame for traces: the wrapper keeps it while the body runs
+            sb.appendLine("static ZynVal {methodFn(m)}_body(ZynVal self, ZynVal* args);")
+            sb.appendLine("ZYN_DEF ZynVal {methodFn(m)}(ZynVal self, ZynVal* args) \{")
+            sb.appendLine("    ZYN_PUSH(frame, {cString(traceTypeName(info.decl.name) + "." + decl.name)});")
+            sb.appendLine("    ZynVal result = {methodFn(m)}_body(self, args);")
+            sb.appendLine("    ZYN_POP(frame);")
+            sb.appendLine("    return result;")
+            sb.appendLine("\}")
+            sb.appendLine("static ZynVal {methodFn(m)}_body(ZynVal self, ZynVal* args) \{")
+        }
         sb.appendLine("    (void)self; (void)args;")
         for i in 0..<decl.params.size {
             let p = decl.params[i]
@@ -1352,7 +1361,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         let sup = superInfo(info)
         if ref != null && sup != null {
             let supSig = sup.ctorSig ?? compileError("This class was never type-checked", sup.decl.pos)
-            let superArgs = gen.orderedArgs(supSig.params.map({ p -> p.name }), ref.args ?? [], ref.named, sup.decl.params.map({ cp -> cp.param.default }), ref.pos)
+            let superArgs = gen.constructorArgs(sup.decl.params.map({ cp -> cp.param }), supSig, ref.args ?? [], ref.named, ref.pos)
             sb.appendLine("    {superArgs.text}zyn_at({ln(ref.pos)}); {used("zi_{cls(sup)}")}(self, {superArgs.ctype});")
         }
         for i in 0..<decl.params.size {
@@ -1419,13 +1428,15 @@ class NativeCompiler(let checker: Checker, let file: String) {
 // Writes the C code of one function body: a fn, the top-level code, a method or a lambda.
 // [cellNames] are names inner lambdas use: `var`s with these names live in cells.
 // [boxedReturn]: a lambda's result is returned as a ZynVal ([unitReturn]: it's Unit)
-class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let returnCType: String, let cellNames: Map<String, Bool>, let boxedReturn: Bool, let unitReturn: Bool, let fileKey: String) {
+class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let returnCType: String, var cellNames: Map<String, Bool>, let boxedReturn: Bool, let unitReturn: Bool, let fileKey: String) {
     let scopes = mutableListOf<MutableMap<String, NVar>>()
     let loops = mutableListOf<Loop>()
     // The function's `defer` blocks so far. A return after the n-th one sets zyn_ret and goes to zyn_defer_n, where
     // they run, the last one first
     let defers = mutableListOf<Block>()
     var statementsDepth = 0
+    // The cells made for variables that nested fns use, by the id of their declaration (see bodyStatements)
+    let earlyCells = mutableMapOf<Int, String>()
 
     // `this`: the object in a method or constructor, the receiver in an extension function
     var thisVar: NVar? = null
@@ -1464,33 +1475,80 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         return adapt(code.text, code.ctype, cType(v.type, at))
     }
 
-    // Arguments for parameters [names]: they run in the order written, into temporaries, then go in parameter order
-    // as ZynVals, with [defaults] for missing ones. Returns the setup code and the C array
-    fn orderedArgs(names: List<String>, positional: List<Expr>, named: List<NamedArg>, defaults: List<Expr?>, at: Pos): Code {
-        let setup = StringBuilder()
-        let temps = mutableMapOf<Int, String>()
+    // Arguments for the parameters of [sig], as ZynVals: they run in the order written, into temporaries by parameter
+    // index
+    fn bindArgs(sig: Sig, positional: List<Expr>, named: List<NamedArg>, temps: MutableMap<Int, String>, setup: StringBuilder) {
         for i in 0..<positional.size {
-            let t = fresh("a")
-            temps[i] = t
-            setup.append("ZynVal {t} = {boxed(positional[i])}; ")
+            bindBoxed(i, positional[i], temps, setup)
         }
         for a in named {
-            let t = fresh("a")
-            temps[names.indexOf(a.name)] = t
-            setup.append("ZynVal {t} = {boxed(a.value)}; ")
+            bindBoxed(sig.params.map({ p -> p.name }).indexOf(a.name), a.value, temps, setup)
         }
+    }
+
+    // The C array of a call's arguments
+    fn argArray(values: List<String>): String = if values.isEmpty() { "NULL" } else { "(ZynVal[])\{{values.joinToString(", ")}\}" }
+
+    // A constructor's arguments, in parameter order: the setup code and the C array
+    fn constructorArgs(params: List<Param>, sig: Sig, positional: List<Expr>, named: List<NamedArg>, at: Pos): Code {
+        let setup = StringBuilder()
+        let temps = mutableMapOf<Int, String>()
+        let optional = named.filter({ a -> nc.checker.loader.optionalArgs.contains(a.value.id()) })
+        bindArgs(sig, positional, if optional.isEmpty() { named } else { named.filter({ a -> !optional.contains(a) }) }, temps, setup)
         let values = mutableListOf<String>()
-        for i in 0..<names.size {
-            let t = temps[i]
-            if t != null {
-                values.add(t)
-            } else {
-                let d = defaults[i] ?? compileError("Missing argument '{names[i]}'", at)
-                values.add(boxed(d))
+        for i in 0..<params.size {
+            let sometimes = optional.find({ a -> a.name == params[i].name })
+            if sometimes != null {
+                let given = optionalArg(sometimes.value)
+                let d = params[i].default ?? compileError("Missing argument '{params[i].name}'", at)
+                let t = fresh("a")
+                let otherwise = inDefault(params, sig, i, false, temps, null, d, { -> boxed(d) })
+                setup.append("ZynVal {t} = ({expr(given.condition)}) ? {boxed(given.value)} : {otherwise}; ")
+                temps[i] = t
             }
+            values.add(temps[i] ?? defaultValue(params, sig, i, false, temps, null, setup, at))
         }
-        let array = if values.isEmpty() { "NULL" } else { "(ZynVal[])\{{values.joinToString(", ")}\}" }
-        return Code(setup.toString(), array)
+        return Code(setup.toString(), argArray(values))
+    }
+
+    // The value of a parameter that a call leaves out: its default, in a temporary unless it's a literal. [typed]
+    // parameters have their C types, others are ZynVals; [receiver] is `this` in the function, if it has one
+    fn defaultValue(params: List<Param>, sig: Sig, i: Int, typed: Bool, temps: MutableMap<Int, String>, receiver: NVar?, setup: StringBuilder, at: Pos): String {
+        let d = params[i].default ?? compileError("Missing argument '{params[i].name}'", at)
+        let pc = if typed { cType(sig.params[i].type, d.pos()) } else { "ZynVal" }
+        let value = inDefault(params, sig, i, typed, temps, receiver, d, { -> if typed { adapt(valueOf(d), valueCType(d), pc) } else { boxed(d) } })
+        if isLiteral(d) {
+            temps[i] = value
+            return value
+        }
+        let t = fresh("a")
+        temps[i] = t
+        setup.append("{pc} {t} = {value}; ")
+        return t
+    }
+
+    // Compiles [d], the default of parameter [i], as if where its function is declared: it sees the parameters before
+    // it, whose values are in [temps], and nothing around the call
+    fn inDefault(params: List<Param>, sig: Sig, i: Int, typed: Bool, temps: Map<Int, String>, receiver: NVar?, d: Expr, make: () -> String): String {
+        let outer = scopes.toList()
+        let outerThis = thisVar
+        let outerCells = cellNames
+        let own = mutableMapOf<String, NVar>()
+        for k in 0..<i {
+            let c = temps[k] ?? continue
+            let type = sig.params[k].type
+            own[params[k].name] = NVar(c, type, if typed { cType(type, d.pos()) } else { "ZynVal" })
+        }
+        scopes.clear()
+        scopes.addAll([mutableMapOf<String, NVar>(), own])
+        thisVar = receiver
+        cellNames = capturedInside([ExprStmt(d, d.pos(), 0)])
+        let value = make()
+        scopes.clear()
+        scopes.addAll(outer)
+        thisVar = outerThis
+        cellNames = outerCells
+        return value
     }
 
     fn declareNamed(name: String, cName: String, type: Type) {
@@ -1500,6 +1558,9 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     fn bind(name: String, v: NVar) {
         scopes[scopes.size - 1][name] = v
     }
+
+    // Where the value of [v] is
+    fn place(v: NVar, name: String, at: Pos): String = if v.early { "(*zyn_ready({v.cell ?? ""}, {cString(name)}, {ln(at)}))" } else { v.c }
 
     // Every Zyn variable gets a unique C name, so `let x = x + 1` in a nested block works
     fn declare(name: String, type: Type): String {
@@ -1585,10 +1646,21 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             sb.appendLine("{indent}ZynVal* {cell} = zyn_cell(ZYN_NULLV);")
             bind(f.name, NVar("(*{cell})", nc.functionTypeOf(f), "ZynVal", cell, f))
         }
+        // The variables of this block that they use are declared later: those live in cells too
+        let shared = if topLevel && scopes.size == 1 { [] } else { sharedWithNested(list, nested) }
+        pushScope()
+        for d in shared {
+            let cell = fresh("zl_{d.name}")
+            sb.appendLine("{indent}ZynVal* {cell} = zyn_cell(ZYN_MISSINGV);")
+            let type = nc.checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos)
+            bind(d.name, NVar("(*{cell})", type, "ZynVal", cell, early = true))
+            earlyCells[d.id] = cell
+        }
         for f in nested {
             let v = lookupTyped(f.name) ?? compileError("'{f.name}' was never declared", f.pos)
             sb.appendLine("{indent}{v.c} = {closure(f.name, f.params.map({ p -> p.name }), nc.functionTypeOf(f), f.body, f)};")
         }
+        popScope()
         for s in list {
             if !(s is FnDecl) {
                 statement(s, sb, indent)
@@ -1665,6 +1737,12 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let value = adapt(valueOf(d.value), valueCType(d.value), type)
         if topLevel && scopes.size == 1 {
             sb.appendLine("{indent}{global(d).c} = {value};")
+            return
+        }
+        let early = earlyCells[d.id]
+        if early != null {
+            sb.appendLine("{indent}*{early} = {adapt(value, type, "ZynVal")};")
+            bind(d.name, NVar("(*{early})", letType, "ZynVal", early))
         } else if d.mutable && cellNames.containsKey(d.name) {
             // A var that a lambda captures lives in a cell, shared with the lambda
             let cell = fresh("zl_{d.name}")
@@ -1783,14 +1861,15 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             _ -> found = lookupTyped(targetName)
         }
         let v = found ?? compileError("Unknown variable '{targetName}'", target.pos())
+        let c = place(v, targetName, at)
         if op.type == EQ {
-            sb.appendLine("{indent}{v.c} = {adapt(valueOf(value), valueCType(value), v.storage)};")
+            sb.appendLine("{indent}{c} = {adapt(valueOf(value), valueCType(value), v.storage)};")
             return
         }
         let leftType = norm(v.type)
-        let current = adapt(v.c, v.storage, cType(v.type, at))
+        let current = adapt(c, v.storage, cType(v.type, at))
         let result = arithmetic(opOf(op.type), current, leftType, expr(value), norm(typeOf(value)), leftType, at)
-        sb.appendLine("{indent}{v.c} = {adapt(result, cType(v.type, at), v.storage)};")
+        sb.appendLine("{indent}{c} = {adapt(result, cType(v.type, at), v.storage)};")
     }
 
     // The loop a break or continue leaves: the one its label names, or the innermost
@@ -1966,7 +2045,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     return top(topDecl, name)
                 }
                 if v != null {
-                    return Code(v.c, v.storage)
+                    return Code(place(v, name, at), v.storage)
                 }
                 compileError("Unknown variable '{name}'", at)
             }
@@ -2417,7 +2496,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             match target {
                 ClassTarget(info) -> {
                     let ctor = info.ctorSig ?? compileError("This class was never type-checked", c.pos)
-                    let args = orderedArgs(ctor.params.map({ p -> p.name }), c.args, c.named, info.decl.params.map({ cp -> cp.param.default }), c.pos)
+                    let args = constructorArgs(info.decl.params.map({ cp -> cp.param }), ctor, c.args, c.named, c.pos)
                     return Code("(\{ {args.text}zyn_at({ln(c.pos)}); {nc.used("zc_{nc.cls(info)}")}({args.ctype}); \})", "ZynVal")
                 }
                 _ -> return Code(constructorCall(c, targetKey(target)), "ZynVal")
@@ -2501,8 +2580,6 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     // obj.method(...), method(...) on this, or super.method(...)
     fn methodCall(c: CallNode, m: MethodInfo): Code {
         let msig = nc.checker.methodSigOf(m)
-        let names = msig.params.map({ p -> p.name })
-        let defaults = m.decl().params.map({ p -> p.default })
         let positional = nc.checker.packVarargs(msig, c, c.args)
         let r = fresh("recv")
         var safe = false
@@ -2511,19 +2588,41 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             Get(obj, _, _, isSafe, _) -> {
                 safe = isSafe
                 if obj is SuperExpr {
-                    let args = orderedArgs(names, positional, c.named, defaults, c.pos)
-                    return Code("(\{ {args.text}zyn_invoke({nc.methodFn(m)}, {thisBoxed(c.pos)}, {args.ctype}, {ln(c.pos)}); \})", "ZynVal")
+                    let self = thisBoxed(c.pos)
+                    let args = methodArgs(m, msig, positional, c, { d, before -> "zyn_invoke({nc.methodFn(d)}, {self}, {before}, {ln(c.pos)})" })
+                    return Code("(\{ {args.text}zyn_invoke({nc.methodFn(m)}, {self}, {args.ctype}, {ln(c.pos)}); \})", "ZynVal")
                 }
                 receiver = boxed(obj)
             }
             _ -> receiver = thisBoxed(c.pos)
         }
-        let args = orderedArgs(names, positional, c.named, defaults, c.pos)
+        let args = methodArgs(m, msig, positional, c, { d, before -> "zyn_method({r}, {nc.slots[d.decl().name] ?? 0}, {before}, {ln(c.pos)})" })
         let callText = "zyn_method({r}, {nc.slots[m.decl().name] ?? 0}, {args.ctype}, {ln(c.pos)})"
         if !safe {
             return Code("(\{ ZynVal {r} = {receiver}; {args.text}{callText}; \})", "ZynVal")
         }
         return Code("(\{ ZynVal {r} = {receiver}; zyn_is_null({r}) ? ZYN_NULLV : (\{ {args.text}{callText}; \}); \})", "ZynVal")
+    }
+
+    // The arguments of a call of the method [m]: the setup code and the C array. A parameter it leaves out has the value
+    // of the hidden method for its default (see Checker.addDefaultMethods), which [default] calls with the arguments
+    // before it, or is a literal
+    fn methodArgs(m: MethodInfo, sig: Sig, positional: List<Expr>, c: CallNode, default: (MethodInfo, String) -> String): Code {
+        let setup = StringBuilder()
+        let temps = mutableMapOf<Int, String>()
+        bindArgs(sig, positional, c.named, temps, setup)
+        let params = m.decl().params
+        let values = mutableListOf<String>()
+        for i in 0..<params.size {
+            let hidden = if temps[i] == null { nc.checker.findDefaultMethod(m.owner.type(), defaultMethodName(m.decl().name, i)) } else { null }
+            if hidden != null {
+                let t = fresh("a")
+                setup.append("ZynVal {t} = {default(hidden, argArray(values))}; ")
+                temps[i] = t
+            }
+            values.add(temps[i] ?? defaultValue(params, sig, i, false, temps, null, setup, c.pos))
+        }
+        return Code(setup.toString(), argArray(values))
     }
 
     // "hey".shout(), shout("hey"), "hey" |> shout, or shout() on this: a C function with the receiver first
@@ -2564,7 +2663,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         let values = mutableListOf<String>()
         for i in 0..<sig.params.size {
-            values.add(temps[i] ?? defaultValue(decl, sig, i, c.pos))
+            values.add(temps[i] ?? defaultValue(decl.params, sig, i, true, temps, NVar(r, recvType, if safe { "ZynVal" } else { recvC }), setup, c.pos))
         }
         if !safe {
             let callText = "{f}({([r] + values).joinToString(", ")})"
@@ -2583,12 +2682,6 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         setup.append("{pc} {t} = {adapt(valueOf(a), valueCType(a), pc)}; ")
     }
 
-    // The default value of parameter [i] of a fn, with its C type
-    fn defaultValue(decl: FnNode, sig: Sig, i: Int, at: Pos): String {
-        let d = decl.params[i].default ?? compileError("Missing argument '{decl.params[i].name}'", at)
-        return adapt(valueOf(d), valueCType(d), cType(sig.params[i].type, d.pos()))
-    }
-
     // Calls a function value with [args], which run in order. The result is a ZynVal
     fn callValue(f: String, args: List<Expr>, at: Pos): Code {
         let fv = fresh("f")
@@ -2600,8 +2693,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             temps.add(t)
             setup.append("ZynVal {t} = {boxed(a)}; ")
         }
-        let argArray = if temps.isEmpty() { "NULL" } else { "(ZynVal[])\{{temps.joinToString(", ")}\}" }
-        return Code("(\{ {setup}zyn_call({fv}, {argArray}, {ln(at)}); \})", "ZynVal")
+        return Code("(\{ {setup}zyn_call({fv}, {argArray(temps)}, {ln(at)}); \})", "ZynVal")
     }
 
     // Arguments in the order written, into ZynVal temporaries, by parameter index
@@ -2611,55 +2703,35 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         setup.append("ZynVal {t} = {boxed(a)}; ")
     }
 
-    // A call to a fn declared inside another: named and default arguments are sorted out here
+    // A call to a fn declared inside another: named arguments are sorted out here. The fn works out the defaults of
+    // the ones that are left out, as they can use the variables around it (see closure)
     fn nestedCall(c: CallNode, v: NVar): Code {
         let f = v.nested ?? compileError("Not a nested fn", c.pos)
         let sig = nc.fnSig(f)
         let setup = StringBuilder()
         let temps = mutableMapOf<Int, String>()
-        let positional = nc.checker.packVarargs(sig, c, c.args)
-        for i in 0..<positional.size {
-            bindBoxed(i, positional[i], temps, setup)
-        }
-        for a in c.named {
-            bindBoxed(sig.params.map({ p -> p.name }).indexOf(a.name), a.value, temps, setup)
-        }
-        let args = mutableListOf<String>()
-        for i in 0..<sig.params.size {
-            let t = temps[i]
-            if t != null {
-                args.add(t)
-            } else {
-                args.add(boxed(f.params[i].default ?? compileError("Missing argument '{f.params[i].name}'", c.pos)))
-            }
-        }
-        let argArray = if args.isEmpty() { "NULL" } else { "(ZynVal[])\{{args.joinToString(", ")}\}" }
-        return Code("(\{ {setup}zyn_call({v.c}, {argArray}, {ln(c.pos)}); \})", "ZynVal")
+        bindArgs(sig, nc.checker.packVarargs(sig, c, c.args), c.named, temps, setup)
+        let args = (0..<sig.params.size).map({ i -> temps[i] ?? "ZYN_MISSINGV" })
+        return Code("(\{ {setup}zyn_call({v.c}, {argArray(args)}, {ln(c.pos)}); \})", "ZynVal")
     }
 
     // Makes a function value: a new C function for [body], plus the outer variables it uses (their values, or their
     // cells for shared `var`s), kept in the function value
     fn closure(name: String, paramNames: List<String>, type: Type, body: Block, decl: FnNode?): String {
-        let used = usedNames(body.statements)
-        if decl != null {
-            for p in decl.params {
-                let d = p.default
-                if d != null {
-                    for n, _ in usedNamesIn(d) {
-                        used[n] = true
-                    }
-                }
+        let used = if decl != null { outsideNames(decl) } else { usedNames(body.statements) }
+        if decl == null {
+            for p in paramNames {
+                used.remove(p)
             }
         }
-        for p in paramNames {
-            used.remove(p)
-        }
+        let defaults = decl?.params?.map({ p -> p.default }) ?? []
         // `this` is captured too when there is one, as "this" (not a Zyn name, so it can't clash)
         let captureNames = mutableListOf<String>()
         let captureVars = mutableMapOf<String, NVar>()
-        for n, _ in used {
-            let v = lookupLocal(n)
-            if v != null {
+        for word, _ in used {
+            // (Using a `lazy let` is using the hidden variable that has its value)
+            for n in [word, "__lazy_{word}"] {
+                let v = lookupLocal(n) ?? continue
                 captureNames.add(n)
                 captureVars[n] = v
             }
@@ -2690,7 +2762,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             if n == "this" {
                 gen.thisVar = NVar("self->caps[{i}]", v.type, "ZynVal")
             } else if v.cell != null {
-                gen.bind(n, NVar("(*(ZynVal*)self->caps[{i}].p)", v.type, "ZynVal", "((ZynVal*)self->caps[{i}].p)", v.nested))
+                gen.bind(n, NVar("(*(ZynVal*)self->caps[{i}].p)", v.type, "ZynVal", "((ZynVal*)self->caps[{i}].p)", v.nested, v.early))
             } else {
                 gen.bind(n, NVar("self->caps[{i}]", v.type, "ZynVal"))
             }
@@ -2710,7 +2782,14 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             let p = paramNames[i]
             let pc = cType(paramTypes[i], body.pos)
             let local = fresh("zl_{p}")
-            sb.appendLine("    {pc} {local} = {adapt("args[{i}]", "ZynVal", pc)};")
+            let given = adapt("args[{i}]", "ZynVal", pc)
+            let d = if i < defaults.size { defaults[i] } else { null }
+            if d != null {
+                // Left out by the call (see nestedCall)
+                sb.appendLine("    {pc} {local} = args[{i}].tag == ZYN_MISSING ? {adapt(gen.valueOf(d), gen.valueCType(d), pc)} : {given};")
+            } else {
+                sb.appendLine("    {pc} {local} = {given};")
+            }
             if receives && i == 0 {
                 gen.thisVar = NVar(local, plainParam(paramTypes[i]), pc)
             } else {
@@ -2764,25 +2843,8 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     fn constructorCall(c: CallNode, key: ShapeKey?): String {
         let sig = nc.checker.callSigs[c.id] ?? compileError("This call was never type-checked", c.pos)
         let params = (if key != null { nc.recordParams[key] } else { null }) ?? compileError("This type was never declared", c.pos)
-        let setup = StringBuilder()
-        let temps = mutableMapOf<Int, String>()
-        for i in 0..<c.args.size {
-            bindBoxed(i, c.args[i], temps, setup)
-        }
-        for a in c.named {
-            bindBoxed(sig.params.map({ p -> p.name }).indexOf(a.name), a.value, temps, setup)
-        }
-        let values = mutableListOf<String>()
-        for i in 0..<sig.params.size {
-            let t = temps[i]
-            if t != null {
-                values.add(t)
-            } else {
-                values.add(boxed(params[i].default ?? compileError("Missing argument '{params[i].name}'", c.pos)))
-            }
-        }
-        let array = if values.isEmpty() { "NULL" } else { "(ZynVal[])\{{values.joinToString(", ")}\}" }
-        return "(\{ {setup}zyn_record(&{nc.shape(key, c.pos)}, {array}); \})"
+        let args = constructorArgs(params, sig, c.args, c.named, c.pos)
+        return "(\{ {args.text}zyn_record(&{nc.shape(key, c.pos)}, {args.ctype}); \})"
     }
 
     // user.copy(age = 37): values not given are taken from the original
@@ -3210,7 +3272,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         let argList = mutableListOf<String>()
         for i in 0..<sig.params.size {
-            argList.add(temps[i] ?? defaultValue(f, sig, i, c.pos))
+            argList.add(temps[i] ?? defaultValue(f.params, sig, i, true, temps, null, setup, c.pos))
         }
         let callText = "{nc.cName(f)}({argList.joinToString(", ")})"
         let ret = nc.cReturn(sig.ret, c.pos)

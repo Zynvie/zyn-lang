@@ -5,7 +5,7 @@
 //
 // Sets of names are maps to true, which keep the order names were first added in.
 
-import syntax.ast.{Expr, TemplatePart, Block, Stmt}
+import syntax.ast.{Expr, TemplatePart, Block, Stmt, FnNode, LetDecl}
 
 // Every name read or assigned anywhere inside [stmts], including inside nested lambdas
 fn usedNames(stmts: List<Stmt>): MutableMap<String, Bool> {
@@ -14,6 +14,48 @@ fn usedNames(stmts: List<Stmt>): MutableMap<String, Bool> {
         namesInStmt(s, names)
     }
     return names
+}
+
+// The names a nested fn uses from outside: in its body, and in its parameters' defaults, which see the parameters before
+// them. (It can have more than those, like names it declares itself)
+fn outsideNames(f: FnNode): MutableMap<String, Bool> {
+    let names = usedNames(f.body.statements)
+    for p in f.params {
+        names.remove(p.name)
+    }
+    for i in 0..<f.params.size {
+        let d = f.params[i].default ?? continue
+        for name, _ in usedNamesIn(d) {
+            if f.params.take(i).all({ p -> p.name != name }) {
+                names[name] = true
+            }
+        }
+    }
+    return names
+}
+
+// The variables of a block, [list], that the nested fns in it use. The fns are made as the block starts, so that they can
+// be called before their line and call each other; the variables are declared later, so they need cells made before
+fn sharedWithNested(list: List<Stmt>, nested: List<FnNode>): List<LetDecl> {
+    if nested.isEmpty() {
+        return []
+    }
+    let names = mutableMapOf<String, Bool>()
+    for f in nested {
+        for name, _ in outsideNames(f) {
+            names[name] = true
+            // A `lazy let` has its value in a hidden variable
+            names["__lazy_{name}"] = true
+        }
+    }
+    let shared = mutableListOf<LetDecl>()
+    for s in list {
+        match s {
+            LetStmt(d) if names.containsKey(d.name) -> shared.add(d)
+            _ -> {}
+        }
+    }
+    return shared
 }
 
 fn usedNamesIn(e: Expr): MutableMap<String, Bool> {

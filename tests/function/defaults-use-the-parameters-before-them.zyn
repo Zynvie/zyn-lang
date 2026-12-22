@@ -1,0 +1,75 @@
+// A default is worked out for each call that leaves the argument out, from the parameters before it, and with the names
+// where the function is declared, not those around the call
+
+var count = 0
+
+fn next(name: String): Int {
+    count += 1
+    print("{name}{count} ")
+    return count
+}
+
+fn area(width: Int, height: Int = width * 2): String = "{width}x{height}"
+
+fn label(id: Int, text: String = "item {id}", copies: List<String> = [text, text]): String = "{id}: {text} {copies}"
+
+// The arguments first, as written, and then the defaults, in the order of the parameters
+fn order(a: Int = next("a"), b: Int = next("b") + a, c: Int = next("c") + b): String = "{a} {b} {c}"
+
+fn withFirst<T>(first: T, rest: List<T> = [first]): List<T> = rest + [first]
+
+fn apply(a: Int, change: (Int) -> Int = { x -> x + a }): Int = change(10)
+
+fn Int.stepped(step: Int = this * 2, end: Int = step + this): Int = this + step + end
+
+fn describe(): String = "the file's"
+
+fn pick(id: Int, text: String = describe()): String = "{id} {text}"
+
+let limit = 7
+
+data Window(rows: Int = limit, columns: Int = rows + 1, title: String = "{rows} by {columns}")
+
+enum Shape {
+    Rectangle(width: Int, height: Int = width, area: Int = width * height)
+    Empty
+}
+
+class Box(let size: Int, let half: Int = size / 2) {
+    fn grown(by: Int = size, times: Int = by + half): Int = size + by * times
+}
+
+open class Base(let a: Int, let b: Int = a * 2)
+
+class Child(let c: Int) : Base(c)
+
+fn main() {
+    println(area(3))
+    println(area(3, 1))
+    let width = 100
+    println(area(5, width))
+    println(label(1))
+    println(label(copies = ["z"], id = 2))
+
+    println(order())
+    println(order(c = next("arg")))
+    println(order(b = 5))
+
+    println(withFirst(1))
+    println(withFirst("s"))
+    println(apply(5))
+    println(3.stepped())
+    println(3.stepped(end = 1))
+
+    fn describe(): String = "main's"
+    println("{pick(1)}, not {describe()}")
+
+    println(Window())
+    println(Window(columns = 9))
+    println(Shape.Rectangle(3))
+    println(Shape.Rectangle(3, area = 1))
+    println(Box(6).half)
+    println(Box(6).grown())
+    println(Box(6).grown(times = 1))
+    println(Child(3).b)
+}

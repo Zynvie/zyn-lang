@@ -7,6 +7,10 @@
 import std.concurrent.{Condition, Lock, Task}
 import report.{StopError}
 
+// Set where there are no threads (the playground, in WebAssembly): a task runs inside the call that starts it, to its
+// end. Then there are no turns to take
+var tasksRunAtOnce = false
+
 // A task the program started: the thread running it, and how it ended
 class InterpTask(let task: Task<StopError?>) {
     // Set once something awaits it: then its error isn't reported when the program ends
@@ -29,6 +33,9 @@ class Turns {
 
     // Waits for this thread's turn
     fn take() {
+        if tasksRunAtOnce {
+            return
+        }
         lock.lock()
         let mine = next
         next += 1
@@ -40,6 +47,9 @@ class Turns {
 
     // Ends this thread's turn, for the next one waiting
     fn give() {
+        if tasksRunAtOnce {
+            return
+        }
         lock.lock()
         serving += 1
         changed.notifyAll()
@@ -48,6 +58,9 @@ class Turns {
 
     // Lets the threads waiting for a turn run first, if there are any
     fn pass() {
+        if tasksRunAtOnce {
+            return
+        }
         lock.lock()
         let others = next - serving > 1
         lock.unlock()

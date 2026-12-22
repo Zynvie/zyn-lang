@@ -1148,7 +1148,7 @@ private class FlowReader(let chars: List<Char>, var i: Int, var line: Int) {
 // The T that the YAML [text] holds, or what's wrong with it and where: "services[1].port: expected an Int, found
 // "abc"". See std.schema for how data types, enums and distinct types are read
 fn decodeYaml<T>(text: String, schema: Schema<T>): Result<T, String> {
-    let yaml = try parseYaml(text)
+    let yaml = try parseYaml(text).mapErr({ e -> __parseProblem(e, "The text", "YAML", schema.node) })
     return fromPlain<T>(plainYaml(yaml))
 }
 

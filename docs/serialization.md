@@ -237,7 +237,7 @@ Text from the environment and flags is read as the number, `Bool`, enum or list 
 
 ## Secrets
 
-A `Secret<T>` holds a value that must never be shown, like an API key or a password. Printed, logged, put in a string, shown by a failed `assert`, in the REPL or in the debugger, it's `***`. `reveal()` gives the value, for the one place that needs it. A config file, an environment variable or a flag fills a `Secret` field like any other, and a value that's wrong doesn't show in the error:
+A `Secret<T>` holds a value that must never be shown, like an API key or a password. Printed, logged, put in a string, shown by a failed `assert`, in the REPL or in the debugger, it's `***`. `reveal()` gives the value, for the one place that needs it. A config file, an environment variable or a flag fills a `Secret` field like any other. An error about a type with a `Secret` in it never quotes the data, wherever a mistake put it, so it can go in a log:
 
 ```zyn
 import std.config.{loadConfig}
@@ -254,6 +254,9 @@ println(config)
 println("Calling {config.api.url} with {config.api.key}")
 println(config.api.key.reveal().length)
 println(loadConfig<Config>("app.toml", flags = ["--pin=12ab"]))
+
+writeFile("broken.toml", "[api]\nkey = sk-live-4f9a\n").unwrap()
+println(loadConfig<Config>("broken.toml"))
 ```
 
 ```
@@ -261,7 +264,10 @@ Config(name=shop, api=Api(url=https://api.example.com, key=***), pin=null)
 Calling https://api.example.com with ***
 12
 Err(pin (from --pin): expected an Int, found a string)
+Err(broken.toml isn't valid TOML (line 2: what's there isn't shown, since a Secret is read from it))
 ```
+
+The same goes for `decodeJson` and the other formats, `parseArgs`, and the typed requests of `std.http`, whose errors leave out the answer's body if a `Secret` was sent or is read from it. A value for a field that isn't a `Secret` is still shown (`port: expected an Int, found "abc"`), except in CSV, where a comma too many moves values to the next column.
 
 Writing a value that holds a `Secret` with `toJson`, `toToml`, `toYaml`, `toCsv` or `toPlain` is a compile error, which says where the `Secret` is:
 

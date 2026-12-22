@@ -570,3 +570,27 @@ fn customToString(statements: List<Stmt>, typeName: String): FnNode? {
     }
     return null
 }
+
+// An argument that's only given when a condition holds: the condition and the value of `if g { value } else { ... }`
+// (see ModuleLoader.optionalArgs)
+data OptionalArg(condition: Expr, value: Expr)
+
+fn optionalArg(e: Expr): OptionalArg = match e {
+    IfExpr(condition, then, _, _, _) -> match then.statements[0] {
+        ExprStmt(value, _, _) -> OptionalArg(condition, value)
+        _ -> panic("Not an optional argument")
+    }
+    _ -> panic("Not an optional argument")
+}
+
+// 5, -5, "text", true, 'a' or null
+fn isLiteral(e: Expr): Bool = match e {
+    IntLit(_, _, _) -> true
+    FloatLit(_, _, _) -> true
+    StringLit(_, _, _) -> true
+    BoolLit(_, _, _) -> true
+    CharLit(_, _, _) -> true
+    NullLit(_, _) -> true
+    Unary(_, operand, _, _) -> operand is IntLit
+    _ -> false
+}

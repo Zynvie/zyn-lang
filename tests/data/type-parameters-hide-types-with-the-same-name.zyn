@@ -1,0 +1,62 @@
+// In a generic declaration, a type parameter is what its name means, even if a type of the program has that name
+// (as Result's T and E do here)
+
+data E(name: String)
+data T(value: Int)
+class K(let n: Int)
+
+fn half(n: Int): Result<Int, String> = if n % 2 == 0 { Ok(n / 2) } else { Err("odd {n}") }
+fn maybe(n: Int?): Result<Int?, String> = Ok(n)
+
+class Box<K>(var k: K) {
+    fn set(value: K) {
+        k = value
+    }
+    fn mapped<E>(f: (K) -> E): Box<E> {
+        let made: E = f(k)
+        return Box(made)
+    }
+}
+data Pair2<T, E>(a: T, b: E) {
+    fn toString(): String = "{a} & {b}"
+}
+enum Tree<E> {
+    Leaf(value: E)
+    Node(left: Tree<E>, right: Tree<E>)
+}
+typealias Table<K, T> = Map<K, T>
+typealias Same<T> = T
+
+fn first<K>(items: List<K>, other: K? = null): K {
+    let found: K = other ?? items[0]
+    let inner = { x: K -> x }
+    fn again(x: K): K = inner(x)
+    return again(found)
+}
+fn T.twice<T>(): List<T> = [this, this]
+fn sum(t: T, e: E): Int = t.value + e.name.length
+fn same(x: Same<Int>): Same<Int> = x
+fn sizes(t: Table<String, Int>): Int = t.size
+
+fn main() {
+    println(half(3))
+    println(half(4))
+    println(maybe(null))
+    println(E("x"))
+    let box = Box(1)
+    box.set(2)
+    box.k = 3
+    println(box.k)
+    println(box.mapped({ n -> "n{n}" }).k)
+    println(Pair2(1, "b"))
+    println(Pair2("x", 2).copy(a = "y"))
+    println(Node(Leaf(1), Leaf(2)))
+    println(first([T(1)]))
+    println(first(["a"], null))
+    println(5.twice())
+    println(T(2).twice())
+    println(sum(T(2), E("abc")))
+    println(same(4))
+    println(sizes(["a": 1]))
+    println(K(4).n)
+}

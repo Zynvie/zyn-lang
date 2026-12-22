@@ -2347,7 +2347,7 @@ fn generatedModules(project: Project?, root: String): Map<String, String> {
 data JvmBuild(runtime: String, classes: String, mainClass: String)
 
 // Compiles a type-checked program for the JVM: gen/jvm.zyn writes Java, which javac compiles (once for each version
-// of the Java: the classes are kept in ~/.zyn/jvm-run)
+// of the Java and its .zyn lines, which errors show: the classes are kept in ~/.zyn/jvm-run)
 fn compileForJvm(target: Program, checked: Checked): JvmBuild {
     let files = programFiles(checked.checker, checked.program, checked.prelude, target.name)
     let compiler = JvmCompiler(checked.checker, target.name, target.basePackage)
@@ -2368,12 +2368,10 @@ fn compileForJvm(target: Program, checked: Checked): JvmBuild {
     all.append(classpathText([runtime] + target.classpath))
     all.append("\n--release {release}")
     for f in javaFiles {
-        all.append("\n// ")
-        all.append(f.path)
-        all.append("\n")
+        all.append("\n// {f.path} {f.zynFile}\n")
         for l in f.lines {
             all.append(l.text)
-            all.append("\n")
+            all.append(" //{l.line}\n")
         }
     }
     let out = "{zynHome()}/jvm-run/{hashName(all.toString())}"

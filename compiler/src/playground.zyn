@@ -1,6 +1,7 @@
 // The playground on Zyn's docs site. Zig compiles this to WebAssembly (compiler/playground/build.sh), and the page runs
 // it in the browser: it checks a program and runs it with the interpreter, showing what `zyn run` (or `zyn test`)
-// shows. There's no file system, network, process or thread there, so programs that need one get an error.
+// shows. There's no file system, network or process there, so programs that need one get an error. There are no threads
+// either: a task runs to its end when it's started.
 //
 //     playground run <program>     the program is the argument's text
 //     playground test <program>
@@ -14,6 +15,7 @@ import check.modules.{ModuleLoader}
 import check.builtins.{PRELUDE, PRELUDE_FILE}
 import check.symbols.{Problem}
 import interp.run.{interpret}
+import interp.tasks.{tasksRunAtOnce}
 
 let FILE = "main.zyn"
 let MAX_ERRORS = 20
@@ -62,6 +64,7 @@ fn play(text: String, testMode: Bool): Int {
         eprintln("Error: the playground can't use {if checker.usesJava { "Java classes" } else { "C headers" }}: run this with zyn on your computer")
         return 64
     }
+    tasksRunAtOnce = true
     return interpret(checker.loader, program, prelude, FILE, testMode, [], false).exitCode
 }
 

@@ -4,7 +4,7 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, isRecordName, Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, functionTypeText}
+import syntax.ast.{labels, isRecordName, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, functionTypeText}
 import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, isStdCode}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
@@ -156,6 +156,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     var fnDefers = mutableListOf<Deferred>()
     // Names of data types, enums and classes declared by the program
     let userTypes: MutableMap<String, Bool> = parent?.userTypes ?? mutableMapOf<String, Bool>()
+    // Names of type parameters, anywhere in the program
+    let typeParamNames: MutableMap<String, Bool> = parent?.typeParamNames ?? mutableMapOf<String, Bool>()
     // While compiling (see comptime.zyn): only declarations and comptime lets run, and files are read from the
     // folder of the code that reads them
     var comptimeOnly = false
@@ -539,7 +541,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         for s in statements {
             match s {
                 ClassDecl(c) -> classes.add(c)
-                TypeAliasDecl(t) -> define(here, t.name, ZAlias(t, here), false, t.pos, null)
+                TypeAliasDecl(t) -> define(here, t.name, ZAlias(t, typeParamScope(here, t.typeParams)), false, t.pos, null)
                 _ -> {}
             }
         }
@@ -843,6 +845,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             if already == null || already.value != value {
                 define(here, n.name, value, false, n.pos, null)
             }
+            // The same variable as in the module: changes to a `var` are seen on both sides
+            here.values[n.name] = found
             // Importing an enum brings its variants too
             if value is EnumType {
                 for variant in value.variants.keys {
@@ -885,6 +889,38 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         userTypes[name] = true
     }
 
+    // The scope for what a declaration with [typeParams] holds: [scope], with their names meaning no other type
+    fn typeParamScope(scope: Env, typeParams: List<TypeParam>): Env {
+        if typeParams.isEmpty() {
+            return scope
+        }
+        let inner = newEnv(scope)
+        inner.typeParams = typeParams.map({ p -> p.name })
+        for name in inner.typeParams {
+            typeParamNames[name] = true
+        }
+        return inner
+    }
+
+    // True if [name] is the name of a type of the program, and of no type parameter, in [scope]
+    fn isUserTypeName(name: String, scope: Env): Bool {
+        if !userTypes.containsKey(name) {
+            return false
+        }
+        if !typeParamNames.containsKey(name) {
+            return true
+        }
+        var current: Env? = scope
+        while current != null {
+            let e = current ?? scope
+            if e.typeParams.contains(name) {
+                return false
+            }
+            current = e.parent
+        }
+        return true
+    }
+
     fn defineType(stmt: Stmt) {
         match stmt {
             DataDecl(d) -> {
@@ -900,7 +936,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 if shared != null {
                     define(here, d.name, shared, false, d.pos, null)
                 } else {
-                    let shape = Shape(d.name, if isRecordName(d.name) { "" } else { d.name }, d.fields, false, here)
+                    let shape = Shape(d.name, if isRecordName(d.name) { "" } else { d.name }, d.fields, false, typeParamScope(here, d.typeParams))
                     let made = Fn(Constructor(shape, here))
                     if isRecordName(d.name) {
                         recordConstructors[d.name] = made
@@ -910,6 +946,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             EnumDecl(d) -> {
                 let variants = mutableMapOf<String, Any?>()
+                let scope = typeParamScope(here, d.typeParams)
                 for v in d.variants {
                     let fields = v.fields
                     if fields != null {
@@ -920,7 +957,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                             }
                         }
                     }
-                    let shape = Shape(d.name, v.name, fields ?? [], true, here)
+                    let shape = Shape(d.name, v.name, fields ?? [], true, scope)
                     variants[v.name] = if fields == null { Record(shape, []) } else { Fn(Constructor(shape, here)) }
                 }
                 define(here, d.name, EnumType(d.name, variants), false, d.pos, null)
@@ -1010,10 +1047,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 group = g
             }
             let g = group ?? ExtGroup(decl.name, here)
-            g.functions.add(ExtFn(decl, here))
+            g.functions.add(ExtFn(decl, typeParamScope(here, decl.typeParams)))
             return
         }
-        let f = Fn(UserFn(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, here))
+        let f = Fn(UserFn(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, typeParamScope(here, decl.typeParams)))
         define(here, decl.name, f, false, decl.pos, null)
         // The check of a where condition, called from other files without an import
         if isHiddenName(decl.name) {
@@ -1072,7 +1109,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
             }
             let superclass = supers.find({ s -> !s.decl.isInterface })
-            let klass = ZClass(r.name, r, superclass, supers.filter({ s -> s.decl.isInterface }), here)
+            let klass = ZClass(r.name, r, superclass, supers.filter({ s -> s.decl.isInterface }), typeParamScope(here, r.typeParams))
             define(here, r.name, klass, false, r.pos, null)
             // A fake's class, made from other files without an import
             if isHiddenName(r.name) {
@@ -1118,7 +1155,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     fn bindMethod(obj: Any?, m: MethodRef): Fn {
         let d = m.decl
-        return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(obj, m.owner.env, m.owner)))
+        return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(obj, typeParamScope(m.owner.env, d.typeParams), m.owner)))
     }
 
     fn instantiate(klass: ZClass, args: List<Any?>, pos: Pos): ZObject {
@@ -1192,7 +1229,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // A toString() from a data type's or enum's body (or beside it in its file), bound to [value]
     fn recordToString(value: Record): Fn? {
-        let env = value.shape.env ?? return null
+        let own = value.shape.env ?? return null
+        let env = if own.typeParams.isEmpty() { own } else { own.parent ?? own }
         let here = env.values["toString"]
         let group = if here != null { groupOf(here.value) } else { null }
         if group == null {
@@ -1635,24 +1673,52 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         return Arity(0, -1)
     }
 
-    // The default of parameter [i], or ABSENT if it has none
-    fn defaultArg(callee: Any?, i: Int): Any? {
+    // The default of parameter [i], or ABSENT if it has none. [before] holds the arguments before it
+    fn defaultArg(callee: Any?, i: Int, before: List<Any?>): Any? {
         if callee is ZClass {
-            let d = callee.ctorParams[i].default
-            return if d != null { evaluateIn(callee.env, d) } else { ABSENT }
+            return defaultValue(callee.ctorParams, i, callee.env, before)
         }
         if callee is Fn {
             match callee.kind {
-                UserFn(_, params, _, _, _, _, closure) -> {
-                    let d = params[i].default
-                    return if d != null { evaluateIn(closure, d) } else { ABSENT }
+                UserFn(name, params, _, _, _, _, closure) -> {
+                    let owner = closure.ownerClass
+                    if params[i].default == null && owner != null {
+                        return inheritedDefault(owner, name, i, closure.thisValue, before)
+                    }
+                    return defaultValue(params, i, closure, before)
                 }
-                Constructor(shape, closure) -> {
-                    let d = shape.fields[i].default
-                    return if d != null { evaluateIn(closure, d) } else { ABSENT }
-                }
+                Constructor(shape, closure) -> return defaultValue(shape.fields, i, closure, before)
                 CopyOf(record) -> return record.values[i]
                 _ -> return ABSENT
+            }
+        }
+        return ABSENT
+    }
+
+    // The default of [params]' parameter [i], worked out where the function is declared: it sees the parameters before it
+    fn defaultValue(params: List<Param>, i: Int, env: Env, before: List<Any?>): Any? {
+        let d = params[i].default ?? return ABSENT
+        if isLiteral(d) {
+            return evaluate(d)
+        }
+        let scope = newEnv(env)
+        for k in 0..<i {
+            define(scope, params[k].name, before[k], false, params[k].pos, null)
+        }
+        return evaluateIn(scope, d)
+    }
+
+    // The default that a method without one of its own has from the method it overrides in [klass]'s supertypes
+    fn inheritedDefault(klass: ZClass, name: String, i: Int, receiver: Any?, before: List<Any?>): Any? {
+        let superclass = klass.superclass
+        for s in (if superclass != null { [superclass] } else { [] }) + klass.interfaces {
+            let own = s.ownMethods[name]
+            if own != null && own.params[i].default != null {
+                return defaultValue(own.params, i, thisScope(receiver, s.env, s), before)
+            }
+            let found = inheritedDefault(s, name, i, receiver, before)
+            if !(found is Absent) {
+                return found
             }
         }
         return ABSENT
@@ -1688,7 +1754,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 err("'{n.name}' is given twice", pos)
             }
             slots[i] = n.value
-            given[i] = true
+            // (An argument that's ABSENT is left to the parameter's default: see Checker.optionalArgs)
+            given[i] = !(n.value is Absent)
         }
         for i in 0..<names.size {
             if !given[i] && vararg && i == names.size - 1 {
@@ -1696,7 +1763,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 given[i] = true
             }
             if !given[i] {
-                let d = defaultArg(callee, i)
+                let d = defaultArg(callee, i, slots)
                 if d is Absent {
                     err("'{name}' is missing the argument '{names[i]}'", pos)
                 }
@@ -1776,7 +1843,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     matchesType(alias.decl.type, value, alias.env)
                 } else {
                     !(name == "Any" || name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" || name == "Map" || name == "MutableMap" ||
-                    userTypes.containsKey(name) || KNOWN_TYPES.contains(name))
+                    isUserTypeName(name, scope ?? here) || KNOWN_TYPES.contains(name))
                 }
             } else if name == "Any" {
                 true
@@ -1786,7 +1853,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 value is MutableMap<Any?, Any?>
             } else if name == "Set" || name == "MutableSet" {
                 value is ZSet
-            } else if userTypes.containsKey(name) {
+            } else if isUserTypeName(name, scope ?? here) {
                 isUserType(value, name, scope ?? here)
             } else if KNOWN_TYPES.contains(name) {
                 typeName(value) == name
@@ -2775,7 +2842,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         let named = mutableListOf<NamedValue>()
         for n in c.named {
-            let v = evaluate(n.value)
+            let v = if loader.optionalArgs.contains(n.value.id()) {
+                let given = optionalArg(n.value)
+                if evaluate(given.condition) == true { evaluate(given.value) } else { ABSENT }
+            } else {
+                evaluate(n.value)
+            }
             if flow != 0 {
                 return null
             }

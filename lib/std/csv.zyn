@@ -153,7 +153,7 @@ fn CsvTable.text(separator: Char = ','): String = writeRows([header] + rows, sep
 // left out (so a field gets its default, or null), unless it's text that can't be null. An error says which row
 // and field is wrong: "Row 3: age: expected an Int, found "abc""
 fn decodeCsv<T>(text: String, separator: Char = ',', schema: Schema<T>): Result<List<T>, String> {
-    let table = try parseCsvTable(text, separator)
+    let table = try parseCsvTable(text, separator).mapErr({ e -> __parseProblem(e, "The text", "CSV", schema.node) })
     let texts = textFields(schema.node)
     let made = mutableListOf<T>()
     for i in 0..<table.rows.size {
@@ -167,7 +167,11 @@ fn decodeCsv<T>(text: String, separator: Char = ',', schema: Schema<T>): Result<
         }
         match fromPlain<T>(fields, lenient = true) {
             Ok(item) -> made.add(item)
-            Err(message) -> return Err("Row {i + 1}: {message}")
+            // (A comma too many puts a Secret in the column of another field, so then no value is shown)
+            Err(message) -> {
+                let found = if schema.node.holdsSecret() { message.indexOf(", found ") } else { -1 }
+                return Err("Row {i + 1}: {if found >= 0 { message.substring(0, found) } else { message }}")
+            }
         }
     }
     return Ok(made)

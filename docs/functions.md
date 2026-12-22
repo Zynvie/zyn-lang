@@ -40,6 +40,17 @@ println(greet(greeting = "Hi", name = "Grace"))
 
 Unnamed arguments come before named ones.
 
+A default can be any expression. It's worked out for each call that leaves the argument out, and it can use the parameters before it:
+
+```zyn
+fn area(width: Int, height: Int = width): Int = width * height
+
+println(area(3))
+println(area(3, 5))
+```
+
+A method's defaults can also use the object (`this` and its members). When a class overrides a method, it can give a parameter a default of its own, or leave it out to keep the one it has.
+
 ## Where conditions
 
 A parameter's type can say more than its type: `where` adds a condition the value must meet, with `it` for the value. The condition is checked where the value comes in, and when it doesn't hold, the error points at the call, the line that's wrong, not at the function:

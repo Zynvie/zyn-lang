@@ -756,7 +756,7 @@ private class TomlReader(let chars: List<Char>) {
 // The T that the TOML [text] holds, or what's wrong with it and where: "server.port: expected an Int, found "abc"".
 // Dates and times are read as text. See std.schema for how data types, enums and distinct types are read
 fn decodeToml<T>(text: String, schema: Schema<T>): Result<T, String> {
-    let toml = try parseToml(text)
+    let toml = try parseToml(text).mapErr({ e -> __parseProblem(e, "The text", "TOML", schema.node) })
     return fromPlain<T>(plainToml(toml))
 }
 

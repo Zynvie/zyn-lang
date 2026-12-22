@@ -29,6 +29,8 @@ import std.schema.{fromPlain}
 // It's where keys for a program on your own computer go, kept out of git
 fn loadConfig<T>(file: String? = null, envPrefix: String? = null, flags: List<String> = [], envFile: String = ".env", schema: Schema<T>): Result<T, String> {
     let settings = mutableMapOf<String, Any?>()
+    // With a Secret in T, no error may show what the file or a flag holds
+    let secret = schema.node.holdsSecret()
     // Where each setting given by the environment or a flag came from, by its path
     let sources = mutableMapOf<String, String>()
     if file != null {
@@ -36,14 +38,18 @@ fn loadConfig<T>(file: String? = null, envPrefix: String? = null, flags: List<St
             Ok(t) -> t
             Err(_) -> return Err("The config file {file} can't be read: it doesn't exist, or isn't a file")
         }
+        var format = ""
         let read: Result<Any?, String> = if file.endsWith(".toml") {
+            format = "TOML"
             parseToml(text).map({ t -> t.decode<Any?>().unwrap() })
         } else if file.endsWith(".yaml") || file.endsWith(".yml") {
+            format = "YAML"
             parseYaml(text).map({ y -> y.decode<Any?>().unwrap() })
         } else if file.endsWith(".json") {
+            format = "JSON"
             parseJson(text).map({ j -> j.decode<Any?>().unwrap() })
         } else {
-            Err("config files are .toml, .yaml, .yml or .json")
+            return Err("{file}: config files are .toml, .yaml, .yml or .json")
         }
         match read {
             Ok(value) -> {
@@ -55,7 +61,7 @@ fn loadConfig<T>(file: String? = null, envPrefix: String? = null, flags: List<St
                     return Err("{file}: expected settings (key = value), found a single value")
                 }
             }
-            Err(message) -> return Err("{file}: {message}")
+            Err(message) -> return Err(if secret { __parseProblem(message, file, format, schema.node) } else { "{file}: {message}" })
         }
     }
     let leaves = mutableListOf<Setting>()
@@ -87,7 +93,7 @@ fn loadConfig<T>(file: String? = null, envPrefix: String? = null, flags: List<St
         let leaf = leaves.find({ s -> flagName(s.path) == name || s.path.joinToString(".") == name })
         if leaf == null {
             let known = leaves.map({ s -> "--" + flagName(s.path) }).joinToString(", ")
-            return Err("Unknown flag --{name}: the settings are {known}")
+            return Err("Unknown flag --{if secret { __nameStart(name) } else { name }}: the settings are {known}")
         }
         let value = if eq >= 0 {
             arg.substring(eq + 1)

@@ -84,6 +84,8 @@ class ClassInfo(let name: String, let typeParams: List<String>, let decl: ClassN
     var interfaces: List<Type> = []
     let properties = mutableMapOf<String, PropInfo>()
     let methods = mutableMapOf<String, MethodInfo>()
+    // Hidden methods that give the default values of the methods' parameters (see addDefaultMethods)
+    let defaultMethods = mutableMapOf<String, MethodInfo>()
     var ctorSig: Sig? = null
     // The file it's declared in, as imports name it ("" for the program's own file)
     var file = ""
@@ -116,6 +118,9 @@ class PropInfo(let name: String, let mutable: Bool, let init: Expr?, var type: T
 class MethodInfo(let sym: FnInfo, let owner: ClassInfo) {
     fn decl(): FnNode = sym.decl
 }
+
+// The hidden method that gives the default value of parameter [i] of the method [name]. (Stack traces leave it out)
+fn defaultMethodName(name: String, i: Int): String = "__default{i}_{name}"
 
 // A data type, enum or class
 enum TypeInfo {
@@ -234,6 +239,8 @@ class Scope(let parent: Scope?) {
     let pendingFunctions = mutableListOf<FnInfo>()
     let pendingClasses = mutableListOf<ClassInfo>()
     let pendingTests = mutableListOf<Block>()
+    // The defaults of data types and enums that use a variable declared here
+    let pendingDefaults = mutableListOf<() -> Unit>()
 
     // The top level of a file. Variables there aren't warned about, since other files may import them
     var fileLevel = false

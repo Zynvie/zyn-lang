@@ -5,6 +5,9 @@ package zyn.runtime;
  * (numbers boxed). Each lambda class overrides the call method for its number of parameters.
  */
 public abstract class Fn {
+    /** An argument a call of a nested fn leaves out: the fn works out its default. Never a value a program can see. */
+    public static final Object MISSING = new Object();
+
     public final String name;
 
     protected Fn(String name) {

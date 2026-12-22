@@ -46,7 +46,7 @@ fn HttpResponse.decode<T>(schema: Schema<T>): Result<T, String> = decodeBody<T>(
 private fn decodeBody<T>(body: String, schema: Schema<T>): Result<T, String> {
     let json = match parseJson(body) {
         Ok(j) -> j
-        Err(problem) -> return Err("the body isn't JSON: {problem}")
+        Err(problem) -> return Err(if schema.node.holdsSecret() { __parseProblem(problem, "the body", "JSON", schema.node) } else { "the body isn't JSON: {problem}" })
     }
     return json.decode<T>(schema)
 }
@@ -692,7 +692,8 @@ private fn sendJson<T, B>(method: String, url: String, body: B, headers: Map<Str
     revealSecrets: Bool, schema: Schema<T>, bodySchema: Schema<B>): Result<T, String> {
     let text = body.toJson(revealSecrets = revealSecrets, schema = bodySchema)
     let response = try httpRequest(method, url, text, jsonHeaders(headers, true), timeout)
-    return answerOf<T>(method, url, response, schema)
+    // (An answer that's an error can have what was sent in it)
+    return answerOf<T>(method, url, response, schema, bodySchema.node.holdsSecret())
 }
 
 private fn jsonHeaders(headers: Map<String, String>, withBody: Bool): Map<String, String> {
@@ -706,10 +707,10 @@ private fn jsonHeaders(headers: Map<String, String>, withBody: Bool): Map<String
     return all
 }
 
-private fn answerOf<T>(method: String, url: String, response: HttpResponse, schema: Schema<T>): Result<T, String> {
+private fn answerOf<T>(method: String, url: String, response: HttpResponse, schema: Schema<T>, sentSecret: Bool = false): Result<T, String> {
     if !response.isSuccess() {
         let body = response.body.trim()
-        let shown = if body.length > 200 { body.substring(0, 200) + "..." } else { body }
+        let shown = if sentSecret || schema.node.holdsSecret() { "" } else if body.length > 200 { body.substring(0, 200) + "..." } else { body }
         return Err("{method} {url} answered {response.status}{if shown.isEmpty() { "" } else { ": " + shown }}")
     }
     return match response.decode<T>(schema) {

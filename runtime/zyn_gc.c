@@ -495,6 +495,12 @@ bool zyn_cond_wait(ZynCond* c, ZynMutex* m, int64_t millis) {
     return w.signaled;
 }
 
+#ifdef __wasi__
+/* There are no threads: a task runs on the stack of the one that started it (see start_thread in zyn_system.c) */
+void* zyn_gc_thread_new(void* keep) { return NULL; }
+void zyn_gc_thread_begin(void* thread, void* stack_base) {}
+void zyn_gc_thread_end(void* thread) {}
+#else
 void* zyn_gc_thread_new(void* keep) {
     Thread* t = calloc(1, sizeof(Thread));
     if (t == NULL) {
@@ -543,6 +549,7 @@ void zyn_gc_thread_end(void* thread) {
     if (self == t) self = NULL;
     free(t);
 }
+#endif
 
 /* With the world lock if there are threads */
 static void collect(void) {

@@ -37,6 +37,8 @@ Every example in these docs that can run in a browser has a Run button, like the
 
 ## What it can't do
 
-The browser has no files, network, other programs or threads, so a program that uses [std.fs](stdlib.md#std-fs), [std.http](http.md), [std.process](stdlib.md#std-process) or [tasks](concurrent.md) only runs with `zyn` on your computer, and so do programs that use [Java classes](java-interop.md) or [C headers](native.md#c-libraries). `args()` is empty, `readLine()` gives `null`, and `env(...)` gives `null`. Very deep recursion stops sooner than with `zyn`, since the browser's stack is smaller.
+The browser has no files, network or other programs, so a program that uses [std.fs](stdlib.md#std-fs), [std.http](http.md) or [std.process](stdlib.md#std-process) only runs with `zyn` on your computer, and so do programs that use [Java classes](java-interop.md) or [C headers](native.md#c-libraries). `args()` is empty, `readLine()` gives `null`, and `env(...)` gives `null`. Very deep recursion stops sooner than with `zyn`, since the browser's stack is smaller.
+
+There are no threads either: a [task](concurrent.md) runs to its end when it's started, before the code after `spawn`. Programs that share work between tasks give the same results that way, but a task that waits for one started after it stops with an error, and a job from `every` or `daily` runs until you press **Stop**.
 
 The playground runs programs with the interpreter that `zyn run` uses, so they print exactly what they print there. To install Zyn, see [Getting started](getting-started.md).

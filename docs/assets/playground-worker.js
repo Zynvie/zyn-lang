@@ -23,6 +23,11 @@ function run(module, source, mode, input) {
   function view() { return new DataView(memory.buffer); }
   function bytes() { return new Uint8Array(memory.buffer); }
 
+  // A WASI clock in nanoseconds: 0 is the time of day, the others count up from some start
+  function clock(id) {
+    return id === 0 ? BigInt(Date.now()) * 1000000n : BigInt(Math.round(performance.now() * 1000000));
+  }
+
   function putStrings(list, pointers, buffer) {
     var v = view(), b = bytes();
     list.forEach(function (s, i) {
@@ -45,8 +50,7 @@ function run(module, source, mode, input) {
     environ_get: function () { return ERRNO_SUCCESS; },
     environ_sizes_get: function (count, size) { return sizes([], count, size); },
     clock_time_get: function (id, precision, out) {
-      var nanos = id === 0 ? BigInt(Date.now()) * 1000000n : BigInt(Math.round(performance.now() * 1000000));
-      view().setBigUint64(out, nanos, true);
+      view().setBigUint64(out, clock(id), true);
       return ERRNO_SUCCESS;
     },
     fd_write: function (fd, iovs, count, written) {
@@ -99,6 +103,11 @@ function run(module, source, mode, input) {
         var s = subs + i * 48;
         if (v.getUint8(s + 8) === 0) {
           var timeout = v.getBigUint64(s + 24, true);
+          // A time to wait until, not how long to wait
+          if (v.getUint16(s + 40, true) & 1) {
+            var now = clock(v.getUint32(s + 16, true));
+            timeout = timeout > now ? timeout - now : 0n;
+          }
           if (timeout > longest) longest = timeout;
         }
       }

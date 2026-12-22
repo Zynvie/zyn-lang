@@ -1,0 +1,99 @@
+// What's wrong with data that a Secret is read from is said without showing the data: it can have the secret in it,
+// wherever a mistake in the file put it. Every "LEAK" here is (part of) a secret, and none may be shown
+import std.config.{loadConfig}
+import std.json.{decodeJson, parseJson, decode}
+import std.config.toml.{decodeToml}
+import std.config.yaml.{decodeYaml}
+import std.csv.{decodeCsv}
+import std.cli.{parseArgs}
+import std.http.{Router, testClient, textResponse, startServer, httpGetJson, httpPostJson}
+
+data Api(url: String, key: Secret<String>)
+data Settings(name: String, api: Api, tokens: List<Secret<String>> = [], pin: Secret<Int>? = null)
+distinct type Key = String where it.startsWith("sk-")
+data WithKey(key: Secret<Key>)
+data Inner(user: String where it.length > 50)
+data WithData(login: Secret<Inner>)
+data WithMap(keys: Secret<Map<String, Int>>)
+data WithIntKeys(keys: Secret<Map<Int, Int>>)
+enum Login { Password(value: Secret<String>), None }
+data WithEnum(login: Login)
+enum Mode { Fast, Slow(by: Int) }
+data WithMode(mode: Secret<Mode>)
+data Row(id: Int, key: Secret<Int>)
+data Options(key: Secret<String>, verbose: Bool = false)
+data Box<T>(value: T)
+data Tree(children: List<Tree>, key: Secret<Int>? = null)
+data Plain(children: List<Plain>, id: Int)
+distinct type ApiKey = Secret<String>
+data WithDistinct(key: ApiKey)
+data Checked(key: Secret<String> where it.reveal().toInt().unwrap() > 10)
+data Both(user: String, key: Secret<String>) where key.reveal().length > user.length
+data Port(port: Int where it > 0, key: Secret<String>)
+
+fn show(label: String, r: Any?) {
+    let text = "{r}"
+    println("{if text.contains("LEAK") { "LEAKS " } else { "ok    " }} {label}: {text}")
+}
+
+fn main() {
+    for f in ["bad.toml", "shape.toml", "bad.yaml", "bad2.yaml", "bad.json"] {
+        show(f, loadConfig<Settings>(f))
+    }
+    show("flag typo", loadConfig<Settings>("bad.toml", flags = ["--api.key:LEAK"]))
+    show("flag typo", loadConfig<Settings>(flags = ["--api.key:sk-LEAK"]))
+    show("toml", decodeToml<Settings>("name = LEAK"))
+    show("yaml", decodeYaml<Settings>("name: \"a\" LEAK"))
+    show("json", decodeJson<Settings>("\{\"name\": 1LEAK\}"))
+    show("json", decodeJson<Settings>("\{\"name\": \"a\", \"api\": \"LEAK\"\}"))
+    show("list", decodeJson<Settings>("\{\"name\": \"a\", \"api\": \{\"url\": \"\", \"key\": \"\"\}, \"tokens\": \"LEAK\"\}"))
+    show("distinct", decodeJson<WithKey>("\{\"key\": \"LEAK\"\}"))
+    show("data", decodeJson<WithData>("\{\"login\": \{\"user\": \"LEAK\"\}\}"))
+    show("map", decodeJson<WithMap>("\{\"keys\": \{\"LEAK\": \"x\"\}\}"))
+    show("int keys", decodeJson<WithIntKeys>("\{\"keys\": \{\"LEAK\": 1\}\}"))
+    show("enum", decodeJson<WithEnum>("\{\"login\": \"LEAK\"\}"))
+    show("mode", decodeJson<WithMode>("\{\"mode\": \"LEAK\"\}"))
+    show("mode", decodeJson<WithMode>("\{\"mode\": \"Slow\"\}"))
+    show("box", decodeJson<Box<Secret<String>>>("\{\"value\": 5, LEAK"))
+    show("box2", decodeJson<Box<List<Secret<String>>>>("\{\"value\": \"LEAK\"\}"))
+    show("csv", decodeCsv<Row>("id,key\n1,LEAK\n"))
+    show("csv id", decodeCsv<Row>("id,key\nLEAK,1\n"))
+    show("csv quote", decodeCsv<Row>("id,key\n1,\"LEAK\"x\n"))
+    show("args", parseArgs<Options>(["--key", "=", "LEAK"]))
+    show("args", parseArgs<Options>(["--kye=LEAK"]))
+    show("args", parseArgs<Options>(["--key:LEAK"]))
+    show("args", parseArgs<Options>(["--verbose=LEAK"]))
+    show("args", parseArgs<Options>(["-kLEAK"]))
+    show("single", decodeJson<Secret<Int>>("\"LEAK\""))
+    show("single list", decodeJson<List<Secret<Int>>>("\"LEAK\""))
+    show("json value", parseJson("\"LEAK\"").unwrap().decode<Settings>())
+    show("tree", decodeJson<Tree>("""\{"children": [\{"children": "LEAK"\}]\}"""))
+    show("distinct secret", decodeJson<WithDistinct>("""\{"key": LEAK\}"""))
+    show("error in a condition", decodeJson<Checked>("""\{"key": "LEAK"\}"""))
+    show("condition on both", decodeJson<Both>("""\{"user": "abcdef", "key": "LEAK"\}"""))
+    show("condition on another field", decodeJson<Port>("""\{"port": -1, "key": "LEAK"\}"""))
+
+    // Over HTTP: what a server answers to a wrong body, and an error that has what was sent in it
+    let router = Router().post<Api>("/keys", { _, api -> textResponse(api.url) })
+    let client = testClient(router)
+    show("wrong body", client.post("/keys", """\{"url": "u", "key": LEAK\}""", "application/json").body)
+    show("wrong shape", client.post("/keys", "\"LEAK\"", "application/json").body)
+    let server = startServer(0, Router()
+        .get("/broken", { _ -> textResponse("""\{"url": LEAK\}""") })
+        .get("/refused", { _ -> textResponse("no: LEAK", 403) })
+        .post("/refused", { request -> textResponse("wrong key in {request.body}", 400) }).handler()).unwrap()
+    let url = server.url()
+    show("answer that isn't JSON", httpGetJson<Api>("{url}/broken").mapErr({ e -> e.replace(url, "") }))
+    show("answer that's an error", httpGetJson<Api>("{url}/refused").mapErr({ e -> e.replace(url, "") }))
+    show("answer with what was sent", httpPostJson<Box<Int>>("{url}/refused", Api("u", Secret("LEAK")), revealSecrets = true)
+        .mapErr({ e -> e.replace(url, "") }))
+    println(httpGetJson<Box<Int>>("{url}/refused").mapErr({ e -> e.replace(url, "") }))
+    server.stop()
+
+    // Without a Secret, everything is shown
+    println(decodeJson<Box<Int>>("""\{"value": "shown"\}"""))
+    println(decodeJson<Box<Int>>("""\{"value": shown\}"""))
+    println(decodeJson<Plain>("""\{"children": [\{"children": "shown"\}]\}"""))
+    println(decodeCsv<Box<Int>>("value\nshown\n"))
+    println(parseArgs<Box<Int>>(["--vlaue:shown"]))
+}

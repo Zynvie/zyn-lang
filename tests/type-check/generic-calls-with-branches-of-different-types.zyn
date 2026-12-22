@@ -1,0 +1,26 @@
+// What a type parameter stands for is worked out from the branches of an `if` or `match` together, not from the
+// first one
+data Box<T>(value: T)
+
+fn id<T>(x: T): T = x
+fn all<T>(vararg items: T): List<T> = items
+
+fn positive(n: Int): Result<Int?, String> = Ok(if n > 0 { n } else { null })
+fn boxed(n: Int): Box<Int?> = Box(if n > 0 { n } else { null })
+fn nullFirst(n: Int): Box<Int?> = Box(match n { 0 -> null, _ -> n })
+fn nullLast(n: Int): Box<Int?> = Box(match n { 0 -> n, _ -> null })
+fn listed(n: Int): Box<List<Int?>> = Box(if n > 0 { [n] } else { [null] })
+
+fn orZero(n: Int): Int {
+    let kept = id(if n > 0 { n } else { null })
+    return kept ?? 0
+}
+
+fn main() {
+    println("{positive(1)} {positive(0)}")
+    println("{boxed(1)} {boxed(0)}")
+    println("{nullFirst(1)} {nullFirst(0)} {nullLast(1)} {nullLast(0)}")
+    println("{listed(1)} {listed(0)}")
+    println(orZero(5))
+    println(all(if boxed(1).value == 1 { null } else { 2 }, 3))
+}

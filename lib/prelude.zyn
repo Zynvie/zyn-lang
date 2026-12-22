@@ -1136,8 +1136,13 @@ class __SchemaNode(
     let read: (Any?) -> __SchemaRead = { _ -> __SchemaRead(0, []) },
     // A distinct type: makes one from its plain value, checking its where condition
     let wrap: (Any?) -> Any? = { v -> v },
+    // Whether a field of a data type or enum holds a Secret, however deep
+    private let secret: Bool = false,
 ) {
     private var known: List<__SchemaCase>? = null
+
+    // Whether a value of the type can hold a Secret: then what's wrong with one is said without showing the value
+    fn holdsSecret(): Bool = secret || kind == "Secret" || parts.any({ p -> p.holdsSecret() })
 
     // A data type's one member, or an enum's variants. Worked out when first needed, since a type can hold itself
     fn members(): List<__SchemaCase> {
@@ -1186,11 +1191,13 @@ fn __schemaList(item: __SchemaNode, set: Bool): __SchemaNode =
 
 fn __schemaMap(key: __SchemaNode, value: __SchemaNode): __SchemaNode = __SchemaNode("Map", "Map<{key.name}, {value.name}>", [key, value])
 
-fn __schemaData(name: String, cases: () -> List<__SchemaCase>, make: (Int, List<Any?>, List<Bool>) -> Any?, read: (Any?) -> __SchemaRead): __SchemaNode =
-    __SchemaNode("Data", name, [], cases, make, read)
+fn __schemaData(name: String, cases: () -> List<__SchemaCase>, make: (Int, List<Any?>, List<Bool>) -> Any?, read: (Any?) -> __SchemaRead,
+    secret: Bool, args: List<__SchemaNode>): __SchemaNode =
+    __SchemaNode("Data", name, [], cases, make, read, secret = secret || args.any({ a -> a.holdsSecret() }))
 
-fn __schemaEnum(name: String, cases: () -> List<__SchemaCase>, make: (Int, List<Any?>, List<Bool>) -> Any?, read: (Any?) -> __SchemaRead): __SchemaNode =
-    __SchemaNode("Enum", name, [], cases, make, read)
+fn __schemaEnum(name: String, cases: () -> List<__SchemaCase>, make: (Int, List<Any?>, List<Bool>) -> Any?, read: (Any?) -> __SchemaRead,
+    secret: Bool, args: List<__SchemaNode>): __SchemaNode =
+    __SchemaNode("Enum", name, [], cases, make, read, secret = secret || args.any({ a -> a.holdsSecret() }))
 
 fn __schemaDistinct(name: String, inner: __SchemaNode, wrap: (Any?) -> Any?): __SchemaNode =
     __SchemaNode("Distinct", name, [inner], wrap = wrap)
@@ -1198,6 +1205,29 @@ fn __schemaDistinct(name: String, inner: __SchemaNode, wrap: (Any?) -> Any?): __
 // A secret: its node reads the plain value it's made from (from a config file, an environment variable or a flag)
 // and wraps it, and writing one gives its value only where revealSecrets = true says to
 fn __schemaSecret(inner: __SchemaNode): __SchemaNode = __SchemaNode("Secret", "Secret<{inner.name}>", [inner], wrap = { v -> Secret(v) })
+
+// [problem], what a parser says is wrong with [what] (text in [format]), for a value of [node]'s type. If that can hold a
+// Secret, only where it is: the rest can quote the text, and so the Secret
+fn __parseProblem(problem: String, what: String, format: String, node: __SchemaNode): String {
+    if !node.holdsSecret() {
+        return problem
+    }
+    let numbers = if problem.startsWith("Line ") && problem.contains(":") {
+        [problem.substring(5, problem.indexOf(":"))]
+    } else if problem.contains(" (line ") && problem.endsWith(")") {
+        problem.substring(problem.lastIndexOf(" (line ") + 7, problem.length - 1).split(", column ")
+    } else {
+        []
+    }
+    let at = if numbers.isEmpty() || numbers.any({ n -> n.toIntOrNull() == null }) { "" } else { "line {numbers.joinToString(", column ")}: " }
+    return "{what} isn't valid {format} ({at}what's there isn't shown, since a Secret is read from it)"
+}
+
+// The start of [text] that can be an option's name: one written wrong, like --key:abc, may have a value in it
+fn __nameStart(text: String): String {
+    let name = text.toList().takeWhile({ c -> c.isLetter() || c.isDigit() || c == '-' || c == '.' || c == '_' }).joinToString("")
+    return if name == text { name } else { "{name}..." }
+}
 
 fn __schemaOrNull<T>(value: Any?, make: (Any?) -> T): T? = if value == null { null } else { make(value) }
 

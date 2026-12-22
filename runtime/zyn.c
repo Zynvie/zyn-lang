@@ -290,6 +290,12 @@ _Noreturn void zs_fn___whereFailed__ss(ZynString* message, ZynString* at, int li
     zyn_error("Runtime error", message->data, line);
 }
 
+_Noreturn void zyn_not_declared(const char* name, int line) {
+    char message[200];
+    snprintf(message, sizeof message, "Unknown variable '%.100s'", name);
+    zyn_error("Runtime error", message, line);
+}
+
 _Noreturn void zyn_overflow(int line) {
     zyn_error("Runtime error", "Int overflow: the result is too large", line);
 }
@@ -682,6 +688,8 @@ void zs_fn___ensure__vv(ZynVal action, ZynVal after, int line) {
  * (malloc'd), with the whole error (with where it happened) in [*full].
  */
 char* zyn_run_task(ZynVal action, char** full) {
+    /* The starter's catcher, where the task runs inside the one that started it */
+    Catcher* outer = catcher;
     Catcher frame;
     frame.outer = NULL;
     frame.test = false;
@@ -690,10 +698,10 @@ char* zyn_run_task(ZynVal action, char** full) {
     if (setjmp(frame.jump) == 0) {
         catcher = &frame;
         zyn_call(action, NULL, 0);
-        catcher = NULL;
+        catcher = outer;
         return NULL;
     }
-    catcher = NULL;
+    catcher = outer;
     char* message = caught;
     *full = caught_full;
     caught = NULL;

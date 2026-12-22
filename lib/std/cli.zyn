@@ -30,6 +30,8 @@ class CommandLine(let name: String, let description: String = "") {
     private let commands = mutableListOf<CommandLine>()
     // The names of the commands this one is under, for its usage line: "git remote" for git's remote
     private var path = ""
+    // For parseArgs with a Secret among the options: errors don't show what was given, just what options there are
+    protected var hidesValues = false
 
     // A flag: --[name] (or -[short]), true if it's given
     fn flag(name: String, short: String? = null, help: String = ""): CommandLine {
@@ -97,6 +99,9 @@ class CommandLine(let name: String, let description: String = "") {
             if onlyPositional || arg == "-" || !arg.startsWith("-") {
                 if commands.isNotEmpty() {
                     let sub = commands.find({ c -> c.name == arg })
+                    if sub == null && hidesValues {
+                        return Err("Unknown command. The commands are {commands.map({ c -> c.name }).joinToString(", ")}")
+                    }
                     if sub == null {
                         return Err("Unknown command '{arg}'{commandSuggestion(arg)}. The commands are {commands.map({ c -> c.name }).joinToString(", ")}")
                     }
@@ -121,7 +126,7 @@ class CommandLine(let name: String, let description: String = "") {
                 let optionName = if eq < 0 { arg.substring(2) } else { arg.substring(2, eq) }
                 let spec = optionSpecs.find({ o -> o.name == optionName })
                 if spec == null {
-                    return Err("Unknown option --{optionName}{suggestion(optionName)}")
+                    return Err("Unknown option --{if hidesValues { __nameStart(optionName) } else { optionName }}{suggestion(optionName)}")
                 }
                 if !spec.takesValue {
                     if eq >= 0 {
@@ -197,6 +202,9 @@ class CommandLine(let name: String, let description: String = "") {
         if next < positional.size {
             let extra = positional.drop(next)
             let what = if extra.size == 1 { "argument" } else { "arguments" }
+            if hidesValues {
+                return Err("Unexpected {what}: {extra.size} too many (not shown, since a Secret is read from them)")
+            }
             return Err("Unexpected {what}: {extra.joinToString(" ")}")
         }
         return Ok(finish(flags, values, positional, null, null, named))
@@ -423,7 +431,7 @@ private fn maximum(a: Int, b: Int): Int = if a > b { a } else { b }
 // CommandLine.parse does
 fn parseArgs<T>(arguments: List<String>, name: String = "", description: String = "", schema: Schema<T>): Result<T, String> {
     let fields = optionFields(schema.node)
-    let cli = commandLineFor(fields, programName(name), description)
+    let cli = commandLineFor(fields, programName(name), description, schema.node.holdsSecret())
     let parsed = try cli.parse(arguments)
     return fromPlain<T>(plainOptions(fields, parsed), lenient = true).mapErr({ message -> optionError(message, fields, parsed) })
 }
@@ -489,8 +497,9 @@ private fn plainOptions(fields: List<__SchemaField>, parsed: ParsedArgs): Mutabl
     return plain
 }
 
-private fn commandLineFor(fields: List<__SchemaField>, name: String, description: String): CommandLine {
+private fn commandLineFor(fields: List<__SchemaField>, name: String, description: String, secret: Bool): CommandLine {
     let cli = CommandLine(name, description)
+    cli.hidesValues = secret
     let command = fields.find({ f -> isCommand(f.node) })
     if command != null {
         let others = fields.filter({ f -> f.name != command.name && (isCommand(f.node) || __schemaNote(f, "Positional") != null) })
@@ -505,7 +514,7 @@ private fn commandLineFor(fields: List<__SchemaField>, name: String, description
         if isCommand(f.node) {
             for c in bare(f.node).members() {
                 let inner = if c.hasData { c.fields.filter({ g -> !g.skip }) } else { [] }
-                cli.command(commandLineFor(inner, optionName(c.key), __noteIn(c.notes, "Help") ?? ""))
+                cli.command(commandLineFor(inner, optionName(c.key), __noteIn(c.notes, "Help") ?? "", secret))
             }
         } else if __schemaNote(f, "Positional") != null {
             cli.argument(optionName(f.key), help, required = required, many = isMany(f.node))

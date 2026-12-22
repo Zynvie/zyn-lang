@@ -4,7 +4,7 @@
 import std.math.{maxOf, minOf}
 import syntax.token.{Pos, Token, TokenType}
 import syntax.lexer.{Lexer}
-import syntax.ast.{Stmt, Expr, FnNode, pos, exprStart, isHiddenName}
+import syntax.ast.{Stmt, Expr, FnNode, pos, exprStart, isHiddenName, isLiteral}
 import check.types.{Type, show}
 import check.checker.{Checker}
 import check.inspections.{NodeVisitor}
@@ -570,17 +570,6 @@ fn obvious(value: Expr, type: Type): Bool = match value {
         Get(_, name, _, _, _) -> startsUpper(name) && show(type).startsWith(name)
         _ -> false
     }
-    _ -> false
-}
-
-fn isLiteral(e: Expr): Bool = match e {
-    IntLit(_, _, _) -> true
-    FloatLit(_, _, _) -> true
-    StringLit(_, _, _) -> true
-    BoolLit(_, _, _) -> true
-    CharLit(_, _, _) -> true
-    NullLit(_, _) -> true
-    Unary(_, operand, _, _) -> operand is IntLit
     _ -> false
 }
 

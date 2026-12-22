@@ -1599,7 +1599,11 @@ static void run_task(TaskStart* start) {
     bool background = start->background;
     int64_t id = start->id;
     free(start);
-    int64_t outer = current_task;
+#ifdef __wasi__
+    /* The task runs inside the one that started it, which goes on as it was */
+    int64_t outer_task = current_task, outer_depth = zyn_depth;
+    ZynFrame* outer_top = zyn_top;
+#endif
     current_task = id;
     zyn_gc_thread_begin(thread, __builtin_frame_address(0));
     zyn_depth = depth;
@@ -1629,8 +1633,11 @@ static void run_task(TaskStart* start) {
     zyn_mutex_unlock(&tasks_lock);
     zyn_gc_thread_end(thread);
     zyn_scratch_free();
-    /* (In WebAssembly the task ran inside the one that started it) */
-    current_task = outer;
+#ifdef __wasi__
+    current_task = outer_task;
+    zyn_depth = outer_depth;
+    zyn_top = outer_top;
+#endif
 }
 
 #ifdef _WIN32
@@ -1654,7 +1661,7 @@ static bool start_thread(TaskStart* start) {
 #if defined(__wasi__)
         /* No threads in WebAssembly: the task runs now, to its end */
         (void)sizes;
-        start->depth = 0;
+        start->depth = zyn_depth;
         task_thread(start);
         return true;
 #elif defined(_WIN32)
@@ -1750,11 +1757,21 @@ int64_t zs_fn___signalWait__i(int64_t millis, int line) {
 #endif
 }
 
+#if defined(__wasi__)
+/* A wait that only another thread could end, where there are none (see start_thread) */
+static _Noreturn void waits_forever(int line) {
+    zyn_error("Runtime error", "This would wait forever: there are no threads here, so each task runs to its end when it's started", line);
+}
+#endif
+
 /* Waits for the task to end: null if it went well, or its error's message */
 ZynVal zs_fn___join__v(ZynVal task, int line) {
     Task* t = handle(task, &task_class, line);
     zyn_mutex_lock(&t->mutex);
     t->awaited = true;
+#if defined(__wasi__)
+    if (!t->done) waits_forever(line);
+#endif
     while (!t->done) zyn_cond_wait(&t->cond, &t->mutex, -1);
     ZynString* error = t->error;
     zyn_mutex_unlock(&t->mutex);
@@ -1833,6 +1850,9 @@ bool zs_fn___conditionWait__vi(ZynVal condition, int64_t millis, int line) {
     Condition* c = handle(condition, &condition_class, line);
     Lock* l = c->lock;
     if (l->owner != &me) zyn_error("Runtime error", "wait() needs the condition's lock, but this task doesn't hold it", line);
+#if defined(__wasi__)
+    if (millis < 0) waits_forever(line);
+#endif
     l->owner = NULL;
     bool signaled = zyn_cond_wait(&c->cond, &l->mutex, millis);
     l->owner = &me;

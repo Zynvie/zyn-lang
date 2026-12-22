@@ -1,0 +1,57 @@
+fn main() {
+    let base = 10
+    var calls = 0
+
+    fn add(a: Int, by: Int = a + base): Int {
+        calls += 1
+        return a + by
+    }
+    println(add(1))
+    println(add(1, 1))
+    println(add(by = 7, a = 2))
+    println(calls)
+
+    // The variable where the fn is, not where it's called
+    if calls == 3 {
+        let base = 1000
+        println("{base} {add(0)}")
+    }
+
+    // Each time round the loop has its own
+    let shown = mutableListOf<() -> String>()
+    for i in 0..<3 {
+        let double = i * 2
+        fn show(): String = "{i} {double}"
+        shown.add({ show() })
+    }
+    println(shown.map({ f -> f() }))
+
+    // They call each other, and themselves
+    let last = 0
+    fn even(n: Int): Bool = if n == last { true } else { odd(n - 1) }
+    fn odd(n: Int): Bool = if n == last { false } else { even(n - 1) }
+    println("{even(10)} {odd(10)}")
+
+    fn down(n: Int, seen: List<Int> = [n]): List<Int> = if n == last { seen } else { down(n - 1, seen + [n]) }
+    println(down(3))
+
+    let (left, right) = Pair(3, 4)
+    fn sum(): Int = left + right
+    println(sum())
+
+    lazy let slow = 5
+    fn usesLazy(): Int = slow + 1
+    println(usesLazy())
+
+    let inLambda = { a: Int ->
+        let twice = a * 2
+        fn inside(c: Int = twice): Int = c + a
+        inside()
+    }
+    println(inLambda(5))
+
+    // Called before the variable it uses is there
+    println(tooEarly())
+    let late = 1
+    fn tooEarly(): Int = late
+}

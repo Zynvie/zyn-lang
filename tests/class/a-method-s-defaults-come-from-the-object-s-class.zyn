@@ -1,0 +1,52 @@
+// A method's defaults can use the object and the parameters before them. Which ones a call uses is up to the object's
+// class, like which method it runs
+
+interface Greeter {
+    fn greet(name: String, times: Int = name.length): String
+
+    fn both(name: String, other: String = name + name): String = "{name} {other}"
+}
+
+class Loud(let extra: String) : Greeter {
+    override fn greet(name: String, times: Int): String = "{name}{extra} {times}"
+}
+
+open class Animal(let energy: Int) {
+    open fn feed(food: String, amount: Int = energy + 1): String = "{food} {amount}"
+}
+
+class Dog : Animal(5) {
+    override fn feed(food: String, amount: Int = energy * 100): String = "dog: " + super.feed(food, amount)
+
+    fn twice(): String = super.feed("bone")
+}
+
+class Cat : Animal(5) {
+    override fn feed(food: String, amount: Int): String = "cat: {food} {amount}"
+}
+
+fn feedAll(animals: List<Animal>) {
+    for animal in animals {
+        println(animal.feed("meat"))
+        println(animal.feed(amount = 0, food = "fish"))
+    }
+}
+
+fn main() {
+    let greeter: Greeter = Loud("!")
+    println(greeter.greet("abc"))
+    println(greeter.both("ab"))
+    println(greeter.both(other = "x", name = "y"))
+
+    let maybe: Greeter? = greeter
+    println(maybe?.greet("abcd"))
+    let none: Greeter? = null
+    println(none?.greet("abcd"))
+
+    feedAll([Animal(1), Dog(), Cat()])
+    println(Dog().twice())
+
+    // An override without a default has the one of what it overrides
+    println(Cat().feed("milk"))
+    println(Loud("?").greet("abcde"))
+}

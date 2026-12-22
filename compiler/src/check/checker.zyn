@@ -11,11 +11,11 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{labels, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, functionTypeText, RECEIVER}
+import syntax.ast.{labels, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, isLiteral, functionTypeText, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, withA, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
-import check.symbols.{SigParam, SigKind, Sig, SlotCond, hiddenSyms, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
+import check.symbols.{SigParam, SigKind, Sig, SlotCond, hiddenSyms, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, defaultMethodName, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader, stdHint, isStdFile}
 import check.suggest.{didYouMean}
 import check.where.{Known, literalValue, conditionHolds, written}
@@ -24,6 +24,7 @@ import paths.{absolutePath, parentOf}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
 import check.java.{isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop, sources}
+import gen.freevars.{usedNamesIn}
 import check.schema.{schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sExprBlock, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed}
 import check.inspections.{Inspector, usesByFile, Fix, Deprecation, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
 
@@ -217,6 +218,13 @@ fn interruptPoint() {
     interrupt()
 }
 
+// The defaults in a data type's or enum's fields, and what checks them
+data PendingDefaults(params: List<Param>, check: () -> Unit)
+
+// How many types to look for a Secret in: a type can hold itself with ever bigger type arguments, like
+// data Grow<T>(value: T, next: Grow<List<T>>?), which would never end
+let MAX_SECRET_SEARCH = 500
+
 class Checker(let loader: ModuleLoader) {
     // Expressions already checked, which a rewritten operator (`a + b` checked as `a.plus(b)`) uses again
     let preChecked = mutableMapOf<Int, Bool>()
@@ -260,7 +268,7 @@ class Checker(let loader: ModuleLoader) {
     // src/util/text.zyn in a project. Private and protected declarations are allowed by where files are
     var mainFile = ""
     // Checks of data types' defaults, run once every type of the file is defined
-    let pendingDefaults = mutableListOf<() -> Unit>()
+    let pendingDefaults = mutableListOf<PendingDefaults>()
     let fnStack = mutableListOf<FnContext>()
     let methods = mutableMapOf<String, MutableList<Sig>>()
 
@@ -289,6 +297,8 @@ class Checker(let loader: ModuleLoader) {
     var matchSubject: Expr? = null
     // While checking a test's body, where `try` fails the test on an Err
     var inTest = false
+    // In the defaults of a class's constructor, which are worked out before there's an object
+    var inConstructorDefaults = false
     // The cases the last missingCasesMessage found missing, as patterns
     var lastMissing: List<String> = []
     // For each call, the signature it uses (which overload, for built-ins)
@@ -759,7 +769,7 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // The class's version of method [name]: its own, or inherited (for super calls and dispatch)
-    fn findMethodInfo(t: Type, name: String): MethodInfo? = findMethod(t, name)?.method
+    fn findMethodInfo(t: Type, name: String): MethodInfo? = findMethod(t, name)?.method ?? findDefaultMethod(t, name)
 
     // The signature of a method, with its declaring class's type parameters as they are
     fn methodSigOf(m: MethodInfo): Sig = sigOf(m.sym)
@@ -1332,6 +1342,9 @@ class Checker(let loader: ModuleLoader) {
             }
         }
         // Function and class bodies are checked last, so they can use everything declared around them
+        for check in base.pendingDefaults {
+            check()
+        }
         for f in base.pendingFunctions {
             checkFunctionBody(f)
         }
@@ -1603,9 +1616,23 @@ class Checker(let loader: ModuleLoader) {
         for info in classes {
             defineClass(info)
         }
-        // Defaults are checked once every type is known, so a default can use a type declared after it
-        for check in pendingDefaults {
-            check()
+        // Defaults are checked once every type is known, so a default can use a type declared after it. One that uses
+        // a variable waits for that too
+        let variables = mutableSetOf<String>()
+        for stmt in statements {
+            match stmt {
+                LetStmt(l) -> variables.add(l.name)
+                _ -> {}
+            }
+        }
+        for pending in pendingDefaults.toList() {
+            let used = pending.params.flatMap({ p -> p.default?.let({ d -> usedNamesIn(d).keys.toList() }) ?? [] })
+            if used.any({ name -> variables.contains(name) }) {
+                scope.pendingDefaults.add(pending.check)
+            } else {
+                let check = pending.check
+                check()
+            }
         }
         pendingDefaults.clear()
         checkInheritanceCycles(classes)
@@ -2931,13 +2958,7 @@ class Checker(let loader: ModuleLoader) {
         if isRecordName(decl.name) {
             recordSyms[decl.name] = made
         }
-        let typeScope = scope
-        pendingDefaults.add({ ->
-            let before = scope
-            scope = typeScope
-            checkDefaults(decl.fields, info.fields)
-            scope = before
-        })
+        checkLater(decl.fields, info.fields)
         scope = outer
     }
 
@@ -2972,7 +2993,7 @@ class Checker(let loader: ModuleLoader) {
             let vFields = vDecl.fields
             let infoFields = v.fields
             if vFields != null && infoFields != null {
-                checkDefaults(vFields, infoFields)
+                checkLater(vFields, infoFields)
             }
         }
         scope = outer
@@ -2988,15 +3009,33 @@ class Checker(let loader: ModuleLoader) {
         return ConstructorSym(sig, null, v, null)
     }
 
-    fn checkDefaults(params: List<Param>, fields: List<Field>) {
-        for i in 0..<minOf(params.size, fields.size) {
-            let p = params[i]
-            let d = p.default ?? continue
-            let t = checkExpr(d, fields[i].type)
-            if !assignable(t, fields[i].type) {
-                error("The default for '{p.name}' must be {show(fields[i].type)}, but got {show(t)}", d.pos())
-            }
+    // The defaults of a data type's or variant's fields are checked in this scope later
+    fn checkLater(params: List<Param>, fields: List<Field>) {
+        if params.all({ p -> p.default == null }) {
+            return
         }
+        let typeScope = scope
+        pendingDefaults.add(PendingDefaults(params, { ->
+            let before = scope
+            scope = typeScope
+            checkDefaults(params, fields.map({ f -> f.type }))
+            scope = before
+        }))
+    }
+
+    // Checks the defaults of a constructor's parameters. Each can use the parameters before it
+    fn checkDefaults(params: List<Param>, types: List<Type>) {
+        if params.all({ p -> p.default == null }) {
+            return
+        }
+        let outer = scope
+        scope = Scope(outer)
+        for i in 0..<minOf(params.size, types.size) {
+            let p = params[i]
+            checkDefault(p, types[i])
+            scope.symbols[p.name] = VarSym(VarInfo(types[i], false, true, null, null, p.name, p.pos))
+        }
+        scope = outer
     }
 
     // A file's top-level scope, inside a scope for what its `import a.*` lines bring
@@ -3568,7 +3607,7 @@ class Checker(let loader: ModuleLoader) {
         scope = sym.declScope
         scope = withTypeParams(decl.typeParams.map({ tp -> tp.name }))
         addBounds(scope, decl.typeParams)
-        let params = decl.params.map({ p -> SigParam(p.name, resolveType(typeRef(p.type)), p.default != null, p.vararg) })
+        let params = decl.params.mapIndexed({ i, p -> SigParam(p.name, resolveType(typeRef(p.type)), p.default != null || inheritsDefault(sym, i), p.vararg) })
         let receiverRef = decl.receiver
         let receiver = if receiverRef != null { resolveType(receiverRef) } else { null }
         let kind = if receiver != null { KindMethod } else { KindFunction }
@@ -3601,8 +3640,18 @@ class Checker(let loader: ModuleLoader) {
 
     fn checkFunctionBody(sym: FnInfo) {
         if sym.decl.isAbstract {
-            sym.bodyChecked = true
-            sigOf(sym)
+            if !sym.bodyChecked {
+                sym.bodyChecked = true
+                let sig = sigOf(sym)
+                if sym.decl.params.any({ p -> p.default != null }) && !signaturesOnly(currentFile) {
+                    let saved = scope
+                    scope = Scope(sym.declScope)
+                    scope.typeParams.addAll(sym.decl.typeParams.map({ tp -> tp.name }))
+                    addBounds(scope, sym.decl.typeParams)
+                    checkParams(sym.decl, sig)
+                    scope = saved
+                }
+            }
             return
         }
         if sym.bodyChecked {
@@ -3614,6 +3663,30 @@ class Checker(let loader: ModuleLoader) {
             return
         }
         checkFunctionBodyWith(sym, sig, false)
+    }
+
+    // Checks the defaults of a function's parameters, and adds the parameters to its scope: a default can use the
+    // parameters before it
+    fn checkParams(decl: FnNode, sig: Sig) {
+        for i in 0..<minOf(decl.params.size, sig.params.size) {
+            let p = decl.params[i]
+            let sp = sig.params[i]
+            let inside = if p.vararg { listOfType(sp.type) } else { sp.type }
+            checkDefault(p, inside)
+            let pv = VarInfo(inside, false, true, null, null, p.name, p.pos)
+            // A method Java calls (it overrides a Java one): what it's passed may be null
+            pv.fromJava = javaOverrides.containsKey(decl.id)
+            scope.symbols[p.name] = VarSym(pv)
+            paramTypes[p.pos] = inside
+        }
+    }
+
+    fn checkDefault(p: Param, type: Type) {
+        let d = p.default ?? return
+        let t = checkExpr(d, type)
+        if !assignable(t, type) {
+            error("The default for '{p.name}' must be {show(type)}, but got {show(t)}", d.pos())
+        }
     }
 
     fn checkFunctionBodyWith(sym: FnInfo, sig: Sig, inferred: Bool): Type {
@@ -3640,23 +3713,7 @@ class Checker(let loader: ModuleLoader) {
         if decl.isTag {
             checkTagFn(decl, sig)
         }
-        for i in 0..<minOf(decl.params.size, sig.params.size) {
-            let p = decl.params[i]
-            let sp = sig.params[i]
-            let d = p.default
-            let inside = if p.vararg { listOfType(sp.type) } else { sp.type }
-            if d != null {
-                let t = checkExpr(d, inside)
-                if !assignable(t, inside) {
-                    error("The default for '{p.name}' must be {show(inside)}, but got {show(t)}", d.pos())
-                }
-            }
-            let pv = VarInfo(inside, false, true, null, null, p.name, p.pos)
-            // A method Java calls (it overrides a Java one): what it's passed may be null
-            pv.fromJava = javaOverrides.containsKey(decl.id)
-            scope.symbols[p.name] = VarSym(pv)
-            paramTypes[p.pos] = inside
-        }
+        checkParams(decl, sig)
         fnStack.add(FnContext(decl.name, if inferred { ErrorType } else { sig.ret }, false, inferred, returnConds(decl)))
         var result = tUnit
         if decl.expressionBody {
@@ -3795,7 +3852,7 @@ class Checker(let loader: ModuleLoader) {
         ThisExpr(at, _) -> {
             let t = thisType()
             if t == null {
-                error("'this' can only be used inside a class or extension function", at)
+                error(if inConstructorDefaults { "A constructor's defaults can't use 'this': they're worked out before the object is made" } else { "'this' can only be used inside a class or extension function" }, at)
                 ErrorType
             } else {
                 t
@@ -4393,6 +4450,7 @@ class Checker(let loader: ModuleLoader) {
                         error("'{f.name}' is already defined in {decl.name}", f.pos)
                     } else {
                         info.methods[f.name] = MethodInfo(FnInfo(f, info.classScope), info)
+                        addDefaultMethods(info, f)
                     }
                 }
                 _ -> {}
@@ -4441,18 +4499,14 @@ class Checker(let loader: ModuleLoader) {
         let decl = info.decl
         let ctorSig = info.ctorSig ?? panic("A class without a constructor")
         let saved = scope
+        scope = Scope(info.declScope)
+        scope.typeParams.addAll(info.typeParams)
+        addBounds(scope, decl.typeParams)
+        scope.classInfo = info
+        inConstructorDefaults = true
+        checkDefaults(decl.params.map({ cp -> cp.param }), ctorSig.params.map({ sp -> sp.type }))
+        inConstructorDefaults = false
         scope = constructorScope(info)
-        for i in 0..<minOf(decl.params.size, ctorSig.params.size) {
-            let cp = decl.params[i]
-            let sp = ctorSig.params[i]
-            let d = cp.param.default
-            if d != null {
-                let t = checkExpr(d, sp.type)
-                if !assignable(t, sp.type) {
-                    error("The default for '{cp.param.name}' must be {show(sp.type)}, but got {show(t)}", d.pos())
-                }
-            }
-        }
         // The superclass's constructor
         let superRef = decl.supers.find({ r -> r.args != null })
         let superclass = info.superclass
@@ -4688,6 +4742,48 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // Interface methods without a body, from all interfaces a type has
+    // The default values of a method's parameters get hidden methods: draw(size: Int, scale: Int = size * 2) has
+    // __default1_draw(size: Int): Int = size * 2. So they see the parameters before them and `this`, and the object's
+    // own class decides them, as it does for any method. Not for a literal that no subclass can replace
+    fn addDefaultMethods(info: ClassInfo, f: FnNode) {
+        let replaceable = info.isInterface() || f.isOpen || f.isOverride || f.isAbstract
+        for i in 0..<f.params.size {
+            let p = f.params[i]
+            let d = p.default ?? continue
+            if !replaceable && isLiteral(d) {
+                continue
+            }
+            let before = f.params.take(i).map({ q -> Param(q.name, q.type, q.pos, null, false) })
+            let made = FnNode(defaultMethodName(f.name, i), before, p.type, Block([ExprStmt(d, d.pos(), nextId())], d.pos()), true, d.pos(), f.typeParams, null, false, false, false, [], nextId())
+            let sym = FnInfo(made, info.classScope)
+            // The method's own check looks at it
+            sym.bodyChecked = true
+            info.defaultMethods[made.name] = MethodInfo(sym, info)
+        }
+    }
+
+    // Whether parameter [i] of the method [sym] has a default in what the method overrides
+    fn inheritsDefault(sym: FnInfo, i: Int): Bool {
+        let info = sym.declScope.classInfo
+        return sym.decl.isOverride && info != null && findDefaultMethod(info.type(), defaultMethodName(sym.decl.name, i)) != null
+    }
+
+    // The hidden method [name] (see defaultMethodName) of [t], if it has one
+    fn findDefaultMethod(t: Type, name: String): MethodInfo? {
+        let info = classInfoOf(t) ?? return null
+        let own = info.defaultMethods[name]
+        if own != null {
+            return own
+        }
+        for s in supertypesOf(t) {
+            let found = findDefaultMethod(s, name)
+            if found != null {
+                return found
+            }
+        }
+        return null
+    }
+
     fn abstractMethods(t: Type): List<FoundMethod> {
         let info = classInfoOf(t) ?? return []
         let result = mutableListOf<FoundMethod>()
@@ -5622,7 +5718,9 @@ class Checker(let loader: ModuleLoader) {
         if !used {
             return tUnit
         }
-        if expected != null && assignable(thenType, expected) && assignable(elseType, expected) {
+        // (A type that isn't known yet is worked out from the branches together: from one, `if c { 1 } else { null }`
+        // would be an Int)
+        if expected != null && !hasUnknowns(expected) && assignable(thenType, expected) && assignable(elseType, expected) {
             return expected
         }
         let joined = join([thenType, elseType])
@@ -6190,10 +6288,17 @@ class Checker(let loader: ModuleLoader) {
                 if args.size == 2 && (name == "Map" || name == "MutableMap") {
                     return secretPath("[]", secretIn(args[1], seen) ?? return null)
                 }
-                if seen.contains(name) {
+                let distinct = distinctOf(n)
+                if distinct != null {
+                    resolveAlias(distinct)
+                    return secretIn(distinct.target, seen)
+                }
+                // (With its type arguments: Box<Int> holds none and Box<Secret<Int>> does)
+                let written = show(n)
+                if seen.contains(written) || seen.size > MAX_SECRET_SEARCH {
                     return null
                 }
-                seen.add(name)
+                seen.add(written)
                 match allTypes[name] {
                     IsData(d) -> return secretInFields(d.fields, d.typeParams, args, seen)
                     IsEnum(e) -> {
@@ -6207,6 +6312,14 @@ class Checker(let loader: ModuleLoader) {
             }
             _ -> return null
         }
+    }
+
+    // Whether the data type or enum [key] has a Secret in its fields, for its schema. (One in a type argument, as in
+    // Box<Secret<Int>>, is for the argument's own node to say)
+    fn holdsSecret(key: String, typeParams: List<String>): Bool {
+        let seen = mutableSetOf<String>()
+        // (Yes if it isn't known, as the search stopped)
+        return secretIn(SimpleType(key, typeParams.map({ tp -> ParamType(tp) })), seen) != null || seen.size > MAX_SECRET_SEARCH
     }
 
     fn secretInFields(fields: List<Field>, typeParams: List<String>, args: List<Type>, seen: MutableSet<String>): String? {
@@ -6657,7 +6770,28 @@ class Checker(let loader: ModuleLoader) {
         return sList([sStr("Help", at), sStr(comment, at)], at)
     }
 
-    // fn __schema_User(): __SchemaNode = __schemaData("User", { -> [cases] }, make, read)
+    // The arguments that make a value from the list __a of its fields' values. A field with a default is only given when
+    // the data has it (__g says so), so the default is the constructor's own
+    fn schemaArgs(params: List<Param>, fields: List<Field>, tps: List<String>, at: Pos): List<NamedArg> {
+        let args = mutableListOf<NamedArg>()
+        for i in 0..<params.size {
+            let p = params[i]
+            if isSkipped(p) {
+                continue
+            }
+            let value = fieldValue(sIndex(sVar("__a", at), i, at), fields[i].type, p.type ?? NamedType("Any", [], true, at), tps, at)
+            if p.default == null {
+                args.add(sNamed(p.name, value))
+                continue
+            }
+            let given = sIf(sIndex(sVar("__g", at), i, at), value, sCall("panic", [sStr("'{p.name}' isn't given", at)], at), at)
+            loader.optionalArgs.add(given.id())
+            args.add(sNamed(p.name, given))
+        }
+        return args
+    }
+
+    // fn __schema_User(): __SchemaNode = __schemaData("User", { -> [cases] }, make, read, false, [])
     fn dataSchemaFn(info: DataInfo): Result<List<FnNode>, String> {
         let decl = info.decl ?? return Err("{info.name} can't be turned into data")
         let at = decl.pos
@@ -6668,37 +6802,18 @@ class Checker(let loader: ModuleLoader) {
         }
         let fieldNodes = try schemaFields(fields, info.fields, tps, at)
         let cases = sLambda([], sList([sCall("__SchemaCase", [sStr(info.name, at), sStr(info.name, at), sBool(true, at), sList(fieldNodes, at)], at)], at), at)
-        // { __i, __a, __g -> User(name = ..., ...) }, with the fields that have defaults set with copy() when given:
-        // the defaults are the constructor's own
-        let required = mutableListOf<NamedArg>()
-        let optional = mutableListOf<Int>()
-        for i in 0..<fields.size {
-            let p = fields[i]
-            if p.default == null {
-                required.add(sNamed(p.name, fieldValue(sIndex(sVar("__a", at), i, at), info.fields[i].type, p.type ?? NamedType("Any", [], true, at), tps, at)))
-            } else if !isSkipped(p) {
-                optional.add(i)
-            }
-        }
-        let made = sCall(info.name, [], at, required)
-        let make = if optional.isEmpty() {
-            sLambda(["__i", "__a", "__g"], made, at)
-        } else {
-            let copies = optional.map({ i ->
-                let p = fields[i]
-                let given = fieldValue(sIndex(sVar("__a", at), i, at), info.fields[i].type, p.type ?? NamedType("Any", [], true, at), tps, at)
-                sNamed(p.name, sIf(sIndex(sVar("__g", at), i, at), given, sGet(sVar("__b", at), p.name, at), at))
-            })
-            sLambda(["__i", "__a", "__g"], sCallOf(sGet(sVar("__b", at), "copy", at), [], at, copies), at, [sLet("__b", made, at)])
-        }
+        // { __i, __a, __g -> User(name = ..., ...) }
+        let make = sLambda(["__i", "__a", "__g"], sCall(info.name, [], at, schemaArgs(fields, info.fields, tps, at)), at)
         // { __v -> let __x = __v as User; __SchemaRead(0, [__x.name, ...]) }
         let reads = fields.map({ p -> sGet(sVar("__x", at), p.name, at) })
         let read = sLambda(["__v"], sCall("__SchemaRead", [sInt(0, at), sList(reads, at)], at), at, [sLet("__x", sAs(sVar("__v", at), selfErased(info.name, tps, at), at), at)])
-        let body = sCall("__schemaData", [sStr(info.name, at), cases, make, read], at)
+        let secret = sBool(holdsSecret(info.key, tps), at)
+        let args = sList((0..<tps.size).map({ i -> sVar("__s{i}", at) }), at)
+        let body = sCall("__schemaData", [sStr(info.name, at), cases, make, read, secret, args], at)
         return Ok([schemaFnDecl(schemaFnName(info.key), schemaParams(tps, at), "__SchemaNode", body, at)])
     }
 
-    // fn __schema_Shape(): __SchemaNode = __schemaEnum("Shape", { -> [a case per variant] }, make, read)
+    // fn __schema_Shape(): __SchemaNode = __schemaEnum("Shape", { -> [a case per variant] }, make, read, false, [])
     fn enumSchemaFn(info: EnumInfo): Result<List<FnNode>, String> {
         let decl = info.decl ?? return Err("{info.name} can't be turned into data")
         let at = decl.pos
@@ -6725,8 +6840,7 @@ class Checker(let loader: ModuleLoader) {
                 Err(why) -> return Err(if why == "" { "" } else { "its variant {v.name}: {why}" })
             }
             caseNodes.add(sCall("__SchemaCase", [sStr(v.name, at), sStr(v.name, at), sBool(true, at), sList(fieldNodes, at), variantNotes(vd, at)], at))
-            let args = (0..<declared.size).map({ i -> fieldValue(sIndex(sVar("__a", at), i, at), types[i].type, declared[i].type ?? NamedType("Any", [], true, at), tps, at) })
-            makeArms.add(sArm(sIntPattern(vi, at), sCallOf(sGet(sVar(info.name, at), v.name, at), args, at), at))
+            makeArms.add(sArm(sIntPattern(vi, at), sCallOf(sGet(sVar(info.name, at), v.name, at), [], at, schemaArgs(declared, types, tps, at)), at))
             let names = (0..<declared.size).map({ i -> "__f{i}" })
             readArms.add(sArm(ConstructorPattern([info.name, v.name], names.map({ n -> NamePattern(n, at, nextId()) }), at, nextId()),
                 sCall("__SchemaRead", [sInt(vi, at), sList(names.map({ n -> sVar(n, at) }), at)], at), at))
@@ -6735,7 +6849,9 @@ class Checker(let loader: ModuleLoader) {
         let cases = sLambda([], sList(caseNodes, at), at)
         let make = sLambda(["__i", "__a", "__g"], sMatch(sVar("__i", at), makeArms, at), at)
         let read = sLambda(["__v"], sMatch(sAs(sVar("__v", at), selfErased(info.name, tps, at), at), readArms, at), at)
-        let body = sCall("__schemaEnum", [sStr(info.name, at), cases, make, read], at)
+        let secret = sBool(holdsSecret(info.key, tps), at)
+        let args = sList((0..<tps.size).map({ i -> sVar("__s{i}", at) }), at)
+        let body = sCall("__schemaEnum", [sStr(info.name, at), cases, make, read, secret, args], at)
         return Ok([schemaFnDecl(schemaFnName(info.key), schemaParams(tps, at), "__SchemaNode", body, at)])
     }
 
@@ -8592,7 +8708,7 @@ class Checker(let loader: ModuleLoader) {
         if !used {
             return tUnit
         }
-        if expected != null && armTypes.all({ t -> assignable(t, expected) }) {
+        if expected != null && !hasUnknowns(expected) && armTypes.all({ t -> assignable(t, expected) }) {
             return expected
         }
         let joined = join(armTypes)

@@ -223,6 +223,8 @@ void zyn_set_test_hooks(void (*before)(void), void (*after)(void));
  */
 
 typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, ZYN_STRING, ZYN_LIST, ZYN_MAP, ZYN_RANGE, ZYN_FN, ZYN_CELL, ZYN_RECORD, ZYN_OBJECT, ZYN_SET, ZYN_BYTES } ZynTag;
+/* An argument a call of a nested fn leaves out: the fn works out its default. Never a value a program can see */
+#define ZYN_MISSING 255
 
 typedef struct ZynVal {
     uint8_t tag;
@@ -261,6 +263,7 @@ typedef struct ZynFn {
 } ZynFn;
 
 #define ZYN_NULLV ((ZynVal){.tag = ZYN_NULL})
+#define ZYN_MISSINGV ((ZynVal){.tag = ZYN_MISSING})
 static inline ZynVal zyn_v_int(int64_t x) { ZynVal v = {.tag = ZYN_INT}; v.i = x; return v; }
 static inline ZynVal zyn_v_float(double x) { ZynVal v = {.tag = ZYN_FLOAT}; v.f = x; return v; }
 static inline ZynVal zyn_v_bool(bool x) { ZynVal v = {.tag = ZYN_BOOL}; v.b = x; return v; }
@@ -344,6 +347,12 @@ ZynVal zyn_closure(ZynVal (*call)(ZynFn*, ZynVal*), const char* name, int64_t nc
 ZynVal zyn_call(ZynVal f, ZynVal* args, int line);
 /** A heap cell for a `var` that a lambda captures. */
 ZynVal* zyn_cell(ZynVal initial);
+_Noreturn void zyn_not_declared(const char* name, int line);
+/** The cell of a variable that a nested fn uses, which the fn may be called before (its `let` fills in the cell). */
+static inline ZynVal* zyn_ready(ZynVal* cell, const char* name, int line) {
+    if (cell->tag == ZYN_MISSING) zyn_not_declared(name, line);
+    return cell;
+}
 
 /** Runs a task's action on its thread: null, or its error's message, with the whole error in [*full] (malloc'd). */
 char* zyn_run_task(ZynVal action, char** full);

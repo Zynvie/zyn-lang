@@ -1,0 +1,30 @@
+import std.config.toml.{decodeToml}
+import std.json.{decodeJson, toJson}
+
+data Span(from: Int, to: Int = 10) where from < to
+
+data Server(host: String, port: Int = 80, url: String = "http://{host}:{port}")
+
+enum Job {
+    Copy(source: String, target: String = "{source}.copy")
+    Wait
+}
+
+data Work(name: String, jobs: List<Job> = [Copy(name)])
+
+fn main() {
+    // A default isn't checked against the condition when the data has its own value
+    println(decodeJson<Span>("""\{"from": 1\}"""))
+    println(decodeJson<Span>("""\{"from": 20, "to": 30\}"""))
+    println(decodeJson<Span>("""\{"from": 20\}"""))
+
+    println(decodeJson<Server>("""\{"host": "a"\}"""))
+    println(decodeJson<Server>("""\{"port": 1, "host": "a"\}"""))
+    println(decodeJson<Server>("""\{"url": "u", "host": "a"\}"""))
+    println(decodeToml<Server>("host = \"b\"\nport = 9"))
+    println(decodeJson<Work>("""\{"name": "n"\}"""))
+
+    let json = Work("n", [Copy("x"), Wait]).toJson()
+    println(json)
+    println(decodeJson<Work>(json))
+}

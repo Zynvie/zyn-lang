@@ -129,8 +129,27 @@ private class Decoder(let lenient: Bool) {
     // How many Secrets the value being read is in: what's wrong with one doesn't show its value
     private var secrets = 0
 
-    // What was found, for an error: in a Secret, only what kind of value it is
-    private fn shown(value: Any?): String = if secrets == 0 { found(value) } else { foundKind(value) }
+    // Whether a value for [node] is (in) a Secret, or was meant to have one in it, like the "abc" of api = "abc"
+    // where api is a table with a key
+    private fn hides(node: __SchemaNode): Bool = secrets > 0 || node.holdsSecret()
+
+    // What was found, for an error: just what kind of value it is, if a Secret can be in it
+    private fn shown(node: __SchemaNode, value: Any?): String = if hides(node) { foundKind(value) } else { found(value) }
+
+    // Why a value of [node]'s type couldn't be made. That's a where condition that isn't met ("Port needs it > 0, but got
+    // -1"), or an error in one, which can say anything: if a Secret can be in it, only the condition is left
+    private fn notMade(node: __SchemaNode, message: String, fields: List<__SchemaField> = []): String {
+        if !hides(node) {
+            return message
+        }
+        let got = message.indexOf(", but got ")
+        let names = [node.name] + fields.map({ f -> "'{f.name}'" })
+        return if got >= 0 && names.any({ n -> message.startsWith("{n} needs ") }) {
+            message.substring(0, got)
+        } else {
+            "it isn't a valid {node.name}"
+        }
+    }
 
     fn decode(node: __SchemaNode, value: Any?, path: String): Any? {
         let kind = node.kind
@@ -196,7 +215,7 @@ private class Decoder(let lenient: Bool) {
                     return value[0]
                 }
                 if value is String {
-                    fail(path, "expected one character, found {shown(value)}")
+                    fail(path, "expected one character, found {shown(node, value)}")
                 }
             }
             "List" -> {
@@ -220,7 +239,7 @@ private class Decoder(let lenient: Bool) {
                     let made = mutableMapOf<Any?, Any?>()
                     for k, v in value {
                         let key = "{k}"
-                        let at = "{path}[{quoted(key)}]"
+                        let at = if hides(node.parts[0]) { "{path}[***]" } else { "{path}[{quoted(key)}]" }
                         made[decodeKey(node.parts[0], key, at)] = decode(node.parts[1], v, at)
                     }
                     return made
@@ -236,7 +255,7 @@ private class Decoder(let lenient: Bool) {
                 let inner = decode(node.parts[0], value, path)
                 match runCatching({ node.wrap(inner) }) {
                     Ok(made) -> return made
-                    Err(message) -> fail(path, message)
+                    Err(message) -> fail(path, notMade(node, message))
                 }
             }
             "Data" -> {
@@ -250,12 +269,12 @@ private class Decoder(let lenient: Bool) {
                     for i in 0..<cases.size {
                         if cases[i].key == value {
                             if cases[i].hasData && !cases[i].fields.all({ f -> f.hasDefault }) {
-                                fail(path, "{quoted(value)} needs its fields: write it as a map with \"type\": {quoted(value)}")
+                                fail(path, if secrets > 0 { "it needs its fields: write it as a map with \"type\"" } else { "{quoted(value)} needs its fields: write it as a map with \"type\": {quoted(value)}" })
                             }
                             return make(node, i, mapOf(), path)
                         }
                     }
-                    fail(path, "expected {wanted(node)}, found {shown(value)}")
+                    fail(path, "expected {wanted(node)}, found {shown(node, value)}")
                 }
                 if value is Map<Any?, Any?> {
                     let type = value["type"]
@@ -267,12 +286,12 @@ private class Decoder(let lenient: Bool) {
                             return make(node, i, value, path)
                         }
                     }
-                    fail(join(path, "type"), "expected {wanted(node)}, found {shown(type)}")
+                    fail(join(path, "type"), "expected {wanted(node)}, found {shown(node, type)}")
                 }
             }
             _ -> {}
         }
-        fail(path, "expected {wanted(node)}, found {shown(value)}")
+        fail(path, "expected {wanted(node)}, found {shown(node, value)}")
     }
 
     // Member [index] of a data type or enum, from the fields in [map]
@@ -297,12 +316,12 @@ private class Decoder(let lenient: Bool) {
         }
         match runCatching({ node.make(index, values, given) }) {
             Ok(made) -> return made
-            Err(message) -> fail(path, message)
+            Err(message) -> fail(path, notMade(node, message, member.fields))
         }
     }
 
     fn decodeKey(node: __SchemaNode, key: String, path: String): Any? = match node.kind {
-        "Int" -> key.toIntOrNull() ?? fail(path, "expected an Int key, found {quoted(key)}")
+        "Int" -> key.toIntOrNull() ?? fail(path, "expected an Int key, found {if hides(node) { "something else" } else { quoted(key) }}")
         _ -> decode(node, key, path)
     }
 

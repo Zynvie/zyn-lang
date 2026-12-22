@@ -629,12 +629,25 @@ public final class Zyn {
         }
         // The Zyn frames, innermost first: each one's name, file and line
         java.util.List<String[]> frames = new java.util.ArrayList<>();
+        // A default value (see Checker.addDefaultMethods) is a part of the call that leaves it out: the frame that makes
+        // the call is at the default's line
+        String[] inDefault = null;
         for (StackTraceElement frame : e.getStackTrace()) {
             String file = frame.getFileName();
             if (file == null || !(file.endsWith(".zyn") || file.equals("<prelude>")) || frame.getLineNumber() <= 0) continue;
+            String line = String.valueOf(frame.getLineNumber());
+            if (frame.getMethodName().startsWith("__default")) {
+                if (inDefault == null) inDefault = new String[]{file, line};
+                continue;
+            }
+            if (inDefault != null) {
+                file = inDefault[0];
+                line = inDefault[1];
+                inDefault = null;
+            }
             String name = frameName(frame);
             // A hidden function (a where condition's check, a test's cases) isn't shown
-            if (name != null && !name.startsWith("__")) frames.add(new String[]{name, file, String.valueOf(frame.getLineNumber())});
+            if (name != null && !name.startsWith("__")) frames.add(new String[]{name, file, line});
         }
         if (e instanceof ZynException z && z.location != null) {
             // Where the error is, when it isn't where it was thrown (a where condition, at the value's place)

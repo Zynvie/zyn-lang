@@ -23,14 +23,14 @@
 import std.math.{minOf}
 import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, pos, id}
+import syntax.ast.{labels, isRecordName, customToString, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, OptionalArg, pos, id}
 import check.types.{Type, isUnion, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
-import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, Target, TopDecl}
+import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, defaultMethodName, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, AnnValue}
 import check.java.{JavaClass, JMethod, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.modules.{isStdFile}
-import gen.freevars.{capturedInside}
+import gen.freevars.{capturedInside, sharedWithNested}
 import gen.native.{ProgramFile, mainProblem, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
 
 // How a Zyn value is kept in Java: Int is long, Float double, Bool boolean, Char char, String String, and everything
@@ -1034,6 +1034,9 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         for _, m in info.methods {
             method(m)
         }
+        for _, m in info.defaultMethods {
+            method(m)
+        }
         if !decl.isInterface && !jc.hasToString(info) && !jc.extendsJava(info) {
             toStringMethod()
         }
@@ -1098,7 +1101,9 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
                 if sup != null {
                     let supSig = sup.ctorSig ?? compileError("This class was never type-checked", sup.decl.pos)
                     let types2 = supSig.params.map({ p -> jc.valueJT(p.type, decl.pos) })
-                    superArgs.addAll(gen.callValues([], supSig.params.map({ p -> p.name }), ref.args ?? [], ref.named, sup.decl.params.map({ cp -> cp.param.default }), types2, ref.pos))
+                    let supParams = sup.decl.params.map({ cp -> cp.param })
+                    superArgs.addAll(gen.callValues([], supSig.params.map({ p -> p.name }), ref.args ?? [], ref.named, gen.literalDefaults(supParams), types2, ref.pos,
+                        { i, _, before -> gen.defaultValue(supParams, i, before, ref.pos) }))
                 }
             }
             if gen.out.isEmpty() {
@@ -1313,7 +1318,7 @@ fn zeroOfJava(raw: String): String = match raw {
 // Writes the Java statements of one body: a fn, the top-level code, a method, a constructor or a lambda. [parent]
 // is the body a lambda is in: its variables are the lambda's too. [cellNames] are names inner lambdas use: `var`s
 // with these names live in cells. [boxedReturn]: a lambda returns an Object ([unitReturn]: it's Unit)
-class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, let fnName: String, let topLevel: Bool, let returnType: JT, let cellNames: Map<String, Bool>, let boxedReturn: Bool, let unitReturn: Bool) {
+class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, let fnName: String, let topLevel: Bool, let returnType: JT, var cellNames: Map<String, Bool>, let boxedReturn: Bool, let unitReturn: Bool) {
     let out = mutableListOf<JLine>()
     var indent = "        "
     // The .zyn line of what's being written
@@ -1323,6 +1328,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     // The function's `defer` blocks: each one is a try whose finally runs it, closed at the end of the body
     let defers = mutableListOf<Block>()
     var statementsDepth = 0
+    // The cells made for variables that nested fns use, by the id of their declaration (see bodyStatements)
+    let earlyCells = mutableMapOf<Int, String>()
     // `this`: the object in a method or constructor (in [thisClass]), the receiver in an extension function
     var thisVar: JVar? = null
     var thisType: Type? = null
@@ -1586,12 +1593,23 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             emit("zyn.runtime.Ref {cell} = new zyn.runtime.Ref(null);")
             bind(f.name, JVar(cell, TObj, true, f))
         }
+        // The variables of this block that they use are declared later: those live in cells too
+        let shared = if topLevel && scopes.size == 1 { [] } else { sharedWithNested(list, nestedFns) }
+        pushScope()
+        for d in shared {
+            let cell = javaLocal(d.name)
+            emit("zyn.runtime.Ref {cell} = new zyn.runtime.Ref(zyn.runtime.Fn.MISSING);")
+            let type = valueJT(jc.checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos), d.pos)
+            bind(d.name, JVar("{cell}.ready({javaString(d.name)})", type, true, null))
+            earlyCells[d.id] = cell
+        }
         for f in nestedFns {
             curLine = f.pos.line
             let v = lookupVar(f.name) ?? compileError("'{f.name}' was never declared", f.pos)
             let c = closure(f.name, f.params.map({ p -> p.name }), jc.functionTypeOf(f), f.body, f)
             emit("{v.code}.value = {c.text};")
         }
+        popScope()
         for s in list {
             if !(s is FnDecl) {
                 statement(s)
@@ -1617,8 +1635,12 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             LetStmt(d) -> {
                 let type = valueJT(jc.checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos), d.pos)
                 let value = coerce(expr(d.value), type)
+                let early = earlyCells[d.id]
                 if topLevel && scopes.size == 1 {
                     emit("{fg.className}.{javaIdent(d.name)} = {value.text};")
+                } else if early != null {
+                    emit("{early}.value = {coerce(value, TObj).text};")
+                    bind(d.name, JVar(early, type, true, null))
                 } else {
                     // Declared after the value, so `let x = x + 1` uses the outer x
                     declareWithValue(d.name, type, value, d.mutable)
@@ -2528,7 +2550,23 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             let receiver = i == 0 && paramNames[0] == "this"
             let local = if receiver { fresh("self") } else { javaLocal(paramNames[i]) }
             let incoming = if arity <= 3 { "{prefix}{i}" } else { "args[{i}]" }
-            g.emit("{javaTypeName(t)} {local} = {unboxText(incoming, t)};")
+            let d = decl?.params?.map({ p -> p.default })?.getOrNull(i)
+            if d != null {
+                // Left out by the call (see nestedCall)
+                g.emit("{javaTypeName(t)} {local};")
+                g.emit("if ({incoming} == zyn.runtime.Fn.MISSING) \{")
+                let saved = g.indent
+                g.indent += "    "
+                g.curLine = d.pos().line
+                g.emit("{local} = {g.coerce(g.expr(d), t).text};")
+                g.curLine = curLine
+                g.indent = saved
+                g.emit("\} else \{")
+                g.emit("    {local} = {unboxText(incoming, t)};")
+                g.emit("\}")
+            } else {
+                g.emit("{javaTypeName(t)} {local} = {unboxText(incoming, t)};")
+            }
             if receiver {
                 g.thisVar = JVar(local, t, false, null)
                 g.thisType = plainParam(paramTypes[0])
@@ -2581,9 +2619,10 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     // ---- Calls ----
 
     // The values of a call's parts, in the order they're written: [first] (a receiver), then the arguments for
-    // the parameters [names] as written, then the defaults of the missing ones. Gives [first]'s value (when
-    // there is one) and then each parameter's, as [types]
-    fn callValues(first: List<() -> JCode>, names: List<String>, positional: List<Expr>, named: List<NamedArg>, defaults: List<Expr?>, types: List<JT>, at: Pos): List<JCode> {
+    // the parameters [names] as written, then the defaults of the missing ones: [defaults] has the literals, and
+    // [missing] works out others from [first]'s value and those of the parameters before (null for ones that aren't
+    // known yet). Gives [first]'s value (when there is one) and then each parameter's, as [types]
+    fn callValues(first: List<() -> JCode>, names: List<String>, positional: List<Expr>, named: List<NamedArg>, defaults: List<Expr?>, types: List<JT>, at: Pos, missing: (Int, List<JCode>, List<JCode?>) -> JCode): List<JCode> {
         let tasks = mutableListOf<() -> JCode>()
         let slots = mutableListOf<Int>()
         for f in first {
@@ -2598,17 +2637,28 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             slots.add(i)
             given[i] = true
         }
+        // The arguments that are only given when a condition holds
+        let optional = mutableMapOf<Int, OptionalArg>()
         for a in named {
             let i = names.indexOf(a.name)
+            if jc.checker.loader.optionalArgs.contains(a.value.id()) {
+                optional[i] = optionalArg(a.value)
+                continue
+            }
             let t = types[i]
             let value = a.value
             tasks.add({ coerce(expr(value), t) })
             slots.add(i)
             given[i] = true
         }
+        let later = mutableListOf<Int>()
         for i in 0..<names.size {
             if !given.containsKey(i) {
-                let d = defaults[i] ?? compileError("Missing argument '{names[i]}'", at)
+                let d = defaults[i]
+                if d == null || optional.containsKey(i) {
+                    later.add(i)
+                    continue
+                }
                 let t = types[i]
                 tasks.add({ coerce(expr(d), t) })
                 slots.add(i)
@@ -2625,19 +2675,84 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 reordered = true
             }
         }
-        let codes = if reordered { worked.map({ c -> temp(c) }) } else { worked }
-        let result = mutableListOf<JCode>()
-        for k in 0..<first.size {
-            result.add(codes[k])
+        let codes = if reordered || later.isNotEmpty() { worked.map({ c -> temp(c) }) } else { worked }
+        let firstCodes = codes.take(first.size)
+        let values = mutableListOf<JCode?>()
+        for _ in names {
+            values.add(null)
         }
-        for i in 0..<names.size {
-            for k in 0..<slots.size {
-                if slots[k] == i {
-                    result.add(codes[k])
-                }
+        for k in first.size..<slots.size {
+            values[slots[k]] = codes[k]
+        }
+        for i in later {
+            let t = types[i]
+            let sometimes = optional[i]
+            if sometimes == null {
+                values[i] = temp(coerce(missing(i, firstCodes, values), t))
+                continue
             }
+            let local = fresh("t")
+            emit("{javaTypeName(t)} {local};")
+            emit("if ({coerce(expr(sometimes.condition), TBool).text}) \{")
+            let saved = indent
+            indent += "    "
+            emit("{local} = {coerce(expr(sometimes.value), t).text};")
+            indent = saved
+            emit("\} else \{")
+            indent += "    "
+            emit("{local} = {coerce(missing(i, firstCodes, values), t).text};")
+            indent = saved
+            emit("\}")
+            values[i] = simpleCode(local, t)
         }
-        return result
+        return firstCodes + (0..<names.size).map({ i -> values[i] ?? compileError("Missing argument '{names[i]}'", at) })
+    }
+
+    // The defaults of [params] that are just literals
+    fn literalDefaults(params: List<Param>): List<Expr?> = params.map({ p ->
+        let d = p.default
+        if d != null && isLiteral(d) { d } else { null }
+    })
+
+    // The default of parameter [i], as if where its function is declared: it sees the parameters before it, whose values
+    // are in [values], and nothing around the call. [receiver] is `this` in the function, if it has one
+    fn defaultValue(params: List<Param>, i: Int, values: List<JCode?>, at: Pos, receiver: JVar? = null, receiverType: Type? = null): JCode {
+        let d = params[i].default ?? compileError("Missing argument '{params[i].name}'", at)
+        let outer = scopes.toList()
+        let outerThis = thisVar
+        let outerType = thisType
+        let outerCells = cellNames
+        let own = mutableMapOf<String, JVar>()
+        for k in 0..<i {
+            let v = values[k] ?? continue
+            own[params[k].name] = JVar(v.text, v.type, false, null)
+        }
+        scopes.clear()
+        scopes.addAll([mutableMapOf<String, JVar>(), own])
+        thisVar = receiver
+        thisType = receiverType
+        cellNames = capturedInside([ExprStmt(d, d.pos(), 0)])
+        // Errors are at the default's line. (Lines are per class, so one from another file is at the call's)
+        let outerLine = curLine
+        if d.pos().file == at.file {
+            curLine = d.pos().line
+        }
+        let value = temp(expr(d))
+        curLine = outerLine
+        scopes.clear()
+        scopes.addAll(outer)
+        thisVar = outerThis
+        thisType = outerType
+        cellNames = outerCells
+        return value
+    }
+
+    // Calls the hidden method that gives the default of a method's parameter (see Checker.addDefaultMethods) on
+    // [receiver], with the values of the parameters before it
+    fn callDefaultMethod(receiver: String, hidden: MethodInfo, values: List<JCode?>, at: Pos): JCode {
+        let params = jc.methodParams(hidden)
+        let args = (0..<params.size).map({ k -> coerce(values[k] ?? compileError("Missing argument", at), params[k]) })
+        return result("{receiver}.{jc.methodName(hidden)}({texts(args)})", jc.methodReturn(hidden))
     }
 
     fn texts(codes: List<JCode>): String = codes.map({ c -> c.text }).joinToString(", ")
@@ -2753,7 +2868,9 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn newObject(c: CallNode, info: ClassInfo): JCode {
         let sig = info.ctorSig ?? compileError("This class was never type-checked", c.pos)
         let types = sig.params.map({ p -> valueJT(p.type, c.pos) })
-        let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, info.decl.params.map({ cp -> cp.param.default }), types, c.pos)
+        let params = info.decl.params.map({ cp -> cp.param })
+        let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, literalDefaults(params), types, c.pos,
+            { i, _, before -> defaultValue(params, i, before, c.pos) })
         return callCode("new {jc.javaClassName(info)}({texts(values)})", TObj)
     }
 
@@ -2762,7 +2879,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let sig = jc.checker.callSigs[c.id] ?? compileError("This call was never type-checked", c.pos)
         let params = (if key != null { jc.recordParams[key] } else { null }) ?? compileError("This type was never declared", c.pos)
         let types = sig.params.map({ _ -> TObj })
-        let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, params.map({ p -> p.default }), types, c.pos)
+        let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, literalDefaults(params), types, c.pos,
+            { i, _, before -> defaultValue(params, i, before, c.pos) })
         let k = key ?? compileError("This type was never declared", c.pos)
         return newRecord(k, values, c.pos)
     }
@@ -2802,12 +2920,19 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let ret = jc.methodReturn(m)
         let name = jc.methodName(m)
         let names = ch.methodSigOf(m).params.map({ p -> p.name })
-        let defaults = m.decl().params.map({ p -> p.default })
+        // A default that's more than a literal, or that a subclass can replace, has a hidden method
+        let hidden = (0..<names.size).map({ i -> ch.findDefaultMethod(m.owner.type(), defaultMethodName(m.decl().name, i)) })
+        let defaults = (0..<names.size).map({ i -> if hidden[i] == null { m.decl().params[i].default } else { null } })
+        let defaultOn = { receiver: String, i: Int, before: List<JCode?> ->
+            callDefaultMethod(receiver, hidden[i] ?? compileError("Missing argument '{names[i]}'", c.pos), before, c.pos)
+        }
         let positional = ch.packVarargs(ch.methodSigOf(m), c, c.args)
         match c.callee {
             Get(obj, _, _, safe, _) -> {
                 if obj is SuperExpr {
-                    let values = callValues([], names, positional, c.named, defaults, params, c.pos)
+                    let values = callValues([], names, positional, c.named, defaults, params, c.pos, { i, _, before ->
+                        defaultOn(superPrefix(hidden[i]?.owner ?? m.owner), i, before)
+                    })
                     return result("{superPrefix(m.owner)}.{name}({texts(values)})", ret)
                 }
                 let receiverType = nonNull(typeOf(obj))
@@ -2815,11 +2940,15 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 let cls = jc.javaClassName(receiverInfo)
                 if safe {
                     return nullSafe(expr(obj), { r ->
-                        let values = callValues([], names, positional, c.named, defaults, params, c.pos)
+                        let values = callValues([], names, positional, c.named, defaults, params, c.pos, { i, _, before ->
+                            defaultOn("(({cls}) ({r.text}))", i, before)
+                        })
                         result("(({cls}) ({r.text})).{name}({texts(values)})", ret)
                     })
                 }
-                let values = callValues([{ coerce(expr(obj), TObj) }], names, positional, c.named, defaults, params, c.pos)
+                let values = callValues([{ coerce(expr(obj), TObj) }], names, positional, c.named, defaults, params, c.pos, { i, first, before ->
+                    defaultOn("(({cls}) ({first[0].text}))", i, before)
+                })
                 return result("(({cls}) ({values[0].text})).{name}({texts(values.drop(1))})", ret)
             }
             _ -> {
@@ -2827,7 +2956,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 let receiver = thisCode(c.pos)
                 let thisInfo = ch.classInfo(simpleName(nonNull(ch.implicitThis[c.id] ?? thisType ?? tAny)) ?? "") ?? m.owner
                 let r = if isThisCode(receiver) { receiver.text } else { "(({jc.javaClassName(thisInfo)}) ({receiver.text}))" }
-                let values = callValues([], names, positional, c.named, defaults, params, c.pos)
+                let values = callValues([], names, positional, c.named, defaults, params, c.pos, { i, _, before -> defaultOn(r, i, before) })
                 return result("{r}.{name}({texts(values)})", ret)
             }
         }
@@ -2857,26 +2986,29 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let method = "{jc.fnOwners[decl.id] ?? fg.className}.{jc.methodNames[decl.id] ?? decl.name}"
         let types = sig.params.map({ p -> valueJT(p.type, c.pos) })
         let names = sig.params.map({ p -> p.name })
-        let defaults = decl.params.map({ p -> p.default })
+        let defaults = literalDefaults(decl.params)
+        let missing = { i: Int, first: List<JCode>, before: List<JCode?> ->
+            defaultValue(decl.params, i, before, c.pos, JVar(first[0].text, recvJT, false, null), recvType)
+        }
         let positional = jc.checker.packVarargs(sig, c, c.args)
         if jc.checker.implicitThis[c.id] != null {
-            let values = callValues([{ coerce(thisCode(c.pos), recvJT) }], names, positional, c.named, defaults, types, c.pos)
+            let values = callValues([{ coerce(thisCode(c.pos), recvJT) }], names, positional, c.named, defaults, types, c.pos, missing)
             return result("{method}({texts(values)})", ret)
         }
         match c.callee {
             Get(obj, _, _, safe, _) -> {
                 if safe {
                     return nullSafe(expr(obj), { r ->
-                        let values = callValues([{ coerce(r, recvJT) }], names, positional, c.named, defaults, types, c.pos)
+                        let values = callValues([{ coerce(r, recvJT) }], names, positional, c.named, defaults, types, c.pos, missing)
                         result("{method}({texts(values)})", ret)
                     })
                 }
-                let values = callValues([{ coerce(expr(obj), recvJT) }], names, positional, c.named, defaults, types, c.pos)
+                let values = callValues([{ coerce(expr(obj), recvJT) }], names, positional, c.named, defaults, types, c.pos, missing)
                 return result("{method}({texts(values)})", ret)
             }
             _ -> {
                 let first = c.args[0]
-                let values = callValues([{ coerce(expr(first), recvJT) }], names, jc.checker.packVarargs(sig, c, c.args.drop(1)), c.named, defaults, types, c.pos)
+                let values = callValues([{ coerce(expr(first), recvJT) }], names, jc.checker.packVarargs(sig, c, c.args.drop(1)), c.named, defaults, types, c.pos, missing)
                 return result("{method}({texts(values)})", ret)
             }
         }
@@ -2886,16 +3018,19 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn topCall(c: CallNode, f: FnNode): JCode {
         let sig = jc.fnSig(f)
         let types = sig.params.map({ p -> valueJT(p.type, c.pos) })
-        let values = callValues([], sig.params.map({ p -> p.name }), jc.checker.packVarargs(sig, c, c.args), c.named, f.params.map({ p -> p.default }), types, c.pos)
+        let values = callValues([], sig.params.map({ p -> p.name }), jc.checker.packVarargs(sig, c, c.args), c.named, literalDefaults(f.params), types, c.pos,
+            { i, _, before -> defaultValue(f.params, i, before, c.pos) })
         return result("{jc.fnOwners[f.id] ?? fg.className}.{jc.methodNames[f.id] ?? f.name}({texts(values)})", returnJT(sig.ret, c.pos))
     }
 
-    // A call to a fn declared inside another: its value is in a cell
+    // A call to a fn declared inside another: its value is in a cell. The fn works out the defaults of arguments that are
+    // left out, as they can use the variables around it (see closure)
     fn nestedCall(c: CallNode, v: JVar): JCode {
         let f = v.nested ?? compileError("Not a nested fn", c.pos)
         let sig = jc.fnSig(f)
         let types = sig.params.map({ _ -> TObj })
-        let values = callValues([], sig.params.map({ p -> p.name }), jc.checker.packVarargs(sig, c, c.args), c.named, f.params.map({ p -> p.default }), types, c.pos)
+        let values = callValues([], sig.params.map({ p -> p.name }), jc.checker.packVarargs(sig, c, c.args), c.named, f.params.map({ _ -> null }), types, c.pos,
+            { _, _, _ -> simpleCode("zyn.runtime.Fn.MISSING", TObj) })
         let callee = "((zyn.runtime.Fn) ({v.code}.value))"
         let text = if values.size <= 3 { "{callee}.call{values.size}({texts(values)})" } else { "{callee}.callN(new java.lang.Object[]\{{texts(values)}\})" }
         let code = callCode(text, TObj)
@@ -2954,7 +3089,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         }
         let types = sig.params.map({ p -> valueJT(p.type, at) })
         if varargIndex < 0 {
-            return callValues(first, sig.params.map({ p -> p.name }), args, named, sig.params.map({ _ -> null }), types, at)
+            return callValues(first, sig.params.map({ p -> p.name }), args, named, sig.params.map({ _ -> null }), types, at,
+                { i, _, _ -> compileError("Missing argument '{sig.params[i].name}'", at) })
         }
         // Only built-ins like listOf have vararg, and they have nothing after it
         let tasks = mutableListOf<() -> JCode>()
