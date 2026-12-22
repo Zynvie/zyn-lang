@@ -772,9 +772,8 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
         let pom = rawPom(group, artifact, version)
         lineage.add(pom)
         var p = pom.parent
-        while lineage.size < 30 {
-            let gav = p ?? break
-            let parentPom = rawPom(gav.group, gav.artifact, gav.version)
+        while p != null && lineage.size < 30 {
+            let parentPom = rawPom(p.group, p.artifact, p.version)
             lineage.insert(0, parentPom)
             p = parentPom.parent
         }
@@ -1068,7 +1067,6 @@ fn rootOf(n: DepNode): DepNode {
         let p = r.parent ?? return r
         r = p
     }
-    return r
 }
 
 fn nameOfPath(path: String): String {
@@ -1157,7 +1155,7 @@ fn versionWords(version: String): List<String> {
     var word = ""
     for c in version.lowercase().toList() {
         if c.isLetter() {
-            word = word + "{c}"
+            word += "{c}"
         } else if word.isNotEmpty() {
             words.add(word)
             word = ""

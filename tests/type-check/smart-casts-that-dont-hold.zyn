@@ -1,0 +1,110 @@
+// Checks that don't hold: the var may have changed by the time it's used
+data Node(value: Int, next: Node?)
+
+fn run(f: () -> Unit) { f() }
+
+fn a() {
+    var x: Int? = 5
+    if x != null {
+        run({ x = null })
+        println(x + 1)
+    }
+}
+
+fn b() {
+    var x: Int? = 5
+    if x != null {
+        let f = { x + 1 }
+        x = null
+        println(f())
+    }
+}
+
+fn c() {
+    var x: Int? = 5
+    x = 5
+    while x > 3 {
+        x = null
+    }
+}
+
+fn d(c: Bool) {
+    var x: Int? = 5
+    if x == null { return }
+    if c { x = null }
+    println(x + 1)
+}
+
+fn e() {
+    var x: Int? = 5
+    fn inner(): Int = if x != null { x + 1 } else { 0 }
+    println(inner())
+    x = null
+}
+
+fn f() {
+    var n = Node(1, Node(2, null))
+    if n.next != null {
+        n = Node(1, null)
+        println(n.next.value)
+    }
+}
+
+fn h() {
+    var fs = mutableListOf<() -> Int>()
+    var x: Int? = 5
+    for i in 1..2 {
+        x = if i == 1 { 5 } else { null }
+        if x != null {
+            fs.add({ x + 1 })
+        }
+    }
+    for f in fs { println(f()) }
+}
+
+fn i(c: Bool) {
+    var x: Int? = 5
+    while x == null {
+        x = null
+        if c { break }
+    }
+    println(x + 1)
+}
+
+fn j() {
+    let x: Int? = 5
+    fn early(): Int = x + 1
+    println(early())
+    if x == null { return }
+    println(x + 1)
+}
+
+fn k() {
+    var x: Int? = 1
+    if x != null {
+        x = null
+        let x = 5
+        println(x + 1)
+    }
+    println(x + 1)
+}
+
+fn l() {
+    var x: Int | String = 1
+    x = "a"
+    x = 5
+    println(x.length)
+}
+
+fn m(v: Int?) {
+    if v == null { return }
+    let v = 5
+    let v = 6
+}
+
+fn n() {
+    var x: Int? = 5
+    if x == null { return }
+    defer { println(x + 1) }
+    x = null
+}

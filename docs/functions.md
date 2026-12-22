@@ -197,6 +197,23 @@ println(applyTwice(1, addTen))
 println(applyTwice(3, { x: Int -> x * x }))
 ```
 
+A function that may be missing has its type in parentheses with a `?` after them, `((Int) -> Int)?`. Like any value that might be `null`, it's checked before it's called:
+
+```zyn
+class Button(let label: String, let onClick: ((String) -> Unit)? = null) {
+    fn click() {
+        if onClick != null {
+            onClick(label)
+        } else {
+            println("{label} does nothing")
+        }
+    }
+}
+
+Button("Save", { label -> println("{label} was clicked") }).click()
+Button("Help").click()
+```
+
 ### Function types with a receiver
 
 A function type can also say what `this` is in the lambda: `StringBuilder.() -> Unit` is a function that runs on a StringBuilder. In a lambda passed for it, `this` is that StringBuilder, and its members can be used by their names alone, as in its own methods. That makes small builders read well:
@@ -546,7 +563,7 @@ println(big.r)
 
 `biggest([1, 2])` doesn't compile: `'biggest' needs T to be a Shape, but got Int`. The result keeps its own type, so `big` is a `Circle`, not just a `Shape`.
 
-`Comparable<T>` lets values be compared with `<` and `>`. It takes `Int`, `Float`, `String`, `Char`, `Bool`, and every type with an `operator fn compareTo` for its own values, like the dates of [std.time](time.md) and [your own types](collections.md#sorting). `Number` takes `Int` and `Float`:
+`Comparable<T>` lets values be compared with `<` and `>`. It takes `Int`, `Float`, `String`, `Char`, `Bool`, and every type with an `operator fn compareTo` for its own values, like the dates of [std.time](time.md), enums (those whose cases carry no data) and [your own types](collections.md#sorting). `Number` takes `Int` and `Float`:
 
 ```zyn
 fn largest<T: Comparable<T>>(items: List<T>): T {

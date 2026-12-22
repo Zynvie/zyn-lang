@@ -1,8 +1,8 @@
 // Code the checker writes for schemas (see Schema<T> in the prelude): small builders of syntax trees, so the hidden
 // functions that give a type's schema read like the code they stand for
 
-import syntax.ast.{Expr, Stmt, Block, Param, CallNode, NamedArg, MatchArm, Pattern, LitValue, LetDecl, TypeRef, Annotation, nextId}
-import syntax.token.{Pos}
+import syntax.ast.{Expr, Stmt, Block, Param, CallNode, NamedArg, MatchArm, Pattern, LitValue, LetDecl, TypeRef, Annotation, FnNode, EnumNode, nextId}
+import syntax.token.{Pos, Token, TokenType, Literal}
 
 // The hidden function giving the schema of the type with [key], like __schema_User, or __schema_Point_grid for
 // "Point@grid"
@@ -52,6 +52,41 @@ fn sArm(pattern: Pattern, value: Expr, at: Pos): MatchArm = MatchArm(pattern, nu
 fn sIntPattern(n: Int, at: Pos): Pattern = LiteralPattern(IntVal(n), at)
 
 fn sNamed(name: String, value: Expr): NamedArg = NamedArg(name, value)
+
+// An enum whose cases carry no data sorts in the order its cases are in: `Low < High` for `enum Level { Low, High }`.
+// That's these two functions, which run beside the code of the enum's file ([statements]):
+//     fn Level.__ordinal(): Int = match this { Level.Low -> 0, Level.High -> 1 }
+//     operator fn Level.compareTo(other: Level): Int = this.__ordinal() - other.__ordinal()
+// Not the second, if the file has a compareTo for the enum already
+fn enumOrderFns(e: EnumNode, statements: List<Stmt>): List<FnNode> {
+    if e.typeParams.isNotEmpty() || e.variants.any({ v -> v.fields != null }) {
+        return []
+    }
+    let at = e.pos
+    let self = NamedType(e.name, [], false, at)
+    let int = NamedType("Int", [], false, at)
+    let arms = mutableListOf<MatchArm>()
+    for i, v in e.variants {
+        arms.add(sArm(ConstructorPattern([e.name, v.name], null, at, nextId()), sInt(i, at), at))
+    }
+    let ordinal = FnNode("__ordinal", [], int, sExprBlock(sMatch(ThisExpr(at, nextId()), arms, at), at), true, at, [], self, false, false, false, [], nextId())
+    let compares = statements.any({ s -> match s {
+        FnDecl(f) -> f.name == "compareTo" && isNamed(f.receiver, e.name)
+        _ -> false
+    } })
+    if compares {
+        return [ordinal]
+    }
+    let place = { of: Expr -> sCallOf(sGet(of, "__ordinal", at), [], at) }
+    let difference = Binary(place(ThisExpr(at, nextId())), Token(MINUS, "-", NoValue, at), place(sVar("other", at)), at, nextId())
+    let compareTo = FnNode("compareTo", [Param("other", self, at, null, false)], int, sExprBlock(difference, at), true, at, [], self, false, false, false, [], nextId(), e.visibility, true)
+    return [ordinal, compareTo]
+}
+
+fn isNamed(type: TypeRef?, name: String): Bool = match type {
+    NamedType(n, _, _, _) -> n == name
+    _ -> false
+}
 
 // The function that @AsText(...) in [annotations] names, as a new expression for each use: a function, or one of a
 // type's companion object (Color.parse). Null without @AsText, or if it names none

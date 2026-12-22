@@ -11,11 +11,11 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{labels, writtenName, runOrder, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, comparesOwnType, customToString, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, isLiteral, functionTypeText, RECEIVER}
+import syntax.ast.{labels, writtenName, runOrder, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, comparesOwnType, customToString, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, isLiteral, text, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, boundOf, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, withA, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
-import check.symbols.{SigParam, SigKind, Sig, SlotCond, hiddenSyms, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, defaultMethodName, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
+import check.symbols.{SigParam, SigKind, Sig, SlotCond, hiddenSyms, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, defaultMethodName, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, LaterCode, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader, stdHint, isStdFile}
 import check.suggest.{didYouMean}
 import check.where.{Known, literalValue, conditionHolds, written}
@@ -25,17 +25,29 @@ import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
 import check.java.{isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop, sources}
 import gen.freevars.{usedNamesIn, walkExpr, walkStmt}
-import check.schema.{schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sExprBlock, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed, textReader}
-import check.inspections.{NodeVisitor, Inspector, usesByFile, Fix, Deprecation, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
+import check.schema.{enumOrderFns, schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sExprBlock, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed, textReader}
+import syntax.visitor.{NodeVisitor}
+import check.changes.{Changes}
+import check.inspections.{Inspector, usesByFile, Fix, Deprecation, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
 
 // A narrowed type for a name, from a check like `x != null`
-data Fact(name: String, type: Type, original: VarInfo?)
+data Fact(name: String, type: Type, original: VarInfo)
 
-// A smart-castable property chain like "a.b", and the variable it starts from (null for this)
-data StablePath(key: String, root: VarInfo?)
+// A variable, or a property reached from one that smart casts can apply to, like "a.b", and the variable it starts from
+data StablePath(key: String, root: VarInfo)
+
+// What's known about something that nothing is known about anymore (see Scope.known): its type stands for none
+let nothingKnown = VarSym(VarInfo(ErrorType, false, false))
 
 // What we learn from a condition being true or false
 data Facts(whenTrue: List<Fact>, whenFalse: List<Fact>)
+
+// A variable that a block changed, and the type it has at the block's end
+data Changed(name: String, v: VarInfo, type: Type)
+
+// One branch of an if or a match: what's known where it starts, in [start] ([facts] is what its condition says), and
+// what it changes. [ends] is false if it never gets to its end (it returns, for example)
+class Branch(let start: Scope, let facts: List<Fact>, let changed: List<Changed>, let ends: Bool)
 
 // The function being checked. [inferring]: its return type is being worked out from its body
 data FnContext(name: String, returnType: Type, isLambda: Bool, inferring: Bool, conds: List<SlotCond> = [])
@@ -293,8 +305,6 @@ class Checker(let loader: ModuleLoader) {
     let declTypeParams = mutableMapOf<String, List<TypeParam>>()
     // For an expression whose type is a type parameter with a bound, used before a dot: the bound, for editors
     let receiverBounds = mutableMapOf<Int, Type>()
-    // The subject of the match whose top-level pattern is being checked, for `is Int ->` to smart-cast it
-    var matchSubject: Expr? = null
     // While checking a test's body, where `try` fails the test on an Err
     var inTest = false
     // In the defaults of a class's constructor, which are worked out before there's an object
@@ -318,7 +328,7 @@ class Checker(let loader: ModuleLoader) {
     // Names that mean a member of `this`: a Variable (read), a Call (method call) or an AssignStmt -> the type of `this`
     let implicitThis = mutableMapOf<Int, Type>()
     // The blocks around what's being checked, the innermost last
-    let beingChecked = mutableListOf<List<Stmt>>()
+    let beingChecked = mutableListOf<Changes>()
     // Class method calls: the method found (the compiler dispatches on it)
     let methodTargets = mutableMapOf<Int, MethodInfo>()
 
@@ -1023,31 +1033,33 @@ class Checker(let loader: ModuleLoader) {
             let tp = tps[i]
             let bound = tp.bound
             let actual = norm(args[i])
-            if actual is VarType || actual is ErrorType {
+            if fitsBound(actual, tp, map) {
                 continue
             }
-            if bound != null {
-                if !assignable(actual, SimpleType(bound, [])) && !(bound == "Comparable" && comparesItself(actual)) {
-                    let needs = if bound == "Number" { "Int or Float" } else { "Int, Float, String, Char or Bool" }
-                    if bound == "Comparable" && declaredFile(actual) != null {
-                        let t = show(actual)
-                        let how = if t.startsWith("Pair<") { "Pairs compare when both their values do" } else { "Declare 'operator fn compareTo(other: {t}): Int' in its body or its file" }
-                        error("'{what}' needs values it can compare here, but got {t}. {how}", at)
-                    } else {
-                        error("'{what}' needs {needs} here, but got {show(actual)}", at)
-                    }
-                }
-                continue
-            }
-            let boundType = boundTypes[tp.pos]
-            if tp.boundRef == null || boundType == null || boundType is ErrorType {
-                continue
-            }
-            let wanted = substitute(boundType, map)
-            if !assignable(actual, wanted) {
-                error("'{what}' needs {tp.name} to be {aType(wanted)}, but got {show(actual)}", at)
+            if bound == null {
+                error("'{what}' needs {tp.name} to be {aType(substitute(boundTypes[tp.pos] ?? ErrorType, map))}, but got {show(actual)}", at)
+            } else if bound == "Comparable" && declaredFile(actual) != null {
+                let t = show(actual)
+                let how = if t.startsWith("Pair<") { "Pairs compare when both their values do" } else { "Declare 'operator fn compareTo(other: {t}): Int' in its body or its file" }
+                error("'{what}' needs values it can compare here, but got {t}. {how}", at)
+            } else {
+                let needs = if bound == "Number" { "Int or Float" } else { "Int, Float, String, Char or Bool" }
+                error("'{what}' needs {needs} here, but got {show(actual)}", at)
             }
         }
+    }
+
+    // Whether [tp] can be [actual], as far as that's known
+    fn fitsBound(actual: Type, tp: TypeParam, map: Map<String, Type>): Bool {
+        if actual is VarType || actual is ErrorType {
+            return true
+        }
+        let bound = tp.bound
+        if bound != null {
+            return assignable(actual, SimpleType(bound, [])) || (bound == "Comparable" && comparesItself(actual))
+        }
+        let boundType = boundTypes[tp.pos]
+        return tp.boundRef == null || boundType == null || boundType is ErrorType || assignable(actual, substitute(boundType, map))
     }
 
     // The file that declares the data type, enum, class or interface [t]; null for other types
@@ -1076,7 +1088,7 @@ class Checker(let loader: ModuleLoader) {
             let sig = methodSig(m.method, m.map)
             return m.method.decl().isOperator && sig.params.size == 1 && norm(sig.ret) == tInt && assignable(n, sig.params[0].type)
         }
-        return extensionsOn(n, "compareTo").any({ sig -> comparesHere(n, sig) }) || supertypesOf(n).any({ s -> !(isJavaType(s)) && comparesItself(s) })
+        return extensionsOn(n, "compareTo").any({ sig -> comparesHere(n, sig) }) || supertypesOf(n).any({ s -> !isJavaType(s) && comparesItself(s) })
     }
 
     fn comparesHere(n: Type, sig: Sig): Bool {
@@ -1176,7 +1188,10 @@ class Checker(let loader: ModuleLoader) {
     // ---- Type annotations ----
 
     fn resolveType(ref: TypeRef, allowBounds: Bool = false): Type = match ref {
-        FunctionType(params, returns, _) -> FnType(params.map({ p -> resolveType(p, allowBounds) }), resolveType(returns, allowBounds))
+        FunctionType(params, returns, isNullable, _) -> {
+            let function = FnType(params.map({ p -> resolveType(p, allowBounds) }), resolveType(returns, allowBounds))
+            if isNullable { nullable(function) } else { function }
+        }
         NamedType(name, args, isNullable, at) -> {
             let base = resolveNamed(name, args, at, allowBounds)
             if isNullable { nullable(base) } else { base }
@@ -1351,8 +1366,8 @@ class Checker(let loader: ModuleLoader) {
     // Nothing if the statements never finish (return, break, ...), and Unit otherwise
     fn checkStatements(statements: List<Stmt>, expected: Type?, used: Bool): Type {
         let base = scope
-        beingChecked.add(statements)
-        defer { beingChecked.removeAt(beingChecked.size - 1) }
+        beingChecked.add(Changes(statements))
+        defer { beingChecked.removeLast() }
         hoist(statements)
         var result = tUnit
         var diverges = false
@@ -1389,22 +1404,10 @@ class Checker(let loader: ModuleLoader) {
                 }
             }
 
-            // `if x == null \{ return \}` means x isn't null below
-            match valueExpr {
-                IfExpr(condition, _, elseBlock, _, ifId) if elseBlock == null && divergingThen.containsKey(ifId) -> {
-                    let facts = factsOf(condition).whenFalse
-                    if facts.isNotEmpty() {
-                        let narrowedScope = Scope(scope)
-                        narrowedScope.fileLevel = scope.fileLevel
-                        scope = narrowedScope
-                        for f in facts {
-                            scope.symbols[f.name] = VarSym(narrowed(f))
-                        }
-                    }
-                }
-                _ -> {}
-            }
         }
+        // (They may run before the checks above, which say nothing about them then)
+        let knownAtEnd = base.known.toMutableMap()
+        base.known.clear()
         // Function and class bodies are checked last, so they can use everything declared around them
         for check in base.pendingDefaults {
             check()
@@ -1421,19 +1424,11 @@ class Checker(let loader: ModuleLoader) {
                 break
             }
             inTest = true
-            checkBlock(testBody, null, false)
+            checkBlock(testBody, null, false, laterScope(scope, AnyTime))
             inTest = false
         }
-        var s: Scope? = scope
-        while s != null {
-            let current = s ?? scope
-            warnUnused(current)
-            if current == base {
-                break
-            }
-            s = current.parent
-        }
-        scope = base
+        warnUnused(base)
+        base.known.putAll(knownAtEnd)
         if diverges {
             return tNothing
         }
@@ -1517,12 +1512,246 @@ class Checker(let loader: ModuleLoader) {
 
     fn narrowed(f: Fact): VarInfo = VarInfo(f.type, false, false, f.original)
 
-    fn checkBlock(block: Block, expected: Type?, used: Bool, newScope: Scope? = null): Type {
+    // [facts] hold from here on
+    fn learn(facts: List<Fact>) {
+        for f in facts {
+            scope.known[f.name] = VarSym(narrowed(f))
+        }
+    }
+
+    // What the block changes goes into [changes] if given. Otherwise it holds after the block
+    fn checkBlock(block: Block, expected: Type?, used: Bool, newScope: Scope? = null, changes: MutableList<Changed>? = null): Type {
         let saved = scope
+        let outerChanges = changedVars
+        changedVars = mutableListOf()
         scope = newScope ?? Scope(scope)
         let t = checkStatements(block.statements, expected, used)
+        let inside = scope
         scope = saved
+        let changed = mutableListOf<Changed>()
+        for change in changedVars {
+            let (name, v) = change
+            // (Not those declared in the block)
+            if varOf(scope.lookup(name))?.original() == v {
+                let atEnd = varOf(inside.lookup(name))
+                changed.add(Changed(name, v, if atEnd != null && atEnd.original() == v { atEnd.type } else { v.type }))
+            }
+        }
+        changedVars = outerChanges
+        if changes != null {
+            changes.addAll(changed)
+        } else if norm(t) != tNothing {
+            for c in changed {
+                changedTo(c.name, c.v, c.type)
+            }
+        }
         return t
+    }
+
+    // ---- What's known about variables ----
+    //
+    // After `if x != null`, x isn't null until it's given another value (see Scope.known). A let never is. For a var,
+    // the code that changes it says so with [changedTo], and it isn't taken for granted at all when code that runs at
+    // another time could change it in between.
+
+    // The variables given a new value in the block being checked, by the names they have there
+    var changedVars = mutableListOf<Pair<String, VarInfo>>()
+
+    // Whether what a check says about [v], found as [name], holds until the code after it changes it
+    fn keepsValue(name: String, v: VarInfo): Bool {
+        if !v.mutable {
+            return true
+        }
+        let changes = v.changes ?? return false
+        if changes.later.contains(name) {
+            return false
+        }
+        // In a lambda, which runs later: only if nothing changes it after the lambda is made
+        var inLater = false
+        var s: Scope? = scope
+        while s != null {
+            if varOf(s.symbols[name]) == v {
+                return true
+            }
+            match s.later {
+                AnyTime -> if changes.places.containsKey(name) {
+                    return false
+                }
+                After(at) -> {
+                    if changes.changesAfter(name, at) {
+                        return false
+                    }
+                    inLater = true
+                }
+                null -> {}
+            }
+            if inLater && s.loop?.places?.containsKey(name) ?? false {
+                return false
+            }
+            s = s.parent
+        }
+        return false
+    }
+
+    // What's known here about vars, and what they are, by the name or path it's known under
+    fn knownVars(): Map<String, VarInfo> {
+        let found = mutableMapOf<String, VarInfo>()
+        var s: Scope? = scope
+        while s != null {
+            for key, sym in s.known {
+                if !found.containsKey(key) {
+                    let v = varOf(sym)
+                    if v != null {
+                        found[key] = v
+                    }
+                }
+            }
+            s = s.parent
+        }
+        return found.filterValues({ v -> v.origin != null && v.original().mutable })
+    }
+
+    // From here on, nothing is known about what [key] names
+    fn forget(key: String, v: VarInfo) {
+        scope.known[key] = if key.contains(".") { nothingKnown } else { VarSym(v.original()) }
+    }
+
+    // [v], found as [name], was just given a value of type [now]
+    fn changedTo(name: String, v: VarInfo, now: Type) {
+        if changedVars.none({ c -> c.second == v && c.first == name }) {
+            changedVars.add(name to v)
+        }
+        for key, k in knownVars() {
+            if k.original() == v && key.substringBefore(".") == name {
+                forget(key, v)
+            }
+        }
+        if !hasUnknowns(now) && !sameType(now, v.type) {
+            scope.known[name] = VarSym(VarInfo(now, false, false, v))
+        }
+    }
+
+    // A scope for code in [outer] that doesn't run now: what's known about a var that may change by then doesn't hold in
+    // it
+    fn laterScope(outer: Scope, later: LaterCode): Scope {
+        let made = Scope(outer)
+        made.later = later
+        let saved = scope
+        scope = made
+        if later == AnyTime {
+            // It may run before the checks in the block it's declared in, too
+            var s = outer
+            while true {
+                for key in s.known.keys {
+                    if key.contains(".") {
+                        made.known[key] = nothingKnown
+                    } else {
+                        let before = s.symbols[key] ?? s.parent?.lookup(key)
+                        if before != null {
+                            made.known[key] = before
+                        }
+                    }
+                }
+                if s.classInfo == null {
+                    break
+                }
+                s = s.parent ?? break
+            }
+        }
+        for key, v in knownVars() {
+            if !keepsValue(key.substringBefore("."), v.original()) {
+                forget(key, v)
+            }
+        }
+        scope = saved
+        return made
+    }
+
+    // The scope of a loop around [body]: what's known about a var that it changes holds only until the first time it does
+    fn loopScope(changes: Changes): Scope {
+        let made = Scope(scope)
+        made.loop = changes
+        let saved = scope
+        scope = made
+        for key, v in knownVars() {
+            if changes.places.containsKey(key.substringBefore(".")) {
+                forget(key, v)
+            }
+        }
+        scope = saved
+        return made
+    }
+
+    // After a loop: nothing is known about what it may have changed
+    fn afterLoop(changes: Changes) {
+        for name, _ in changes.places {
+            let v = varOf(scope.lookup(name))?.original() ?? continue
+            if v.mutable {
+                changedTo(name, v, v.type)
+            }
+        }
+    }
+
+    // After an if or a match: what holds whichever of its [branches] ran
+    fn afterBranches(branches: List<Branch>) {
+        let ending = branches.filter({ b -> b.ends })
+        if ending.isEmpty() {
+            return
+        }
+        // What the branches say something about, and the variable each is, or starts from
+        let keys = mutableMapOf<String, VarInfo>()
+        for b in ending {
+            for f in b.facts {
+                keys[f.name] = f.original.original()
+            }
+            for c in b.changed {
+                keys[c.name] = c.v
+            }
+        }
+        for key, root in keys {
+            let joined = widest(ending.map({ b -> typeAfter(b, key, root) }))
+            let changed = branches.any({ b -> b.changed.any({ c -> c.v == root }) })
+            if key.contains(".") {
+                if joined != null {
+                    scope.known[key] = VarSym(VarInfo(joined, false, false, root))
+                } else if changed {
+                    scope.known[key] = nothingKnown
+                }
+            } else {
+                let now = joined ?? root.type
+                if changed {
+                    changedTo(key, root, now)
+                } else if joined != null && !sameType(varOf(scope.lookup(key))?.type ?? root.type, now) {
+                    scope.known[key] = VarSym(VarInfo(now, false, false, root))
+                }
+            }
+        }
+    }
+
+    // The type of what [key] names at the end of [b], or null if nothing is known about it
+    fn typeAfter(b: Branch, key: String, root: VarInfo): Type? {
+        let change = b.changed.find({ c -> c.v == root })
+        if change != null {
+            return if change.name == key { change.type } else { null }
+        }
+        let v = varOf(b.start.lookup(key)) ?? return null
+        return if v.original() == root { v.type } else { null }
+    }
+
+    // The one of [types] that takes the values of them all, or null if none does or one isn't known
+    fn widest(types: List<Type?>): Type? {
+        var result = types[0] ?? return null
+        for t in types {
+            result = widerOf(result, t ?? return null) ?? return null
+        }
+        return result
+    }
+
+    fn widerOf(a: Type, b: Type): Type? = match true {
+        _ if hasUnknowns(a) || hasUnknowns(b) -> null
+        _ if assignable(a, b) -> b
+        _ if assignable(b, a) -> a
+        _ -> null
     }
 
     // Defines the types and functions declared in a block, so they can be used before their line
@@ -1617,6 +1846,10 @@ class Checker(let loader: ModuleLoader) {
                 declInfos[e.id] = IsEnum(info)
                 info.pos = e.pos
                 info.decl = e
+                for f in enumOrderFns(e, statements) {
+                    fnDecls.add(f)
+                    addGenerated(currentFile, FnDecl(f))
+                }
             }
         }
         let classes = mutableListOf<ClassInfo>()
@@ -1720,17 +1953,16 @@ class Checker(let loader: ModuleLoader) {
         let names = mutableSetOf<String>()
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            for key, symbol in current.symbols {
+            for key, symbol in s.symbols {
                 if withExtensions || !(symbol is ExtensionSym) {
                     names.add(key)
                 }
             }
-            let t = current.thisType
+            let t = s.thisType
             if t != null {
                 names.addAll(memberNames(t))
             }
-            s = current.parent
+            s = s.parent
         }
         return names.toList()
     }
@@ -1740,13 +1972,12 @@ class Checker(let loader: ModuleLoader) {
         let kinds = mutableMapOf<String, String>()
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            for p in current.typeParams {
+            for p in s.typeParams {
                 if !kinds.containsKey(p) {
                     kinds[p] = "type parameter"
                 }
             }
-            for n, info in current.types {
+            for n, info in s.types {
                 if !kinds.containsKey(n) {
                     kinds[n] = match info {
                         IsData(_) -> "data"
@@ -1757,7 +1988,7 @@ class Checker(let loader: ModuleLoader) {
                     }
                 }
             }
-            s = current.parent
+            s = s.parent
         }
         for n in builtinTypes + genericBuiltins.keys {
             if !kinds.containsKey(n) {
@@ -1773,10 +2004,9 @@ class Checker(let loader: ModuleLoader) {
         addAllNew(names, genericBuiltins.keys)
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            addAllNew(names, current.types.keys)
-            addAllNew(names, current.typeParams)
-            s = current.parent
+            addAllNew(names, s.types.keys)
+            addAllNew(names, s.typeParams)
+            s = s.parent
         }
         return names
     }
@@ -1824,14 +2054,13 @@ class Checker(let loader: ModuleLoader) {
             addNew(names, "copy")
         }
         for methodName, sigs in methods {
-            if sigs.any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }) {
+            if sigs.any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig, true) }) {
                 addNew(names, methodName)
             }
         }
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            for symName, sym in current.symbols {
+            for symName, sym in s.symbols {
                 match sym {
                     ExtensionSym(functions) -> {
                         if functions.any({ f -> extensionFits(n, f) }) {
@@ -1841,7 +2070,7 @@ class Checker(let loader: ModuleLoader) {
                     _ -> {}
                 }
             }
-            s = current.parent
+            s = s.parent
         }
         // The extension functions beside the type, which need no import
         let home = homeScope(n)
@@ -1862,7 +2091,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn extensionFits(n: Type, f: FnInfo): Bool {
         let receiver = sigOf(f).receiver ?? return false
-        return receiverFits(n, receiver, sigOf(f))
+        return receiverFits(n, receiver, sigOf(f), true)
     }
 
     // ---- Java ----
@@ -2938,7 +3167,7 @@ class Checker(let loader: ModuleLoader) {
             moduleOrder.add(module)
             moduleScope = s
         }
-        let ms = moduleScope ?? scope
+        let ms = moduleScope
         let imports = importsOf[currentFile]
         if imports == null {
             importsOf[currentFile] = mutableListOf(module.file)
@@ -3122,10 +3351,10 @@ class Checker(let loader: ModuleLoader) {
                 null -> sym
                 AmbiguousSym(_, owners) -> AmbiguousSym(v.name, owners + [info.name])
                 UnitVariantSym(other) -> AmbiguousSym(v.name, [other.owner.name, info.name])
-                ConstructorSym(_, _, other, _) if other != null -> AmbiguousSym(v.name, [other?.owner?.name ?? "", info.name])
+                ConstructorSym(_, _, other, _) if other != null -> AmbiguousSym(v.name, [other.owner.name, info.name])
                 _ -> {
                     error("The variant '{v.name}' clashes with something else named '{v.name}'", vDecl.pos)
-                    existing ?? sym
+                    existing
                 }
             }
             let vFields = vDecl.fields
@@ -3254,8 +3483,8 @@ class Checker(let loader: ModuleLoader) {
 
     // [name] is no variable here: it's declared further down, or not at all
     fn unknownVariable(name: String, at: Pos) {
-        for statements in beingChecked.reversed() {
-            for s in statements {
+        for block in beingChecked.reversed() {
+            for s in block.statements {
                 match s {
                     LetStmt(d) if d.name == name && d.pos.file == at.file && (d.pos.line > at.line || (d.pos.line == at.line && d.pos.col >= at.col)) -> {
                         usedBelow(name, at, d.pos)
@@ -3278,6 +3507,9 @@ class Checker(let loader: ModuleLoader) {
             let limits = if name == "Int" { ": the largest and smallest Ints are MAX_INT and MIN_INT, in std.math" } else { "" }
             return ". '{name}' is a type, not a value{limits}"
         }
+        if scope.lookupType(name) != null {
+            return ". '{name}' is a type, not a value"
+        }
         return unknownHint(name, didYouMean(name, visibleNames(false)))
     }
 
@@ -3286,12 +3518,11 @@ class Checker(let loader: ModuleLoader) {
     fn unknownHint(name: String, otherwise: String): String {
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            let clash = current.starClashes[name]
+            let clash = s.starClashes[name]
             if clash != null {
                 return ". It's in {clash.joinToString(" and ")}, which are both imported with *: import it by name from the one you mean"
             }
-            s = current.parent
+            s = s.parent
         }
         return stdHint(name, otherwise)
     }
@@ -3321,12 +3552,24 @@ class Checker(let loader: ModuleLoader) {
             BreakStmt(_, _) -> return true
             ContinueStmt(_, _) -> return true
             WhileStmt(condition, body, _, _) -> {
+                let changes = Changes(body.statements)
+                let outside = scope
+                scope = loopScope(changes)
                 let cond = checkExpr(condition, tBool)
                 requireBool(cond, "The condition of 'while'", condition.pos())
-                checkBlock(body, null, false, narrowedScope(factsOf(condition).whenTrue))
+                let facts = factsOf(condition)
+                checkBlock(body, null, false, narrowedScope(facts.whenTrue), mutableListOf())
+                scope = outside
+                afterLoop(changes)
+                // It ends when the condition is false, unless something in it breaks out of it
+                if !changes.breaks {
+                    learn(facts.whenFalse)
+                    // Only a return leaves a `while true` without a break
+                    return isTrue(condition)
+                }
             }
             ForStmt(names, iterable, body, at, forId) -> checkFor(names, iterable, body, at, forId)
-            DeferStmt(body, _, _) -> checkBlock(body, null, false)
+            DeferStmt(body, at, _) -> checkBlock(body, null, false, laterScope(scope, After(at)))
             // Declarations are handled by hoist, init blocks with their class
             _ -> {}
         }
@@ -3372,8 +3615,13 @@ class Checker(let loader: ModuleLoader) {
         let v = VarInfo(type, stmt.mutable, declared != null, null, UnusedVariable, stmt.name, stmt.pos)
         v.conds = conds
         v.comptime = stmt.comptime
+        // Smart casts: not for other files' variables, which can be changed from anywhere
+        if stmt.mutable && (!isTopLevel() || currentFile.isEmpty()) {
+            v.changes = beingChecked.last()
+        }
         v.fromJava = javaValues.containsKey(stmt.value.id())
         scope.symbols[stmt.name] = VarSym(v)
+        scope.known.remove(stmt.name)
         if isTopLevel() {
             v.topDecl = stmt
             topFile[stmt.id] = currentFile
@@ -3422,7 +3670,7 @@ class Checker(let loader: ModuleLoader) {
                     return
                 }
                 let objType = if obj is SuperExpr { ErrorType } else { checkExpr(obj) }
-                assignProperty(objType, name, op, value, namePos, assignId)
+                assignProperty(obj, objType, name, op, value, namePos, assignId)
             }
             Variable(name, namePos, targetId) -> {
                 let resolved = resolve(name)
@@ -3434,7 +3682,7 @@ class Checker(let loader: ModuleLoader) {
                         if p != null {
                             exprTypes[targetId] = p
                         }
-                        assignProperty(thisType, name, op, value, namePos, assignId)
+                        assignProperty(null, thisType, name, op, value, namePos, assignId)
                         return
                     }
                     _ -> {}
@@ -3460,7 +3708,7 @@ class Checker(let loader: ModuleLoader) {
                 }
             }
             Index(obj, index, indexPos, _) -> {
-                let o = norm(nonNullForAccess(checkExpr(obj), "[ ]", indexPos))
+                let o = norm(nonNullForAccess(obj, "[ ]", indexPos))
                 var elementType = ErrorType
                 match o {
                     ErrorType -> {}
@@ -3504,7 +3752,9 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
-    fn assignVariable(v: VarInfo, name: String, namePos: Pos, target: Expr, op: Token, value: Expr, at: Pos, assignId: Int) {
+    // [found] is what the name means here: the variable, or a copy with a narrower type
+    fn assignVariable(found: VarInfo, name: String, namePos: Pos, target: Expr, op: Token, value: Expr, at: Pos, assignId: Int) {
+        let v = found.original()
         let sym = VarSym(v)
         recordRef(assignId, sym)
         recordRef(target.id(), sym)
@@ -3518,7 +3768,8 @@ class Checker(let loader: ModuleLoader) {
         if !v.mutable {
             error("Cannot change '{name}' because it was declared with 'let'. Use 'var' if it needs to change", at)
         }
-        let newType = assignedType(op, value, v.type)
+        // (`n += 1` reads n first, which may be known not to be null)
+        let newType = if op.type == EQ { assignedType(op, value, v.type) } else { assignedType(op, value, found.type, found != v) }
         if !assignable(newType, v.type) {
             if v.declaredType {
                 error("'{name}' has type {show(v.type)}, so it can't hold {showValue(newType)}", value.pos())
@@ -3526,8 +3777,22 @@ class Checker(let loader: ModuleLoader) {
                 error("'{name}' is {show(v.type)}, so it can't hold {showValue(newType)}", value.pos())
             }
         } else {
-            whereAssign(v.original().conds, target, op, value, at, assignId)
+            whereAssign(v.conds, target, op, value, at, assignId)
         }
+        if v.changes != null {
+            changedTo(name, v, if keepsValue(name, v) && !javaValues.containsKey(value.id()) { typeAfterAssigning(v.type, newType) } else { v.type })
+        }
+    }
+
+    // What's known about a variable of type [declared] after it's given a value of type [given]: that it isn't null, and
+    // which type of a union it is
+    fn typeAfterAssigning(declared: Type, given: Type): Type {
+        let g = norm(given)
+        if hasUnknowns(g) || g == tNull || g == tNothing || isNullable(g) || !assignable(g, declared) {
+            return declared
+        }
+        let base = nonNull(declared)
+        return if isUnion(base) { unionMembers(base).find({ m -> assignable(g, m) }) ?? base } else { base }
     }
 
     // The module [e] names, if it's one's name
@@ -3573,7 +3838,7 @@ class Checker(let loader: ModuleLoader) {
         error("'{moduleName}' has nothing named '{name}'{didYouMean(name, usable)}", at)
     }
 
-    fn assignProperty(objType: Type, name: String, op: Token, value: Expr, at: Pos, assignId: Int) {
+    fn assignProperty(obj: Expr?, objType: Type, name: String, op: Token, value: Expr, at: Pos, assignId: Int) {
         let o = norm(objType)
         checkMemberAccess(o, name, at)
         if o is ErrorType {
@@ -3581,7 +3846,7 @@ class Checker(let loader: ModuleLoader) {
             return
         }
         if o is NullableType {
-            error("Cannot set '.{name}' on {withA(show(o))}, which might be null. Check it with 'if x != null' first", at)
+            error("Cannot set '.{name}' on {withA(show(o))}, which might be null. {nullCheckAdvice(obj).capitalized()}", at)
             checkExpr(value)
             return
         }
@@ -3650,7 +3915,8 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // The type a variable gets from `=`, `+=`, ...
-    fn assignedType(op: Token, valueExpr: Expr, current: Type): Type {
+    // [narrowed]: [current] is what's known about the variable here, and isn't its own type
+    fn assignedType(op: Token, valueExpr: Expr, current: Type, narrowed: Bool = false): Type {
         let target = assignTarget
         let id = assignId
         let at = assignPos ?? op.pos
@@ -3661,20 +3927,21 @@ class Checker(let loader: ModuleLoader) {
         let arithmetic = compoundOperator(op.type)
         let a = norm(current)
         let b = norm(value)
-        if target != null && !(a is VarType) && !(a is ErrorType) && !(b is ErrorType) && !builtinArithmetic(arithmetic, a, b) {
+        let builtin = builtinArithmetic(arithmetic, a, b)
+        if target != null && !(a is VarType) && !(a is ErrorType) && !(b is ErrorType) && (narrowed || !builtin) {
             let name = operatorName(arithmetic)
-            let found = hasOperator(a, name, op.text, op.pos)
+            let found = if builtin { true } else { hasOperator(a, name, op.text, op.pos) }
             if found == false {
                 return ErrorType
             }
             if found == true {
-                // `a += b` is `a = a + b`, with a.plus(b)
+                // `a += b` is `a = a + b`, with a.plus(b) (or with the narrower type that a has here)
                 let sum = Binary(target, arithmeticToken(op), valueExpr, op.pos, nextId())
                 loader.operatorStmts[id] = AssignStmt(target, Token(EQ, "=", NoValue, op.pos), sum, at, id)
                 return checkSynthetic(sum, [valueExpr])
             }
         }
-        return arithmeticType(arithmetic, current, value, op.pos)
+        return arithmeticType(arithmetic, current, value, op.pos, target, valueExpr)
     }
 
     fn compoundOperator(op: TokenType): TokenType = match op {
@@ -3734,12 +4001,9 @@ class Checker(let loader: ModuleLoader) {
             } else if found == null {
                 error("Cannot loop over {aType(t)}: it isn't a collection and has no 'operator fn iterator()'", iterable.pos())
             }
-            forTypes[at] = names.map({ _ -> ErrorType })
-            let loopScope = Scope(scope)
-            for n in names {
-                loopScope.symbols[n] = VarSym(VarInfo(ErrorType, false, false, null, UnusedLoop, n, at))
-            }
-            checkBlock(body, null, false, loopScope)
+            let errorTypes = names.map({ _ -> ErrorType })
+            forTypes[at] = errorTypes
+            forBody(names, errorTypes, body, at)
             return
         }
         let errorTypes = names.map({ _ -> ErrorType })
@@ -3776,12 +4040,19 @@ class Checker(let loader: ModuleLoader) {
             }
         }
         forTypes[at] = types
-        let loopScope = Scope(scope)
+        warnUnused(forBody(names, types, body, at))
+    }
+
+    // Checks the body of a for loop. Returns the scope with its variables
+    fn forBody(names: List<String>, types: List<Type>, body: Block, at: Pos): Scope {
+        let changes = Changes(body.statements)
+        let inside = Scope(loopScope(changes))
         for i in 0..<minOf(names.size, types.size) {
-            loopScope.symbols[names[i]] = VarSym(VarInfo(types[i], false, false, null, UnusedLoop, names[i], at))
+            inside.symbols[names[i]] = VarSym(VarInfo(types[i], false, false, null, UnusedLoop, names[i], at))
         }
-        checkBlock(body, null, false, loopScope)
-        warnUnused(loopScope)
+        checkBlock(body, null, false, inside, mutableListOf())
+        afterLoop(changes)
+        return inside
     }
 
     // Whether a for loop goes over [t] without an `operator fn iterator()`
@@ -3924,7 +4195,7 @@ class Checker(let loader: ModuleLoader) {
         interruptPoint()
         sym.bodyChecked = true
         let decl = sym.decl
-        let bodyScope = Scope(sym.declScope)
+        let bodyScope = Scope(laterScope(sym.declScope, AnyTime))
         bodyScope.typeParams.addAll(decl.typeParams.map({ tp -> tp.name }))
         addBounds(bodyScope, decl.typeParams)
         // An extension function
@@ -4143,12 +4414,11 @@ class Checker(let loader: ModuleLoader) {
     fn thisType(): Type? {
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            let t = current.thisType
+            let t = s.thisType
             if t != null {
                 return t
             }
-            s = current.parent
+            s = s.parent
         }
         return null
     }
@@ -4156,12 +4426,11 @@ class Checker(let loader: ModuleLoader) {
     fn currentClass(): ClassInfo? {
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            let c = current.classInfo
+            let c = s.classInfo
             if c != null {
                 return c
             }
-            s = current.parent
+            s = s.parent
         }
         return null
     }
@@ -4245,12 +4514,11 @@ class Checker(let loader: ModuleLoader) {
     fn enclosingClass(): ClassInfo? {
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            let c = current.classInfo ?? current.memberOf
+            let c = s.classInfo ?? s.memberOf
             if c != null {
                 return c
             }
-            s = current.parent
+            s = s.parent
         }
         return null
     }
@@ -4259,11 +4527,10 @@ class Checker(let loader: ModuleLoader) {
     fn extendsClass(c: ClassInfo, ancestor: ClassInfo): Bool {
         var at: ClassInfo? = c
         while at != null {
-            let current = at ?? c
-            if current.key == ancestor.key {
+            if at.key == ancestor.key {
                 return true
             }
-            let sup = current.superclass
+            let sup = at.superclass
             at = if sup != null { classInfoOf(sup) } else { null }
         }
         return false
@@ -4315,19 +4582,24 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // Finds what a name means: local names first, then members of `this`, then outer names
-    fn resolve(name: String): Resolved? {
+    // ([useId] is the variable's, if it's one in the program)
+    fn resolve(name: String, useId: Int = 0): Resolved? {
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            let sym = current.symbols[name]
+            let sym = s.known[name] ?? s.symbols[name]
             if sym != null {
                 return SymRef(sym)
             }
-            let t = current.thisType
+            let t = s.thisType
             if t != null && hasMember(t, name) {
+                let nearer = if hasOwnMember(t, name) { null } else { functionBeforeExtensions(s, t, name) }
+                if nearer != null {
+                    loader.functionsPastThis.add(useId)
+                    return SymRef(nearer)
+                }
                 return MemberRef(t, name)
             }
-            s = current.parent
+            s = s.parent
         }
         // The hidden function of a where condition, which may be another file's (an imported fn's parameter)
         if isHiddenName(name) {
@@ -4463,7 +4735,7 @@ class Checker(let loader: ModuleLoader) {
 
     // Where property initializers, init blocks and the superclass call run: constructor parameters are visible
     fn constructorScope(info: ClassInfo): Scope {
-        let s = Scope(info.classScope)
+        let s = Scope(laterScope(info.classScope, AnyTime))
         let sig = info.ctorSig ?? return s
         for i in 0..<minOf(sig.params.size, info.decl.params.size) {
             let p = sig.params[i]
@@ -4479,22 +4751,44 @@ class Checker(let loader: ModuleLoader) {
         if !(n is SimpleType) {
             return false
         }
-        if classInfoOf(n) != null {
-            return findProperty(n, name) != null || findMethod(n, name) != null ||
-                javaFieldOf(n, name) != null || javaMethods(n, name).isNotEmpty() || javaGetterOf(n, name) != null ||
-                extensionsOn(n, name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) })
-        }
-        if quietProperty(n, name) != null {
-            return true
-        }
-        if name == "copy" && isData(n) {
-            return true
-        }
-        if extensionsOn(n, name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }) {
+        if hasOwnMember(n, name) || extensionsOn(n, name).any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) }) {
             return true
         }
         let builtinMethods = methods[name]
-        return builtinMethods != null && builtinMethods.any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) })
+        return classInfoOf(n) == null && builtinMethods != null && builtinMethods.any({ sig -> receiverFits(n, sig.receiver ?? tUnit, sig) })
+    }
+
+    // Whether [t] has [name] itself: a field, property or method, and not an extension function
+    fn hasOwnMember(t: Type, name: String): Bool {
+        let n = norm(t)
+        if classInfoOf(n) != null {
+            return findProperty(n, name) != null || findMethod(n, name) != null ||
+                javaFieldOf(n, name) != null || javaMethods(n, name).isNotEmpty() || javaGetterOf(n, name) != null
+        }
+        return quietProperty(n, name) != null || (name == "copy" && isData(n))
+    }
+
+    // The function [name] that's declared or imported nearer than the extension functions of [t] with that name, going
+    // outwards from [inner]: in an extension of List, an imported `minOf(a, b)` is std.math's, not List.minOf
+    fn functionBeforeExtensions(inner: Scope, t: Type, name: String): Sym? {
+        var s = inner.parent
+        while s != null && s != preludeScope {
+            let sym = s.symbols[name]
+            match sym {
+                null -> {}
+                FnSym(_) -> return sym
+                BuiltinSym(_) -> return sym
+                ExtensionSym(functions) -> if functions.any({ f ->
+                    let sig = sigOf(f)
+                    receiverFits(norm(t), sig.receiver ?? tUnit, sig)
+                }) {
+                    return null
+                }
+                _ -> return null
+            }
+            s = s.parent
+        }
+        return null
     }
 
     fn quietProperty(t: Type, name: String): Type? {
@@ -4542,8 +4836,7 @@ class Checker(let loader: ModuleLoader) {
         let result = mutableListOf<Sig>()
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            match current.symbols[name] {
+            match s.symbols[name] {
                 ExtensionSym(functions) -> {
                     for f in functions {
                         let sig = sigOf(f)
@@ -4554,7 +4847,7 @@ class Checker(let loader: ModuleLoader) {
                 }
                 _ -> {}
             }
-            s = current.parent
+            s = s.parent
         }
         return result
     }
@@ -4565,8 +4858,7 @@ class Checker(let loader: ModuleLoader) {
         let result = mutableListOf<Sig>()
         var s: Scope? = scope
         while s != null {
-            let current = s ?? scope
-            match current.symbols[name] {
+            match s.symbols[name] {
                 null -> {}
                 ExtensionSym(functions) -> {
                     for f in functions {
@@ -4576,7 +4868,7 @@ class Checker(let loader: ModuleLoader) {
                 BuiltinSym(sigs) -> result.addAll(sigs)
                 _ -> return result
             }
-            s = current.parent
+            s = s.parent
         }
         return result
     }
@@ -4730,7 +5022,7 @@ class Checker(let loader: ModuleLoader) {
         let decl = info.decl
         let ctorSig = info.ctorSig ?? panic("A class without a constructor")
         let saved = scope
-        scope = Scope(info.declScope)
+        scope = Scope(laterScope(info.declScope, AnyTime))
         scope.typeParams.addAll(info.typeParams)
         addBounds(scope, decl.typeParams)
         scope.classInfo = info
@@ -5127,26 +5419,25 @@ class Checker(let loader: ModuleLoader) {
             let visible = mutableMapOf<String, Sym>()
             var s: Scope? = scope
             while s != null {
-                let current = s ?? scope
-                for n, sym in current.symbols {
+                for n, sym in s.symbols {
                     // A private function of another file (like a helper of the prelude) can't be used here
                     let usable = match sym {
                         FnSym(f) -> allowedHere(f.decl.visibility, f.decl.pos.file)
                         _ -> true
                     }
                     if usable && !visible.containsKey(n) {
-                        visible[n] = sym
+                        visible[n] = if sym is VarSym { scope.lookup(n) ?? sym } else { sym }
                     }
                 }
                 if probedThis == null {
-                    probedThis = current.thisType
+                    probedThis = s.thisType
                 }
-                s = current.parent
+                s = s.parent
             }
             probedScope = visible
             return ErrorType
         }
-        let resolved = resolve(name)
+        let resolved = resolve(name, varId)
         // `lazy let x` and `object X` keep their value in __lazy_x: reading x is __lazy_x.get()
         if resolved == null && resolve("__lazy_{name}") != null {
             let holder = resolve("__lazy_{name}")
@@ -5173,7 +5464,7 @@ class Checker(let loader: ModuleLoader) {
                     error("'{name}' is a method, so it needs parentheses: {name}()", at)
                     return ErrorType
                 }
-                return p
+                return narrowedOwn(name) ?? p
             }
             _ -> {}
         }
@@ -5187,6 +5478,19 @@ class Checker(let loader: ModuleLoader) {
                 loader.operatorCalls[varId] = made
                 define(at, distinct.decl.pos, name)
                 return distinct.target
+            }
+        }
+        // `ordinal` in an enum's own function: this.ordinal
+        if (name == "ordinal" || name == "name") && !isValue(resolved) {
+            let self = thisType()
+            let isSimple = self != null && match zynType(simpleName(self) ?? "") {
+                IsEnum(info) -> isSimpleEnum(info)
+                _ -> false
+            }
+            if self != null && isSimple {
+                let made = ThisExpr(at, nextId())
+                checkExpr(made)
+                return enumValueMember(made, self, name, at, varId) ?? ErrorType
             }
         }
         let sym = match resolved {
@@ -5205,21 +5509,20 @@ class Checker(let loader: ModuleLoader) {
             // A local variable around a comptime let
             var s = comptimeOuter
             while v != null && !v.original().comptime && s != null {
-                let here = s ?? scope
-                let found = here.symbols[name]
+                let found = s.symbols[name]
                 if found != null {
-                    if varOf(found) == v && v.original().topDecl == null {
+                    if varOf(found)?.original() == v.original() && v.original().topDecl == null {
                         error("'{name}' is set when the program runs, so a comptime let can't use it", at)
                     }
                     break
                 }
-                s = here.parent
+                s = s.parent
             }
         }
         // A class's name as a value is its companion object: User.guest()
         match sym {
             ConstructorSym(_, _, _, klass) if klass != null -> {
-                let companion = "__lazy___companion_{klass?.decl?.name ?? ""}"
+                let companion = "__lazy___companion_{klass.decl.name}"
                 if resolve(companion) != null {
                     return lazyRead(Variable(companion, at, nextId()), varId, at, false, name, declPos(sym))
                 }
@@ -5227,6 +5530,13 @@ class Checker(let loader: ModuleLoader) {
             _ -> {}
         }
         return symbolType(sym, name, at, varId)
+    }
+
+    // False for a name that nothing has, or only extension functions and properties (of other types)
+    fn isValue(resolved: Resolved?): Bool = match resolved {
+        null -> false
+        SymRef(ExtensionSym(_)) -> false
+        _ -> true
     }
 
     // `x` for a `lazy let x`: [holder].get(), compiled in place of the expression [replaced]
@@ -5254,8 +5564,12 @@ class Checker(let loader: ModuleLoader) {
             error("'{name}' is an interface, not a value", at)
             ErrorType
         }
-        ExtensionSym(_) -> {
-            error("'{name}' is an extension function. Call it: x.{name}() or x |> {name}", at)
+        ExtensionSym(functions) -> {
+            if functions.any({ f -> !f.decl.isProperty }) {
+                error("'{name}' is an extension function. Call it: x.{name}() or x |> {name}", at)
+            } else {
+                unknownVariable(name, at)
+            }
             ErrorType
         }
         ModuleSym(_, _) -> {
@@ -5373,6 +5687,38 @@ class Checker(let loader: ModuleLoader) {
         return n == tInt || n == tFloat
     }
 
+    // What an error about an operator says when one side (the left one, if [left] is nullable) might be null
+    fn nullSide(left: Type, leftExpr: Expr?, rightExpr: Expr?): String {
+        let (side, e) = if isNullable(left) { "left" to leftExpr } else { "right" to rightExpr }
+        return "the {side} side might be null. Give it a default with '??', or {nullCheckAdvice(e)}"
+    }
+
+    // How to make sure that [e] isn't null
+    fn nullCheckAdvice(e: Expr?): String {
+        let changes = if e != null { changeable(e) } else { null }
+        return if changes == null { "check it with 'if x != null' first" } else { "copy it into a let and check that ('{changes}' can change after a check)" }
+    }
+
+    // The var in `x`, `x.name` or `this.name` that may have another value by the time a check of [e] is over, if there
+    // is one: smart casts don't apply then
+    fn changeable(e: Expr): String? {
+        match e {
+            Variable(name, _, _) -> {
+                let v = varOf(scope.lookup(name))
+                if v != null {
+                    return if v.original().mutable && !keepsValue(name, v.original()) { name } else { null }
+                }
+                let self = ownerScope(name)?.thisType ?? return null
+                return if findProperty(self, name)?.prop?.mutable ?? false { name } else { null }
+            }
+            Get(obj, name, _, false, _) -> {
+                let o = exprTypes[obj.id()] ?? return null
+                return changeable(obj) ?? if findProperty(nonNull(o), name)?.prop?.mutable ?? false { name } else { null }
+            }
+            _ -> return null
+        }
+    }
+
     // If one side is still unknown and the other is a plain type, assume they're the same: `\{ it + 1 \}`
     fn guessFrom(a: Type, b: Type) {
         let na = norm(a)
@@ -5386,7 +5732,8 @@ class Checker(let loader: ModuleLoader) {
 
     fn isListName(name: String?): Bool = name == "List" || name == "MutableList"
 
-    fn arithmeticType(op: TokenType, left: Type, right: Type, at: Pos): Type {
+    // [leftExpr] and [rightExpr], if known, are only for what an error suggests
+    fn arithmeticType(op: TokenType, left: Type, right: Type, at: Pos, leftExpr: Expr? = null, rightExpr: Expr? = null): Type {
         guessFrom(left, right)
         let a = norm(left)
         let b = norm(right)
@@ -5426,8 +5773,7 @@ class Checker(let loader: ModuleLoader) {
             return ErrorType
         }
         if isNullable(a) || isNullable(b) {
-            let side = if isNullable(a) { "left" } else { "right" }
-            error("Cannot use '{symbol}' on {show(a)} and {show(b)}: the {side} side might be null. Give it a default with '??', or check it with 'if x != null' first", at)
+            error("Cannot use '{symbol}' on {show(a)} and {show(b)}: {nullSide(a, leftExpr, rightExpr)}", at)
             return ErrorType
         }
         error("Cannot use '{symbol}' on {show(a)} and {show(b)}", at)
@@ -5439,10 +5785,8 @@ class Checker(let loader: ModuleLoader) {
         if opType == AND_AND || opType == OR_OR {
             let left = checkExpr(leftExpr, tBool)
             let leftFacts = factsOf(leftExpr)
-            let saved = scope
-            scope = narrowedScope(if opType == AND_AND { leftFacts.whenTrue } else { leftFacts.whenFalse })
-            let right = checkExpr(rightExpr, tBool)
-            scope = saved
+            let inner = narrowedScope(if opType == AND_AND { leftFacts.whenTrue } else { leftFacts.whenFalse })
+            let right = checkSkippable(inner, { checkExpr(rightExpr, tBool) })
             for t in [left, right] {
                 if !assignable(t, tBool) {
                     error("'{op.text}' needs Bool values, but got {show(t)}", at)
@@ -5452,7 +5796,7 @@ class Checker(let loader: ModuleLoader) {
         }
         if opType == QUESTION_QUESTION {
             let left = checkExpr(leftExpr, if expected != null { nullable(expected) } else { null })
-            let right = checkExpr(rightExpr, expected ?? nonNull(left))
+            let right = checkSkippable(Scope(scope), { checkExpr(rightExpr, expected ?? nonNull(left)) })
             if neverNull(left) {
                 nullWarning("redundant-elvis", "'??' isn't needed: the left side is {aType(left)}, which is never null", op.pos, rightExpr.id(), leftExpr.id())
             }
@@ -5481,7 +5825,7 @@ class Checker(let loader: ModuleLoader) {
                     return ErrorType
                 }
             }
-            return arithmeticType(opType, left, right, at)
+            return arithmeticType(opType, left, right, at, leftExpr, rightExpr)
         }
         if opType == IN {
             return containsType(leftExpr, rightExpr, right, op, binId)
@@ -5519,7 +5863,7 @@ class Checker(let loader: ModuleLoader) {
             (a == b && (a == tString || a == tChar || a == tBool)) || (a == b && comparableParam(a))
         if !ok {
             // `a < b` is `a.compareTo(b) < 0`
-            let found = hasOperator(a, "compareTo", op.text, op.pos)
+            let found = hasOperator(a, "compareTo", op.text, op.pos, b)
             if found == true {
                 let compared = Call(CallNode(Get(leftExpr, "compareTo", op.pos, false, nextId()), [rightExpr], op.pos, [], [], [], nextId()))
                 let comparison = Binary(compared, op, IntLit(0, op.pos, nextId()), at, nextId())
@@ -5528,7 +5872,7 @@ class Checker(let loader: ModuleLoader) {
             } else if found == null {
                 let hint = match a {
                     ParamType(name) -> if a == b { ". To compare them, give {name} a bound: <{name}: Comparable<{name}>>" } else { "" }
-                    _ -> ""
+                    _ -> if isNullable(a) || isNullable(b) { ": {nullSide(a, leftExpr, rightExpr)}" } else { "" }
                 }
                 error("Cannot compare {show(a)} and {show(b)} with '{op.text}'{hint}", op.pos)
             }
@@ -5562,7 +5906,8 @@ class Checker(let loader: ModuleLoader) {
 
     // Whether [t] has the operator fn [name]: a method or extension function declared with `operator fn`. Null if it
     // has none; false if a fn with that name isn't marked operator, which is an error at [at] (where [symbol] is)
-    fn hasOperator(t: Type, name: String, symbol: String, at: Pos): Bool? {
+    // With an [other] operand, one that takes a value of another type isn't counted
+    fn hasOperator(t: Type, name: String, symbol: String, at: Pos, other: Type? = null): Bool? {
         let n = boundedNorm(t)
         if !(n is SimpleType) {
             return null
@@ -5576,7 +5921,7 @@ class Checker(let loader: ModuleLoader) {
             plain = true
         }
         for sig in extensionsOn(n, name) {
-            if receiverFits(n, sig.receiver ?? tUnit, sig) {
+            if receiverFits(n, sig.receiver ?? tUnit, sig, true) && (other == null || takes(sig, n, other)) {
                 let d = sig.decl
                 if d != null && d.isOperator {
                     return true
@@ -5589,6 +5934,18 @@ class Checker(let loader: ModuleLoader) {
             return false
         }
         return null
+    }
+
+    // True if the extension [sig], called on a [receiver], can take an [argument]
+    fn takes(sig: Sig, receiver: Type, argument: Type): Bool {
+        if sig.params.isEmpty() {
+            return true
+        }
+        let map = freshMap(sig.typeParams)
+        let m = markTrail()
+        let ok = assignable(receiver, substitute(sig.receiver ?? tUnit, map)) && assignable(argument, substitute(sig.params[0].type, map))
+        undoTo(m)
+        return ok
     }
 
     // Checks `receiver.name(args)`, which the code generators use in place of the operator at node [nodeId]. The
@@ -5733,7 +6090,7 @@ class Checker(let loader: ModuleLoader) {
             loader.operatorStmts[assignId] = AssignStmt(target, Token(EQ, "=", NoValue, op.pos), made, at, assignId)
             newValue = made
         }
-        wrapSlot(newValue ?? value, conds)
+        wrapSlot(newValue, conds)
     }
 
     // [value] must meet [conds] where it comes in: each is checked by its hidden function, called with the value (and
@@ -5872,38 +6229,26 @@ class Checker(let loader: ModuleLoader) {
 
     // ---- if and smart casts ----
 
-    fn nonNullFact(e: Expr): List<Fact> {
-        match e {
-            Variable(name, _, _) -> {
-                let v = varOf(scope.lookup(name))
-                if v == null || v.mutable || !isNullable(v.type) {
-                    return []
-                }
-                return [Fact(name, nonNull(v.type), v)]
-            }
-            Get(_, _, _, _, getId) -> {
-                let path = stablePath(e)
-                let t = exprTypes[getId]
-                if path == null || t == null || !isNullable(t) {
-                    return []
-                }
-                return [Fact(path.key, nonNull(t), path.root)]
-            }
-            _ -> return []
-        }
-    }
-
-    // `a.b.c` where a is a `let` (or this) and each property is immutable: its value can't change, so smart casts can narrow it
+    // What [e] is, if checks can say something about it: a variable, or a property that can't change of one (or of this)
     fn stablePath(e: Expr): StablePath? {
         match e {
             Variable(name, _, _) -> {
                 let v = varOf(scope.lookup(name))
-                if v == null || v.mutable {
-                    return null
+                if v != null {
+                    return StablePath(name, v.original())
                 }
-                return StablePath(name, v.original())
+                // A property of this, by its name alone
+                let owner = ownerScope(name) ?? return null
+                let self = owner.thisType ?? return null
+                return if immutableProperty(self, name) { StablePath("this.{name}", selfOf(owner)) } else { null }
             }
-            ThisExpr(_, _) -> return StablePath("this", null)
+            ThisExpr(_, _) -> {
+                var s = scope
+                while s.thisType == null {
+                    s = s.parent ?? return null
+                }
+                return StablePath("this", selfOf(s))
+            }
             Get(obj, name, _, safe, _) -> {
                 if safe || name.isEmpty() {
                     return null
@@ -5918,6 +6263,51 @@ class Checker(let loader: ModuleLoader) {
             _ -> return null
         }
     }
+
+    // The scope of the `this` that has the member [name], if that's what [name] alone means here
+    fn ownerScope(name: String): Scope? {
+        var s = scope
+        while true {
+            if s.symbols.containsKey(name) {
+                return null
+            }
+            let t = s.thisType
+            if t != null && hasMember(t, name) {
+                return s
+            }
+            s = s.parent ?? return null
+        }
+    }
+
+    fn selfOf(s: Scope): VarInfo {
+        let known = s.self
+        if known != null {
+            return known
+        }
+        let made = VarInfo(s.thisType ?? ErrorType, false, false)
+        s.self = made
+        return made
+    }
+
+    // What a check that says [e] has the type that [now] makes of its type tells us
+    fn factAbout(e: Expr, now: (Type) -> Type?): List<Fact> {
+        let path = stablePath(e) ?? return []
+        let name = path.key.substringBefore(".")
+        if path.root.mutable && !keepsValue(name, path.root) {
+            return []
+        }
+        let t = exprTypes[e.id()] ?? return []
+        let narrower = now(t) ?? return []
+        return [Fact(path.key, narrower, path.root)]
+    }
+
+    // [e] isn't null
+    fn nonNullFact(e: Expr): List<Fact> = factAbout(e, { t -> if isNullable(t) { nonNull(t) } else { null } })
+
+    // [e] is a [target], or isn't
+    fn typeFacts(e: Expr, target: Type): Facts =
+        // Not an Int, so the other members of an Int | String
+        Facts(factAbout(e, { _ -> target }), factAbout(e, { t -> remainingMembers(t, target) }))
 
     fn immutableProperty(o: Type, name: String): Bool {
         let t = nonNull(o)
@@ -5938,6 +6328,26 @@ class Checker(let loader: ModuleLoader) {
             return null
         }
         return v.type
+    }
+
+    // The same for `email`, a property of this used by its name alone
+    fn narrowedOwn(name: String): Type? {
+        let v = varOf(scope.lookup("this.{name}")) ?? return null
+        let owner = ownerScope(name) ?? return null
+        return if v.origin != null && v.origin == owner.self { v.type } else { null }
+    }
+
+    // Checks a branch of an if or a match, and adds it to [branches]
+    fn checkBranch(block: Block, expected: Type?, used: Bool, start: Scope, facts: List<Fact>, branches: MutableList<Branch>): Type {
+        let changed = mutableListOf<Changed>()
+        let t = checkBlock(block, expected, used, start, changed)
+        branches.add(Branch(start, facts, changed, norm(t) != tNothing))
+        return t
+    }
+
+    fn isTrue(e: Expr): Bool = match e {
+        BoolLit(value, _, _) -> value
+        _ -> false
     }
 
     // What we learn from a condition being true or false, e.g. `x != null` means x isn't null
@@ -5971,23 +6381,9 @@ class Checker(let loader: ModuleLoader) {
                 let f = factsOf(operand)
                 return Facts(f.whenFalse, f.whenTrue)
             }
-            IsExpr(Variable(name, _, _), target, _, _) -> {
-                let v = varOf(scope.lookup(name))
-                let targetType = isTargetType(target)
-                if v == null || v.mutable || targetType == null {
-                    return Facts([], [])
-                }
-                // Not an Int, so the other members of an Int | String
-                let rest = remainingMembers(v.type, targetType)
-                return Facts([Fact(name, targetType, v)], if rest != null { [Fact(name, rest, v)] } else { [] })
-            }
-            IsExpr(value, target, _, _) if value is Get -> {
-                let path = stablePath(value)
-                let targetType = isTargetType(target)
-                if path == null || targetType == null {
-                    return Facts([], [])
-                }
-                return Facts([Fact(path.key, targetType, path.root)], [])
+            IsExpr(value, target, _, _) -> {
+                let targetType = isTargetType(target) ?? return Facts([], [])
+                return typeFacts(value, targetType)
             }
             _ -> return Facts([], [])
         }
@@ -6009,11 +6405,32 @@ class Checker(let loader: ModuleLoader) {
     }
 
     fn narrowedScope(facts: List<Fact>): Scope {
+        if facts.isEmpty() {
+            return Scope(scope)
+        }
         let s = Scope(scope)
         for f in facts {
-            s.symbols[f.name] = VarSym(narrowed(f))
+            s.known[f.name] = VarSym(narrowed(f))
         }
-        return s
+        // (The block's own variables may have the same names)
+        return Scope(s)
+    }
+
+    // Checks code that may not run, like the right side of `??` and the arguments of `x?.f(...)`, in the scope [inner]:
+    // what its checks say doesn't hold after it, and what it changes may be changed or not
+    fn checkSkippable(inner: Scope, check: () -> Type): Type {
+        let saved = scope
+        let outerChanges = changedVars
+        changedVars = mutableListOf()
+        scope = inner
+        let t = check()
+        scope = saved
+        let changes = changedVars
+        changedVars = outerChanges
+        for (name, v) in changes {
+            changedTo(name, v, v.type)
+        }
+        return t
     }
 
     fn ifType(condition: Expr, thenBlock: Block, elseBlock: Block?, at: Pos, ifId: Int, expected: Type?, used: Bool): Type {
@@ -6021,14 +6438,19 @@ class Checker(let loader: ModuleLoader) {
         requireBool(cond, "The condition of 'if'", condition.pos())
         let f = factsOf(condition)
         let valueWanted = used && elseBlock != null
-        let thenType = checkBlock(thenBlock, expected, valueWanted, narrowedScope(f.whenTrue))
+        let branches = mutableListOf<Branch>()
+        let thenType = checkBranch(thenBlock, expected, valueWanted, narrowedScope(f.whenTrue), f.whenTrue, branches)
         if norm(thenType) == tNothing {
             divergingThen[ifId] = true
         }
         if elseBlock == null {
+            // `if x == null \{ return \}` means x isn't null below
+            branches.add(Branch(narrowedScope(f.whenFalse), f.whenFalse, [], true))
+            afterBranches(branches)
             return tUnit
         }
-        let elseType = checkBlock(elseBlock, expected, valueWanted, narrowedScope(f.whenFalse))
+        let elseType = checkBranch(elseBlock, expected, valueWanted, narrowedScope(f.whenFalse), f.whenFalse, branches)
+        afterBranches(branches)
         if norm(thenType) == tNothing && norm(elseType) == tNothing {
             return tNothing
         }
@@ -6196,20 +6618,20 @@ class Checker(let loader: ModuleLoader) {
             error("Map values have different types", at)
             v = ErrorType
         }
-        return mapOfType(k ?? ErrorType, v ?? ErrorType)
+        return mapOfType(k, v)
     }
 
-    fn nonNullForAccess(t: Type, what: String, at: Pos): Type {
-        let n = norm(t)
+    fn nonNullForAccess(e: Expr, what: String, at: Pos): Type {
+        let n = norm(checkExpr(e))
         if n is NullableType {
-            error("Cannot use {what} on {withA(show(n))}, which might be null. Check it with 'if x != null' first, or use '??' for a default", at)
+            error("Cannot use {what} on {withA(show(n))}, which might be null. {nullCheckAdvice(e).capitalized()}, or use '??' for a default", at)
             return ErrorType
         }
         return n
     }
 
     fn indexType(obj: Expr, index: Expr, at: Pos, indexId: Int): Type {
-        let o = norm(nonNullForAccess(checkExpr(obj), "[ ]", at))
+        let o = norm(nonNullForAccess(obj, "[ ]", at))
         match o {
             ErrorType -> {
                 checkExpr(index)
@@ -6268,17 +6690,18 @@ class Checker(let loader: ModuleLoader) {
     // ---- Members ----
 
     // `x.name`, or `x?.name`. The receiver of a safe call may be null; the result then is too
-    fn receiverType(objType: Type, name: String, safe: Bool, at: Pos, objId: Int): Type? {
+    fn receiverType(obj: Expr, objType: Type, name: String, safe: Bool, at: Pos): Type? {
         let n = boundedNorm(objType)
         if norm(objType) is ParamType && !(n is ParamType) {
-            receiverBounds[objId] = n
+            receiverBounds[obj.id()] = n
         }
         if n is ErrorType {
             return null
         }
         if n is NullableType {
             if !safe {
-                error("Cannot use '.{name}' on {withA(show(n))}, which might be null. Use '?.{name}' to get null instead, or '??' for a default", at)
+                let otherwise = if changeable(obj) != null { "'??' for a default, or {nullCheckAdvice(obj)}" } else { "or '??' for a default" }
+                error("Cannot use '.{name}' on {withA(show(n))}, which might be null. Use '?.{name}' to get null instead, {otherwise}", at)
                 return null
             }
             return nonNull(n)
@@ -6288,7 +6711,7 @@ class Checker(let loader: ModuleLoader) {
             return null
         }
         if safe && neverNull(n) {
-            nullWarning("redundant-safe-call", "'?.' isn't needed: {aType(n)} is never null. Use '.'", at, null, objId)
+            nullWarning("redundant-safe-call", "'?.' isn't needed: {aType(n)} is never null. Use '.'", at, null, obj.id())
         }
         return n
     }
@@ -6452,7 +6875,7 @@ class Checker(let loader: ModuleLoader) {
             }
             _ -> {}
         }
-        let o = receiverType(checkExpr(obj), name, safe, at, obj.id()) ?? return ErrorType
+        let o = receiverType(obj, checkExpr(obj), name, safe, at) ?? return ErrorType
         // `id.value`: what a distinct type's value is stored as. It's the same value at run time
         let distinct = distinctOf(o)
         if distinct != null && name == "value" {
@@ -6481,6 +6904,11 @@ class Checker(let loader: ModuleLoader) {
                     return enumValue
                 }
             }
+            let onType = memberOfType(obj, name)
+            if onType != null {
+                error(onType, at)
+                return ErrorType
+            }
             let isMethod = methods.containsKey(name) || (name == "copy" && isData(o)) ||
                 (o is SimpleType && findMethod(o, name) != null) || extensionsOn(o, name).isNotEmpty() ||
                 (o is SimpleType && javaMethods(o, name).isNotEmpty())
@@ -6494,6 +6922,20 @@ class Checker(let loader: ModuleLoader) {
             return ErrorType
         }
         return if safe { nullable(result) } else { result }
+    }
+
+    // What's wrong with `Duration.ZERO` or `Box.twice()`, where [obj] is the name of a data type or class: null for
+    // any other value
+    fn memberOfType(obj: Expr, name: String): String? = match obj {
+        Variable(typeName, _, _) -> match scope.lookup(typeName) {
+            ConstructorSym(sig, _, variant, _) if variant == null -> if memberNames(sig.ret).contains(name) {
+                "'{name}' is for {typeName} values, but {typeName} here is the type itself"
+            } else {
+                "The type {typeName} has nothing named '{name}'"
+            }
+            _ -> null
+        }
+        _ -> null
     }
 
     // `5.seconds`, where `let Int.seconds: Duration get() = ...` is an extension property: a call to its getter,
@@ -6552,14 +6994,7 @@ class Checker(let loader: ModuleLoader) {
         let made = if name == "name" {
             StringTemplate([ExprChunk(obj)], at, nextId())
         } else {
-            match scope.lookup(info.name) {
-                EnumTypeSym(found) if found == info -> {}
-                _ -> {
-                    error("'ordinal' needs {info.name} by name here: import it", at)
-                    return ErrorType
-                }
-            }
-            Call(CallNode(Get(Get(Variable(info.name, at, nextId()), "entries", at, false, nextId()), "indexOf", at, false, nextId()), [obj], at, [], [], [], nextId()))
+            Call(CallNode(Get(obj, "__ordinal", at, false, nextId()), [], at, [], [], [], nextId()))
         }
         preChecked[obj.id()] = true
         loader.replacements[getId] = made
@@ -6569,13 +7004,18 @@ class Checker(let loader: ModuleLoader) {
         return t
     }
 
+    fn noVariant(info: EnumInfo, name: String): String {
+        let hint = if name == "values" { ". The list of its cases is {info.name}.entries" } else { didYouMean(name, info.variants.map({ v -> v.name }) + ["entries", "valueOf"]) }
+        return "{info.name} has no variant '{name}'{hint}"
+    }
+
     fn enumMember(info: EnumInfo, name: String, at: Pos): Type {
         if name == "entries" {
             return listOfType(SimpleType(info.key, info.typeParams.map({ _ -> tNothing })))
         }
         let v = info.variants.find({ v -> v.name == name })
         if v == null {
-            error("{info.name} has no variant '{name}'", at)
+            error(noVariant(info, name), at)
             return ErrorType
         }
         if v.fields == null {
@@ -6609,17 +7049,21 @@ class Checker(let loader: ModuleLoader) {
                 } else {
                     let t = resolveType(target)
                     let distinct = distinctOf(t)
-                    if distinct != null {
+                    if norm(nonNull(t)) is FnType {
+                        functionCheck(at)
+                    } else if distinct != null {
                         error("Can't check 'is {name}': {name} is a distinct type, and at run time its values are just {aType(distinct.target)}", at)
                     } else {
                         patternTargets[isId] = TypeTarget(t)
                     }
                 }
             }
-            _ -> {
-                patternTargets[isId] = TypeTarget(resolveType(target))
-            }
+            FunctionType(_, _, _, at) -> functionCheck(at)
         }
+    }
+
+    fn functionCheck(at: Pos) {
+        error("'is' can't check a function type: functions can't be checked for their parameters at run time", at)
     }
 
     // `value as T` and `value as? T`: T, or T? for `as?`
@@ -6627,7 +7071,7 @@ class Checker(let loader: ModuleLoader) {
         let from = norm(checkExpr(value))
         let name = match target {
             NamedType(n, _, _, _) -> n
-            FunctionType(_, _, _) -> ""
+            FunctionType(_, _, _, _) -> ""
         }
         if name == "" {
             error("A value can't be cast to a function type: functions can't be checked for their parameters at run time", at)
@@ -6895,8 +7339,7 @@ class Checker(let loader: ModuleLoader) {
     fn schemaParamFor(name: String, at: Pos): Expr? {
         var s: Scope? = scope
         while s != null {
-            let here = s ?? break
-            for n, sym in here.symbols {
+            for n, sym in s.symbols {
                 match sym {
                     VarSym(v) -> {
                         let t = norm(v.type)
@@ -6916,7 +7359,7 @@ class Checker(let loader: ModuleLoader) {
                     _ -> {}
                 }
             }
-            s = here.parent
+            s = s.parent
         }
         return null
     }
@@ -6961,12 +7404,7 @@ class Checker(let loader: ModuleLoader) {
                         schemaFns[key] = sym
                     }
                     schemaQueue.add(sym)
-                    let list = loader.generated[file]
-                    if list == null {
-                        loader.generated[file] = mutableListOf<Stmt>(FnDecl(d))
-                    } else {
-                        list.add(FnDecl(d))
-                    }
+                    addGenerated(file, FnDecl(d))
                 }
                 return null
             }
@@ -6975,6 +7413,16 @@ class Checker(let loader: ModuleLoader) {
                 schemaProblems[key] = why
                 return why
             }
+        }
+    }
+
+    // Adds a declaration made here to those of [file] that run
+    fn addGenerated(file: String, made: Stmt) {
+        let list = loader.generated[file]
+        if list == null {
+            loader.generated[file] = mutableListOf(made)
+        } else {
+            list.add(made)
         }
     }
 
@@ -7100,7 +7548,7 @@ class Checker(let loader: ModuleLoader) {
         } else {
             NamedType(name, args.map({ a -> erased(a, typeParams) }), isNullable, at)
         }
-        FunctionType(ps, r, at) -> FunctionType(ps.map({ p -> erased(p, typeParams) }), erased(r, typeParams), at)
+        FunctionType(ps, r, nullable, at) -> FunctionType(ps.map({ p -> erased(p, typeParams) }), erased(r, typeParams), nullable, at)
     }
 
     // [value] (an Any?) as a field of type [type] (written as [ref]), for passing to a constructor
@@ -7510,14 +7958,14 @@ class Checker(let loader: ModuleLoader) {
                             FnType(params, ret) -> return callFunctionValue(params, ret, call, name)
                             _ -> {}
                         }
-                        error("'{name}' is {withA(show(t))}, not a function", call.pos)
+                        notAFunction("'{name}'", t, call, call.callee)
                         return ErrorType
                     }
                     _ -> {}
                 }
             }
-            Variable(name, namePos, _) -> {
-                let resolved = resolve(name)
+            Variable(name, namePos, varId) -> {
+                let resolved = resolve(name, varId)
                 match resolved {
                     // A method of `this`, called by name: speak()
                     MemberRef(thisType, _) -> {
@@ -7567,7 +8015,7 @@ class Checker(let loader: ModuleLoader) {
                                     return ErrorType
                                 }
                                 if v == null {
-                                    error("{info.name} has no variant '{name}'", namePos)
+                                    error(noVariant(info, name), namePos)
                                     checkArgsLoosely(call)
                                     return ErrorType
                                 }
@@ -7605,7 +8053,11 @@ class Checker(let loader: ModuleLoader) {
                 return ErrorType
             }
             _ -> {
-                error("A {show(t)} is not a function", call.pos)
+                let name = match callee {
+                    Variable(name, _, _) -> "'{name}'"
+                    _ -> "This"
+                }
+                notAFunction(name, t, call, callee)
                 checkArgsLoosely(call)
                 return ErrorType
             }
@@ -7949,7 +8401,7 @@ class Checker(let loader: ModuleLoader) {
                 NamedType(n, args.map({ a -> fakeRef(a, refs, p) }), isNullable, p)
             }
         }
-        FunctionType(params, returns, _) -> FunctionType(params.map({ a -> fakeRef(a, refs, p) }), fakeRef(returns, refs, p), p)
+        FunctionType(params, returns, nullable, _) -> FunctionType(params.map({ a -> fakeRef(a, refs, p) }), fakeRef(returns, refs, p), nullable, p)
     }
 
     // ---- Power asserts ----
@@ -8117,18 +8569,13 @@ class Checker(let loader: ModuleLoader) {
             }
             "{if lp < p { "({l})" } else { l }} {op.text} {if rp <= p { "({r})" } else { r }}"
         }
-        IsExpr(value, target, _, _) -> "{exprText(value)} is {refText(target)}"
-        AsExpr(value, target, safe, _, _) -> "{exprText(value)} as{if safe { "?" } else { "" }} {refText(target)}"
+        IsExpr(value, target, _, _) -> "{exprText(value)} is {target.text()}"
+        AsExpr(value, target, safe, _, _) -> "{exprText(value)} as{if safe { "?" } else { "" }} {target.text()}"
         RangeExpr(a, b, inclusive, _, _) -> "{exprText(a)}{if inclusive { ".." } else { "..<" }}{exprText(b)}"
         ListLit(items, _, _) -> "[{items.map({ x -> exprText(x) }).joinToString(", ")}]"
         Lambda(_, _, _, _) -> "\{ ... \}"
         StringTemplate(_, _, _) -> "\"...\""
         _ -> "..."
-    }
-
-    fn refText(t: TypeRef): String = match t {
-        NamedType(n, args, nullable, _) -> n + (if args.isEmpty() { "" } else { "<" + args.map({ a -> refText(a) }).joinToString(", ") + ">" }) + if nullable { "?" } else { "" }
-        FunctionType(params, returns, _) -> functionTypeText(params, returns, { x -> refText(x) })
     }
 
     fn textPrecedence(type: TokenType): Int = match type {
@@ -8256,7 +8703,7 @@ class Checker(let loader: ModuleLoader) {
             BuiltinSym(sigs) -> {
                 // A std module's built-in called through the module (math.sqrt(x)) needn't be in scope
                 let inScope = callableSigs(name)
-                return callOverloads(if inScope.isEmpty() { sigs } else { inScope }, name, null, call)
+                return callOverloads(if inScope.any({ sig -> sigs.contains(sig) }) { inScope } else { sigs }, name, null, call)
             }
             AmbiguousSym(ambiguousName, owners) -> {
                 checkArgsLoosely(call)
@@ -8386,12 +8833,19 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
-    fn methodCall(obj: Expr, name: String, safe: Bool, namePos: Pos, call: CallNode, implicitThisType: Type?): Type {
+    fn methodCall(obj: Expr, name: String, safe: Bool, namePos: Pos, call: CallNode, implicitThisType: Type?): Type =
+        if safe {
+            checkSkippable(Scope(scope), { methodCallHere(obj, name, true, namePos, call, implicitThisType) })
+        } else {
+            methodCallHere(obj, name, false, namePos, call, implicitThisType)
+        }
+
+    fn methodCallHere(obj: Expr, name: String, safe: Bool, namePos: Pos, call: CallNode, implicitThisType: Type?): Type {
         if obj is SuperExpr {
             return superCall(obj.pos(), name, namePos, call)
         }
         let objType = implicitThisType ?? checkExpr(obj)
-        let o = receiverType(objType, name, safe, namePos, obj.id())
+        let o = receiverType(obj, objType, name, safe, namePos)
         if o == null {
             checkArgsLoosely(call)
             return ErrorType
@@ -8420,14 +8874,20 @@ class Checker(let loader: ModuleLoader) {
         if !enumWithExtension && !methodNotProperty {
             let p = property(o, name, namePos)
             if p != null {
-                let fnType = norm(p)
+                // After `if c.onClick != null`, it's a function that can be called
+                let field = Get(obj, name, namePos, false, nextId())
+                let checked = if !isNullable(p) { null } else if implicitThisType != null { narrowedOwn(name) } else { narrowedPath(field) }
+                let fnType = norm(checked ?? p)
                 var result = ErrorType
                 match fnType {
                     FnType(params, ret) -> {
                         result = callFunctionValue(params, ret, call, name)
                     }
                     ErrorType -> {}
-                    _ -> error("'{name}' is {withA(show(fnType))}, not a function", call.pos)
+                    _ -> {
+                        notAFunction("'{name}'", fnType, call, if implicitThisType != null { Variable(name, namePos, nextId()) } else { field })
+                        checkArgsLoosely(call)
+                    }
                 }
                 return if safe { nullable(result) } else { result }
             }
@@ -8467,7 +8927,7 @@ class Checker(let loader: ModuleLoader) {
             }
             if candidates.isEmpty() {
                 let hint = if isUnion(o) { ": the value might be any of those types. Check which with match or 'is' first" } else { didYouMean(name, memberNames(o)) }
-                error("{show(o)} has no member '{name}'{hint}", namePos)
+                error(memberOfType(obj, name) ?? "{show(o)} has no member '{name}'{hint}", namePos)
                 checkArgsLoosely(call)
                 result = ErrorType
             } else {
@@ -8514,6 +8974,15 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // Calls a value of function type, like a lambda in a variable. Only positional arguments
+    // [callee], called [name] in the message, is a [t], which can't be called
+    fn notAFunction(name: String, t: Type, call: CallNode, callee: Expr) {
+        if isNullable(t) && norm(nonNull(t)) is FnType {
+            error("{name} is {withA(show(t))}, which might be null, so it can't be called. {nullCheckAdvice(callee).capitalized()}", call.pos)
+        } else {
+            error("{name} is {withA(show(t))}, not a function", call.pos)
+        }
+    }
+
     fn callFunctionValue(params: List<Type>, ret: Type, call: CallNode, name: String): Type {
         if call.named.isNotEmpty() {
             error("Named arguments only work when calling a fn or data type by name", call.pos)
@@ -8710,10 +9179,13 @@ class Checker(let loader: ModuleLoader) {
         return sigReceiver != null && receiverFits(receiver, sigReceiver, sig)
     }
 
-    fn receiverFits(actual: Type, declared: Type, sig: Sig): Bool {
+    // Whether [sig], an extension of [declared], can be called on an [actual]. [withBounds] also checks what its type
+    // parameters may be: clamp<T: Comparable<T>> isn't for a type that can't be compared
+    fn receiverFits(actual: Type, declared: Type, sig: Sig, withBounds: Bool = false): Bool {
         let map = freshMap(sig.typeParams)
         let m = markTrail()
-        let ok = assignable(actual, substitute(declared, map))
+        let ok = assignable(actual, substitute(declared, map)) &&
+            (!withBounds || sig.typeParams.all({ tp -> fitsBound(norm(map[tp.name] ?? ErrorType), tp, map) }))
         undoTo(m)
         return ok
     }
@@ -9007,7 +9479,7 @@ class Checker(let loader: ModuleLoader) {
             }
         }
         let exp = expParams
-        let lambdaScope = Scope(scope)
+        let lambdaScope = Scope(laterScope(scope, After(at)))
         let receiverAt = receiverParam
         if receiverAt != null {
             lambdaScope.thisType = receiverOf(receiverAt)
@@ -9102,54 +9574,56 @@ class Checker(let loader: ModuleLoader) {
     fn matchType(subject: Expr?, arms: List<MatchArm>, at: Pos, expected: Type?, used: Bool): Type {
         let subjectType = if subject != null { checkExpr(subject) } else { null }
         let armTypes = mutableListOf<Type>()
-        var nullHandled = false
         let coverage = Coverage()
+        let outside = scope
+        // What the arms so far leave: the types the subject may still have, and what's known because they didn't match
+        var left = subjectType
+        var leftFacts: List<Fact> = []
+        let branches = mutableListOf<Branch>()
 
         for arm in arms {
-            let armScope = Scope(scope)
+            // Where the next arms are checked
+            let around = scope
+            let armScope = Scope(around)
             let pattern = arm.pattern
             let condition = arm.condition
-            if subjectType != null && pattern != null {
-                let patternType = if nullHandled { nonNull(subjectType) } else { subjectType }
-                let saved = scope
-                scope = armScope
-                matchSubject = subject
-                checkPattern(pattern, patternType)
-                matchSubject = null
-                scope = saved
+            var facts = Facts([], [])
+            scope = armScope
+            if subject != null && left != null && pattern != null {
+                checkPattern(pattern, left)
+                facts = patternFacts(subject, left, pattern)
                 if arm.guard == null {
                     addCoverage(coverage, pattern)
-                }
-                if arm.guard == null && isNullPattern(pattern) {
-                    nullHandled = true
+                    left = leftAfter(left, pattern)
                 }
             } else if condition != null {
-                let saved = scope
-                scope = armScope
                 let t = checkExpr(condition, tBool)
-                scope = saved
                 requireBool(t, "A 'match' condition", condition.pos())
+                facts = factsOf(condition)
             } else if arm.guard == null {
                 coverage.catchAll = true
             }
-            var bodyScope = armScope
-            if condition != null {
-                let saved = scope
-                scope = armScope
-                bodyScope = narrowedScope(factsOf(condition).whenTrue)
-                scope = saved
-            }
+            var holds = facts.whenTrue
+            scope = narrowedScope(holds)
             let guard = arm.guard
             if guard != null {
-                let saved = scope
-                scope = armScope
                 let t = checkExpr(guard, tBool)
-                scope = saved
                 requireBool(t, "The guard after 'if'", guard.pos())
+                let more = factsOf(guard).whenTrue
+                holds += more
+                scope = narrowedScope(more)
             }
-            armTypes.add(checkBlock(arm.body, if used { expected } else { null }, used, bodyScope))
+            let start = scope
+            scope = around
+            armTypes.add(checkBranch(arm.body, if used { expected } else { null }, used, start, leftFacts + holds, branches))
             warnUnused(armScope)
+            if guard == null && facts.whenFalse.isNotEmpty() {
+                leftFacts += facts.whenFalse
+                scope = narrowedScope(facts.whenFalse)
+            }
         }
+        scope = outside
+        afterBranches(branches)
 
         if subjectType == null {
             if !coverage.catchAll {
@@ -9197,9 +9671,27 @@ class Checker(let loader: ModuleLoader) {
         return "[" + parts.joinToString(", ") + "]"
     }
 
-    fn isNullPattern(p: Pattern): Bool = match p {
-        LiteralPattern(NullVal, _) -> true
-        _ -> false
+    // What [p] matching [subject], or not matching it, says about the subject, whose type is [t]
+    fn patternFacts(subject: Expr, t: Type, p: Pattern): Facts {
+        let matched = match p {
+            LiteralPattern(NullVal, _) -> null
+            TypePattern(null, _, _, id) -> patternTypes[id]
+            NamePattern(_, _, _) -> null
+            WildcardPattern(_) -> null
+            _ -> if isNullable(t) { nonNull(t) } else { null }
+        }
+        let left = leftAfter(t, p)
+        return Facts(
+            if matched != null { factAbout(subject, { _ -> matched }) } else { [] },
+            if left != t { factAbout(subject, { _ -> left }) } else { [] },
+        )
+    }
+
+    // The type of the values of type [t] that [p] doesn't match
+    fn leftAfter(t: Type, p: Pattern): Type = match p {
+        LiteralPattern(NullVal, _) -> nonNull(t)
+        TypePattern(_, _, _, id) -> remainingMembers(t, patternTypes[id] ?? ErrorType) ?? t
+        _ -> t
     }
 
     fn addCoverage(coverage: Coverage, p: Pattern) {
@@ -9360,18 +9852,15 @@ class Checker(let loader: ModuleLoader) {
                 checkNamePattern(name, at, patternId, subject)
             }
             ConstructorPattern(path, args, at, patternId) -> {
-                matchSubject = null
                 patternTypes[patternId] = subject
                 checkConstructorPattern(path, args, at, patternId, subject)
             }
             TypePattern(name, ref, at, patternId) -> checkTypePattern(name, ref, at, patternId, subject)
             ListPattern(items, _, rest, at, patternId) -> {
-                matchSubject = null
                 patternTypes[patternId] = subject
                 checkListPattern(items, rest, at, subject)
             }
             StringPattern(_, rest, _, at, patternId) -> {
-                matchSubject = null
                 patternTypes[patternId] = subject
                 let s = nonNull(subject)
                 if !(s is ErrorType) && !(s is VarType) && s != tString {
@@ -9430,14 +9919,12 @@ class Checker(let loader: ModuleLoader) {
 
     // `is Int ->` and `n: Int ->`
     fn checkTypePattern(name: String?, ref: TypeRef, at: Pos, patternId: Int, subject: Type) {
-        let top = matchSubject
-        matchSubject = null
         match ref {
             NamedType(n, _, _, _) if n == UNION -> {
                 error("A pattern checks one type. Use a branch for each: is Int -> ..., is String -> ...", at)
                 return
             }
-            FunctionType(_, _, _) -> {
+            FunctionType(_, _, _, _) -> {
                 error("A pattern can't check a function type: functions can't be checked for their parameters at run time", at)
                 return
             }
@@ -9457,16 +9944,6 @@ class Checker(let loader: ModuleLoader) {
                 error("'{name}' is bound twice in this pattern", at)
             }
             scope.symbols[name] = VarSym(VarInfo(bound, false, false, null, UnusedPattern, name, at))
-        } else if top != null && t != null {
-            match top {
-                Variable(vn, _, _) -> {
-                    let v = varOf(scope.lookup(vn))
-                    if v != null && !v.mutable {
-                        scope.symbols[vn] = VarSym(narrowed(Fact(vn, t, v)))
-                    }
-                }
-                _ -> {}
-            }
         }
     }
 
@@ -9573,7 +10050,7 @@ class Checker(let loader: ModuleLoader) {
             }
             let v = enumInfo.variants.find({ v -> v.name == path[1] })
             if v == null {
-                error("{enumInfo.name} has no variant '{path[1]}'", at)
+                error(noVariant(enumInfo, path[1]), at)
                 return
             }
             target = if v.fields == null { UnitVariantSym(v) } else { ConstructorSym(variantSig(v), null, v, null) }

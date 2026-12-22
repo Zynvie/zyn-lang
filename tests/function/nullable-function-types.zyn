@@ -1,0 +1,56 @@
+class Button(let label: String, let onClick: ((String) -> Unit)? = null, var later: (() -> Int)? = null) {
+    fn click() {
+        if onClick != null {
+            onClick(label)
+        } else {
+            println("{label}: nothing to do")
+        }
+    }
+}
+
+data Hook(name: String, run: ((Int, Int) -> Int)?)
+
+fn apply(n: Int, f: ((Int) -> Int)?): Int = if f == null { n } else { f(n) }
+fn build(block: (StringBuilder.() -> Unit)?): String {
+    let sb = StringBuilder()
+    block?.let({ b -> b(sb) })
+    return sb.toString()
+}
+
+fn wide(x: (Int | String)?): String = match x {
+    null -> "none"
+    is Int -> "int {x + 1}"
+    is String -> "text {x.length}"
+}
+
+fn group(x: (Int)): (Int) = x
+fn maker(on: Bool): (() -> String)? = if on { ({ "made" }) } else { null }
+fn list(fs: List<((Int) -> Int)?>): List<Int> = fs.map({ f -> if f == null { 0 } else { f(10) } })
+class Outer(let b: Button, var on: ((Int) -> Int)? = null)
+fn more(o: Outer) {
+    if o.b.onClick != null { o.b.onClick("deep") }
+    let f = o.on
+    if f != null { println(f(1)) }
+    o.on = { it * 100 }
+    let g = o.on ?? return
+    println(g(2))
+}
+
+fn main() {
+    Button("a", { l -> println("clicked {l}") }).click()
+    Button("b").click()
+    let b = Button("c", later = { 5 })
+    println(b.later?.let({ f -> f() }))
+    b.later = null
+    println(b.later == null)
+    println("{apply(1, null)} {apply(1, { it + 1 })}")
+    println("{Hook("h", null).run == null} {Hook("h", { x, y -> x * y }).run?.let({ r -> r(3, 4) })}")
+    println(build({ append("x") }) + build(null))
+    println("{wide(null)} {wide(1)} {wide("abc")} {group(4)}")
+    println("{maker(true)?.let({ it() })} {maker(false) == null}")
+    println(list([null, { x -> x * 2 }]))
+    more(Outer(Button("x", { l -> println(l) })))
+    var cb: (() -> Unit)? = null
+    cb = { println("cb") }
+    cb()
+}

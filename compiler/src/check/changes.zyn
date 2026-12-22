@@ -1,0 +1,55 @@
+// Which variables a block changes, and whether code that runs later does. Smart casts need to know: after
+// `if x != null` a variable x isn't null only until something gives it another value.
+//
+// It goes by names, and may count a change of another variable with the same name, which only costs a smart cast.
+
+import syntax.ast.{Expr, Stmt}
+import syntax.token.{Pos}
+import syntax.visitor.{NodeVisitor}
+
+// What [statements] change
+class Changes(let statements: List<Stmt>) {
+    // Where each variable is given a value, except where it's declared
+    let places = mutableMapOf<String, MutableList<Pos>>()
+    // Those changed by a lambda, a function or a class: that can happen at any time after
+    let later = mutableSetOf<String>()
+    // Whether there's a break in it
+    var breaks = false
+
+    init {
+        let inside = mutableListOf<List<Stmt>>()
+        let visitor = NodeVisitor({ e ->
+            match e {
+                Lambda(_, body, _, _) -> inside.add(body.statements)
+                _ -> {}
+            }
+        }, { _ -> }, { s ->
+            match s {
+                AssignStmt(Variable(name, _, _), _, _, at, _) -> places.getOrPut(name, { mutableListOf() }).add(at)
+                BreakStmt(_, _) -> breaks = true
+                FnDecl(f) -> inside.add(f.body.statements)
+                ClassDecl(c) -> inside.add(c.members)
+                TestDecl(_, body, _, _) -> inside.add(body.statements)
+                _ -> {}
+            }
+        })
+        visitor.stmts(statements)
+        if places.isNotEmpty() {
+            for body in inside {
+                namesChangedIn(body)
+            }
+        }
+    }
+
+    private fn namesChangedIn(body: List<Stmt>) {
+        NodeVisitor({ _ -> }, { _ -> }, { s ->
+            match s {
+                AssignStmt(Variable(name, _, _), _, _, _, _) -> later.add(name)
+                _ -> {}
+            }
+        }).stmts(body)
+    }
+
+    // Whether [name] is given a value after [at]
+    fn changesAfter(name: String, at: Pos): Bool = (places[name] ?? []).any({ p -> p.line > at.line || (p.line == at.line && p.col > at.col) })
+}

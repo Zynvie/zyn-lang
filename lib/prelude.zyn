@@ -259,6 +259,10 @@ fn T.clamp<T: Comparable<T>>(min: T, max: T): T {
     return if this < min { min } else if this > max { max } else { this }
 }
 
+// Below 0 when this value sorts before [other], 0 when they're equal, and above 0 when it sorts after. For a
+// compareTo of your own: `operator fn Version.compareTo(other: Version): Int = number.compareTo(other.number)`
+operator fn T.compareTo<T: Comparable<T>>(other: T): Int = if this < other { -1 } else if this > other { 1 } else { 0 }
+
 // True for the Float that stands for no number at all, like 0.0 / 0.0. It isn't equal to anything, not even itself
 fn Float.isNaN(): Bool = this != this
 
@@ -379,6 +383,9 @@ fn List<Pair<K, V>>.toMap<K, V>(): Map<K, V> {
 }
 
 // ---- More map functions ----
+
+// The entries as they are now, in a map of their own: later changes to this one don't show in it
+fn Map<K, V>.toMap<K, V>(): Map<K, V> = toMutableMap()
 
 // The value of [key]. If the map has none, [make] gives it, and the map keeps it:
 // `groups.getOrPut(name, { mutableListOf<String>() }).add(item)`
@@ -520,6 +527,18 @@ data __Ordered<T>(item: T, order: (T, T) -> Int) {
 // can go either way (they then stay in the order they had), and a positive number otherwise
 fn Iterable<T>.sortedWith<T>(compare: (T, T) -> Int): List<T> =
     map({ item -> __Ordered(item, compare) }).sorted().map({ o -> o.item })
+
+// The largest value [selector] gives for an item: `people.maxOf { it.age }`. Stops the program if there are no items
+fn Iterable<T>.maxOf<T, C: Comparable<C>>(selector: (T) -> C): C = maxOfOrNull(selector) ?? panic("'maxOf' was called on an empty list")
+
+// The largest value [selector] gives for an item, or null if there are no items
+fn Iterable<T>.maxOfOrNull<T, C: Comparable<C>>(selector: (T) -> C): C? = map(selector).maxOrNull()
+
+// The smallest value [selector] gives for an item. Stops the program if there are no items
+fn Iterable<T>.minOf<T, C: Comparable<C>>(selector: (T) -> C): C = minOfOrNull(selector) ?? panic("'minOf' was called on an empty list")
+
+// The smallest value [selector] gives for an item, or null if there are no items
+fn Iterable<T>.minOfOrNull<T, C: Comparable<C>>(selector: (T) -> C): C? = map(selector).minOrNull()
 
 // ---- Changing a list ----
 
@@ -706,7 +725,7 @@ fn eprint(value: Any?): Unit {
 }
 
 // Prints a value and a line break to the error output (stderr), where messages about problems go
-fn eprintln(value: Any?): Unit {
+fn eprintln(value: Any? = ""): Unit {
     __eprint("{value}\n")
 }
 

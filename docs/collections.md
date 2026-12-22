@@ -122,6 +122,7 @@ let people = [
 println(people.map { it.name }.joinToString(", "))
 println(people.sortedBy { it.age }.map { it.name })
 println(people.maxBy { it.age }.name)
+println(people.maxOf { it.age })
 println(people.sumOf { it.age })
 println(people.groupBy { it.city }.keys)
 println(people.fold(0) { total, p -> total + p.age })
@@ -157,12 +158,12 @@ println(people.sortedBy { it.city to it.name }.map { it.name })
 println(people.sortedBy { it.city to descending(it.age) }.map { it.name })
 ```
 
-Your own types can be sorted too, once they say how two of them compare: with an `operator fn compareTo` that gives a negative number when the first one comes first, 0 when they're equal and a positive number otherwise. `sorted`, `min`, `max`, `<` and `>`, sorting by one of its values, and the [sorted collections](#more-collections) all use it. The dates and durations of [std.time](time.md) have one:
+Your own types can be sorted too, once they say how two of them compare: with an `operator fn compareTo` that gives a negative number when the first one comes first, 0 when they're equal and a positive number otherwise. `sorted`, `min`, `max`, `<` and `>`, sorting by one of its values, and the [sorted collections](#more-collections) all use it. The dates and durations of [std.time](time.md) have one, and so do [enums](data-and-enums.md#names-and-order), which go in the order of their cases:
 
 ```zyn
 data Version(major: Int, minor: Int) {
     operator fn compareTo(other: Version): Int =
-        if major != other.major { major - other.major } else { minor - other.minor }
+        if major != other.major { major.compareTo(other.major) } else { minor.compareTo(other.minor) }
 }
 
 let releases = [Version(1, 10), Version(2, 0), Version(1, 9)]

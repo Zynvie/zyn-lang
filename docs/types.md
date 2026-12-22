@@ -267,7 +267,7 @@ println(check(5))
 
 ## Type checks and casts
 
-`is` checks a value's type. After an `is` check (or a `!= null` check), Zyn knows the narrower type: this is a *smart cast*.
+`is` checks a value's type. After an `is` check (or a `!= null` check), Zyn knows the narrower type: this is a *smart cast*. For a `var`, it holds until the `var` changes (see [Variables that change](null-safety.md#variables-that-change)).
 
 ```zyn
 fn describe(x: Any): String {

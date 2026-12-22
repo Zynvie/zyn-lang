@@ -66,7 +66,7 @@ fn norm(type: Type): Type {
     var t = type
     var next = boundOf(t)
     while next != null {
-        t = next ?? t
+        t = next
         next = boundOf(t)
     }
     return match t {
@@ -211,7 +211,7 @@ fn showReceiver(t: Type): String {
 fn withA(shown: String): String = if shown.isNotEmpty() && "AEIOU".contains(shown[0]) { "an {shown}" } else { "a {shown}" }
 
 fn show(t: Type): String = match norm(t) {
-    SimpleType(name, args) if name == UNION -> args.joinToString(" | ", { a -> show(a) })
+    SimpleType(name, args) if name == UNION -> args.joinToString(" | ", { a -> if norm(a) is FnType { "({show(a)})" } else { show(a) } })
     // An anonymous record: (min: Int, max: Int)
     SimpleType(name, args) if isRecordName(name) -> {
         let fields = recordFields(name)

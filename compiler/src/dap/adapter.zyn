@@ -137,7 +137,6 @@ fn runDebugAdapter(prepare: (Launch, (String) -> Unit) -> Result<Prepared, Strin
         let message = adapter.next() ?? return 0
         adapter.handle(message)
     }
-    return 0
 }
 
 class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, String>) : DebugHooks() {
@@ -890,7 +889,6 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             let up = scope.parent ?? return false
             scope = up
         }
-        return false
     }
 
     // True if the program stops in a call of [b]'s function now: its condition holds and it's the right time
@@ -1122,14 +1120,13 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         let chain = mutableListOf<Env>()
         var env: Env? = frame.scope
         var top: Env? = null
-        while true {
-            let e = env ?? break
-            if isFileScope(i, e) {
-                top = e
+        while env != null {
+            if isFileScope(i, env) {
+                top = env
                 break
             }
-            chain.add(e)
-            env = e.parent
+            chain.add(env)
+            env = env.parent
         }
         let locals = mutableListOf<Variable>()
         for e in chain {

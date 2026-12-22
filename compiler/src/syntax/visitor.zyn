@@ -1,0 +1,212 @@
+// Goes through every node of a piece of a program, for code that looks for something anywhere in it
+
+import syntax.ast.{Expr, Stmt, Block, FnNode, TypeRef, Param, TypeParam, TemplatePart}
+
+// Calls [onExpr] for each expression in [s] and [onType] for each type written in it
+class NodeVisitor(let onExpr: (Expr) -> Unit, let onType: (TypeRef) -> Unit, let onStmt: (Stmt) -> Unit = { _ -> }) {
+    fn stmts(list: List<Stmt>) {
+        for s in list {
+            stmt(s)
+        }
+    }
+
+    fn block(b: Block) {
+        stmts(b.statements)
+    }
+
+    fn typeRef(t: TypeRef?) {
+        if t == null {
+            return
+        }
+        onType(t)
+        match t {
+            NamedType(_, args, _, _) -> {
+                for a in args {
+                    typeRef(a)
+                }
+            }
+            FunctionType(params, returns, _, _) -> {
+                for p in params {
+                    typeRef(p)
+                }
+                typeRef(returns)
+            }
+        }
+    }
+
+    fn params(list: List<Param>) {
+        for p in list {
+            typeRef(p.type)
+            let d = p.default
+            if d != null {
+                expr(d)
+            }
+        }
+    }
+
+    fn typeParams(list: List<TypeParam>) {
+        for tp in list {
+            let b = tp.bound
+            if b != null {
+                onType(NamedType(b, [], false, tp.pos))
+            }
+            typeRef(tp.boundRef)
+        }
+    }
+
+    fn fnNode(f: FnNode) {
+        typeParams(f.typeParams)
+        typeRef(f.receiver)
+        params(f.params)
+        typeRef(f.returnType)
+        block(f.body)
+    }
+
+    fn stmt(s: Stmt) {
+        onStmt(s)
+        match s {
+            LetStmt(d) -> {
+                typeRef(d.type)
+                expr(d.value)
+            }
+            AssignStmt(target, _, value, _, _) -> {
+                expr(target)
+                expr(value)
+            }
+            ExprStmt(e, _, _) -> expr(e)
+            WhileStmt(c, body, _, _) -> {
+                expr(c)
+                block(body)
+            }
+            ForStmt(_, iterable, body, _, _) -> {
+                expr(iterable)
+                block(body)
+            }
+            FnDecl(f) -> fnNode(f)
+            ReturnStmt(v, _, _) -> if v != null {
+                expr(v)
+            }
+            DataDecl(d) -> {
+                typeParams(d.typeParams)
+                params(d.fields)
+            }
+            TypeAliasDecl(t) -> {
+                typeParams(t.typeParams)
+                typeRef(t.type)
+            }
+            EnumDecl(e) -> {
+                typeParams(e.typeParams)
+                for v in e.variants {
+                    params(v.fields ?? [])
+                }
+            }
+            ClassDecl(c) -> {
+                typeParams(c.typeParams)
+                params(c.params.map({ cp -> cp.param }))
+                for sup in c.supers {
+                    typeRef(sup.type)
+                    for a in sup.args ?? [] {
+                        expr(a)
+                    }
+                    for n in sup.named {
+                        expr(n.value)
+                    }
+                }
+                stmts(c.members)
+            }
+            InitBlock(body, _, _) -> block(body)
+            DeferStmt(body, _, _) -> block(body)
+            TestDecl(_, body, _, _) -> block(body)
+            _ -> {}
+        }
+    }
+
+    fn expr(e: Expr) {
+        onExpr(e)
+        match e {
+            Unary(_, x, _, _) -> expr(x)
+            Binary(l, _, r, _, _) -> {
+                expr(l)
+                expr(r)
+            }
+            Call(c) -> {
+                expr(c.callee)
+                for a in c.args {
+                    expr(a)
+                }
+                for n in c.named {
+                    expr(n.value)
+                }
+                for t in c.typeArgs {
+                    typeRef(t)
+                }
+            }
+            IsExpr(v, t, _, _) -> {
+                expr(v)
+                typeRef(t)
+            }
+            AsExpr(v, t, _, _, _) -> {
+                expr(v)
+                typeRef(t)
+            }
+            StringTemplate(parts, _, _) -> {
+                for p in parts {
+                    match p {
+                        ExprChunk(x) -> expr(x)
+                        TextChunk(_) -> {}
+                    }
+                }
+            }
+            Get(o, _, _, _, _) -> expr(o)
+            Index(o, i, _, _) -> {
+                expr(o)
+                expr(i)
+            }
+            ListLit(items, _, _) -> {
+                for x in items {
+                    expr(x)
+                }
+            }
+            MapLit(entries, _, _) -> {
+                for x in entries {
+                    expr(x.key)
+                    expr(x.value)
+                }
+            }
+            TryExpr(v, _, _) -> expr(v)
+            JumpExpr(js, _, _) -> stmt(js)
+            RangeExpr(a, b, _, _, _) -> {
+                expr(a)
+                expr(b)
+            }
+            IfExpr(c, t, el, _, _) -> {
+                expr(c)
+                block(t)
+                if el != null {
+                    block(el)
+                }
+            }
+            Lambda(ps, body, _, _) -> {
+                params(ps ?? [])
+                block(body)
+            }
+            MatchExpr(subject, arms, _, _) -> {
+                if subject != null {
+                    expr(subject)
+                }
+                for arm in arms {
+                    let c = arm.condition
+                    if c != null {
+                        expr(c)
+                    }
+                    let g = arm.guard
+                    if g != null {
+                        expr(g)
+                    }
+                    block(arm.body)
+                }
+            }
+            _ -> {}
+        }
+    }
+}

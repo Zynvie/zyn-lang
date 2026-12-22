@@ -2,6 +2,7 @@
 
 import syntax.token.{Pos}
 import syntax.ast.{TypeParam, FnNode, ClassNode, DataNode, EnumNode, TypeAliasNode, Expr, Block, LetDecl, Visibility, Param, WhereCond, isHiddenName}
+import check.changes.{Changes}
 import check.types.{Type, SimpleType, ErrorType}
 import check.java.{JavaClass}
 import check.cheaders.{CHeader}
@@ -188,6 +189,8 @@ class VarInfo(let type: Type, let mutable: Bool, let declaredType: Bool, let ori
     var conds: List<SlotCond> = []
     // A `comptime let`: known while compiling
     var comptime = false
+    // For a var that smart casts can apply to: what the block it's declared in changes
+    var changes: Changes? = null
 
     fn markUsed() {
         used = true
@@ -231,8 +234,24 @@ enum Sym {
     CHeaderSym(h: CHeader)
 }
 
+// Code that doesn't run where it's written. A variable may have another value by then
+enum LaterCode {
+    // A function's or a class's: it may run before its line too
+    AnyTime
+    // A lambda's or a defer's: it runs after [at]
+    After(at: Pos)
+}
+
 class Scope(let parent: Scope?) {
     let symbols = mutableMapOf<String, Sym>()
+    // What checks say about the variables here and in the scopes around this one, like x being an Int after
+    // `x != null`: copies with that type, by name. A property's is under its path, like "user.email" or "this.email".
+    // One that says nothing new undoes what a scope around this one says
+    let known = mutableMapOf<String, Sym>()
+    // The code this scope starts, if it isn't run where it's written
+    var later: LaterCode? = null
+    // The loop this scope starts
+    var loop: Changes? = null
     let types = mutableMapOf<String, TypeInfo>()
     let typeParams = mutableListOf<String>()
     let typeParamBounds = mutableMapOf<String, Type>()
@@ -257,12 +276,14 @@ class Scope(let parent: Scope?) {
     // Inside a method or extension function: the type of `this`, whose members can be used by name
     var thisType: Type? = null
     var classInfo: ClassInfo? = null
+    // Stands for `this` where a variable goes, for what's known about its properties (see [known])
+    var self: VarInfo? = null
     // In a class's property with a getter (an extension property, see FnNode.inClass): the class, whose private
     // members it can use
     var memberOf: ClassInfo? = null
 
     fn lookup(name: String): Sym? {
-        let s = symbols[name]
+        let s = known[name] ?? symbols[name]
         if s != null {
             return s
         }

@@ -74,8 +74,63 @@ println(mailTo(Contact("Ana", "ANA@example.com")))
 println(mailTo(Contact("Bo", null)))
 ```
 
-> [!NOTE]
-> Smart casts work for `let` variables, parameters and properties that can't change. A `var`, or a `var` property, could have changed since the check, so copy it into a `let` first.
+### Variables that change
+
+A `var` can be checked too. What a check says about it holds until the `var` gets a new value, and a new value that can't be `null` counts as a check. So a loop can go on while there's a value, and an `if` can fill in what's missing:
+
+```zyn
+data Stop(name: String, next: Stop?)
+
+let route = Stop("Harbor", Stop("Museum", Stop("Park", null)))
+
+var stop: Stop? = route
+while stop != null {
+    println(stop.name)      // stop is a Stop here
+    stop = stop.next        // ... and may be null again from here on
+}
+
+fn greet(given: String?): String {
+    var name = given
+    if name == null { name = "stranger" }
+    return "Hello, {name.capitalized()}!"      // a String, whichever way it got here
+}
+
+println(greet("ada"))
+println(greet(null))
+```
+
+```
+Harbor
+Museum
+Park
+Hello, Ada!
+Hello, Stranger!
+```
+
+Two things keep a check from holding: a `var` that a lambda or another function changes, since that can happen at any time, and a `var` property, which anything that has the object can change. The error says so, and the way out is to copy the value into a `let` and check that:
+
+```zyn error
+class Player(var target: String?)
+
+fn aim(p: Player) {
+    if p.target != null {
+        println(p.target.length)
+    }
+}
+```
+
+```zyn
+class Player(var target: String?)
+
+fn aim(p: Player) {
+    let target = p.target
+    if target != null {
+        println("Aiming at {target}, {target.length} letters")
+    }
+}
+
+aim(Player("the moon"))
+```
 
 ## Safe calls: `?.`
 

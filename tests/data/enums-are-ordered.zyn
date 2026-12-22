@@ -1,0 +1,60 @@
+enum P { Low, Mid, High }
+
+enum Size {
+    Small, Big
+    fn next(): Size = if this < Big { Big } else { this }
+}
+
+// Its own order
+enum Odd {
+    A, B, C
+    operator fn compareTo(other: Odd): Int = other.ordinal - ordinal
+
+    // Its own name and place, without `this`
+    fn label(): String = "{name} is number {ordinal + 1}"
+}
+
+data Task(name: String, priority: P)
+
+data Version(major: Int, minor: Int) {
+    operator fn compareTo(other: Version): Int {
+        let m = major.compareTo(other.major)
+        return if m != 0 { m } else { minor.compareTo(other.minor) }
+    }
+}
+
+fn biggest<T: Comparable<T>>(items: List<T>): T {
+    var best = items[0]
+    for i in items {
+        if i.compareTo(best) > 0 {
+            best = i
+        }
+    }
+    return best
+}
+
+fn main() {
+    println(P.Low < P.High)
+    println(P.High <= P.Low)
+    println([P.High, P.Low, P.Mid].sorted())
+    println([P.High, P.Low, P.Mid].max())
+    println(P.High.clamp(P.Low, P.Mid))
+    println(P.High.ordinal)
+    println(P.Low.compareTo(P.Mid))
+    println([Task("a", P.High), Task("b", P.Low), Task("c", P.Mid)].sortedBy({ t -> t.priority }).map({ t -> t.name }))
+    println([Task("a", P.High), Task("b", P.Low)].sortedBy({ t -> t.priority to t.name }).map({ t -> t.name }))
+    println(Size.Small.next())
+    println([Odd.A, Odd.C, Odd.B].sorted())
+    println(Odd.A < Odd.B)
+    println(Odd.B.label())
+    println(biggest([P.Low, P.High, P.Mid]))
+    println(biggest([3, 9, 4]))
+    println(biggest(["pear", "apple"]))
+    println("a".compareTo("b"))
+    println(2.5.compareTo(1.5))
+    println('z'.compareTo('z'))
+    println(true.compareTo(false))
+    println(biggest([Version(1, 2), Version(1, 10), Version(0, 99)]))
+    let m = mutableMapOf(P.High to 1, P.Low to 2)
+    println(m.keys.sorted())
+}

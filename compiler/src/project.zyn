@@ -129,7 +129,7 @@ fn findModuleRoot(dir: String): ModuleRoot? {
     let here = normalize(absolutePath(dir))
     var up = parentOf(here)
     while up != null && up != here {
-        let above = up ?? ""
+        let above = up
         let file = "{above}/{BUILD_FILE}"
         if fileExists(file) && !isDirectory(file) {
             let text = readFile(file).getOrElse("")
@@ -1501,14 +1501,12 @@ fn Project.buildInfoSource(): String {
 }
 
 // The commit checked out in the git repository [dir] is in, or null
-fn gitCommit(dir: String): String? {
-    return match runCommand(["git", "-C", dir, "rev-parse", "HEAD"]) {
-        Ok(r) -> {
-            let hash = r.output.trim()
-            if r.exitCode == 0 && hash.length == 40 { hash } else { null }
-        }
-        Err(_) -> null
+fn gitCommit(dir: String): String? = match runCommand(["git", "-C", dir, "rev-parse", "HEAD"]) {
+    Ok(r) -> {
+        let hash = r.output.trim()
+        if r.exitCode == 0 && hash.length == 40 { hash } else { null }
     }
+    Err(_) -> null
 }
 
 // A value as Zyn code

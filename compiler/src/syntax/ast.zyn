@@ -66,13 +66,19 @@ fn utf16Size(s: String): Int {
 enum TypeRef {
     // `Int`, `String?` or `List<Int>`
     NamedType(name: String, args: List<TypeRef>, nullable: Bool, pos: Pos)
-    // `(Int, Int) -> Int`
-    FunctionType(params: List<TypeRef>, returns: TypeRef, pos: Pos)
+    // `(Int, Int) -> Int` or `((Int, Int) -> Int)?`
+    FunctionType(params: List<TypeRef>, returns: TypeRef, nullable: Bool, pos: Pos)
 }
 
 fn TypeRef.pos(): Pos = match this {
     NamedType(_, _, _, p) -> p
-    FunctionType(_, _, p) -> p
+    FunctionType(_, _, _, p) -> p
+}
+
+// `T?` for a type T
+fn TypeRef.orNull(): TypeRef = match this {
+    NamedType(name, args, _, p) -> NamedType(name, args, true, p)
+    FunctionType(params, returns, _, p) -> FunctionType(params, returns, true, p)
 }
 
 // A function, lambda or data field parameter. Lambda parameters may leave out the type. A [vararg] parameter (the
@@ -86,7 +92,7 @@ data WhereCond(expr: Expr, text: String, hidden: String, pos: Pos)
 
 // Hidden functions and types the parser makes, like the checks of where conditions and the data types of
 // anonymous records: not shown in editors
-fn isHiddenName(name: String): Bool = name.startsWith("__schema_") || name.startsWith("__cast_") || name.startsWith("__where") || name.startsWith("__cases") || name.startsWith("__bench") || name.startsWith("__Fake_") || name.startsWith("__memo_") || isRecordName(name)
+fn isHiddenName(name: String): Bool = name.startsWith("__schema_") || name.startsWith("__cast_") || name.startsWith("__where") || name.startsWith("__cases") || name.startsWith("__bench") || name.startsWith("__Fake_") || name.startsWith("__memo_") || name == "__ordinal" || isRecordName(name)
 
 // A declaration's name as it's written: `object X` is the class __Object_X (its companion object
 // __Object___companion_X), and `lazy let x` is kept in __lazy_x
@@ -126,17 +132,44 @@ fn isRecordName(name: String): Bool = name.startsWith("__Record_")
 // A function type with a receiver, `User.() -> Unit`, has this as its first parameter type: RECEIVER<User>
 let RECEIVER = "__Receiver"
 
-// A function type as it's written: (Int) -> Bool, or User.(Int) -> Unit with a receiver
-fn functionTypeText(params: List<TypeRef>, returns: TypeRef, text: (TypeRef) -> String): String {
-    if params.isNotEmpty() {
-        match params[0] {
-            NamedType(name, args, _, _) -> if name == RECEIVER && args.size == 1 {
-                return text(args[0]) + ".(" + params.drop(1).map({ p -> text(p) }).joinToString(", ") + ") -> " + text(returns)
+// The type as it's written, like `Map<String, (Int) -> Bool>?`
+fn TypeRef.text(): String = match this {
+    NamedType("|", members, nullable, _) -> {
+        let all = members.map({ m ->
+            match m {
+                FunctionType(_, _, false, _) -> "({m.text()})"
+                _ -> m.text()
             }
-            _ -> {}
-        }
+        }).joinToString(" | ")
+        if nullable { "({all})?" } else { all }
     }
-    return "(" + params.map({ p -> text(p) }).joinToString(", ") + ") -> " + text(returns)
+    NamedType(name, args, nullable, _) -> {
+        let named = if isRecordName(name) {
+            let fields = recordFields(name)
+            "(" + args.mapIndexed({ i, a -> "{fields[i]}: {a.text()}" }).joinToString(", ") + ")"
+        } else if args.isEmpty() {
+            name
+        } else {
+            name + "<" + args.map({ a -> a.text() }).joinToString(", ") + ">"
+        }
+        if nullable { named + "?" } else { named }
+    }
+    FunctionType(params, returns, nullable, _) -> {
+        let receiver = if params.isEmpty() { null } else { receiverOfRef(params[0]) }
+        let given = if receiver == null { params } else { params.drop(1) }
+        let all = (receiver ?? "") + "(" + given.map({ p -> p.text() }).joinToString(", ") + ") -> " + returns.text()
+        if nullable { "({all})?" } else { all }
+    }
+}
+
+// The `T.` of a function type T.() -> R, from its first parameter
+fn receiverOfRef(param: TypeRef): String? = match param {
+    NamedType(name, [of], _, _) if name == RECEIVER -> match of {
+        NamedType("|", _, false, _) -> "({of.text()})."
+        FunctionType(_, _, false, _) -> "({of.text()})."
+        _ -> of.text() + "."
+    }
+    _ -> null
 }
 
 fn recordName(fields: List<String>): String = "__Record_" + fields.map({ f -> "{f.length}{f}" }).joinToString("_")

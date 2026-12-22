@@ -1193,6 +1193,15 @@ fn checkCommand(args: List<String>) {
     var failed = false
     // Files found clean before, with nothing they read changed since, aren't checked again
     let cache = CheckCache(project)
+    // A blank line between the problems of one file and the next
+    var saidAny = false
+    let say = { text: String ->
+        if saidAny && !text.startsWith("\n") {
+            eprintln("")
+        }
+        saidAny = true
+        eprintln(text.trimEnd())
+    }
     for file in project.sourceFiles() {
         if cache.isClean(file) {
             continue
@@ -1201,7 +1210,7 @@ fn checkCommand(args: List<String>) {
         let inSources = relativeTo(file, project.sourceDir())
         let program = programIn(ws, file, false, [], true, null)
         // Problems name the file from the sources folder: util/text.zyn
-        let checked = check(program.copy(name = inSources ?? program.name), true, { text -> eprintln(text) }, true, inSources != null, true)
+        let checked = check(program.copy(name = inSources ?? program.name), true, say, true, inSources != null, true)
         if checked == null {
             failed = true
             cache.forget(file)
@@ -2230,6 +2239,13 @@ data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
 fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> eprintln(text) }, showHints: Bool = false, importsCheckedAlone: Bool = false, errorsOnce: Bool = false): Checked? {
     // A project's folders of C headers, for cimport
     cIncludeDirs = target.project?.native?.includeDirs ?? []
+    // Checking a project's files one after another: a syntax error in a file that several of them import is shown once
+    let saySyntaxError = { text: String ->
+        if !errorsOnce || !shownErrors.containsKey(text) {
+            shownErrors[text] = true
+            say(text)
+        }
+    }
     let text = if target.modules.isNotEmpty() { "" } else { read(target.path, target.name) }
     // zyn test also runs the ```zyn examples in the file's doc comments
     let parser = Parser(Lexer(text, target.name).tokenize())
@@ -2238,7 +2254,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     let written = match parsed {
         Ok(p) -> target.modules.map({ m -> ImportStmt(m, [], at, nextId(), false, mutableMapOf()) }) + p.filter({ s -> keepTest(s, target.only) })
         Err(error) -> {
-            say(error.formatted())
+            saySyntaxError(error.formatted())
             return null
         }
     }
@@ -2273,7 +2289,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         Ok(e) -> e
         Err(error) -> {
             // A syntax error in an imported file
-            say(error.formatted())
+            saySyntaxError(error.formatted())
             return null
         }
     }

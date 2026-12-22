@@ -376,7 +376,10 @@ fn typeText(t: TypeRef): String = match t {
         let argText = if args.isEmpty() { "" } else { "<" + args.map { a -> typeText(a) }.joinToString(", ") + ">" }
         name + at(p) + argText + if nullable { "?" } else { "" }
     }
-    FunctionType(ps, returns, p) -> "(" + ps.map { a -> typeText(a) }.joinToString(", ") + ")" + at(p) + " -> " + typeText(returns)
+    FunctionType(ps, returns, nullable, p) -> {
+        let text = "(" + ps.map { a -> typeText(a) }.joinToString(", ") + ")" + at(p) + " -> " + typeText(returns)
+        if nullable { "({text})?" } else { text }
+    }
 }
 
 fn optType(t: TypeRef?): String = if t == null { "-" } else { typeText(t) }

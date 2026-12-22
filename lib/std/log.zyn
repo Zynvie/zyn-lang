@@ -117,14 +117,6 @@ class Logger(let name: String) {
     fn error(message: String) = write(LogLevel.Error, name, message)
 }
 
-private fn rank(level: LogLevel): Int = match level {
-    LogLevel.Debug -> 0
-    LogLevel.Info -> 1
-    LogLevel.Warn -> 2
-    LogLevel.Error -> 3
-    LogLevel.Off -> 4
-}
-
 private fn label(level: LogLevel): String = match level {
     LogLevel.Debug -> "DEBUG"
     LogLevel.Info -> "INFO "
@@ -137,7 +129,7 @@ private fn write(level: LogLevel, name: String?, message: String) {
     let fields = contextFields()
     // Each line is made and written under the lock, so lines from tasks running at once don't mix
     SETTINGS.lock.withLock({
-        if rank(level) >= rank(SETTINGS.level) && SETTINGS.level != LogLevel.Off {
+        if level >= SETTINGS.level && SETTINGS.level != LogLevel.Off {
             let out = StringBuilder()
             if SETTINGS.showTime {
                 out.append(timestamp()).append(" ")

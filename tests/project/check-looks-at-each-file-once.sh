@@ -30,3 +30,9 @@ text='import util.shapes.{Size}\n\nfn main() {\n    let s = Size(width = 2, heig
     send '{"jsonrpc":"2.0","id":3,"method":"shutdown"}'
     send '{"jsonrpc":"2.0","method":"exit"}'
 } | $ZYN lsp | tr -d '\r' | grep -o '{"id":2.*\|{"jsonrpc":"2.0","id":2.*' | grep -o 'src/[a-z/]*\.zyn\|"start":{[^}]*}'
+echo "== a syntax error in a file that others import is shown once, with a blank line before the next problem"
+printf 'fn area(s: Int): Int =\n\nlet x = 1\n' > src/util/shapes.zyn
+printf 'import util.shapes.{area}\n\nfn half(n: Int): Int = area(n)\n\nfn broken(): Int = 5\n\nfn inferred() = half(8)\n' > src/util/math.zyn
+printf 'fn wrong(): Int = "text"\n' > src/other.zyn
+$ZYN check
+echo "check: $?"

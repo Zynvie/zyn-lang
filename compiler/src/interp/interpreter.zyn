@@ -4,7 +4,7 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, functionTypeText}
+import syntax.ast.{labels, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, text}
 import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, isStdCode}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
@@ -15,7 +15,7 @@ import std.terminal.{isTerminal, __terminalSize, __readHiddenLine}
 import std.concurrent.{Condition, Lock, cpuCount, spawn}
 import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
-import interp.values.{ZRange, ZBytes, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, ZAlias, typeName, showRef}
+import interp.values.{ZRange, ZBytes, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, ZAlias, typeName}
 import check.builtins.{PRELUDE_FILE}
 import resources.{interpretedResources, resourceBytes}
 
@@ -723,21 +723,21 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // ---- Names ----
 
-    fn lookup(scope: Env, name: String): Slot? {
+    // [useId]: the variable that's looked up, which can be one that isn't a member of `this` (see functionsPastThis)
+    fn lookup(scope: Env, name: String, useId: Int = 0): Slot? {
         var current: Env? = scope
         while current != null {
-            let e = current ?? scope
-            let here = e.values[name]
+            let here = current.values[name]
             if here != null {
                 return here
             }
-            if e.members {
-                let found = memberBinding(e.thisValue, name, e.parent ?? e)
+            if current.members && !(useId != 0 && loader.functionsPastThis.contains(useId)) {
+                let found = memberBinding(current.thisValue, name, current.parent ?? current)
                 if found != null {
                     return found
                 }
             }
-            current = e.parent
+            current = current.parent
         }
         return null
     }
@@ -752,11 +752,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn findThis(scope: Env): Env? {
         var current: Env? = scope
         while current != null {
-            let e = current ?? scope
-            if e.hasThis {
-                return e
+            if current.hasThis {
+                return current
             }
-            current = e.parent
+            current = current.parent
         }
         return null
     }
@@ -829,7 +828,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             fileBase = savedBase
             moduleEnv = e
         }
-        let menv = moduleEnv ?? prelude
+        let menv = moduleEnv
         if names == null {
             define(here, path[path.size - 1], ZModule(module.name, menv), false, pos, null)
             return
@@ -916,11 +915,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         var current: Env? = scope
         while current != null {
-            let e = current ?? scope
-            if e.typeParams.contains(name) {
+            if current.typeParams.contains(name) {
                 return false
             }
-            current = e.parent
+            current = current.parent
         }
         return true
     }
@@ -1046,12 +1044,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             let existing = here.values[decl.name]
             var group: ExtGroup? = if existing != null { groupOf(existing.value) } else { null }
             if group == null {
-                let g = ExtGroup(decl.name, here)
-                define(here, decl.name, Fn(Extensions(g)), false, decl.pos, null)
-                group = g
+                group = ExtGroup(decl.name, here)
+                define(here, decl.name, Fn(Extensions(group)), false, decl.pos, null)
             }
-            let g = group ?? ExtGroup(decl.name, here)
-            g.functions.add(ExtFn(decl, typeParamScope(here, decl.typeParams)))
+            group.functions.add(ExtFn(decl, typeParamScope(here, decl.typeParams)))
             return
         }
         let f = Fn(UserFn(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, typeParamScope(here, decl.typeParams)))
@@ -1124,7 +1120,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     fn superName(s: SuperRef): String = match s.type {
         NamedType(name, _, _, _) -> name
-        FunctionType(_, _, _) -> ""
+        FunctionType(_, _, _, _) -> ""
     }
 
     // A scope whose `this` is [receiver]
@@ -1251,12 +1247,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             var klass: ZClass? = value.klass
             while klass != null {
-                let k = klass ?? value.klass
+                let k = klass
                 let found = besideType(value, k.env, "compareTo", { d -> comparesOwnType(d, k.name) })
                 if found != null {
                     return found
                 }
-                klass = k.superclass
+                klass = klass.superclass
             }
         }
         return null
@@ -1311,8 +1307,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn findExtensionFrom(name: String, receiver: Any?, scope: Env, given: Int?): Fn? {
         var current: Env? = scope
         while current != null {
-            let e = current ?? scope
-            let here = e.values[name]
+            let here = current.values[name]
             let group = if here != null { groupOf(here.value) } else { null }
             if group != null {
                 // One on the receiver's own type wins over one on a supertype: Range.asSequence over Iterable's
@@ -1342,7 +1337,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(receiver, picked.env, null)))
                 }
             }
-            current = e.parent
+            current = current.parent
         }
         return null
     }
@@ -1662,7 +1657,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         } else if expressionBody || name == "<lambda>" || name == RECEIVER_LAMBDA {
             result = value
         } else if returnType != null && !isUnit(returnType) {
-            err("'{name}' reached its end without returning a {showRef(returnType)}", body.pos)
+            err("'{name}' reached its end without returning a {returnType.text()}", body.pos)
         } else {
             result = UNIT
         }
@@ -1887,7 +1882,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     fn validateType(t: TypeRef) {
         match t {
-            FunctionType(params, returns, _) -> {
+            FunctionType(params, returns, _, _) -> {
                 for p in params {
                     validateType(p)
                 }
@@ -1910,7 +1905,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // [scope] is where [t] is written (by default, the current scope): a type's name means the type it names there,
     // as two files may each declare a type of the same name
     fn matchesType(t: TypeRef, value: Any?, scope: Env? = null): Bool = match t {
-        FunctionType(_, _, _) -> isCallable(value)
+        FunctionType(_, _, nullable, _) -> if value == null { nullable } else { isCallable(value) }
         NamedType(name, _, nullable, _) -> {
             if value == null {
                 // A type parameter can stand for a nullable type: Ok(null) is fine for a Result<String?, E>
@@ -1931,6 +1926,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 value is MutableMap<Any?, Any?>
             } else if name == "Set" || name == "MutableSet" {
                 value is ZSet
+            } else if name == "Iterable" {
+                value is MutableList<Any?> || value is ZSet || value is ZRange
             } else if isUserTypeName(name, scope ?? here) {
                 isUserType(value, name, scope ?? here)
             } else if KNOWN_TYPES.contains(name) {
@@ -1975,7 +1972,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn checkType(t: TypeRef, value: Any?, pos: Pos, describe: String, scope: Env? = null) {
         if !matchesType(t, value, scope) {
             let got = if value == null { "null" } else { typeName(value) }
-            let start = describe + showRef(t)
+            let start = describe + t.text()
             let message = if describe.endsWith("has type ") { "{start}, so it can't hold this value" } else { start }
             err("{message}, but got {got}", pos)
         }
@@ -2177,7 +2174,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 } else if safe {
                     null
                 } else {
-                    err("Can't cast {if v == null { "null" } else { typeName(v) }} to {typeRefText(target)}", pos)
+                    err("Can't cast {if v == null { "null" } else { typeName(v) }} to {target.text()}", pos)
                 }
             }
             JumpExpr(stmt, _, _) -> {
@@ -2228,7 +2225,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // `value is String`, `result is Err`, `shape is Shape.Circle`
     fn isCheck(value: Any?, target: TypeRef, pos: Pos): Bool {
         match target {
-            FunctionType(_, _, _) -> return value != null && isCallable(value)
+            FunctionType(_, _, nullable, _) -> return if value == null { nullable } else { isCallable(value) }
             NamedType(name, args, nullable, p) -> {
                 if name == "|" {
                     return args.any({ a -> isCheck(value, a, pos) })
@@ -2884,7 +2881,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         var callee: Any? = null
         match c.callee {
             Variable(name, pos, varId) -> {
-                let found = lookup(here, name) ?? (if isHiddenName(name) { hiddenFns[name] } else { null })
+                let found = lookup(here, name, varId) ?? (if isHiddenName(name) { hiddenFns[name] } else { null })
                 if found == null || isHidden(found, name, varId) {
                     if evaluating {
                         err("Unknown function '{name}'", pos)
@@ -3036,13 +3033,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn method(name: String, receivers: List<String>, min: Int, max: Int) {
         var versions = methods[name]
         if versions == null {
-            let v = mutableMapOf<String, Arity>()
-            methods[name] = v
-            versions = v
+            versions = mutableMapOf<String, Arity>()
+            methods[name] = versions
         }
-        let vs = versions ?? mutableMapOf<String, Arity>()
         for r in receivers {
-            vs[r] = Arity(min, max)
+            versions[r] = Arity(min, max)
         }
     }
 
@@ -4577,15 +4572,6 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         return v
     }
-}
-
-// A type as it's written, for messages
-fn typeRefText(t: TypeRef): String = match t {
-    NamedType(name, args, nullable, _) -> {
-        let argText = if args.isEmpty() { "" } else { "<" + args.map({ a -> typeRefText(a) }).joinToString(", ") + ">" }
-        if name == "|" { args.map({ a -> typeRefText(a) }).joinToString(" | ") } else { name + argText + if nullable { "?" } else { "" } }
-    }
-    FunctionType(ps, returns, _) -> functionTypeText(ps, returns, { a -> typeRefText(a) })
 }
 
 // The UTF-8 bytes of [text]

@@ -5,7 +5,7 @@
 //   |>   ||   &&   == !=   < <= > >=   ??   .. ..<   + -   * / %   unary - !   calls, .member, [index]
 
 import std.math.{maxOf}
-import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe}
+import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe, keywords}
 import syntax.lexer.{Lexer}
 import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, recordName, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id, labels, stmtId, RECEIVER}
 import report.{syntaxError, catchingErrors, StopError}
@@ -606,7 +606,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // Whether [type] uses the type parameter [name]
     fn mentions(type: TypeRef, name: String): Bool = match type {
         NamedType(n, args, _, _) -> n == name || args.any({ a -> mentions(a, name) })
-        FunctionType(params, returns, _) -> params.any({ a -> mentions(a, name) }) || mentions(returns, name)
+        FunctionType(params, returns, _, _) -> params.any({ a -> mentions(a, name) }) || mentions(returns, name)
     }
 
     // "min = {min}, max = {max}": the fields, for the message of a type's where condition
@@ -1084,8 +1084,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         loopDepth = outerLoopDepth
         activeLabels = outerLabels
         deferDepth = outerDefer
-        let made = result ?? syntaxError("unreachable", keyword.pos)
-        return if returnCond != null { made.copy(returnCond = returnCond) } else { made }
+        return if returnCond != null { result.copy(returnCond = returnCond) } else { result }
     }
 
     // In `fn String.shout()` or `fn List<T>.second<T>()`, parses the type before the dot
@@ -1390,7 +1389,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                             supers.add(SuperRef(type, null, listOf(), typePos))
                         }
                     }
-                    FunctionType(_, _, typePos) -> syntaxError("Expected a class or interface name", typePos)
+                    FunctionType(_, _, _, typePos) -> syntaxError("Expected a class or interface name", typePos)
                 }
                 if !matches(COMMA) {
                     break
@@ -1870,8 +1869,20 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return TestDecl(name, Block([ExprStmt(call, at, nextId())], at), at, nextId())
     }
 
-    // The arguments' code of a call or record written from token [from] to [to] (`Pair(1, 2)`: "1", "2"), or none
+    // The code of the values in a call, record or pair written from token [from] to [to] (`Pair(1, 2)` and `1 to 2`: "1",
+    // "2"), or none
     fn argumentTexts(from: Int, to: Int): List<String> {
+        var inside = 0
+        for i in from..<to {
+            let t = tokens[i]
+            if t.type == LPAREN || t.type == LBRACKET || t.type == LBRACE {
+                inside += 1
+            } else if t.type == RPAREN || t.type == RBRACKET || t.type == RBRACE {
+                inside -= 1
+            } else if inside == 0 && i > from && t.type == IDENTIFIER && t.text == "to" {
+                return [tokensText(from, i), tokensText(i + 1, to)]
+            }
+        }
         var paren = from
         while paren < to && tokens[paren].type != LPAREN {
             paren += 1
@@ -2082,8 +2093,12 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 }
             }
             consume(RPAREN, "Expected ')' after the parameter types")
+            // A type in parentheses: ((Int) -> Int)?
+            if params.size == 1 && !check(ARROW) {
+                return withReceiver(if matches(QUESTION) { params[0].orNull() } else { params[0] })
+            }
             consume(ARROW, "Expected '->' and a return type, like: (Int) -> Int")
-            return FunctionType(params, typeRef(), openBrace.pos)
+            return FunctionType(params, typeRef(), false, openBrace.pos)
         }
         let name = consume(IDENTIFIER, "Expected a type name")
         let args = mutableListOf<TypeRef>()
@@ -2095,23 +2110,26 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             consume(GT, "Expected '>' to close the type arguments")
         }
         let nullable = matches(QUESTION)
-        let named = NamedType(name.text, args, nullable, name.pos)
-        // A function type with a receiver: User.() -> Unit
-        if check(DOT) && tokens[current + 1].type == LPAREN {
-            advance()
-            advance()
-            let params = mutableListOf<TypeRef>(NamedType(RECEIVER, [named], false, name.pos))
-            if !check(RPAREN) {
-                params.add(typeRef())
-                while matches(COMMA) {
-                    params.add(typeRef())
-                }
-            }
-            consume(RPAREN, "Expected ')' after the parameter types")
-            consume(ARROW, "Expected '->' and a return type, like: User.() -> Unit")
-            return FunctionType(params, typeRef(), name.pos)
+        return withReceiver(NamedType(name.text, args, nullable, name.pos))
+    }
+
+    // [type], or the function type it's the receiver of: User.() -> Unit
+    fn withReceiver(type: TypeRef): TypeRef {
+        if !check(DOT) || tokens[current + 1].type != LPAREN {
+            return type
         }
-        return named
+        advance()
+        advance()
+        let params = mutableListOf<TypeRef>(NamedType(RECEIVER, [type], false, type.pos()))
+        if !check(RPAREN) {
+            params.add(typeRef())
+            while matches(COMMA) {
+                params.add(typeRef())
+            }
+        }
+        consume(RPAREN, "Expected ')' after the parameter types")
+        consume(ARROW, "Expected '->' and a return type, like: User.() -> Unit")
+        return FunctionType(params, typeRef(), false, type.pos())
     }
 
     // Like typeRef, for trying whether a type comes next: null (with [current] anywhere) where typeRef would
@@ -2162,11 +2180,17 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                     }
                 }
             }
-            if !matches(RPAREN) || !matches(ARROW) {
+            if !matches(RPAREN) {
+                return null
+            }
+            if params.size == 1 && !check(ARROW) {
+                return tryWithReceiver(if matches(QUESTION) { params[0].orNull() } else { params[0] })
+            }
+            if !matches(ARROW) {
                 return null
             }
             let returns = tryTypeRef() ?? return null
-            return FunctionType(params, returns, openBrace.pos)
+            return FunctionType(params, returns, false, openBrace.pos)
         }
         if !check(IDENTIFIER) {
             return null
@@ -2187,28 +2211,31 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
         }
         let nullable = matches(QUESTION)
-        let named = NamedType(name.text, args, nullable, name.pos)
-        if check(DOT) && tokens[current + 1].type == LPAREN {
-            advance()
-            advance()
-            let params = mutableListOf<TypeRef>(NamedType(RECEIVER, [named], false, name.pos))
-            if !check(RPAREN) {
+        return tryWithReceiver(NamedType(name.text, args, nullable, name.pos))
+    }
+
+    fn tryWithReceiver(type: TypeRef): TypeRef? {
+        if !check(DOT) || tokens[current + 1].type != LPAREN {
+            return type
+        }
+        advance()
+        advance()
+        let params = mutableListOf<TypeRef>(NamedType(RECEIVER, [type], false, type.pos()))
+        if !check(RPAREN) {
+            if !tryTypeInto(params) {
+                return null
+            }
+            while matches(COMMA) {
                 if !tryTypeInto(params) {
                     return null
                 }
-                while matches(COMMA) {
-                    if !tryTypeInto(params) {
-                        return null
-                    }
-                }
             }
-            if !matches(RPAREN) || !matches(ARROW) {
-                return null
-            }
-            let returns = tryTypeRef() ?? return null
-            return FunctionType(params, returns, name.pos)
         }
-        return named
+        if !matches(RPAREN) || !matches(ARROW) {
+            return null
+        }
+        let returns = tryTypeRef() ?? return null
+        return FunctionType(params, returns, false, type.pos())
     }
 
     // Adds the type that comes next to [types], if there is one
@@ -2360,7 +2387,6 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             skipNewlines()
             left = Binary(left, Token(type, word.text, NoValue, word.pos), range(), word.pos, nextId())
         }
-        return left
     }
 
     // A name between two values, on the same line as what follows it: `a pow b`. The soft keywords that are
@@ -2481,7 +2507,6 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 return expr
             }
         }
-        return expr
     }
 
     // Type arguments in a call like `mutableListOf<String>()`, `json.decode<User>()` or `catching<IOException> \{ ... \}`. If what follows
@@ -3135,7 +3160,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if check(type) {
             return advance()
         }
-        syntaxError("{message}, but found {peek().describe()}", peek().pos)
+        let next = peek()
+        let found = if type == IDENTIFIER && keywords[next.text] == next.type { "'{next.text}' is a keyword" } else { "found {next.describe()}" }
+        syntaxError("{message}, but {found}", next.pos)
     }
 
     // A closing `)` or `]`: with [tolerant], a missing one is noted and taken as there

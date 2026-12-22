@@ -513,6 +513,9 @@ fn spaced(a: Token, b: Token, beforeA: Token?, aGeneric: Bool, bGeneric: Bool, c
     if bi == LPAREN && ai == IDENTIFIER && a.text == "all" && beforeA?.type == FOR {
         return true // test "..." for all (n: Int)
     }
+    if (bi == LPAREN || bi == LBRACKET) && (beforeA?.type == DOT || beforeA?.type == QUESTION_DOT) {
+        return false // x.let({ ... }): a member's name, even if it's a keyword elsewhere
+    }
     if bi == LPAREN {
         return ![IDENTIFIER, RPAREN, RBRACKET, THIS, SUPER, GT, QUESTION].contains(ai)
     }

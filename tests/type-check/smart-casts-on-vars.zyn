@@ -1,0 +1,162 @@
+data Node(value: Int, next: Node?)
+
+fn walk() {
+    var n: Node? = Node(1, Node(2, Node(3, null)))
+    while n != null {
+        println(n.value)
+        n = n.next
+    }
+    var m: Int? = 3
+    if m != null {
+        println(m + 1)
+        m = if m > 2 { null } else { 4 }
+        println(m)
+    }
+}
+
+class Box(let label: String?, var size: Int?) {
+    fn show(): Int = if label != null { label.length } else { 0 }
+    fn both(): String {
+        if label == null { return "none" }
+        return label + "!"
+    }
+    fn inner(other: Box): Int {
+        if label != null {
+            return other.let({ o -> label.length + (o.label ?? "").length })
+        }
+        return -1
+    }
+}
+
+fn Box.outside(): Int = if label != null { label.length } else { 0 }
+
+fn last(list: Node?): Int {
+    var n = list
+    var sum = 0
+    while n != null {
+        sum += n.value
+        if n.next == null { break }
+        n = n.next
+    }
+    // n may be null or not here
+    return sum + (n?.value ?? 100)
+}
+
+fn firstBig(items: List<Int?>): Int {
+    var found: Int? = null
+    for i in items {
+        if i != null && i > 10 {
+            found = i
+            break
+        }
+    }
+    if found == null { found = 1 }
+    return found + 1
+}
+
+fn orDefault(given: String?): Int {
+    var name = given
+    if name == null {
+        name = "default"
+    }
+    return name.length
+}
+
+fn count(): Int {
+    var n: Int? = null
+    n = 5
+    n += 2
+    n = n * 2
+    var u: Int | String = 1
+    u = "hello"
+    let len = u.length
+    u = 7
+    return n + len + u
+}
+
+fn wait(): Int {
+    var tries = 0
+    var got: Int? = null
+    while got == null {
+        tries += 1
+        if tries == 3 { got = 40 }
+    }
+    return got + tries
+}
+
+fn kinds(v: Int | String | Bool): String = match v {
+    is Int -> "int {v + 1}"
+    is String -> "text {v.length}"
+    other -> "bool {!other}"
+}
+
+fn noSubject(a: Int?, b: Int?): Int = match {
+    a == null -> 0
+    b == null -> a + 1
+    a > b -> a - b
+    _ -> b - a
+}
+
+fn guarded(a: Int?, b: Int?): Int = match a {
+    null -> -1
+    n if b != null -> n + b
+    n -> n + a
+}
+
+fn afterMatch(x: Int?): Int {
+    match x {
+        null -> return -5
+        _ -> {}
+    }
+    return x + 1
+}
+
+fn lambdas(items: List<Int>): List<Int> {
+    var scale: Int? = 3
+    scale = if items.size > 2 { 2 } else { null }
+    if scale == null { return [] }
+    // Nothing changes scale after this lambda
+    return items.map({ i -> i * scale })
+}
+
+fn chain(start: Node): Int {
+    var n = start
+    var total = 0
+    while n.next != null {
+        total += n.value + n.next.value
+        n = n.next
+    }
+    return total
+}
+
+fn nested(c: Bool): Int {
+    var x: Int? = 1
+    if c {
+        x = 5
+    } else {
+        x = 6
+    }
+    let a = x + 1
+    if x > 5 { x = null }
+    return a + (x ?? 0)
+}
+
+fn forever(): Int {
+    var i = 0
+    while true {
+        i += 1
+        if i > 5 { return i }
+    }
+}
+
+fn main() {
+    walk()
+    println("{Box("abc", 1).show()} {Box("abc", 1).both()} {Box(null, 1).both()} {Box("ab", null).inner(Box("c", 2))} {Box("wxyz", 1).outside()}")
+    println("{last(Node(1, Node(2, Node(3, null))))} {last(null)}")
+    println("{firstBig([1, null, 20])} {firstBig([])} {orDefault(null)} {orDefault("ab")} {count()} {wait()}")
+    println("{kinds(1)} {kinds("abc")} {kinds(true)}")
+    println("{noSubject(null, 1)} {noSubject(1, null)} {noSubject(5, 2)} {noSubject(2, 5)}")
+    println("{guarded(null, 1)} {guarded(2, 3)} {guarded(4, null)} {afterMatch(null)} {afterMatch(3)}")
+    println("{lambdas([1, 2, 3])} {lambdas([1])} {chain(Node(1, Node(2, Node(3, null))))}")
+    println("{nested(true)} {nested(false)} {forever()}")
+}

@@ -292,7 +292,7 @@ println(Node(Leaf("a"), Node(Leaf("b"), Leaf("c"))).size())
 
 [Extension functions](functions.md#extension-functions) work too (`fn Direction.opposite(): Direction = ...`), which is how another file adds functions to an enum it didn't write.
 
-### Names and positions
+### Names and order
 
 For an enum whose cases carry no data, each case knows its `name` and its `ordinal` (its position, from 0), and `valueOf` finds a case by its name, giving `null` when there's no such case:
 
@@ -305,10 +305,13 @@ println(Level.valueOf("Info"))
 println(Level.valueOf("Loud"))
 
 let level = Level.valueOf("Error") ?? Info
-println(level.ordinal > Info.ordinal)
+println(level > Info)
+println([Error, Debug, Warn].sorted())
 ```
 
-`Level.entries` lists every case, in order. Cases that carry data have no single name to go by, so `name`, `ordinal` and `valueOf` are for enums without data.
+The cases are ordered as they're written, so `Debug` is less than `Info` here: `<` and `>`, `sorted`, `max`, `clamp` and sorting by an enum all follow that order. For another order, give the enum an [`operator fn compareTo`](collections.md#sorting) of its own.
+
+`Level.entries` lists every case, in order. Cases that carry data have no single name or place to go by, so all of this is for enums without data.
 
 ## Where they go
 

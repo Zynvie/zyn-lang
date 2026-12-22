@@ -2,7 +2,7 @@
 // is an Int, a String a String, a List a MutableList<Any?>, a Map a MutableMap<Any?, Any?>, null is null. The rest
 // are defined here.
 
-import syntax.ast.{TypeRef, Param, Block, FnNode, ClassNode, Stmt, TypeAliasNode, functionTypeText}
+import syntax.ast.{TypeRef, Param, Block, FnNode, ClassNode, Stmt, TypeAliasNode}
 
 // An Int range like `0..10`, `0..<10` or `(0..10).step(2)`. Stored inclusively
 data ZRange(first: Int, last: Int, step: Int)
@@ -258,10 +258,4 @@ fn typeName(value: Any?): String {
         return "Function"
     }
     return "?"
-}
-
-// A type as written in the source
-fn showRef(t: TypeRef): String = match t {
-    NamedType(name, args, isNullable, _) -> if name == "|" { args.map({ a -> showRef(a) }).joinToString(" | ") } else { name + (if args.isEmpty() { "" } else { "<" + args.map({ a -> showRef(a) }).joinToString(", ") + ">" }) + if isNullable { "?" } else { "" } }
-    FunctionType(params, returns, _) -> functionTypeText(params, returns, { p -> showRef(p) })
 }
