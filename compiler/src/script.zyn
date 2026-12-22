@@ -25,14 +25,14 @@ fn scriptHeader(source: String): ScriptHeader {
         if line.isEmpty() || line.startsWith("#!") {
             continue
         }
-        if !line.startsWith("//") {
-            break
+        let comment = match line {
+            "//" + text -> text.trim()
+            _ -> break
         }
-        let text = line.substring(2).trim()
-        if text.startsWith("dep:") {
-            deps.add(text.substring(4).trim())
-        } else if text.startsWith("repo:") {
-            repos.add(text.substring(5).trim())
+        match comment {
+            "dep:" + dep -> deps.add(dep.trim())
+            "repo:" + repo -> repos.add(repo.trim())
+            _ -> {}
         }
     }
     return ScriptHeader(deps, repos)

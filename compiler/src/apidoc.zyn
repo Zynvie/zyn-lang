@@ -44,7 +44,7 @@ fn writeApiDocs(project: Project, out: String): Result<List<DocPage>, String> {
     writeFile("{out}/assets/style.css", SITE_STYLE + "\n" + EXTRA_STYLE)
     writeFile("{out}/assets/site.js", SITE_SCRIPT)
     writeFile("{out}/assets/logo.svg", SITE_LOGO)
-    writeFile("{out}/assets/search-index.js", "window.ZYN_SEARCH = " + searchIndex(project, pages) + ";\n")
+    writeFile("{out}/assets/search-index.js", "window.ZYN_SEARCH = {searchIndex(project, pages)};\n")
     writeFile("{out}/index.html", page(project, pages, null))
     for p in pages {
         writeFile("{out}/{p.module}.html", page(project, pages, p))
@@ -216,11 +216,11 @@ fn tidy(text: String): String {
 // The // lines right above [line] (from 1), without the slashes; annotations are skipped
 fn commentAbove(lines: List<String>, line: Int): String {
     var i = line - 2
-    while i >= 0 && i < lines.size && lines[i].trim().startsWith("@") {
+    while i in 0..<lines.size && lines[i].trim().startsWith("@") {
         i -= 1
     }
     let comment = mutableListOf<String>()
-    while i >= 0 && i < lines.size && lines[i].trim().startsWith("//") {
+    while i in 0..<lines.size && lines[i].trim().startsWith("//") {
         var l = lines[i].trim().substring(2)
         while l.startsWith("/") {
             l = l.substring(1)

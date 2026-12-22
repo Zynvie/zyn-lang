@@ -2532,7 +2532,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             if flow != 0 {
                 return null
             }
-            return if left == null { evaluate(rightExpr) } else { left }
+            return left ?? evaluate(rightExpr)
         }
         let left = evaluate(leftExpr)
         if flow != 0 {
@@ -2749,7 +2749,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     ext = findExtension(name, obj, here)
                 }
                 let e = ext
-                callee = if e != null { e } else { getMember(obj, name, pos) }
+                callee = e ?? getMember(obj, name, pos)
             }
             _ -> {
                 callee = evaluate(c.callee)
@@ -4427,13 +4427,13 @@ fn utf8Decode(bytes: List<Int>): String {
         if c < 0x80 {
             size = 1
             code = c
-        } else if c >= 0xC2 && c <= 0xDF {
+        } else if c in 0xC2..0xDF {
             size = 2
             code = c and 0x1F
-        } else if c >= 0xE0 && c <= 0xEF {
+        } else if c in 0xE0..0xEF {
             size = 3
             code = c and 0x0F
-        } else if c >= 0xF0 && c <= 0xF4 {
+        } else if c in 0xF0..0xF4 {
             size = 4
             code = c and 0x07
         }
@@ -4448,7 +4448,7 @@ fn utf8Decode(bytes: List<Int>): String {
                 }
             }
         }
-        if valid && ((size == 3 && code < 0x800) || (size == 4 && (code < 0x10000 || code > 0x10FFFF)) || (code >= 0xD800 && code <= 0xDFFF)) {
+        if valid && ((size == 3 && code < 0x800) || (size == 4 && (code < 0x10000 || code > 0x10FFFF)) || code in 0xD800..0xDFFF) {
             valid = false
         }
         if valid {

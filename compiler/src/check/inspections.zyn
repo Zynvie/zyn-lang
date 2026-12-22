@@ -8,6 +8,7 @@
 // come with a quick fix: the edits that make the simpler form.
 
 import syntax.token.{Pos, Token, TokenType}
+import syntax.lexer.{Lexer}
 import syntax.ast.{operatorArity, TypeRef, Param, TypeParam, NamedArg, Expr, CallNode, TemplatePart, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, ClassNode, pos, id, stmtId, nodeEnds, parenthesized, Parens, isHiddenName}
 import check.types.{Type, simpleName, isNullable}
 import check.symbols.{Problem}
@@ -446,7 +447,7 @@ fn stmtShape(s: Stmt): String = match s {
     LetStmt(d) -> (if d.mutable { "var " } else { "let " }) + d.name + (if d.type != null { ":" + typeShape(d.type) } else { "" }) + "=" + shapeOf(d.value)
     AssignStmt(t, op, v, _, _) -> shapeOf(t) + op.text + shapeOf(v)
     ExprStmt(e, _, _) -> shapeOf(e)
-    WhileStmt(c, b, _, _) -> "while " + shapeOf(c) + blockShape(b)
+    WhileStmt(c, b, _, _) -> "while {shapeOf(c)}{blockShape(b)}"
     ForStmt(names, iterable, b, _, _) -> "for " + names.joinToString(",") + " in " + shapeOf(iterable) + blockShape(b)
     BreakStmt(_, _) -> "break"
     ContinueStmt(_, _) -> "continue"
@@ -1500,7 +1501,7 @@ class Inspector(
             return
         }
         // x == true
-        if (t == EQ_EQ || t == BANG_EQ) {
+        if t == EQ_EQ || t == BANG_EQ {
             let literalOnRight = r is BoolLit
             let lit = if literalOnRight { r } else { l }
             let other = if literalOnRight { l } else { r }
@@ -1515,7 +1516,7 @@ class Inspector(
             }
         }
         // x && true, x || false
-        if (t == AND_AND || t == OR_OR) {
+        if t == AND_AND || t == OR_OR {
             for side in [l, r] {
                 match side {
                     BoolLit(v, _, _) -> {
@@ -1954,24 +1955,18 @@ class Inspector(
         }
         var end: Pos? = null
         if before != null {
-            // The last } before the else that follows
-            var line = before.line
-            var col = before.col - 1
-            while line >= b.pos.line && end == null {
-                let l = lines[line - 1]
-                var i = index(l, col + 1) - 1
-                if col >= l.length + 1 {
-                    i = l.length - 1
-                }
-                while i >= 0 && end == null {
-                    if l[i] == '\}' {
-                        end = Pos(line, utf16Col(l, i) + 2, file)
+            // The } that closes the block: found with the lexer, so braces in strings, characters and comments don't count
+            let code = slice(b.pos, before) ?? return null
+            var depth = 0
+            for t in Lexer(code, file, b.pos.line, b.pos.col, tolerant = true).tokenize() {
+                if t.type == TokenType.LBRACE {
+                    depth += 1
+                } else if t.type == TokenType.RBRACE {
+                    depth -= 1
+                    if depth == 0 {
+                        end = Pos(t.pos.line, t.pos.col + 1, file)
+                        break
                     }
-                    i -= 1
-                }
-                line -= 1
-                if line >= 1 {
-                    col = utf16Col(lines[line - 1], lines[line - 1].length)
                 }
             }
         } else {
@@ -1979,20 +1974,6 @@ class Inspector(
         }
         let found = end
         return if found != null { slice(b.pos, found) } else { null }
-    }
-
-    // The UTF-16 column (from 0) of character [i] of [line]
-    fn utf16Col(line: String, i: Int): Int {
-        var units = 0
-        var n = 0
-        for c in line {
-            if n >= i {
-                break
-            }
-            units += if c.code >= 65536 { 2 } else { 1 }
-            n += 1
-        }
-        return units
     }
 
     fn matchFix(e: Expr, subject: Expr, values: List<Expr>, blocks: List<Block>, last: Block?): Fix? {

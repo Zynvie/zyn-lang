@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "dev.zyn"
-version = "0.3.0"
+version = "0.4.0"
 
 // Java 21 bytecode (what IntelliJ 2026.1 runs on), built by whichever JDK you have: 21 or newer
 java {
@@ -45,6 +45,11 @@ repositories {
 dependencies {
     intellijPlatform {
         intellijIdea(providers.gradleProperty("platformVersion"))
+        // For the optional debugging part (dev.zyn.intellij.debug.xml)
+        bundledModule("intellij.platform.debugger")
+        bundledModule("intellij.platform.debugger.impl")
+        bundledModule("intellij.platform.dap")
+        bundledModule("intellij.platform.dap.protocol")
         testFramework(TestFrameworkType.Platform)
     }
     testImplementation("junit:junit:4.13.2")

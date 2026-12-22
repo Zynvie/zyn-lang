@@ -90,14 +90,11 @@ fn isHiddenName(name: String): Bool = name.startsWith("__schema_") || name.start
 
 // A declaration's name as it's written: `object X` is the class __Object_X (its companion object
 // __Object___companion_X), and `lazy let x` is kept in __lazy_x
-fn writtenName(name: String): String = if name.startsWith("__Object___companion_") {
-    name.substring(21) + ".Companion"
-} else if name.startsWith("__Object_") {
-    name.substring(9)
-} else if name.startsWith("__lazy_") {
-    name.substring(7)
-} else {
-    name
+fn writtenName(name: String): String = match name {
+    "__Object___companion_" + owner -> owner + ".Companion"
+    "__Object_" + named -> named
+    "__lazy_" + named -> named
+    _ -> name
 }
 
 // Whether [d] holds an object (`object X` or a companion object): the object is shown from its class

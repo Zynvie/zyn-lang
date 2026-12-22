@@ -1119,7 +1119,7 @@ fn callSites(key: SymbolKey, index: SymbolIndex, analysisOf: (String) -> Analysi
             return null
         }
         let known = sources[o.uri]
-        let src = if known != null { known } else { Source(a) }
+        let src = known ?? Source(a)
         sources[o.uri] = src
         if o.line <= src.lines.size && src.lines[o.line - 1].trim().startsWith("import ") {
             continue
@@ -1479,7 +1479,7 @@ fn signatureOf(src: Source, f: FnNode, klass: ClassNode?, cursor: Pos): Signatur
     }
     // The parentheses after the name
     var i = src.indexAt(namePos)
-    while i >= 0 && i < src.tokens.size && src.tokens[i].type != LPAREN {
+    while i in 0..<src.tokens.size && src.tokens[i].type != LPAREN {
         i += 1
     }
     if i < 0 || i >= src.tokens.size {
@@ -1519,7 +1519,7 @@ fn signatureOf(src: Source, f: FnNode, klass: ClassNode?, cursor: Pos): Signatur
         let start = if k >= 0 { src.tokens[k].pos } else { null }
         var last: Token? = null
         var d = 0
-        while k >= 0 && k < src.tokens.size {
+        while k in 0..<src.tokens.size {
             let t = src.tokens[k]
             if d == 0 && (t.type == LBRACE || t.type == EQ || t.type == NEWLINE || t.type == EOF) {
                 break

@@ -144,7 +144,7 @@ fn javaString(s: String): String {
             sb.append("\\r")
         } else if c == '\t' {
             sb.append("\\t")
-        } else if code < 32 || code == 127 || (code >= 8232 && code <= 8233) {
+        } else if code < 32 || code == 127 || code in 8232..8233 {
             sb.append("\\u")
             sb.append(hexDigitChars[code / 4096 % 16])
             sb.append(hexDigitChars[code / 256 % 16])
@@ -192,7 +192,7 @@ fn classNameFor(file: String): String {
         if c == '-' || c == '_' || c == '.' {
             startOfPart = true
         } else {
-            if (c.isLetter() || c.isDigit()) {
+            if c.isLetter() || c.isDigit() {
                 sb.append(if startOfPart { c.uppercase() } else { c })
             }
             startOfPart = false
@@ -761,7 +761,7 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         }
         let typed = jc.typedBridgeParams(f, types, sig.ret)
         if typed != null {
-            typedBridge(f, types, sig.ret, f.name, name, true, "{className}")
+            typedBridge(f, types, sig.ret, f.name, name, true, className)
         } else {
             for a in jc.annotations(f.id) {
                 members.add("    {a}", f.pos.line)
@@ -1602,7 +1602,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn block(b: Block) {
         emit("\{")
         let saved = indent
-        indent = indent + "    "
+        indent += "    "
         pushScope()
         statements(b.statements)
         popScope()
@@ -1644,7 +1644,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 let loop = JLoop(fresh("loop"), fresh("next"), labels[whileId])
                 emit("{loop.breakLabel}: while (true) \{")
                 let saved = indent
-                indent = indent + "    "
+                indent += "    "
                 let c = coerce(expr(condition), TBool)
                 emit("if (!({c.text})) break {loop.breakLabel};")
                 loopBody(loop, body)
@@ -1663,7 +1663,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             BreakStmt(_, jumpId) -> emit("if (true) break {jumpTarget(jumpId).breakLabel};")
             DeferStmt(body, _, _) -> {
                 emit("try \{")
-                indent = indent + "    "
+                indent += "    "
                 defers.add(body)
             }
             ContinueStmt(_, jumpId) -> emit("if (true) break {jumpTarget(jumpId).continueLabel};")
@@ -1684,7 +1684,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn loopBody(loop: JLoop, body: Block) {
         emit("{loop.continueLabel}: \{")
         let saved = indent
-        indent = indent + "    "
+        indent += "    "
         loops.add(loop)
         pushScope()
         statements(body.statements)
@@ -1750,7 +1750,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let elemType = valueJT(elementType(objType), obj.pos())
         let parts = inOrder(2, { i -> if i == 0 { coerce(expr(obj), TObj) } else if isMap { coerce(expr(index), TObj) } else { coerce(expr(index), TLong) } })
         if op.type == EQ {
-            let both = inOrder(1, { i -> coerce(expr(value), TObj) })
+            let both = inOrder(1, { _ -> coerce(expr(value), TObj) })
             // The object and key were worked out first: they're temporaries if the value needed statements
             storeIn(objType, parts[0], parts[1], both[0])
             return
@@ -1889,7 +1889,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let loop = JLoop(fresh("loop"), fresh("next"), label)
         emit("{loop.breakLabel}: while ({it}.hasNext()) \{")
         let saved = indent
-        indent = indent + "    "
+        indent += "    "
         pushScope()
         if isMap {
             let entry = fresh("e")
@@ -1934,7 +1934,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     let loop = JLoop(fresh("loop"), fresh("next"), label)
                     emit("if ({counter} <= {endName}) {loop.breakLabel}: while (true) \{")
                     let saved = indent
-                    indent = indent + "    "
+                    indent += "    "
                     pushScope()
                     let v = javaLocal(names[0])
                     emit("long {v} = {counter};")
@@ -2276,7 +2276,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
 
     fn indented(action: () -> Unit) {
         let saved = indent
-        indent = indent + "    "
+        indent += "    "
         action()
         indent = saved
     }
@@ -2326,15 +2326,20 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         }
         match c.callee {
             Get(obj, _, _, safe, _) -> {
-                let make = { r: JCode -> if kind == "toByteArray" {
-                    callCode("((zyn.runtime.Bytes) {r.text}).toByteArray()", TObj)
-                } else if kind == "toBytes" {
-                    callCode("new zyn.runtime.Bytes(((byte[]) {r.text}).clone())", TObj)
-                } else if kind == "toList" {
-                    callCode("zyn.runtime.Zyn.arrayToList({r.text})", TObj)
-                } else {
-                    let item = arrayItemType(nonNull(callType)) ?? tAny
-                    callCode("zyn.runtime.Zyn.listToArray({r.text}, {arrayComponent(item)}.class)", TObj)
+                let make = { r: JCode -> match kind {
+                    "toByteArray" -> {
+                        callCode("((zyn.runtime.Bytes) {r.text}).toByteArray()", TObj)
+                    }
+                    "toBytes" -> {
+                        callCode("new zyn.runtime.Bytes(((byte[]) {r.text}).clone())", TObj)
+                    }
+                    "toList" -> {
+                        callCode("zyn.runtime.Zyn.arrayToList({r.text})", TObj)
+                    }
+                    _ -> {
+                        let item = arrayItemType(nonNull(callType)) ?? tAny
+                        callCode("zyn.runtime.Zyn.listToArray({r.text}, {arrayComponent(item)}.class)", TObj)
+                    }
                 } }
                 if safe {
                     return nullSafe(expr(obj), make)
@@ -2756,7 +2761,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn constructorCall(c: CallNode, key: ShapeKey?): JCode {
         let sig = jc.checker.callSigs[c.id] ?? compileError("This call was never type-checked", c.pos)
         let params = (if key != null { jc.recordParams[key] } else { null }) ?? compileError("This type was never declared", c.pos)
-        let types = sig.params.map({ p -> TObj })
+        let types = sig.params.map({ _ -> TObj })
         let values = callValues([], sig.params.map({ p -> p.name }), c.args, c.named, params.map({ p -> p.default }), types, c.pos)
         let k = key ?? compileError("This type was never declared", c.pos)
         return newRecord(k, values, c.pos)
@@ -2889,7 +2894,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn nestedCall(c: CallNode, v: JVar): JCode {
         let f = v.nested ?? compileError("Not a nested fn", c.pos)
         let sig = jc.fnSig(f)
-        let types = sig.params.map({ p -> TObj })
+        let types = sig.params.map({ _ -> TObj })
         let values = callValues([], sig.params.map({ p -> p.name }), jc.checker.packVarargs(sig, c, c.args), c.named, f.params.map({ p -> p.default }), types, c.pos)
         let callee = "((zyn.runtime.Fn) ({v.code}.value))"
         let text = if values.size <= 3 { "{callee}.call{values.size}({texts(values)})" } else { "{callee}.callN(new java.lang.Object[]\{{texts(values)}\})" }
@@ -2949,7 +2954,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         }
         let types = sig.params.map({ p -> valueJT(p.type, at) })
         if varargIndex < 0 {
-            return callValues(first, sig.params.map({ p -> p.name }), args, named, sig.params.map({ p -> null }), types, at)
+            return callValues(first, sig.params.map({ p -> p.name }), args, named, sig.params.map({ _ -> null }), types, at)
         }
         // Only built-ins like listOf have vararg, and they have nothing after it
         let tasks = mutableListOf<() -> JCode>()
@@ -2990,12 +2995,12 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let done = fresh("match")
         emit("{done}: \{")
         let saved = indent
-        indent = indent + "    "
+        indent += "    "
         for arm in arms {
             let next = fresh("arm")
             emit("{next}: \{")
             let armIndent = indent
-            indent = indent + "    "
+            indent += "    "
             pushScope()
             let p = arm.pattern
             let condition = arm.condition

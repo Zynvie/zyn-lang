@@ -263,7 +263,7 @@ fn bashLine(line: String): String {
         }
     }
     let code = if comment >= 0 { line.substring(0, comment) } else { line }
-    let rest = if comment >= 0 { "<span class=\"c\">" + escapeHtml(line.substring(comment)) + "</span>" } else { "" }
+    let rest = if comment >= 0 { "<span class=\"c\">{escapeHtml(line.substring(comment))}</span>" } else { "" }
     let cs = code.toList()
     var a = 0
     while a < cs.size && isSpace(cs[a]) {
@@ -310,16 +310,22 @@ fn escapeHtml(s: String): String {
     }
     let sb = StringBuilder()
     for c in s.toList() {
-        if c == '&' {
-            sb.append("&amp;")
-        } else if c == '<' {
-            sb.append("&lt;")
-        } else if c == '>' {
-            sb.append("&gt;")
-        } else if c == '"' {
-            sb.append("&quot;")
-        } else {
-            sb.append(c)
+        match c {
+            '&' -> {
+                sb.append("&amp;")
+            }
+            '<' -> {
+                sb.append("&lt;")
+            }
+            '>' -> {
+                sb.append("&gt;")
+            }
+            '"' -> {
+                sb.append("&quot;")
+            }
+            _ -> {
+                sb.append(c)
+            }
         }
     }
     return sb.toString()

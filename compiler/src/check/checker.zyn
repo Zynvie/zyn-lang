@@ -1204,7 +1204,7 @@ class Checker(let loader: ModuleLoader) {
             }
             return SimpleType(key, [])
         }
-        let checked = expectArgs(name, args, typeParams.size, "{name}<{typeParams.joinToString(", ", { p -> "Int" })}>", at)
+        let checked = expectArgs(name, args, typeParams.size, "{name}<{typeParams.joinToString(", ", { _ -> "Int" })}>", at)
         if checked is ErrorType {
             return checked
         }
@@ -1229,7 +1229,7 @@ class Checker(let loader: ModuleLoader) {
             if a.typeParams.isEmpty() {
                 error("'{a.name}' doesn't take type arguments", at)
             } else {
-                error("'{a.name}' takes {a.typeParams.size} type argument{if a.typeParams.size == 1 { "" } else { "s" }}, like {a.name}<{a.typeParams.joinToString(", ", { p -> "Int" })}>", at)
+                error("'{a.name}' takes {a.typeParams.size} type argument{if a.typeParams.size == 1 { "" } else { "s" }}, like {a.name}<{a.typeParams.joinToString(", ", { _ -> "Int" })}>", at)
             }
             return ErrorType
         }
@@ -2237,7 +2237,7 @@ class Checker(let loader: ModuleLoader) {
             if ref.args != null {
                 error("'{show(t)}' is an interface, so it has no constructor. Remove the ( )", ref.pos)
             }
-            info.interfaces = info.interfaces + [t]
+            info.interfaces += [t]
         } else if info.decl.isInterface {
             error("An interface can only extend other interfaces", ref.pos)
         } else if ref.args == null {
@@ -3437,7 +3437,7 @@ class Checker(let loader: ModuleLoader) {
             } else if found == null {
                 error("Cannot loop over {aType(t)}: it isn't a collection and has no 'operator fn iterator()'", iterable.pos())
             }
-            forTypes[at] = names.map({ n -> ErrorType })
+            forTypes[at] = names.map({ _ -> ErrorType })
             let loopScope = Scope(scope)
             for n in names {
                 loopScope.symbols[n] = VarSym(VarInfo(ErrorType, false, false, null, UnusedLoop, n, at))
@@ -3445,7 +3445,7 @@ class Checker(let loader: ModuleLoader) {
             checkBlock(body, null, false, loopScope)
             return
         }
-        let errorTypes = names.map({ n -> ErrorType })
+        let errorTypes = names.map({ _ -> ErrorType })
         let types = match t {
             ErrorType -> errorTypes
             SimpleType(name, args) if name == "Map" || name == "MutableMap" -> {
@@ -4316,7 +4316,7 @@ class Checker(let loader: ModuleLoader) {
                     error("'{tName}' is an interface, so it has no constructor. Remove the ( )", ref.pos)
                 }
                 sealedSub(target, info, ref.pos)
-                info.interfaces = info.interfaces + [t]
+                info.interfaces += [t]
             } else if decl.isInterface {
                 error("An interface can only extend other interfaces", ref.pos)
             } else if ref.args == null {
@@ -4863,7 +4863,7 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // The type of a fieldless variant like `None`: unused type parameters become Nothing, so it fits any Option<T>
-    fn variantValueType(v: VariantInfo): Type = SimpleType(v.owner.key, v.owner.typeParams.map({ p -> tNothing }))
+    fn variantValueType(v: VariantInfo): Type = SimpleType(v.owner.key, v.owner.typeParams.map({ _ -> tNothing }))
 
     fn freshMap(typeParams: List<TypeParam>): MutableMap<String, Type> {
         let map = mutableMapOf<String, Type>()
@@ -6030,7 +6030,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn enumMember(info: EnumInfo, name: String, at: Pos): Type {
         if name == "entries" {
-            return listOfType(SimpleType(info.key, info.typeParams.map({ p -> tNothing })))
+            return listOfType(SimpleType(info.key, info.typeParams.map({ _ -> tNothing })))
         }
         let v = info.variants.find({ v -> v.name == name })
         if v == null {
@@ -6366,38 +6366,45 @@ class Checker(let loader: ModuleLoader) {
     fn checkFieldAnnotations(fields: List<Param>, variant: Bool) {
         for p in fields {
             for a in p.annotations {
-                if a.name == "Name" {
-                    let ok = a.args.size == 1 && a.args[0].name == "value" && a.args[0].value is StringLit
-                    if !ok {
-                        error("@Name takes the field's name in data, as a string: @Name(\"user_name\")", a.pos)
+                match a.name {
+                    "Name" -> {
+                        let ok = a.args.size == 1 && a.args[0].name == "value" && a.args[0].value is StringLit
+                        if !ok {
+                            error("@Name takes the field's name in data, as a string: @Name(\"user_name\")", a.pos)
+                        }
                     }
-                } else if a.name == "Skip" {
-                    if a.args.isNotEmpty() {
-                        error("@Skip takes no values", a.pos)
-                    } else if variant {
-                        error("@Skip is for fields of data types, which have defaults", a.pos)
-                    } else if p.default == null {
-                        error("A field with @Skip needs a default value: it's never read from data", a.pos)
+                    "Skip" -> {
+                        if a.args.isNotEmpty() {
+                            error("@Skip takes no values", a.pos)
+                        } else if variant {
+                            error("@Skip is for fields of data types, which have defaults", a.pos)
+                        } else if p.default == null {
+                            error("A field with @Skip needs a default value: it's never read from data", a.pos)
+                        }
                     }
-                } else if a.name == "Short" {
-                    let ok = a.args.size == 1 && a.args[0].name == "value" && match a.args[0].value {
-                        StringLit(text, _, _) -> text.length == 1 && text[0].isLetter()
-                        _ -> false
+                    "Short" -> {
+                        let ok = a.args.size == 1 && a.args[0].name == "value" && match a.args[0].value {
+                            StringLit(text, _, _) -> text.length == 1 && text[0].isLetter()
+                            _ -> false
+                        }
+                        if !ok {
+                            error("@Short takes the option's one-letter name, as a string: @Short(\"v\") for -v", a.pos)
+                        }
                     }
-                    if !ok {
-                        error("@Short takes the option's one-letter name, as a string: @Short(\"v\") for -v", a.pos)
+                    "Help" -> {
+                        let ok = a.args.size == 1 && a.args[0].name == "value" && a.args[0].value is StringLit
+                        if !ok {
+                            error("@Help takes what the option is for, as a string: @Help(\"Print more\")", a.pos)
+                        }
                     }
-                } else if a.name == "Help" {
-                    let ok = a.args.size == 1 && a.args[0].name == "value" && a.args[0].value is StringLit
-                    if !ok {
-                        error("@Help takes what the option is for, as a string: @Help(\"Print more\")", a.pos)
+                    "Positional" -> {
+                        if a.args.isNotEmpty() {
+                            error("@Positional takes no values", a.pos)
+                        }
                     }
-                } else if a.name == "Positional" {
-                    if a.args.isNotEmpty() {
-                        error("@Positional takes no values", a.pos)
+                    _ -> {
+                        error("Unknown annotation '@{a.name}' on a field. Fields take @Name(\"key\") and @Skip, and for parseArgs @Short(\"v\"), @Help(\"...\") and @Positional", a.pos)
                     }
-                } else {
-                    error("Unknown annotation '@{a.name}' on a field. Fields take @Name(\"key\") and @Skip, and for parseArgs @Short(\"v\"), @Help(\"...\") and @Positional", a.pos)
                 }
             }
             let names = p.annotations.map({ a -> a.name })
@@ -6510,7 +6517,10 @@ class Checker(let loader: ModuleLoader) {
         let comment = mutableListOf<String>()
         while i >= 0 && lines[i].trim().startsWith("//") && !lines[i].trim().startsWith("///") {
             let text = lines[i].trim().substring(2)
-            comment.insert(0, if text.startsWith(" ") { text.substring(1) } else { text })
+            comment.insert(0, match text {
+                " " + spaced -> spaced
+                _ -> text
+            })
             i -= 1
         }
         let text = comment.joinToString(" ").trim()

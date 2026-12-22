@@ -161,11 +161,11 @@ fn commentAbove(source: String?, line: Int): String? {
     }
     let lines = source.lines()
     var i = line - 2
-    while i >= 0 && i < lines.size && lines[i].trim().startsWith("@") {
+    while i in 0..<lines.size && lines[i].trim().startsWith("@") {
         i -= 1
     }
     let comment = mutableListOf<String>()
-    while i >= 0 && i < lines.size && lines[i].trim().startsWith("//") {
+    while i in 0..<lines.size && lines[i].trim().startsWith("//") {
         var l = lines[i].trim().substring(2)
         if l.startsWith(" ") {
             l = l.substring(1)
@@ -3075,7 +3075,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             TestDecl(_, _, _, _) -> false
             _ -> true
         } })
-        let runAt = if main != null { main } else if script != null { program.find({ s -> !(s is ImportStmt) && !(s is CImportStmt) }) } else { null }
+        let runAt = main ?? if script != null { program.find({ s -> !(s is ImportStmt) && !(s is CImportStmt) }) } else { null }
         if runAt != null {
             lens(runAt.pos().line, "▶ Run", "zyn.run", [jstr(uri)])
             if debugCommands {
@@ -3524,7 +3524,7 @@ class LanguageServer(let output: (Json) -> Unit) {
     fn typeItem(f: FoundClass): Json {
         let lines = (textOf(f.uri) ?? "").lines()
         let line = f.decl.pos.line - 1
-        let text = if line >= 0 && line < lines.size { lines[line] } else { "" }
+        let text = if line in 0..<lines.size { lines[line] } else { "" }
         var col = declaredNameAt(text, maxOf(f.decl.pos.col - 1, 0))
         if col < 0 {
             col = f.decl.pos.col - 1
@@ -3590,7 +3590,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                     // A class of that name, from the same file first
                     let matching = classes.filter({ f -> f.decl.name == n })
                     let same = matching.find({ f -> f.uri == k.uri })
-                    let parent = if same != null { same } else { matching.firstOrNull() }
+                    let parent = same ?? matching.firstOrNull()
                     if parent != null {
                         result.add(typeItem(parent))
                     } else if a != null && found.uri == a.uri {
@@ -3981,7 +3981,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                 StmtNode(s) -> match s {
                     ClassDecl(d) -> {
                         let end = bodyBrace(tokens, d.pos.line, d.pos.col)
-                        let inside = end != null && cursor.line > d.pos.line && (cursor.line < (end.line) || (cursor.line == (end.line) && cursor.col <= (end.col)))
+                        let inside = end != null && cursor.line > d.pos.line && (cursor.line < end.line || (cursor.line == (end.line) && cursor.col <= (end.col)))
                         let f = found
                         if inside && (f == null || d.pos.line > f.line || (d.pos.line == f.line && d.pos.col > f.col)) {
                             found = d.pos
@@ -4497,7 +4497,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             afterWord += 1
         }
         let callFollows = after.substring(afterWord).trim().startsWith("(")
-        let wantsFunction = expected != null && (expected) is FnType
+        let wantsFunction = expected != null && expected is FnType
         let finish = {
             let out = mutableListOf<Json>()
             for key, value in items {
@@ -5093,10 +5093,10 @@ class LanguageServer(let output: (Json) -> Unit) {
         for key, decl in declared {
             // A function or a class is found at its keyword: its name comes after
             var i = tokenIndexAt(tokens, decl)
-            while i >= 0 && i < tokens.size && tokens[i].type != IDENTIFIER && tokens[i].pos.line == decl.line {
+            while i in 0..<tokens.size && tokens[i].type != IDENTIFIER && tokens[i].pos.line == decl.line {
                 i += 1
             }
-            if i >= 0 && i < tokens.size && tokens[i].type == IDENTIFIER && tokens[i].pos.line == decl.line {
+            if i in 0..<tokens.size && tokens[i].type == IDENTIFIER && tokens[i].pos.line == decl.line {
                 out.add(NamedPlace(tokens[i].text, tokens[i].pos, uses[key] ?? []))
             }
         }

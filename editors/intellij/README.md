@@ -16,6 +16,10 @@ It gives `.zyn` files:
   and `{}` indents the new line, and a closing bracket on a line of its own goes back to its opening line
 - ▶ next to `fn main` and each `test`, and a Zyn run configuration for any zyn command: run, test, build,
   check, deps, publish, clean, a project's task, ... (pick it under *Command*, or type another)
+- debugging (IntelliJ 2026.3 and newer, which has a Debug Adapter Protocol client): Debug on a run
+  configuration that runs a program or its tests starts `zyn dap`, with line breakpoints (with conditions, hit
+  counts and log messages) and function breakpoints, stepping, the call stack and variables, evaluating, the
+  threads and Set Value. In older versions everything else works, without Debug
 - from Zyn's language server (`zyn lsp`):
   - errors and warnings as you type, with quick fixes (Alt+Enter); unused and unreachable code grayed out,
     deprecated Java APIs struck out
@@ -47,7 +51,7 @@ It gives `.zyn` files:
    ```
 
    It needs a JDK 25 (what IntelliJ 2026.3 is built with). It downloads IntelliJ to compile against the first
-   time (about 1.5 GB), and makes `build/distributions/zyn-intellij-0.3.0.zip`.
+   time (about 1.5 GB), and makes `build/distributions/zyn-intellij-0.4.0.zip`.
 3. In IntelliJ: *Settings → Plugins → ⚙ → Install Plugin from Disk…*, choose that zip, and restart.
 4. If `zyn` isn't on your PATH: *Settings → Languages & Frameworks → Zyn*, and set the **Zyn command** to it,
    for example `/path/to/zyn-lang/compiler/build/zyn` (on Windows, `zyn.exe`). Programs that import

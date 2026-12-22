@@ -416,7 +416,11 @@ fn describe(text: String, aliases: Map<String, String>, structs: Set<String>): S
     }
     if structs.contains(t) || structs.contains(text.trim()) {
         let named = text.trim()
-        let shown = if named.startsWith("struct_") { "struct {named.substring(7)}" } else if named.startsWith("union_") { "union {named.substring(6)}" } else { named }
+        let shown = match named {
+            "struct_" + tag -> "struct {tag}"
+            "union_" + tag -> "union {tag}"
+            _ -> named
+        }
         return "a struct passed by value ({shown}): only pointers to structs can be passed"
     }
     if t == "void" {

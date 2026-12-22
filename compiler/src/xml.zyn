@@ -260,12 +260,11 @@ fn entities(text: String): String {
             "quot" -> "\""
             "apos" -> "'"
             _ -> {
-                let code = if entity.startsWith("#x") || entity.startsWith("#X") {
-                    hexValue(entity.substring(2))
-                } else if entity.startsWith("#") {
-                    entity.substring(1).toIntOrNull()
-                } else {
-                    null
+                let code = match entity {
+                    "#x" + hex -> hexValue(hex)
+                    "#X" + hex -> hexValue(hex)
+                    "#" + decimal -> decimal.toIntOrNull()
+                    _ -> null
                 }
                 if code != null { "{code.toChar()}" } else { "&{entity};" }
             }

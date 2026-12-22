@@ -193,14 +193,18 @@ fn showTypeName(name: String): String {
     let at = name.indexOf("@")
     let own = if at < 0 { name } else { name.substring(0, at) }
     // An object's hidden class: `object Settings` is __Object_Settings, a companion object __Object___companion_User
-    let shownOwn = if own.startsWith("__Object___companion_") { own.substring(21) + ".Companion" } else if own.startsWith("__Object_") { own.substring(9) } else { own }
+    let shownOwn = match own {
+        "__Object___companion_" + owner -> owner + ".Companion"
+        "__Object_" + named -> named
+        _ -> own
+    }
     return if at < 0 { shownOwn } else { name.substring(at + 1).replace("/", ".") + "." + shownOwn }
 }
 
 // A receiver's type, in parentheses where `T.()` would read wrong
 fn showReceiver(t: Type): String {
     let n = norm(t)
-    return if n is FnType || n is NullableType || isUnion(n) { "(" + show(n) + ")" } else { show(n) }
+    return if n is FnType || n is NullableType || isUnion(n) { "({show(n)})" } else { show(n) }
 }
 
 fn show(t: Type): String = match norm(t) {

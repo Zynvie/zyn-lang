@@ -11,6 +11,7 @@
 
 import std.fs.{fileExists, listFiles, readFile, writeFile}
 import std.system.{env, exit}
+import std.cli.{parseArgsOrExit}
 import json.{Json, write}
 import docsite.highlight.{escapeHtml, isSpace}
 import docsite.examples.{ExampleRunner, shell, quote}
@@ -94,7 +95,7 @@ class Site(let docs: String, let work: String, let compiler: String, let playgro
             let next = if i + 1 < pages.size { pages[i + 1] } else { null }
             writeFile("{out}/{pages[i].slug}.html", template(pages[i], pages, prev, next)).unwrap()
         }
-        writeFile("{out}/assets/search-index.js", "window.ZYN_SEARCH = " + searchIndex(pages) + ";\n").unwrap()
+        writeFile("{out}/assets/search-index.js", "window.ZYN_SEARCH = {searchIndex(pages)};\n").unwrap()
         writeFile("{out}/404.html", template(notFound(), pages, null, null)).unwrap()
         // GitHub Pages: serve the files as they are
         writeFile("{out}/.nojekyll", "").unwrap()
@@ -273,25 +274,21 @@ fn absolute(path: String): String {
     return if fromRoot { path } else { "{pwd}/{path}" }
 }
 
+data Options(
+    // The folder of the pages
+    @Positional docs: String = "docs",
+    // Where the site goes
+    @Positional out: String = "build/docs",
+    @Help("The zyn that runs the examples") compiler: String = "compiler/build/zyn",
+    @Help("zyn.wasm, for a Run button on the examples") playground: String? = null,
+)
+
 fn main(args: List<String>) {
-    let plain = mutableListOf<String>()
-    var compiler = "compiler/build/zyn"
-    var playground: String? = if fileExists("compiler/build/zyn.wasm") { "compiler/build/zyn.wasm" } else { null }
-    var i = 0
-    while i < args.size {
-        if args[i] == "--compiler" && i + 1 < args.size {
-            compiler = args[i + 1]
-            i += 2
-        } else if args[i] == "--playground" && i + 1 < args.size {
-            playground = args[i + 1]
-            i += 2
-        } else {
-            plain.add(args[i])
-            i += 1
-        }
-    }
-    let docs = if plain.size > 0 { plain[0] } else { "docs" }
-    let out = if plain.size > 1 { plain[1] } else { "build/docs" }
+    let options = parseArgsOrExit<Options>(args, name = "docsite", description = "Builds the documentation site.")
+    let docs = options.docs
+    let out = options.out
+    let playground = options.playground ?? if fileExists("compiler/build/zyn.wasm") { "compiler/build/zyn.wasm" } else { null }
+    let compiler = options.compiler
     let site = Site(docs, out + "-examples", absolute(compiler), playground)
     let pages = site.build(out)
     if site.problems.isNotEmpty() {

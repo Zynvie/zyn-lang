@@ -1,6 +1,11 @@
 package dev.zyn.intellij
 
+import com.intellij.execution.DefaultExecutionResult
+import com.intellij.execution.ExecutionResult
 import com.intellij.execution.Executor
+import com.intellij.execution.executors.DefaultDebugExecutor
+import com.intellij.execution.filters.TextConsoleBuilderFactory
+import com.intellij.execution.runners.ProgramRunner
 import com.intellij.execution.actions.ConfigurationContext
 import com.intellij.execution.actions.LazyRunConfigurationProducer
 import com.intellij.execution.configurations.CommandLineState
@@ -31,6 +36,7 @@ import com.intellij.psi.PsiElement
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.execution.ParametersListUtil
 import com.intellij.util.ui.FormBuilder
+import java.io.OutputStream
 import javax.swing.JComponent
 
 /*
@@ -84,17 +90,40 @@ class ZynRunConfiguration(project: Project, factory: ConfigurationFactory, name:
 
     override fun getConfigurationEditor(): SettingsEditor<out RunConfiguration> = ZynRunSettingsEditor(project)
 
-    override fun getState(executor: Executor, environment: ExecutionEnvironment): RunProfileState = object : CommandLineState(environment) {
-        override fun startProcess(): ProcessHandler {
-            val command = GeneralCommandLine(zynCommand()).withCharset(Charsets.UTF_8)
-            command.addParameters(zynArguments(options))
-            val folder = options.workingDirectory.orEmpty().ifBlank { project.basePath }
-            folder?.let { command.withWorkDirectory(it) }
-            val handler = KillableColoredProcessHandler(command)
-            ProcessTerminatedListener.attach(handler)
-            return handler
+    override fun getState(executor: Executor, environment: ExecutionEnvironment): RunProfileState {
+        // Debugging (the optional debug part of the plugin): zyn dap runs the program, so nothing starts here
+        if (executor.id == DefaultDebugExecutor.EXECUTOR_ID) return DebuggedState(project)
+        return object : CommandLineState(environment) {
+            override fun startProcess(): ProcessHandler {
+                val command = GeneralCommandLine(zynCommand()).withCharset(Charsets.UTF_8)
+                command.addParameters(zynArguments(options))
+                zynWorkingDirectory(project, options)?.let { command.withWorkDirectory(it) }
+                val handler = KillableColoredProcessHandler(command)
+                ProcessTerminatedListener.attach(handler)
+                return handler
+            }
         }
     }
+}
+
+/** Where zyn runs for a run configuration's options: its working directory, or the project's folder. */
+fun zynWorkingDirectory(project: Project, o: ZynRunOptions?): String? = o?.workingDirectory.orEmpty().ifBlank { project.basePath }
+
+/** What Debug runs in place of the program: a console, and a process that ends with the debugging session. */
+private class DebuggedState(private val project: Project) : RunProfileState {
+    override fun execute(executor: Executor, runner: ProgramRunner<*>): ExecutionResult {
+        val handler = DebuggedProcessHandler()
+        val console = TextConsoleBuilderFactory.getInstance().createBuilder(project).console
+        console.attachToProcess(handler)
+        return DefaultExecutionResult(console, handler)
+    }
+}
+
+private class DebuggedProcessHandler : ProcessHandler() {
+    override fun destroyProcessImpl() = notifyProcessTerminated(0)
+    override fun detachProcessImpl() = notifyProcessDetached()
+    override fun detachIsDefault() = false
+    override fun getProcessInput(): OutputStream? = null
 }
 
 /** What comes after `zyn` for [o]: the command, its options, the file, and for run the program's arguments. */

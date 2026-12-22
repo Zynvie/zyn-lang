@@ -85,7 +85,7 @@ class Source(let a: Analysis) {
         return BraceSpan(start, end, slice(start, end))
     }
 
-    fn indentOf(line: Int): String = leadingSpaces(if line >= 1 && line <= lines.size { lines[line - 1] } else { "" })
+    fn indentOf(line: Int): String = leadingSpaces(if line in 1..lines.size { lines[line - 1] } else { "" })
 }
 
 data BraceSpan(start: Pos, end: Pos, text: String)
@@ -401,7 +401,7 @@ fn interpolationIntention(src: Source, c: Checker, exprs: List<Expr>, cursor: Po
         return
     }
     let end = src.endOf(whole) ?? cursor
-    out.add(Intention("Convert to string interpolation", "refactor.rewrite", [change(startOf(whole), end, "\"{text.toString()}\"")]))
+    out.add(Intention("Convert to string interpolation", "refactor.rewrite", [change(startOf(whole), end, "\"{text}\"")]))
 }
 
 fn collectConcat(e: Expr, isConcat: (Expr) -> Bool, out: MutableList<Expr>) {
@@ -746,7 +746,7 @@ fn overrideIntentions(src: Source, c: Checker, program: List<Stmt>, cursor: Pos,
     }
     // The class's `}`, on a line of its own
     let closeLine = foundEnd.line
-    let line = if closeLine >= 1 && closeLine <= src.lines.size { src.lines[closeLine - 1] } else { "" }
+    let line = if closeLine in 1..src.lines.size { src.lines[closeLine - 1] } else { "" }
     if line.trim() != "\}" || foundEnd.col < 2 {
         return
     }

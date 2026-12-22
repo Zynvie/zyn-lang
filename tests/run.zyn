@@ -47,19 +47,31 @@ import std.fs.{fileExists, isDirectory, listFiles, readFile, writeFile}
 import std.math.{maxOf, minOf}
 import std.process.{CommandResult, Process, runCommand, startProcess}
 import std.system.{env, exit}
+import std.cli.{parseArgsOrExit}
 
 let COMPILER = "compiler/build/zyn"
 let WORK = "build/tests"
 
+data Options(
+    // Only the cases whose path has one of these in it
+    @Positional filters: List<String> = [],
+    @Help("Run the programs as native executables") native: Bool = false,
+    @Help("Run the programs on the JVM") jvm: Bool = false,
+    @Help("Write what the cases do now as what they should do") update: Bool = false,
+    @Help("How many copies of the runner share the cases (all processors by default)") jobs: Int? = null,
+    @Help("For a copy the runner starts: which share it runs, like 2/8") shard: String? = null,
+)
+
 fn main(args: List<String>) {
+    let options = parseArgsOrExit<Options>(args, name = "tests/run.zyn", description = "Runs Zyn's test cases.")
     if !fileExists("tests/run.zyn") {
         eprintln("Run this in the repository's folder: compiler/build/zyn run tests/run.zyn")
         exit(64)
     }
-    let native = args.contains("--native")
-    let jvm = args.contains("--jvm")
-    let update = args.contains("--update")
-    let filters = withoutOptionValues(args).filter({ a -> !a.startsWith("--") })
+    let native = options.native
+    let jvm = options.jvm
+    let update = options.update
+    let filters = options.filters
     let compiler = absolute(COMPILER)
     // $ZYN_JVM_COMPILER: a command to use for --jvm instead (like a script running compiler/src/main.zyn from source)
     let jvmCompiler = env("ZYN_JVM_COMPILER") ?? compiler
@@ -69,7 +81,7 @@ fn main(args: List<String>) {
         eprintln("No test cases match {filters}")
         exit(1)
     }
-    let shard = optionValue(args, "--shard")
+    let shard = options.shard
     if shard != null {
         // A copy started by the runner: its share of the cases, with what it found written to a file
         let parts = shard.split("/")
@@ -80,12 +92,12 @@ fn main(args: List<String>) {
         return
     }
     sh("rm -rf {quote(WORK)} && mkdir -p {quote(WORK)}")
-    let jobs = minOf(maxOf(1, (optionValue(args, "--jobs") ?? env("ZYN_TEST_JOBS") ?? processors()).toIntOrNull() ?? 1), maxOf(1, cases.size))
+    let jobs = minOf(maxOf(1, options.jobs ?? (env("ZYN_TEST_JOBS") ?? processors()).toIntOrNull() ?? 1), maxOf(1, cases.size))
     var runs = 0
     var failures = 0
     var skipped = 0
     // The copies run the cases while this one checks the formatter
-    let started = if jobs > 1 { startShards(jobs, args, compiler) } else { [] }
+    let started = if jobs > 1 { startShards(jobs, options, compiler) } else { [] }
     if formatting {
         runs += 1
         let problem = checkFormatting(compiler)
@@ -180,11 +192,11 @@ fn runCases(cases: List<Case>, mine: (Int) -> Bool, native: Bool, jvm: Bool, upd
 }
 
 // Starts [jobs] copies of this runner, each with every jobs-th case and a Zyn home folder of its own
-fn startShards(jobs: Int, args: List<String>, compiler: String): List<Process> {
+fn startShards(jobs: Int, options: Options, compiler: String): List<Process> {
     let started = mutableListOf<Process>()
     for i in 0..<jobs {
         let home = absolute("{WORK}/home-{i}")
-        let command = ["env", "ZYN_HOME={home}", compiler, "run", "tests/run.zyn"] + withoutOptionValues(args) + ["--shard", "{i}/{jobs}"]
+        let command = ["env", "ZYN_HOME={home}", compiler, "run", "tests/run.zyn"] + options.filters + flagsOf(options) + ["--shard", "{i}/{jobs}"]
         match startProcess(command) {
             Ok(p) -> started.add(p)
             Err(message) -> {
@@ -237,11 +249,6 @@ fn waitForShards(started: List<Process>): Report {
 
 fn shardFile(index: Int): String = "{WORK}/shard-{index}.txt"
 
-// The value after [name] in [args] (--jobs 4), or null
-fn optionValue(args: List<String>, name: String): String? {
-    let i = args.indexOf(name)
-    return if i >= 0 && i + 1 < args.size { args[i + 1] } else { null }
-}
 
 // How many processors this computer has (2 if it can't tell)
 fn processors(): String = match runCommand(["sh", "-c", "nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2"]) {
@@ -249,19 +256,13 @@ fn processors(): String = match runCommand(["sh", "-c", "nproc 2>/dev/null || ge
     Err(_) -> "2"
 }
 
-// [args] without the values of --jobs and --shard
-fn withoutOptionValues(args: List<String>): List<String> {
-    let out = mutableListOf<String>()
-    var i = 0
-    while i < args.size {
-        if args[i] == "--jobs" || args[i] == "--shard" {
-            i += 2
-        } else {
-            out.add(args[i])
-            i += 1
-        }
-    }
-    return out
+// The flags of [options], for the copies of the runner
+fn flagsOf(options: Options): List<String> {
+    let flags = mutableListOf<String>()
+    if options.native { flags.add("--native") }
+    if options.jvm { flags.add("--jvm") }
+    if options.update { flags.add("--update") }
+    return flags
 }
 
 // A test case: its path in tests/ without the extension, like "class/extension-functions", and its kind

@@ -902,7 +902,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
             return
         }
         // repository(url) or snapshotRepository(url), maybe with credentials
-        let url = match (if c.args.size == 1 { c.args[0].value } else { Number(0) }) {
+        let url = match if c.args.size == 1 { c.args[0].value } else { Number(0) } {
             Text(t) -> t
             _ -> buildError("{c.name}(...) takes the repository's URL: {c.name}(\"https://repo.example.com/releases/\")", c.pos)
         }
@@ -1155,7 +1155,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
             repositories.add(if c.name == "mavenCentral" { MAVEN_CENTRAL } else { Repository("mavenLocal", "file:{home}/.m2/repository/") })
             return
         }
-        let url = match (if c.args.size == 1 { c.args[0].value } else { Number(0) }) {
+        let url = match if c.args.size == 1 { c.args[0].value } else { Number(0) } {
             Text(t) -> t
             _ -> buildError("maven(...) takes the repository's URL: maven(\"https://repo.example.com/maven2/\")", c.pos)
         }
@@ -1324,7 +1324,7 @@ class BuildFileReader(let dir: String, let root: ModuleRoot?) {
     // exclude("group:artifact"): what it leaves out (either part may be "*")
     fn exclusionOf(c: BlockCall): String {
         let usage = "exclude(...) takes a library: exclude(\"commons-logging:commons-logging\"), with * for any group or artifact"
-        let text = match (if c.args.size == 1 { c.args[0].value } else { Number(0) }) {
+        let text = match if c.args.size == 1 { c.args[0].value } else { Number(0) } {
             Text(t) -> t
             _ -> buildError(usage, c.pos)
         }
@@ -1458,7 +1458,12 @@ fn isJavaName(word: String): Bool {
 
 // ^(https?://|file:)\S+$
 fn isRepositoryUrl(url: String): Bool {
-    let rest = if url.startsWith("http://") { url.substring(7) } else if url.startsWith("https://") { url.substring(8) } else if url.startsWith("file:") { url.substring(5) } else { "" }
+    let rest = match url {
+        "http://" + r -> r
+        "https://" + r -> r
+        "file:" + r -> r
+        _ -> ""
+    }
     return rest.isNotEmpty() && !rest.toList().any({ c -> c.isWhitespace() })
 }
 

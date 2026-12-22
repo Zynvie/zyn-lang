@@ -28,10 +28,10 @@ class Turns {
     var lastId = 1
 
     // Waits for this thread's turn
-    fn take(): Unit {
+    fn take() {
         lock.lock()
         let mine = next
-        next = next + 1
+        next += 1
         while serving != mine {
             changed.wait()
         }
@@ -39,15 +39,15 @@ class Turns {
     }
 
     // Ends this thread's turn, for the next one waiting
-    fn give(): Unit {
+    fn give() {
         lock.lock()
-        serving = serving + 1
+        serving += 1
         changed.notifyAll()
         lock.unlock()
     }
 
     // Lets the threads waiting for a turn run first, if there are any
-    fn pass(): Unit {
+    fn pass() {
         lock.lock()
         let others = next - serving > 1
         lock.unlock()

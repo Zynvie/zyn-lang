@@ -13,6 +13,7 @@
 
 import std.fs.{isDirectory, listFiles, readFile, writeFile}
 import std.system.{exit}
+import std.cli.{parseArgsOrExit}
 import json.{Json, parseJson, get, text, items}
 
 // The repository's folder, from compiler/src
@@ -28,8 +29,10 @@ let RUNTIME_NAMES = ["zyn.h", "zyn_std.h", "zyn.c", "zyn_values.c", "zyn_std.c",
 // The folders of runtime/tls with the C files of Mbed TLS, for programs that use std.http
 let TLS_FOLDERS = ["tls/include", "tls/include/mbedtls", "tls/include/psa", "tls/library"]
 
+data Options(@Help("Only say which files are out of date, and fail if any is") check: Bool = false)
+
 fn main(args: List<String>) {
-    let check = args.contains("--check")
+    let check = parseArgsOrExit<Options>(args, name = "embed.zyn", description = "Writes the generated files that changed.").check
     var outdated = 0
     for file in [
         GeneratedFile("check/builtins.zyn", builtinSources()),
@@ -77,7 +80,7 @@ fn builtinSources(): String {
     }
     let properties = mutableListOf<DocEntry>()
     let seen = mutableMapOf<String, Bool>()
-    for p in (docs.get("properties")?.items() ?? []) {
+    for p in docs.get("properties")?.items() ?? [] {
         let name = p.get("name")?.text() ?? ""
         if !seen.containsKey(name) {
             seen[name] = true

@@ -134,7 +134,7 @@ let affectedBy = mutableListOf<String>()
 var listFlag = false
 // zyn test --coverage: the lines that ran, of every file the tests ran
 var coverageFlag = false
-let coverageData = Coverage({ f -> null })
+let coverageData = Coverage({ _ -> null })
 // The warnings shown so far (zyn check of a project checks a file imported by others more than once)
 let shownWarnings = mutableMapOf<String, Bool>()
 
@@ -1304,7 +1304,7 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
         eprintln("Warning: {duplicates.size} classes are in more than one library; the jar has the first library's: {names}" + if duplicates.size > 3 { ", ..." } else { "" })
     }
     // The project's compiled Java files are a folder, not a library
-    let count = bundled.filter({ b -> b.endsWith(".jar") }).size
+    let count = bundled.count { b -> b.endsWith(".jar") }
     println("Built {shortPath(jar)}" + if count > 0 { " (with {count} {if count == 1 { "library" } else { "libraries" }} inside)" } else { "" })
     let outside = program.classpath.filter({ c -> !bundled.contains(c) })
     if outside.isEmpty() {
@@ -2276,7 +2276,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         }
         // In strict mode warnings are errors (hints aren't)
         if strict && sorted.any({ w -> w.kind == "Warning" }) {
-            let count = fresh.filter({ w -> w.kind == "Warning" }).size
+            let count = fresh.count { w -> w.kind == "Warning" }
             if count == 0 {
                 return null
             }
@@ -2369,7 +2369,10 @@ fn compileForJvm(target: Program, checked: Checked): JvmBuild {
 fn requireJava(java: JavaClasses, version: Int) {
     let found = java.systemProperties()["java.specification.version"] ?? ""
     // "1.8" for Java 8, "21" for 21
-    let running = (if found.startsWith("1.") { found.substring(2) } else { found }).toIntOrNull() ?? 0
+    let running = match found {
+        "1." + old -> old
+        _ -> found
+    }.toIntOrNull() ?? 0
     if running >= version {
         return
     }

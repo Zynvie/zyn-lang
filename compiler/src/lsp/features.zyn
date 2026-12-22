@@ -491,7 +491,7 @@ fn selectionRangesOf(text: String, tokens: List<Token>, positions: List<Json>): 
     return jarray(positions.map({ p ->
         let line = p.get("line")?.int() ?? 0
         let col = p.get("character")?.int() ?? 0
-        let lineText = if line >= 0 && line < lines.size { lines[line] } else { "" }
+        let lineText = if line in 0..<lines.size { lines[line] } else { "" }
         let chars = lineText.toList()
         // Where each character starts, in UTF-16 units (what columns count)
         let at = mutableListOf<Int>()
@@ -511,7 +511,7 @@ fn selectionRangesOf(text: String, tokens: List<Token>, positions: List<Json>): 
                 while end < chars.size && isWordPart(chars[end]) {
                     end += 1
                 }
-                if col >= at[i] && col <= at[end] {
+                if col in at[i]..at[end] {
                     candidates.add(Span(line, at[i], line, at[end]))
                     found = true
                 }
@@ -599,7 +599,7 @@ fn inlayHintsOf(a: Analysis, params: Json, typeHints: Bool, parameterHints: Bool
     let tokens = a.tokens ?? []
     let hints = mutableListOf<Hint>()
     let hint = { line: Int, col: Int, label: String, kind: Int ->
-        if line >= firstLine && line <= lastLine {
+        if line in firstLine..lastLine {
             hints.add(Hint(line, col, label, kind))
         }
     }

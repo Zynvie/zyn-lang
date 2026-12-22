@@ -104,7 +104,10 @@ class Markdown(let page: String, let runner: ExampleRunner, let reference: Refer
                 let quoted = mutableListOf<String>()
                 while i < lines.size && lines[i].trim().startsWith(">") {
                     let q = lines[i].trim().substring(1)
-                    quoted.add(if q.startsWith(" ") { q.substring(1) } else { q })
+                    quoted.add(match q {
+                        " " + spaced -> spaced
+                        _ -> q
+                    })
                     i += 1
                 }
                 let kind = calloutKind(quoted[0])
@@ -631,19 +634,19 @@ let ERROR_HEADS = ["Type error", "Syntax error", "Runtime error", "Panic", "Asse
 fn colorLine(l: String): String {
     let t = trimStart(l)
     if isErrorHead(l) {
-        return "<span class=\"err-head\">" + escapeHtml(l) + "</span>"
+        return "<span class=\"err-head\">{escapeHtml(l)}</span>"
     }
     if t.startsWith("-->") {
-        return "<span class=\"err-loc\">" + escapeHtml(l) + "</span>"
+        return "<span class=\"err-loc\">{escapeHtml(l)}</span>"
     }
     if t.startsWith("|") && trimStart(t.substring(1)).startsWith("^") {
-        return "<span class=\"err-caret\">" + escapeHtml(l) + "</span>"
+        return "<span class=\"err-caret\">{escapeHtml(l)}</span>"
     }
     if t.startsWith("✓") {
-        return "<span class=\"pass\">" + escapeHtml(l) + "</span>"
+        return "<span class=\"pass\">{escapeHtml(l)}</span>"
     }
     if t.startsWith("✗") {
-        return "<span class=\"fail\">" + escapeHtml(l) + "</span>"
+        return "<span class=\"fail\">{escapeHtml(l)}</span>"
     }
     return escapeHtml(l)
 }

@@ -422,11 +422,11 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
                 }
                 low = low * radix + d
                 high = high * radix + low / half
-                low = low % half
+                low %= half
                 if high >= half {
                     syntaxError("Number {source.substring(start, current)} doesn't fit in 64 bits", startPos)
                 }
-                digits = digits + 1
+                digits += 1
             }
         }
         if digits == 0 {
@@ -532,21 +532,27 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
                 syntaxError("Unclosed '\{' in string", bracePos)
             }
             let c = peek()
-            if c == '{' {
-                depth += 1
-            } else if c == '}' {
-                if depth == 0 {
-                    return
+            match c {
+                '{' -> {
+                    depth += 1
                 }
-                depth -= 1
-            } else if c == '"' {
-                advance()
-                skipNestedString(bracePos)
-                continue
-            } else if c == '\n' {
-                line += 1
-                lineStart = current + 1
-                lineStartUnits = units + 1
+                '}' -> {
+                    if depth == 0 {
+                        return
+                    }
+                    depth -= 1
+                }
+                '"' -> {
+                    advance()
+                    skipNestedString(bracePos)
+                    continue
+                }
+                '\n' -> {
+                    line += 1
+                    lineStart = current + 1
+                    lineStartUnits = units + 1
+                }
+                _ -> {}
             }
             advance()
         }

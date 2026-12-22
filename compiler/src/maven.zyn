@@ -830,7 +830,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
                 let bomVersion = bom.version ?? dependencyError("Couldn't get the dependencies: The BOM {bom.group}:{bom.artifact} in the POM of {pomKey} has no version", currentPos)
                 let imported = effectivePom(bom.group, bom.artifact, bomVersion)
                 let keys = managed.map({ d -> d.key() })
-                managed = managed + imported.managed.filter({ d -> !keys.contains(d.key()) })
+                managed += imported.managed.filter({ d -> !keys.contains(d.key()) })
             }
         }
         // Dependency management fills in what dependencies leave out
@@ -1098,7 +1098,10 @@ fn interpolate(text: String, values: Map<String, String>): String {
                 break
             }
             let name = rest.substring(start + 2, start + end)
-            let value = if name.startsWith("env.") { env(name.substring(4)) } else { values[name] }
+            let value = match name {
+                "env." + variable -> env(variable)
+                _ -> values[name]
+            }
             sb.append(rest.substring(0, start))
             if value != null && !value.contains("$\{{name}}") {
                 sb.append(value)

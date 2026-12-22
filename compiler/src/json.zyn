@@ -306,36 +306,44 @@ class JsonReader(let chars: List<Char>) {
                 return null
             }
             i += 1
-            if e == 'n' {
-                out.append('\n')
-            } else if e == 't' {
-                out.append('\t')
-            } else if e == 'r' {
-                out.append('\r')
-            } else if e == 'b' {
-                out.append(8.toChar())
-            } else if e == 'f' {
-                out.append(12.toChar())
-            } else if e == 'u' {
-                let code = hex4() ?? return null
-                if code >= HIGH_HALF && code < LOW_HALF && at() == '\\' && i + 1 < chars.size && chars[i + 1] == 'u' {
-                    // A pair of UTF-16 halves: one character
-                    let start = i
-                    i += 2
-                    let low = hex4() ?? return null
-                    if low >= LOW_HALF && low < HALVES_END {
-                        out.append((65536 + (code - HIGH_HALF) * 1024 + (low - LOW_HALF)).toChar())
-                    } else {
-                        out.append(REPLACEMENT.toChar())
-                        i = start
-                    }
-                } else if code >= HIGH_HALF && code < HALVES_END {
-                    out.append(REPLACEMENT.toChar())
-                } else {
-                    out.append(code.toChar())
+            match e {
+                'n' -> {
+                    out.append('\n')
                 }
-            } else {
-                out.append(e)
+                't' -> {
+                    out.append('\t')
+                }
+                'r' -> {
+                    out.append('\r')
+                }
+                'b' -> {
+                    out.append(8.toChar())
+                }
+                'f' -> {
+                    out.append(12.toChar())
+                }
+                'u' -> {
+                    let code = hex4() ?? return null
+                    if code in HIGH_HALF..<LOW_HALF && at() == '\\' && i + 1 < chars.size && chars[i + 1] == 'u' {
+                        // A pair of UTF-16 halves: one character
+                        let start = i
+                        i += 2
+                        let low = hex4() ?? return null
+                        if low in LOW_HALF..<HALVES_END {
+                            out.append((65536 + (code - HIGH_HALF) * 1024 + (low - LOW_HALF)).toChar())
+                        } else {
+                            out.append(REPLACEMENT.toChar())
+                            i = start
+                        }
+                    } else if code in HIGH_HALF..<HALVES_END {
+                        out.append(REPLACEMENT.toChar())
+                    } else {
+                        out.append(code.toChar())
+                    }
+                }
+                _ -> {
+                    out.append(e)
+                }
             }
         }
         return null

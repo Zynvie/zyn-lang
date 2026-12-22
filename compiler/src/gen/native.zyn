@@ -186,7 +186,7 @@ fn addByte(sb: StringBuilder, b: Int) {
         sb.append("\\\\")
     } else if b == 63 {
         sb.append("\\?") // avoids C trigraphs
-    } else if b >= 32 && b <= 126 {
+    } else if b in 32..126 {
         sb.append(b.toChar())
     } else {
         sb.append("\\{octalDigits[b / 64]}{octalDigits[b / 8 % 8]}{octalDigits[b % 8]}")
@@ -239,7 +239,7 @@ fn halved(x: Float, times: Int): Float {
     var v = x
     var n = 0
     while n < times {
-        v = v / 2.0
+        v /= 2.0
         n += 1
     }
     return v
@@ -260,24 +260,24 @@ fn hexFloat(d: Float): String {
         // Subnormal: x is a multiple of 2^-1074
         var n = 0
         while n < 1074 {
-            x = x * 2.0
+            x *= 2.0
             n += 1
         }
         return "{sign}0x0.{hexDigits(x.toInt())}p-1022"
     }
     var exponent = 0
     while x >= 2.0 {
-        x = x / 2.0
+        x /= 2.0
         exponent += 1
     }
     while x < 1.0 {
-        x = x * 2.0
+        x *= 2.0
         exponent -= 1
     }
     var fraction = x - 1.0
     var n = 0
     while n < 52 {
-        fraction = fraction * 2.0
+        fraction *= 2.0
         n += 1
     }
     return "{sign}0x1.{hexDigits(fraction.toInt())}p{exponent}"
@@ -290,7 +290,7 @@ fn hexDigits(bits: Int): String {
     var n = 0
     while n < 13 {
         digits.insert(0, hexChars[v % 16])
-        v = v / 16
+        v /= 16
         n += 1
     }
     var end = 13
@@ -462,7 +462,7 @@ fn byteArrayItems(bytes: Bytes): String {
 
 class NativeCompiler(let checker: Checker, let file: String) {
     // Where each file is (by its name), for zyn run: errors then show their line of code
-    var pathOf: (String) -> String? = { f -> null }
+    var pathOf: (String) -> String? = { _ -> null }
     var withPaths = false
     // The files of resources/ (by their path in it), built into the program for readResource
     var resources: List<Pair<String, Bytes>> = []
@@ -2415,11 +2415,11 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         if !safe {
             let callText = "{f}({([r] + values).joinToString(", ")})"
-            return Code("(\{ {recvC} {r} = {receiver}; {setup.toString()}zyn_at({ln(c.pos)}); {callText}; \})", ret)
+            return Code("(\{ {recvC} {r} = {receiver}; {setup}zyn_at({ln(c.pos)}); {callText}; \})", ret)
         }
         let callText = "{f}({([adapt(r, "ZynVal", recvC)] + values).joinToString(", ")})"
         let result = if ret == "void" { "(\{ {callText}; ZYN_NULLV; \})" } else { adapt(callText, ret, "ZynVal") }
-        return Code("(\{ ZynVal {r} = {receiver}; zyn_is_null({r}) ? ZYN_NULLV : (\{ {setup.toString()}zyn_at({ln(c.pos)}); {result}; \}); \})", "ZynVal")
+        return Code("(\{ ZynVal {r} = {receiver}; zyn_is_null({r}) ? ZYN_NULLV : (\{ {setup}zyn_at({ln(c.pos)}); {result}; \}); \})", "ZynVal")
     }
 
     // An argument for parameter [i] of a fn with C-typed parameters, into a temporary
@@ -2448,7 +2448,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             setup.append("ZynVal {t} = {boxed(a)}; ")
         }
         let argArray = if temps.isEmpty() { "NULL" } else { "(ZynVal[])\{{temps.joinToString(", ")}\}" }
-        return Code("(\{ {setup.toString()}zyn_call({fv}, {argArray}, {ln(at)}); \})", "ZynVal")
+        return Code("(\{ {setup}zyn_call({fv}, {argArray}, {ln(at)}); \})", "ZynVal")
     }
 
     // Arguments in the order written, into ZynVal temporaries, by parameter index
@@ -2481,7 +2481,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             }
         }
         let argArray = if args.isEmpty() { "NULL" } else { "(ZynVal[])\{{args.joinToString(", ")}\}" }
-        return Code("(\{ {setup.toString()}zyn_call({v.c}, {argArray}, {ln(c.pos)}); \})", "ZynVal")
+        return Code("(\{ {setup}zyn_call({v.c}, {argArray}, {ln(c.pos)}); \})", "ZynVal")
     }
 
     // Makes a function value: a new C function for [body], plus the outer variables it uses (their values, or their
@@ -2629,7 +2629,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             }
         }
         let array = if values.isEmpty() { "NULL" } else { "(ZynVal[])\{{values.joinToString(", ")}\}" }
-        return "(\{ {setup.toString()}zyn_record(&{nc.shape(key, c.pos)}, {array}); \})"
+        return "(\{ {setup}zyn_record(&{nc.shape(key, c.pos)}, {array}); \})"
     }
 
     // user.copy(age = 37): values not given are taken from the original
@@ -2649,7 +2649,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         for i in 0..<names.size {
             values.add(temps[i] ?? "zyn_field({original}, {i})")
         }
-        return "(\{ {setup.toString()}zyn_record(&{nc.shape(dataKey(info), c.pos)}, (ZynVal[])\{{values.joinToString(", ")}\}); \})"
+        return "(\{ {setup}zyn_record(&{nc.shape(dataKey(info), c.pos)}, (ZynVal[])\{{values.joinToString(", ")}\}); \})"
     }
 
     // ---- match ----
@@ -2828,7 +2828,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             let t = norm(p.type)
             kinds.append(if p.vararg { "V" } else if t == tInt { "i" } else if t == tFloat { "f" } else if t == tBool { "b" } else if t == tChar { "c" } else if t == tString { "s" } else { "v" })
         }
-        return "zs_{stdName(sig)}__{kinds.toString()}"
+        return "zs_{stdName(sig)}__{kinds}"
     }
 
     // A call to a built-in: list.take(2), take(list, 2), sqrt(x), xs?.size() ...
@@ -2904,10 +2904,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         all.add("{ln(c.pos)}")
         let callText = "{builtinName(sig)}({all.joinToString(", ")})"
         if !safe {
-            return Code("(\{ {setup.toString()}{callText}; \})", ret)
+            return Code("(\{ {setup}{callText}; \})", ret)
         }
         let result = if ret == "void" { "(\{ {callText}; ZYN_NULLV; \})" } else { adapt(callText, ret, "ZynVal") }
-        return Code("(\{ {setup.toString()} zyn_is_null({r}) ? ZYN_NULLV : {result}; \})", "ZynVal")
+        return Code("(\{ {setup} zyn_is_null({r}) ? ZYN_NULLV : {result}; \})", "ZynVal")
     }
 
     // ---- C (cimport) ----
@@ -3062,7 +3062,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let callText = "{nc.cName(f)}({argList.joinToString(", ")})"
         let ret = nc.cReturn(sig.ret, c.pos)
         // (zyn_at: the line of the call, for traces)
-        return Code("(\{ {setup.toString()}zyn_at({ln(c.pos)}); {callText}; \})", ret)
+        return Code("(\{ {setup}zyn_at({ln(c.pos)}); {callText}; \})", ret)
     }
 }
 
