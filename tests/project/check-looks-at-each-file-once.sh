@@ -19,7 +19,9 @@ echo "check: $?"
 $ZYN run
 echo "== zyn lsp: named arguments in the open file name the fields of the imported type"
 send() { printf 'Content-Length: %s\r\n\r\n%s' "$(printf '%s' "$1" | wc -c | tr -d ' ')" "$1"; }
-dir="$(pwd)"
+# (On Windows, the path as Windows programs know it: file:///D:/dir)
+dir="$(pwd -W 2>/dev/null || pwd)"
+case "$dir" in /*) ;; *) dir="/$dir" ;; esac
 text='import util.shapes.{Size}\n\nfn main() {\n    let s = Size(width = 2, height = 3)\n    println(s.width)\n}\n'
 {
     send '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://'"$dir"'/"}}'
