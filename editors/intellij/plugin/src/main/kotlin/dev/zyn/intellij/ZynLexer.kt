@@ -93,8 +93,11 @@ class ZynLexer : LexerBase() {
                 when (c) {
                     '"' -> { emit(ZynTokens.STRING, i, i + 1); i++; inString = false }
                     '\\' -> {
-                        val good = at(i + 1) in "ntr0\\\"'{}"
-                        val end = minOf(i + 2, to)
+                        // \u{1F600}: the braces are part of the escape
+                        val close = if (at(i + 1) == 'u' && at(i + 2) == '{') (i + 3 until to).firstOrNull { buffer[it] == '}' || buffer[it] == '"' || buffer[it] == '\n' } else null
+                        val unicode = close != null && buffer[close] == '}' && close - i - 3 in 1..6 && (i + 3 until close).all { buffer[it].isLetterOrDigit() && buffer[it].lowercaseChar() in "0123456789abcdef" }
+                        val good = unicode || at(i + 1) in "ntr0\\\"'{}"
+                        val end = if (unicode) close!! + 1 else minOf(i + 2, to)
                         emit(if (good) ZynTokens.ESCAPE else ZynTokens.BAD_ESCAPE, i, end)
                         i = end
                     }
@@ -130,7 +133,11 @@ class ZynLexer : LexerBase() {
                 c == '"' -> { emit(ZynTokens.STRING, i, i + 1); i++; inString = true }
                 c == '\'' -> {
                     i++
-                    if (at(i) == '\\') i += 2 else if (i < to && buffer[i] != '\n') i++
+                    if (at(i) == '\\' && at(i + 1) == 'u' && at(i + 2) == '{') {
+                        i += 3
+                        while (i < to && buffer[i] != '}' && buffer[i] != '\'' && buffer[i] != '\n') i++
+                        if (at(i) == '}') i++
+                    } else if (at(i) == '\\') i += 2 else if (i < to && buffer[i] != '\n') i++
                     if (at(i) == '\'') i++
                     emit(ZynTokens.CHAR, start, minOf(i, to))
                 }

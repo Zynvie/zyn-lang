@@ -473,7 +473,12 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
                 if atEnd() || peek() == '\n' {
                     syntaxError("Unterminated string", startPos)
                 }
-                raw.append('\\').append(advance())
+                let e = advance()
+                raw.append('\\').append(e)
+                if e == 'u' {
+                    // \u\{1F600\}: kept whole, so its \{ isn't an interpolation
+                    raw.append(unicodeEscape())
+                }
             } else if c == '{' && tagged && !(peekNext().isLetter() || peekNext() == '_') {
                 advance()
                 raw.append('{')
@@ -633,11 +638,49 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
         var from = 0
         var at = raw.indexOf("\\")
         while at >= 0 {
-            sb.append(raw.substring(from, at)).append(escapeChar(raw[at + 1]))
-            from = at + 2
+            sb.append(raw.substring(from, at))
+            if raw[at + 1] == 'u' {
+                let end = raw.indexOf("}", at)
+                sb.append(codePointOf(raw.substring(at + 3, end)).toChar())
+                from = end + 1
+            } else {
+                sb.append(escapeChar(raw[at + 1]))
+                from = at + 2
+            }
             at = raw.indexOf("\\", from)
         }
         return sb.append(raw.substring(from)).toString()
+    }
+
+    // After \u: reads \{hex digits\} and gives them back as written, checking that they're a character
+    fn unicodeEscape(): String {
+        if peek() != '{' {
+            syntaxError("Write a Unicode escape with braces, like \\u\{e9\} or \\u\{1F600\}", startPos)
+        }
+        let from = current
+        advance()
+        while !atEnd() && peek() != '}' && peek() != '\n' && peek() != '"' && peek() != '\'' {
+            advance()
+        }
+        if peek() != '}' {
+            syntaxError("This Unicode escape is never closed with '\}'", startPos)
+        }
+        advance()
+        let written = source.substring(from, current)
+        codePointOf(written.substring(1, written.length - 1))
+        return written
+    }
+
+    // The character that the hex digits of \u\{...\} stand for
+    fn codePointOf(hex: String): Int {
+        let n = if hex.length in 1..6 { hex.toIntOrNull(16) } else { null }
+        if n != null && n in 0xD800..0xDFFF {
+            syntaxError("'\\u\{{hex}\}' is half of a UTF-16 surrogate pair, not a character: write the whole character's code, like \\u\{1F600\}", startPos)
+        }
+        if n == null || n > 0x10FFFF {
+            syntaxError("'\\u\{{hex}\}' isn't a Unicode character: write 1 to 6 hex digits, up to 10FFFF", startPos)
+        }
+        return n
     }
 
     fn escapeChar(c: Char): Char = match c {
@@ -669,7 +712,12 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
         if atEnd() || peek() == '\n' {
             syntaxError("Unterminated character literal", startPos)
         }
-        return escapeChar(advance())
+        let c = advance()
+        if c == 'u' {
+            let written = unicodeEscape()
+            return codePointOf(written.substring(1, written.length - 1)).toChar()
+        }
+        return escapeChar(c)
     }
 
     fn identifier() {

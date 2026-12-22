@@ -49,15 +49,17 @@ println(total)
 An `Int` that grows too big for 64 bits stops the program with an error instead of silently wrapping around, and so does dividing an `Int` by zero:
 
 ```zyn error
-let big = 9223372036854775807
-println(big + 1)
+import std.math.{MAX_INT}
+
+println(MAX_INT + 1)
 ```
 
-For hashes and checksums, where wrapping around is what's wanted, use `wrappingAdd`, `wrappingSub` and `wrappingMul`:
+`MAX_INT` and `MIN_INT`, in `std.math`, are the largest and smallest `Int`s. For hashes and checksums, where wrapping around is what's wanted, use `wrappingAdd`, `wrappingSub` and `wrappingMul`:
 
 ```zyn
-let big = 9223372036854775807
-println(big.wrappingAdd(1))
+import std.math.{MAX_INT}
+
+println(MAX_INT.wrappingAdd(1))
 println(0x100000001B3.wrappingMul(0xCBF29CE484222325))
 ```
 
@@ -127,7 +129,7 @@ println(1234567.format())
 println(1234567.format(" "))
 ```
 
-Math functions like `sqrt`, `pow`, `abs`, `minOf` and `maxOf`, and `PI`, are in `std.math`: `import std.math.{sqrt, PI}` (see [Modules](modules.md)).
+Math functions like `sqrt`, `pow`, `abs`, `minOf` and `maxOf`, and `PI` and `MAX_INT`, are in `std.math`: `import std.math.{sqrt, PI}` (see [Modules](modules.md)).
 
 ### Big and exact numbers
 

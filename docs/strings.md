@@ -48,9 +48,12 @@ println("A set looks like \{1, 2, 3\}")
 | `\'` | `'` (mostly in a `Char`: `'\''`) |
 | `\\` | `\` |
 | `\{` and `\}` | `{` and `}` |
+| `\u{e9}` | The character with that code, in hex (1 to 6 digits): `é` |
 
 ```zyn
 println("one\ttwo\nthree \"quoted\" back\\slash")
+println("caf\u{e9} \u{1F600}")
+println('\u{3A9}')
 ```
 
 ## Multi-line strings
@@ -159,6 +162,20 @@ println("ab".padEnd(4) + "|")
 ```
 
 The full list is in the [standard library](stdlib.md#strings).
+
+### Upper and lower case
+
+`uppercase()` and `lowercase()` know every alphabet, and work the same everywhere: on any system, in any language setting, and whether the program runs with `zyn run`, on the JVM or natively. A letter that has no single capital becomes several, and a Greek sigma at the end of a word is written as one:
+
+```zyn
+println("straße".uppercase())
+println("Ἀθῆναι".uppercase())
+println("ΟΔΥΣΣΕΥΣ".lowercase())
+println("ЗДРАВСТВУЙ".lowercase())
+println('ж'.uppercase())
+println('Ω'.isLetter())
+println('٣'.isDigit())
+```
 
 ## Converting
 

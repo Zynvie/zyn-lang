@@ -117,6 +117,9 @@ static void* free_lists[2][NCLASSES];
 /* With threads, the sweep lists the chunks of each class with free slots instead, and a thread that needs slots
    takes a whole chunk: it can then go through the chunk without the lock */
 static Chunk* partial[2][NCLASSES];
+/* The chunk the last slot of each class came from: a free list's slots mostly come a chunk at a time. The sweep
+   empties it, as it may delete the chunk */
+static Chunk* last_chunk[2][NCLASSES];
 
 static Chunk** chunks;
 static size_t nchunks, chunks_cap;
@@ -132,6 +135,8 @@ static Root* roots;
 static size_t nroots, roots_cap;
 
 static size_t allocated_since;  /* bytes allocated since the last collection */
+/* Every chunk is between these addresses: a word outside them can't point into the heap */
+static uintptr_t heap_lo = UINTPTR_MAX, heap_hi;
 static size_t threshold = (size_t)32 * 1024 * 1024;
 static size_t min_threshold = (size_t)32 * 1024 * 1024;
 static size_t heap_bytes, peak_heap_bytes, live_bytes;
@@ -256,6 +261,8 @@ static Chunk* new_chunk(size_t size, size_t count, size_t region, bool atomic, i
     }
     chunks[nchunks++] = c;
     for (uintptr_t s = 0; s < region; s += CHUNK_SIZE) table_put((uintptr_t)c->start + s, c);
+    if ((uintptr_t)c->start < heap_lo) heap_lo = (uintptr_t)c->start;
+    if ((uintptr_t)c->start + region > heap_hi) heap_hi = (uintptr_t)c->start + region;
     heap_bytes += region;
     if (heap_bytes > peak_heap_bytes) peak_heap_bytes = heap_bytes;
     return c;
@@ -293,6 +300,7 @@ static void push_mark(Chunk* c, size_t slot) {
 
 /** If [word] points into a live object that isn't marked yet, marks it (to be scanned later). */
 static inline void consider(uintptr_t word) {
+    if (word < heap_lo || word >= heap_hi) return;
     Chunk* c = table_get(SEGMENT(word));
     if (c == NULL) return;
     uintptr_t offset = word - (uintptr_t)c->start;
@@ -382,6 +390,7 @@ __attribute__((noinline)) static void mark_roots(void) {
 
 static void sweep(void) {
     memset(free_lists, 0, sizeof free_lists);
+    memset(last_chunk, 0, sizeof last_chunk);
     memset(partial, 0, sizeof partial);
     live_bytes = 0;
     size_t kept = 0;
@@ -567,7 +576,9 @@ static void collect(void) {
     sweep();
     collections++;
     allocated_since = 0;
-    threshold = live_bytes > min_threshold ? live_bytes : min_threshold;
+    /* The next collection comes after allocating 1.5 times what's live: fewer collections of a big heap, for at
+       most 2.5 times its memory */
+    threshold = live_bytes + live_bytes / 2 > min_threshold ? live_bytes + live_bytes / 2 : min_threshold;
     if (multi) {
         zyn_gc_stop = 0;
         zyn_cond_signal(&resume_cond, true);
@@ -719,7 +730,8 @@ static void* allocate_locked(size_t size, bool atomic) {
     }
     void* p = *list;
     *list = *(void**)p;
-    Chunk* c = table_get(SEGMENT(p));
+    Chunk* c = last_chunk[atomic][cls];
+    if (c == NULL || (char*)p < c->start || (char*)p >= c->start + c->region) c = last_chunk[atomic][cls] = table_get(SEGMENT(p));
     c->state[((char*)p - c->start) / c->size] = USED;
     allocated_since += class_sizes[cls];
     memset(p, 0, class_sizes[cls]);

@@ -2403,7 +2403,12 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     fn postfix(): Expr {
         var expr = primary()
         while true {
-            if check(LPAREN) {
+            if check(BANG) && tokens[current + 1].type == BANG && tokens[current + 1].pos.line == peek().pos.line && tokens[current + 1].pos.col == peek().pos.col + 1 {
+                // Kotlin's `x!!`, which Zyn doesn't have
+                problem("Zyn has no '!!'. Write 'x ?? panic(\"why it can't be null\")', or check it with 'if x != null' first", peek().pos)
+                advance()
+                advance()
+            } else if check(LPAREN) {
                 expr = Call(finishCall(expr, listOf()))
             } else if check(LT) && (isVariable(expr) || expr is Get) {
                 let typeArgs = typeArguments() ?? return expr

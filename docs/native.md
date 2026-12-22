@@ -145,5 +145,4 @@ Deep recursion works (programs get a large stack), and endless recursion gives a
 The language is the same; only a few things differ from the JVM:
 
 - Native programs can't use [Java libraries](java-interop.md), and JVM programs can't use [C headers](#c-libraries).
-- `uppercase()`, `lowercase()` and `isLetter()` know ASCII and Latin-1 letters (é → É), not yet every alphabet.
 - Errors show the line they happened on, but not the column.

@@ -531,8 +531,8 @@ public final class Std {
     }
 
     public static Object string_toMutableList(String s) { return new ArrayList<>((List<Object>) string_toList(s)); }
-    public static String string_uppercase(String s) { return s.toUpperCase(); }
-    public static String string_lowercase(String s) { return s.toLowerCase(); }
+    public static String string_uppercase(String s) { return s.toUpperCase(java.util.Locale.ROOT); }
+    public static String string_lowercase(String s) { return s.toLowerCase(java.util.Locale.ROOT); }
     public static String string_trim(String s) { return s.trim(); }
     public static String string_trimStart(String s) {
         int a = 0;

@@ -179,8 +179,16 @@ class ZynHighlighter(let s: List<Char>) {
             }
             if c == '\\' && i + 1 < s.size {
                 flush(sb)
-                span("e", slice(s, i, i + 2))
-                i += 2
+                // \u\{1F600\}, with its braces
+                var end = i + 2
+                if s[i + 1] == 'u' && i + 2 < s.size && s[i + 2] == '\{' {
+                    while end < s.size && s[end] != '}' && s[end] != '"' && s[end] != '\n' {
+                        end += 1
+                    }
+                    end = minOf(end + 1, s.size)
+                }
+                span("e", slice(s, i, end))
+                i = end
                 continue
             }
             if c == '\{' {

@@ -14,7 +14,7 @@ import syntax.token.{Pos, Token, TokenType, Literal}
 import syntax.ast.{labels, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, functionTypeText, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
+import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, withA, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
 import check.symbols.{SigParam, SigKind, Sig, SlotCond, hiddenSyms, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader, stdHint, isStdFile}
 import check.suggest.{didYouMean}
@@ -2399,7 +2399,7 @@ class Checker(let loader: ModuleLoader) {
         patternTargets[patternId] = JavaConstantTarget(c, path[1])
         let s = norm(nonNull(subject))
         if !(s is ErrorType) && !(s is VarType) && simpleName(s) != c.name {
-            error("'{shown}' is a {javaShortName(c.name)}, but the value being matched is a {show(subject)}", at)
+            error("'{shown}' is a {javaShortName(c.name)}, but the value being matched is {withA(show(subject))}", at)
         }
     }
 
@@ -3059,6 +3059,15 @@ class Checker(let loader: ModuleLoader) {
 
     // What an error about the unknown [name] adds: that two `import x.*` bring it, where in std it is, or
     // [otherwise] (a "did you mean")
+    // What an error about the unknown variable [name] adds, like a "did you mean"
+    fn unknownVariableHint(name: String): String {
+        if builtinTypes.contains(name) || genericBuiltins.containsKey(name) {
+            let limits = if name == "Int" { ": the largest and smallest Ints are MAX_INT and MIN_INT, in std.math" } else { "" }
+            return ". '{name}' is a type, not a value{limits}"
+        }
+        return unknownHint(name, didYouMean(name, visibleNames(false)))
+    }
+
     fn unknownHint(name: String, otherwise: String): String {
         var s: Scope? = scope
         while s != null {
@@ -3198,7 +3207,7 @@ class Checker(let loader: ModuleLoader) {
                         if resolve("__lazy_{name}") != null {
                             error("'{name}' is lazy, so it's set once, by its value: it can't be changed", namePos)
                         } else {
-                            error("Unknown variable '{name}'{unknownHint(name, didYouMean(name, visibleNames(false)))}", namePos)
+                            error("Unknown variable '{name}'{unknownVariableHint(name)}", namePos)
                         }
                         checkExpr(value)
                     }
@@ -3263,7 +3272,7 @@ class Checker(let loader: ModuleLoader) {
                             return
                         }
                         if found == null {
-                            error("Cannot assign to an index of a {show(o)}", indexPos)
+                            error("Cannot assign to an index of {withA(show(o))}", indexPos)
                         }
                     }
                 }
@@ -3284,7 +3293,7 @@ class Checker(let loader: ModuleLoader) {
             return
         }
         if o is NullableType {
-            error("Cannot set '.{name}' on a {show(o)}, which might be null. Check it with 'if x != null' first", at)
+            error("Cannot set '.{name}' on {withA(show(o))}, which might be null. Check it with 'if x != null' first", at)
             checkExpr(value)
             return
         }
@@ -3474,7 +3483,7 @@ class Checker(let loader: ModuleLoader) {
                 errorTypes
             }
             _ -> {
-                error("Cannot loop over a {show(t)}", iterable.pos())
+                error("Cannot loop over {withA(show(t))}", iterable.pos())
                 errorTypes
             }
         }
@@ -3648,7 +3657,7 @@ class Checker(let loader: ModuleLoader) {
             let t = checkStatements(decl.body.statements, null, false)
             let ret = norm(sig.ret)
             if ret != tUnit && !(ret is ErrorType) && norm(t) != tNothing {
-                error("'{decl.name}' can reach its end without returning a {show(ret)}", decl.body.pos)
+                error("'{decl.name}' can reach its end without returning {withA(show(ret))}", decl.body.pos)
             }
         }
         fnStack.removeAt(fnStack.size - 1)
@@ -3819,7 +3828,7 @@ class Checker(let loader: ModuleLoader) {
                 error("'try' passes errors on to the caller, so '{ctx.name}' must return a Result, like Result<{show(ret)}, {show(args[1])}>", at)
             } else if !assignable(args[1], retArgs[1]) {
                 let hint = if show(retArgs[1]) == "Error" { ". Add what was being done, and it becomes an Error: try ... context \"reading the file\"" } else { "" }
-                error("This error is a {show(args[1])}, but '{ctx.name}' returns errors of type {show(retArgs[1])}{hint}", at)
+                error("This error is {withA(show(args[1]))}, but '{ctx.name}' returns errors of type {show(retArgs[1])}{hint}", at)
             }
         }
         return args[0]
@@ -4807,7 +4816,7 @@ class Checker(let loader: ModuleLoader) {
 
     fn symbolType(sym: Sym?, name: String, at: Pos, nodeId: Int): Type = match sym {
         null -> {
-            error("Unknown variable '{name}'{unknownHint(name, didYouMean(name, visibleNames(false)))}", at)
+            error("Unknown variable '{name}'{unknownVariableHint(name)}", at)
             ErrorType
         }
         InterfaceSym(_) -> {
@@ -4909,7 +4918,7 @@ class Checker(let loader: ModuleLoader) {
                 return operatorCall("unaryMinus", operand, [], op.pos, unaryId)
             }
             if found == null {
-                error("Cannot negate a {show(n)}", at)
+                error("Cannot negate {withA(show(n))}", at)
             }
             return ErrorType
         }
@@ -4983,6 +4992,11 @@ class Checker(let loader: ModuleLoader) {
         let distinct = distinctOf(a)
         if distinct != null {
             error("Cannot use '{symbol}' on {show(a)} and {show(b)}: a distinct type doesn't get the operators of {show(distinct.target)}. Write 'operator fn {show(a)}.{operatorName(op)}(other: {show(b)}): {show(a)}' to allow it", at)
+            return ErrorType
+        }
+        if isNullable(a) || isNullable(b) {
+            let side = if isNullable(a) { "left" } else { "right" }
+            error("Cannot use '{symbol}' on {show(a)} and {show(b)}: the {side} side might be null. Give it a default with '??', or check it with 'if x != null' first", at)
             return ErrorType
         }
         error("Cannot use '{symbol}' on {show(a)} and {show(b)}", at)
@@ -5673,7 +5687,7 @@ class Checker(let loader: ModuleLoader) {
     fn nonNullForAccess(t: Type, what: String, at: Pos): Type {
         let n = norm(t)
         if n is NullableType {
-            error("Cannot use {what} on a {show(n)}, which might be null. Check it with 'if x != null' first, or use '??' for a default", at)
+            error("Cannot use {what} on {withA(show(n))}, which might be null. Check it with 'if x != null' first, or use '??' for a default", at)
             return ErrorType
         }
         return n
@@ -5716,7 +5730,7 @@ class Checker(let loader: ModuleLoader) {
                     return operatorCall("get", obj, [index], at, indexId, false)
                 }
                 if found == null {
-                    error("Cannot use [ ] on a {show(o)}", at)
+                    error("Cannot use [ ] on {withA(show(o))}", at)
                 }
                 checkExpr(index)
                 return ErrorType
@@ -5737,7 +5751,7 @@ class Checker(let loader: ModuleLoader) {
         }
         if n is NullableType {
             if !safe {
-                error("Cannot use '.{name}' on a {show(n)}, which might be null. Use '?.{name}' to get null instead, or '??' for a default", at)
+                error("Cannot use '.{name}' on {withA(show(n))}, which might be null. Use '?.{name}' to get null instead, or '??' for a default", at)
                 return null
             }
             return nonNull(n)
@@ -6817,7 +6831,7 @@ class Checker(let loader: ModuleLoader) {
                             FnType(params, ret) -> return callFunctionValue(params, ret, call, name)
                             _ -> {}
                         }
-                        error("'{name}' is a {show(t)}, not a function", call.pos)
+                        error("'{name}' is {withA(show(t))}, not a function", call.pos)
                         return ErrorType
                     }
                     _ -> {}
@@ -7734,7 +7748,7 @@ class Checker(let loader: ModuleLoader) {
                         result = callFunctionValue(params, ret, call, name)
                     }
                     ErrorType -> {}
-                    _ -> error("'{name}' is a {show(fnType)}, not a function", call.pos)
+                    _ -> error("'{name}' is {withA(show(fnType))}, not a function", call.pos)
                 }
                 return if safe { nullable(result) } else { result }
             }
@@ -8160,7 +8174,7 @@ class Checker(let loader: ModuleLoader) {
                 positional = positional.drop(1)
             }
             if !assignable(actual, declared) {
-                error("'{sig.name}' can't be used on a {show(actual)}", call.pos)
+                error("'{sig.name}' can't be used on {withA(show(actual))}", call.pos)
                 return ErrorType
             }
         }
@@ -8210,7 +8224,7 @@ class Checker(let loader: ModuleLoader) {
                 if assignable(lambdaType, sam.fnType) {
                     samConversions[entry.arg.id()] = sam.c
                 } else {
-                    error("Argument '{param.name}' of '{sig.name}' must be a {show(sam.fnType)} (a {show(expected)}), but got {showValue(lambdaType)}", entry.arg.pos())
+                    error("Argument '{param.name}' of '{sig.name}' must be {withA(show(sam.fnType))} (a {show(expected)}), but got {showValue(lambdaType)}", entry.arg.pos())
                 }
                 continue
             }
@@ -8790,7 +8804,7 @@ class Checker(let loader: ModuleLoader) {
                 let firstTime = !patternTargets.containsKey(patternId)
                 patternTargets[patternId] = TypeTarget(v.type)
                 if firstTime && !assignable(v.type, nonNull(subject)) && !assignable(nonNull(subject), v.type) {
-                    error("'{name}' is {show(v.type)}, so it can't match a {show(subject)}", at)
+                    error("'{name}' is {show(v.type)}, so it can't match {withA(show(subject))}", at)
                 }
             }
             _ -> error("'{name}' can't be used in a pattern", at)
@@ -8816,7 +8830,7 @@ class Checker(let loader: ModuleLoader) {
             return
         }
         if !(isNumber(t) && isNumber(s)) && !assignable(t, s) {
-            error("The pattern {literalText(value)} is {show(t)}, so it can't match a {show(s)}", at)
+            error("The pattern {literalText(value)} is {show(t)}, so it can't match {withA(show(s))}", at)
         }
     }
 
@@ -8836,7 +8850,7 @@ class Checker(let loader: ModuleLoader) {
             return
         }
         if !unionMembers(s).any({ m -> simpleName(m) == owner }) {
-            error("'{name}' is a {showTypeName(owner)}, but the value being matched is a {show(subject)}", at)
+            error("'{name}' is a {showTypeName(owner)}, but the value being matched is {withA(show(subject))}", at)
         }
     }
 

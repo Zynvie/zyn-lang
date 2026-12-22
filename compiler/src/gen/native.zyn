@@ -532,7 +532,14 @@ class NativeCompiler(let checker: Checker, let file: String) {
             toString = ", zts_{cName}"
         }
         shapeText.appendLine("static const ZynShape {cName} = \{{cString(typeName)}, {cString(name)}, {params.size}, {fields}, {isVariant}{toString}\};")
+        if params.isEmpty() {
+            // A variant without fields never changes, so there's one of it, made here rather than at each use
+            shapeText.appendLine("static ZynRecord {cName}_one = \{&{cName}\};")
+        }
     }
+
+    // A variant without fields: the one made with its shape
+    fn constantVariant(key: ShapeKey?, at: Pos): String = "((ZynVal)\{.tag = ZYN_RECORD, .p = &{shape(key, at)}_one\})"
 
     // The toString()s of data types and enums, and the C functions that call them for printing
     let shapeShows = mutableListOf<Pair<String, FnNode>>()
@@ -1790,7 +1797,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         let v = nc.checker.variantRefs[e.id()]
         if v != null {
-            return Code("zyn_record(&{nc.shape(variantKey(v), e.pos())}, NULL)", "ZynVal")
+            return Code(nc.constantVariant(variantKey(v), e.pos()), "ZynVal")
         }
         match e {
             Variable(name, at, varId) -> {
@@ -1988,7 +1995,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                         let units = mutableListOf<String>()
                         for v in info.variants {
                             if v.fields == null {
-                                units.add("zyn_record(&{nc.shape(variantKey(v), at)}, NULL)")
+                                units.add(nc.constantVariant(variantKey(v), at))
                             }
                         }
                         if units.isEmpty() {
