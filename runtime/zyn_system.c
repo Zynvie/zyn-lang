@@ -525,10 +525,27 @@ static bool is_link(ZynString* path) {
         (found.dwReserved0 == IO_REPARSE_TAG_SYMLINK || found.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
 }
 
+/* Finds which file on which disk [path] is */
+static bool file_identity(ZynString* path, BY_HANDLE_FILE_INFORMATION* out) {
+    HANDLE h = CreateFileW(wide(path->data), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = GetFileInformationByHandle(h, out);
+    CloseHandle(h);
+    return ok;
+}
+
+static bool same_file(ZynString* a, ZynString* b) {
+    BY_HANDLE_FILE_INFORMATION x, y;
+    return file_identity(a, &x) && file_identity(b, &y) && x.dwVolumeSerialNumber == y.dwVolumeSerialNumber &&
+        x.nFileIndexHigh == y.nFileIndexHigh && x.nFileIndexLow == y.nFileIndexLow;
+}
+
 ZynVal zs_fn___copyFile__ss(ZynString* from, ZynString* to, int line) {
     (void)line;
     if (CopyFileW(wide(from->data), wide(to->data), FALSE)) return ZYN_NULLV;
-    return zyn_v_str(message("Can't copy '", from->data, "' to '", to->data, "': ", win_reason(GetLastError()), NULL));
+    DWORD e = GetLastError();
+    if (e == ERROR_SHARING_VIOLATION && same_file(from, to)) return ZYN_NULLV; /* onto itself: there's nothing to do */
+    return zyn_v_str(message("Can't copy '", from->data, "' to '", to->data, "': ", win_reason(e), NULL));
 }
 
 /* [size, when it last changed (ms), 1 for a link], or nothing if it isn't there */
