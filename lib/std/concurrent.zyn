@@ -113,9 +113,10 @@ fn List<T>.mapConcurrently<T, R>(transform: (T) -> R, maxTasks: Int = 64): List<
         panic("maxTasks must be at least 1, but got {maxTasks}")
     }
     let items = this
-    let results = mutableListOf<R?>()
+    // Each result in a list of its own, empty until it's there: a result can be null too
+    let results = mutableListOf<List<R>>()
     for _ in 0..<items.size {
-        results.add(null)
+        results.add([])
     }
     let lock = Lock()
     var next = 0
@@ -132,20 +133,14 @@ fn List<T>.mapConcurrently<T, R>(transform: (T) -> R, maxTasks: Int = 64): List<
                     break
                 }
                 let result = transform(items[i])
-                lock.withLock({ results[i] = result })
+                lock.withLock({ results[i] = [result] })
             }
         }))
     }
     for worker in workers {
         worker.await()
     }
-    let out = mutableListOf<R>()
-    for r in results {
-        if r != null {
-            out.add(r)
-        }
-    }
-    return out
+    return results.flatten()
 }
 
 // How many tasks can run at once, one on each core

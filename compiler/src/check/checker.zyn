@@ -25,7 +25,7 @@ import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
 import check.java.{isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop, sources}
 import check.schema.{schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sExprBlock, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed}
-import check.inspections.{Inspector, Fix, Deprecation, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
+import check.inspections.{Inspector, usesByFile, Fix, Deprecation, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
 
 // A narrowed type for a name, from a check like `x != null`
 data Fact(name: String, type: Type, original: VarInfo?)
@@ -238,6 +238,10 @@ class Checker(let loader: ModuleLoader) {
     var inspectionLevels: Map<String, String> = mutableMapOf<String, String>()
     // Inspect a program even when it has errors (editors do, so the code being written is inspected too)
     var keepInspecting = false
+    // The imported files of which only the declarations are checked, not what's inside functions and tests: files that
+    // get a check of their own, when a whole project is checked a file at a time. (Checking all that every file
+    // imports would check most of the project again for each file)
+    var signaturesOnly: (String) -> Bool = { _ -> false }
     // --unchecked: where conditions aren't checked when the program runs (literals still are, by the checker)
     var uncheckedWhere = false
     // The class whose init block is being checked: its fields' new values aren't checked against its where
@@ -861,16 +865,20 @@ class Checker(let loader: ModuleLoader) {
         return errors.distinct().sortedBy({ e -> e.pos.col }).sortedBy({ e -> e.pos.line })
     }
 
+    // Whether some of the program runs while it's compiled: comptime lets and calls of comptime fns
+    fn runsCode(): Bool = comptimeLets.isNotEmpty() || comptimeCalls.isNotEmpty()
+
     // Runs the inspections over the program's own files, then applies build.zyn's levels and @Suppress
     fn inspect(program: List<Stmt>) {
         let programs = mutableListOf<List<Stmt>>(program)
         for m in moduleOrder {
-            if !isStdFile(m.file) {
+            if !isStdFile(m.file) && !signaturesOnly(m.file) {
                 programs.add(m.program)
             }
         }
         let suppressions = mutableListOf<Suppression>()
         let found = mutableListOf<Problem>()
+        let uses = usesByFile(definitions, schemaUses)
         for p in programs {
             if p.isEmpty() {
                 continue
@@ -882,7 +890,7 @@ class Checker(let loader: ModuleLoader) {
                     IsEnum(info) -> info.variants.map({ v -> v.name })
                     _ -> []
                 }
-            }, schemaUses)
+            }, uses[file] ?? mutableMapOf())
             inspector.deprecations = deprecatedDecls
             inspector.run(p)
             found.addAll(inspector.problems)
@@ -1330,7 +1338,11 @@ class Checker(let loader: ModuleLoader) {
         for info in base.pendingClasses {
             checkClass(info)
         }
+        let signatures = signaturesOnly(currentFile)
         for testBody in base.pendingTests {
+            if signatures {
+                break
+            }
             inTest = true
             checkBlock(testBody, null, false)
             inTest = false
@@ -1609,24 +1621,22 @@ class Checker(let loader: ModuleLoader) {
     // Every name that can be used here: variables, functions, types, and members of `this`
     // (with [withExtensions] false, without extension functions and properties, for where no call could be meant)
     fn visibleNames(withExtensions: Bool = true): List<String> {
-        let names = mutableListOf<String>()
+        let names = mutableSetOf<String>()
         var s: Scope? = scope
         while s != null {
             let current = s ?? scope
             for key, symbol in current.symbols {
                 if withExtensions || !(symbol is ExtensionSym) {
-                    if !names.contains(key) {
-                        names.add(key)
-                    }
+                    names.add(key)
                 }
             }
             let t = current.thisType
             if t != null {
-                addAllNew(names, memberNames(t))
+                names.addAll(memberNames(t))
             }
             s = current.parent
         }
-        return names
+        return names.toList()
     }
 
     // The types usable here, nearest first, with what each is (for completion)
@@ -3600,7 +3610,7 @@ class Checker(let loader: ModuleLoader) {
         }
         let sig = sigOf(sym)
         // Inferring the return type checked it
-        if sym.bodyChecked {
+        if sym.bodyChecked || signaturesOnly(currentFile) {
             return
         }
         checkFunctionBodyWith(sym, sig, false)

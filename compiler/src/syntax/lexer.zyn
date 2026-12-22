@@ -22,6 +22,8 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
     // The errors found, when [tolerant]
     let errors = mutableListOf<StopError>()
     let chars = source.toList()
+    // No character is outside ASCII, so each one is one UTF-16 code unit
+    let ascii = source.utf8Size() == source.length
     let tokens = mutableListOf<Token>()
     var start = 0
     var current = 0
@@ -343,9 +345,11 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
     // ---- Comments ----
 
     fn lineComment() {
-        while !atEnd() && peek() != '\n' {
-            advance()
+        var i = current
+        while i < chars.size && chars[i] != '\n' {
+            i += 1
         }
+        moveTo(i)
     }
 
     // Block comments can be nested: /* outer /* inner */ still outer */
@@ -478,17 +482,11 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
                 line += 1
                 lineStart = current
                 lineStartUnits = units
-            } else if c == '\\' {
+            } else if c == '\\' && peekNext() == 'u' {
+                // \u\{1F600\}: kept whole, so its \{ isn't an interpolation
                 advance()
-                if atEnd() || peek() == '\n' {
-                    syntaxError("Unterminated string", startPos)
-                }
-                let e = advance()
-                raw.append('\\').append(e)
-                if e == 'u' {
-                    // \u\{1F600\}: kept whole, so its \{ isn't an interpolation
-                    raw.append(unicodeEscape())
-                }
+                advance()
+                raw.append("\\u").append(unicodeEscape())
             } else if c == '{' && tagged && !(peekNext().isLetter() || peekNext() == '_') {
                 advance()
                 raw.append('{')
@@ -507,16 +505,26 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
                 raw.clear()
                 pieces.add(Code(code, codePos))
             } else {
-                // Ordinary characters up to the next one that means something, added at once
+                // Ordinary characters (and escaped ones) up to the next one that means something, added at once
                 let runStart = current
-                advance()
-                while !atEnd() {
-                    let d = peek()
-                    if d == '"' || d == '\n' || d == '\\' || d == '{' {
+                var i = current
+                while i < chars.size {
+                    let d = chars[i]
+                    if d == '\\' {
+                        if i + 1 >= chars.size || chars[i + 1] == '\n' {
+                            syntaxError("Unterminated string", startPos)
+                        }
+                        if chars[i + 1] == 'u' {
+                            break
+                        }
+                        i += 2
+                    } else if i > runStart && (d == '"' || d == '\n' || d == '{') {
                         break
+                    } else {
+                        i += 1
                     }
-                    advance()
                 }
+                moveTo(i)
                 raw.append(source.substring(runStart, current))
             }
         }
@@ -731,12 +739,14 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
     }
 
     fn identifier() {
-        while peek().isLetter() || peek().isDigit() || peek() == '_' {
-            advance()
+        var i = current
+        while i < chars.size && (chars[i].isLetter() || chars[i].isDigit() || chars[i] == '_') {
+            i += 1
         }
+        moveTo(i)
         let text = source.substring(start, current)
         let type = keywords.getOrDefault(text, IDENTIFIER)
-        add(type)
+        tokens.add(Token(type, text, NoValue, startPos))
         // A name right before a string makes a tagged string: re"\d+" (see string)
         if type == IDENTIFIER && peek() == '"' {
             start = current
@@ -759,6 +769,18 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
         current += 1
         units += if c.code > 65535 { 2 } else { 1 }
         return c
+    }
+
+    // Moves on to [to], over characters on the same line
+    fn moveTo(to: Int) {
+        if ascii {
+            units += to - current
+        } else {
+            for i in current..<to {
+                units += if chars[i].code > 65535 { 2 } else { 1 }
+            }
+        }
+        current = to
     }
 
     fn peek(): Char = if current < chars.size { chars[current] } else { '\0' }

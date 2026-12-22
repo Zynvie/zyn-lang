@@ -6,7 +6,7 @@
 
 import syntax.token.{Pos, Token, TokenType}
 import syntax.lexer.{Lexer}
-import syntax.ast.{Stmt, Param, Expr, Pattern, CallNode, DataNode, Annotation, pos, id, isHiddenName, writtenName, isObjectHolder}
+import syntax.ast.{Stmt, Param, Expr, Pattern, CallNode, DataNode, Annotation, pos, id, stmtId, isHiddenName, writtenName, isObjectHolder}
 import check.checker.{Checker}
 import check.builtins.{PRELUDE_FILE}
 import check.modules.{isStdFile}
@@ -66,9 +66,53 @@ fn withFile(p: Pos, file: String): Pos = if p.file.isEmpty() { Pos(p.line, p.col
 // Builds the index of one check: [program] (the file [mainFile] at [mainUri]) and the files it imports
 // ([modules], by file name), whose names are relative to [baseDir] ("" for none). [sources] has the text of each
 // file, to find where declared names are
-class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: String, let mainUri: String, let baseDir: String, let sources: Map<String, String>, let modules: Map<String, List<Stmt>>) {
+// What a file adds to the index of every file that imports it, kept until the file changes: finding it takes reading
+// the whole file. The lists are filled in when they're first needed
+class FileFacts(let text: String) {
+    // The names in the file's text, in order
+    var names: List<Token>? = null
+    var declared: List<DeclaredName>? = null
+    var calls: FileCalls? = null
+}
+
+data DeclaredName(key: SymbolKey, at: Occurrence, kind: SymbolKind?)
+
+// What named arguments need of a file: its functions, types and variants by their places ("line:col"), its data types,
+// and its calls with named arguments. [first] is the id of the file's first statement: another one each time the file
+// is parsed, and the calls are of one parse
+data FileCalls(first: Int, decls: Map<String, Node>, dataByName: Map<String, DataNode>, calls: List<CallNode>)
+
+// By the file's address
+let fileFacts = mutableMapOf<String, FileFacts>()
+
+class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: String, let mainUri: String, let baseDir: String, let sources: Map<String, String>, let modules: Map<String, List<Stmt>>, let ownOnly: Bool = false, let ownTokens: List<Token>? = null) {
     let index = SymbolIndex()
-    let tokens = mutableMapOf<String, List<Token>>()
+
+    // The facts used so far, whose text was compared already
+    let factsHere = mutableMapOf<String, FileFacts>()
+
+    fn factsOf(file: String): FileFacts {
+        let name = if file.isEmpty() { mainFile } else { file }
+        let here = factsHere[name]
+        if here != null {
+            return here
+        }
+        let made = findFacts(name)
+        factsHere[name] = made
+        return made
+    }
+
+    fn findFacts(name: String): FileFacts {
+        let text = sources[name] ?? ""
+        let key = uriOfFile(name) ?? "{baseDir}:{name}"
+        let known = fileFacts[key]
+        if known != null && known.text == text {
+            return known
+        }
+        let made = FileFacts(text)
+        fileFacts[key] = made
+        return made
+    }
 
     fn uriOfFile(file: String): String? {
         if file.isEmpty() || file == mainFile {
@@ -88,20 +132,22 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
 
     let fileUris = mutableMapOf<String, String>()
 
-    fn tokensOf(file: String): List<Token> {
-        let cached = tokens[file]
-        if cached != null {
-            return cached
+    fn namesOf(file: String): List<Token> {
+        let facts = factsOf(file)
+        let known = facts.names
+        if known != null {
+            return known
         }
-        let text = sources[if file.isEmpty() { mainFile } else { file }]
-        let found = if text == null { [] } else { Lexer(text, file, 1, 1, true).tokenize() }
-        tokens[file] = found
+        // The program's own file was read already
+        let tokens = if file.isEmpty() || file == mainFile { ownTokens } else { null }
+        let found = (tokens ?? Lexer(facts.text, file, 1, 1, true).tokenize()).filter({ t -> t.type == IDENTIFIER })
+        facts.names = found
         return found
     }
 
     // Where [name] is written, at or after [from] (a declaration's position is its keyword's)
     fn nameAt(from: Pos, name: String): Pos? {
-        let ts = tokensOf(from.file)
+        let ts = namesOf(from.file)
         // The first token at or after [from] (the tokens are in order)
         var lo = 0
         var hi = ts.size
@@ -116,8 +162,8 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
         }
         for i in lo..<ts.size {
             let t = ts[i]
-            if t.type == IDENTIFIER && t.text == name {
-                return t.pos
+            if t.text == name {
+                return Pos(t.pos.line, t.pos.col, from.file)
             }
         }
         return null
@@ -131,7 +177,9 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
     fn build(): SymbolIndex {
         declarations(program, mainFile)
         for file, stmts in modules {
-            declarations(stmts, file)
+            if !(ownOnly && checker.signaturesOnly(file)) {
+                declarations(stmts, file)
+            }
         }
         uses()
         namedArguments()
@@ -141,6 +189,25 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
 
     // Declarations: in this file and in the files it imports
     fn declarations(stmts: List<Stmt>, file: String) {
+        // (Nothing in std or the prelude is in the index)
+        if uriOfFile(file) == null {
+            return
+        }
+        let facts = factsOf(file)
+        let known = facts.declared
+        let found = known ?? declaredIn(stmts, file)
+        facts.declared = found
+        for d in found {
+            index.add(d.key, d.at)
+            let kind = d.kind
+            if kind != null {
+                index.kinds[d.key] = kind
+            }
+        }
+    }
+
+    fn declaredIn(stmts: List<Stmt>, file: String): List<DeclaredName> {
+        let declared = mutableListOf<DeclaredName>()
         // Members of classes are methods and properties (by their ids, and parameters by position); data fields
         // are properties
         let methods = mutableMapOf<Int, Bool>()
@@ -250,15 +317,12 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
                 if k != null {
                     let at = nameAt(p, names[i])
                     if at != null {
-                        index.add(k, Occurrence(k.uri, at.line, at.col, names[i], true))
-                        let kd = kind
-                        if kd != null {
-                            index.kinds[k] = kd
-                        }
+                        declared.add(DeclaredName(k, Occurrence(k.uri, at.line, at.col, names[i], true), kind))
                     }
                 }
             }
         }
+        return declared
     }
 
     // Uses: every name the checker resolved to a declaration
@@ -282,50 +346,19 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
 
     // Named arguments name a parameter of what's called: User(age = 3), greet(loud = true), u.copy(age = 4)
     fn namedArguments() {
-        let declsAt = mutableMapOf<String, Node>()
-        let dataByName = mutableMapOf<String, DataNode>()
         let calls = mutableListOf<CallNode>()
-        let files = mutableListOf<String>()
-        let programs = mutableListOf<List<Stmt>>()
-        for file, stmts in modules {
-            files.add(file)
-            programs.add(stmts)
-        }
-        files.add(mainFile)
-        programs.add(program)
-        for i in 0..<files.size {
-            let idx = SourceIndex(programs[i])
-            for node in idx.all {
-                let at = match node {
-                    StmtNode(s) -> match s {
-                        FnDecl(f) -> f.pos
-                        DataDecl(d) -> {
-                            dataByName[d.name] = d
-                            d.pos
-                        }
-                        ClassDecl(c) -> c.pos
-                        _ -> null
-                    }
-                    VariantNode(v) -> v.pos
-                    _ -> null
-                }
-                if at != null {
-                    declsAt["{if at.file.isEmpty() { files[i] } else { at.file }}:{at.line}:{at.col}"] = node
-                }
-            }
-            for _, call in idx.callees {
-                calls.add(call)
+        for file in modules.keys + [mainFile] {
+            // (What's inside functions wasn't looked at there: the file has an index of its own)
+            if file == mainFile || !checker.signaturesOnly(file) {
+                calls.addAll(callsOf(file).calls)
             }
         }
         for call in calls {
-            if call.namedPos.isEmpty() {
-                continue
-            }
             let callee = call.callee
             let def = checker.definitions[callee.pos()]
             var target: Node? = null
             if def != null {
-                target = declsAt["{if def.file.isEmpty() { mainFile } else { def.file }}:{def.line}:{def.col}"]
+                target = callsOf(if def.file.isEmpty() { mainFile } else { def.file }).decls["{def.line}:{def.col}"]
             }
             if target == null {
                 match callee {
@@ -333,7 +366,7 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
                         let t = checker.exprTypes[obj.id()]
                         let typeName = if t != null { simpleName(nonNull(t)) } else { null }
                         if typeName != null {
-                            let d = dataByName[typeName]
+                            let d = dataNamed(typeName)
                             if d != null {
                                 target = StmtNode(DataDecl(d))
                             }
@@ -367,12 +400,59 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
         }
     }
 
+    // The data type [name]: this file's, or else that of the file imported last
+    fn dataNamed(name: String): DataNode? {
+        for file in [mainFile] + modules.keys.reversed() {
+            let found = callsOf(file).dataByName[name]
+            if found != null {
+                return found
+            }
+        }
+        return null
+    }
+
+    fn callsOf(file: String): FileCalls {
+        let facts = factsOf(file)
+        let stmts = if file == mainFile { program } else { modules[file] ?? [] }
+        let first = if stmts.isEmpty() { 0 } else { stmtId(stmts[0]) }
+        let known = facts.calls
+        if known != null && known.first == first {
+            return known
+        }
+        let decls = mutableMapOf<String, Node>()
+        let dataByName = mutableMapOf<String, DataNode>()
+        let idx = SourceIndex(stmts)
+        for node in idx.all {
+            let at = match node {
+                StmtNode(s) -> match s {
+                    FnDecl(f) -> f.pos
+                    DataDecl(d) -> {
+                        dataByName[d.name] = d
+                        d.pos
+                    }
+                    ClassDecl(c) -> c.pos
+                    _ -> null
+                }
+                VariantNode(v) -> v.pos
+                _ -> null
+            }
+            if at != null {
+                decls["{at.line}:{at.col}"] = node
+            }
+        }
+        let made = FileCalls(first, decls, dataByName, idx.callees.values.filter({ call -> call.namedPos.isNotEmpty() }))
+        facts.calls = made
+        return made
+    }
+
     // `import geometry.{Point, distance}` names declarations of the imported file
     fn imports() {
         let all = mutableListOf<Stmt>()
         all.addAll(program)
-        for _, stmts in modules {
-            all.addAll(stmts)
+        for file, stmts in modules {
+            if !checker.signaturesOnly(file) {
+                all.addAll(stmts)
+            }
         }
         for stmt in all {
             match stmt {

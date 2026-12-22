@@ -11,8 +11,13 @@ fn didYouMean(name: String, candidates: List<String>): String {
         if c == name || c.startsWith("<") {
             continue
         }
+        let limit = maxOf(1, minOf(name.length, c.length) / 3)
+        // Each change makes a name at most one longer or shorter
+        if name.length - c.length > limit || c.length - name.length > limit {
+            continue
+        }
         let d = editDistance(lower, c.lowercase())
-        if d > maxOf(1, minOf(name.length, c.length) / 3) {
+        if d > limit {
             continue
         }
         if best == null || d < bestDistance {

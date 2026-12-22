@@ -181,17 +181,22 @@ ZynString* zyn_str_bool(bool b);
 ZynString* zyn_str_char(uint32_t c);
 ZynString* zyn_str_unit(void);
 
-/** Builds a string piece by piece, for "Hello {name}". */
+/**
+ * Builds a string piece by piece, for "Hello {name}". The pieces go in a buffer that the thread keeps for this: a
+ * builder that starts while another is being filled uses the part after it, and is done before the other goes on.
+ */
 typedef struct {
-    char* buf;
+    int64_t start; /* where it starts in the thread's buffer */
     int64_t len;
-    int64_t cap;
 } ZynBuilder;
 
 void zyn_sb_init(ZynBuilder* sb);
 void zyn_sb_add(ZynBuilder* sb, ZynString* s);
 void zyn_sb_add_bytes(ZynBuilder* sb, const char* bytes, int64_t len);
 ZynString* zyn_sb_done(ZynBuilder* sb);
+/** The [n] strings of [parts] as one. */
+ZynString* zyn_text(int n, ZynString** parts);
+void zyn_scratch_free(void);
 
 /* ---- Printing ---- */
 
@@ -230,10 +235,17 @@ typedef struct ZynVal {
     };
 } ZynVal;
 
-typedef struct { int64_t len, cap; ZynVal* items; } ZynList;
-typedef struct { ZynVal key, value; bool removed; } ZynEntry;
-/** A map that keeps insertion order: entries in order, plus a hash index into them. */
-typedef struct { int64_t count, len, cap; ZynEntry* entries; int64_t* index; int64_t index_cap; } ZynMap;
+/**
+ * [shared]: a loop goes over [items] as they are now, so changing one of them (and not just adding more) first needs
+ * a copy: see zyn_list_own.
+ */
+typedef struct { int64_t len, cap; ZynVal* items; bool shared; } ZynList;
+typedef struct { ZynVal key, value; uint32_t hash; bool removed; } ZynEntry;
+/**
+ * A map that keeps insertion order: entries in order, plus a hash index into them (NULL while there are few entries,
+ * which are then looked through). [count] entries of the [len] there are haven't been removed.
+ */
+typedef struct { int64_t count, len, cap; ZynEntry* entries; int32_t* index; int64_t index_cap; } ZynMap;
 typedef struct { int64_t first, last, step; } ZynRange;
 
 /**
@@ -352,8 +364,13 @@ int zyn_compare(ZynVal a, ZynVal b, int line);
 const char* zyn_type_name(ZynVal v);
 _Noreturn void zyn_cast_failed(ZynVal v, const char* type, int line);
 
+/** A list of the [n] strings of [table], for a list literal with only strings. */
+typedef struct { const char* bytes; int64_t len; } ZynText;
+ZynVal zyn_list_texts(int64_t n, const ZynText* table);
 ZynList* zyn_list_new(int64_t cap);
 void zyn_list_push(ZynList* l, ZynVal v);
+/** Call this before changing or removing items of a list (adding one with zyn_list_push needs nothing). */
+void zyn_list_own(ZynList* l);
 ZynVal zyn_list_lit(int64_t n, ZynVal* items);
 ZynVal zyn_map_lit(int64_t n, ZynVal* keys_and_values);
 ZynVal zyn_range(int64_t start, int64_t end, bool inclusive, int line);
@@ -372,6 +389,7 @@ ZynVal zyn_string_indices(ZynString* s);
 ZynVal zyn_keys(ZynVal map);
 ZynVal zyn_set_new(void);
 bool zyn_set_add(ZynVal set, ZynVal item);
+bool zyn_map_has(ZynVal map, ZynVal key);
 bool zyn_set_has(ZynVal set, ZynVal item);
 bool zyn_set_remove(ZynVal set, ZynVal item);
 ZynVal zyn_values(ZynVal map);
@@ -380,9 +398,12 @@ int64_t zyn_str_length(ZynString* s);
 /** Goes through a list (a copy), range, string or map, for `for` loops. */
 typedef struct {
     ZynVal* keys;
-    ZynVal* values;
+    union {
+        ZynVal* values;
+        ZynString* str; /* a string to go over (is_str), with [pos] the next byte */
+    };
     int64_t len, pos;
-    bool is_range, done;
+    bool is_range, done, is_str;
     int64_t next, last, step;
 } ZynIter;
 

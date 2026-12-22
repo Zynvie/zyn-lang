@@ -800,8 +800,8 @@ fn isBefore(a: Pos, b: Pos): Bool = a.line < b.line || (a.line == b.line && a.co
 
 // The `}` that closes the block starting at or after (line, col)
 fn closingBrace(tokens: List<Token>, line: Int, col: Int): Pos? {
-    var i = 0
-    while i < tokens.size && !(tokens[i].type == LBRACE && (tokens[i].pos.line > line || (tokens[i].pos.line == line && tokens[i].pos.col >= col))) {
+    var i = firstTokenFrom(tokens, line, col)
+    while i < tokens.size && tokens[i].type != LBRACE {
         i += 1
     }
     var depth = 0
@@ -821,12 +821,25 @@ fn closingBrace(tokens: List<Token>, line: Int, col: Int): Pos? {
     return null
 }
 
+// The index of the first token at or after (line, col), or how many there are (they're in order)
+fn firstTokenFrom(tokens: List<Token>, line: Int, col: Int): Int {
+    var low = 0
+    var high = tokens.size
+    while low < high {
+        let middle = (low + high) / 2
+        let p = tokens[middle].pos
+        if p.line < line || (p.line == line && p.col < col) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    return low
+}
+
 // The `}` that closes the body of the declaration at (line, col), or null if it has no body
 fn bodyBrace(tokens: List<Token>, line: Int, col: Int): Pos? {
-    var i = 0
-    while i < tokens.size && !(tokens[i].pos.line > line || (tokens[i].pos.line == line && tokens[i].pos.col >= col)) {
-        i += 1
-    }
+    var i = firstTokenFrom(tokens, line, col)
     var parens = 0
     while i < tokens.size {
         let t = tokens[i]

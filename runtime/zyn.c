@@ -27,10 +27,15 @@ static int exit_code = 0;
  * Where an error jumps back to: the test that's running, or runCatching. They nest; the innermost catches.
  * A test keeps the whole error ("Runtime error: ...\n  --> file:line"), runCatching just its message.
  */
+/* The thread's buffer for the strings being built, and how much of it is in use */
+static _Thread_local char* scratch;
+static _Thread_local int64_t scratch_len, scratch_cap;
+
 typedef struct Catcher {
     jmp_buf jump;
     struct Catcher* outer;
     bool test;
+    int64_t scratch; /* scratch_len as it was: an error can leave strings half built */
 } Catcher;
 /* Each thread has its own: a task's errors are its own */
 static _Thread_local Catcher* catcher = NULL;
@@ -257,6 +262,7 @@ _Noreturn void zyn_error(const char* kind, const char* message, int line) {
             caught = strdup(message);
         }
         catcher = c;
+        scratch_len = c->scratch;
         longjmp(c->jump, 1);
     }
     fflush(stdout);
@@ -331,7 +337,7 @@ ZynString* zyn_concat(ZynString* a, ZynString* b) {
 }
 
 bool zyn_str_eq(ZynString* a, ZynString* b) {
-    return a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0;
+    return a == b || (a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0);
 }
 
 int zyn_str_cmp(ZynString* a, ZynString* b) {
@@ -440,31 +446,66 @@ ZynString* zyn_str_unit(void) {
     return zyn_string("Unit", 4);
 }
 
+/* A buffer bigger than this isn't kept once it's empty */
+#define SCRATCH_KEPT (1024 * 1024)
+
 void zyn_sb_init(ZynBuilder* sb) {
-    sb->cap = 64;
+    sb->start = scratch_len;
     sb->len = 0;
-    sb->buf = zyn_alloc_atomic((size_t)sb->cap);
 }
 
 void zyn_sb_add_bytes(ZynBuilder* sb, const char* bytes, int64_t len) {
-    if (sb->len + len > sb->cap) {
-        while (sb->len + len > sb->cap) sb->cap *= 2;
-        char* bigger = zyn_alloc_atomic((size_t)sb->cap);
-        memcpy(bigger, sb->buf, (size_t)sb->len);
-        zyn_free(sb->buf);
-        sb->buf = bigger;
+    int64_t end = sb->start + sb->len;
+    if (end + len > scratch_cap) {
+        int64_t cap = scratch_cap < 256 ? 256 : scratch_cap;
+        while (end + len > cap) cap *= 2;
+        char* bigger = realloc(scratch, (size_t)cap);
+        if (bigger == NULL) {
+            fprintf(stderr, "Runtime error: out of memory\n");
+            exit(70);
+        }
+        scratch = bigger;
+        scratch_cap = cap;
     }
-    memcpy(sb->buf + sb->len, bytes, (size_t)len);
+    memcpy(scratch + end, bytes, (size_t)len);
     sb->len += len;
+    scratch_len = end + len;
 }
 
 void zyn_sb_add(ZynBuilder* sb, ZynString* s) {
     zyn_sb_add_bytes(sb, s->data, s->len);
 }
 
+/** Frees the thread's buffer: when the thread ends. (In WebAssembly a task runs inside the one that started it, which
+    may be building a string.) */
+void zyn_scratch_free(void) {
+    if (scratch_len > 0) return;
+    free(scratch);
+    scratch = NULL;
+    scratch_cap = 0;
+}
+
 ZynString* zyn_sb_done(ZynBuilder* sb) {
-    ZynString* s = zyn_string(sb->buf, sb->len);
-    zyn_free(sb->buf);
+    ZynString* s = zyn_string(sb->len > 0 ? scratch + sb->start : "", sb->len);
+    scratch_len = sb->start;
+    if (scratch_len == 0 && scratch_cap > SCRATCH_KEPT) zyn_scratch_free();
+    return s;
+}
+
+ZynString* zyn_text(int n, ZynString** parts) {
+    int64_t len = 0, chars = 0;
+    for (int i = 0; i < n; i++) {
+        len += parts[i]->len;
+        chars = chars < 0 || parts[i]->chars < 0 ? -1 : chars + parts[i]->chars;
+    }
+    ZynString* s = zyn_alloc_atomic(sizeof(ZynString) + (size_t)len + 1);
+    s->len = len;
+    s->chars = chars;
+    char* to = s->data;
+    for (int i = 0; i < n; i++) {
+        memcpy(to, parts[i]->data, (size_t)parts[i]->len);
+        to += parts[i]->len;
+    }
     return s;
 }
 
@@ -577,6 +618,7 @@ ZynVal zs_fn___catch__v(ZynVal action, int line) {
     frame.test = false;
     int64_t depth = zyn_depth;
     ZynFrame* top = zyn_top;
+    frame.scratch = scratch_len;
     if (setjmp(frame.jump) == 0) {
         catcher = &frame;
         zyn_call(action, NULL, line);
@@ -599,6 +641,7 @@ void zs_fn___ensure__vv(ZynVal action, ZynVal after, int line) {
     frame.test = false;
     int64_t depth = zyn_depth;
     ZynFrame* top = zyn_top;
+    frame.scratch = scratch_len;
     if (setjmp(frame.jump) == 0) {
         catcher = &frame;
         zyn_call(action, NULL, line);
@@ -625,6 +668,7 @@ void zs_fn___ensure__vv(ZynVal action, ZynVal after, int line) {
         } else {
             caught = message;
         }
+        scratch_len = c->scratch;
         longjmp(c->jump, 1);
     }
     fflush(stdout);
@@ -642,6 +686,7 @@ char* zyn_run_task(ZynVal action, char** full) {
     frame.outer = NULL;
     frame.test = false;
     *full = NULL;
+    frame.scratch = scratch_len;
     if (setjmp(frame.jump) == 0) {
         catcher = &frame;
         zyn_call(action, NULL, 0);
@@ -692,6 +737,7 @@ static void run_tests(void) {
         test.test = true;
         failures[i] = NULL;
         zyn_depth = 0;
+        test.scratch = scratch_len;
         if (setjmp(test.jump) == 0) {
             catcher = &test;
             testing = true;
@@ -709,6 +755,7 @@ static void run_tests(void) {
             zyn_depth = 0;
             frame.line = 0;
             zyn_top = &frame;
+            cleanup.scratch = scratch_len;
             if (setjmp(cleanup.jump) == 0) {
                 catcher = &cleanup;
                 testing = true;

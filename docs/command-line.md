@@ -349,5 +349,6 @@ Editors format with the same rules through the language server: see [Editors](ed
 | `ZYN_NO_ZIG_DOWNLOAD=1` | Never download Zig; native builds need one installed |
 | `ZYN_GC_STATS=1` | Native programs print what their garbage collector did |
 | `ZYN_GC_THRESHOLD=<bytes>` | Native programs collect garbage after this many bytes (for testing) |
+| `ZYN_BIG_PROGRAM=<characters>` | Native programs whose C is longer than this are compiled as several C files at the same time (1500000 by default) |
 | `ZYN_RELEASES` | Where `zyn upgrade` looks for releases instead of GitHub: a mirror laid out the same way, or a folder as a `file:` URL |
 | `ZYN_LSP_QUIET_MS` | How long the language server waits for the editor to be quiet before checking, in milliseconds (250 unless set) |

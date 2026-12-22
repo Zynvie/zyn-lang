@@ -1,5 +1,5 @@
-// The C generator: turns a type-checked program into the text of
-// one C file, which Zig's C compiler builds together with the runtime (runtime/).
+// The C generator: turns a type-checked program into C (one file, or several for a big program), which Zig's C compiler
+// builds together with the runtime (runtime/).
 //
 //   top-level fn      -> a C function (plus a small wrapper that counts nested calls)
 //   top-level let/var -> a global variable
@@ -17,11 +17,12 @@ import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, Met
 import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.cheaders.{CFunction, CConstant, CKind}
+import gen.runtime.{RuntimeFile}
 import gen.freevars.{usedNames, usedNamesIn, capturedInside}
 import report.{formatError, fullTrace, traceTypeName}
 import paths.{absolutePath}
 import std.fs.{fileExists}
-import gen.zig.{nativeDebug}
+import gen.zig.{CProgram, nativeDebug}
 
 // Where `continue` and `break` jump to in a loop
 // [label]: the loop's own label, `outer@ for`, that `break@outer` names
@@ -106,16 +107,28 @@ let hexChars = "0123456789abcdef".toList()
 fn cString(s: String): String {
     let sb = StringBuilder()
     sb.append("\"")
+    // The characters from [from] up to [i] stay as they are, and are added at once
+    var from = 0
+    var i = 0
     for c in s {
         let code = c.code
-        if code < 128 {
-            addByte(sb, code)
-        } else {
-            for b in utf8Bytes(code) {
-                addByte(sb, b)
+        // (A '?' is escaped to avoid C trigraphs)
+        if code < 32 || code > 126 || code == 34 || code == 92 || code == 63 {
+            if i > from {
+                sb.append(s.substring(from, i))
+            }
+            from = i + 1
+            if code < 128 {
+                addByte(sb, code)
+            } else {
+                for b in utf8Bytes(code) {
+                    addByte(sb, b)
+                }
             }
         }
+        i += 1
     }
+    sb.append(if from == 0 { s } else { s.substring(from, i) })
     sb.append("\"")
     return sb.toString()
 }
@@ -123,14 +136,7 @@ fn cString(s: String): String {
 // [c] with the letters of Zyn names that aren't ASCII (`größe`, `面積`) written as `_u00f6_`, outside string
 // literals: C compilers differ in the letters they take in names
 fn asciiNames(c: String): String {
-    var ascii = true
-    for ch in c {
-        if ch.code >= 128 {
-            ascii = false
-            break
-        }
-    }
-    if ascii {
+    if c.utf8Size() == c.length {
         return c
     }
     let sb = StringBuilder()
@@ -207,14 +213,7 @@ fn utf8Bytes(code: Int): List<Int> {
 }
 
 // The number of bytes [s] takes as UTF-8
-fn utf8Length(s: String): Int {
-    var n = 0
-    for c in s {
-        let code = c.code
-        n += if code < 128 { 1 } else if code < 2048 { 2 } else if code < 65536 { 3 } else { 4 }
-    }
-    return n
-}
+fn utf8Length(s: String): Int = s.utf8Size()
 
 let minInt = -9223372036854775807 - 1
 
@@ -460,15 +459,41 @@ fn byteArrayItems(bytes: Bytes): String {
     return sb.toString()
 }
 
+// A part of the C program: the code of one .zyn file, or of a piece of it if it's big. What only the part uses has its
+// name in it, so a change in one file leaves the C of the others as it was
+class CPart(let name: String) {
+    // The C names of other parts' functions, variables and types that this one uses (and of its own)
+    let uses = mutableSetOf<String>()
+    // Its string literals, and which one of the part's zs_ array each is
+    let literals = mutableMapOf<String, Int>()
+    // C functions made for lambdas, nested fns and fns used as values
+    let prototypes = StringBuilder()
+    let fnRefs = mutableMapOf<String, String>()
+    // The top-level let/vars it holds
+    let globals = mutableListOf<NVar>()
+    let code = StringBuilder()
+    var counter = 0
+}
+
+// A part bigger than this many characters ends, and the rest of its file goes in another
+let PART_SIZE = 700_000
+
 class NativeCompiler(let checker: Checker, let file: String) {
     // Where each file is (by its name), for zyn run: errors then show their line of code
     var pathOf: (String) -> String? = { _ -> null }
     var withPaths = false
     // The files of resources/ (by their path in it), built into the program for readResource
     var resources: List<Pair<String, Bytes>> = []
-    let out = StringBuilder()
-    // C names of cached string literals
-    let literals = mutableListOf<String>()
+    let parts = mutableListOf<CPart>()
+    // Each file's part that code still goes in, by the file's number, and how many parts it has
+    let openParts = mutableMapOf<Int, CPart>()
+    let partCounts = mutableMapOf<Int, Int>()
+    // The part with the shapes and the classes' tables
+    let typesPart = CPart("types")
+    // The part that code is being made for
+    var part = CPart("")
+    // What the parts can use of each other: a C name -> its declaration
+    let declarations = mutableMapOf<String, String>()
 
     // Top-level let/vars of every file (by the LetDecl's id) -> their C global, and each file's by name
     let globals = mutableMapOf<Int, NVar>()
@@ -481,11 +506,6 @@ class NativeCompiler(let checker: Checker, let file: String) {
     // The file being compiled ("" for the main file, PRELUDE_FILE, or a module's file)
     var currentFile = ""
 
-    // C functions made for lambdas, nested fns and fns used as values
-    let lambdaPrototypes = StringBuilder()
-    let lambdaBodies = StringBuilder()
-    let fnRefs = mutableMapOf<String, String>()
-
     // Data types and variants -> the C name of their shape, and their declared fields
     let shapes = mutableMapOf<ShapeKey, String>()
     let recordParams = mutableMapOf<ShapeKey, List<Param>>()
@@ -494,27 +514,50 @@ class NativeCompiler(let checker: Checker, let file: String) {
     // The main file's fns by name (for main()), and every top-level fn's C name (by the FnNode's id)
     let functions = mutableMapOf<String, FnNode>()
     let fnNames = mutableMapOf<Int, String>()
-    var counter = 0
 
     // Classes and interfaces, and the C text made for them
     let classDecls = mutableListOf<ClassNode>()
-    let classPrototypes = StringBuilder()
     let classTables = StringBuilder()
-    let classBodies = StringBuilder()
 
     // Each method name in the program gets a vtable slot
     let slots = mutableMapOf<String, Int>()
 
     // Extension functions: their C names (overloads for different receivers get different names)
     let extensionNames = mutableMapOf<Int, String>()
+    let extensionCounts = mutableMapOf<String, Int>()
 
     // A line number for the C code: lines of imported files carry the file's number
     fn ln(at: Pos): Int = (fileNumbers[at.file] ?? 0) * 1000000 + at.line
 
     fn fresh(prefix: String): String {
-        let name = "{prefix}_{counter}"
-        counter += 1
+        let name = "{prefix}_{part.counter}"
+        part.counter += 1
         return name
+    }
+
+    // [name], a C name that another part may have declared: notes that this part uses it
+    fn used(name: String): String {
+        part.uses.add(name)
+        return name
+    }
+
+    // Makes [name], declared in C as [declaration], known to every part
+    fn declareC(name: String, declaration: String) {
+        declarations[name] = "ZYN_DECL {declaration};"
+    }
+
+    // Goes on in the part of the file with this number, or in a new one if it's full
+    fn startPart(number: Int) {
+        let current = openParts[number]
+        if current != null && current.code.length < PART_SIZE {
+            part = current
+            return
+        }
+        let count = partCounts[number] ?? 0
+        partCounts[number] = count + 1
+        part = CPart(if count == 0 { "{number}" } else { "{number}_{count}" })
+        openParts[number] = part
+        parts.add(part)
     }
 
     fn addShape(cName: String, key: ShapeKey, typeName: String, name: String, params: List<Param>, isVariant: Bool, show: FnNode? = null) {
@@ -531,15 +574,17 @@ class NativeCompiler(let checker: Checker, let file: String) {
             shapeShows.add(Pair("zts_{cName}", show))
             toString = ", zts_{cName}"
         }
-        shapeText.appendLine("static const ZynShape {cName} = \{{cString(typeName)}, {cString(name)}, {params.size}, {fields}, {isVariant}{toString}\};")
+        declareC(cName, "const ZynShape {cName}")
+        shapeText.appendLine("ZYN_DEF const ZynShape {cName} = \{{cString(typeName)}, {cString(name)}, {params.size}, {fields}, {isVariant}{toString}\};")
         if params.isEmpty() {
             // A variant without fields never changes, so there's one of it, made here rather than at each use
-            shapeText.appendLine("static ZynRecord {cName}_one = \{&{cName}\};")
+            declareC("{cName}_one", "ZynRecord {cName}_one")
+            shapeText.appendLine("ZYN_DEF ZynRecord {cName}_one = \{&{cName}\};")
         }
     }
 
     // A variant without fields: the one made with its shape
-    fn constantVariant(key: ShapeKey?, at: Pos): String = "((ZynVal)\{.tag = ZYN_RECORD, .p = &{shape(key, at)}_one\})"
+    fn constantVariant(key: ShapeKey?, at: Pos): String = "((ZynVal)\{.tag = ZYN_RECORD, .p = &{used("{shape(key, at)}_one")}\})"
 
     // The toString()s of data types and enums, and the C functions that call them for printing
     let shapeShows = mutableListOf<Pair<String, FnNode>>()
@@ -561,11 +606,11 @@ class NativeCompiler(let checker: Checker, let file: String) {
         if key == null {
             compileError("This type was never declared", at)
         }
-        return shapes[key] ?? compileError("This type was never declared", at)
+        return used(shapes[key] ?? compileError("This type was never declared", at))
     }
 
     // The C name of a top-level fn or extension function
-    fn cName(f: FnNode): String = fnNames[f.id] ?? extensionNames[f.id] ?? compileError("'{f.name}' was never declared", f.pos)
+    fn cName(f: FnNode): String = used(fnNames[f.id] ?? extensionNames[f.id] ?? compileError("'{f.name}' was never declared", f.pos))
 
     // The prefix for a file's C names: none for the main file, m1_, m2_, ... for the others
     fn prefix(fileKey: String): String = if fileKey == "" { "" } else { "m{fileNumbers[fileKey] ?? 0}_" }
@@ -575,8 +620,6 @@ class NativeCompiler(let checker: Checker, let file: String) {
     fn newGen(name: String, topLevel: Bool = false, returnCType: String = "void", cellNames: Map<String, Bool> = mutableMapOf<String, Bool>(), boxedReturn: Bool = false, unitReturn: Bool = false): FnGen =
         FnGen(this, name, topLevel, returnCType, cellNames, boxedReturn, unitReturn, currentFile)
 
-    // Compiles a program's files (the prelude, the imported files in the order they first run, then the main file) to
-    // the text of one C file. With [testMode], main() runs the main file's tests instead
     // The C arrays of [resources], and the table main() hands the runtime
     fn resourceTable(): String {
         if resources.isEmpty() {
@@ -591,7 +634,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
         return sb.toString()
     }
 
-    fn compile(files: List<ProgramFile>, testMode: Bool): String {
+    // Compiles a program's files (the prelude, the imported files in the order they first run, then the main file) to C.
+    // With [testMode], main() runs the main file's tests instead
+    fn compile(files: List<ProgramFile>, testMode: Bool): CProgram {
         var main = files[0]
         for f in files {
             if f.key == "" {
@@ -619,12 +664,30 @@ class NativeCompiler(let checker: Checker, let file: String) {
                 }
             }
         }
-        let body = StringBuilder()
         for f in files {
+            for s in f.statements {
+                match s {
+                    FnDecl(fnNode) -> declareC(cName(fnNode), prototype(fnNode, ""))
+                    LetStmt(d) -> declareC(global(d).c, "{global(d).storage} {global(d).c}")
+                    _ -> {}
+                }
+            }
+            if f.key != "" {
+                let init = "zyn_init_{numberOf(f)}"
+                declareC(init, "void {init}(void)")
+            }
+        }
+        for f in files {
+            startPart(numberOf(f))
             currentFile = f.key
             for s in f.statements {
                 match s {
-                    FnDecl(fnNode) -> body.append(function(fnNode))
+                    FnDecl(fnNode) -> {
+                        startPart(numberOf(f))
+                        let code = function(fnNode)
+                        part.code.append(code)
+                    }
+                    LetStmt(d) -> part.globals.add(global(d))
                     _ -> {}
                 }
             }
@@ -632,52 +695,117 @@ class NativeCompiler(let checker: Checker, let file: String) {
         currentFile = ""
         compileClasses()
         for f in files {
+            startPart(numberOf(f))
             currentFile = f.key
-            body.append(runFunction(f))
+            let code = runFunction(f)
+            part.code.append(code)
         }
         currentFile = ""
         if testMode {
-            body.append(testFunctions(main))
+            let code = testFunctions(main)
+            part.code.append(code)
         }
+        // main() goes with the main file's code, and the shapes and classes in a part of their own
+        let last = part
+        part = typesPart
+        part.code.append(shapeText.toString()).append(classTables.toString()).append(shapeShowFunctions())
+        parts.add(part)
+        part = last
+        for p in parts {
+            declareC("zyn_roots_{p.name}", "void zyn_roots_{p.name}(void)")
+            used("zyn_roots_{p.name}")
+        }
+        part.code.append(mainFunction(main, testMode))
+        return program()
+    }
 
-        out.appendLine("// Generated by Zyn {ZYN_VERSION} from {file}. Don't edit; change the .zyn file instead.")
-        out.appendLine("#include \"zyn.h\"")
+    fn global(d: LetDecl): NVar {
+        let v = globals[d.id] ?? compileError("'{d.name}' was never declared", d.pos)
+        used(v.c)
+        return v
+    }
+
+    fn numberOf(f: ProgramFile): Int = fileNumbers[if f.key == "" { file } else { f.name }] ?? 0
+
+    // The parts as one C file, and as several
+    fn program(): CProgram {
+        let head = StringBuilder()
+        head.appendLine("// Generated by Zyn {ZYN_VERSION} from {file}. Don't edit; change the .zyn file instead.")
+        head.appendLine("#include \"zyn.h\"")
         // cimport: the C headers, found next to the program, in the project's include folders or the system's
         if nc_usesC() {
-            out.appendLine("#include <string.h>")
+            head.appendLine("#include <string.h>")
             for h in checker.cHeaders {
-                out.appendLine("#include \"{h.header.replace("\\", "/").replace("\"", "")}\"")
+                head.appendLine("#include \"{h.header.replace("\\", "/").replace("\"", "")}\"")
             }
         }
-        out.appendLine("")
-        for lit in literals {
-            out.appendLine("static ZynString* {lit};")
+        let start = head.toString()
+        let texts = parts.map({ p -> partText(p) })
+
+        let one = StringBuilder()
+        one.append(start)
+        one.append("""
+            // One C file, or several to compile at the same time: with -DZYN_PARTS=4 -DZYN_PART=0 (then 1, 2 and 3) it's
+            // the code of about every fourth part
+            #ifdef ZYN_PARTS
+            #define ZYN_HAS(n) ((n) % ZYN_PARTS == ZYN_PART)
+            #define ZYN_DECL extern
+            #define ZYN_DEF
+            #else
+            #define ZYN_HAS(n) 1
+            #define ZYN_DECL static
+            #define ZYN_DEF static
+            #endif
+
+            """)
+        for _, d in declarations {
+            one.appendLine(d)
         }
-        out.append(shapeText.toString())
-        for _, v in globals {
-            out.appendLine("static {v.storage} {v.c};")
+        for i, text in texts {
+            one.append("\n#if ZYN_HAS({i})\n").append(text).append("#endif\n")
         }
-        for f in files {
-            for s in f.statements {
-                match s {
-                    FnDecl(fnNode) -> out.appendLine(prototype(fnNode, "") + ";")
-                    _ -> {}
+        return CProgram(asciiNames(one.toString()), {
+            parts.mapIndexed({ i, p ->
+                let sb = StringBuilder()
+                sb.append(start).append("#define ZYN_DECL extern\n#define ZYN_DEF\n")
+                for name in p.uses {
+                    let d = declarations[name]
+                    if d != null {
+                        sb.appendLine(d)
+                    }
                 }
+                sb.append(texts[i])
+                RuntimeFile("part-{p.name}.c", asciiNames(sb.toString()))
+            })
+        }, nc_usesC())
+    }
+
+    // The C code of a part, and what it gives the garbage collector: its variables that may point into the heap
+    fn partText(p: CPart): String {
+        let sb = StringBuilder()
+        if p.literals.isNotEmpty() {
+            sb.appendLine("static ZynString* zs_{p.name}[{p.literals.size}];")
+        }
+        for v in p.globals {
+            sb.appendLine("ZYN_DEF {v.storage} {v.c};")
+        }
+        sb.append(p.prototypes.toString())
+        sb.append(p.code.toString())
+        sb.appendLine("ZYN_DEF void zyn_roots_{p.name}(void) \{")
+        if p.literals.isNotEmpty() {
+            sb.appendLine("    zyn_gc_root(zs_{p.name}, sizeof zs_{p.name});")
+        }
+        for v in p.globals {
+            if v.storage == "ZynVal" || v.storage == "ZynString*" {
+                sb.appendLine("    zyn_gc_root(&{v.c}, sizeof {v.c});")
             }
         }
-        for f in files {
-            if f.key != "" {
-                out.appendLine("static void zyn_init_{fileNumbers[f.name] ?? 0}(void);")
-            }
-        }
-        out.append(classPrototypes.toString())
-        out.append(classTables.toString())
-        out.append(lambdaPrototypes.toString())
-        out.appendLine("")
-        out.append(lambdaBodies.toString())
-        out.append(classBodies.toString())
-        out.append(shapeShowFunctions())
-        out.append(body.toString())
+        sb.appendLine("\}")
+        return sb.toString()
+    }
+
+    fn mainFunction(main: ProgramFile, testMode: Bool): String {
+        let out = StringBuilder()
         out.appendLine("static const char* const zyn_file_names[] = \{{fileNames.joinToString(", ", { n -> cString(n) })}\};")
         out.append(resourceTable())
         out.appendLine("")
@@ -697,14 +825,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
         if fullTrace {
             out.appendLine("    zyn_full_trace = true;")
         }
-        // Globals that may point into the heap, for the garbage collector
-        for lit in literals {
-            out.appendLine("    zyn_gc_root(&{lit}, sizeof {lit});")
-        }
-        for _, v in globals {
-            if v.storage == "ZynVal" || v.storage == "ZynString*" {
-                out.appendLine("    zyn_gc_root(&{v.c}, sizeof {v.c});")
-            }
+        // Variables that may point into the heap, for the garbage collector
+        for p in parts {
+            out.appendLine("    zyn_roots_{p.name}();")
         }
         if testMode {
             let n = main.statements.count({ s -> s is TestDecl })
@@ -721,7 +844,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
             out.appendLine("    return zyn_start(zyn_run);")
         }
         out.appendLine("\}")
-        return asciiNames(out.toString())
+        return out.toString()
     }
 
     // Things the type checker allows that the compilers can't handle yet
@@ -745,7 +868,11 @@ class NativeCompiler(let checker: Checker, let file: String) {
             match stmt {
                 FnDecl(fnNode) -> {
                     if fnNode.receiver != null {
-                        extensionNames[fnNode.id] = "zx_{fnNode.name}_{extensionNames.size}"
+                        // (Numbered by name: one more elsewhere doesn't change the others' names)
+                        let name = "zx_{pre}{fnNode.name}"
+                        let n = extensionCounts[name] ?? 0
+                        extensionCounts[name] = n + 1
+                        extensionNames[fnNode.id] = "{name}_{n}"
                     } else {
                         fnNames[fnNode.id] = "zf_{pre}{fnNode.name}"
                     }
@@ -860,7 +987,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
             params.add("{cType(p.type, f.pos)} {if suffix.isEmpty() { "p{i}" } else { "zl_{p.name}_{i}" }}")
         }
         let list = if params.isEmpty() { "void" } else { params.joinToString(", ") }
-        return "static {cReturn(sig.ret, f.pos)} {cName(f)}{suffix}({list})"
+        return "{cReturn(sig.ret, f.pos)} {cName(f)}{suffix}({list})"
     }
 
     // Each fn becomes a body function and a wrapper that counts how deep calls go
@@ -878,7 +1005,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         }
 
         let sb = StringBuilder()
-        sb.appendLine(prototype(f, "_body") + " \{")
+        sb.appendLine("static " + prototype(f, "_body") + " \{")
         if f.expressionBody {
             let e = singleExpr(f.body)
             let value = gen.expr(e)
@@ -903,7 +1030,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
             argList.add("p{i}")
         }
         let args = argList.joinToString(", ")
-        sb.appendLine(prototype(f, "") + " \{")
+        sb.appendLine("ZYN_DEF " + prototype(f, "") + " \{")
         sb.appendLine("    ZYN_PUSH(frame, {cString(f.name)});")
         sb.appendLine("    zyn_enter({ln(f.pos)});")
         if ret == "void" {
@@ -931,10 +1058,10 @@ class NativeCompiler(let checker: Checker, let file: String) {
         // The prelude's top-level values first (like the object power asserts use), wherever the program starts
         let prelude = fileNumbers[PRELUDE_FILE]
         if fileKey != PRELUDE_FILE && prelude != null {
-            sb.appendLine("    zyn_init_{prelude}();")
+            sb.appendLine("    {used("zyn_init_{prelude}")}();")
         }
         for f in checker.importsOf[fileKey] ?? [] {
-            sb.appendLine("    zyn_init_{fileNumbers[f] ?? 0}();")
+            sb.appendLine("    {used("zyn_init_{fileNumbers[f] ?? 0}")}();")
         }
     }
 
@@ -946,7 +1073,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         if isMain {
             sb.appendLine("static void zyn_run(void) \{")
         } else {
-            sb.appendLine("static void zyn_init_{fileNumbers[f.name] ?? 0}(void) \{")
+            sb.appendLine("ZYN_DEF void zyn_init_{numberOf(f)}(void) \{")
             sb.appendLine("    static bool started = false;")
             sb.appendLine("    if (started) return;")
             sb.appendLine("    started = true;")
@@ -967,7 +1094,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
                 // fn main() or fn main(args: List<String>)
                 // (Line 0: traces don't show the top level calling main)
                 sb.appendLine("    zyn_at(0);")
-                sb.appendLine(if main.params.size == 1 { "    (void)zf_main(zs_fn_args__(0));" } else { "    (void)zf_main();" })
+                sb.appendLine("    (void){cName(main)}({if main.params.size == 1 { "zs_fn_args__(0)" } else { "" }});")
             }
         }
         sb.appendLine("\}")
@@ -1057,7 +1184,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         return result
     }
 
-    fn methodFn(m: MethodInfo): String = "zm_{cls(m.owner)}_{m.decl().name}"
+    fn methodFn(m: MethodInfo): String = used("zm_{cls(m.owner)}_{m.decl().name}")
 
     // A class's part of its C names: its name, or for a class whose name another file's class has, its key
     // made a C name (Box@grid is Box__grid)
@@ -1080,30 +1207,37 @@ class NativeCompiler(let checker: Checker, let file: String) {
         } })
         for info in infos {
             if !info.isInterface() {
-                classPrototypes.appendLine("static const ZynClass zclass_{cls(info)};")
-                classPrototypes.appendLine("static ZynVal zc_{cls(info)}(ZynVal* args);")
-                classPrototypes.appendLine("static void zi_{cls(info)}(ZynVal self, ZynVal* args);")
+                let n = cls(info)
+                declareC("zclass_{n}", "const ZynClass zclass_{n}")
+                declareC("zc_{n}", "ZynVal zc_{n}(ZynVal* args)")
+                declareC("zi_{n}", "void zi_{n}(ZynVal self, ZynVal* args)")
             }
             for _, m in info.methods {
                 if !m.decl().isAbstract {
-                    classPrototypes.appendLine("static ZynVal {methodFn(m)}(ZynVal self, ZynVal* args);")
+                    declareC(methodFn(m), "ZynVal {methodFn(m)}(ZynVal self, ZynVal* args)")
                 }
             }
         }
         for info in infos {
             for _, m in info.methods {
                 if !m.decl().isAbstract {
-                    method(info, m)
+                    startPart(fileNumbers[m.decl().pos.file] ?? 0)
+                    let code = method(info, m)
+                    part.code.append(code)
                 }
             }
             if !info.isInterface() {
-                constructor(info)
+                startPart(fileNumbers[info.decl.pos.file] ?? 0)
+                let code = constructor(info)
+                part.code.append(code)
                 classTable(info)
             }
         }
     }
 
     fn classTable(info: ClassInfo) {
+        let codePart = part
+        part = typesPart
         let n = cls(info)
         let type = info.type()
         let vtable = mutableListOf<String>()
@@ -1128,20 +1262,21 @@ class NativeCompiler(let checker: Checker, let file: String) {
         let fieldsName = if fields.isEmpty() { "NULL" } else { "zclass_{n}_fields" }
         let ts = toStringOf(info)
         let toString = if ts != null { methodFn(ts) } else { "NULL" }
-        t.appendLine("static const ZynClass zclass_{n} = \{{cString(info.key)}, {supers.size}, {supersName}, {fields.size}, {fieldsName}, zclass_{n}_vtable, {toString}\};")
+        t.appendLine("ZYN_DEF const ZynClass zclass_{n} = \{{cString(info.key)}, {supers.size}, {supersName}, {fields.size}, {fieldsName}, zclass_{n}_vtable, {toString}\};")
+        part = codePart
     }
 
     // A method: `this` and boxed arguments in, a boxed result out
-    fn method(info: ClassInfo, m: MethodInfo) {
+    fn method(info: ClassInfo, m: MethodInfo): String {
         let decl = m.decl()
         let sig = checker.methodSigOf(m).varargsAsLists()
         let unit = isUnitType(sig.ret)
         let gen = newGen(decl.name, returnCType = "ZynVal", cellNames = capturedInside(decl.body.statements), boxedReturn = true, unitReturn = unit)
         gen.thisVar = NVar("self", info.type(), "ZynVal")
-        let sb = classBodies
+        let sb = StringBuilder()
         // The method's frame for traces: the wrapper keeps it while the body runs
         sb.appendLine("static ZynVal {methodFn(m)}_body(ZynVal self, ZynVal* args);")
-        sb.appendLine("static ZynVal {methodFn(m)}(ZynVal self, ZynVal* args) \{")
+        sb.appendLine("ZYN_DEF ZynVal {methodFn(m)}(ZynVal self, ZynVal* args) \{")
         sb.appendLine("    ZYN_PUSH(frame, {cString(traceTypeName(info.decl.name) + "." + decl.name)});")
         sb.appendLine("    ZynVal result = {methodFn(m)}_body(self, args);")
         sb.appendLine("    ZYN_POP(frame);")
@@ -1173,10 +1308,11 @@ class NativeCompiler(let checker: Checker, let file: String) {
         }
         sb.appendLine("\}")
         sb.appendLine("")
+        return sb.toString()
     }
 
     // zc_Name makes the object and runs zi_Name: the superclass's zi first, then the properties and init blocks in order
-    fn constructor(info: ClassInfo) {
+    fn constructor(info: ClassInfo): String {
         let decl = info.decl
         let n = cls(info)
         let sig = info.ctorSig ?? compileError("This class was never type-checked", decl.pos)
@@ -1190,10 +1326,10 @@ class NativeCompiler(let checker: Checker, let file: String) {
         }
         let gen = newGen(n, cellNames = capturedInside(code))
         gen.thisVar = NVar("self", info.type(), "ZynVal")
-        let sb = classBodies
+        let sb = StringBuilder()
         // The constructor's frame for traces, named after the class
         sb.appendLine("static void zi_{n}_body(ZynVal self, ZynVal* args);")
-        sb.appendLine("static void zi_{n}(ZynVal self, ZynVal* args) \{")
+        sb.appendLine("ZYN_DEF void zi_{n}(ZynVal self, ZynVal* args) \{")
         sb.appendLine("    ZYN_PUSH(frame, {cString(traceTypeName(decl.name))});")
         sb.appendLine("    zi_{n}_body(self, args);")
         sb.appendLine("    ZYN_POP(frame);")
@@ -1217,7 +1353,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         if ref != null && sup != null {
             let supSig = sup.ctorSig ?? compileError("This class was never type-checked", sup.decl.pos)
             let superArgs = gen.orderedArgs(supSig.params.map({ p -> p.name }), ref.args ?? [], ref.named, sup.decl.params.map({ cp -> cp.param.default }), ref.pos)
-            sb.appendLine("    {superArgs.text}zyn_at({ln(ref.pos)}); zi_{cls(sup)}(self, {superArgs.ctype});")
+            sb.appendLine("    {superArgs.text}zyn_at({ln(ref.pos)}); {used("zi_{cls(sup)}")}(self, {superArgs.ctype});")
         }
         for i in 0..<decl.params.size {
             let cp = decl.params[i]
@@ -1234,47 +1370,48 @@ class NativeCompiler(let checker: Checker, let file: String) {
         }
         sb.appendLine("\}")
         sb.appendLine("")
-        sb.appendLine("static ZynVal zc_{n}(ZynVal* args) \{")
-        sb.appendLine("    ZynVal self = zyn_object(&zclass_{n});")
+        sb.appendLine("ZYN_DEF ZynVal zc_{n}(ZynVal* args) \{")
+        sb.appendLine("    ZynVal self = zyn_object(&{used("zclass_{n}")});")
         sb.appendLine("    zi_{n}(self, args);")
         sb.appendLine("    return self;")
         sb.appendLine("\}")
         sb.appendLine("")
+        return sb.toString()
     }
 
     fn literal(s: String): String {
-        let name = "zs_{literals.size}"
-        literals.add(name)
-        return "zyn_lit(&{name}, {cString(s)}, {utf8Length(s)})"
+        let index = part.literals[s] ?? part.literals.size
+        part.literals[s] = index
+        return "zyn_lit(&zs_{part.name}[{index}], {cString(s)}, {utf8Length(s)})"
     }
 
     // A fn used as a value: a small C function that unboxes the arguments and calls it
     fn fnRef(f: FnNode): String {
         let c = cName(f)
-        let existing = fnRefs[c]
+        let existing = part.fnRefs[c]
         if existing != null {
             return existing
         }
         let sig = fnSig(f)
-        let name = "zfref_{c}"
+        let name = "zfref_{part.name}_{c}"
         let argList = mutableListOf<String>()
         for i in 0..<sig.params.size {
             argList.add(adapt("args[{i}]", "ZynVal", cType(sig.params[i].type, f.pos)))
         }
         let args = argList.joinToString(", ")
         let ret = cReturn(sig.ret, f.pos)
-        lambdaPrototypes.appendLine("static ZynVal {name}(ZynFn* self, ZynVal* args);")
-        lambdaBodies.appendLine("static ZynVal {name}(ZynFn* self, ZynVal* args) \{")
-        lambdaBodies.appendLine("    (void)self; (void)args;")
+        part.prototypes.appendLine("static ZynVal {name}(ZynFn* self, ZynVal* args);")
+        part.code.appendLine("static ZynVal {name}(ZynFn* self, ZynVal* args) \{")
+        part.code.appendLine("    (void)self; (void)args;")
         if ret == "void" {
-            lambdaBodies.appendLine("    {c}({args});")
-            lambdaBodies.appendLine("    return zyn_v_unit();")
+            part.code.appendLine("    {c}({args});")
+            part.code.appendLine("    return zyn_v_unit();")
         } else {
-            lambdaBodies.appendLine("    return {adapt("{c}({args})", ret, "ZynVal")};")
+            part.code.appendLine("    return {adapt("{c}({args})", ret, "ZynVal")};")
         }
-        lambdaBodies.appendLine("\}")
-        lambdaBodies.appendLine("")
-        fnRefs[c] = name
+        part.code.appendLine("\}")
+        part.code.appendLine("")
+        part.fnRefs[c] = name
         return name
     }
 }
@@ -1377,10 +1514,9 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             return local
         }
         let id = (nc.fileGlobals[fileKey] ?? mutableMapOf<String, Int>())[name]
-        if id != null {
-            return nc.globals[id]
-        }
-        return null
+        let global = nc.globals[id ?? return null] ?? return null
+        nc.used(global.c)
+        return global
     }
 
     // Local variables (not globals) that a lambda may capture
@@ -1404,7 +1540,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         scopes.removeAt(scopes.size - 1)
     }
 
-    fn global(d: LetDecl): NVar = nc.globals[d.id] ?? compileError("'{d.name}' was never declared", d.pos)
+    fn global(d: LetDecl): NVar = nc.global(d)
 
     // ---- Statements ----
 
@@ -1874,15 +2010,16 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             CharLit(value, _, _) -> return "((uint32_t){value.code})"
             StringLit(value, _, _) -> return nc.literal(value)
             StringTemplate(parts, _, _) -> {
-                let sb = fresh("sb")
-                let pieces = mutableListOf<String>()
-                for part in parts {
-                    match part {
-                        ExprChunk(x) -> pieces.add("zyn_sb_add(&{sb}, {toStr(x)});")
-                        TextChunk(text) -> pieces.add("zyn_sb_add_bytes(&{sb}, {cString(text)}, {utf8Length(text)});")
-                    }
+                let pieces = parts.map({ part -> match part {
+                    ExprChunk(x) -> toStr(x)
+                    TextChunk(text) -> nc.literal(text)
+                } })
+                if pieces.size == 1 {
+                    return pieces[0]
                 }
-                return "(\{ ZynBuilder {sb}; zyn_sb_init(&{sb}); {pieces.joinToString(" ")} zyn_sb_done(&{sb}); \})"
+                // Each piece's text in turn, then all of them as one string
+                let texts = fresh("t")
+                return "(\{ ZynString* {texts}[{pieces.size}]; {pieces.mapIndexed({ i, piece -> "{texts}[{i}] = {piece}; " }).joinToString("")}zyn_text({pieces.size}, {texts}); \})"
             }
             Unary(op, operand, at, _) -> {
                 if op.type == MINUS {
@@ -1898,6 +2035,15 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             ListLit(items, _, _) -> {
                 if items.isEmpty() {
                     return "zyn_list_lit(0, NULL)"
+                }
+                // Many string literals are a constant table: less C, and less to run, than making each one
+                let texts = items.mapNotNull({ item -> match item {
+                    StringLit(value, _, _) -> value
+                    _ -> null
+                } })
+                if texts.size == items.size && texts.size >= 8 {
+                    let table = fresh("t")
+                    return "(\{ static const ZynText {table}[] = \{{texts.joinToString(", ", { t -> "\{{cString(t)}, {utf8Length(t)}\}" })}\}; zyn_list_texts({texts.size}, {table}); \})"
                 }
                 return "zyn_list_lit({items.size}, (ZynVal[])\{{items.joinToString(", ", { item -> boxed(item) })}\})"
             }
@@ -2272,7 +2418,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 ClassTarget(info) -> {
                     let ctor = info.ctorSig ?? compileError("This class was never type-checked", c.pos)
                     let args = orderedArgs(ctor.params.map({ p -> p.name }), c.args, c.named, info.decl.params.map({ cp -> cp.param.default }), c.pos)
-                    return Code("(\{ {args.text}zyn_at({ln(c.pos)}); zc_{nc.cls(info)}({args.ctype}); \})", "ZynVal")
+                    return Code("(\{ {args.text}zyn_at({ln(c.pos)}); {nc.used("zc_{nc.cls(info)}")}({args.ctype}); \})", "ZynVal")
                 }
                 _ -> return Code(constructorCall(c, targetKey(target)), "ZynVal")
             }
@@ -2386,7 +2532,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let recvType = sig.receiver ?? compileError("'{decl.name}' has no receiver", c.pos)
         let recvC = cType(recvType, c.pos)
         let ret = nc.cReturn(sig.ret, c.pos)
-        let f = nc.extensionNames[decl.id] ?? compileError("'{decl.name}' was never declared", c.pos)
+        let f = nc.cName(decl)
         var safe = false
         match c.callee {
             Get(_, _, _, isSafe, _) -> safe = isSafe
@@ -2526,7 +2672,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             captureVars["this"] = tv
         }
         let sortedNames = captureNames.sorted()
-        let cName = fresh("zlam")
+        let cName = fresh("zlam_{nc.part.name}")
         let paramTypes = match type {
             FnType(ps, _) -> ps
             _ -> []
@@ -2601,8 +2747,8 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         sb.appendLine("\}")
         sb.appendLine("")
-        nc.lambdaPrototypes.appendLine("static ZynVal {cName}(ZynFn* self, ZynVal* args);")
-        nc.lambdaBodies.append(sb.toString())
+        nc.part.prototypes.appendLine("static ZynVal {cName}(ZynFn* self, ZynVal* args);")
+        nc.part.code.append(sb.toString())
 
         let caps = mutableListOf<String>()
         for n in sortedNames {

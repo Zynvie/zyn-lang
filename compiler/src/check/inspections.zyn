@@ -506,6 +506,22 @@ fn camelCase(name: String, upper: Bool): String {
     return out.toString()
 }
 
+// Where the declarations of each file are used: [definitions] and [implicitUses] (uses the code doesn't write, like a
+// Schema<T> parameter passed along by the compiler), both from a use to its declaration, as file -> declaration -> uses
+fn usesByFile(definitions: Map<Pos, Pos>, implicitUses: Map<Pos, Pos>): Map<String, MutableMap<Pos, MutableList<Pos>>> {
+    let byFile = mutableMapOf<String, MutableMap<Pos, MutableList<Pos>>>()
+    for found in [definitions, implicitUses] {
+        for at, decl in found {
+            let inFile = byFile[decl.file] ?? mutableMapOf<Pos, MutableList<Pos>>()
+            byFile[decl.file] = inFile
+            let ofDecl = inFile[decl] ?? mutableListOf<Pos>()
+            inFile[decl] = ofDecl
+            ofDecl.add(at)
+        }
+    }
+    return byFile
+}
+
 class Inspector(
     // The file inspected, and its text (for quick fixes: only when the parser noted where its nodes end)
     let file: String,
@@ -516,8 +532,8 @@ class Inspector(
     let divergingThen: Map<Int, Bool>,
     // The variants of an enum, by its name (empty for other names)
     let enumVariants: (String) -> List<String>,
-    // Uses the code doesn't write, like a Schema<T> parameter passed along by the compiler: use -> declaration
-    let implicitUses: Map<Pos, Pos> = mapOf(),
+    // Each declaration in this file -> where it's used (see usesByFile)
+    let uses: MutableMap<Pos, MutableList<Pos>> = mutableMapOf(),
 ) {
     let problems = mutableListOf<Problem>()
     // How far each problem's code goes: the node it ends with, by the problem's position
@@ -527,8 +543,6 @@ class Inspector(
     var deprecations: Map<Pos, Deprecation> = mapOf()
 
     let lines: List<String> = (source ?? "").split("\n")
-    // Each declaration in this file -> where it's used
-    let uses = mutableMapOf<Pos, MutableList<Pos>>()
     // Where a variable is assigned to (`x = ...`, `x += ...`), and where a function is called by name
     let assignedAt = mutableMapOf<Pos, Bool>()
     let calledAt = mutableMapOf<Pos, Bool>()
@@ -548,20 +562,6 @@ class Inspector(
     let imports = mutableListOf<Stmt>()
 
     fn run(program: List<Stmt>) {
-        for use, decl in definitions {
-            if decl.file == file {
-                let list = uses[decl] ?? mutableListOf<Pos>()
-                list.add(use)
-                uses[decl] = list
-            }
-        }
-        for use, decl in implicitUses {
-            if decl.file == file {
-                let list = uses[decl] ?? mutableListOf<Pos>()
-                list.add(use)
-                uses[decl] = list
-            }
-        }
         // Every name used, for unused imports
         let visitor = NodeVisitor({ e -> noteNames(e) }, { t -> match t {
             NamedType(n, _, _, p) -> {

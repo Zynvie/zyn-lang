@@ -15,7 +15,7 @@ Native builds compile Zyn to C, which [Zig](https://ziglang.org)'s C compiler tu
 
 The compiler that turns your program into C is `zyn` itself, written in Zyn (it's in `compiler/` in Zyn's repository). Building a program takes well under a second plus Zig's time.
 
-Zyn's C runtime is compiled once for each system you build for, and kept in `~/.zyn/cache/native`. After that, a build compiles only your program, so it takes a fraction of a second. The first build of a program that uses [std.http](http.md) takes a few seconds longer, for the copy of Mbed TLS that gives it HTTPS. The cache is compiled again by itself when Zyn or Zig changes, and it's safe to delete.
+Zyn's C runtime is compiled once for each system you build for, and kept in `~/.zyn/cache/native`. After that, a build compiles only your program, so it takes a fraction of a second. A big program is compiled in parts, on all of the computer's cores, and building it again only compiles the parts that changed. The first build of a program that uses [std.http](http.md) takes a few seconds longer, for the copy of Mbed TLS that gives it HTTPS. The cache is compiled again by itself when Zyn or Zig changes, and it's safe to delete.
 
 Zyn uses, in this order: `$ZYN_ZIG`, a `zig` on your `PATH`, its own downloaded copy, or the `ziglang` Python package. `ZYN_NO_ZIG_DOWNLOAD=1` turns the download off.
 

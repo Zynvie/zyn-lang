@@ -30,9 +30,7 @@ static ZynList* items(ZynVal seq) {
 }
 
 static ZynList* copy(ZynList* l) {
-    ZynList* c = zyn_list_new(l->len);
-    for (int64_t i = 0; i < l->len; i++) zyn_list_push(c, l->items[i]);
-    return c;
+    return zyn_list_lit(l->len, l->items).p;
 }
 
 _Noreturn static void fail(const char* message, int line) { zyn_error("Runtime error", message, line); }
@@ -475,6 +473,7 @@ void zs_list_insert__iv(ZynVal list, int64_t index, ZynVal item, int line) {
         fail(msg, line);
     }
     zyn_list_push(l, item);
+    zyn_list_own(l);
     memmove(l->items + index + 1, l->items + index, sizeof(ZynVal) * (size_t)(l->len - 1 - index));
     l->items[index] = item;
 }
@@ -482,6 +481,7 @@ void zs_list_insert__iv(ZynVal list, int64_t index, ZynVal item, int line) {
 ZynVal zs_list_removeAt__i(ZynVal list, int64_t index, int line) {
     ZynVal removed = zyn_list_get(list, index, line); /* checks the index */
     ZynList* l = list.p;
+    zyn_list_own(l);
     memmove(l->items + index, l->items + index + 1, sizeof(ZynVal) * (size_t)(l->len - 1 - index));
     l->len--;
     return removed;
@@ -494,7 +494,17 @@ bool zs_list_remove__v(ZynVal list, ZynVal item, int line) {
     return true;
 }
 
-void zs_list_clear__(ZynVal list, int line) { (void)line; ((ZynList*)list.p)->len = 0; }
+void zs_list_clear__(ZynVal list, int line) {
+    (void)line;
+    ZynList* l = list.p;
+    if (l->shared) {
+        /* A loop goes over the items: the list starts again with others */
+        l->items = NULL;
+        l->cap = 0;
+        l->shared = false;
+    }
+    l->len = 0;
+}
 
 /* ---- Ranges ---- */
 
@@ -546,11 +556,7 @@ int64_t zs_fn___splitMix__ii(int64_t seed, int64_t n, int line) {
 
 bool zs_map_containsKey__v(ZynVal map, ZynVal key, int line) {
     (void)line;
-    ZynMap* m = map.p;
-    for (int64_t i = 0; i < m->len; i++) {
-        if (!m->entries[i].removed && m->entries[i].key.tag == key.tag && zyn_eq(m->entries[i].key, key)) return true;
-    }
-    return false;
+    return zyn_map_has(map, key);
 }
 
 bool zs_map_contains__v(ZynVal map, ZynVal key, int line) { return zs_map_containsKey__v(map, key, line); }

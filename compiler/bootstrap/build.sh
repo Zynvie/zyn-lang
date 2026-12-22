@@ -58,8 +58,18 @@ case "$(uname -s)" in
 esac
 
 echo "Building zyn from zyn.c ..."
-(cd "$work" && "$@" cc -O2 -std=gnu11 -w -DZYN_TLS -Itls/include -Itls/library -o "$zyn" \
-    program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c zyn_net.c zyn_tls.c tls/library/*.c $libs)
+# zyn.c is compiled in eight parts at the same time (see ZYN_PARTS in it), next to the runtime
+flags="-O2 -std=gnu11 -w -DZYN_TLS -Itls/include -Itls/library"
+pids=""
+for i in 0 1 2 3 4 5 6 7; do
+    (cd "$work" && "$@" cc $flags -DZYN_PARTS=8 -DZYN_PART="$i" -c -o "part$i.o" program.c) &
+    pids="$pids $!"
+done
+for pid in $pids; do
+    wait "$pid"
+done
+(cd "$work" && "$@" cc $flags -o "$zyn" part?.o zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c zyn_net.c \
+    zyn_tls.c tls/library/*.c $libs)
 
 # compiler/src/check/builtins.zyn and gen/runtime.zyn hold lib/ and runtime/: they must be up to date
 if $update; then

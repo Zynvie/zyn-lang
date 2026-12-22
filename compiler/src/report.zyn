@@ -7,6 +7,20 @@ import explain.{errorCode}
 // The text of every file read so far, to show the line an error is on
 let sources = mutableMapOf<String, String>()
 
+// The lines of the file asked for last, and the text they're from: errors mostly come a file at a time
+var linesText = ""
+var linesOfText: List<String> = [""]
+
+// The lines of [file], as it was read
+fn sourceLines(file: String): List<String> {
+    let text = sources[file] ?? ""
+    if text != linesText {
+        linesOfText = text.lines()
+        linesText = text
+    }
+    return linesOfText
+}
+
 // Formats an error like this:
 //
 //     Syntax error: Unexpected character '$'
@@ -15,8 +29,7 @@ let sources = mutableMapOf<String, String>()
 //     3 | let x = $
 //       |         ^
 fn formatError(kind: String, message: String, pos: Pos): String {
-    let lines = sources.getOrDefault(pos.file, "").lines()
-    let lineText = if pos.line >= 1 && pos.line <= lines.size { lines[pos.line - 1] } else { "" }
+    let lineText = sourceLines(pos.file).getOrNull(pos.line - 1) ?? ""
     let gutter = " ".repeat("{pos.line}".length)
     let caretPad = StringBuilder()
     let chars = lineText.toList()

@@ -655,6 +655,11 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
     // `let total = price * count` and its uses -> the uses become `price * count`, and the declaration goes
     fn inlineVariable(cursor: Pos, out: MutableList<Intention>) {
         var found: LetDecl? = null
+        // What the names at the cursor were declared as
+        let atCursor = exprs.filter({ v -> onExpr(v, cursor) }).mapNotNull({ v -> match v {
+            Variable(_, p, _) -> c.definitions[p]
+            _ -> null
+        } })
         for p in places {
             if p.owner == null {
                 continue
@@ -664,7 +669,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
                     LetStmt(d) -> {
                         let nameAt = src.nextAfter(src.indexAt(d.pos))
                         let onName = nameAt >= 0 && cursor.line == d.pos.line && cursor.col >= src.tokens[nameAt].pos.col && cursor.col <= src.tokens[nameAt].pos.col + d.name.length
-                        if onName || exprs.any({ v -> isUseOf(v, d.pos) && onExpr(v, cursor) }) {
+                        if onName || atCursor.any({ decl -> same(decl, d.pos) }) {
                             found = d
                         }
                     }

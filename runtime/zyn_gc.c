@@ -8,7 +8,7 @@
  * the compiler's help to find pointers.
  *
  * The heap: small objects live in 256 KB chunks, each holding slots of one size (16, 32, 48, ... bytes).
- * A big object gets a region of its own. Chunks and regions start at multiples of 256 KB, and a hash table
+ * A big object gets a region of its own. Chunks and regions start at multiples of 256 KB, and a two-level table
  * maps each 256 KB segment to its chunk, so checking whether a word points into the heap is quick.
  *
  * "Atomic" objects (strings, arrays of numbers) hold no pointers, so they aren't scanned.
@@ -86,17 +86,18 @@ void zyn_cond_signal(ZynCond* c, bool all) {
 #endif
 
 #define CHUNK_SIZE ((uintptr_t)256 * 1024)
-#define SEGMENT(p) ((uintptr_t)(p) & ~(CHUNK_SIZE - 1))
 #define LARGE ((size_t)32 * 1024)
 
 /* Slot states */
 #define FREE 0
 #define USED 1
 #define MARKED 2
+#define LISTED 3 /* given back with zyn_free: on its class's free list */
 
 typedef struct Chunk {
     char* start;
     size_t size;   /* bytes per slot */
+    uint64_t inverse; /* 2^34 / size, rounded up, to divide by size with (see slot_of); 0 for a big object */
     size_t count;  /* slots */
     size_t region; /* bytes of memory, a multiple of CHUNK_SIZE */
     bool atomic;
@@ -111,23 +112,30 @@ static const size_t class_sizes[] = {
     2560, 3072, 4096, 5120, 6144, 8192, 10240, 12288, 16384, 20480, 24576, 32768,
 };
 #define NCLASSES ((int)(sizeof class_sizes / sizeof class_sizes[0]))
+/* The class of each size, by size / 16 rounded up */
+static uint8_t class_index[LARGE / 16 + 1];
 
-/* Free slots of each class, linked through their first word; [1] for atomic objects */
+/* Slots that zyn_free gave back, linked through their first word; [1] for atomic objects */
 static void* free_lists[2][NCLASSES];
-/* With threads, the sweep lists the chunks of each class with free slots instead, and a thread that needs slots
-   takes a whole chunk: it can then go through the chunk without the lock */
+/* The chunks of each class with free slots, from the sweep. A thread that needs slots takes a whole chunk: it can
+   then go through the chunk without the lock */
 static Chunk* partial[2][NCLASSES];
-/* The chunk the last slot of each class came from: a free list's slots mostly come a chunk at a time. The sweep
-   empties it, as it may delete the chunk */
-static Chunk* last_chunk[2][NCLASSES];
+/* The chunk each class allocates from without threads, and the first of its slots that may be free */
+static Chunk* current[2][NCLASSES];
+static size_t cursor[2][NCLASSES];
 
 static Chunk** chunks;
 static size_t nchunks, chunks_cap;
 
-/* Segment address → chunk: open addressing, rebuilt when chunks go away */
-static uintptr_t* table_keys;
-static Chunk** table_values;
-static size_t table_cap, table_count;
+/* Segment address → chunk, in two levels: the address's top bits choose a table, made when a chunk first needs it, and
+   the next LEAF_BITS bits the chunk in it. That covers the 48 bits that addresses have on 64-bit systems. */
+#define SEGMENT_BITS 18
+#define LEAF_BITS 15
+#define LEAF_SIZE ((size_t)1 << LEAF_BITS)
+#define TOP_SIZE (sizeof(void*) > 4 ? (size_t)1 << (48 - SEGMENT_BITS - LEAF_BITS) : (size_t)1)
+_Static_assert(USED == 1 && FREE == 0, "sweep relies on these");
+_Static_assert(((uintptr_t)1 << SEGMENT_BITS) == CHUNK_SIZE, "SEGMENT_BITS must match CHUNK_SIZE");
+static Chunk** segments[sizeof(void*) > 4 ? 1 << (48 - SEGMENT_BITS - LEAF_BITS) : 1];
 
 /* Globals that may hold pointers, registered by the generated code */
 typedef struct { void* p; size_t size; } Root;
@@ -200,46 +208,37 @@ static void region_free(void* p) {
 
 /* ---- The segment table ---- */
 
-static size_t hash(uintptr_t key) { return (size_t)((key / CHUNK_SIZE) * 0x9E3779B97F4A7C15ULL); }
-
-static void table_put(uintptr_t key, Chunk* c) {
-    if ((table_count + 1) * 2 > table_cap) {
-        size_t old_cap = table_cap;
-        uintptr_t* old_keys = table_keys;
-        Chunk** old_values = table_values;
-        table_cap = table_cap == 0 ? 256 : table_cap * 2;
-        table_keys = raw_alloc(sizeof(uintptr_t) * table_cap);
-        table_values = raw_alloc(sizeof(Chunk*) * table_cap);
-        memset(table_keys, 0, sizeof(uintptr_t) * table_cap);
-        table_count = 0;
-        for (size_t i = 0; i < old_cap; i++) if (old_keys[i] != 0) table_put(old_keys[i], old_values[i]);
-        free(old_keys);
-        free(old_values);
+/** Makes [c] (or NULL) the chunk of the [region] bytes from [start]. */
+static void set_segments(char* start, size_t region, Chunk* c) {
+    for (size_t offset = 0; offset < region; offset += CHUNK_SIZE) {
+        uint64_t n = (uint64_t)((uintptr_t)start + offset) >> SEGMENT_BITS;
+        size_t top = (size_t)(n >> LEAF_BITS);
+        if (top >= TOP_SIZE) {
+            fprintf(stderr, "Runtime error: memory at an address the garbage collector can't use\n");
+            exit(70);
+        }
+        if (segments[top] == NULL) {
+            segments[top] = calloc(LEAF_SIZE, sizeof(Chunk*));
+            if (segments[top] == NULL) {
+                fprintf(stderr, "Runtime error: out of memory\n");
+                exit(70);
+            }
+        }
+        segments[top][n & (LEAF_SIZE - 1)] = c;
     }
-    size_t i = hash(key) & (table_cap - 1);
-    while (table_keys[i] != 0 && table_keys[i] != key) i = (i + 1) & (table_cap - 1);
-    if (table_keys[i] == 0) table_count++;
-    table_keys[i] = key;
-    table_values[i] = c;
 }
 
-static Chunk* table_get(uintptr_t key) {
-    if (table_cap == 0) return NULL;
-    size_t i = hash(key) & (table_cap - 1);
-    while (table_keys[i] != 0) {
-        if (table_keys[i] == key) return table_values[i];
-        i = (i + 1) & (table_cap - 1);
-    }
-    return NULL;
+/** The chunk that [address] is in, or NULL. */
+static inline Chunk* chunk_of(uintptr_t address) {
+    if (address < heap_lo || address >= heap_hi) return NULL;
+    uint64_t n = (uint64_t)address >> SEGMENT_BITS;
+    Chunk** leaf = segments[n >> LEAF_BITS];
+    return leaf == NULL ? NULL : leaf[n & (LEAF_SIZE - 1)];
 }
 
-static void table_rebuild(void) {
-    memset(table_keys, 0, sizeof(uintptr_t) * table_cap);
-    table_count = 0;
-    for (size_t i = 0; i < nchunks; i++) {
-        Chunk* c = chunks[i];
-        for (uintptr_t s = 0; s < c->region; s += CHUNK_SIZE) table_put((uintptr_t)c->start + s, c);
-    }
+/** Which slot of [c] the byte at [offset] is in: offset / c->size (exact, as offset < 2^18 and size <= 2^15). */
+static inline size_t slot_of(const Chunk* c, uintptr_t offset) {
+    return (size_t)(((uint64_t)offset * c->inverse) >> 34);
 }
 
 /* ---- Chunks ---- */
@@ -248,6 +247,7 @@ static Chunk* new_chunk(size_t size, size_t count, size_t region, bool atomic, i
     Chunk* c = raw_alloc(sizeof(Chunk));
     c->start = region_alloc(region);
     c->size = size;
+    c->inverse = cls < 0 ? 0 : (((uint64_t)1 << 34) + size - 1) / size;
     c->count = count;
     c->region = region;
     c->atomic = atomic;
@@ -260,7 +260,7 @@ static Chunk* new_chunk(size_t size, size_t count, size_t region, bool atomic, i
         chunks = raw_grow(chunks, sizeof(Chunk*) * chunks_cap);
     }
     chunks[nchunks++] = c;
-    for (uintptr_t s = 0; s < region; s += CHUNK_SIZE) table_put((uintptr_t)c->start + s, c);
+    set_segments(c->start, region, c);
     if ((uintptr_t)c->start < heap_lo) heap_lo = (uintptr_t)c->start;
     if ((uintptr_t)c->start + region > heap_hi) heap_hi = (uintptr_t)c->start + region;
     heap_bytes += region;
@@ -270,19 +270,10 @@ static Chunk* new_chunk(size_t size, size_t count, size_t region, bool atomic, i
 
 static void delete_chunk(Chunk* c) {
     heap_bytes -= c->region;
+    set_segments(c->start, c->region, NULL);
     region_free(c->start);
     free(c->state);
     free(c);
-}
-
-/** Adds a new chunk's slots to its class's free list. */
-static void fill_free_list(Chunk* c) {
-    void** list = &free_lists[c->atomic][c->cls];
-    for (size_t i = c->count; i-- > 0;) {
-        void* slot = c->start + i * c->size;
-        *(void**)slot = *list;
-        *list = slot;
-    }
 }
 
 /* ---- Marking ---- */
@@ -300,11 +291,9 @@ static void push_mark(Chunk* c, size_t slot) {
 
 /** If [word] points into a live object that isn't marked yet, marks it (to be scanned later). */
 static inline void consider(uintptr_t word) {
-    if (word < heap_lo || word >= heap_hi) return;
-    Chunk* c = table_get(SEGMENT(word));
+    Chunk* c = chunk_of(word);
     if (c == NULL) return;
-    uintptr_t offset = word - (uintptr_t)c->start;
-    size_t slot = offset / c->size;
+    size_t slot = slot_of(c, word - (uintptr_t)c->start);
     if (slot >= c->count || c->state[slot] != USED) return;
     c->state[slot] = MARKED;
     if (!c->atomic) push_mark(c, slot);
@@ -319,12 +308,28 @@ static void scan(const char* from, const char* to) {
     }
 }
 
+/* Objects wait here a little before they're scanned, so the memory they're in is on its way to the cache by then */
+#define AHEAD 8
+
 static void drain(void) {
-    while (mark_len > 0) {
-        mark_len--;
-        Chunk* c = mark_chunks[mark_len];
-        char* obj = c->start + mark_slots[mark_len] * c->size;
-        scan(obj, obj + c->size);
+    struct { char* obj; size_t size; } waiting[AHEAD];
+    size_t first = 0, count = 0;
+    while (mark_len > 0 || count > 0) {
+        while (mark_len > 0 && count < AHEAD) {
+            mark_len--;
+            Chunk* c = mark_chunks[mark_len];
+            char* obj = c->start + mark_slots[mark_len] * c->size;
+            __builtin_prefetch(obj);
+            size_t at = (first + count) % AHEAD;
+            waiting[at].obj = obj;
+            waiting[at].size = c->size;
+            count++;
+        }
+        char* obj = waiting[first].obj;
+        size_t size = waiting[first].size;
+        first = (first + 1) % AHEAD;
+        count--;
+        scan(obj, obj + size);
     }
 }
 
@@ -346,6 +351,7 @@ typedef struct Thread {
     struct Thread* next;
 } Thread;
 
+static void start(void);
 static Thread main_thread;
 static Thread* threads;              /* every thread but the main one */
 static _Thread_local Thread* self;   /* NULL on a thread that isn't Zyn's */
@@ -390,7 +396,7 @@ __attribute__((noinline)) static void mark_roots(void) {
 
 static void sweep(void) {
     memset(free_lists, 0, sizeof free_lists);
-    memset(last_chunk, 0, sizeof last_chunk);
+    memset(current, 0, sizeof current);
     memset(partial, 0, sizeof partial);
     live_bytes = 0;
     size_t kept = 0;
@@ -398,13 +404,12 @@ static void sweep(void) {
     for (size_t i = 0; i < nchunks; i++) {
         Chunk* c = chunks[i];
         size_t live = 0;
+        uint8_t* state = c->state;
+        /* MARKED (alive) becomes USED, and the rest FREE */
         for (size_t s = 0; s < c->count; s++) {
-            if (c->state[s] == MARKED) {
-                c->state[s] = USED;
-                live++;
-            } else {
-                c->state[s] = FREE;
-            }
+            uint8_t alive = state[s] == MARKED;
+            state[s] = alive; /* USED is 1 and FREE is 0 */
+            live += alive;
         }
         c->live = live;
         live_bytes += live * c->size;
@@ -414,27 +419,12 @@ static void sweep(void) {
             continue;
         }
         chunks[kept++] = c;
+        if (c->cls >= 0 && live < c->count) {
+            c->next_partial = partial[c->atomic][c->cls];
+            partial[c->atomic][c->cls] = c;
+        }
     }
     nchunks = kept;
-    table_rebuild();
-    for (size_t i = 0; i < nchunks; i++) {
-        Chunk* c = chunks[i];
-        if (c->cls < 0) continue;
-        if (multi) {
-            if (c->live < c->count) {
-                c->next_partial = partial[c->atomic][c->cls];
-                partial[c->atomic][c->cls] = c;
-            }
-            continue;
-        }
-        void** list = &free_lists[c->atomic][c->cls];
-        for (size_t s = c->count; s-- > 0;) {
-            if (c->state[s] != FREE) continue;
-            void* slot = c->start + s * c->size;
-            *(void**)slot = *list;
-            *list = slot;
-        }
-    }
 }
 
 /* Stops here until the collection that's waiting for this thread is done. With the world lock. */
@@ -519,6 +509,7 @@ void* zyn_gc_thread_new(void* keep) {
         zyn_cond_init(&resume_cond);
     }
     raw_lock(&world);
+    if (!started) start();
     multi = true;
     t->next = threads;
     threads = t;
@@ -609,11 +600,24 @@ static void start(void) {
     const char* s = getenv("ZYN_GC_STATS");
     show_stats = s != NULL && *s != '\0' && strcmp(s, "0") != 0;
     if (show_stats) atexit(print_stats);
+    for (size_t i = 0, cls = 0; i < sizeof class_index; i++) {
+        while (class_sizes[cls] < i * 16) cls++;
+        class_index[i] = (uint8_t)cls;
+    }
 }
 
-static int class_of(size_t size) {
-    for (int i = 0; i < NCLASSES; i++) if (class_sizes[i] >= size) return i;
-    return -1;
+/** The class for objects of [size] bytes, at most LARGE. */
+static inline int class_of(size_t size) { return class_index[(size + 15) / 16]; }
+
+/** Clears a slot. (The sizes of most objects are written out: that's quicker than calling memset.) */
+static inline void clear(void* p, size_t slot) {
+    switch (slot) {
+        case 16: __builtin_memset_inline(p, 0, 16); return;
+        case 32: __builtin_memset_inline(p, 0, 32); return;
+        case 48: __builtin_memset_inline(p, 0, 48); return;
+        case 64: __builtin_memset_inline(p, 0, 64); return;
+        default: memset(p, 0, slot);
+    }
 }
 
 static void* allocate_locked(size_t size, bool atomic);
@@ -623,7 +627,7 @@ static void* allocate_locked(size_t size, bool atomic);
 
 /*
  * Gives the thread slots of class [cls]: a chunk with free slots (*fresh is false) or a new chunk (*fresh is true),
- * for it to take slots from after the lock is let go; or NULL after moving slots from the free list (left from
+ * for it to take slots from after the lock is let go; or NULL after moving slots from the free list (given back
  * before there were threads) into its cache. With the lock.
  */
 static Chunk* refill(Thread* t, bool atomic, int cls, bool* fresh) {
@@ -650,8 +654,8 @@ static Chunk* refill(Thread* t, bool atomic, int cls, bool* fresh) {
     for (size_t n = 0; n < want && *list != NULL; n++) {
         void* p = *list;
         *list = *(void**)p;
-        if (c == NULL || (char*)p < c->start || (char*)p >= c->start + c->region) c = table_get(SEGMENT(p));
-        c->state[((char*)p - c->start) / c->size] = USED;
+        if (c == NULL || (char*)p < c->start || (char*)p >= c->start + c->region) c = chunk_of((uintptr_t)p);
+        c->state[slot_of(c, (uintptr_t)((char*)p - c->start))] = USED;
         *(void**)p = *cache;
         *cache = p;
     }
@@ -706,7 +710,7 @@ static void* allocate(size_t size, bool atomic) {
     }
     void* p = *cache;
     *cache = *(void**)p;
-    memset(p, 0, slot);
+    clear(p, slot);
     return p;
 }
 
@@ -723,18 +727,33 @@ static void* allocate_locked(size_t size, bool atomic) {
         return c->start;
     }
     int cls = class_of(size);
-    void** list = &free_lists[atomic][cls];
-    if (*list == NULL) {
-        size_t slot = class_sizes[cls];
-        fill_free_list(new_chunk(slot, CHUNK_SIZE / slot, CHUNK_SIZE, atomic, cls));
+    size_t slot = class_sizes[cls];
+    allocated_since += slot;
+    void* p = free_lists[atomic][cls];
+    if (p != NULL) {
+        free_lists[atomic][cls] = *(void**)p;
+        Chunk* c = chunk_of((uintptr_t)p);
+        c->state[slot_of(c, (uintptr_t)((char*)p - c->start))] = USED;
+    } else {
+        /* The next free slot of the class's chunk: slots used one after the other are next to each other in memory */
+        Chunk* c = current[atomic][cls];
+        size_t i = cursor[atomic][cls];
+        for (;;) {
+            if (c != NULL) {
+                while (i < c->count && c->state[i] != FREE) i++;
+                if (i < c->count) break;
+            }
+            c = partial[atomic][cls];
+            if (c != NULL) partial[atomic][cls] = c->next_partial;
+            else c = new_chunk(slot, CHUNK_SIZE / slot, CHUNK_SIZE, atomic, cls);
+            current[atomic][cls] = c;
+            i = 0;
+        }
+        c->state[i] = USED;
+        cursor[atomic][cls] = i + 1;
+        p = c->start + i * slot;
     }
-    void* p = *list;
-    *list = *(void**)p;
-    Chunk* c = last_chunk[atomic][cls];
-    if (c == NULL || (char*)p < c->start || (char*)p >= c->start + c->region) c = last_chunk[atomic][cls] = table_get(SEGMENT(p));
-    c->state[((char*)p - c->start) / c->size] = USED;
-    allocated_since += class_sizes[cls];
-    memset(p, 0, class_sizes[cls]);
+    clear(p, slot);
     return p;
 }
 
@@ -750,12 +769,15 @@ void zyn_free(void* p) {
 }
 
 static void free_locked(void* p) {
-    Chunk* c = table_get(SEGMENT(p));
+    Chunk* c = chunk_of((uintptr_t)p);
     if (c == NULL) return;
-    size_t slot = ((char*)p - c->start) / c->size;
-    if (c->state[slot] == FREE) return;
-    c->state[slot] = FREE;
-    if (c->cls < 0) return; /* a big object's region goes back at the next collection */
+    size_t slot = slot_of(c, (uintptr_t)((char*)p - c->start));
+    if (c->state[slot] != USED) return;
+    if (c->cls < 0) { /* a big object's region goes back at the next collection */
+        c->state[slot] = FREE;
+        return;
+    }
+    c->state[slot] = LISTED;
     void** list = &free_lists[c->atomic][c->cls];
     *(void**)p = *list;
     *list = p;

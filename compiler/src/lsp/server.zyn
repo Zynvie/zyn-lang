@@ -1219,7 +1219,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         // A script outside a project: the libraries its // dep: lines list
         let scriptJars = if state == null && path != null { scriptClasspath(path, text) } else { [] }
         return analyzeText(uri, text, file, baseDir, virtual, probe, (classpath + (state?.classpath ?? []) + scriptJars).distinct(), state?.libraries ?? mutableMapOf(),
-            state?.project?.inspections ?? mutableMapOf<String, String>())
+            state?.project?.inspections ?? mutableMapOf<String, String>(), state?.project != null && baseDir == state?.project?.sourceDir())
     }
 
     // build.zyn: checked by reading it as a build file (it isn't a program)
@@ -2214,7 +2214,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         for a in clean {
             let path = fileOf(a.uri) ?? ""
             if (findProjectDir(path) ?? "") == project.dir {
-                cache.rememberClean(path, sourcesRead(path, a.text, a.loader))
+                cache.rememberClean(path, sourcesRead(path, a.text, a.loader), a.checker?.runsCode() != false)
             }
         }
         cache.save()
@@ -2264,6 +2264,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                     let report = progressFile
                     report(done, files.size)
                     let made = analyzeDocument(u, readFile(f).getOrElse(""), docs, null)
+                    made.ownIndexOnly = true
                     closed[u] = made
                     publishClosed(made)
                     checkedNow.add(made)
@@ -5048,6 +5049,10 @@ class LanguageServer(let output: (Json) -> Unit) {
             var newText = source
             let names = mutableListOf<String>()
             for problem in analysis.diagnostics {
+                // (Not those in files it imports)
+                if problem.pos.file.isNotEmpty() && problem.pos.file != analysis.file {
+                    continue
+                }
                 let unknown = unknownName(problem.message)
                 if unknown != null && unknown.receiver == null && !names.contains(unknown.name) {
                     names.add(unknown.name)

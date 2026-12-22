@@ -1,7 +1,9 @@
 // Turns the C the compiler makes into an executable, as `zyn build --native` does: Zig's C compiler builds it with
 // Zyn's C runtime (gen/runtime.zyn).
 
+import std.concurrent.{cpuCount, mapConcurrently}
 import std.fs.{deleteFile, fileExists, makeDirectory, readFile, writeFile}
+import std.math.{maxOf}
 import std.random.{randomInt}
 import std.process.{runCommand}
 import std.system.{env}
@@ -14,6 +16,10 @@ let ZIG_VERSION = "0.17.1"
 let NO_ZIG = "Native builds need Zig, which compiles the generated C code. Install it with:\n" +
     "    pip install ziglang\n" +
     "or download it from https://ziglang.org/download and put it on your PATH (or set ZYN_ZIG to it)."
+
+// The C program made from a Zyn one: [text], a single C file, and [parts], the same as several files, for a big
+// program. [ownHeaders]: it includes C headers that aren't Zyn's (cimport)
+data CProgram(text: String, parts: () -> List<RuntimeFile>, ownHeaders: Bool)
 
 // Why a build failed, and the exit code it ends with
 data BuildProblem(message: String, exitCode: Int)
@@ -251,10 +257,14 @@ var nativeDebug = false
 // What else the C compiler gets for a program that uses C (cimport): -I for header folders, -L and -l for libraries
 var nativeFlags: List<String> = []
 
+// C longer than this many characters is compiled as several files. (In one file, the C compiler skips the functions
+// that nothing calls: quicker for a small program, which uses little of the prelude)
+let BIG_PROGRAM = 1_500_000
+
 // Builds [c] with the runtime into the executable [output]. The program's C goes in [dir] (made if it isn't there).
 // The runtime itself is compiled once and kept (see runtimeLibrary), so a build only compiles the program. Null if it
 // worked.
-fn buildExecutable(c: String, dir: String, output: String, target: String?): BuildProblem? {
+fn buildExecutable(c: CProgram, dir: String, output: String, target: String?): BuildProblem? {
     let zig = match zigOrDownload() {
         Ok(command) -> command
         Err(message) -> return BuildProblem(message, 69)
@@ -265,23 +275,32 @@ fn buildExecutable(c: String, dir: String, output: String, target: String?): Bui
     }
     let targetFlags = if target != null { ["-target", zigTarget(target)] } else { [] }
     // A program that uses std.http gets TLS, from the copy of Mbed TLS in runtime/tls
-    let tls = c.contains("zs_fn___netStartTls__is")
+    let tls = c.text.contains("zs_fn___netStartTls__is")
     let runtime = match runtimeLibrary(zig, targetFlags, tls) {
         Ok(path) -> path
         Err(message) -> return BuildProblem(message, 71)
     }
     // The program needs the runtime's headers
-    for file in [RuntimeFile("program.c", c)] + RUNTIME_FILES.filter({ f -> f.name.endsWith(".h") }) {
+    let headers = RUNTIME_FILES.filter({ f -> f.name.endsWith(".h") })
+    let big = c.text.length > (env("ZYN_BIG_PROGRAM")?.toIntOrNull() ?? BIG_PROGRAM)
+    for file in headers + if big { [] } else { [RuntimeFile("program.c", c.text)] } {
         let problem = writeFileIfChanged("{dir}/{file.name}", file.text)
         if problem != null {
             return BuildProblem(problem, 73)
         }
     }
+    let compiler = zig + ["cc"] + (if nativeDebug { ["-g", "-O0"] } else { ["-O2"] }) + ["-std=gnu11", "-w"] + targetFlags
+    let sources = if big {
+        match compileParts(c, compiler, dir, headers) {
+            Ok(objects) -> objects
+            Err(problem) -> return problem
+        }
+    } else {
+        ["{dir}/program.c"]
+    }
     let command = mutableListOf<String>()
-    command.addAll(zig)
-    command.addAll(["cc"] + (if nativeDebug { ["-g", "-O0"] } else { ["-O2"] }) + ["-std=gnu11", "-w"])
-    command.addAll(targetFlags)
-    command.addAll(["-o", output, "{dir}/program.c", runtime, "-lm"])
+    command.addAll(compiler)
+    command.addAll(["-o", output] + sources + [runtime, "-lm"])
     command.addAll(nativeFlags)
     if buildsForWindows(target) {
         command.addAll(["-lws2_32", "-lcrypt32", "-lbcrypt"])
@@ -294,6 +313,54 @@ fn buildExecutable(c: String, dir: String, output: String, target: String?): Bui
             return null
         }
         Err(message) -> return BuildProblem(message, 71)
+    }
+}
+
+// Compiles the parts of [c] at the same time, each with a [compiler] of its own (Zig mostly compiles the files of one
+// command one after the other). A part whose C is as it was keeps its object file from the last time. Ok: the objects
+fn compileParts(c: CProgram, compiler: List<String>, dir: String, headers: List<RuntimeFile>): Result<List<String>, BuildProblem> {
+    // The objects for each system, set of flags and version of the runtime have a folder of their own
+    let folder = "{dir}/parts-{hashName(compiler.joinToString(" ") + headers.joinToString("", { h -> h.text }))}"
+    match makeDirectory(folder) {
+        Err(message) -> return Err(BuildProblem(message, 73))
+        Ok(_) -> {}
+    }
+    // The biggest first, so that none of them is left for the end
+    let parts = c.parts().sortedByDescending({ p -> p.text.length })
+    let problems = parts.mapConcurrently({ p -> compilePart(p, compiler + nativeFlags, dir, folder, c.ownHeaders) }, maxOf(cpuCount(), 1))
+    for problem in problems {
+        if problem != null {
+            return Err(problem)
+        }
+    }
+    return Ok(parts.map({ p -> objectOf(p, folder) }))
+}
+
+fn objectOf(part: RuntimeFile, folder: String): String = "{folder}/{part.name}.o"
+
+// Compiles [part] to its object file in [folder], unless it's there from the same C. Null if it worked. (With
+// [ownHeaders], what the C includes may have changed, so Zig decides whether what's in its cache still fits)
+fn compilePart(part: RuntimeFile, compiler: List<String>, dir: String, folder: String, ownHeaders: Bool): BuildProblem? {
+    let source = "{folder}/{part.name}"
+    // Written once the object is made, so a build that was stopped can't leave half of one that's then used
+    let ready = "{source}.ready"
+    if !ownHeaders && fileExists(ready) && readFile(source) == Ok(part.text) {
+        return null
+    }
+    deleteFile(ready)
+    let problem = writeFileIfChanged(source, part.text)
+    if problem != null {
+        return BuildProblem(problem, 73)
+    }
+    match runCommand(compiler + ["-c", "-I{dir}", "-o", objectOf(part, folder), source]) {
+        Ok(r) -> if r.exitCode != 0 {
+            return BuildProblem("The C compiler failed (this is a bug in Zyn):\n{r.output}{r.errorOutput}", 71)
+        }
+        Err(message) -> return BuildProblem(message, 71)
+    }
+    return match writeFile(ready, "") {
+        Ok(_) -> null
+        Err(message) -> BuildProblem(message, 73)
     }
 }
 

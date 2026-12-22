@@ -61,7 +61,7 @@ import gen.jvm.{JvmCompiler, jvmClassName}
 import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText}
 import check.java.{jdkCommand}
 import format.{format}
-import gen.zig.{buildExecutable, nativeDebug, nativeFlags, buildsForWindows, zynHome, hashName, onWindows}
+import gen.zig.{CProgram, buildExecutable, writeFileIfChanged, nativeDebug, nativeFlags, buildsForWindows, zynHome, hashName, onWindows}
 import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize, givenFolder, relativeTo}
 import json.{parseJson, write}
 import lsp.analysis.{analyzeText, dumpAnalysis}
@@ -137,6 +137,8 @@ var coverageFlag = false
 let coverageData = Coverage({ _ -> null })
 // The warnings shown so far (zyn check of a project checks a file imported by others more than once)
 let shownWarnings = mutableMapOf<String, Bool>()
+// And errors, when zyn check goes over a project's files
+let shownErrors = mutableMapOf<String, Bool>()
 
 fn command(given0: List<String>) {
     // --full-trace (or ZYN_FULL_TRACE=1): runtime errors' traces show the standard library's frames too
@@ -265,8 +267,8 @@ fn command(given0: List<String>) {
                         exit(65)
                     }
                 }
-                "c" -> print(compileToC(target, false) ?? exit(65))
-                "c-test" -> print(compileToC(target, true) ?? exit(65))
+                "c" -> print((compileToC(target, false) ?? exit(65)).text)
+                "c-test" -> print((compileToC(target, true) ?? exit(65)).text)
                 "java" -> {
                     // The Java the JVM generator writes (to test it)
                     let checked = check(target, true) ?? exit(65)
@@ -1129,7 +1131,7 @@ fn build(args: List<String>) {
 let NATIVE_TARGETS = ["linux", "linux-arm", "windows", "macos", "macos-arm"]
 
 // Builds the C code [c] of the program [path] into the executable [exe], for [target] (or this system)
-fn buildNative(c: String, path: String, exe: String, target: String?) {
+fn buildNative(c: CProgram, path: String, exe: String, target: String?) {
     makeFolderFor(exe)
     let problem = buildExecutable(c, "{zynHome()}/build/{hashName(absolutePath(path))}", exe, target)
     if problem != null {
@@ -1195,12 +1197,16 @@ fn checkCommand(args: List<String>) {
         if cache.isClean(file) {
             continue
         }
-        let checked = check(programIn(ws, file, false, [], true, null), true, { text -> eprintln(text) }, true)
+        // The files it imports are checked in their turn. (A file outside the sources folder has other files around it)
+        let inSources = relativeTo(file, project.sourceDir())
+        let program = programIn(ws, file, false, [], true, null)
+        // Problems name the file from the sources folder: util/text.zyn
+        let checked = check(program.copy(name = inSources ?? program.name), true, { text -> eprintln(text) }, true, inSources != null, true)
         if checked == null {
             failed = true
             cache.forget(file)
         } else if checked.checker.warnings.isEmpty() {
-            cache.rememberClean(file, sourcesRead(file, sources[nameOf(file)] ?? "", checked.checker.loader))
+            cache.rememberClean(file, sourcesRead(file, sources[inSources ?? program.name] ?? "", checked.checker.loader), checked.checker.runsCode())
         } else {
             cache.forget(file)
         }
@@ -1834,10 +1840,10 @@ fn run(args: List<String>, testMode: Bool) {
 }
 
 // The executable for the C [c] of [file], built unless it's the same as the last time
-fn builtProgram(c: String, file: String, testMode: Bool): String {
+fn builtProgram(c: CProgram, file: String, testMode: Bool): String {
     let dir = "{zynHome()}/run/{hashName(absolutePath(file))}" + if testMode { "-test" } else { "" }
     let exe = "{dir}/program" + if onWindows() { ".exe" } else { "" }
-    if !fileExists(exe) || readFile("{dir}/program.c") != Ok(c) {
+    if !fileExists(exe) || readFile("{dir}/program.c") != Ok(c.text) {
         // Without the old executable, a failed build can't leave it next to the new C
         if fileExists(exe) {
             deleteFile(exe)
@@ -1847,6 +1853,8 @@ fn builtProgram(c: String, file: String, testMode: Bool): String {
             eprintln(problem.message)
             exit(problem.exitCode)
         }
+        // (A big program was built from several files instead)
+        writeFileIfChanged("{dir}/program.c", c.text)
     }
     return exe
 }
@@ -2219,7 +2227,7 @@ data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
 
 // Type-checks a program, and shows its errors (or, if there are none and [showWarnings], its warnings) like `zyn run`
 // does ([say] shows them: by default on stderr). Null if it has errors
-fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> eprintln(text) }, showHints: Bool = false): Checked? {
+fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> eprintln(text) }, showHints: Bool = false, importsCheckedAlone: Bool = false, errorsOnce: Bool = false): Checked? {
     // A project's folders of C headers, for cimport
     cIncludeDirs = target.project?.native?.includeDirs ?? []
     let text = if target.modules.isNotEmpty() { "" } else { read(target.path, target.name) }
@@ -2252,7 +2260,15 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     checker.propertySeed = seedFlag
     checker.propertyTries = triesFlag
     checker.mainFile = if target.path.isEmpty() { "" } else { relativeTo(target.path, if target.root.isEmpty() { "." } else { target.root }) ?? nameOf(target.path) }
+    let loader = checker.loader
+    if importsCheckedAlone {
+        checker.signaturesOnly = { f -> loader.isCheckedAlone(f) }
+    }
     let checking = catchingErrors({ checker.check(program, prelude) })
+    // Code that runs while compiling can call anything, so then everything is checked
+    if importsCheckedAlone && (checker.runsCode() || checker.tagChecks.isNotEmpty()) {
+        return check(target, showWarnings, say, showHints, errorsOnce = true)
+    }
     let errors = match checking {
         Ok(e) -> e
         Err(error) -> {
@@ -2291,9 +2307,19 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         requireJava(checker.loader.java, javaVersion)
     }
     if errors.isNotEmpty() {
-        say(errors.take(maxErrors).joinToString("\n\n", { e -> show(e) }))
-        if errors.size > maxErrors {
-            say("\n... and {errors.size - maxErrors} more errors")
+        // Checking a project's files one after another: an error in an imported file was maybe shown already
+        let fresh = if errorsOnce { errors.filter({ e -> !shownErrors.containsKey(show(e)) }) } else { errors }
+        if fresh.isEmpty() {
+            return null
+        }
+        if errorsOnce {
+            for e in fresh {
+                shownErrors[show(e)] = true
+            }
+        }
+        say(fresh.take(maxErrors).joinToString("\n\n", { e -> show(e) }))
+        if fresh.size > maxErrors {
+            say("\n... and {fresh.size - maxErrors} more errors")
         }
         return null
     }
@@ -2468,7 +2494,7 @@ fn programResources(target: Program): ResourceFiles? {
     return ResourceFiles(dir, placeholders)
 }
 
-fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text -> eprintln(text) }, withPaths: Bool = false): String? {
+fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text -> eprintln(text) }, withPaths: Bool = false): CProgram? {
     let checked = check(target, true, say) ?? return null
     if checked.checker.usesJava {
         let firstImport = checked.program.find({ s -> s is ImportStmt })
@@ -2509,7 +2535,7 @@ fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text ->
     }
     nativeFlags = flags
     // In the C too, so a change of libraries builds the program again
-    return c + "\n// C compiler flags: {flags.joinToString(" ")}\n"
+    return CProgram(c.text + "\n// C compiler flags: {flags.joinToString(" ")}\n", c.parts, true)
 }
 
 // What zyn says when a program that uses C (cimport) is to run on the JVM

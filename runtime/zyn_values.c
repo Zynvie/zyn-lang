@@ -66,97 +66,149 @@ int64_t zyn_utf8_offset(ZynString* s, int64_t index) {
 
 ZynList* zyn_list_new(int64_t cap) {
     ZynList* l = zyn_alloc(sizeof(ZynList));
-    l->len = 0;
-    l->cap = cap < 4 ? 4 : cap;
-    l->items = zyn_alloc(sizeof(ZynVal) * (size_t)l->cap);
+    l->cap = cap;
+    if (cap > 0) l->items = zyn_alloc(sizeof(ZynVal) * (size_t)cap);
     return l;
 }
 
 void zyn_list_push(ZynList* l, ZynVal v) {
     if (l->len == l->cap) {
-        l->cap *= 2;
-        ZynVal* bigger = zyn_alloc(sizeof(ZynVal) * (size_t)l->cap);
-        memcpy(bigger, l->items, sizeof(ZynVal) * (size_t)l->len);
-        zyn_free(l->items);
+        int64_t cap = l->cap < 4 ? 4 : l->cap * 2;
+        ZynVal* bigger = zyn_alloc(sizeof(ZynVal) * (size_t)cap);
+        if (l->len > 0) memcpy(bigger, l->items, sizeof(ZynVal) * (size_t)l->len);
+        if (!l->shared) zyn_free(l->items);
+        l->cap = cap;
         l->items = bigger;
+        l->shared = false;
     }
     l->items[l->len++] = v;
 }
 
+void zyn_list_own(ZynList* l) {
+    if (!l->shared) return;
+    ZynVal* own = l->cap > 0 ? zyn_alloc(sizeof(ZynVal) * (size_t)l->cap) : NULL;
+    if (l->len > 0) memcpy(own, l->items, sizeof(ZynVal) * (size_t)l->len);
+    l->items = own;
+    l->shared = false;
+}
+
 ZynVal zyn_list_lit(int64_t n, ZynVal* items) {
     ZynList* l = zyn_list_new(n);
-    for (int64_t i = 0; i < n; i++) zyn_list_push(l, items[i]);
+    if (n > 0) memcpy(l->items, items, sizeof(ZynVal) * (size_t)n);
+    l->len = n;
+    return zyn_v_list(l);
+}
+
+ZynVal zyn_list_texts(int64_t n, const ZynText* table) {
+    ZynList* l = zyn_list_new(n);
+    for (int64_t i = 0; i < n; i++) l->items[l->len++] = zyn_v_str(zyn_string(table[i].bytes, table[i].len));
     return zyn_v_list(l);
 }
 
 static uint64_t hash_val(ZynVal v);
 static bool key_eq(ZynVal a, ZynVal b);
 
-static ZynMap* map_new(void) {
-    ZynMap* m = zyn_alloc(sizeof(ZynMap));
-    m->count = 0;
-    m->len = 0;
-    m->cap = 8;
-    m->entries = zyn_alloc(sizeof(ZynEntry) * (size_t)m->cap);
-    m->index_cap = 16;
-    m->index = zyn_alloc_atomic(sizeof(int64_t) * (size_t)m->index_cap);
-    for (int64_t i = 0; i < m->index_cap; i++) m->index[i] = -1;
-    return m;
+/* Maps with more entries than this have an index */
+#define SMALL_MAP 8
+
+/** The hash as an entry keeps it: 32 bits, with every bit of [hash_val]'s in them. */
+static inline uint32_t entry_hash(ZynVal key) {
+    uint64_t h = hash_val(key);
+    return (uint32_t)(h ^ (h >> 32));
 }
 
-/** Rebuilds the hash index from the entries (after growing or removing). */
-static void map_reindex(ZynMap* m) {
-    /* Drop removed entries, keeping the order of the rest */
+static ZynMap* map_new(void) { return zyn_alloc(sizeof(ZynMap)); }
+
+/** Makes the hash index again from the entries. */
+static void map_index(ZynMap* m) {
+    int64_t cap = m->index_cap < 32 ? 32 : m->index_cap;
+    while (cap < m->len * 2 + 2) cap *= 2;
+    if (m->index == NULL || cap != m->index_cap) {
+        zyn_free(m->index);
+        m->index = zyn_alloc_atomic(sizeof(int32_t) * (size_t)cap);
+        m->index_cap = cap;
+    }
+    memset(m->index, 0xFF, sizeof(int32_t) * (size_t)cap); /* every one -1 */
+    uint32_t mask = (uint32_t)(cap - 1);
+    for (int64_t e = 0; e < m->len; e++) {
+        uint32_t h = m->entries[e].hash & mask;
+        while (m->index[h] != -1) h = (h + 1) & mask;
+        m->index[h] = (int32_t)e;
+    }
+}
+
+/** Drops the removed entries for good, keeping the order of the rest. */
+static void map_compact(ZynMap* m) {
     int64_t w = 0;
     for (int64_t r = 0; r < m->len; r++) {
         if (!m->entries[r].removed) m->entries[w++] = m->entries[r];
     }
+    /* Nothing left behind for the collector to keep alive */
+    memset(m->entries + w, 0, sizeof(ZynEntry) * (size_t)(m->len - w));
     m->len = w;
-    while (m->index_cap < m->len * 2 + 2) m->index_cap *= 2;
-    zyn_free(m->index);
-    m->index = zyn_alloc_atomic(sizeof(int64_t) * (size_t)m->index_cap);
-    for (int64_t i = 0; i < m->index_cap; i++) m->index[i] = -1;
-    for (int64_t e = 0; e < m->len; e++) {
-        uint64_t h = hash_val(m->entries[e].key) & (uint64_t)(m->index_cap - 1);
-        while (m->index[h] != -1) h = (h + 1) & (uint64_t)(m->index_cap - 1);
-        m->index[h] = e;
-    }
+    if (m->index != NULL) map_index(m);
 }
 
-/** The entry for [key], or -1. */
-static int64_t map_find(ZynMap* m, ZynVal key) {
-    uint64_t h = hash_val(key) & (uint64_t)(m->index_cap - 1);
+/** The entry for [key], whose entry_hash is [hash], or -1. */
+static int64_t map_find_hashed(ZynMap* m, ZynVal key, uint32_t hash) {
+    if (m->index == NULL) {
+        for (int64_t i = 0; i < m->len; i++) {
+            ZynEntry* e = &m->entries[i];
+            if (e->hash == hash && !e->removed && key_eq(e->key, key)) return i;
+        }
+        return -1;
+    }
+    uint32_t mask = (uint32_t)(m->index_cap - 1);
+    uint32_t h = hash & mask;
     while (m->index[h] != -1) {
         ZynEntry* e = &m->entries[m->index[h]];
-        if (!e->removed && key_eq(e->key, key)) return m->index[h];
-        h = (h + 1) & (uint64_t)(m->index_cap - 1);
+        if (e->hash == hash && !e->removed && key_eq(e->key, key)) return m->index[h];
+        h = (h + 1) & mask;
     }
     return -1;
 }
 
-static void map_put(ZynMap* m, ZynVal key, ZynVal value) {
-    int64_t found = map_find(m, key);
-    if (found >= 0) {
-        m->entries[found].value = value;
-        return;
-    }
+static int64_t map_find(ZynMap* m, ZynVal key) { return m->count == 0 ? -1 : map_find_hashed(m, key, entry_hash(key)); }
+
+/** Adds an entry for a key that isn't there yet. */
+static void map_add(ZynMap* m, ZynVal key, uint32_t hash, ZynVal value) {
+    /* Full: room comes from the entries that were removed, if there are many, or else from a bigger array */
+    if (m->len == m->cap && m->count < m->len - m->len / 4) map_compact(m);
     if (m->len == m->cap) {
-        m->cap *= 2;
+        if (m->cap >= INT32_MAX / 2) zyn_error("Runtime error", "a map can't have this many entries", 0);
+        m->cap = m->cap == 0 ? 4 : m->cap * 2;
         ZynEntry* bigger = zyn_alloc(sizeof(ZynEntry) * (size_t)m->cap);
-        memcpy(bigger, m->entries, sizeof(ZynEntry) * (size_t)m->len);
+        if (m->len > 0) memcpy(bigger, m->entries, sizeof(ZynEntry) * (size_t)m->len);
         zyn_free(m->entries);
         m->entries = bigger;
     }
-    m->entries[m->len] = (ZynEntry){key, value, false};
+    m->entries[m->len] = (ZynEntry){key, value, hash, false};
     m->len++;
     m->count++;
-    if (m->len * 2 + 2 > m->index_cap) {
-        map_reindex(m);
+    if (m->index == NULL) {
+        if (m->len > SMALL_MAP) map_index(m);
+    } else if (m->len * 2 + 2 > m->index_cap) {
+        map_index(m);
     } else {
-        uint64_t h = hash_val(key) & (uint64_t)(m->index_cap - 1);
-        while (m->index[h] != -1) h = (h + 1) & (uint64_t)(m->index_cap - 1);
-        m->index[h] = m->len - 1;
+        uint32_t mask = (uint32_t)(m->index_cap - 1);
+        uint32_t h = hash & mask;
+        while (m->index[h] != -1) h = (h + 1) & mask;
+        m->index[h] = (int32_t)(m->len - 1);
     }
+}
+
+static void map_put(ZynMap* m, ZynVal key, ZynVal value) {
+    uint32_t hash = entry_hash(key);
+    int64_t found = map_find_hashed(m, key, hash);
+    if (found >= 0) m->entries[found].value = value;
+    else map_add(m, key, hash, value);
+}
+
+/** Removes the entry at [i]: it stays where it is, marked, until there are more removed entries than others. */
+static void map_drop(ZynMap* m, int64_t i) {
+    m->entries[i] = (ZynEntry){ZYN_NULLV, ZYN_NULLV, 0, true};
+    m->count--;
+    if (m->len > SMALL_MAP ? m->count < m->len / 2 : m->count == 0) map_compact(m);
 }
 
 ZynVal zyn_map_new_value(void) { return zyn_v_map(map_new()); }
@@ -172,17 +224,13 @@ ZynVal zyn_map_remove(ZynVal map, ZynVal key) {
     int64_t found = map_find(m, key);
     if (found < 0) return ZYN_NULLV;
     ZynVal old = m->entries[found].value;
-    m->entries[found].removed = true;
-    m->count--;
-    map_reindex(m);
+    map_drop(m, found);
     return old;
 }
 
 void zyn_map_clear(ZynVal map) {
     ZynMap* m = map.p;
-    m->len = 0;
-    m->count = 0;
-    map_reindex(m);
+    memset(m, 0, sizeof *m);
 }
 
 /* ---- Sets ---- */
@@ -192,10 +240,13 @@ ZynVal zyn_set_new(void) { return zyn_v_set(map_new()); }
 /** Adds [item]: false if it was already there. */
 bool zyn_set_add(ZynVal set, ZynVal item) {
     ZynMap* m = set.p;
-    if (map_find(m, item) >= 0) return false;
-    map_put(m, item, zyn_v_bool(true));
+    uint32_t hash = entry_hash(item);
+    if (map_find_hashed(m, item, hash) >= 0) return false;
+    map_add(m, item, hash, zyn_v_bool(true));
     return true;
 }
+
+bool zyn_map_has(ZynVal map, ZynVal key) { return map_find(map.p, key) >= 0; }
 
 bool zyn_set_has(ZynVal set, ZynVal item) { return map_find(set.p, item) >= 0; }
 
@@ -204,18 +255,21 @@ bool zyn_set_remove(ZynVal set, ZynVal item) {
     ZynMap* m = set.p;
     int64_t found = map_find(m, item);
     if (found < 0) return false;
-    m->entries[found].removed = true;
-    m->count--;
-    map_reindex(m);
+    map_drop(m, found);
     return true;
 }
 
 ZynVal zyn_map_copy(ZynVal map) {
     ZynMap* src = map.p;
     ZynMap* m = map_new();
+    if (src->count == 0) return zyn_v_map(m);
+    m->cap = src->count;
+    m->entries = zyn_alloc(sizeof(ZynEntry) * (size_t)m->cap);
     for (int64_t i = 0; i < src->len; i++) {
-        if (!src->entries[i].removed) map_put(m, src->entries[i].key, src->entries[i].value);
+        if (!src->entries[i].removed) m->entries[m->len++] = src->entries[i];
     }
+    m->count = m->len;
+    if (m->len > SMALL_MAP) map_index(m);
     return zyn_v_map(m);
 }
 
@@ -332,8 +386,9 @@ ZynVal zyn_concat_lists(ZynVal a, ZynVal b) {
     ZynList* x = a.p;
     ZynList* y = b.p;
     ZynList* l = zyn_list_new(x->len + y->len);
-    for (int64_t i = 0; i < x->len; i++) zyn_list_push(l, x->items[i]);
-    for (int64_t i = 0; i < y->len; i++) zyn_list_push(l, y->items[i]);
+    if (x->len > 0) memcpy(l->items, x->items, sizeof(ZynVal) * (size_t)x->len);
+    if (y->len > 0) memcpy(l->items + x->len, y->items, sizeof(ZynVal) * (size_t)y->len);
+    l->len = x->len + y->len;
     return zyn_v_list(l);
 }
 
@@ -356,6 +411,7 @@ ZynVal zyn_list_get(ZynVal list, int64_t index, int line) {
 void zyn_list_set(ZynVal list, int64_t index, ZynVal value, int line) {
     ZynList* l = list.p;
     check_index(l, index, line);
+    zyn_list_own(l);
     l->items[index] = value;
 }
 
@@ -508,9 +564,18 @@ static uint64_t hash_val(ZynVal v) {
         case ZYN_CHAR: return mix(v.c + 77);
         case ZYN_STRING: {
             ZynString* s = v.p;
-            uint64_t h = 1469598103934665603ULL;
-            for (int64_t i = 0; i < s->len; i++) h = (h ^ (unsigned char)s->data[i]) * 1099511628211ULL;
-            return h;
+            /* Eight bytes at a time */
+            uint64_t h = 1469598103934665603ULL ^ (uint64_t)s->len;
+            int64_t i = 0;
+            for (; i + 8 <= s->len; i += 8) {
+                uint64_t word;
+                memcpy(&word, s->data + i, 8);
+                h = (h ^ word) * 0x9E3779B97F4A7C15ULL;
+                h ^= h >> 32;
+            }
+            uint64_t rest = 0;
+            memcpy(&rest, s->data + i, (size_t)(s->len - i));
+            return mix(h ^ rest);
         }
         case ZYN_LIST: {
             ZynList* l = v.p;
@@ -759,11 +824,11 @@ void zyn_iter_init(ZynIter* it, ZynVal v, int line) {
     memset(it, 0, sizeof *it);
     switch (v.tag) {
         case ZYN_LIST: {
-            /* A copy, so changing the list inside the loop is safe */
+            /* The items as they are now, so changing the list inside the loop is safe: a change copies them first */
             ZynList* l = v.p;
             it->len = l->len;
-            it->values = zyn_alloc(sizeof(ZynVal) * (size_t)(l->len + 1));
-            memcpy(it->values, l->items, sizeof(ZynVal) * (size_t)l->len);
+            it->values = l->items;
+            if (l->len > 0) l->shared = true;
             return;
         }
         case ZYN_MAP: {
@@ -809,9 +874,8 @@ void zyn_iter_init(ZynIter* it, ZynVal v, int line) {
 
 void zyn_iter_init_str(ZynIter* it, ZynString* s) {
     memset(it, 0, sizeof *it);
-    it->values = zyn_alloc(sizeof(ZynVal) * (size_t)(s->len + 1));
-    int64_t pos = 0;
-    while (pos < s->len) it->values[it->len++] = zyn_v_char(zyn_utf8_next(s, &pos));
+    it->is_str = true;
+    it->str = s;
 }
 
 bool zyn_iter_next(ZynIter* it, ZynVal* key, ZynVal* value) {
@@ -822,6 +886,11 @@ bool zyn_iter_next(ZynIter* it, ZynVal* key, ZynVal* value) {
         if (it->step > 0 ? v > it->last - it->step : v < it->last - it->step) it->done = true;
         else it->next = v + it->step;
         *value = zyn_v_int(v);
+        return true;
+    }
+    if (it->is_str) {
+        if (it->pos >= it->str->len) return false;
+        *value = zyn_v_char(zyn_utf8_next(it->str, &it->pos));
         return true;
     }
     if (it->pos >= it->len) return false;

@@ -1628,6 +1628,7 @@ static void run_task(TaskStart* start) {
     zyn_cond_signal(&tasks_cond, true);
     zyn_mutex_unlock(&tasks_lock);
     zyn_gc_thread_end(thread);
+    zyn_scratch_free();
     /* (In WebAssembly the task ran inside the one that started it) */
     current_task = outer;
 }

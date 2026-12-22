@@ -62,6 +62,8 @@ The first release. Zyn so far, in short:
   `zyn explain` for error codes, `zyn deps`, `zyn upgrade`
 - a language server (`zyn lsp`) with completion and auto-imports, about 45 inspections with quick fixes,
   intentions, refactorings, navigation into Java sources, inlay hints and semantic highlighting
+- made for big projects too: files are checked one by one and only again when a change can affect them, and native
+  builds use every core and compile just the parts that changed
 - a debugger (`zyn dap`) for the interpreter, with going back in time, and for the JVM, including attaching to a
   running JVM
 - an extension for VS Code and a plugin for IntelliJ IDEA (debugging in 2026.3 and newer)

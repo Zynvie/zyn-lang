@@ -127,7 +127,19 @@ fn ImportLine.isMultiline(): Bool = endLine > line
 
 fn ImportLine.covers(l: Int): Bool = l in line..endLine
 
+// The imports of the text last asked about: completion asks about the same one for each name it could import
+var lastImportsText: String? = null
+var lastImports: List<ImportLine> = []
+
 fn importLines(text: String): List<ImportLine> {
+    if lastImportsText != text {
+        lastImports = findImportLines(text)
+        lastImportsText = text
+    }
+    return lastImports
+}
+
+fn findImportLines(text: String): List<ImportLine> {
     let result = mutableListOf<ImportLine>()
     let lines = text.lines()
     for s in parseTolerantly(text, "") {
@@ -250,6 +262,28 @@ fn usesName(text: String, name: String): Bool {
     return false
 }
 
+// Every name and number written in [text], for asking usesName's question about many names
+fn wordsIn(text: String): Set<String> {
+    let words = mutableSetOf<String>()
+    var start = -1
+    var i = 0
+    for c in text {
+        if isNamePart(c) {
+            if start < 0 {
+                start = i
+            }
+        } else if start >= 0 {
+            words.add(text.substring(start, i))
+            start = -1
+        }
+        i += 1
+    }
+    if start >= 0 {
+        words.add(text.substring(start))
+    }
+    return words
+}
+
 fn startsUpperCase(s: String): Bool = s.isNotEmpty() && s[0].lowercase() != s[0]
 
 // Names added to [set] (kept in order, without repeats)
@@ -285,7 +319,8 @@ fn organizeImports(text: String): TextChange? {
     }
     let rest = restLines.joinToString("\n")
     // `import a.*` stays: what it brings isn't known here
-    let used = { name: String -> name == "*" || usesName(rest, name) }
+    let words = wordsIn(rest)
+    let used = { name: String -> name == "*" || words.contains(name) }
     // Paths (joined with '.') to the names imported from them, in order
     let zynNamedPaths = mutableListOf<List<String>>()
     let zynNamed = mutableMapOf<String, MutableList<String>>()

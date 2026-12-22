@@ -8,7 +8,7 @@ import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, StopError}
 import check.java.{JavaClasses}
-import check.builtins.{STD_MODULES, STDLIB_SIGNATURES}
+import check.builtins.{PRELUDE_FILE, STD_MODULES, STDLIB_SIGNATURES}
 
 // One Java helper for each classpath, shared by every loader: editors and the REPL check code again and again,
 // and starting Java each time would be slow
@@ -50,33 +50,44 @@ fn stdBuiltinNames(module: String): List<String> {
     return names
 }
 
-// The std module that has [name] ("std.fs" for readFile), or null: its built-ins and what its file declares
-fn stdModuleOf(name: String): String? {
+// Each name that std has, with the first module that has it: its built-ins and what its file declares
+lazy let stdNames = namesOfStd()
+
+fn namesOfStd(): Map<String, String> {
+    let found = mutableMapOf<String, String>()
     for m in STD_MODULES {
         let module = "std." + m.name
-        if stdBuiltinNames(module).contains(name) {
-            return module
-        }
-        for line in m.source.split("\n") {
-            for keyword in ["fn ", "let ", "var ", "class ", "data ", "enum ", "interface "] {
-                if line.startsWith(keyword) {
-                    let rest = line.substring(keyword.length)
-                    var end = 0
-                    while end < rest.length && (rest[end].isLetter() || rest[end].isDigit() || rest[end] == '_') {
-                        end += 1
-                    }
-                    // (fn List<T>.mapConcurrently is an extension of List, not a List)
-                    let after = rest.substring(end)
-                    let receiver = (keyword == "fn " || keyword == "let " || keyword == "var ") && (after.startsWith(".") || (after.startsWith("<") && after.indexOf("(") > 0 && after.substring(0, after.indexOf("(")).contains(">.")))
-                    if rest.substring(0, end) == name && !receiver {
-                        return module
-                    }
-                }
+        for name in stdBuiltinNames(module) + declaredNames(m.source) {
+            if !found.containsKey(name) {
+                found[name] = module
             }
         }
     }
-    return null
+    return found
 }
+
+// The names that the lines of [source] declare at the start of a line. (fn List<T>.mapConcurrently is an extension of
+// List, not a List)
+fn declaredNames(source: String): List<String> {
+    let names = mutableListOf<String>()
+    for line in source.split("\n") {
+        let keyword = ["fn ", "let ", "var ", "class ", "data ", "enum ", "interface "].find({ k -> line.startsWith(k) }) ?? continue
+        let rest = line.substring(keyword.length)
+        var end = 0
+        while end < rest.length && (rest[end].isLetter() || rest[end].isDigit() || rest[end] == '_') {
+            end += 1
+        }
+        let after = rest.substring(end)
+        let receiver = (keyword == "fn " || keyword == "let " || keyword == "var ") && (after.startsWith(".") || (after.startsWith("<") && after.indexOf("(") > 0 && after.substring(0, after.indexOf("(")).contains(">.")))
+        if !receiver {
+            names.add(rest.substring(0, end))
+        }
+    }
+    return names
+}
+
+// The std module that has [name] ("std.fs" for readFile), or null
+fn stdModuleOf(name: String): String? = stdNames[name]
 
 // What an error about the unknown [name] adds: where in std it is, or [otherwise] (a "did you mean")
 fn stdHint(name: String, otherwise: String): String {
@@ -95,6 +106,8 @@ data ParsedFile(source: String, program: List<Stmt>, errors: List<StopError>)
 
 // By project folder and file
 let parsedFiles = mutableMapOf<String, ParsedFile>()
+// The same for zyn check, which stops at the first syntax error
+let strictPrograms = mutableMapOf<String, ParsedFile>()
 let stdPrograms = mutableMapOf<String, List<Stmt>>()
 
 // [baseDir] is the program's folder ("" for the current folder). [virtualFiles] are read instead of what's on disk
@@ -154,6 +167,13 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
         return if baseDir.isEmpty() { file } else { baseDir + "/" + file }
     }
 
+    // When a project is checked a file at a time: whether [file] (as imports name it, "" for the main file) needs no
+    // full check where it's imported. The project's own files get one of their own, and std and the prelude are fine.
+    // Libraries' files don't, nor those that zyn makes (buildinfo)
+    fn isCheckedAlone(file: String): Bool =
+        file == PRELUDE_FILE || isStdFile(file) ||
+        (file.isNotEmpty() && libraryOf(file) == null && (!virtualFiles.containsKey(file) || fileExists(pathOf(file))))
+
     // The library a file (as imports name it) is in, or null
     fn libraryOf(file: String): String? {
         let slash = file.indexOf("/")
@@ -199,7 +219,16 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
         sources[file] = source
         loadedSources[file] = source
         let program = if !tolerant {
-            Parser(Lexer(source, file).tokenize()).parseProgram()
+            // Checking a project's files one at a time reads most of them again and again
+            let key = pathOf(file) + "|" + file
+            let known = strictPrograms[key]
+            if known != null && known.source == source {
+                known.program
+            } else {
+                let parsed = Parser(Lexer(source, file).tokenize()).parseProgram()
+                strictPrograms[key] = ParsedFile(source, parsed, [])
+                parsed
+            }
         } else {
             // In editors: what parses is used, and the syntax errors are kept for the file's own diagnostics. A
             // file that hasn't changed since it was last read isn't parsed again

@@ -36,7 +36,9 @@ Inside a project, the commands need no file name:
 | `zyn tasks` | Lists the tasks, with what they do |
 | `zyn doc` | Writes the project's [API pages](#api-pages) to `build/doc` |
 
-`zyn check` remembers the files it found nothing to say about, and what each one imports, in `.zyn/check-cache`: the next `zyn check` skips those that haven't changed, and whose imports haven't either, so checking a big project again only checks what a change can affect. Files with errors or warnings are checked every time, so their messages are always shown. A new `zyn`, or a change to `build.zyn`, `zyn.lock` or the project's Java files, starts it afresh. An editor using `zyn lsp` adds the files it checks and finds clean, so `zyn check` after editing is quick too.
+`zyn check` checks each source file of the project, and shows each problem once, with the file's path in the sources folder.
+
+It remembers the files it found nothing to say about, and what each one imports, in `.zyn/check-cache`: the next `zyn check` skips those that haven't changed, and whose imports haven't either, so checking a big project again only checks what a change can affect. (A file whose code runs while compiling, with `comptime`, is checked every time.) Files with errors or warnings are checked every time, so their messages are always shown. A new `zyn`, or a change to `build.zyn`, `zyn.lock` or the project's Java files, starts it afresh. An editor using `zyn lsp` adds the files it checks and finds clean, so `zyn check` after editing is quick too.
 
 `zyn build`, `zyn run`, `zyn test` and `zyn check` take `--strict`, which makes warnings errors for that run (see [strict mode](#strict-mode)).
 

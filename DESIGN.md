@@ -332,6 +332,10 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 - The language server finds each file's project and uses its libraries; build.zyn is checked as a build file,
   with completion per block. Dependencies are resolved when the project's first file is checked (at once while
   zyn.lock is up to date), and again when build.zyn is saved.
+- `zyn check` in a project, and the language server, check each source file on its own. Of the project's files that
+  it imports, only the declarations are checked there (what's inside their functions is checked in their turn), so the
+  work grows with the size of the project, not with how much its files import each other. Imported files are read once
+  each. Code that runs while compiling (`comptime`) can call anything, so a program with some is checked whole.
 
 ## The native compiler
 
@@ -353,7 +357,8 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
 - Programs run on a thread with a 512 MB stack, and count nested calls, so deep recursion works and endless
   recursion gives a Zyn error instead of a crash.
 - Lists, maps, nullable and generic values are `ZynVal`s: a tag plus the value (like the JVM's boxed objects,
-  but numbers don't need allocating). Maps keep insertion order with a hash index.
+  but numbers don't need allocating). Maps keep insertion order with a hash index (one
+  of up to 8 entries has none: looking through them is quicker).
 - Strings are UTF-8 and indexed by character. `uppercase`/`lowercase` and `isLetter` handle ASCII and
   Latin-1 (é → É), not every alphabet yet.
 - Lambdas are a C function plus a `ZynFn` holding what they captured; captured `var`s live in heap cells.
@@ -364,7 +369,9 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   so overriding works; `super.method()` calls the function directly. Methods take and return `ZynVal`s, which
   also makes generic classes simple. Extension functions are ordinary C functions taking the receiver first.
   `match` becomes pattern tests that `goto` the next branch when something doesn't match.
-- A program's files (the prelude, imported files, the main file) become one C file. Names of other files get a
+- A program's files (the prelude, imported files, the main file) become one C file; a big program's (over 1.5
+  million characters of C) become several, which are compiled at the same time and kept until their C changes, so
+  building again after a small change compiles just a part. Names of other files get a
   prefix (`zf_m2_distance`); each imported file has a `zyn_init_N()` that runs its code once. Line numbers
   in the C code carry the file's number (`ZYN_FILE_LINES`), so errors name the right file.
 - `zyn test --native` builds an executable that runs the tests; errors in a test jump back to the test runner

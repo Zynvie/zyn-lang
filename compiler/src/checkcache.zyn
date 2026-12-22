@@ -58,14 +58,17 @@ class CheckCache(let project: Project) {
     }
 
     // Remembers that [file] is clean: its check read [sources] (each file's path and the text that was checked). Not
-    // when a text isn't what the file now has (a file being edited), or when the code runs at compile time (comptime
+    // when a text isn't what the file now has (a file being edited), or when it [runsCode] while compiling (comptime
     // code can read anything)
-    fn rememberClean(given: String, sources: Map<String, String>) {
+    fn rememberClean(given: String, sources: Map<String, String>, runsCode: Bool) {
+        if runsCode {
+            return
+        }
         let file = absolutePath(given)
         let read = mutableListOf<Pair<String, String>>()
         let own = sources[file] ?? return
         for p in [Pair(file, own)] + sources.keys.filter({ k -> k != file }).sorted().map({ k -> Pair(k, sources[k] ?? "") }) {
-            if p.second.contains("comptime") || p.first.contains("\t") || p.first.contains("\n") {
+            if p.first.contains("\t") || p.first.contains("\n") {
                 return
             }
             let hash = hashName(p.second)
