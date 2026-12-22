@@ -25,14 +25,10 @@ fn main() {
 
 ## Status
 
-Milestones 1 to 9 of 10 are done: numbers, math, `let`/`var`, `if`/`else`, `while`, `for` with ranges,
-`break`/`continue`, strings with `{interpolation}`, functions, lambdas, closures, pipes (`|>`),
-lists, maps, `null` with `?.` and `??`, a standard library (`map`, `filter`, `sorted`, `groupBy`, ...),
-`data` types, enums that carry data, `match` with patterns, named/default arguments, and a static
-type checker with inference, null safety, generics and exhaustive `match`, classes with inheritance,
-interfaces and extension functions, errors as values with `Result` and `try`, modules (`import`) and
-`test` blocks. [examples/tour.zyn](examples/tour.zyn), the sample program written before any code
-existed, now runs (with three small changes made along the way, noted in DESIGN.md).
+Zyn hasn't had a release yet: 1.0 comes when it's ready. [CHANGELOG.md](CHANGELOG.md) sums up what it has, and
+[Versions and compatibility](docs/compatibility.md) says what 1.0 promises: from then on, minor and patch versions
+don't break working code.
+
 Zyn is written in Zyn: the `zyn` command (interpreter, compilers, language server, formatter and all) is the
 program in [compiler/](compiler), and it compiles itself.
 
@@ -93,7 +89,13 @@ release. To make one:
 
 1. Set the version in [lib/version.txt](lib/version.txt).
 2. Run `compiler/bootstrap/build.sh --update` until it says Done (the version is built into `zyn`).
-3. Commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+3. In [CHANGELOG.md](CHANGELOG.md), rename "Unreleased" to the version (`## 1.0.0`, or `## 1.0.0 - 2027-01-15`):
+   that section becomes the release's notes, and the workflow stops without one.
+4. Commit, then tag and push: `git tag v1.0.0 && git push origin v1.0.0`.
+
+To try all of it without releasing, run the workflow by hand (*Actions → Release → Run workflow*, or
+`gh workflow run release.yml`): it builds and tries every system, and shows the notes the next release would have,
+but publishes nothing. `compiler/bootstrap/release-notes.sh Unreleased` prints those notes too.
 
 `zyn run` runs a program; `zyn test` runs its `test` blocks; `zyn repl` lets you type code and see results
 right away. What comes after the file goes to the program: `zyn run app.zyn a b` → `fn main(args: List<String>)`

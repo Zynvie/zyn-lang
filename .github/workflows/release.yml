@@ -1,7 +1,8 @@
 # Makes a GitHub release when a version tag (v0.2.0) is pushed: zyn for Linux, macOS and Windows, on x86_64 and arm64,
 # all built on one Linux runner from compiler/bootstrap/zyn.c by Zig (compiler/bootstrap/release.sh). Each build is
-# then installed with install.sh or install.ps1 on its own system, and tried, before the release is published. A push
-# to main that changes these files builds and tries them too, without publishing.
+# then installed with install.sh or install.ps1 on its own system, and tried, before the release is published, with
+# the version's section of CHANGELOG.md as its notes. A push to main that changes these files builds and tries them
+# too, without publishing; so does running the workflow by hand (a dry run of a release).
 name: Release
 
 on:
@@ -11,6 +12,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - compiler/bootstrap/release.sh
+      - compiler/bootstrap/release-notes.sh
       - install.sh
       - install.ps1
   workflow_dispatch:
@@ -40,6 +42,16 @@ jobs:
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "The tag is $GITHUB_REF_NAME, but lib/version.txt says $version: tag v$version (or change lib/version.txt and rebuild zyn.c)" >&2
             exit 1
+          fi
+
+      # On a tag, the version's section of CHANGELOG.md becomes the release's notes, so it must have one. Otherwise,
+      # what the next release would say: the "Unreleased" section
+      - name: Check the release notes
+        run: |
+          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
+            compiler/bootstrap/release-notes.sh "$(tr -d '\r\n' < lib/version.txt)" "$GITHUB_REPOSITORY"
+          else
+            compiler/bootstrap/release-notes.sh Unreleased "$GITHUB_REPOSITORY"
           fi
 
       # Also checks that zyn.c is up to date with the source
@@ -116,6 +128,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+
       - uses: actions/download-artifact@v5
         with:
           name: release
@@ -126,20 +140,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(cat dist/version.txt)
-          cat > notes.md <<EOF
-          Install on Linux or macOS:
-
-          \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh
-          \`\`\`
-
-          On Windows, in PowerShell:
-
-          \`\`\`powershell
-          irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex
-          \`\`\`
-
-          Already have Zyn? Run \`zyn upgrade\`.
-          EOF
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Zyn $version" \
-            --notes-file notes.md --generate-notes
+          compiler/bootstrap/release-notes.sh "$version" "$GITHUB_REPOSITORY" > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Zyn $version" --notes-file notes.md
