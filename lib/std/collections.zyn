@@ -89,6 +89,9 @@ class Deque<T> {
     // The items, first to last
     fn toList(): List<T> = front.reversed() + back
 
+    // Loops over the items, front to back
+    operator fn iterator(): Iterator<T> = toList().asSequence().iterator()
+
     // Moves half the items to the empty side (to [toFront] or the back), so it has some to take
     protected fn balance(toFront: Bool) {
         let items = toList()
@@ -206,6 +209,9 @@ class PriorityQueue<T>(let compare: (T, T) -> Int) {
         heap[a] = heap[b]
         heap[b] = t
     }
+
+    // Loops over the items in the order they'd be taken, without taking them
+    operator fn iterator(): Iterator<T> = toList().asSequence().iterator()
 
     fn toString(): String = "PriorityQueue(" + toList().joinToString(", ") + ")"
 }
@@ -332,6 +338,9 @@ class SortedMap<K, V>(let compare: (K, K) -> Int) {
         return map
     }
 
+    // Loops over the pairs of a key and its value, in order: `for (name, age) in ages`
+    operator fn iterator(): Iterator<Pair<K, V>> = entries().asSequence().iterator()
+
     fn toString(): String = "SortedMap(" + entries().map({ e -> "{e.first}={e.second}" }).joinToString(", ") + ")"
 }
 
@@ -396,6 +405,9 @@ class SortedSet<T>(let compare: (T, T) -> Int) {
 
     // The items, in order
     fn toList(): List<T> = map.keys()
+
+    // Loops over the items, in order
+    operator fn iterator(): Iterator<T> = toList().asSequence().iterator()
 
     fn toString(): String = "SortedSet(" + toList().joinToString(", ") + ")"
 }

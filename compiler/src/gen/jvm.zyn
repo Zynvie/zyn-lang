@@ -23,7 +23,7 @@
 import std.math.{minOf}
 import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, runOrder, writtenName, isRecordName, customToString, customCompareTo, comparesOwnType, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, OptionalArg, pos, id}
+import syntax.ast.{RUN_MAIN, labels, runOrder, writtenName, isRecordName, customToString, customCompareTo, comparesOwnType, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, OptionalArg, pos, id}
 import check.types.{Type, isUnion, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, defaultMethodName, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, AnnValue}
@@ -31,7 +31,7 @@ import check.java.{JavaClass, JMethod, JField, JParam, isJavaType, javaShortName
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.modules.{isStdFile}
 import gen.freevars.{earlyLets, EarlyProperties, capturedInside, sharedWithNested}
-import gen.native.{ProgramFile, mainProblem, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
+import gen.native.{ProgramFile, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
 
 // How a Zyn value is kept in Java: Int is long, Float double, Bool boolean, Char char, String String, and everything
 // else (lists, records, objects, nullable and generic values, Unit) an Object. TVoid: no value (Unit and Nothing
@@ -879,14 +879,9 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         members.add("    public static void zyn$run() \{", 0)
         let run = newGen("zyn$run", true, TVoid, mutableMapOf<String, Bool>(), "        ")
         run.curLine = 0
-        let problem = mainProblem(file.statements)
-        if problem != null {
-            run.curLine = problem.pos.line
-            run.emit("if (true) throw new zyn.runtime.ZynException({javaString(problem.message)});")
-            run.curLine = 0
-        }
         run.emit("zyn$init();")
-        let main = (jc.fileFns[""] ?? mutableMapOf<String, FnNode>())["main"]
+        let fns = jc.fileFns[""] ?? mutableMapOf<String, FnNode>()
+        let main = fns[RUN_MAIN] ?? fns["main"]
         if main != null {
             // fn main() or fn main(args: List<String>)
             let call = "{jc.methodNames[main.id] ?? "main"}({if main.params.size == 1 { "zyn.runtime.Zyn.argsList()" } else { "" }});"

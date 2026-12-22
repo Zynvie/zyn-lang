@@ -227,7 +227,7 @@ println(12.toString().length)
 
 ## Regular expressions
 
-`Regex` from `std.regex` finds patterns in text. Its engine is Zyn's own, so a pattern means the same in every backend:
+`Regex` from `std.regex` finds patterns in text. Its engine is Zyn's own, so a pattern means the same in every backend. (One exception: on the JVM, whose text is made of UTF-16 units, an emoji counts as two characters, so `.` matches half of one.) `find` gives the first match:
 
 ```zyn
 import std.regex.{Regex}

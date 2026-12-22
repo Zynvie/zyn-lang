@@ -540,16 +540,19 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     fn tokensText(from: Int, to: Int): String {
         let sb = StringBuilder()
         var previousType: TokenType? = null
+        // Whether the token before is the minus of a negative number, like in `in -10..10`
+        var negative = false
         for i in from..<to {
             let t = tokens[i]
             if t.type == NEWLINE {
                 continue
             }
             let p = previousType
-            if p != null && spacedBetween(p, t.type) {
+            if p != null && !negative && spacedBetween(p, t.type) {
                 sb.append(" ")
             }
             sb.append(t.text)
+            negative = t.type == MINUS && (p == null || ![IDENTIFIER, INT, FLOAT, RPAREN, RBRACKET, THIS].contains(p))
             previousType = t.type
         }
         return sb.toString()
@@ -2109,6 +2112,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             }
             consume(GT, "Expected '>' to close the type arguments")
         }
+        if check(DOT) && args.isEmpty() && name.text[0].isLowerCase() && tokens[current + 1].type == IDENTIFIER {
+            let type = tokens[current + 1].text
+            syntaxError("A type is written without its module: import {type} by its name, and write just {type}", name.pos)
+        }
         let nullable = matches(QUESTION)
         return withReceiver(NamedType(name.text, args, nullable, name.pos))
     }
@@ -2844,6 +2851,9 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
 
         let guard = if matches(IF) { expression() } else { null }
+        if check(COMMA) {
+            syntaxError("Expected '->' after the pattern, but found ','. A case has one pattern: write a case for each, or test for them all, like _ if [1, 2].contains(n) -> ...", peek().pos)
+        }
         consume(ARROW, "Expected '->' after the pattern")
         skipNewlines()
         var body = Block(listOf(), start.pos)

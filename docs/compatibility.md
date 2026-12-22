@@ -38,4 +38,4 @@ Versions before 1.0 (`0.x`) make no promise: anything can change from one versio
 
 ## Platforms
 
-Each version comes as `zyn` for Linux, macOS and Windows, on x86_64 and arm64. Programs on the JVM need Java 25 or newer. Native executables are built for the same six systems.
+Each version comes as `zyn` for Linux, macOS and Windows, on x86_64 and arm64. Building for the JVM needs a JDK 21 or newer, and the jars run on Java 21 or newer (or on the older version a [`java` block](projects.md#java) names). Native executables are built for five of the six: all but Windows on arm64.

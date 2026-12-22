@@ -142,7 +142,4 @@ Deep recursion works (programs get a large stack), and endless recursion gives a
 
 ## Differences
 
-The language is the same; only a few things differ from the JVM:
-
-- Native programs can't use [Java libraries](java-interop.md), and JVM programs can't use [C headers](#c-libraries).
-- Errors show the line they happened on, but not the column.
+The language is the same; only libraries differ from the JVM: native programs can't use [Java libraries](java-interop.md), and JVM programs can't use [C headers](#c-libraries). In both, an error shows the line it happened on but not the column, which only the interpreter knows.

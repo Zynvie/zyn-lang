@@ -1,0 +1,28 @@
+import std.cli.{parseArgs}
+
+enum Level { debug, info, warn }
+distinct type Port = Int where it > 0
+
+data Options(
+    // Colors in the output
+    color: Bool = true,
+    @Help("How many") count: Int = 3,
+    @Help("Where to") out: String = "out.txt",
+    names: List<String> = [],
+    verbose: Bool = false,
+    fast: Bool? = null,
+    level: Level = Level.info,
+    other: Level = warn,
+    port: Port = Port(8080),
+    ratio: Float = -1.5,
+    key: Secret<String> = Secret("hunter2"),
+)
+
+fn main() {
+    for a in ["--help", "--no-color", "--no-color --color", "--color --no-color", "--color=false", "--no-colour", "--no-fast", "--fast --no-verbose", ""] {
+        println(match parseArgs<Options>(a.split(" ").filter({ w -> w.isNotEmpty() }), name = "app") {
+            Ok(o) -> "{o}"
+            Err(e) -> e
+        })
+    }
+}

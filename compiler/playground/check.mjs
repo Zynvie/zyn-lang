@@ -15,21 +15,27 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..")
 const wasm = path.join(root, "compiler/build/zyn.wasm");
 const script = path.join(root, "docs/assets/playground-worker.js");
 const GROUPS = ["class", "collection", "control-flow", "data", "function", "result", "std"];
-const FILES = "needs files", NETWORK = "needs the network", THREADS = "its tasks wait for tasks started later";
+const STACK = "needs a bigger stack than a browser has", FILES = "needs files", NETWORK = "needs the network", THREADS = "its tasks wait for tasks started later";
 const SKIPPED = {
-  "function/deep-recursion-works": "needs a bigger stack than a browser has",
+  "function/deep-recursion-works": STACK,
+  "function/defer-and-use-after-errors": STACK,
   "std/a-std-module-can-be-used-through-its-name": FILES,
   "std/bytes": FILES,
   "std/concurrent-channels": THREADS,
   "std/concurrent-locks": THREADS,
   "std/concurrent-scheduling": THREADS,
+  "std/decoding-details": FILES,
   "std/fs-append-move-and-temp-folders": FILES,
+  "std/fs-globs-with-folders": FILES,
+  "std/fs-links-and-copies": FILES,
   "std/fs-walking-globs-and-paths": FILES,
   "std/http-client-and-server": NETWORK,
   "std/http-errors-say-what-went-wrong": NETWORK,
+  "std/http-raw-answers": NETWORK,
   "std/http-reads-chunked-bodies": NETWORK,
   "std/http-requests-run-at-the-same-time": NETWORK,
   "std/http-router-and-binary-bodies": NETWORK,
+  "std/http-server-forms-paths-and-limits": NETWORK,
   "std/http-typed": NETWORK,
 };
 const LIMIT = 60_000;

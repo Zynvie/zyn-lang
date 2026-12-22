@@ -60,6 +60,7 @@ import gen.native.{NativeCompiler, programFiles}
 import gen.jvm.{JvmCompiler, jvmClassName}
 import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText}
 import check.java.{jdkCommand}
+import check.suggest.{didYouMean}
 import format.{format}
 import gen.zig.{CProgram, buildExecutable, writeFileIfChanged, nativeDebug, nativeFlags, buildsForWindows, zynHome, hashName, onWindows}
 import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize, givenFolder, relativeTo}
@@ -86,11 +87,18 @@ import checkcache.{CheckCache, sourcesRead}
 import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral, Publishing, Repository, DEFAULT_GROUP, auth}
 
 fn main(given: List<String>) {
-    // zyn -C FOLDER ...: as if started in FOLDER
     var args = given
     match given {
+        // zyn -C FOLDER ...: as if started in FOLDER, so it's started again there
         ["-C", folder, ..rest] -> {
-            givenFolder = normalize(absolutePath(folder))
+            if !isDirectory(folder) {
+                eprintln("Error: there's no folder {folder}")
+                exit(66)
+            }
+            exit(runZynWith(rest, normalize(absolutePath(folder))))
+        }
+        ["--in", folder, ..rest] -> {
+            givenFolder = folder
             args = rest
         }
         _ -> {}
@@ -108,8 +116,12 @@ fn main(given: List<String>) {
     }
 }
 
+// The commands that take a file and show what the compiler makes of it, for working on Zyn itself
+let FILE_COMMANDS = ["java-class", "tokens", "ast", "check", "c", "c-test", "java", "format", "tolerant", "analyze", "json"]
+let COMMANDS = ["build", "run", "test", "bench", "check", "fmt", "init", "deps", "clean", "prepare", "task", "tasks", "publish", "doc", "explain", "upgrade", "help", "lsp", "dap", "repl", "project"]
+
 // The commands that zyn <command> :module runs in a module's folder
-let MODULE_COMMANDS = ["build", "run", "test", "check", "deps", "clean", "prepare", "task", "tasks", "project", "publish", "doc"]
+let MODULE_COMMANDS = ["build", "run", "test", "check", "deps", "clean", "prepare", "task", "tasks", "project", "publish", "doc", "bench", "fmt"]
 
 // --strict: warnings are errors, as with project \{ strict = true \}
 var strictFlag = false
@@ -185,6 +197,10 @@ fn command(given0: List<String>) {
     if args.isEmpty() {
         usage()
     }
+    // zyn build --help
+    if args.size == 2 && ["--help", "-h"].contains(args[1]) && COMMANDS.contains(args[0]) {
+        help()
+    }
     if args.size >= 2 && args[1].startsWith(":") && args[1].length > 1 && MODULE_COMMANDS.contains(args[0]) {
         inModule(args[0], args[1].substring(1), args.drop(2))
     }
@@ -239,8 +255,12 @@ fn command(given0: List<String>) {
                 run(args, false)
                 return
             }
+            if !FILE_COMMANDS.contains(args[0]) {
+                eprintln("Error: there's no command '{args[0]}' (zyn help lists them){didYouMean(args[0], COMMANDS)}")
+                exit(64)
+            }
             if args.size != 2 {
-                usage()
+                usageError("zyn {args[0]} takes one file")
             }
             // As given, with imports from the file's folder
             let file = args[1]
@@ -353,7 +373,7 @@ let USAGE = [
     "       zyn project [FOLDER] [-Pkey=value]",
     "       zyn -C FOLDER ...  (as if started in FOLDER)",
     "(--strict, with run, test, build or check: warnings are errors. --unchecked, with run, test or build: where",
-    "conditions aren't checked while the program runs.)",
+    "conditions aren't checked while the program runs. --full-trace, with the same: errors show the standard library's calls.)",
     "(In a project, a folder with a build.zyn, FILE can be left out. With modules, zyn build :NAME, zyn run :NAME and",
     "the other project commands work on the module NAME.)",
 ].joinToString("\n")
@@ -376,7 +396,7 @@ fn explainCommand(args: List<String>) {
         exit(0)
     }
     let given = args.joinToString(" ")
-    let e = explanationOf(given) ?? explanationFor(given.substring(maxOf(given.indexOf(": ") + 2, 0)))
+    let e = explanationOf(given) ?? explanationFor(given) ?? explanationFor(given.substringAfter(": "))
     if e == null {
         eprintln("Error: there's no error code '{given}'. zyn explain lists them")
         exit(1)
@@ -1085,9 +1105,11 @@ fn build(args: List<String>) {
     let project = ws.project
     if input == null && project != null && project.main == "src/main.zyn" && !fileExists(project.mainFile()) {
         // A library (like a module other modules use) has no main file: zyn build checks its code instead
-        let files = project.sourceFiles().filter({ f -> !isTestFile(f) })
-        if files.isNotEmpty() {
-            for f in files {
+        let all = project.sourceFiles()
+        let files = all.filter({ f -> !isTestFile(f) })
+        if all.isNotEmpty() {
+            // (Files with tests are checked when they run, unless there are no others)
+            for f in if files.isEmpty() { all } else { files } {
                 check(programIn(ws, f, false, extra, false, null), true) ?? exit(65)
             }
             println("Checked {project.name}: it has no {project.main}, so it's a library and there's nothing to build")
@@ -1117,6 +1139,11 @@ fn build(args: List<String>) {
     if targets.size > 1 && output != null {
         usageError("-o names one file, so it can't be used when building for several systems")
     }
+    let unknown = targets.find({ t -> !isKnownTarget(t) })
+    if unknown != null {
+        eprintln("Error: there's no target '{unknown}'. The targets are {NATIVE_TARGETS.joinToString(", ")}, and all for each of them")
+        exit(64)
+    }
     let c = compileToC(program, false) ?? exit(65)
     if targets.size <= 1 {
         buildNative(c, path, output ?? base + if buildsForWindows(target) { ".exe" } else { "" }, target)
@@ -1129,6 +1156,12 @@ fn build(args: List<String>) {
 
 // The systems --target all builds for
 let NATIVE_TARGETS = ["linux", "linux-arm", "windows", "macos", "macos-arm"]
+
+// One of those, or Zig's own name for a system, like riscv64-linux-musl
+fn isKnownTarget(target: String): Bool = NATIVE_TARGETS.contains(target) || match target.split("-") {
+    [arch, os, ..] -> !["linux", "windows", "macos"].contains(arch) && ["linux", "windows", "macos", "freebsd", "netbsd", "openbsd"].any({ s -> os.startsWith(s) })
+    _ -> false
+}
 
 // Builds the C code [c] of the program [path] into the executable [exe], for [target] (or this system)
 fn buildNative(c: CProgram, path: String, exe: String, target: String?) {
@@ -1171,7 +1204,8 @@ fn checkCommand(args: List<String>) {
     let file = match args.filter({ a -> !commandLineProperty(a) }) {
         [] -> null
         [f] if !f.startsWith("-") -> f
-        _ -> usage()
+        [f] -> usageError("zyn check has no option {f}")
+        _ -> usageError("zyn check takes one file, or none in a project")
     }
     if file != null {
         let ws = workspaceAt(file, false)
@@ -1264,7 +1298,7 @@ fn runZyn(given: List<String>, folder: String): Int {
     return runZynWith(args, folder)
 }
 
-fn runZynWith(args: List<String>, folder: String): Int = match runAttached([executablePath() ?? "zyn", "-C", folder] + args, folder) {
+fn runZynWith(args: List<String>, folder: String): Int = match runAttached([executablePath() ?? "zyn", "--in", folder] + args, folder) {
     Ok(code) -> code
     Err(message) -> {
         eprintln("Error: {message}")

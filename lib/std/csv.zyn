@@ -6,16 +6,16 @@
 // parseCsvTable(text) reads a header row too, so each row's fields can be had by their column's name.
 // decodeCsv<Person>(text) reads each row into a data type, by the header's names, and people.toCsv() writes them.
 
-import std.schema.{toPlain, fromPlain}
+import std.schema.{toPlain, fromPlain, __withoutMark}
 
 // The rows of [text], each a list of its fields. A field in double quotes can hold the separator, line breaks and
-// quotes (written twice: ""). Lines can end with \n or \r\n, and an empty line at the end is no row. An error says
-// what's wrong and where: "Line 3: a quoted field isn't closed"
+// quotes (written twice: ""). Lines can end with \n or \r\n, and the last one's
+// line break doesn't start another row; an empty line is a row of one empty field. An error says what's wrong and where: "Line 3: a quoted field isn't closed"
 fn parseCsv(text: String, separator: Char = ','): Result<List<List<String>>, String> {
     let rows = mutableListOf<List<String>>()
     var row = mutableListOf<String>()
     let field = StringBuilder()
-    let chars = text.toList()
+    let chars = __withoutMark(text).toList()
     var i = 0
     var line = 1
     // Whether the current row has anything yet (so a lone line break isn't a row of one empty field)
@@ -106,7 +106,7 @@ fn csvField(field: String, separator: Char = ','): String {
 data CsvTable(header: List<String>, rows: List<List<String>>)
 
 // [text]'s first row as the header, and the rows after it. Rows can't have more fields than the header has columns;
-// ones with fewer are filled with empty fields
+// ones with fewer are filled with empty fields. Empty lines are left out, unless there's only one column
 fn parseCsvTable(text: String, separator: Char = ','): Result<CsvTable, String> {
     let rows = try parseCsv(text, separator)
     if rows.isEmpty() {
@@ -116,8 +116,11 @@ fn parseCsvTable(text: String, separator: Char = ','): Result<CsvTable, String> 
     let body = mutableListOf<List<String>>()
     for i in 1..<rows.size {
         let row = rows[i]
+        if row.size == 1 && row[0].isEmpty() && header.size > 1 {
+            continue
+        }
         if row.size > header.size {
-            return Err("Row {i + 1} has {row.size} fields, but the header has {header.size} columns")
+            return Err("Row {body.size + 1} has {row.size} fields, but the header has {header.size} columns")
         }
         let filled = row.toMutableList()
         while filled.size < header.size {
@@ -155,6 +158,7 @@ fn CsvTable.text(separator: Char = ','): String = writeRows([header] + rows, sep
 fn decodeCsv<T>(text: String, separator: Char = ',', schema: Schema<T>): Result<List<T>, String> {
     let table = try parseCsvTable(text, separator).mapErr({ e -> __parseProblem(e, "The text", "CSV", schema.node) })
     let texts = textFields(schema.node)
+    let lists = listFields(schema.node)
     let made = mutableListOf<T>()
     for i in 0..<table.rows.size {
         let row = table.rows[i]
@@ -163,6 +167,8 @@ fn decodeCsv<T>(text: String, separator: Char = ',', schema: Schema<T>): Result<
             let value = if c < row.size { row[c] } else { "" }
             if value != "" || texts.contains(table.header[c]) {
                 fields[table.header[c]] = value
+            } else if lists.contains(table.header[c]) {
+                fields[table.header[c]] = listOf<Any?>()
             }
         }
         match fromPlain<T>(fields, lenient = true) {
@@ -210,6 +216,14 @@ private fn textFields(node: __SchemaNode): List<String> {
         return []
     }
     return node.members()[0].fields.filter({ f -> plainKind(f.node) == "String" }).map({ f -> f.key })
+}
+
+// The keys of its lists without a default, whose empty values are empty lists
+private fn listFields(node: __SchemaNode): List<String> {
+    if node.kind != "Data" {
+        return []
+    }
+    return node.members()[0].fields.filter({ f -> !f.hasDefault && ["List", "Set"].contains(plainKind(f.node)) }).map({ f -> f.key })
 }
 
 private fn plainKind(node: __SchemaNode): String = if node.kind == "Distinct" || node.kind == "Secret" { plainKind(node.parts[0]) } else { node.kind }

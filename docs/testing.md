@@ -160,7 +160,7 @@ test "a word is as long as its letters" for all (word: String) {
 }
 ```
 
-Values are made from the types: numbers (with edge cases like `0`, `-1` and the largest `Int`), text (with letters beyond ASCII), lists, sets, maps, nullable types, and your own data types, enums and distinct types, which are made field by field, the same way [serialization](serialization.md) reads them (a distinct type's values are only ones its `where` condition holds for).
+Values are made from the types: numbers (with edge cases like `0`, `-1` and the largest `Int`), text (with letters beyond ASCII), lists, sets, maps, nullable types, and your own data types, enums and distinct types, which are made field by field, the same way [serialization](serialization.md) reads them (with a [`where` condition](functions.md#where-conditions), only values it holds for).
 
 When the test fails, the values are made smaller, as long as it still fails, so the failure shows the simplest values it fails for:
 

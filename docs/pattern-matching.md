@@ -45,6 +45,7 @@ fn next(light: Light): Light = match light {
 | Pattern | Matches |
 |---|---|
 | `42`, `"text"`, `'c'`, `true`, `null`, `-1` | That exact value |
+| `Limit` (an uppercase name of a top-level `let`) | The value it holds |
 | `0..<13`, `'a'..'z'` | A value in the range |
 | `_` | Anything |
 | `n` (a lowercase name) | Anything, and gives it the name `n` |
@@ -56,6 +57,17 @@ fn next(light: Light): Light = match light {
 | `pattern if condition` | The pattern, when the condition is also true |
 
 Patterns nest: `Login(User(name, _))` matches a `Login` whose user it names `name`.
+
+A branch has one pattern. For several values that do the same, use a condition:
+
+```zyn
+fn isVowel(c: Char): Bool = match c {
+    _ if ['a', 'e', 'i', 'o', 'u'].contains(c) -> true
+    _ -> false
+}
+
+println(isVowel('e'))
+```
 
 ### Ranges
 

@@ -346,6 +346,18 @@ fn capturedInside(stmts: List<Stmt>): MutableMap<String, Bool> {
     return result
 }
 
+// capturedInside for a whole function's body, whose `defer` blocks are closures too
+fn capturedInFunction(body: List<Stmt>): MutableMap<String, Bool> {
+    let result = capturedInside(body)
+    for s in body {
+        match s {
+            DeferStmt(block, _, _) -> addNames(result, usedNames(block.statements))
+            _ -> {}
+        }
+    }
+    return result
+}
+
 fn addNames(to: MutableMap<String, Bool>, names: Map<String, Bool>) {
     for name, _ in names {
         to[name] = true

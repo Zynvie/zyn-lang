@@ -169,9 +169,6 @@ private class Decoder(let lenient: Bool) {
                 if value is String {
                     return value
                 }
-                if lenient && (value is Int || value is Float || value is Bool) {
-                    return "{value}"
-                }
             }
             "Int" -> {
                 if value is Int {
@@ -254,7 +251,10 @@ private class Decoder(let lenient: Bool) {
                 return node.wrap(inner)
             }
             "Text" -> {
-                // A number too: 12 for a BigInt
+                // A number too: 12 for a BigInt. One this big has lost digits already
+                if value is Float && (value >= 9_007_199_254_740_992.0 || value <= -9_007_199_254_740_992.0) {
+                    fail(path, "the number has too many digits to be read exactly: write it as text, in quotes")
+                }
                 if value is String || value is Int || value is Float {
                     match runCatching({ node.wrap("{value}") }) {
                         Ok(made) -> return made
@@ -333,12 +333,22 @@ private class Decoder(let lenient: Bool) {
 
     fn decodeKey(node: __SchemaNode, key: String, path: String): Any? = match node.kind {
         "Int" -> key.toIntOrNull() ?? fail(path, "expected an Int key, found {if hides(node) { "something else" } else { quoted(key) }}")
+        "Distinct" -> {
+            let inner = decodeKey(node.parts[0], key, path)
+            match runCatching({ node.wrap(inner) }) {
+                Ok(made) -> made
+                Err(message) -> fail(path, notMade(node, message))
+            }
+        }
         _ -> decode(node, key, path)
     }
 
     fn fail(path: String, message: String): Nothing =
         panic(if path == "" { message } else { "{path}: {message}" })
 }
+
+// [text] without the byte order mark that some editors on Windows start a file with
+fn __withoutMark(text: String): String = if text.startsWith("\u{FEFF}") { text.substring(1) } else { text }
 
 private fn join(path: String, key: String): String {
     let part = if isPlainKey(key) { key } else { "[{quoted(key)}]" }

@@ -1,0 +1,71 @@
+// What defer and use run when an error stops a function, or exit() the program
+class File(let name: String) {
+    fn close() {
+        println("closed {name}")
+    }
+}
+
+fn inner(n: Int): Int {
+    var count = 0
+    let label = "inner {n}"
+    defer { println("{label} counted {count}") }
+    for i in 1..5 {
+        count += 1
+        if i == n {
+            panic("stopped at {i}")
+        }
+    }
+    defer { println("{label} second") }
+    count = 100
+    return count
+}
+
+fn outer(n: Int): Int {
+    defer { println("outer done") }
+    return inner(n) + 1
+}
+
+fn failing() {
+    defer { println("first") }
+    defer { panic("in the second") }
+    defer { println("third") }
+    panic("body")
+}
+
+fn deep(n: Int): Int {
+    defer { depth += 1 }
+    return deep(n + 1) + 1
+}
+
+var depth = 0
+
+class Box(var items: List<Int>) {
+    fn change(): Int {
+        let before = items
+        defer { items = before }
+        items = [9]
+        return items[3]
+    }
+}
+
+fn parse(text: String): Result<Int, String> {
+    defer { println("parsed {text}") }
+    let n = try text.toInt()
+    return Ok(n * 2)
+}
+
+fn main() {
+    println(outer(9))
+    println(runCatching({ outer(2) }))
+    println(runCatching({ failing() }))
+    println(runCatching({ File("a").use { f -> panic("in {f.name}") } }))
+    println(runCatching({ File("b").use { f -> f.name.length } }))
+    let box = Box([1])
+    println(runCatching({ box.change() }))
+    println(box.items)
+    println(parse("4"))
+    println(parse("x"))
+    println(runCatching({ deep(0) }).isErr())
+    println(depth > 100)
+    outer(3)
+}

@@ -1,0 +1,35 @@
+// Reading data: empty lists and lines in CSV, maps with distinct types as keys, numbers with too many digits, types
+// that hold themselves in settings, ...
+import std.csv.{decodeCsv, toCsv}
+import std.json.{decodeJson, parseJson, toJson}
+import std.bignum.{BigInt, Decimal}
+import std.config.{loadConfig}
+import std.fs.{writeFile}
+
+data Row(name: String, tags: List<String>)
+data One(name: String)
+distinct type Id = Int
+data Holder(by: Map<Id, String>)
+data Big(n: BigInt, d: Decimal)
+data Tree(value: Int, kids: List<Tree> = [], next: Tree? = null)
+data Conf(debug: Bool = false, ports: List<Int> = [], key: String = "none", tree: Tree? = null, version: String = "1")
+
+fn main() {
+    println(decodeCsv<Row>("name,tags\nx,\n\ny,\"a,b\"\n"))
+    println([One(""), One("a")].toCsv())
+    println(decodeCsv<One>([One(""), One("a")].toCsv()))
+    println(decodeCsv<Row>("name,tags\n\nx,1,2\n"))
+    println(decodeJson<Holder>("\{\"by\": \{\"5\": \"x\"}}"))
+    println(Holder(mapOf(Id(3) to "a")).toJson())
+    println(decodeJson<Big>("\{\"n\": 12345678901234567890, \"d\": 1.5}"))
+    println(decodeJson<Big>("\{\"n\": \"12345678901234567890\", \"d\": 1.5}"))
+    println(parseJson("[1e400]"))
+    println(decodeJson<List<Int>>("\u{FEFF}[1]"))
+    writeFile("c.yaml", "ports: [1, x]\nversion: 1.0\n").unwrap()
+    println(loadConfig<Conf>("c.yaml"))
+    writeFile("c.yaml", "ports: [1, 2]\ntree:\n  value: 3\n").unwrap()
+    println(loadConfig<Conf>("c.yaml", flags = ["--debug", "false", "--ports", "1,x"]))
+    println(loadConfig<Conf>("c.yaml", flags = ["--debug", "false", "--ports", "1,3"]))
+    writeFile(".env2", "APP_KEY= # comment\nAPP_VERSION=1.0\n").unwrap()
+    println(loadConfig<Conf>("c.yaml", envPrefix = "APP", envFile = ".env2"))
+}

@@ -27,13 +27,17 @@
 #include "mbedtls/x509_crt.h"
 #include "psa/crypto.h"
 
-long zyn_net_recv(intptr_t sock, char* buf, size_t len, int64_t millis, char* error, size_t error_size);
-bool zyn_net_send(intptr_t sock, const char* buf, size_t len, int64_t millis, char* error, size_t error_size);
+typedef struct {
+    int64_t millis;
+    int64_t deadline;
+} ZynNetLimits;
+long zyn_net_recv(intptr_t sock, char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size);
+bool zyn_net_send(intptr_t sock, const char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size);
 
 typedef struct ZynTls {
     mbedtls_ssl_context ssl;
     intptr_t sock;
-    int64_t* millis;
+    const ZynNetLimits* limits;
     char reason[300]; /* why the connection under it failed */
 } ZynTls;
 
@@ -164,13 +168,13 @@ static bool setup(void) {
 
 static int bio_send(void* ctx, const unsigned char* buf, size_t len) {
     ZynTls* t = ctx;
-    if (!zyn_net_send(t->sock, (const char*)buf, len, *t->millis, t->reason, sizeof t->reason)) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    if (!zyn_net_send(t->sock, (const char*)buf, len, t->limits, t->reason, sizeof t->reason)) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     return (int)len;
 }
 
 static int bio_recv(void* ctx, unsigned char* buf, size_t len) {
     ZynTls* t = ctx;
-    long n = zyn_net_recv(t->sock, (char*)buf, len, *t->millis, t->reason, sizeof t->reason);
+    long n = zyn_net_recv(t->sock, (char*)buf, len, t->limits, t->reason, sizeof t->reason);
     return n < 0 ? MBEDTLS_ERR_SSL_INTERNAL_ERROR : (int)n;
 }
 
@@ -211,14 +215,14 @@ void zyn_tls_close(ZynTls* t) {
 }
 
 /* Starts TLS on [sock], checking that the server is [host]. Null if it failed, with why in [error]. */
-ZynTls* zyn_tls_start(intptr_t sock, const char* host, int64_t* millis, char* error, size_t error_size) {
+ZynTls* zyn_tls_start(intptr_t sock, const char* host, const ZynNetLimits* limits, char* error, size_t error_size) {
     if (!setup()) {
         snprintf(error, error_size, "%s", setup_error);
         return NULL;
     }
     ZynTls* t = calloc(1, sizeof(ZynTls));
     t->sock = sock;
-    t->millis = millis;
+    t->limits = limits;
     mbedtls_ssl_init(&t->ssl);
     int r = mbedtls_ssl_setup(&t->ssl, &config);
     if (r == 0) r = mbedtls_ssl_set_hostname(&t->ssl, host);

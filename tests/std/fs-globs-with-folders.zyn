@@ -1,0 +1,21 @@
+import std.fs.{deleteRecursively, glob, joinPath, makeDirectory, makeTempFolder, writeFile}
+
+fn main() {
+    let t = makeTempFolder().unwrap()
+    makeDirectory(joinPath(t, "a/sub/deep")).unwrap()
+    makeDirectory(joinPath(t, "b")).unwrap()
+    for f in ["a/one.md", "a/two.txt", "a/sub/three.md", "a/sub/deep/four.md", "b/five.md"] {
+        writeFile(joinPath(t, f), "").unwrap()
+    }
+    let a = joinPath(t, "a")
+    println(glob("{t}/a/*.md").unwrap().map({ f -> f.removePrefix(t) }))
+    println(glob("{t}/\{a,b\}/*.md").unwrap().map({ f -> f.removePrefix(t) }))
+    println(glob("./*.md", a))
+    println(glob("../b/*.md", a))
+    println(glob("sub/**", a))
+    println(glob("sub/*.md", a))
+    println(glob("**/*.md", a))
+    println(glob("none/*.md", a))
+    println(glob("*.md", joinPath(t, "none")).isErr())
+    deleteRecursively(t).unwrap()
+}

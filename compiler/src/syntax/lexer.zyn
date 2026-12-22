@@ -9,7 +9,7 @@
 
 import std.math.{maxOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, keywords}
-import report.{syntaxError, catchingErrors, StopError}
+import report.{syntaxError, catchingErrors, isStdCode, StopError}
 
 // A string literal's pieces before escapes are worked out: raw text, or the code of an interpolation
 enum Piece {
@@ -744,6 +744,10 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
         }
         moveTo(i)
         let text = source.substring(start, current)
+        // What std's own code gets a Secret's value with: nobody else's (reveal() is what shows up in a search for them)
+        if text.startsWith("__") && ["__revealAny", "__Revealable"].contains(text) && !isStdCode(file) {
+            syntaxError("'{text}' is only for the standard library. A Secret's value comes from reveal()", startPos)
+        }
         let type = keywords.getOrDefault(text, IDENTIFIER)
         tokens.add(Token(type, text, NoValue, startPos))
         // A name right before a string makes a tagged string: re"\d+" (see string)

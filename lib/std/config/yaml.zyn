@@ -11,7 +11,7 @@
 // writes them (see std.schema for how).
 
 import std.math.{maxOf}
-import std.schema.{toPlain, fromPlain}
+import std.schema.{toPlain, fromPlain, __withoutMark}
 
 // A YAML value. Mappings keep their keys in the order they were read; a key that isn't text (like 8080) is kept as
 // its text
@@ -253,7 +253,7 @@ private fn plainScalar(s: String): Yaml {
     if [".nan", ".NaN", ".NAN"].contains(s) {
         return YamlFloat(0.0 / 0.0)
     }
-    if s.startsWith("0x") && s.length > 2 && s.substring(2).toList().all({ c -> c.isDigit() || "abcdefABCDEF".contains(c.toString()) }) {
+    if s.startsWith("0x") && s.length > 2 && s.substring(2).toList().all({ c -> isDecimalDigit(c) || "abcdefABCDEF".contains(c.toString()) }) {
         let n = s.substring(2).toIntOrNull(16)
         if n != null {
             return YamlInt(n)
@@ -266,7 +266,7 @@ private fn plainScalar(s: String): Yaml {
         }
     }
     let digits = if s.startsWith("-") || s.startsWith("+") { s.substring(1) } else { s }
-    if digits.isNotEmpty() && digits.toList().all({ c -> c.isDigit() }) {
+    if digits.isNotEmpty() && digits.toList().all({ c -> isDecimalDigit(c) }) {
         let n = (if s.startsWith("+") { digits } else { s }).toIntOrNull()
         return if n != null { YamlInt(n) } else { YamlFloat(s.toFloatOrNull() ?? 0.0) }
     }
@@ -284,7 +284,7 @@ private fn isFloatText(s: String): Bool {
     let chars = s.toList()
     var i = 0
     var digits = 0
-    while i < chars.size && chars[i].isDigit() {
+    while i < chars.size && isDecimalDigit(chars[i]) {
         i += 1
         digits += 1
     }
@@ -292,7 +292,7 @@ private fn isFloatText(s: String): Bool {
     if i < chars.size && chars[i] == '.' {
         point = true
         i += 1
-        while i < chars.size && chars[i].isDigit() {
+        while i < chars.size && isDecimalDigit(chars[i]) {
             i += 1
             digits += 1
         }
@@ -307,7 +307,7 @@ private fn isFloatText(s: String): Bool {
             i += 1
         }
         let start = i
-        while i < chars.size && chars[i].isDigit() {
+        while i < chars.size && isDecimalDigit(chars[i]) {
             i += 1
         }
         if i == start {
@@ -328,8 +328,12 @@ private class YamlReader(let text: String) {
     var anchors = mutableMapOf<String, Yaml>()
 
     init {
-        for l in text.split("\n") {
+        for l in __withoutMark(text).split("\n") {
             lines.add(if l.endsWith("\r") { l.substring(0, l.length - 1) } else { l })
+        }
+        // The line break that ends the text doesn't start another line
+        if lines.size > 1 && lines[lines.size - 1].isEmpty() {
+            lines.removeLast()
         }
     }
 
@@ -357,6 +361,9 @@ private class YamlReader(let text: String) {
     fn skipEmpty() {
         while row < lines.size && isEmptyLine(lines[row]) {
             row += 1
+        }
+        if row < lines.size && lines[row].substring(indentOf(lines[row])).startsWith("\t") {
+            fail("YAML is indented with spaces, not tabs")
         }
     }
 
@@ -386,7 +393,7 @@ private class YamlReader(let text: String) {
                 }
             } else if c == '#' && (i == 0 || chars[i - 1] == ' ' || chars[i - 1] == '\t') {
                 return line.substring(0, i).trimEnd()
-            } else if (c == '"' || c == '\'') && (i == 0 || " \t[\{,:-".contains(chars[i - 1].toString())) {
+            } else if (c == '"' || c == '\'') && startsQuoted(chars, i) {
                 quote = c
             }
             i += 1
@@ -450,9 +457,6 @@ private class YamlReader(let text: String) {
             return YamlNull
         }
         let content = line.substring(indent)
-        if content.startsWith("\t") {
-            fail("YAML is indented with spaces, not tabs")
-        }
         if isItem(content) {
             return sequence(indent)
         }
@@ -635,7 +639,7 @@ private class YamlReader(let text: String) {
     fn keyOf(text: String): String {
         if text.startsWith("\"") || text.startsWith("'") {
             let chars = text.toList()
-            let reader = FlowReader(chars, 0, row + 1)
+            let reader = FlowReader(chars, 0, row + 1, anchors)
             return match reader.quoted() {
                 YamlString(s) -> s
                 _ -> text
@@ -681,7 +685,7 @@ private class YamlReader(let text: String) {
         } else if text.startsWith("|") || text.startsWith(">") {
             value = YamlString(blockScalar(text, parent, r))
         } else if text.startsWith("[") || text.startsWith("\{") || text.startsWith("\"") || text.startsWith("'") {
-            value = flowValue(start.trim(), r, t == "!!str")
+            value = flowValue(text, r, t == "!!str")
         } else {
             value = plainLines(text, parent, r, t == "!!str")
         }
@@ -727,6 +731,9 @@ private class YamlReader(let text: String) {
         if first.startsWith("@") || first.startsWith("`") {
             fail("a plain value can't start with {first[0]}: put it in quotes")
         }
+        if keyEnd(first) >= 0 {
+            fail("a value without quotes can't have ': ' in it (put the text in quotes, or a mapping on the lines below)")
+        }
         var text = first
         row = r + 1
         var blanks = 0
@@ -760,10 +767,10 @@ private class YamlReader(let text: String) {
         // Gathers the lines until the brackets and quotes close, without comments
         let gathered = StringBuilder()
         gathered.append(start)
-        var reader = FlowReader(gathered.toString().toList(), 0, r + 1)
+        var reader = FlowReader(gathered.toString().toList(), 0, r + 1, anchors)
         var last = r
         while true {
-            reader = FlowReader(gathered.toString().toList(), 0, r + 1)
+            reader = FlowReader(gathered.toString().toList(), 0, r + 1, anchors)
             if reader.complete() {
                 break
             }
@@ -792,7 +799,7 @@ private class YamlReader(let text: String) {
         for c in header.substring(1).toList() {
             if c == '-' || c == '+' {
                 chomp = c
-            } else if c.isDigit() && c != '0' {
+            } else if isDecimalDigit(c) && c != '0' {
                 given = c.code - '0'.code
             } else if c != ' ' {
                 fail("unexpected '{c}' after {header[0]}")
@@ -842,33 +849,53 @@ private class YamlReader(let text: String) {
     // lines
     fn folded(body: List<String>): String {
         let out = StringBuilder()
-        var previous = 0 // 0: nothing yet, 1: text, 2: empty, 3: more indented
+        var blanks = 0
+        var previous: String? = null
+        let isText = { line: String -> !line.startsWith(" ") && !line.startsWith("\t") }
         for line in body {
             if line.isEmpty() {
-                out.append("\n")
-                previous = 2
-            } else if line.startsWith(" ") || line.startsWith("\t") {
-                if previous == 1 || previous == 3 {
-                    out.append("\n")
-                }
-                out.append(line)
-                previous = 3
-            } else {
-                if previous == 1 {
-                    out.append(" ")
-                } else if previous == 3 {
-                    out.append("\n")
-                }
-                out.append(line)
-                previous = 1
+                blanks += 1
+                continue
             }
+            let before = previous
+            if before == null {
+                out.append("\n".repeat(blanks))
+            } else if isText(before) && isText(line) {
+                out.append(if blanks == 0 { " " } else { "\n".repeat(blanks) })
+            } else {
+                out.append("\n".repeat(blanks + 1))
+            }
+            out.append(line)
+            previous = line
+            blanks = 0
         }
         return out.toString()
     }
 }
 
-// Reads a flow collection or a quoted scalar a character at a time. [line] is the line it starts on, for errors
-private class FlowReader(let chars: List<Char>, var i: Int, var line: Int) {
+// Whether the quote at [i] opens a quoted scalar: one that's in a word, or after it on the line, is text (rock 'n roll)
+private fn startsQuoted(chars: List<Char>, i: Int): Bool {
+    var k = i - 1
+    while k >= 0 && isSpace(chars[k]) {
+        k -= 1
+    }
+    if k < 0 || "[\{,:-".contains(chars[k].toString()) {
+        return true
+    }
+    // After an anchor or a tag (&name "...")
+    while k > 0 && !isSpace(chars[k - 1]) && !"[\{,".contains(chars[k - 1].toString()) {
+        k -= 1
+    }
+    return k < i - 1 && (chars[k] == '&' || chars[k] == '!') && isSpace(chars[i - 1]) && startsQuoted(chars, k)
+}
+
+private fn isSpace(c: Char): Bool = c == ' ' || c == '\t' || c == '\n'
+
+private fn isDecimalDigit(c: Char): Bool = c >= '0' && c <= '9'
+
+// Reads a flow collection or a quoted scalar a character at a time. [line] is the line it starts on, for errors, and
+// [anchors] the values with an anchor (&name) so far
+private class FlowReader(let chars: List<Char>, var i: Int, var line: Int, let anchors: MutableMap<String, Yaml>) {
     fn fail(message: String): Nothing = panic("Line {line}: {message}")
 
     fn peek(): Char = if i < chars.size { chars[i] } else { '\0' }
@@ -927,7 +954,7 @@ private class FlowReader(let chars: List<Char>, var i: Int, var line: Int) {
                         }
                     }
                 }
-            } else if c == '"' || c == '\'' {
+            } else if (c == '"' || c == '\'') && startsQuoted(chars, k) {
                 quote = c
             } else if c == '#' && (k == 0 || chars[k - 1] == ' ' || chars[k - 1] == '\n') {
                 while k < chars.size && chars[k] != '\n' {
@@ -960,10 +987,35 @@ private class FlowReader(let chars: List<Char>, var i: Int, var line: Int) {
             return quoted()
         }
         if c == '*' {
-            fail("aliases inside [ ] and \{ \} aren't supported")
+            next()
+            let name = word()
+            return anchors[name] ?? fail("there's no anchor named '{name}' before this alias")
+        }
+        if c == '&' {
+            next()
+            let name = word()
+            let anchored = value(keepText)
+            anchors[name] = anchored
+            return anchored
+        }
+        if c == '!' {
+            let tag = word()
+            if tag != "!!str" && tag != "!" {
+                fail("the tag {tag} isn't supported inside [ ] and \{ \}")
+            }
+            return value(true)
         }
         let text = plain(false)
         return if keepText { YamlString(text) } else { plainScalar(text) }
+    }
+
+    // An anchor's name, or a tag
+    fn word(): String {
+        let out = StringBuilder()
+        while i < chars.size && !isSpace(chars[i]) && !",[]\{\}".contains(chars[i].toString()) {
+            out.append(next())
+        }
+        return out.toString()
     }
 
     fn list(): Yaml {
@@ -1127,7 +1179,27 @@ private class FlowReader(let chars: List<Char>, var i: Int, var line: Int) {
         }
     }
 
-    fn hexChar(count: Int): Char {
+    // The character of an escape with [count] hex digits, like \u00E9. JSON writes one above FFFF as two, its UTF-16
+    // halves
+    fn hexChar(count: Int): String {
+        let code = hexCode(count)
+        if code >= 55296 && code < 57344 {
+            if code < 56320 && peek() == '\\' && i + 1 < chars.size && chars[i + 1] == 'u' {
+                i += 2
+                let low = hexCode(4)
+                if low >= 56320 && low < 57344 {
+                    return (65536 + (code - 55296) * 1024 + (low - 56320)).toCharString()
+                }
+            }
+            fail("an escape has half a character (a surrogate) without the other half")
+        }
+        if code > 1114111 {
+            fail("{code} isn't a character's code")
+        }
+        return code.toCharString()
+    }
+
+    fn hexCode(count: Int): Int {
         if i + count > chars.size {
             fail("an escape needs {count} hex digits")
         }
@@ -1135,8 +1207,7 @@ private class FlowReader(let chars: List<Char>, var i: Int, var line: Int) {
         for _ in 0..<count {
             digits.append(next())
         }
-        let code = digits.toString().toIntOrNull(16) ?? fail("'{digits}' isn't hex")
-        return code.toChar()
+        return digits.toString().toIntOrNull(16) ?? fail("'{digits}' isn't hex")
     }
 }
 

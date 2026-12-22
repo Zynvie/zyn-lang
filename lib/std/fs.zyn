@@ -151,10 +151,10 @@ fn deleteFile(path: String): Result<Unit, String> {
 // ---- Walking folders and matching names ----
 
 // The paths of all the files in the folder [path] and the folders in it, and theirs, and so on: relative to [path],
-// with / between folders, sorted
+// with / between folders, sorted. Links to folders aren't followed (a link can lead back to where it is)
 fn walkFiles(path: String): Result<List<String>, String> {
     if !isDirectory(path) {
-        return Err(if fileExists(path) { "'{path}' is a file, not a folder" } else { "'{path}' doesn't exist" })
+        return Err(noFolder(path))
     }
     let out = mutableListOf<String>()
     let problem = walkInto(path, "", out)
@@ -164,7 +164,16 @@ fn walkFiles(path: String): Result<List<String>, String> {
     return Ok(out.sorted())
 }
 
-private fn walkInto(root: String, relative: String, out: MutableList<String>): String? {
+private fn noFolder(path: String): String = if fileExists(path) { "'{path}' is a file, not a folder" } else { "'{path}' doesn't exist" }
+
+// Whether [path] is a link to a file or folder that's somewhere else
+private fn isLink(path: String): Bool {
+    let info = __fileInfo(path)
+    return info.size > 2 && info[2] == 1
+}
+
+// (Only [depth] folders deep, or all the way if it's null)
+private fn walkInto(root: String, relative: String, out: MutableList<String>, depth: Int? = null): String? {
     let folder = if relative.isEmpty() { root } else { joinPath(root, relative) }
     let names = match listFiles(folder) {
         Ok(n) -> n
@@ -172,8 +181,12 @@ private fn walkInto(root: String, relative: String, out: MutableList<String>): S
     }
     for name in names {
         let child = if relative.isEmpty() { name } else { "{relative}/{name}" }
-        if isDirectory(joinPath(root, child)) {
-            let problem = walkInto(root, child, out)
+        let path = joinPath(root, child)
+        if isDirectory(path) {
+            if isLink(path) || depth == 1 {
+                continue
+            }
+            let problem = walkInto(root, child, out, if depth == null { null } else { depth - 1 })
             if problem != null {
                 return problem
             }
@@ -186,13 +199,37 @@ private fn walkInto(root: String, relative: String, out: MutableList<String>): S
 
 // The files under the folder [path] whose paths (relative to it, like walkFiles gives) match the glob [pattern]:
 // `*` matches any characters but /, `**` any folders (or none), `?` one character, `[abc]` one of those characters
-// and `{a,b}` either word. `glob("**/*.zyn")` finds every Zyn file under the current folder
+// and `{a,b}` either word. `glob("**/*.zyn")` finds every Zyn file under the current folder. A pattern can start with a
+// folder: `glob("/etc/host*")` and `glob("../docs/*.md")` look there, and give paths that start the same way
 fn glob(pattern: String, path: String = "."): Result<List<String>, String> {
-    return match walkFiles(path) {
-        Ok(files) -> Ok(files.filter({ f -> globMatches(pattern, f) }))
-        Err(e) -> Err(e)
+    let found = mutableListOf<String>()
+    for wanted in expandBraces(pattern) {
+        // The folders before the first part with a wildcard in it: only what's in them is looked at
+        let parts = wanted.split("/")
+        let fixed = parts.dropLast(1).takeWhile({ p -> !p.contains("*") && !p.contains("?") && !p.contains("[") })
+        let start = fixed.joinToString("/")
+        let absolute = fixed.isNotEmpty() && (fixed[0].isEmpty() || isDrive(fixed[0]))
+        if !absolute && !isDirectory(path) {
+            return Err(noFolder(path))
+        }
+        let folder = if absolute { start + "/" } else if fixed.isEmpty() { path } else { joinPath(path, start) }
+        if !isDirectory(folder) {
+            continue
+        }
+        let rest = parts.drop(fixed.size)
+        let files = mutableListOf<String>()
+        let problem = walkInto(folder, "", files, if rest.contains("**") { null } else { rest.size })
+        if problem != null {
+            return Err(problem)
+        }
+        let before = fixed.map({ p -> p + "/" }).joinToString("")
+        found.addAll(files.filter({ f -> matchParts(rest, 0, f.split("/"), 0) }).map({ f -> before + f }))
     }
+    return Ok(found.distinct().sorted())
 }
+
+// C: at the start of a path on Windows
+private fn isDrive(part: String): Bool = part.length == 2 && part[1] == ':' && part[0].isLetter()
 
 // True if [path] matches the glob [pattern] (see glob)
 fn globMatches(pattern: String, path: String): Bool {
@@ -324,26 +361,32 @@ private fn matchName(p: List<Char>, pi: Int, s: List<Char>, si: Int): Bool {
     return c == s[si] && matchName(p, pi + 1, s, si + 1)
 }
 
-// Copies the file [from] to [to], replacing what [to] had
+// Copies the file [from] to [to], replacing what [to] had. A program's copy can be run too
 fn copyFile(from: String, to: String): Result<Unit, String> {
-    return match readBytes(from) {
-        Ok(bytes) -> writeBytes(to, bytes)
-        Err(e) -> Err(e)
+    if !fileExists(from) {
+        return Err("'{from}' doesn't exist")
     }
+    for path in [from, to] {
+        if isDirectory(path) {
+            return Err("'{path}' is a folder, not a file")
+        }
+    }
+    let folder = parentPath(to)
+    if folder != null && !isDirectory(folder) {
+        return Err("Can't write '{to}': the folder it's in doesn't exist")
+    }
+    let error = __copyFile(from, to)
+    if error != null {
+        return Err(error)
+    }
+    return Ok(done())
 }
 
-// Deletes [path]: a file, or a folder with everything in it
+// Deletes [path]: a file, or a folder with everything in it. Of a link, only the link goes, not what it leads to
 fn deleteRecursively(path: String): Result<Unit, String> {
-    if isDirectory(path) {
-        let names = match listFiles(path) {
-            Ok(n) -> n
-            Err(e) -> return Err(e)
-        }
-        for name in names {
-            match deleteRecursively(joinPath(path, name)) {
-                Ok(_) -> {}
-                Err(e) -> return Err(e)
-            }
+    if isDirectory(path) && !isLink(path) {
+        for name in try listFiles(path) {
+            try deleteRecursively(joinPath(path, name))
         }
     }
     return deleteFile(path)
@@ -401,7 +444,8 @@ fn fileNameWithoutExtension(path: String): String {
     return if dot <= 0 { name } else { name.substring(0, dot) }
 }
 
-// The folder [path] is in, or null if it has none: parentPath("src/app/main.zyn") is "src/app"
+// The folder [path] is in, or null if it has none (a file name alone, or / itself): parentPath("src/app/main.zyn") is
+// "src/app"
 fn parentPath(path: String): String? {
     let trimmed = trimTrailingSlashes(path)
     let slash = lastSeparator(trimmed)
@@ -409,7 +453,7 @@ fn parentPath(path: String): String? {
         return null
     }
     if slash == 0 {
-        return trimmed.substring(0, 1)
+        return if trimmed.length == 1 { null } else { trimmed.substring(0, 1) }
     }
     return trimmed.substring(0, slash)
 }

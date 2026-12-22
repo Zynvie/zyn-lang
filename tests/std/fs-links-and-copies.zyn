@@ -1,0 +1,42 @@
+// Folders that links lead to aren't looked into, copied files stay programs, and text that isn't UTF-8
+import std.fs.*
+import std.process.{runCommand}
+
+fn main() {
+    let t = makeTempFolder().unwrap()
+    makeDirectory(joinPath(t, "a/b")).unwrap()
+    makeDirectory(joinPath(t, "keep")).unwrap()
+    writeFile(joinPath(t, "keep/precious.txt"), "p").unwrap()
+    writeFile(joinPath(t, "a/run.sh"), "#!/bin/sh\necho hi\n").unwrap()
+    links(t)
+    println(copyFile(joinPath(t, "a/run.sh"), joinPath(t, "a/copy.sh")))
+    println(readFile(joinPath(t, "a/copy.sh")))
+    println(copyFile(joinPath(t, "a/run.sh"), joinPath(t, "a/run.sh")))
+    println(readFile(joinPath(t, "a/run.sh")))
+    println(copyFile("nope", joinPath(t, "x")).isErr())
+    println(copyFile(joinPath(t, "a"), joinPath(t, "x")).isErr())
+    println(copyFile(joinPath(t, "a/run.sh"), joinPath(t, "no/x")).isErr())
+    println(deleteRecursively(joinPath(t, "a")))
+    println(fileExists(joinPath(t, "a")))
+    println(readFile(joinPath(t, "keep/precious.txt")))
+
+    writeBytes(joinPath(t, "bad"), bytesOf(0xff, 0xfe, 97, 98, 99, 0xe2, 0x82)).unwrap()
+    let s = readFile(joinPath(t, "bad")).unwrap()
+    println("{s.length} {s.toList().size} {s.toList().map({ c -> c.code })}")
+    println(readBytes(joinPath(t, "bad")))
+    println(runCommand(["cat", joinPath(t, "bad")]).unwrap().output.length)
+    println(parentPath("/"))
+    println(parentPath("/usr"))
+    deleteRecursively(t).unwrap()
+}
+
+fn links(t: String) {
+    for l in [[joinPath(t, "keep"), "a/link"], ["..", "a/b/up"], ["nowhere", "a/dangling"], ["run.sh", "a/file-link"]] {
+        runCommand(["ln", "-s", l[0], joinPath(t, l[1])]).unwrap()
+    }
+    runCommand(["chmod", "755", joinPath(t, "a/run.sh")]).unwrap()
+    println(walkFiles(joinPath(t, "a")))
+    println(glob("**/*.sh", joinPath(t, "a")))
+    copyFile(joinPath(t, "a/run.sh"), joinPath(t, "a/copied.sh")).unwrap()
+    println(runCommand([joinPath(t, "a/copied.sh")]).map({ r -> r.output.trim() }))
+}

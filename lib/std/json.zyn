@@ -6,7 +6,7 @@
 // stringify() and pretty() write one back. jsonOf(value) makes one from lists, maps, strings, numbers, ...
 // decodeJson<User>(text) reads your own types, and user.toJson() writes them (see std.schema for how).
 
-import std.schema.{toPlain, fromPlain}
+import std.schema.{toPlain, fromPlain, __withoutMark}
 
 // A JSON value. Objects keep their keys in the order they were read or added
 enum Json {
@@ -22,7 +22,7 @@ enum Json {
 // ---- Reading ----
 
 // The JSON value in [text], or what's wrong with it and where: "Expected ':' (line 3, column 9)"
-fn parseJson(text: String): Result<Json, String> = JsonReader(text.toList()).parse()
+fn parseJson(text: String): Result<Json, String> = JsonReader(__withoutMark(text).toList()).parse()
 
 // ---- Making values ----
 
@@ -499,7 +499,12 @@ private class JsonReader(let chars: List<Char>) {
                 return JsonInt(n)
             }
         }
-        return JsonFloat(text.toFloatOrNull() ?? 0.0)
+        let value = text.toFloatOrNull() ?? 0.0
+        if value == 1.0 / 0.0 || value == -1.0 / 0.0 {
+            i = start
+            return fail("{text} is too large for a Float")
+        }
+        return JsonFloat(value)
     }
 
     // Skips digits, and says whether there were any

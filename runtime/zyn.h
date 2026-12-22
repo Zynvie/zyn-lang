@@ -7,6 +7,7 @@
 #ifndef ZYN_H
 #define ZYN_H
 
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -169,6 +170,9 @@ static inline void zyn_enter(int line) {
 /* ---- Strings ---- */
 
 ZynString* zyn_string(const char* bytes, int64_t len);
+/* Text from outside the program, which may not be UTF-8: a byte that isn't part of valid UTF-8 becomes U+FFFD */
+ZynString* zyn_outside_text(const char* data, int64_t len);
+ZynString* zyn_checked_text(ZynString* text);
 /** A string literal, made once and kept in [cache]. */
 ZynString* zyn_lit(ZynString** cache, const char* bytes, int64_t len);
 ZynString* zyn_concat(ZynString* a, ZynString* b);
@@ -368,6 +372,43 @@ static inline void zyn_check_set(bool set, const char* name, int line) {
 
 /** Runs a task's action on its thread: null, or its error's message, with the whole error in [*full] (malloc'd). */
 char* zyn_run_task(ZynVal action, char** full);
+
+/* ---- What catches errors ---- */
+
+enum {
+    ZYN_CATCHES,  /* runCatching: needs only the message */
+    ZYN_TASK,     /* a task: its error is shown later */
+    ZYN_TEST,     /* a test, which exit() makes fail too */
+    ZYN_CLEANS_UP /* runs something, and lets what it caught go on: an error, or exit() */
+};
+
+typedef struct ZynCatcher {
+    jmp_buf jump;
+    struct ZynCatcher* outer;
+    int kind;
+    int64_t scratch; /* how much of the thread's string buffer was in use: an error can leave strings half built */
+} ZynCatcher;
+
+/* ---- defer ---- */
+
+/* The `defer` blocks of a function that's running, which run when it ends, the last one first. They're closures, as an
+   error may be what ends it: then the function's own variables can't be relied on */
+typedef struct ZynDefers {
+    ZynCatcher catcher;
+    struct ZynDefer* last;
+    int64_t depth;
+    ZynFrame* top;
+} ZynDefers;
+
+void zyn_defers_begin(ZynDefers* d);
+void zyn_defer(ZynDefers* d, ZynVal block);
+/* At the function's end */
+void zyn_defers_run(ZynDefers* d);
+/* An error (or exit()) stopped the function: it goes on up once they've run */
+_Noreturn void zyn_defers_failed(ZynDefers* d);
+
+/* exit(): the defers of the functions running run first */
+_Noreturn void zyn_exit(int code);
 /** Waits for every task to end, when the program has: then stops it if a task failed and nothing awaited it. */
 void zyn_tasks_wait_all(void);
 

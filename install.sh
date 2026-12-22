@@ -92,4 +92,4 @@ case ":$PATH:" in
         ;;
 esac
 echo
-echo "Native builds need Zig: zyn downloads it the first time it needs it. Programs that use Java need a JDK 17+."
+echo "Native builds need Zig: zyn downloads it the first time it needs it. Programs that use Java need a JDK 21+."

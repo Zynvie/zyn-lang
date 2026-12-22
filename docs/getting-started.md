@@ -132,7 +132,7 @@ fn main(args: List<String>) {
 | `zyn build app.zyn` | Compiles to `app.jar`, run with `java -jar app.jar` | Speed, Java libraries |
 | `zyn build --native app.zyn` | Compiles to an executable that needs no Java | Shipping small, fast tools |
 
-They print exactly the same thing for the same program. `zyn run --jvm` and `zyn run --native` compile and run in one step.
+They print exactly the same thing for the same program. (Only the interpreter has a limit on how deep functions can call each other: 10,000 calls.) `zyn run --jvm` and `zyn run --native` compile and run in one step.
 
 ## The REPL
 

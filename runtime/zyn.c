@@ -1,6 +1,5 @@
 #include "zyn.h"
 
-#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,16 +30,17 @@ static int exit_code = 0;
 static _Thread_local char* scratch;
 static _Thread_local int64_t scratch_len, scratch_cap;
 
-typedef struct Catcher {
-    jmp_buf jump;
-    struct Catcher* outer;
-    bool test;
-    int64_t scratch; /* scratch_len as it was: an error can leave strings half built */
-} Catcher;
+/* What stops the code running: an error, or exit() */
+typedef struct {
+    char* message; /* (malloc'd, like [whole]) */
+    char* whole;   /* the whole error, as it's shown: NULL when only the message is needed */
+    bool exits;    /* exit(): runCatching doesn't catch it */
+    int code;
+} Thrown;
+
 /* Each thread has its own: a task's errors are its own */
-static _Thread_local Catcher* catcher = NULL;
-static _Thread_local char* caught = NULL;       /* the message, or the whole error for a test */
-static _Thread_local char* caught_full = NULL;  /* the whole error */
+static _Thread_local ZynCatcher* catcher = NULL;
+static _Thread_local Thrown thrown;
 static bool testing = false;
 
 /** True while tests run (exit() is then an error in the test). */
@@ -48,12 +48,49 @@ bool zyn_testing(void) { return testing; }
 
 /* ---- Errors ---- */
 
-/* Set for an error that runCatching doesn't catch: exit() in a test */
-static _Thread_local bool skip_run_catching = false;
+static bool takes(ZynCatcher* c, bool exits) { return c->kind == ZYN_CLEANS_UP || !exits || (c->kind == ZYN_TEST && testing); }
 
+/* The error goes to what catches it, or is shown and stops the program */
+static _Noreturn void throw(Thrown t) {
+    ZynCatcher* c = catcher;
+    while (c != NULL && !takes(c, t.exits)) c = c->outer;
+    if (c != NULL) {
+        thrown = t;
+        catcher = c;
+        scratch_len = c->scratch;
+        longjmp(c->jump, 1);
+    }
+    fflush(stdout);
+    if (t.whole != NULL) fprintf(stderr, "%s\n", t.whole);
+    fflush(stderr);
+    exit(t.whole != NULL ? 70 : t.code);
+}
+
+static Thrown take_thrown(void) {
+    Thrown t = thrown;
+    thrown = (Thrown){NULL, NULL, false, 0};
+    return t;
+}
+
+static void forget(Thrown t) {
+    free(t.message);
+    free(t.whole);
+}
+
+/* Whether the error's place and trace are shown, or runCatching only gives its message */
+static bool shown_later(bool exits) {
+    ZynCatcher* c = catcher;
+    while (c != NULL && (c->kind == ZYN_CLEANS_UP || !takes(c, exits))) c = c->outer;
+    return c == NULL || c->kind != ZYN_CATCHES;
+}
+
+_Noreturn void zyn_exit(int code) { throw((Thrown){NULL, NULL, true, code}); }
+
+static char* describe_error(const char* kind, const char* message, int line);
+
+/* An error that runCatching doesn't catch: exit() in a test */
 _Noreturn void zyn_test_error(const char* message, int line) {
-    skip_run_catching = true;
-    zyn_error("Runtime error", message, line);
+    throw((Thrown){strdup(message), describe_error("Runtime error", message, line), true, 0});
 }
 
 /* ---- Stack traces: written as zyn's interpreter writes them (traceLines and hintLine in report.zyn) ---- */
@@ -168,19 +205,25 @@ static char* describe_error(const char* kind, const char* message, int line) {
     /* The error's line goes with the innermost frame shown. A hidden function (a where condition's check, a test's
        cases) isn't: the error is in the one that called it, at the hidden function's place in the program's code */
     bool carried = true;
+    int at = line;
     for (ZynFrame* f = zyn_top; f != NULL; f = f->prev) {
         if (f->name[0] == '_' && f->name[1] == '_') {
+            /* A `defer` block is part of its function */
+            if (!carried && strcmp(f->name, "__defer") == 0) {
+                carried = true;
+                at = f->line;
+                continue;
+            }
             /* (At its call, when it's the standard library's) */
             if (carried && is_std_code(file_name(line / ZYN_FILE_LINES))) carried = false;
             continue;
         }
-        int whole = carried ? line : f->line;
+        int whole = carried ? at : f->line;
         carried = false;
         int file = whole / ZYN_FILE_LINES;
         /* (Line 0: not shown, like the top level while it calls main) */
         if (whole % ZYN_FILE_LINES > 0) frames[count++] = (TraceLine){f->name, file_name(file), file, whole % ZYN_FILE_LINES};
     }
-    int at = line;
     TraceLine* shown = malloc(sizeof(TraceLine) * (size_t)(count + 1));
     int nshown = 0;
     for (int i = 0; i < count; i++) {
@@ -246,29 +289,8 @@ static char* describe_error(const char* kind, const char* message, int line) {
 }
 
 _Noreturn void zyn_error(const char* kind, const char* message, int line) {
-    Catcher* c = catcher;
-    if (skip_run_catching) {
-        while (c != NULL && !c->test) c = c->outer;
-        skip_run_catching = false;
-    }
-    char* whole = describe_error(kind, message, line);
-    if (c != NULL) {
-        free(caught);
-        free(caught_full);
-        caught_full = whole;
-        if (c->test) {
-            caught = strdup(whole);
-        } else {
-            caught = strdup(message);
-        }
-        catcher = c;
-        scratch_len = c->scratch;
-        longjmp(c->jump, 1);
-    }
-    fflush(stdout);
-    fprintf(stderr, "%s\n", whole);
-    fflush(stderr);
-    exit(70);
+    char* whole = shown_later(false) ? describe_error(kind, message, line) : NULL;
+    throw((Thrown){strdup(message), whole, false, 0});
 }
 
 /* A where condition failed. [at] is where the value came from: "file.zyn:12:5" */
@@ -617,14 +639,18 @@ int zyn_start(void (*run)(void)) {
 
 /* ---- runCatching ---- */
 
+static void catch_errors(ZynCatcher* c, int kind) {
+    c->outer = catcher;
+    c->kind = kind;
+    c->scratch = scratch_len;
+}
+
 /** Runs [action]; null if it went well, or the message of the runtime error that stopped it. */
 ZynVal zs_fn___catch__v(ZynVal action, int line) {
-    Catcher frame;
-    frame.outer = catcher;
-    frame.test = false;
+    ZynCatcher frame;
+    catch_errors(&frame, ZYN_CATCHES);
     int64_t depth = zyn_depth;
     ZynFrame* top = zyn_top;
-    frame.scratch = scratch_len;
     if (setjmp(frame.jump) == 0) {
         catcher = &frame;
         zyn_call(action, NULL, line);
@@ -634,7 +660,10 @@ ZynVal zs_fn___catch__v(ZynVal action, int line) {
     catcher = frame.outer;
     zyn_depth = depth;
     zyn_top = top;
-    return zyn_v_str(zyn_string(caught, (int64_t)strlen(caught)));
+    Thrown t = take_thrown();
+    ZynVal message = zyn_v_str(zyn_string(t.message, (int64_t)strlen(t.message)));
+    forget(t);
+    return message;
 }
 
 /**
@@ -642,12 +671,10 @@ ZynVal zs_fn___catch__v(ZynVal action, int line) {
  * once [after] has run. For cleanup in the standard library that must happen however a block ends.
  */
 void zs_fn___ensure__vv(ZynVal action, ZynVal after, int line) {
-    Catcher frame;
-    frame.outer = catcher;
-    frame.test = false;
+    ZynCatcher frame;
+    catch_errors(&frame, ZYN_CLEANS_UP);
     int64_t depth = zyn_depth;
     ZynFrame* top = zyn_top;
-    frame.scratch = scratch_len;
     if (setjmp(frame.jump) == 0) {
         catcher = &frame;
         zyn_call(action, NULL, line);
@@ -658,29 +685,9 @@ void zs_fn___ensure__vv(ZynVal action, ZynVal after, int line) {
     catcher = frame.outer;
     zyn_depth = depth;
     zyn_top = top;
-    char* message = caught;
-    char* whole = caught_full;
-    caught = NULL;
-    caught_full = NULL;
+    Thrown t = take_thrown();
     zyn_call(after, NULL, line);
-    Catcher* c = catcher;
-    if (c != NULL) {
-        free(caught);
-        free(caught_full);
-        caught_full = whole;
-        if (c->test) {
-            caught = strdup(whole);
-            free(message);
-        } else {
-            caught = message;
-        }
-        scratch_len = c->scratch;
-        longjmp(c->jump, 1);
-    }
-    fflush(stdout);
-    fprintf(stderr, "%s\n", whole);
-    fflush(stderr);
-    exit(70);
+    throw(t);
 }
 
 /**
@@ -689,12 +696,11 @@ void zs_fn___ensure__vv(ZynVal action, ZynVal after, int line) {
  */
 char* zyn_run_task(ZynVal action, char** full) {
     /* The starter's catcher, where the task runs inside the one that started it */
-    Catcher* outer = catcher;
-    Catcher frame;
+    ZynCatcher* outer = catcher;
+    ZynCatcher frame;
+    catch_errors(&frame, ZYN_TASK);
     frame.outer = NULL;
-    frame.test = false;
     *full = NULL;
-    frame.scratch = scratch_len;
     if (setjmp(frame.jump) == 0) {
         catcher = &frame;
         zyn_call(action, NULL, 0);
@@ -702,11 +708,50 @@ char* zyn_run_task(ZynVal action, char** full) {
         return NULL;
     }
     catcher = outer;
-    char* message = caught;
-    *full = caught_full;
-    caught = NULL;
-    caught_full = NULL;
-    return message;
+    Thrown t = take_thrown();
+    *full = t.whole;
+    return t.message;
+}
+
+/* ---- defer ---- */
+
+typedef struct ZynDefer {
+    ZynVal block;
+    struct ZynDefer* before;
+} ZynDefer;
+
+void zyn_defers_begin(ZynDefers* d) {
+    catch_errors(&d->catcher, ZYN_CLEANS_UP);
+    d->last = NULL;
+    d->depth = zyn_depth;
+    d->top = zyn_top;
+    catcher = &d->catcher;
+}
+
+void zyn_defer(ZynDefers* d, ZynVal block) {
+    ZynDefer* one = zyn_alloc(sizeof(ZynDefer));
+    one->block = block;
+    one->before = d->last;
+    d->last = one;
+}
+
+/* (The catcher stays until they've all run: after an error in one, the others still run, and it goes on up) */
+void zyn_defers_run(ZynDefers* d) {
+    while (d->last != NULL) {
+        ZynVal block = d->last->block;
+        d->last = d->last->before;
+        zyn_call(block, NULL, 0);
+    }
+    catcher = d->catcher.outer;
+}
+
+_Noreturn void zyn_defers_failed(ZynDefers* d) {
+    /* (With some room, as the error may be a stack overflow) */
+    zyn_depth = d->depth > 100 ? d->depth - 100 : 0;
+    zyn_top = d->top;
+    Thrown t = take_thrown();
+    zyn_defers_run(d);
+    throw(t);
 }
 
 /* ---- Tests ---- */
@@ -728,6 +773,15 @@ void zyn_set_test_hooks(void (*before)(void), void (*after)(void)) {
     tests_after = after;
 }
 
+/* The whole error that stopped a test */
+static char* take_failure(void) {
+    Thrown t = take_thrown();
+    char* kept = zyn_alloc_atomic(strlen(t.whole) + 1);
+    strcpy(kept, t.whole);
+    forget(t);
+    return kept;
+}
+
 static void run_tests(void) {
     tests_init();
     char** failures = zyn_alloc(sizeof(char*) * (size_t)(tests_count + 1));
@@ -740,37 +794,34 @@ static void run_tests(void) {
         zyn_top = &frame;
         /* (The top level's own calls, before the tests, aren't part of their traces) */
         if (root != NULL) root->line = 0;
-        Catcher test;
-        test.outer = NULL;
-        test.test = true;
+        ZynCatcher test;
+        catcher = NULL;
+        catch_errors(&test, ZYN_TEST);
         failures[i] = NULL;
         zyn_depth = 0;
-        test.scratch = scratch_len;
         if (setjmp(test.jump) == 0) {
             catcher = &test;
             testing = true;
             if (tests_before != NULL) tests_before();
             tests_fns[i]();
         } else {
-            failures[i] = zyn_alloc_atomic(strlen(caught) + 1);
-            strcpy(failures[i], caught);
+            failures[i] = take_failure();
         }
         /* afterEach runs whatever happened; if it fails, so does a test that passed */
         if (tests_after != NULL) {
-            Catcher cleanup;
-            cleanup.outer = NULL;
-            cleanup.test = true;
+            ZynCatcher cleanup;
+            catcher = NULL;
+            catch_errors(&cleanup, ZYN_TEST);
             zyn_depth = 0;
             frame.line = 0;
             zyn_top = &frame;
-            cleanup.scratch = scratch_len;
             if (setjmp(cleanup.jump) == 0) {
                 catcher = &cleanup;
                 testing = true;
                 tests_after();
-            } else if (failures[i] == NULL) {
-                failures[i] = zyn_alloc_atomic(strlen(caught) + 1);
-                strcpy(failures[i], caught);
+            } else {
+                char* failure = take_failure();
+                if (failures[i] == NULL) failures[i] = failure;
             }
         }
         catcher = NULL;

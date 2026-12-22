@@ -1,0 +1,35 @@
+// Rounding huge numbers, and random numbers, BigInt, Decimal, Base64 and patterns with unusual input
+import std.bignum.{bigIntOf, toBigInt, toDecimal}
+import std.concurrent.{awaitAll, spawn}
+import std.encoding.{decodeBase64}
+import std.math.{ceil, floor, round}
+import std.random.{Random, nextBits, random}
+import std.regex.{Regex, parseRegex}
+
+fn main() {
+    println([0.49999999999999994, 0.5, 1.5, -0.5, -1.5, -2.6, 4503599627370497.5].map({ x -> round(x) }))
+    println([1e300, -1e300, 1.0 / 0.0, 0.0 / 0.0].map({ x -> [round(x), floor(x), ceil(x)] }))
+
+    let all = -9_223_372_036_854_775_807..9_223_372_036_854_775_807
+    println(all.random(Random(1)) != all.random(Random(2)))
+    println((1..20).all({ i -> (all.step(5).random(Random(i)) % 5 + 7) % 5 == 0 }))
+    println((1..100).map({ i -> (1..10).step(3).random(Random(i)) }).distinct().sorted())
+    // Tasks that share a generator get different numbers
+    let shared = Random(5)
+    let numbers = awaitAll((1..4).map({ _ -> spawn({ (1..500).map({ _ -> shared.nextBits() }) }) })).flatten()
+    println(numbers.distinct().size)
+
+    println(bigIntOf("9474089714717052213").toFloat())
+    println(bigIntOf("1" + "0".repeat(40)).toFloat())
+    println(bigIntOf("-1" + "0".repeat(400)).toFloat())
+    println("１２".toBigInt())
+    println("1e999999999".toDecimal())
+    println(["QUJD====", "====", "QUI=", "QUI", "QUI=="].map({ t -> decodeBase64(t) }))
+
+    println(parseRegex("a\{2\}\{3\}"))
+    println(parseRegex("\\uD83D"))
+    println(parseRegex("a**"))
+    println(Regex("(?:(.\\1)..)*").matches("abcdefghij"))
+    println(Regex("(?:(?=(a))ax|ab)").find("ab")?.groups)
+    println(Regex("(?=(a+))a*b\\1").find("baaabac")?.value)
+}

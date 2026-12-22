@@ -311,7 +311,9 @@ println([Error, Debug, Warn].sorted())
 
 The cases are ordered as they're written, so `Debug` is less than `Info` here: `<` and `>`, `sorted`, `max`, `clamp` and sorting by an enum all follow that order. For another order, give the enum an [`operator fn compareTo`](collections.md#sorting) of its own.
 
-`Level.entries` lists every case, in order. Cases that carry data have no single name or place to go by, so all of this is for enums without data.
+`Level.entries` lists every case, in order. Cases that carry data have no single value to list or to make from a name, so all of this is for enums without data: in an enum that has both kinds, `entries` has only the cases without.
+
+`name` is always the case's name as it's written, also in an enum with its own `toString()`.
 
 ## Where they go
 

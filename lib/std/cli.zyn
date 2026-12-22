@@ -16,8 +16,9 @@ import std.system.{exit, executablePath}
 import std.schema.{fromPlain}
 
 // A flag or option of a CommandLine
+// [turnsOff]: a flag that --no-[name] turns off, and [startsOn] one that's on if neither is given
 private data OptionSpec(name: String, short: String?, help: String, takesValue: Bool, default: String?, valueName: String,
-    repeatable: Bool)
+    repeatable: Bool, turnsOff: Bool = false, startsOn: Bool = false)
 
 // A positional argument of a CommandLine
 private data ArgumentSpec(name: String, help: String, required: Bool, many: Bool)
@@ -39,6 +40,11 @@ class CommandLine(let name: String, let description: String = "") {
         return this
     }
 
+    // A flag that --no-[name] turns off again: for parseArgs' Bool fields
+    protected fn switch(name: String, short: String?, help: String, startsOn: Bool) {
+        addOption(OptionSpec(name, short, help, false, null, "", false, turnsOff = true, startsOn = startsOn))
+    }
+
     // An option with a value: --[name] value, --[name]=value or -[short] value. Without the option, its value is
     // [default]. With [repeatable], it can be given more than once, and values(name) has them all
     fn option(name: String, short: String? = null, help: String = "", default: String? = null, valueName: String = "value",
@@ -52,6 +58,9 @@ class CommandLine(let name: String, let description: String = "") {
     fn argument(name: String, help: String = "", required: Bool = true, many: Bool = false): CommandLine {
         if argumentSpecs.any({ a -> a.many }) {
             panic("'{name}' comes after '{argumentSpecs.last().name}', which takes all the arguments left")
+        }
+        if commands.isNotEmpty() {
+            panic("A command line with commands can't have positional arguments too: add '{name}' to the commands it's for")
         }
         if required && argumentSpecs.any({ a -> !a.required }) {
             panic("The required argument '{name}' can't come after an optional one")
@@ -89,6 +98,7 @@ class CommandLine(let name: String, let description: String = "") {
     // that name
     fn parse(arguments: List<String>): Result<ParsedArgs, String> {
         let flags = mutableSetOf<String>()
+        let turnedOff = mutableSetOf<String>()
         let values = mutableMapOf<String, MutableList<String>>()
         let positional = mutableListOf<String>()
         var i = 0
@@ -109,7 +119,7 @@ class CommandLine(let name: String, let description: String = "") {
                         Ok(p) -> p
                         Err(e) -> return Err(e)
                     }
-                    return Ok(finish(flags, values, positional, arg, inner))
+                    return Ok(finish(flags, turnedOff, values, positional, arg, inner))
                 }
                 positional.add(arg)
                 continue
@@ -125,14 +135,21 @@ class CommandLine(let name: String, let description: String = "") {
                 let eq = arg.indexOf("=")
                 let optionName = if eq < 0 { arg.substring(2) } else { arg.substring(2, eq) }
                 let spec = optionSpecs.find({ o -> o.name == optionName })
+                let off = if spec == null { optionSpecs.find({ o -> o.turnsOff && "no-" + o.name == optionName }) } else { null }
+                if off != null && eq < 0 {
+                    flags.remove(off.name)
+                    turnedOff.add(off.name)
+                    continue
+                }
                 if spec == null {
                     return Err("Unknown option --{if hidesValues { __nameStart(optionName) } else { optionName }}{suggestion(optionName)}")
                 }
                 if !spec.takesValue {
                     if eq >= 0 {
-                        return Err("--{optionName} is a flag: it doesn't take a value")
+                        return Err("--{optionName} is a flag: it doesn't take a value{if spec.turnsOff { " (--no-{optionName} turns it off)" } else { "" }}")
                     }
                     flags.add(spec.name)
+                    turnedOff.remove(spec.name)
                     continue
                 }
                 var value = ""
@@ -161,6 +178,7 @@ class CommandLine(let name: String, let description: String = "") {
                 }
                 if !spec.takesValue {
                     flags.add(spec.name)
+                    turnedOff.remove(spec.name)
                     k += 1
                     continue
                 }
@@ -207,11 +225,11 @@ class CommandLine(let name: String, let description: String = "") {
             }
             return Err("Unexpected {what}: {extra.joinToString(" ")}")
         }
-        return Ok(finish(flags, values, positional, null, null, named))
+        return Ok(finish(flags, turnedOff, values, positional, null, null, named))
     }
 
-    private fn finish(flags: Set<String>, values: Map<String, MutableList<String>>, positional: List<String>, command: String?,
-        commandArgs: ParsedArgs?, named: Map<String, List<String>> = mutableMapOf<String, List<String>>()): ParsedArgs {
+    private fn finish(flags: Set<String>, turnedOff: Set<String>, values: Map<String, MutableList<String>>, positional: List<String>,
+        command: String?, commandArgs: ParsedArgs?, named: Map<String, List<String>> = mutableMapOf<String, List<String>>()): ParsedArgs {
         let defaults = mutableMapOf<String, String>()
         for o in optionSpecs {
             let d = o.default
@@ -222,7 +240,7 @@ class CommandLine(let name: String, let description: String = "") {
         let given = mutableMapOf<String, List<String>>()
         values.forEach({ k, v -> given[k] = v.toList() })
         return ParsedArgs(flags.toSet(), given, defaults, named, positional.toList(), optionSpecs.map({ o -> o.name }),
-            argumentSpecs.map({ a -> a.name }), command, commandArgs)
+            argumentSpecs.map({ a -> a.name }), command, commandArgs, turnedOff.toSet())
     }
 
     // Like parse, but on a mistake it shows what's wrong and the usage line on the error output and exits with code
@@ -272,7 +290,7 @@ class CommandLine(let name: String, let description: String = "") {
         for idx in 0..<optionSpecs.size {
             let o = optionSpecs[idx]
             let d = o.default
-            let extra = if d != null && d.isNotEmpty() { " (default: {d})" } else { "" }
+            let extra = if d != null && d.isNotEmpty() { " (default: {d})" } else if o.startsOn { " (on by default)" } else { "" }
             out.append("  {labels[idx].padEnd(width)}  {o.help}{extra}".trimEnd() + "\n")
         }
         if hasHelp {
@@ -298,7 +316,7 @@ class CommandLine(let name: String, let description: String = "") {
 
     private fn optionLabel(o: OptionSpec): String {
         let s = o.short
-        let long = if o.takesValue { "--{o.name} <{o.valueName}>" } else { "--{o.name}" }
+        let long = if o.takesValue { "--{o.name} <{o.valueName}>" } else if o.startsOn { "--no-{o.name}" } else { "--{o.name}" }
         return if s != null { "-{s}, {long}" } else { "    {long}" }
     }
 
@@ -359,7 +377,8 @@ class CommandLine(let name: String, let description: String = "") {
 // The arguments a CommandLine read
 class ParsedArgs(private let flags: Set<String>, private let given: Map<String, List<String>>, private let defaults: Map<String, String>,
     private let named: Map<String, List<String>>, let positional: List<String>, private let optionNames: List<String>,
-    private let argumentNames: List<String>, let command: String? = null, private let picked: ParsedArgs? = null) {
+    private let argumentNames: List<String>, let command: String? = null, private let picked: ParsedArgs? = null,
+    private let turnedOff: Set<String> = setOf()) {
 
     // What the command that was picked read (see CommandLine.command); stops the program if none was
     fn commandArgs(): ParsedArgs = picked ?? panic("No command was given")
@@ -369,6 +388,9 @@ class ParsedArgs(private let flags: Set<String>, private let given: Map<String, 
         known(name, optionNames, "option")
         return flags.contains(name)
     }
+
+    // What the flag [name] was given as: false for --no-[name], and null if it wasn't given
+    protected fn switch(name: String): Bool? = if flag(name) { true } else if turnedOff.contains(name) { false } else { null }
 
     // The value of the option [name] (the last, if it was given more than once), its default if it wasn't given,
     // or null if it has none
@@ -421,9 +443,9 @@ private fn maximum(a: Int, b: Int): Int = if a > b { a } else { b }
 // ---- Options from a data type ----
 
 // The options in [arguments] (like std.system's args()) as a T, a data type whose fields are the options: a field
-// fontSize is --font-size (and -f with @Short("f")), a Bool field is a flag, a list field can be given more than
-// once, and a field with @Positional is read from the positional arguments instead, in order (a list takes all that
-// are left). A field without a default that can't be null must be given. A field's comment, or @Help("..."), says
+// fontSize is --font-size (and -f with @Short("f")), a Bool field is a flag (--no-color turns off a field color that
+// is true by default), a list field can be given more than once, and a field with @Positional is read from the
+// positional arguments instead, in order (a list takes all that are left). A field without a default that can't be null must be given. A field's comment, or @Help("..."), says
 // what it's for in the help text, which starts with [name] (the program's file name if it's "") and [description].
 // Values are read as the fields' types: numbers, Bools, enums by their variants' names. A field of an enum with data
 // is a subcommand, like git's commit: each variant is one (Add is "add"), and its fields are that command's options.
@@ -484,8 +506,9 @@ private fn plainOptions(fields: List<__SchemaField>, parsed: ParsedArgs): Mutabl
                 plain[f.key] = if many { values } else { values[0] }
             }
         } else if plainKind(f.node) == "Bool" {
-            if parsed.flag(label) {
-                plain[f.key] = true
+            let given = parsed.switch(label)
+            if given != null {
+                plain[f.key] = given
             }
         } else {
             let values = parsed.values(label)
@@ -519,10 +542,10 @@ private fn commandLineFor(fields: List<__SchemaField>, name: String, description
         } else if __schemaNote(f, "Positional") != null {
             cli.argument(optionName(f.key), help, required = required, many = isMany(f.node))
         } else if plainKind(f.node) == "Bool" {
-            cli.flag(optionName(f.key), short, help)
+            cli.switch(optionName(f.key), short, help, __schemaNote(f, "=") == "true")
         } else {
             let shown = if required { if help.isEmpty() { "(required)" } else { "{help} (required)" } } else { help }
-            cli.option(optionName(f.key), short, shown, valueName = valueName(f.node), repeatable = isMany(f.node))
+            cli.option(optionName(f.key), short, shown, __schemaNote(f, "="), valueName(f.node), isMany(f.node))
         }
     }
     return cli

@@ -60,4 +60,4 @@ if ($parts -notcontains $dir) {
     Write-Host "Added $dir to your Path: open a new terminal to type zyn anywhere."
 }
 Write-Host ''
-Write-Host 'Native builds need Zig: zyn downloads it the first time it needs it. Programs that use Java need a JDK 17+.'
+Write-Host 'Native builds need Zig: zyn downloads it the first time it needs it. Programs that use Java need a JDK 21+.'

@@ -103,11 +103,21 @@ fn __withTaskValue<R>(key: String, value: Any?, block: () -> R): R {
     return result[0]
 }
 
-// Waits for every task and gives their values, in order
-fn awaitAll<T>(tasks: List<Task<T>>): List<T> = tasks.map({ t -> t.await() })
+// Waits for every task and gives their values, in order. If one failed, this fails with its error, once all have ended
+// (the first one's in the list, if several did)
+fn awaitAll<T>(tasks: List<Task<T>>): List<T> {
+    let results = tasks.map({ t -> t.awaitResult() })
+    return results.map({ r -> valueOrPanic(r) })
+}
+
+private fn valueOrPanic<T>(result: Result<T, String>): T = match result {
+    Ok(value) -> value
+    Err(message) -> panic(message)
+}
 
 // Applies [transform] to every item at the same time, in up to [maxTasks] tasks, and gives the results in order.
-// For work that takes a while for each item: downloading pages, resizing images, ...
+// For work that takes a while for each item: downloading pages, resizing images, ... If [transform] fails for an item,
+// no more items are started, and this fails with its error once the ones going on have ended.
 fn List<T>.mapConcurrently<T, R>(transform: (T) -> R, maxTasks: Int = 64): List<R> {
     if maxTasks < 1 {
         panic("maxTasks must be at least 1, but got {maxTasks}")
@@ -120,6 +130,7 @@ fn List<T>.mapConcurrently<T, R>(transform: (T) -> R, maxTasks: Int = 64): List<
     }
     let lock = Lock()
     var next = 0
+    var problem: String? = null
     let workers = mutableListOf<Task<Unit>>()
     for _ in 0..<minOf(maxTasks, items.size) {
         workers.add(spawn({
@@ -132,13 +143,20 @@ fn List<T>.mapConcurrently<T, R>(transform: (T) -> R, maxTasks: Int = 64): List<
                 if i >= items.size {
                     break
                 }
-                let result = transform(items[i])
-                lock.withLock({ results[i] = [result] })
+                match runCatching({ transform(items[i]) }) {
+                    Ok(result) -> lock.withLock({ results[i] = [result] })
+                    Err(message) -> lock.withLock({
+                        problem = problem ?? message
+                        next = items.size
+                    })
+                }
             }
         }))
     }
-    for worker in workers {
-        worker.await()
+    awaitAll(workers)
+    let failed = problem
+    if failed != null {
+        panic(failed)
     }
     return results.flatten()
 }
@@ -208,7 +226,7 @@ class Condition(let lock: Lock) {
 
 // Passes values from tasks that send them to tasks that receive them, in order. With a [capacity], send() waits
 // while that many values wait to be received; with none, it never waits.
-class Channel<T>(let capacity: Int? = null) {
+class Channel<T>(let capacity: Int? where it == null || it >= 1 = null) {
     protected let lock = Lock()
     protected let changed = Condition(lock)
     protected let buffer = mutableListOf<T>()
@@ -218,9 +236,6 @@ class Channel<T>(let capacity: Int? = null) {
     // Adds [value] for a receiver, waiting while the channel is full. Fails if the channel is closed.
     fn send(value: T): Unit {
         let limit = capacity
-        if limit != null && limit < 1 {
-            panic("A channel's capacity must be at least 1, but it's {limit}")
-        }
         lock.withLock({
             while !closed && limit != null && buffer.size - start >= limit {
                 changed.wait()
@@ -371,7 +386,7 @@ fn timeout<T>(limit: Duration, action: () -> T): T {
     let lock = Lock()
     let finished = Condition(lock)
     let outcome = mutableListOf<Result<T, String>>()
-    __spawn({
+    spawn({
         let result = runCatching(action)
         lock.withLock({
             outcome.add(result)
@@ -392,10 +407,7 @@ fn timeout<T>(limit: Duration, action: () -> T): T {
     if !done {
         panic("Timed out after {limit.format()}")
     }
-    return match outcome[0] {
-        Ok(value) -> value
-        Err(message) -> panic(message)
-    }
+    return valueOrPanic(outcome[0])
 }
 
 // ---- Scheduling ----
@@ -502,7 +514,7 @@ fn every(interval: Duration, startNow: Bool = false, block: () -> Unit): Schedul
     }
     let job = ScheduledJob()
     schedule(job)
-    __spawn({
+    spawn({
         var next = __monotonicNanos() + if startNow { 0 } else { interval.nanos }
         while job.waitUntil(next, { __monotonicNanos() }) && job.runOnce(block) {
             next += interval.nanos
@@ -534,7 +546,7 @@ fn daily(at: String, block: () -> Unit): ScheduledJob {
     }
     let job = ScheduledJob()
     schedule(job)
-    __spawn({
+    spawn({
         let clock = { __epochMillis() * 1_000_000 }
         while true {
             let day = today()

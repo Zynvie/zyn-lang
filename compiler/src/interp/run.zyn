@@ -26,12 +26,12 @@ fn interpret(loader: ModuleLoader, program: List<Stmt>, prelude: List<Stmt>, fil
                 let code = report(results, file, interpreter)
                 return Ran(afterTasks(code, interpreter), out.toString())
             }
-            Err(e) -> return Ran(failed(interpreter.withTrace(e), interpreter), out.toString())
+            Err(e) -> return Ran(failed(interpreter.unwound(e, 0), interpreter), out.toString())
         }
     }
     match catchingErrors({ interpreter.run(program, prelude) }) {
         Ok(_) -> return Ran(afterTasks(0, interpreter), out.toString())
-        Err(e) -> return Ran(failed(interpreter.withTrace(e), interpreter), out.toString())
+        Err(e) -> return Ran(failed(interpreter.unwound(e, 0), interpreter), out.toString())
     }
 }
 

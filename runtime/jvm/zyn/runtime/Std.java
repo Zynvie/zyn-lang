@@ -919,39 +919,7 @@ public final class Std {
 
     /** UTF-8 text. A byte that isn't part of valid UTF-8 becomes U+FFFD, as in the other runtimes. */
     public static String fn___bytesToString(Object bytes) {
-        byte[] d = ((Bytes) bytes).data;
-        StringBuilder sb = new StringBuilder(d.length);
-        int i = 0;
-        while (i < d.length) {
-            int len = utf8ValidAt(d, i);
-            if (len == 0) {
-                sb.append('\uFFFD');
-                i++;
-            } else {
-                sb.append(new String(d, i, len, java.nio.charset.StandardCharsets.UTF_8));
-                i += len;
-            }
-        }
-        return sb.toString();
-    }
-
-    private static int utf8ValidAt(byte[] d, int i) {
-        int c = d[i] & 0xFF;
-        if (c < 0x80) return 1;
-        int len;
-        int cp;
-        if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; }
-        else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; }
-        else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; }
-        else return 0;
-        if (d.length - i < len) return 0;
-        for (int k = 1; k < len; k++) {
-            int b = d[i + k] & 0xFF;
-            if ((b & 0xC0) != 0x80) return 0;
-            cp = (cp << 6) | (b & 0x3F);
-        }
-        if ((len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
-        return len;
+        return new String(((Bytes) bytes).data, java.nio.charset.StandardCharsets.UTF_8);
     }
 
     public static Object fn___bytesToList(Object bytes) {
@@ -1011,6 +979,23 @@ public final class Std {
         }
     }
 
+    /** The copy can be run if the file can: a new file gets its permissions */
+    public static Object fn___copyFile(String from, String to) {
+        java.nio.file.Path a = path(from), b = path(to);
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(a)) {
+            if (java.nio.file.Files.exists(b)) {
+                if (java.nio.file.Files.isSameFile(a, b)) return null; // onto itself: there's nothing to do
+                try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(b)) { in.transferTo(out); }
+            } else {
+                java.nio.file.Files.copy(a, b);
+            }
+            return null;
+        } catch (Exception e) {
+            return "Can't copy '" + from + "' to '" + to + "': " + reason(e);
+        }
+    }
+
+    /** [size, when it last changed (ms), 1 for a link], or nothing if it isn't there */
     public static Object fn___fileInfo(String p) {
         List<Object> l = new ArrayList<>();
         try {
@@ -1018,6 +1003,10 @@ public final class Std {
                 java.nio.file.Files.readAttributes(path(p), java.nio.file.attribute.BasicFileAttributes.class);
             l.add(a.size());
             l.add(a.lastModifiedTime().toMillis());
+            // (isOther: a folder's junction on Windows)
+            java.nio.file.attribute.BasicFileAttributes own = java.nio.file.Files.readAttributes(path(p),
+                java.nio.file.attribute.BasicFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            l.add(own.isSymbolicLink() || (own.isOther() && a.isDirectory()) ? 1L : 0L);
         } catch (Exception e) {
             // Not there (or it can't be read): an empty list
         }
@@ -1596,6 +1585,9 @@ public final class Std {
         java.io.InputStream in;
         java.io.OutputStream out;
         long millis;
+        /** When all must be over (System.nanoTime()), if there's a limit */
+        long deadline;
+        boolean hasDeadline;
         byte[] buf = new byte[16384];
         int start, len;
         boolean ended;
@@ -1614,6 +1606,13 @@ public final class Std {
         Conn c = CONNS.get(id);
         if (c == null) throw new ZynException("This connection is closed");
         return c;
+    }
+
+    /** The milliseconds that the next wait on [c] may take: 0 once its deadline has passed, negative for no limit */
+    private static long nextWait(Conn c) {
+        if (!c.hasDeadline) return c.millis;
+        long left = Math.max(0, (c.deadline - System.nanoTime()) / 1_000_000);
+        return c.millis < 0 ? left : Math.min(left, c.millis);
     }
 
     private static int soTimeout(long millis) { return millis < 0 ? 0 : (int) Math.max(1, Math.min(millis, Integer.MAX_VALUE)); }
@@ -1650,10 +1649,13 @@ public final class Std {
             return okOr("err", "Can't find the address of " + host);
         }
         String why = "it can't be reached";
+        long start = System.nanoTime();
         for (java.net.InetAddress a : addresses) {
+            // (The limit is for all of its addresses together)
+            long left = millis < 0 ? millis : Math.max(1, millis - (System.nanoTime() - start) / 1_000_000);
             java.net.Socket s = new java.net.Socket();
             try {
-                s.connect(new java.net.InetSocketAddress(a, (int) port), soTimeout(millis));
+                s.connect(new java.net.InetSocketAddress(a, (int) port), soTimeout(left));
                 return okOr("ok", Long.toString(addConn(connected(s, millis))));
             } catch (java.io.IOException | IllegalArgumentException e) {
                 why = netReason(e);
@@ -1671,6 +1673,23 @@ public final class Std {
         } catch (java.io.IOException e) {
             // closed: the next read says so
         }
+    }
+
+    /** Everything on the connection from now on must be over in [millis] (negative for no limit) */
+    public static void fn___netSetDeadline(long id, long millis) {
+        Conn c = conn(id);
+        c.hasDeadline = millis >= 0;
+        c.deadline = System.nanoTime() + Math.min(millis, 365L * 24 * 3600 * 1000) * 1_000_000;
+    }
+
+    /** Closes connections that take too long to take what is sent (a Java socket's writes have no timeout of their own) */
+    private static final class Closer {
+        static final java.util.concurrent.ScheduledThreadPoolExecutor TIMER = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(r, "zyn-net-timeouts");
+            t.setDaemon(true);
+            return t;
+        });
+        static { TIMER.setRemoveOnCancelPolicy(true); }
     }
 
     private static javax.net.ssl.SSLSocketFactory tlsFactory;
@@ -1733,7 +1752,7 @@ public final class Std {
             params.setEndpointIdentificationAlgorithm("HTTPS");
             params.setApplicationProtocols(new String[] {"http/1.1"});
             s.setSSLParameters(params);
-            s.setSoTimeout(soTimeout(c.millis));
+            s.setSoTimeout(soTimeout(nextWait(c)));
             s.startHandshake();
             c.socket = s;
             c.in = s.getInputStream();
@@ -1801,6 +1820,11 @@ public final class Std {
         int n;
         try {
             if (c.in == null) throw new ZynException("This connection is closed");
+            if (c.hasDeadline) {
+                long left = nextWait(c);
+                if (left == 0) throw new java.net.SocketTimeoutException();
+                c.socket.setSoTimeout(soTimeout(left));
+            }
             n = c.in.read(c.buf, c.len, 16384);
         } catch (java.net.SocketTimeoutException e) {
             throw new ZynException("The connection failed: it took too long to answer");
@@ -1867,41 +1891,6 @@ public final class Std {
         return data;
     }
 
-    /** A body sent in chunks (Transfer-Encoding: chunked), put together, with the trailer lines after it skipped */
-    public static String fn___netReadChunked(long id) {
-        return netReadChunkedRaw(id).toString(java.nio.charset.StandardCharsets.UTF_8);
-    }
-
-    public static Object fn___netReadChunkedBytes(long id) {
-        return new Bytes(netReadChunkedRaw(id).toByteArray());
-    }
-
-    private static java.io.ByteArrayOutputStream netReadChunkedRaw(long id) {
-        Conn c = conn(id);
-        java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
-        for (;;) {
-            Object sizeLine = fn___netReadLine(id);
-            if (sizeLine == null) throw new ZynException("The connection ended in the middle of the body");
-            String s = ((String) sizeLine).trim();
-            int digits = 0;
-            while (digits < s.length() && Character.digit(s.charAt(digits), 16) >= 0) digits++;
-            if (digits == 0) throw new ZynException("The body's chunks are malformed");
-            long size = Long.parseUnsignedLong(s.substring(0, Math.min(digits, 15)), 16);
-            if (size == 0) break;
-            while (c.len - c.start < size) {
-                if (!receiveMore(c)) throw new ZynException("The connection ended in the middle of the body");
-            }
-            body.write(c.buf, c.start, (int) size);
-            c.start += (int) size;
-            fn___netReadLine(id); // the line break after the chunk
-        }
-        for (;;) {
-            Object trailer = fn___netReadLine(id);
-            if (trailer == null || ((String) trailer).isEmpty()) break;
-        }
-        return body;
-    }
-
     /** Sends [text]: null if it worked, or why not */
     public static Object fn___netWrite(long id, String text) {
         return netWriteRaw(id, text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -1913,13 +1902,23 @@ public final class Std {
 
     private static Object netWriteRaw(long id, byte[] data) {
         Conn c = conn(id);
+        if (c.out == null) return "The connection failed: this isn't a connection that can send";
+        long most = nextWait(c);
+        if (most == 0) return "The connection failed: it took too long to take what was sent";
+        java.util.concurrent.atomic.AtomicBoolean late = new java.util.concurrent.atomic.AtomicBoolean();
+        // (What fits in the system's buffer is sent without a wait)
+        java.util.concurrent.ScheduledFuture<?> timer = most < 0 || data.length < 8192 ? null : Closer.TIMER.schedule(() -> {
+            late.set(true);
+            try { c.socket.close(); } catch (java.io.IOException ignored) {}
+        }, most, java.util.concurrent.TimeUnit.MILLISECONDS);
         try {
-            if (c.out == null) return "The connection failed: this isn't a connection that can send";
             c.out.write(data);
             c.out.flush();
             return null;
         } catch (java.io.IOException e) {
-            return "The connection failed: " + netReason(e);
+            return "The connection failed: " + (late.get() ? "it took too long to take what was sent" : netReason(e));
+        } finally {
+            if (timer != null) timer.cancel(false);
         }
     }
 

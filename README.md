@@ -77,7 +77,7 @@ compiler/build/zyn test examples/tour.zyn
 ```
 
 Put `compiler/build` on your `PATH` to type just `zyn`. Programs that use Java classes, and jars (`zyn build`),
-need a JDK 17 or newer.
+need a JDK 21 or newer.
 
 ### Releases
 
@@ -105,7 +105,7 @@ gets `[a, b]`, and so does `args()` from `std.system`. `zyn lsp` is a language s
 
 ### Compiling
 
-`zyn build` compiles a program to a jar that runs on any Java 17+ JVM, much faster than `zyn run` (it writes Java
+`zyn build` compiles a program to a jar that runs on Java 21 or newer, much faster than `zyn run` (it writes Java
 source, which the JDK's javac compiles).
 `zyn build --native` compiles it to an executable that needs no Java at all:
 

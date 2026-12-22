@@ -357,7 +357,8 @@ println(squares.takeWhile { it < 30 }.toList())
 
 `map`, `mapIndexed`, `flatMap`, `filter`, `mapNotNull`, `distinct`, `chunked`, `take`, `takeWhile`, `drop` and
 `dropWhile` give a new sequence without doing any work yet. `toList`, `first`, `firstOrNull`, `last`, `find`, `forEach`,
-`count`, `any`, `all`, `none`, `fold` and `joinToString` go through it.
+`count`, `isEmpty`, `any`, `all`, `none`, `fold`, `reduce`, `sum`, `toSet` and `joinToString` go through it, and `zip`
+pairs up two sequences.
 `asSequence()` turns a list, set or range into one, and `sequenceOf` makes one from values. A `for` loop goes over a
 sequence like over a list:
 
@@ -428,7 +429,7 @@ while jobs.isNotEmpty() {
 }
 ```
 
-A `SortedMap` keeps its keys in order, and a `SortedSet` its items. They can find the entries nearest a key, or the ones between two keys:
+A `SortedMap` keeps its keys in order, and a `SortedSet` its items. A `for` loop goes over them in that order, and they can find the entries nearest a key, or the ones between two keys:
 
 ```zyn
 import std.collections.{sortedMapOf, sortedSetOf}
@@ -439,6 +440,9 @@ println(prices)
 println(prices.firstKey())
 println(prices.floorKey("grape"))
 println(prices.range("b", "g"))
+for (fruit, price) in prices {
+    println("{fruit}: {price}")
+}
 
 let scores = sortedSetOf([40, 10, 30, 10])
 println(scores)

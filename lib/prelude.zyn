@@ -259,6 +259,9 @@ fn T.clamp<T: Comparable<T>>(min: T, max: T): T {
     return if this < min { min } else if this > max { max } else { this }
 }
 
+// The value as text, as println shows it. A type of your own can have its own toString(), which decides that text
+fn T.toString<T>(): String = "{this}"
+
 // Below 0 when this value sorts before [other], 0 when they're equal, and above 0 when it sorts after. For a
 // compareTo of your own: `operator fn Version.compareTo(other: Version): Int = number.compareTo(other.number)`
 operator fn T.compareTo<T: Comparable<T>>(other: T): Int = if this < other { -1 } else if this > other { 1 } else { 0 }
@@ -1103,9 +1106,44 @@ class Sequence<T>(private let start: () -> Iterator<T>) {
     // True if [predicate] is false for every value. Stops at the first one it's true for
     fn none(predicate: (T) -> Bool): Bool = !any(predicate)
 
+    // Whether there are no values. (Works out the first one, if there is one)
+    fn isEmpty(): Bool = !start().hasNext()
+
+    fn isNotEmpty(): Bool = start().hasNext()
+
+    // Puts the first two values together with [operation], then the result and the third one, and so on. Stops the
+    // program if there are no values
+    fn reduce(operation: (T, T) -> T): T {
+        let values = start()
+        if !values.hasNext() {
+            panic("reduce() was called on an empty sequence")
+        }
+        var result = values.next()
+        while values.hasNext() {
+            result = operation(result, values.next())
+        }
+        return result
+    }
+
+    // Pairs of the values at the same place in this and [other], as many as the shorter one has
+    fn zip<R>(other: Sequence<R>): Sequence<Pair<T, R>> {
+        let source = start
+        return Sequence({
+            let a = source()
+            let b = other.iterator()
+            Iterator({ a.hasNext() && b.hasNext() }, { Pair(a.next(), b.next()) })
+        })
+    }
+
+    // Every value once, in a set
+    fn toSet(): Set<T> = toList().toSet()
+
     // The values as text, with [separator] between them
     fn joinToString(separator: String = ", "): String = toList().joinToString(separator)
 }
+
+// The sum of the values (0 if there are none)
+fn Sequence<Int>.sum(): Int = fold(0, { a, b -> a + b })
 
 // The values of a list, a set or another collection, one at a time
 fn Iterable<T>.asSequence<T>(): Sequence<T> {
@@ -1132,7 +1170,9 @@ fn Range.asSequence(): Sequence<Int> {
                 panic("This sequence has no more values")
             }
             let value = current
-            if value == last || (step > 0 && last - value < step) || (step < 0 && last - value > step) {
+            // (How much is left, which wraps around in a range that's wider than an Int)
+            let left = last.wrappingSub(value)
+            if value == last || (step > 0 && left > 0 && left < step) || (step < 0 && left < 0 && left > step) {
                 finished = true
             } else {
                 current += step
@@ -1302,8 +1342,15 @@ fn T.takeIf<T>(predicate: (T) -> Bool): T? = if predicate(this) { this } else { 
 // This value if [predicate] doesn't hold for it, or else null
 fn T.takeUnless<T>(predicate: (T) -> Bool): T? = if predicate(this) { null } else { this }
 
-// `Color.valueOf(name)` (the checker turns it into this): the case of [entries] with that name, or null
-fn __valueOf<T>(entries: List<T>, name: String): T? = entries.find({ e -> "{e}" == name })
+// `Color.valueOf(name)` (the checker turns it into this): the case of [entries] with that name, or null. [names] are
+// their names, as a case with its own toString() can show as anything
+fn __valueOf<T>(entries: List<T>, names: List<String>, name: String): T? {
+    let i = names.indexOf(name)
+    return if i < 0 { null } else { entries[i] }
+}
+
+// `color.name` for an enum with its own toString(), and `color?.name`: the name of the case with this ordinal
+fn Int.__caseOf(names: List<String>): String = names[this]
 
 // ---- Secrets ----
 
@@ -1413,6 +1460,12 @@ class __PowerAssert {
         values[i] = if value is String { "\"{value}\"" } else { "{value}" }
         return value
     }
+
+    // For a part with a Secret's value in it
+    fn hide<T>(i: Int, value: T): T {
+        values[i] = "***"
+        return value
+    }
 }
 
 // The message of the last power assert that failed, for __powerMessage() (an object, made only when one fails)
@@ -1434,9 +1487,7 @@ fn __powerAssert(text: String, texts: List<String>, check: (__PowerAssert) -> Bo
         let value = parts.values[i]
         if value != null && value != texts[i] && !shown.contains(texts[i]) {
             shown.add(texts[i])
-            // What a Secret's reveal() gives, and what's worked out from it, stays hidden
-            let hidden = texts[i].contains(".reveal()")
-            message.append("\n    {texts[i]} = {if hidden { "***" } else { value }}")
+            message.append("\n    {texts[i]} = {value}")
         }
     }
     __PowerFailure.message = message.toString()
@@ -1480,7 +1531,7 @@ fn __assertSnapshot(value: Any?, name: String, file: String, update: Bool, fail:
     let text = StringBuilder()
     text.append("// Snapshots for assertSnapshot, written by zyn test. Check them in; zyn test --update writes changed ones anew\n")
     for key, kept in snapshots {
-        text.append("\n=== {key}\n{kept}\n")
+        text.append("\n=== {key}\n{kept.split("\n").map({ line -> if __looksLikeName(line) { "\\" + line } else { line } }).joinToString("\n")}\n")
     }
     let error = __writeFile(file, text.toString())
     if error != null {
@@ -1510,10 +1561,19 @@ fn __readSnapshots(file: String): MutableMap<String, String> {
             name = line.substring(4)
             lines.clear()
         } else if name != null {
-            lines.add(line)
+            lines.add(if line.startsWith("\\") && __looksLikeName(line) { line.substring(1) } else { line })
         }
     }
     return snapshots
+}
+
+// Whether a snapshot's line would be read as the next one's name: it's written with a \ before it, as is one that has it
+private fn __looksLikeName(line: String): Bool {
+    var i = 0
+    while i < line.length && line[i] == '\\' {
+        i += 1
+    }
+    return line.substring(i).startsWith("=== ")
 }
 
 fn __indented(text: String): String = text.split("\n").map({ line -> "    " + line }).joinToString("\n")
@@ -1638,7 +1698,8 @@ class __SchemaNode(
 data __SchemaCase(name: String, key: String, hasData: Bool, fields: List<__SchemaField>, notes: List<String> = [])
 
 // A field: its [name] in code and [key] in data (@Name), if it can be left out (it has a default) or is never
-// written (@Skip), and its other annotations ([notes]: each name, then its text or ""), like @Short("v")
+// written (@Skip), and its other annotations ([notes]: each name, then its text or ""), like @Short("v"). A default that's
+// written as a plain value is the note "=", and a where condition that's a range of numbers the note "in", like "1..12"
 data __SchemaField(name: String, key: String, node: __SchemaNode, hasDefault: Bool, skip: Bool, notes: List<String> = [])
 
 // The text of [field]'s annotation [name] ("" if it takes none), or null without it
@@ -1754,7 +1815,7 @@ class __Maker(let seed: Int) {
 }
 
 private let __EDGE_INTS = [0, 1, -1, 9_223_372_036_854_775_807, -9_223_372_036_854_775_807 - 1]
-private let __CHARS = "abcxyzABZ0189 _-.,!?/\\\"'\téüжß中".toList()
+private let __CHARS = "abcxyzABZ0189 _-.,!?/\\\"'\téüжß中@:".toList()
 
 // A value of [node]'s type, [depth] levels inside another
 fn __makeValue(maker: __Maker, node: __SchemaNode, depth: Int): Any? {
@@ -1789,20 +1850,23 @@ fn __makeValue(maker: __Maker, node: __SchemaNode, depth: Int): Any? {
                 let plain = __makeValue(maker, node.parts[0], depth)
                 var made: Any? = null
                 if __catch({ made = node.wrap(plain) }) == null {
+                    maker.size = size
                     return made
                 }
                 tries += 1
+                // It may need a bigger value than the first tests get
+                maker.size = __least(100, size + tries / 5)
             }
             panic("Couldn't make a {node.name} for the property test: its where condition held for none of 1000 values tried")
         }
         "Text" if node.parts.isNotEmpty() -> __makeValue(maker, node.parts[0], depth)
-        "Data" -> __makeMember(maker, node, 0, depth)
+        "Data" -> __makeValid(maker, node, 0, depth)
         "Enum" -> {
             let cases = node.members()
             let plain = (0..<cases.size).filter({ i -> !cases[i].hasData })
             // Deep inside, variants without data, so that types that hold themselves end
             let index = if depth >= 3 && plain.isNotEmpty() { plain[maker.below(plain.size)] } else { maker.below(cases.size) }
-            __makeMember(maker, node, index, depth)
+            __makeValid(maker, node, index, depth)
         }
         _ -> panic("A property test can't make values of {node.name}")
     }
@@ -1824,10 +1888,51 @@ private fn __makeMember(maker: __Maker, node: __SchemaNode, index: Int, depth: I
     let values = mutableListOf<Any?>()
     let given = mutableListOf<Bool>()
     for field in member.fields {
-        values.add(if field.skip { null } else { __makeValue(maker, field.node, depth + 1) })
+        let within = if field.node.kind == "Int" { __schemaNote(field, "in") } else { null }
+        values.add(match {
+            field.skip -> null
+            within != null -> __makeWithin(maker, within)
+            _ -> __makeValue(maker, field.node, depth + 1)
+        })
         given.add(!field.skip)
     }
     return node.make(index, values, given)
+}
+
+// An Int in [range], "1..12", "1.." or "..0": near its start (or 0, if that's in it), or sometimes one of its ends
+private fn __makeWithin(maker: __Maker, range: String): Int {
+    let ends = range.split("..")
+    let low = ends[0].toIntOrNull() ?? __EDGE_INTS[4]
+    let high = ends[1].toIntOrNull() ?? __EDGE_INTS[3]
+    let end = if maker.chance(2) { low } else { high }
+    // (Ends that are far away are mostly what a type can hold, not where a program does something else)
+    if maker.chance(20) && end >= -100_000 && end <= 100_000 {
+        return end
+    }
+    let n = maker.below(2 * maker.size + 1) - maker.size
+    if low > 0 {
+        // (The numbers are few enough for all of them to be picked)
+        return low + maker.below(__least(high - low, 2 * maker.size) + 1)
+    }
+    return if n < low { low } else if n > high { high } else { n }
+}
+
+// A data type's or variant's value: with a where condition, the first of up to 1000 that it holds for
+private fn __makeValid(maker: __Maker, node: __SchemaNode, index: Int, depth: Int): Any? {
+    let size = maker.size
+    var tries = 0
+    while tries < 1000 {
+        var made: Any? = null
+        if __catch({ made = __makeMember(maker, node, index, depth) }) == null {
+            maker.size = size
+            return made
+        }
+        tries += 1
+        maker.size = __least(100, size + tries / 5)
+    }
+    maker.size = size
+    // (Again without catching, so that the error says what's wrong)
+    return __makeMember(maker, node, index, depth)
 }
 
 // Values a bit simpler than [value], the simplest first
@@ -1985,7 +2090,11 @@ private fn __smallerMember(node: __SchemaNode, value: Any?, isEnum: Bool): List<
         for c in __smaller(member.fields[i].node, read.values[i]).take(6) {
             let changed = read.values.toMutableList()
             changed[i] = c
-            out.add(node.make(read.index, changed, given))
+            // (Unless a where condition doesn't hold for it)
+            var made: Any? = null
+            if __catch({ made = node.make(read.index, changed, given) }) == null {
+                out.add(made)
+            }
         }
     }
     return out

@@ -110,7 +110,7 @@ fn main() {
 
 ## Finding files
 
-`walkFiles` lists every file under a folder, in the folders inside it too, as paths relative to it, sorted. `glob` keeps the ones that match a pattern: `*` matches any characters but `/`, `**` any number of folders (or none), `?` one character, `[abc]` one of those characters and `{a,b}` either word (written `\{a,b\}` in a Zyn string, where `{` starts an interpolation). `globMatches` checks one path against a pattern:
+`walkFiles` lists every file under a folder, in the folders inside it too, as paths relative to it, sorted. `glob` keeps the ones that match a pattern: `*` matches any characters but `/`, `**` any number of folders (or none), `?` one character, `[abc]` one of those characters and `{a,b}` either word (written `\{a,b\}` in a Zyn string, where `{` starts an interpolation). A pattern can also start with folders to look in, like `/etc/host*` or `../docs/*.md`. `globMatches` checks one path against a pattern:
 
 ```zyn
 import std.fs.{makeDirectory, writeFile, walkFiles, glob, globMatches}
@@ -125,6 +125,8 @@ println(glob("**/*.md", "site").unwrap())
 println(glob("posts/*.\{png,jpg\}", "site").unwrap())
 println(globMatches("src/**/*.zyn", "src/app/main.zyn"))
 ```
+
+None of them go into folders that are links, as a link can lead back to where it is. `deleteRecursively` removes a link itself, never what it leads to.
 
 ## Paths
 
@@ -225,7 +227,7 @@ println("exit code {sort.wait()}")
 
 - `args()`: the command-line arguments, without the program's name. For flags and options, see `CommandLine` in [Command line](command-line.md#reading-options).
 - `env(name)`: an environment variable, or `null` if it isn't set.
-- `exit(code)`: ends the program now, with that exit code. Without it, a program exits with 0, or 1 when it stops on an error.
+- `exit(code)`: ends the program now, with that exit code. Without it, a program exits with 0, with 70 when an error stops it, or with 1 when a [`try`](errors.md#passing-errors-on-with-try) in `main` meets an `Err`. Pending [`defer` and `use`](functions.md#defer) blocks still run first.
 - `executablePath()`: the path of the running program, when the system says.
 - `onShutdown { ... }`: runs code when the program is asked to stop (see below).
 

@@ -1,0 +1,42 @@
+import std.http.*
+import std.time.{measureTime, seconds}
+
+fn main() {
+    let app = Router()
+    app.get("/files/:name/size") { r -> textResponse("{r.params["name"]} at {r.path} ({r.target})") }
+    app.post("/form") { r -> textResponse("{r.form()}") }
+    app.post("/echo") { r -> textResponse("{r.body.length} letters") }
+    let server = startServer(0, app.handler(), maxBodySize = 100).unwrap()
+    let url = "http://localhost:{server.port}"
+    fn show(answer: Result<HttpResponse, String>) {
+        match answer {
+            Ok(r) -> println("{r.status} {r.body}")
+            Err(e) -> println("Err: {e}")
+        }
+    }
+
+    println("-- a / in a part of the path stays in it, as %2F")
+    show(httpGet("{url}/files/a%2Fb%20c%C3%A9/size?raw=1"))
+    show(httpGet("{url}/files/a/b/size"))
+    show(httpGet("{url}/files/%zz%/size"))
+
+    println("-- forms")
+    show(httpPost("{url}/form", "name=Ada+Lovelace&city=S%C3%A3o%20Paulo&empty=&flag&a=1&a=2", "application/x-www-form-urlencoded"))
+    show(httpPost("{url}/form", "", "application/x-www-form-urlencoded"))
+
+    println("-- bodies up to the limit, in bytes")
+    show(httpPost("{url}/echo", "x".repeat(100)))
+    show(httpPost("{url}/echo", "x".repeat(101)))
+    show(httpPost("{url}/echo", "é".repeat(51)))
+    show(httpGet("{url}/files/still-there/size"))
+
+    println("-- a connection that sends nothing doesn't keep the server from stopping")
+    let idle = __netConnect("127.0.0.1", server.port, 5000)
+    println(idle[0])
+    let took = measureTime {
+        server.stop()
+        server.await()
+    }
+    println(took < 3.seconds)
+    println(httpGet("{url}/files/a/size").isErr())
+}

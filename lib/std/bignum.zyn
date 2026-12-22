@@ -103,11 +103,8 @@ data BigInt(negative: Bool, limbs: List<Int>) {
 
     // The value as a Float (rounded, and infinite if it's too big for one)
     fn toFloat(): Float {
-        var value = 0.0
-        for i in (0..limbs.size - 1).reversed() {
-            value = value * LIMB.toFloat() + limbs[i].toFloat()
-        }
-        return if negative { -value } else { value }
+        // (Rounded once, by reading the digits, not at every step)
+        return toString().toFloatOrNull() ?? (if negative { -1.0 / 0.0 } else { 1.0 / 0.0 })
     }
 
     fn toString(): String {
@@ -155,7 +152,7 @@ fn String.toBigInt(): Result<BigInt, String> {
     let t = trim().replace("_", "")
     let negative = t.startsWith("-")
     let digits = if t.startsWith("-") || t.startsWith("+") { t.substring(1) } else { t }
-    if digits.isEmpty() || !digits.toList().all({ c -> c.isDigit() }) {
+    if digits.isEmpty() || !digits.toList().all({ c -> isDecimalDigit(c) }) {
         return Err("'{text}' isn't a whole number")
     }
     let limbs = mutableListOf<Int>()
@@ -167,6 +164,8 @@ fn String.toBigInt(): Result<BigInt, String> {
     }
     return Ok(made(negative, limbs))
 }
+
+private fn isDecimalDigit(c: Char): Bool = c >= '0' && c <= '9'
 
 private fn bigIntFrom(text: String): Result<BigInt, String> = text.toBigInt()
 
@@ -456,6 +455,8 @@ private fn roundedQuotient(a: BigInt, b: BigInt, rounding: Rounding): BigInt {
     return if !awayFromZero { q } else if positive { q + 1.toBigInt() } else { q - 1.toBigInt() }
 }
 
+private let MAX_EXPONENT = 100_000
+
 private fn decimalFrom(text: String): Result<Decimal, String> = text.toDecimal()
 
 // The Decimal this text has: digits with a decimal point if it likes, a sign, and an exponent (1.5e3), or what's wrong
@@ -469,6 +470,10 @@ fn String.toDecimal(): Result<Decimal, String> {
         if power == null {
             return Err("'{text}' isn't a decimal number")
         }
+        // (1e999999999 would take all of the memory to work with)
+        if power !in -MAX_EXPONENT..MAX_EXPONENT {
+            return Err("'{text}' has an exponent that's too large ({MAX_EXPONENT} at most)")
+        }
         exponent = power
         t = t.substring(0, e)
     }
@@ -477,7 +482,7 @@ fn String.toDecimal(): Result<Decimal, String> {
     let fraction = if point >= 0 { t.substring(point + 1) } else { "" }
     let sign = if whole.startsWith("-") || whole.startsWith("+") { whole.substring(0, 1) } else { "" }
     let wholeDigits = whole.substring(sign.length)
-    if (wholeDigits.isEmpty() && fraction.isEmpty()) || !(wholeDigits + fraction).toList().all({ c -> c.isDigit() }) {
+    if (wholeDigits.isEmpty() && fraction.isEmpty()) || !(wholeDigits + fraction).toList().all({ c -> isDecimalDigit(c) }) {
         return Err("'{text}' isn't a decimal number")
     }
     let unscaled = match (sign + (if wholeDigits.isEmpty() { "0" } else { wholeDigits }) + fraction).toBigInt() {

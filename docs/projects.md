@@ -112,7 +112,7 @@ dependencies {
 
 A build file only *describes* the project: it can set properties, list repositories and dependencies, and use `let`s of plain values (strings, numbers, booleans and lists, with `{interpolation}`) and [properties](#properties). It can't run code, so building a project never runs anything you didn't write in `src/`.
 
-Besides `project`, `repositories` and `dependencies`, a build file can have the blocks [`java`](#java), [`resources`](#resources), [`buildInfo`](#buildinfo), [`jar`](#jar) and [`publishing`](#publishing), and a template's [`template`](#starting-from-a-template) block. Each block is optional.
+Besides `project`, `repositories` and `dependencies`, a build file can have the blocks [`java`](#java), [`native`](#native), [`inspections`](#inspections), [`resources`](#resources), [`buildInfo`](#buildinfo), [`jar`](#jar), [`publishing`](#publishing), [`prepare`](#preparing-files) and [`task`](#tasks), a [`modules(...)`](#modules) line, and a template's [`template`](#starting-from-a-template) block. All of them are optional.
 
 Mistakes are found like in any Zyn file:
 
@@ -713,7 +713,7 @@ At the root of a project with [modules](#modules), `zyn publish` publishes each 
 fn words(text: String): List<String> = text.split(" ").filter({ w -> w.isNotEmpty() })
 ```
 
-A comment at the top of a file, with a blank line after it, describes the file. In comments, `` `code` `` is code, a block between ```` ``` ```` lines is a code example (`zyn test` runs the ```` ```zyn ```` ones: see [Examples in doc comments](testing.md#examples-in-doc-comments)), and `[name]` links to the declaration with that name (`[Rect.area]` to a member). Tests and imports aren't documented. At the root of a project with [modules](#modules), `zyn doc` writes each module's pages to its own `build/doc`.
+A comment at the top of a file, with a blank line after it, describes the file. In comments, `` `code` `` is code, a block between ```` ``` ```` lines is a code example (`zyn test` runs the ```` ```zyn ```` ones in `///` comments: see [Examples in doc comments](testing.md#examples-in-doc-comments)), and `[name]` links to the declaration with that name (`[Rect.area]` to a member). Tests and imports aren't documented. At the root of a project with [modules](#modules), `zyn doc` writes each module's pages to its own `build/doc`.
 
 ## An example: a server plugin
 

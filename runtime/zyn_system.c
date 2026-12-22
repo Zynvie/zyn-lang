@@ -100,9 +100,7 @@ _Noreturn void zs_fn_exit__i(int64_t code, int line) {
         snprintf(m, sizeof m, "exit(%lld) was called in a test", (long long)code);
         zyn_test_error(m, line);
     }
-    fflush(stdout);
-    fflush(stderr);
-    exit((int)code);
+    zyn_exit((int)code);
 }
 
 _Noreturn void zs_fn___exit__i(int64_t code, int line) { zs_fn_exit__i(code, line); }
@@ -207,7 +205,7 @@ ZynVal zs_fn_readLine__(int line) {
     }
     if (n > 0 && buf[n - 1] == '\r') n--;
     zyn_mutex_unlock(&in_lock);
-    ZynString* s = zyn_string(buf, (int64_t)n);
+    ZynString* s = zyn_outside_text(buf, (int64_t)n);
     free(buf);
     return zyn_v_str(s);
 }
@@ -222,7 +220,7 @@ ZynString* zs_fn_readInput__(int line) {
         in_pos = in_len;
     }
     zyn_mutex_unlock(&in_lock);
-    return zyn_sb_done(&sb);
+    return zyn_checked_text(zyn_sb_done(&sb));
 }
 
 ZynVal zs_fn_readInput__i(int64_t byteCount, int line) {
@@ -247,7 +245,7 @@ ZynVal zs_fn_readInput__i(int64_t byteCount, int line) {
         free(buf);
         return ZYN_NULLV;
     }
-    ZynString* s = zyn_string(buf, byteCount);
+    ZynString* s = zyn_outside_text(buf, byteCount);
     free(buf);
     return zyn_v_str(s);
 }
@@ -517,9 +515,26 @@ ZynVal zs_fn___moveFile__ss(ZynString* from, ZynString* to, int line) {
     return zyn_v_str(message("Can't move '", from->data, "' to '", to->data, "': ", win_reason(GetLastError()), NULL));
 }
 
+/* Whether [path] is a link (a symbolic one, or a folder's junction). A file that's kept online has a reparse point too */
+static bool is_link(ZynString* path) {
+    WIN32_FIND_DATAW found;
+    HANDLE h = FindFirstFileW(wide(path->data), &found);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        (found.dwReserved0 == IO_REPARSE_TAG_SYMLINK || found.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
+}
+
+ZynVal zs_fn___copyFile__ss(ZynString* from, ZynString* to, int line) {
+    (void)line;
+    if (CopyFileW(wide(from->data), wide(to->data), FALSE)) return ZYN_NULLV;
+    return zyn_v_str(message("Can't copy '", from->data, "' to '", to->data, "': ", win_reason(GetLastError()), NULL));
+}
+
+/* [size, when it last changed (ms), 1 for a link], or nothing if it isn't there */
 ZynVal zs_fn___fileInfo__s(ZynString* path, int line) {
     (void)line;
-    ZynList* l = zyn_list_new(2);
+    ZynList* l = zyn_list_new(3);
     WIN32_FILE_ATTRIBUTE_DATA d;
     if (GetFileAttributesExW(wide(path->data), GetFileExInfoStandard, &d)) {
         int64_t size = ((int64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
@@ -527,6 +542,7 @@ ZynVal zs_fn___fileInfo__s(ZynString* path, int line) {
         int64_t time = ((int64_t)d.ftLastWriteTime.dwHighDateTime << 32) | d.ftLastWriteTime.dwLowDateTime;
         zyn_list_push(l, zyn_v_int(size));
         zyn_list_push(l, zyn_v_int(time / 10000 - 11644473600000LL));
+        zyn_list_push(l, zyn_v_int(is_link(path)));
     }
     return zyn_v_list(l);
 }
@@ -637,8 +653,8 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     ZynList* l = zyn_list_new(4);
     zyn_list_push(l, zyn_v_str(str("ok")));
     zyn_list_push(l, zyn_v_str(str(number)));
-    zyn_list_push(l, zyn_v_str(zyn_string(out.data ? out.data : "", (int64_t)out.len)));
-    zyn_list_push(l, zyn_v_str(zyn_string(err.data ? err.data : "", (int64_t)err.len)));
+    zyn_list_push(l, zyn_v_str(zyn_outside_text(out.data ? out.data : "", (int64_t)out.len)));
+    zyn_list_push(l, zyn_v_str(zyn_outside_text(err.data ? err.data : "", (int64_t)err.len)));
     free(out.data);
     free(err.data);
     return zyn_v_list(l);
@@ -816,7 +832,7 @@ ZynVal zs_fn_executablePath__(int line) {
 ZynVal zs_fn_env__s(ZynString* name, int line) {
     (void)line;
     const char* value = getenv(name->data);
-    return value == NULL ? ZYN_NULLV : zyn_v_str(str(value));
+    return value == NULL ? ZYN_NULLV : zyn_v_str(zyn_outside_text(value, (int64_t)strlen(value)));
 }
 
 bool zs_fn_fileExists__s(ZynString* path, int line) {
@@ -901,10 +917,71 @@ ZynVal zs_fn___moveFile__ss(ZynString* from, ZynString* to, int line) {
     return zyn_v_str(message("Can't move '", from->data, "' to '", to->data, "': ", reason(errno), NULL));
 }
 
+/* The copy can be run if the file can: a new file gets its permissions */
+static bool copy_file(const char* from, const char* to) {
+    struct stat a, b;
+    int in = open(from, O_RDONLY);
+    if (in < 0) return false;
+    if (fstat(in, &a) != 0) {
+        close(in);
+        return false;
+    }
+    if (stat(to, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
+        close(in); /* onto itself: there's nothing to do */
+        return true;
+    }
+    int out = open(to, O_WRONLY | O_CREAT | O_TRUNC, a.st_mode & 0777);
+    if (out < 0) {
+        int e = errno;
+        close(in);
+        errno = e;
+        return false;
+    }
+    size_t size = 1 << 16;
+    char* buf = malloc(size);
+    bool ok = true;
+    int e = 0;
+    for (;;) {
+        ssize_t n = read(in, buf, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            ok = n == 0;
+            e = errno;
+            break;
+        }
+        for (ssize_t at = 0; at < n && ok;) {
+            ssize_t written = write(out, buf + at, (size_t)(n - at));
+            if (written < 0 && errno == EINTR) continue;
+            if (written < 0) {
+                ok = false;
+                e = errno;
+            } else {
+                at += written;
+            }
+        }
+        if (!ok) break;
+    }
+    free(buf);
+    close(in);
+    if (close(out) != 0 && ok) {
+        ok = false;
+        e = errno;
+    }
+    errno = e;
+    return ok;
+}
+
+ZynVal zs_fn___copyFile__ss(ZynString* from, ZynString* to, int line) {
+    (void)line;
+    if (copy_file(from->data, to->data)) return ZYN_NULLV;
+    return zyn_v_str(message("Can't copy '", from->data, "' to '", to->data, "': ", reason(errno), NULL));
+}
+
+/* [size, when it last changed (ms), 1 for a link], or nothing if it isn't there */
 ZynVal zs_fn___fileInfo__s(ZynString* path, int line) {
     (void)line;
-    ZynList* l = zyn_list_new(2);
-    struct stat st;
+    ZynList* l = zyn_list_new(3);
+    struct stat st, own;
     if (stat(path->data, &st) == 0) {
 #ifdef __APPLE__
         struct timespec t = st.st_mtimespec;
@@ -913,6 +990,7 @@ ZynVal zs_fn___fileInfo__s(ZynString* path, int line) {
 #endif
         zyn_list_push(l, zyn_v_int((int64_t)st.st_size));
         zyn_list_push(l, zyn_v_int((int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000));
+        zyn_list_push(l, zyn_v_int(lstat(path->data, &own) == 0 && S_ISLNK(own.st_mode)));
     }
     return zyn_v_list(l);
 }
@@ -1075,8 +1153,8 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     ZynList* l = zyn_list_new(4);
     zyn_list_push(l, zyn_v_str(str("ok")));
     zyn_list_push(l, zyn_v_str(str(number)));
-    zyn_list_push(l, zyn_v_str(zyn_string(bufs[0].data ? bufs[0].data : "", (int64_t)bufs[0].len)));
-    zyn_list_push(l, zyn_v_str(zyn_string(bufs[1].data ? bufs[1].data : "", (int64_t)bufs[1].len)));
+    zyn_list_push(l, zyn_v_str(zyn_outside_text(bufs[0].data ? bufs[0].data : "", (int64_t)bufs[0].len)));
+    zyn_list_push(l, zyn_v_str(zyn_outside_text(bufs[1].data ? bufs[1].data : "", (int64_t)bufs[1].len)));
     free(bufs[0].data);
     free(bufs[1].data);
     return zyn_v_list(l);
@@ -1305,7 +1383,7 @@ ZynVal zs_fn___processReadLine__i(int64_t id, int line) {
             size_t end = nl != NULL ? (size_t)(nl - p->buf) : p->len;
             size_t textEnd = end;
             if (nl != NULL && textEnd > p->start && p->buf[textEnd - 1] == '\r') textEnd--;
-            ZynString* text = zyn_string(p->buf + p->start, (int64_t)(textEnd - p->start));
+            ZynString* text = zyn_outside_text(p->buf + p->start, (int64_t)(textEnd - p->start));
             p->start = nl != NULL ? end + 1 : end;
             return zyn_v_str(text);
         }
@@ -1370,8 +1448,8 @@ typedef const char* FileMode;
 #define IS_DIR(p) zs_fn_isDirectory__s((p), 0)
 #endif
 
-ZynVal zs_fn___readFile__s(ZynString* path, int line) {
-    (void)line;
+/* ["ok", what the file has] (as it is, in a string that may not be UTF-8) or ["err", message] */
+static ZynVal read_whole(ZynString* path) {
     if (!zs_fn_fileExists__s(path, 0)) return err_list(message("'", path->data, "' doesn't exist", NULL));
     if (IS_DIR(path)) return err_list(message("'", path->data, "' is a folder, not a file", NULL));
     FILE* f = open_file(path, READ_MODE);
@@ -1389,6 +1467,14 @@ ZynVal zs_fn___readFile__s(ZynString* path, int line) {
     zyn_list_push(l, zyn_v_str(str("ok")));
     zyn_list_push(l, zyn_v_str(zyn_sb_done(&sb)));
     return zyn_v_list(l);
+}
+
+ZynVal zs_fn___readFile__s(ZynString* path, int line) {
+    (void)line;
+    ZynVal r = read_whole(path);
+    ZynList* l = r.p;
+    l->items[1] = zyn_v_str(zyn_checked_text(l->items[1].p));
+    return r;
 }
 
 static ZynVal write_text(ZynString* path, ZynString* text, FileMode mode) {
@@ -1415,7 +1501,8 @@ ZynVal zs_fn___appendFile__ss(ZynString* path, ZynString* text, int line) {
 
 /* ["ok", bytes] or ["err", message]. Bytes are kept like strings, so this reads the file as __readFile does */
 ZynVal zs_fn___readBytes__s(ZynString* path, int line) {
-    ZynVal r = zs_fn___readFile__s(path, line);
+    (void)line;
+    ZynVal r = read_whole(path);
     ZynList* l = r.p;
     if (((ZynString*)l->items[0].p)->data[0] == 'o') l->items[1] = zyn_v_bytes(l->items[1].p);
     return r;

@@ -56,6 +56,8 @@ println(task.awaitResult())
 
 The program waits for every task it started before it ends. If a task failed and nothing awaited it, the program shows the error once it ends, and exits with code 70, as if the error had happened outside a task.
 
+`awaitAll(tasks)` and `list.mapConcurrently { ... }` wait for all of their tasks, also when one fails. Then they fail with the error of the first in the list that did.
+
 ## Sharing data
 
 Tasks see the same variables and objects as the code that started them. Reading shared data is fine; but when more than one task changes the same data at once, the changes can get lost, or a list or map can break. A `Lock` lets one task at a time run the code that changes it:

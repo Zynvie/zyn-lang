@@ -6,7 +6,8 @@
 // with match. toToml() writes a table back as TOML. decodeToml<Config>(text) reads your own types, and
 // config.toToml() writes them (see std.schema for how).
 
-import std.schema.{toPlain, fromPlain}
+import std.math.{minOf}
+import std.schema.{toPlain, fromPlain, __withoutMark}
 
 // A TOML value. Tables keep their keys in the order they were read. Dates and times are kept as they're written
 // (like "1979-05-27T07:32:00Z"), as TomlDateTime
@@ -23,7 +24,7 @@ enum Toml {
 // ---- Reading ----
 
 // The table [text] holds, or what's wrong with it and where: "Line 3: expected '=' after the key 'name'"
-fn parseToml(text: String): Result<Toml, String> = runCatching({ TomlReader(text.toList()).document() })
+fn parseToml(text: String): Result<Toml, String> = runCatching({ TomlReader(__withoutMark(text).toList()).document() })
 
 // ---- Reading values ----
 
@@ -145,9 +146,13 @@ private fn isSection(value: Toml): Bool = match value {
 
 // A key, quoted if it isn't a bare one
 private fn tomlKey(key: String): String {
-    let bare = key.isNotEmpty() && key.toList().all({ c -> c.isLetter() || c.isDigit() || c == '_' || c == '-' })
+    let bare = key.isNotEmpty() && key.toList().all({ c -> isBareKeyChar(c) })
     return if bare { key } else { tomlString(key) }
 }
+
+private fn isBareKeyChar(c: Char): Bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || isDecimalDigit(c) || c == '_' || c == '-'
+
+private fn isDecimalDigit(c: Char): Bool = c >= '0' && c <= '9'
 
 // A value as TOML (tables inline)
 private fn tomlValue(value: Toml): String = match value {
@@ -240,6 +245,15 @@ private class TomlReader(let chars: List<Char>) {
         return c
     }
 
+    // Goes past [c], if it's next
+    fn skip(c: Char): Bool {
+        if atEnd() || peek() != c {
+            return false
+        }
+        next()
+        return true
+    }
+
     fn skipSpaces() {
         while !atEnd() && (peek() == ' ' || peek() == '\t') {
             i += 1
@@ -317,7 +331,7 @@ private class TomlReader(let chars: List<Char>) {
         skipSpaces()
         let keys = key()
         skipSpaces()
-        if next() != ']' || (isArray && (atEnd() || next() != ']')) {
+        if !skip(']') || (isArray && !skip(']')) {
             fail(if isArray { "expected ']]' after the table's name" } else { "expected ']' after the table's name" })
         }
         let name = keys.joinToString(".")
@@ -378,7 +392,7 @@ private class TomlReader(let chars: List<Char>) {
     fn keyValue(table: TomlBuilder) {
         let keys = key()
         skipSpaces()
-        if atEnd() || next() != '=' {
+        if !skip('=') {
             fail("expected '=' after the key '{keys.joinToString(".")}'")
         }
         skipSpaces()
@@ -601,7 +615,10 @@ private class TomlReader(let chars: List<Char>) {
             let hex = textOf(i, i + size)
             let code = hex.toIntOrNull(16) ?? fail("\\{e}{hex} isn't a hex number")
             i += size
-            out.append(code.toChar())
+            if code < 0 || code > 1114111 || (code >= 55296 && code < 57344) {
+                fail("\\{e}{hex} isn't a character")
+            }
+            out.append(code.toCharString())
         } else {
             fail("'\\{e}' isn't an escape TOML has")
         }
@@ -703,15 +720,14 @@ private class TomlReader(let chars: List<Char>) {
         }
         let text = textOf(start, i).trimEnd()
         if text.isEmpty() {
-            fail(if atEnd() { "expected a value" } else { "expected a value, but found '{peek()}'" })
+            fail(if atEnd() || peek() == '\n' || peek() == '\r' || peek() == '#' { "expected a value" } else { "expected a value, but found '{peek()}'" })
         }
-        // A date: 1979-05-27, a time: 07:32:00, or both
-        if text.length >= 8 && text[2] == ':' || text.length >= 10 && text[4] == '-' && text[7] == '-' {
+        if isDateTime(text) {
             return TomlDateTime(text)
         }
         let number = text.replace("_", "")
         let first = number[0]
-        if !(first.isDigit() || first == '+' || first == '-' || number == "inf" || number == "nan") {
+        if !(isDecimalDigit(first) || first == '+' || first == '-' || number == "inf" || number == "nan") {
             fail("'{text}' isn't a value TOML has (a string needs quotes)")
         }
         if text.contains("__") || text.startsWith("_") || text.endsWith("_") {
@@ -732,17 +748,68 @@ private class TomlReader(let chars: List<Char>) {
             }
         }
         let digits = if number.startsWith("+") || number.startsWith("-") { number.substring(1) } else { number }
-        if digits.length > 1 && digits.startsWith("0") && digits[1].isDigit() {
+        if digits.length > 1 && digits.startsWith("0") && isDecimalDigit(digits[1]) {
             fail("'{text}' isn't a number: integers can't start with 0")
         }
         if number.contains(".") || number.contains("e") || number.contains("E") {
             return TomlFloat(number.toFloatOrNull() ?? fail("'{text}' isn't a number"))
         }
-        return TomlInt(number.toIntOrNull() ?? fail("'{text}' isn't a value TOML has (a string needs quotes)"))
+        if digits.isNotEmpty() && digits.toList().all({ c -> isDecimalDigit(c) }) {
+            return TomlInt(number.toIntOrNull() ?? fail("{text} is too large for an Int"))
+        }
+        fail("'{text}' isn't a value TOML has (a string needs quotes)")
     }
 
     // At a space in a value from [start]: true if it's the one between a date and its time (1979-05-27 07:32:00)
-    fn isDateSpace(start: Int): Bool = i - start == 10 && chars[start + 4] == '-' && peekAt(1).isDigit() && peekAt(3) == ':'
+    fn isDateSpace(start: Int): Bool = i - start == 10 && chars[start + 4] == '-' && isDecimalDigit(peekAt(1)) && peekAt(3) == ':'
+}
+
+// Whether [text] is a date (1979-05-27), a time (07:32:00.999), or both, with or without an offset (Z, -07:00)
+private fn isDateTime(text: String): Bool {
+    var rest = text
+    if rest.length >= 10 && rest[4] == '-' && rest[7] == '-' {
+        let day = twoDigits(rest, 8) ?? return false
+        let month = twoDigits(rest, 5) ?? return false
+        let century = twoDigits(rest, 0) ?? return false
+        let year = century * 100 + (twoDigits(rest, 2) ?? return false)
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        if month < 1 || month > 12 || day < 1 || day > (if month == 2 { if leap { 29 } else { 28 } } else if [4, 6, 9, 11].contains(month) { 30 } else { 31 }) {
+            return false
+        }
+        if rest.length == 10 {
+            return true
+        }
+        if !"Tt ".contains(rest[10].toString()) {
+            return false
+        }
+        rest = rest.substring(11)
+        if rest.endsWith("Z") || rest.endsWith("z") {
+            rest = rest.substring(0, rest.length - 1)
+        } else if rest.length > 6 && (rest[rest.length - 6] == '+' || rest[rest.length - 6] == '-') {
+            let offset = rest.substring(rest.length - 5)
+            if offset[2] != ':' || (twoDigits(offset, 0) ?? 99) > 23 || (twoDigits(offset, 3) ?? 99) > 59 {
+                return false
+            }
+            rest = rest.substring(0, rest.length - 6)
+        }
+    }
+    // The time: seconds, and a fraction of one, can be left out (TOML 1.1)
+    if rest.length < 5 || rest[2] != ':' || (twoDigits(rest, 0) ?? 99) > 23 || (twoDigits(rest, 3) ?? 99) > 59 {
+        return false
+    }
+    if rest.length == 5 {
+        return true
+    }
+    if rest.length < 8 || rest[5] != ':' || (twoDigits(rest, 6) ?? 99) > 60 {
+        return false
+    }
+    return rest.length == 8 || (rest[8] == '.' && rest.length > 9 && rest.substring(9).toList().all({ c -> isDecimalDigit(c) }))
+}
+
+// The two digits at [at] in [text] as a number, or null if they aren't digits
+private fn twoDigits(text: String, at: Int): Int? {
+    let digits = text.substring(at, minOf(at + 2, text.length))
+    return if digits.length == 2 && digits.toList().all({ c -> isDecimalDigit(c) }) { digits.toIntOrNull() } else { null }
 }
 
 // ---- Your own types ----
@@ -758,7 +825,7 @@ fn decodeToml<T>(text: String, schema: Schema<T>): Result<T, String> {
 fn Toml.decode<T>(schema: Schema<T>): Result<T, String> = fromPlain<T>(plainToml(this))
 
 // The value as a TOML document (a data type's fields become its keys). TOML has no null, so fields that are null
-// are left out. A Secret in it is a compile error, unless [revealSecrets] says to write its value
+// are left out, and a list with a null in it is an error. A Secret in it is a compile error, unless [revealSecrets] says to write its value
 fn T.toToml<T>(revealSecrets: Bool = false, schema: Schema<T>): String = this.toTomlValue(revealSecrets, schema).toToml()
 
 // The value as a Toml value, null fields left out. A Secret in it is a compile error, unless [revealSecrets] says to write its value
@@ -802,10 +869,7 @@ private fn tomlOf(value: Any?): Toml? {
     if value is List<Any?> {
         let items = mutableListOf<Toml>()
         for item in value {
-            let t = tomlOf(item)
-            if t != null {
-                items.add(t)
-            }
+            items.add(tomlOf(item) ?? panic("TOML has no null, so a list with one in it can't be written"))
         }
         return TomlArray(items)
     }

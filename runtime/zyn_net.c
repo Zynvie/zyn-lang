@@ -32,14 +32,13 @@ static ZynVal no_network(void) {
 ZynVal zs_fn___netConnect__sii(ZynString* host, int64_t port, int64_t millis, int line) { (void)host; (void)port; (void)millis; (void)line; return no_network(); }
 ZynVal zs_fn___netListen__si(ZynString* host, int64_t port, int line) { (void)host; (void)port; (void)line; return no_network(); }
 void zs_fn___netSetTimeout__ii(int64_t id, int64_t millis, int line) { (void)id; (void)millis; zyn_error("Runtime error", NO_NETWORK, line); }
+void zs_fn___netSetDeadline__ii(int64_t id, int64_t millis, int line) { (void)id; (void)millis; zyn_error("Runtime error", NO_NETWORK, line); }
 ZynVal zs_fn___netStartTls__is(int64_t id, ZynString* host, int line) { (void)id; (void)host; (void)line; return no_network(); }
 ZynVal zs_fn___netAccept__ii(int64_t id, int64_t millis, int line) { (void)id; (void)millis; zyn_error("Runtime error", NO_NETWORK, line); }
 ZynVal zs_fn___netReadLine__i(int64_t id, int line) { (void)id; zyn_error("Runtime error", NO_NETWORK, line); }
 ZynString* zs_fn___netRead__ii(int64_t id, int64_t count, int line) { (void)id; (void)count; zyn_error("Runtime error", NO_NETWORK, line); }
-ZynString* zs_fn___netReadChunked__i(int64_t id, int line) { (void)id; zyn_error("Runtime error", NO_NETWORK, line); }
 ZynVal zs_fn___netWrite__is(int64_t id, ZynString* text, int line) { (void)id; (void)text; zyn_error("Runtime error", NO_NETWORK, line); }
 ZynVal zs_fn___netReadBytes__ii(int64_t id, int64_t count, int line) { (void)id; (void)count; zyn_error("Runtime error", NO_NETWORK, line); }
-ZynVal zs_fn___netReadChunkedBytes__i(int64_t id, int line) { (void)id; zyn_error("Runtime error", NO_NETWORK, line); }
 ZynVal zs_fn___netWriteBytes__iv(int64_t id, ZynVal bytes, int line) { (void)id; (void)bytes; zyn_error("Runtime error", NO_NETWORK, line); }
 void zs_fn___netClose__i(int64_t id, int line) { (void)id; (void)line; }
 
@@ -71,9 +70,15 @@ typedef int Sock;
 #define close_sock close
 #endif
 
+/* How long the waits on a connection may take */
+typedef struct {
+    int64_t millis;    /* each wait; negative for no limit */
+    int64_t deadline;  /* when all of them must be over, in nanoseconds of the monotonic clock; 0 for no limit */
+} ZynNetLimits;
+
 #ifdef ZYN_TLS
 typedef struct ZynTls ZynTls;
-ZynTls* zyn_tls_start(intptr_t sock, const char* host, int64_t* millis, char* error, size_t error_size);
+ZynTls* zyn_tls_start(intptr_t sock, const char* host, const ZynNetLimits* limits, char* error, size_t error_size);
 long zyn_tls_read(ZynTls* t, char* buf, size_t len, char* error, size_t error_size);
 bool zyn_tls_write(ZynTls* t, const char* buf, size_t len, char* error, size_t error_size);
 void zyn_tls_close(ZynTls* t);
@@ -85,7 +90,7 @@ typedef struct {
     Sock sock;
     bool listener;
     bool ended;        /* the other side has stopped sending */
-    int64_t millis;    /* how long a wait may take; negative for no limit */
+    ZynNetLimits limits;
     char* buf;         /* what was received and not read yet: buf[start..len) */
     size_t start, len, cap;
 #ifdef ZYN_TLS
@@ -206,11 +211,25 @@ static int wait_ready(Sock s, bool write, int64_t millis) {
     }
 }
 
-/* Receives up to [len] bytes, waiting at most the connection's timeout: the count, 0 at the end, -1 for an error
+/* The milliseconds that the next wait may take: 0 once the deadline has passed, negative for no limit */
+static int64_t next_wait(const ZynNetLimits* limits) {
+    if (limits->deadline == 0) return limits->millis;
+    int64_t left = (limits->deadline - zs_fn___monotonicNanos__(0)) / 1000000;
+    if (left < 0) left = 0;
+    return limits->millis < 0 || left < limits->millis ? left : limits->millis;
+}
+
+static int64_t deadline_in(int64_t millis) {
+    if (millis < 0) return 0;
+    int64_t most = 3600LL * 24 * 365 * 1000; /* (a year is no limit too, and can't overflow) */
+    return zs_fn___monotonicNanos__(0) + (millis < most ? millis : most) * 1000000 + 1;
+}
+
+/* Receives up to [len] bytes, waiting at most as long as [limits] says: the count, 0 at the end, -1 for an error
    (in [error]). Called parked. */
-long zyn_net_recv(intptr_t sock, char* buf, size_t len, int64_t millis, char* error, size_t error_size) {
+long zyn_net_recv(intptr_t sock, char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size) {
     Sock s = (Sock)sock;
-    int ready = wait_ready(s, false, millis);
+    int ready = wait_ready(s, false, next_wait(limits));
     if (ready == 0) {
         snprintf(error, error_size, "it took too long to answer");
         return -1;
@@ -227,10 +246,10 @@ long zyn_net_recv(intptr_t sock, char* buf, size_t len, int64_t millis, char* er
 }
 
 /* Sends all of [buf]: false for an error (in [error]). Called parked. */
-bool zyn_net_send(intptr_t sock, const char* buf, size_t len, int64_t millis, char* error, size_t error_size) {
+bool zyn_net_send(intptr_t sock, const char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size) {
     Sock s = (Sock)sock;
     while (len > 0) {
-        int ready = wait_ready(s, true, millis);
+        int ready = wait_ready(s, true, next_wait(limits));
         if (ready == 0) {
             snprintf(error, error_size, "it took too long to take what was sent");
             return false;
@@ -274,7 +293,7 @@ static Conn* new_conn(Sock s, bool listener, int64_t millis) {
     Conn* c = calloc(1, sizeof(Conn));
     c->sock = s;
     c->listener = listener;
-    c->millis = millis;
+    c->limits.millis = millis;
     return c;
 }
 
@@ -317,6 +336,7 @@ static void do_connect(void* arg) {
         return;
     }
     char why[200] = "it can't be reached";
+    ZynNetLimits limits = {w->millis, deadline_in(w->millis)}; /* (for all of its addresses together) */
     for (struct addrinfo* a = found; a != NULL; a = a->ai_next) {
         Sock s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s == NO_SOCK) continue;
@@ -333,7 +353,7 @@ static void do_connect(void* arg) {
             continue;
         }
         if (pending) {
-            int ready = wait_ready(s, true, w->millis);
+            int ready = wait_ready(s, true, next_wait(&limits));
             if (ready == 0) {
                 snprintf(why, sizeof why, "it took too long");
                 close_sock(s);
@@ -385,7 +405,12 @@ ZynVal zs_fn___netConnect__sii(ZynString* host, int64_t port, int64_t millis, in
 }
 
 void zs_fn___netSetTimeout__ii(int64_t id, int64_t millis, int line) {
-    conn_of(id, line)->millis = millis;
+    conn_of(id, line)->limits.millis = millis;
+}
+
+/* Everything on the connection from now on must be over in [millis] (negative for no limit) */
+void zs_fn___netSetDeadline__ii(int64_t id, int64_t millis, int line) {
+    conn_of(id, line)->limits.deadline = deadline_in(millis);
 }
 
 /* ---- TLS ---- */
@@ -399,7 +424,7 @@ typedef struct {
 
 static void do_start_tls(void* arg) {
     Starting* w = arg;
-    w->c->tls = zyn_tls_start((intptr_t)w->c->sock, w->host, &w->c->millis, w->error, sizeof w->error);
+    w->c->tls = zyn_tls_start((intptr_t)w->c->sock, w->host, &w->c->limits, w->error, sizeof w->error);
 }
 #endif
 
@@ -540,7 +565,7 @@ static void do_receive(void* arg) {
         return;
     }
 #endif
-    w->got = zyn_net_recv((intptr_t)c->sock, c->buf + c->len, 16384, c->millis, w->error, sizeof w->error);
+    w->got = zyn_net_recv((intptr_t)c->sock, c->buf + c->len, 16384, &c->limits, w->error, sizeof w->error);
 }
 
 /* Receives more into the connection's buffer: false at the end. An error stops the program (std.http catches it). */
@@ -577,7 +602,7 @@ ZynVal zs_fn___netReadLine__i(int64_t id, int line) {
         if (nl != NULL || (c->ended && c->len > c->start)) {
             size_t end = nl != NULL ? (size_t)(nl - c->buf) : c->len;
             size_t textEnd = end > c->start && c->buf[end - 1] == '\r' ? end - 1 : end;
-            ZynString* text = zyn_string(c->buf + c->start, (int64_t)(textEnd - c->start));
+            ZynString* text = zyn_outside_text(c->buf + c->start, (int64_t)(textEnd - c->start));
             c->start = nl != NULL ? end + 1 : end;
             return zyn_v_str(text);
         }
@@ -601,33 +626,6 @@ ZynString* zs_fn___netRead__ii(int64_t id, int64_t count, int line) {
     return text;
 }
 
-/* A body sent in chunks (Transfer-Encoding: chunked), put together, with the trailer lines after it skipped */
-ZynString* zs_fn___netReadChunked__i(int64_t id, int line) {
-    Conn* c = conn_of(id, line);
-    ZynBuilder sb;
-    zyn_sb_init(&sb);
-    for (;;) {
-        ZynVal sizeLine = zs_fn___netReadLine__i(id, line);
-        if (sizeLine.tag == ZYN_NULL) zyn_error("Runtime error", "The connection ended in the middle of the body", line);
-        ZynString* s = zyn_as_str(sizeLine);
-        char* end = NULL;
-        unsigned long long size = strtoull(s->data, &end, 16);
-        if (end == s->data) zyn_error("Runtime error", "The body's chunks are malformed", line);
-        if (size == 0) break;
-        while ((unsigned long long)(c->len - c->start) < size) {
-            if (!receive_more(c, line)) zyn_error("Runtime error", "The connection ended in the middle of the body", line);
-        }
-        zyn_sb_add_bytes(&sb, c->buf + c->start, (int64_t)size);
-        c->start += (size_t)size;
-        zs_fn___netReadLine__i(id, line); /* the line break after the chunk */
-    }
-    for (;;) {
-        ZynVal trailer = zs_fn___netReadLine__i(id, line);
-        if (trailer.tag == ZYN_NULL || zyn_as_str(trailer)->len == 0) break;
-    }
-    return zyn_sb_done(&sb);
-}
-
 typedef struct {
     Conn* c;
     const char* data;
@@ -644,7 +642,7 @@ static void do_send(void* arg) {
         return;
     }
 #endif
-    w->ok = zyn_net_send((intptr_t)w->c->sock, w->data, w->len, w->c->millis, w->error, sizeof w->error);
+    w->ok = zyn_net_send((intptr_t)w->c->sock, w->data, w->len, &w->c->limits, w->error, sizeof w->error);
 }
 
 /* Sends [text]: null if it worked, or why not */
@@ -669,10 +667,6 @@ ZynVal zs_fn___netWrite__is(int64_t id, ZynString* text, int line) {
 /* The same, with Bytes: a ZynString's struct with another tag */
 ZynVal zs_fn___netReadBytes__ii(int64_t id, int64_t count, int line) {
     return zyn_v_bytes(zs_fn___netRead__ii(id, count, line));
-}
-
-ZynVal zs_fn___netReadChunkedBytes__i(int64_t id, int line) {
-    return zyn_v_bytes(zs_fn___netReadChunked__i(id, line));
 }
 
 ZynVal zs_fn___netWriteBytes__iv(int64_t id, ZynVal bytes, int line) {

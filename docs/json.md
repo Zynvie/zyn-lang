@@ -42,7 +42,7 @@ println(parseJson("""\{"name" "Ada"\}"""))
 
 ## Matching on values
 
-`Json` is an enum with a variant for each kind of JSON value: `JsonNull`, `JsonBool(value)`, `JsonInt(value)`, `JsonFloat(value)`, `JsonString(value)`, `JsonArray(items)` and `JsonObject(fields)`. Numbers without a fraction or exponent are `JsonInt`; the others are `JsonFloat`. A `match` handles each kind:
+`Json` is an enum with a variant for each kind of JSON value: `JsonNull`, `JsonBool(value)`, `JsonInt(value)`, `JsonFloat(value)`, `JsonString(value)`, `JsonArray(items)` and `JsonObject(fields)`. Numbers without a fraction or exponent are `JsonInt`; the others are `JsonFloat`, and so is a whole number too large for an `Int` (beyond 9,223,372,036,854,775,807), which can lose its last digits that way. To keep all of them, send such a number as text, or [decode it](serialization.md#types-written-as-text) into a `BigInt` field from text. A `match` handles each kind:
 
 ```zyn
 import std.json.*

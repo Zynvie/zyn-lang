@@ -1,0 +1,46 @@
+// What YAML and TOML files have in them besides the usual: byte order marks, apostrophes, line breaks, escapes, ...
+import std.config.yaml.{parseYaml, decodeYaml, toYaml}
+import std.config.toml.{parseToml, toToml}
+
+fn y(text: String) {
+    println(parseYaml(text).map({ v -> v.decode<Any?>().unwrap() }))
+}
+
+fn t(text: String) {
+    println(parseToml(text).map({ v -> v.decode<Any?>().unwrap() }))
+}
+
+data Opt(items: List<Int?>)
+
+fn main() {
+    y("\u{FEFF}a: 1\n")
+    y("a: don't\nb: rock 'n roll # c\n")
+    y("a: |\n  one\n  two\n")
+    y("a: >\n  one\n  two\n\n  three\nb: 1")
+    y("a:\n\tb: 1")
+    y("a: &x \"hi\"\nb: *x\nc: [*x, !!str 5]\nd: \{k: *x}")
+    y("a: b: c")
+    y("a: \"\\uD83D\\uDE00\\x41\"")
+    y("a: \"\\uD83D\"")
+    y("a: ١")
+    y("a: [1, 2\n")
+    y("a: |+\n  x\n")
+    y("a: >\n  a\n\n    code\n\n  b\n")
+    y("- a\n- b: 1\n  c: 2\n-\n  - x\n")
+    y("a: 'it''s'\nb: \"q\\\"q\" # c\n")
+    y("a: http://x.y/z\nb: 12:30\n")
+    t("\u{FEFF}a = 1\n")
+    t("a = 99999999999999999999\n")
+    t("a = \n")
+    t("a = 1979-05-27T07:32:00Z\nb = 1979-13-45\n")
+    t("a = 1979-05-27\nb = 07:32:00\n")
+    t("a = \"\\U0001F600\"\n")
+    t("clé = 1\n")
+    t("\"clé\" = 1\na-b_1 = 2\n[x.\"y z\"]\nq = [1,\n 2, # c\n]\n[[p]]\nn = 1\n[[p]]\nn = 2\n")
+    t("a = \"\\uD800\"\n")
+    t("[a")
+    t("a.b = 1\na.c = 2\n")
+    println(runCatching({ Opt([1, null]).toToml() }))
+    println(["don't", "a: b", "# c", "", " x", "1", "true", "null", "a\nb", "- x", "[a", "é", "\u{1F600}"].toYaml())
+    println(decodeYaml<List<String>>(["don't", "a: b", "# c", "", " x", "1", "true", "null", "a\nb", "- x", "[a", "é", "\u{1F600}"].toYaml()))
+}

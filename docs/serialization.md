@@ -134,7 +134,7 @@ That holds for every format here, and for config files and command lines too. Th
 
 ## TOML, YAML and CSV
 
-The other formats work the same way, through `decodeToml` and `toToml()` in `std.config.toml`, `decodeYaml` and `toYaml()` in `std.config.yaml`, and `decodeCsv` and `toCsv()` in `std.csv`. `Toml` and `Yaml` values have `decode` too. TOML has no `null`, so fields that are `null` are left out when writing it:
+The other formats work the same way, through `decodeToml` and `toToml()` in `std.config.toml`, `decodeYaml` and `toYaml()` in `std.config.yaml`, and `decodeCsv` and `toCsv()` in `std.csv`. `Toml` and `Yaml` values have `decode` too. TOML has no `null`, so fields that are `null` are left out when writing it. In a YAML file, text that looks like something else (`"1.10"`, `"no: 5"`) goes in quotes, and `toYaml()` puts them where they're needed:
 
 ```zyn
 import std.config.toml.{decodeToml, toToml}
@@ -171,7 +171,7 @@ host = "b.example.com"
 port = 9000
 ```
 
-CSV holds a table, so `decodeCsv<T>` reads a list of a data type: the first row names the columns, which are the fields' keys. Since every CSV field is text, it's read as the number, `Bool` or list (split at commas) a field needs, and an empty field is left out (so its field gets its default, or `null`), unless the field is text that can't be `null`. An error says which row is wrong. `toCsv()` writes a list of a data type back, under a header row:
+CSV holds a table, so `decodeCsv<T>` reads a list of a data type: the first row names the columns, which are the fields' keys. Since every CSV field is text, it's read as the number, `Bool` or list (split at commas) a field needs, and an empty field is left out (so its field gets its default, or `null`), unless the field is text that can't be `null`. An error says which row is wrong, counting from 1 without the header. Empty lines are skipped, except in a file with a single column, where one is an empty field. `toCsv()` writes a list of a data type back, under a header row:
 
 ```zyn
 import std.csv.{decodeCsv, toCsv}

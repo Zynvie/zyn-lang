@@ -87,7 +87,7 @@ let CONCURRENT_TYPES = [
 
 let HTTP_TYPES = [
     ["HttpResponse", "data HttpResponse(status: Int, body: String, headers: List<HttpHeader> = [], bytes: Bytes? = null)"],
-    ["HttpRequest", "data HttpRequest(method: String, path: String, query: Map<String, String>, headers: List<HttpHeader>, body: String, remoteAddress: String, bytes: Bytes = bytesOf(), params: Map<String, String> = mapOf())"],
+    ["HttpRequest", "data HttpRequest(method: String, path: String, query: Map<String, String>, headers: List<HttpHeader>, body: String, remoteAddress: String, bytes: Bytes = bytesOf(), params: Map<String, String> = mapOf(), target: String = \"\")"],
     ["HttpHeader", "data HttpHeader(name: String, value: String)"],
     ["HttpServer", "class HttpServer(let port: Int)"],
     ["Router", "class Router"],
@@ -334,6 +334,7 @@ fn groupOf(receiver: String?, name: String, module: String): String {
         "Pair" -> "collections"
         "List" -> "collections"
         "Range" -> "collections"
+        "Sequence" -> "collections"
         "MutableList" -> "mutable-lists"
         "Set" -> "sets"
         "MutableSet" -> "mutable-sets"
@@ -381,7 +382,7 @@ fn refEntries(lib: String, docs: StdlibDocs): List<RefEntry> {
     let names = mutableMapOf<String, String>()
     let modules = mutableMapOf<String, String>()
     // Names starting with __ are the runtime's helpers, not for programs
-    for entry in lines.filter({ e -> (e[0].startsWith("fn ") || e[0].startsWith("let ")) && !e[0].startsWith("fn __") }) {
+    for entry in lines.filter({ e -> (e[0].startsWith("fn ") || e[0].startsWith("let ")) && !e[0].startsWith("fn __") && !e[0].substringBefore("(").contains(".__") }) {
         let line = entry[0]
         let parsed = readSignature(line) ?? panic("Can't read: {line}")
         let receiver = parsed[0]

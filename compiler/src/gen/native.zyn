@@ -11,14 +11,14 @@ import std.math.{minOf}
 import std.system.{exit}
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, runOrder, writtenName, isRecordName, customToString, customCompareTo, comparesOwnType, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, pos, id}
+import syntax.ast.{RUN_MAIN, labels, runOrder, writtenName, isRecordName, customToString, customCompareTo, comparesOwnType, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, pos, id}
 import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, defaultMethodName, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.cheaders.{CFunction, CConstant, CKind}
 import gen.runtime.{RuntimeFile}
-import gen.freevars.{earlyLets, EarlyProperties, usedNames, outsideNames, sharedWithNested, capturedInside}
+import gen.freevars.{earlyLets, EarlyProperties, usedNames, outsideNames, sharedWithNested, capturedInside, capturedInFunction}
 import report.{formatError, fullTrace, traceTypeName}
 import paths.{absolutePath}
 import std.fs.{fileExists}
@@ -39,9 +39,6 @@ data Code(text: String, ctype: String)
 // One file of the program: [key] is "" for the main file, PRELUDE_FILE, or a module's file
 data ProgramFile(key: String, name: String, statements: List<Stmt>)
 
-// fn main() with code beside it, or with too many parameters: compiled programs stop with this when they start
-data MainProblem(message: String, pos: Pos)
-
 fn compileError(message: String, at: Pos): Nothing {
     eprintln(formatError("Compile error", message, at))
     exit(65)
@@ -59,44 +56,6 @@ fn programFiles(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, file
     }
     files.add(ProgramFile("", file, checker.loader.withGenerated("", program)))
     return files
-}
-
-// A file with fn main() may only declare things at the top level, and main() takes no parameters (or the arguments)
-fn mainProblem(stmts: List<Stmt>): MainProblem? {
-    var found: FnNode? = null
-    for s in stmts {
-        match s {
-            FnDecl(f) -> {
-                if found == null && f.name == "main" && f.receiver == null {
-                    found = f
-                }
-            }
-            _ -> {}
-        }
-    }
-    let main = found ?? return null
-    for s in stmts {
-        let declares = match s {
-            FnDecl(_) -> true
-            LetStmt(_) -> true
-            DataDecl(_) -> true
-            EnumDecl(_) -> true
-            ClassDecl(_) -> true
-            TypeAliasDecl(_) -> true
-            ImportStmt(_, _, _, _, _, _) -> true
-            CImportStmt(_, _, _, _, _) -> true
-            FileAnnotation(_, _) -> true
-            TestDecl(_, _, _, _) -> true
-            _ -> false
-        }
-        if !declares {
-            return MainProblem("This file has fn main(), so the top level can only declare things (fn, let, var, data, enum, class, interface). Move this code into main()", s.pos())
-        }
-    }
-    if main.params.size > 1 {
-        return MainProblem("main() takes no parameters, or one: fn main(args: List<String>)", main.pos)
-    }
-    return null
 }
 
 // ---- C text helpers ----
@@ -1046,7 +1005,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
     fn function(f: FnNode): String {
         let sig = fnSig(f)
         let ret = cReturn(sig.ret, f.pos)
-        let gen = newGen(f.name, returnCType = ret, cellNames = capturedInside(f.body.statements))
+        let gen = newGen(f.name, returnCType = ret, cellNames = capturedInFunction(f.body.statements))
         let receiver = sig.receiver
         if receiver != null {
             // In an extension function, `this` is the receiver
@@ -1130,18 +1089,12 @@ class NativeCompiler(let checker: Checker, let file: String) {
             sb.appendLine("    if (started) return;")
             sb.appendLine("    started = true;")
         }
-        if isMain {
-            let problem = mainProblem(f.statements)
-            if problem != null {
-                sb.appendLine("    zyn_error(\"Runtime error\", {cString(problem.message)}, {ln(problem.pos)});")
-            }
-        }
         initImports(f.key, sb)
         let code = f.statements.filter({ s -> !(s is FnDecl) && !(s is TestDecl) && !(s is ClassDecl) && !(s is ImportStmt) && !(s is CImportStmt) })
         let gen = newGen("zyn_run", topLevel = true, cellNames = capturedInside(code))
         gen.statements(code, sb, "    ")
         if isMain {
-            let main = functions["main"]
+            let main = functions[RUN_MAIN] ?? functions["main"]
             if main != null {
                 // fn main() or fn main(args: List<String>)
                 // (Line 0: traces don't show the top level calling main)
@@ -1169,7 +1122,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
             match s {
                 TestDecl(name, body, _, _) -> {
                     sb.appendLine("static void zyn_test_{i}(void) \{")
-                    newGen("test", cellNames = capturedInside(body.statements)).statements(body.statements, sb, "    ")
+                    newGen("test", cellNames = capturedInFunction(body.statements)).statements(body.statements, sb, "    ")
                     sb.appendLine("\}")
                     sb.appendLine("")
                     names.add(name)
@@ -1345,7 +1298,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         let decl = m.decl()
         let sig = checker.methodSigOf(m).varargsAsLists()
         let unit = isUnitType(sig.ret)
-        let gen = newGen(decl.name, returnCType = "ZynVal", cellNames = capturedInside(decl.body.statements), boxedReturn = true, unitReturn = unit)
+        let gen = newGen(decl.name, returnCType = "ZynVal", cellNames = capturedInFunction(decl.body.statements), boxedReturn = true, unitReturn = unit)
         gen.thisVar = NVar("self", info.type(), "ZynVal")
         let sb = StringBuilder()
         if info.defaultMethods.containsKey(decl.name) {
@@ -1498,15 +1451,17 @@ class NativeCompiler(let checker: Checker, let file: String) {
     }
 }
 
+// The name of a `defer` block's closure, for traces: its lines count as its function's (see describe_error in zyn.c)
+private let DEFER = "__defer"
+
 // Writes the C code of one function body: a fn, the top-level code, a method or a lambda.
 // [cellNames] are names inner lambdas use: `var`s with these names live in cells.
 // [boxedReturn]: a lambda's result is returned as a ZynVal ([unitReturn]: it's Unit)
 class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let returnCType: String, var cellNames: Map<String, Bool>, let boxedReturn: Bool, let unitReturn: Bool, let fileKey: String) {
     let scopes = mutableListOf<MutableMap<String, NVar>>()
     let loops = mutableListOf<Loop>()
-    // The function's `defer` blocks so far. A return after the n-th one sets zyn_ret and goes to zyn_defer_n, where
-    // they run, the last one first
-    let defers = mutableListOf<Block>()
+    // Whether the function has `defer` blocks: its returns set zyn_ret and go to zyn_end, where they run
+    var defers = false
     var statementsDepth = 0
     // The cells made for variables that nested fns use, by the id of their declaration (see bodyStatements)
     let earlyCells = mutableMapOf<Int, String>()
@@ -1694,20 +1649,19 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
 
     fn statements(list: List<Stmt>, sb: StringBuilder, indent: String) {
         if statementsDepth == 0 && list.any({ st -> st is DeferStmt }) {
-            // A function body with defers: its returns go to the defers at the end
+            // An error in the body comes back here, from setjmp: the defers run, and it goes on up
             statementsDepth += 1
-            let body = StringBuilder()
-            bodyStatements(list, body, indent)
-            statementsDepth -= 1
+            defers = true
+            sb.appendLine("{indent}ZynDefers zyn_defers;")
+            sb.appendLine("{indent}zyn_defers_begin(&zyn_defers);")
+            sb.appendLine("{indent}if (setjmp(zyn_defers.catcher.jump) != 0) zyn_defers_failed(&zyn_defers);")
             if returnCType != "void" {
                 sb.appendLine("{indent}{returnCType} zyn_ret = {if boxedReturn { "zyn_v_unit()" } else { "({returnCType})\{0\}" }};")
             }
-            sb.append(body.toString())
-            for i in 0..<defers.size {
-                let n = defers.size - i
-                sb.appendLine("{indent}zyn_defer_{n}: ;")
-                block(defers[n - 1], sb, indent)
-            }
+            bodyStatements(list, sb, indent)
+            statementsDepth -= 1
+            sb.appendLine("{indent}zyn_end: ;")
+            sb.appendLine("{indent}zyn_defers_run(&zyn_defers);")
             sb.appendLine(if returnCType != "void" { "{indent}return zyn_ret;" } else { "{indent}return;" })
             return
         }
@@ -1715,9 +1669,6 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         bodyStatements(list, sb, indent)
         statementsDepth -= 1
     }
-
-    // Where a return goes: the defers that have run so far, or null for none
-    fn deferExit(): String? = if defers.isEmpty() { null } else { "zyn_defer_{defers.size}" }
 
     fn bodyStatements(list: List<Stmt>, sb: StringBuilder, indent: String) {
         // Nested fns can be called before their line, and can call each other: make all their cells first
@@ -1806,7 +1757,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 }
             }
             BreakStmt(_, jumpId) -> sb.appendLine("{indent}goto {jumpTarget(jumpId).breakLabel};")
-            DeferStmt(body, _, _) -> defers.add(body)
+            DeferStmt(body, _, _) -> sb.appendLine("{indent}zyn_defer(&zyn_defers, {closure(DEFER, [], FnType([], tUnit), body, null)});")
             ContinueStmt(_, jumpId) -> sb.appendLine("{indent}goto {jumpTarget(jumpId).continueLabel};")
             FnDecl(_) -> {} // handled by statements()
             TestDecl(_, _, _, _) -> {}
@@ -1846,8 +1797,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     }
 
     fn returnStatement(value: Expr?, sb: StringBuilder, indent: String) {
-        let exit = deferExit()
-        if exit != null {
+        if defers {
             // The value first, then the defers
             if value != null && isUnitType(typeOf(value)) {
                 sb.appendLine("{indent}(void)({expr(value)});")
@@ -1856,7 +1806,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             } else if value != null {
                 sb.appendLine("{indent}(void)({expr(value)});")
             }
-            sb.appendLine("{indent}goto {exit};")
+            sb.appendLine("{indent}goto zyn_end;")
             return
         }
         if boxedReturn {
@@ -2304,8 +2254,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let errVariant = err ?? compileError("This type was never declared", at)
         let r = fresh("res")
         let ret = if boxedReturn { r } else { adapt(r, "ZynVal", returnCType) }
-        let exit = deferExit()
-        let leave = if exit != null { "\{ zyn_ret = {ret}; goto {exit}; \}" } else { "return {ret};" }
+        let leave = if defers { "\{ zyn_ret = {ret}; goto zyn_end; \}" } else { "return {ret};" }
         return Code("(\{ ZynVal {r} = {boxed(value)}; if (zyn_has_shape({r}, &{nc.shape(variantKey(errVariant), at)})) {leave} zyn_field({r}, 0); \})", "ZynVal")
     }
 
@@ -2858,7 +2807,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         let unit = norm(retType) == tUnit || norm(retType) == tNothing
 
-        let gen = nc.newGen(name, returnCType = "ZynVal", cellNames = capturedInside(body.statements), boxedReturn = true, unitReturn = unit)
+        let gen = nc.newGen(name, returnCType = "ZynVal", cellNames = capturedInFunction(body.statements), boxedReturn = true, unitReturn = unit)
         for i in 0..<sortedNames.size {
             let n = sortedNames[i]
             let v = captureVars[n] ?? compileError("Unknown variable '{n}'", body.pos)
@@ -2874,7 +2823,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         // The lambda's frame for traces (a nested fn's has its name)
         sb.appendLine("static ZynVal {cName}_body(ZynFn* self, ZynVal* args);")
         sb.appendLine("static ZynVal {cName}(ZynFn* self, ZynVal* args) \{")
-        sb.appendLine("    ZYN_PUSH(frame, {cString(if decl != null { decl.name } else { "lambda" })});")
+        sb.appendLine("    ZYN_PUSH(frame, {cString(if decl != null { decl.name } else if name == DEFER { DEFER } else { "lambda" })});")
         sb.appendLine("    ZynVal result = {cName}_body(self, args);")
         sb.appendLine("    ZYN_POP(frame);")
         sb.appendLine("    return result;")

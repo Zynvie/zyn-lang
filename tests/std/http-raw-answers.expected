@@ -1,0 +1,32 @@
+exit 0
+stdout
+| Err(The connection ended in the middle of the body)
+| Err(The Content-Length isn't a number: -5)
+| Err(There are two Content-Lengths: 5 and 6)
+| Err(The connection ended in the middle of the headers)
+| Err(The connection ended in the middle of the body)
+| Ok(HttpResponse(status=200, body=short0123456789, headers=[HttpHeader(name=Transfer-Encoding, value=chunked)], bytes=Bytes(73 68 6f 72 74 30 31 32 33 34 35 36 37 38 39)))
+| Err(The body's chunks are malformed)
+| Ok(HttpResponse(status=200, body=until the end, headers=[], bytes=Bytes(75 6e 74 69 6c 20 74 68 65 20 65 6e 64)))
+| -- a slow answer, a byte at a time
+| Err(The connection failed: it took too long to answer)
+| -- redirects
+| hi
+| GET /a/b?page=1 HTTP/1.1 | Host: 127.0.0.1:PORT | User-Agent: Zyn | Accept: */* | Connection: close | Authorization: Bearer abc | Cookie: s=1 | X-Mine: yes
+| GET /a/b?page=2 HTTP/1.1 | Host: 127.0.0.1:PORT | User-Agent: Zyn | Accept: */* | Connection: close | Authorization: Bearer abc | Cookie: s=1 | X-Mine: yes
+| GET /c/d?x=/../y HTTP/1.1 | Host: 127.0.0.1:PORT | User-Agent: Zyn | Accept: */* | Connection: close | Authorization: Bearer abc | Cookie: s=1 | X-Mine: yes
+| GET /there HTTP/1.1 | Host: 127.0.0.1:OTHER | User-Agent: Zyn | Accept: */* | Connection: close | X-Mine: yes
+| -- a user in the URL
+| Err(GET http://127.0.0.1:PORT/x y/é answered 500)
+| GET /x%20y/%C3%A9 HTTP/1.1 | Host: 127.0.0.1:PORT | User-Agent: Zyn | Connection: close | Authorization: Basic YWRhOnNlYyByZXQ= | Accept: application/json
+| Err(http:/// has no host)
+| Err(http://host:99999/ has a port that isn't a number from 1 to 65535)
+| Err(http://ho st/ has a host with a space or a line break in it)
+| Err(http://a\r\nb/ has a host with a space or a line break in it)
+| -- line breaks
+| Err(The header X-A has a line break in it: '1\r\nX-B: 2')
+| Err('X A' can't be the name of a header)
+| Err('GET / HTTP/1.1\r\nX: 1\r\n' can't be the method of a request)
+| 200
+| GET /a%0D%0AX-B:%202 HTTP/1.1 | Host: 127.0.0.1:PORT | User-Agent: Zyn | Accept: */* | Connection: close
+stderr

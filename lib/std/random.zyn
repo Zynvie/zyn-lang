@@ -1,10 +1,22 @@
 // Random numbers: a generator that can be seeded, and shortcuts that use a shared one. The numbers come
 // from SplitMix64, so a seed gives the same numbers in every backend.
 
+import std.math.{minOf, maxOf}
+
 // A generator of random numbers. The same seed always gives the same numbers; without one, it starts from
-// the system's random source. Not for secrets like passwords or tokens.
+// the system's random source. Tasks can share one. Not for secrets like passwords or tokens.
 class Random(let seed: Int = __randomSeed()) {
-    protected var count = 0
+    private var count = 0
+    private let lock = __lockNew()
+
+    // Which of the seed's numbers is next
+    protected fn next(): Int {
+        __lock(lock)
+        let n = count
+        count += 1
+        __unlock(lock)
+        return n
+    }
 }
 
 private let MAX_INT = 9_223_372_036_854_775_807
@@ -13,11 +25,7 @@ private let MAX_INT = 9_223_372_036_854_775_807
 private let SHARED = Random()
 
 // A random Int, any of them, negative ones too
-fn Random.nextBits(): Int {
-    let bits = __splitMix(seed, count)
-    count = count + 1
-    return bits
-}
+fn Random.nextBits(): Int = __splitMix(seed, next())
 
 // A random Int from 0 up to (not including) until
 fn Random.nextInt(until: Int): Int {
@@ -50,7 +58,24 @@ fn Range.random(random: Random? = null): Int {
     if (step > 0 && first > last) || (step < 0 && first < last) {
         panic("Can't pick a number from an empty range")
     }
-    return first + below(random ?? SHARED, (last - first) / step) * step
+    let from = random ?? SHARED
+    let low = minOf(first, last)
+    let high = maxOf(first, last)
+    if low >= 0 || high <= MAX_INT + low {
+        return first + below(from, (last - first) / step) * step
+    }
+    // high - low is more than an Int holds
+    if step == 1 || step == -1 {
+        // At least half of all Ints are in it
+        while true {
+            let n = from.nextBits()
+            if n >= low && n <= high {
+                return n
+            }
+        }
+    }
+    let n = below(from, last / step - first / step + (last % step - first % step) / step)
+    return first + n / 2 * step + n / 2 * step + n % 2 * step
 }
 
 // A random item of the list

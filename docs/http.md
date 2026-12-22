@@ -30,7 +30,9 @@ let created = httpPost("https://api.example.com/notes", "\{\"text\": \"hello\"}"
 let removed = httpRequest("DELETE", "https://api.example.com/notes/7", headers = headers, timeout = 5.seconds)
 ```
 
-Bodies are text, sent and read as UTF-8. For binary data, a response's `bytes` is its body as it came, and `httpRequest("POST", url, bytes = data)` sends `Bytes`. Redirects are followed (up to 10); `httpRequest(..., followRedirects = false)` gives the redirect itself instead. A request gives up after `timeout`, 30 seconds unless you say otherwise.
+Bodies are text, sent and read as UTF-8. For binary data, a response's `bytes` is its body as it came, and `httpRequest("POST", url, bytes = data)` sends `Bytes`. Redirects are followed (up to 10); `httpRequest(..., followRedirects = false)` gives the redirect itself instead. When a redirect leads to another server, the `Authorization` and `Cookie` headers aren't sent along. A request gives up after `timeout`, 30 seconds unless you say otherwise, for all of it together: a server that sends its answer very slowly doesn't make it take longer.
+
+A name and password in the URL (`https://ada:secret@example.com`) are sent as an `Authorization` header, and never shown in an error message.
 
 To put text into a URL, `urlEncode` makes it safe, and `urlDecode` reads it back:
 
@@ -76,7 +78,7 @@ let picture = fileResponse("photos/cat.jpg")
 let moved = redirectResponse("/new-place", 301)
 ```
 
-`request.json()` reads a JSON body, and `jsonResponse(stringify(value))` sends one back. A request's `bytes` is its body as it came, for uploads that aren't text.
+`request.json()` reads a JSON body, `request.form()` the fields of an HTML form, and `jsonResponse(stringify(value))` sends JSON back. `path` is already decoded, `target` is the path and query exactly as the client sent them. A request's `bytes` is its body as it came, for uploads that aren't text.
 
 ## Routing
 
@@ -152,6 +154,8 @@ fn main() {
 ```
 
 A server listens on `127.0.0.1` unless told otherwise, so only programs on the same computer can reach it. Pass `host = "0.0.0.0"` to let other computers in.
+
+A request with a body larger than 64 MB is answered with 413 Content Too Large, without reading it. `maxBodySize = 1_000_000`, in bytes, sets another limit.
 
 Each connection is answered in a [task](concurrent.md) of its own, and kept open for the client's next request (HTTP keep-alive) until it has been quiet for 5 seconds, so a slow request doesn't hold up the others, and the handler can run in several tasks at once: guard data that handlers change with a `Lock`, or use an `AtomicInt`. If the handler fails, the client gets a 500 and the error is shown on the error output; the server keeps going.
 

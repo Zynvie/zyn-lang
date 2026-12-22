@@ -57,7 +57,7 @@ println(parseSize("wide x 1080"))
 
 `try` works in a function whose return type is a `Result` with a fitting error type. It can't be used in lambdas.
 
-In `main()`, and at the top level of a script, there's no caller to pass the error to. There, `try` ends the program on an `Err`: it shows the error and exits with code 1. In a `test`, it fails the test with the error instead.
+In `main()`, and at the top level of a script, there's no caller to pass the error to. There, `try` ends the program on an `Err`: it shows the error and exits with code 1. A `main` that returns a `Result` itself (`fn main(): Result<Unit, String>`) ends the same way when it gives an `Err`. In a `test`, `try` fails the test with the error instead.
 
 ```zyn error
 fn main() {
@@ -207,7 +207,7 @@ The trace looks the same interpreted, as a jar and native; the jar and the nativ
 
 - A method shows as `Type.method`, a constructor as the type's name, a lambda as `lambda` and a test as `test "its name"`. Code at the top of a script shows as `top level`.
 - A function that calls itself over and over shows once, then `... the same call N more times`. A very long trace shows its first 30 and last 5 lines.
-- Calls inside the standard library are left out, so the trace starts in your own code. A line at the end says how many were hidden. `--full-trace` shows them (`zyn run --full-trace app.zyn`, `zyn test --full-trace`, or `ZYN_FULL_TRACE=1` for a built program).
+- Calls inside the standard library are left out, so the trace starts in your own code. A line at the end says how many were hidden. [`--full-trace`](command-line.md#running-programs) shows them (`zyn run --full-trace app.zyn`, `zyn test --full-trace`, or `ZYN_FULL_TRACE=1` for a built program).
 - For common errors a `hint:` line says what usually fixes it. An index out of bounds suggests `getOrNull(index)`, which gives `null` for an index that isn't in the list. A missing map key suggests `getOrDefault`, an `Int` overflow suggests `BigInt`, and `unwrap()` on an `Err` suggests `try`.
 
 ## Catching runtime errors

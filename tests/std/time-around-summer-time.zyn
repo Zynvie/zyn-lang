@@ -1,0 +1,46 @@
+// Date.at around the change to summer time and back, comparing times, and patterns and dates with mistakes in them
+import std.time.*
+
+data Visit(on: Date, at: DateTime, seen: Instant, took: Duration?)
+
+test "every date, time and moment can be written and read back" for all (visits: List<Visit>) {
+    for v in visits {
+        assertEq(parseDate("{v.on}"), Ok(v.on))
+        assertEq(parseDateTime("{v.at}"), Ok(v.at))
+        assertEq(parseInstant("{v.seen}"), Ok(v.seen))
+        assertEq(v.on.plusDays(40).plusDays(-40), v.on)
+        assertEq(v.seen.toLocal().toInstant(), v.seen)
+        let took = v.took
+        if took != null {
+            assertEq(parseDuration("{took}"), Ok(took))
+        }
+    }
+}
+
+fn main() {
+    // (Wherever this runs: 2:30 may be skipped on one of a year's days, but never gives another day or an earlier time)
+    for i in 0..<366 {
+        let day = Date(2026, 1, 1).plusDays(i)
+        let at = day.at(2, 30)
+        assert(at.date() == day && (at.hour == 2 && at.minute == 30 || at.hour == 3))
+        assertEq(at.toInstant().toLocal(), at)
+    }
+    let early = parseDateTime("2026-12-19T10:15+01:00").unwrap()
+    let late = parseDateTime("2026-12-19T10:15Z").unwrap()
+    println(early < late)
+    println([late, early].sorted())
+    println(runCatching({ Date(2026, 3, 8).format("YYYY-MM-DD") }))
+    println(runCatching({ Date(2026, 3, 8).format("yyyy-MM-ddT") }))
+    println(Date(2026, 3, 8).format("d. MMMM yyyy 'at' '' 年"))
+    println(parseDate("99999999999999999999-01-01"))
+    println(parseDate("２０２６-01-01"))
+    println(parseInstant("99999999-01-01T00:00Z"))
+    println(parseInstant("-199999-01-01T00:00+18:00"))
+    println(parseInstant("1900-01-01T00:00+00:19:32"))
+    println(parseDateTime("1900-01-01T00:00+00:19:32"))
+    println(parseDateTime("1900-01-01T00:00+18:01"))
+    println(runCatching({ Date(2026, 2, 28 + 2) }))
+    println(runCatching({ Date(2026, 12, 19).at(20 + 4, 0) }))
+    println(Duration(-9_223_372_036_854_775_807))
+    println(parseDuration("１h"))
+}

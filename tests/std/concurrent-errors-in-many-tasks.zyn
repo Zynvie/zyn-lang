@@ -1,0 +1,29 @@
+// awaitAll and mapConcurrently wait for every task, then fail with the first one's error
+import std.concurrent.*
+import std.time.{milliseconds, sleep}
+
+fn slow(): Int {
+    sleep(20.milliseconds)
+    panic("one")
+}
+
+fn main() {
+    println(runCatching({ Channel<Int>(capacity = 0) }))
+    let done = Lock()
+    var ended = 0
+    println(runCatching({
+        awaitAll([
+            spawn({ slow() }),
+            spawn({ panic("two") }),
+            spawn({
+                sleep(60.milliseconds)
+                done.withLock({ ended += 1 })
+                3
+            }),
+        ])
+    }))
+    println(ended)
+    println(runCatching({ [1, 2, 3, 4].mapConcurrently({ n -> if n > 1 { panic("bad {n}") } else { n } }, maxTasks = 1) }))
+    println(runCatching({ (1..50).toList().mapConcurrently({ n -> if n % 2 == 0 { panic("bad") } else { n } }) }))
+    println((1..50).toList().mapConcurrently({ n -> n * n }).sum())
+}

@@ -1,6 +1,6 @@
 # The JVM
 
-`zyn build` compiles a program to JVM bytecode, in a jar that runs on the Java it was built with, or a newer one. Compiled programs are much faster than interpreted ones, about as fast as the same program in Java or Kotlin, and they can use any [Java library](java-interop.md). Zyn writes the program as Java source and compiles it with the JDK's `javac`, so building needs a JDK 21 or newer (running the jar only needs Java).
+`zyn build` compiles a program to JVM bytecode, in a jar that runs on Java 21 or newer. Compiled programs are much faster than interpreted ones, about as fast as the same program in Java or Kotlin, and they can use any [Java library](java-interop.md). Zyn writes the program as Java source and compiles it with the JDK's `javac`, so building needs a JDK 21 or newer, while running the jar only needs Java.
 
 ## Building a jar
 
@@ -60,9 +60,11 @@ Knowing this helps when Java code uses Zyn classes, as a plugin's server does.
 | A [project](projects.md#class-names-on-the-jvm)'s classes | All of the above in the package `zynproject.<project>`: `zynproject.hello_zyn.utils.Dog` |
 | `Int`, `Float`, `Bool`, `Char` | `long`, `double`, `boolean`, `char` |
 | `String` | `java.lang.String` |
-| `List`, `Map` | `java.util.List`, `java.util.Map` |
+| `List`, `Map`, `Set` | Objects that are a `java.util.List`, `java.util.Map` or `java.util.Set` |
 | Lambdas | Objects of a small class; they also become Java interfaces like `Runnable` where those are expected |
 | `data` types and enum cases | Objects of `zyn.runtime.Record` |
 | Generics | Erased to `Object`, as in Java |
 
-The bytecode targets the JDK that builds it, or the Java version a project's [java block](projects.md#java) names (`javac --release`), so a project can build on a new JDK for an older Java.
+In the signatures Java code sees, only `long`, `double`, `boolean` and `char` are declared as what they are. Everything else is declared as `Object`, so Java code casts what it gets: `(String) AppZyn.title()`, `(java.util.List<?>) AppZyn.names()`.
+
+The bytecode is for Java 21, or for the Java version a project's [java block](projects.md#java) names (`javac --release`), so a project can build on a new JDK for an older Java.

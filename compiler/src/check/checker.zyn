@@ -11,7 +11,7 @@
 
 import std.math.{minOf}
 import syntax.token.{Pos, Token, TokenType, Literal}
-import syntax.ast.{labels, writtenName, runOrder, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, comparesOwnType, customToString, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, isLiteral, text, RECEIVER}
+import syntax.ast.{RUN_MAIN, labels, writtenName, runOrder, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, comparesOwnType, customToString, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, isLiteral, text, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, boundOf, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, withA, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
@@ -24,7 +24,7 @@ import paths.{absolutePath, parentOf}
 import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
 import check.java.{isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop, sources}
-import gen.freevars.{usedNamesIn, walkExpr, walkStmt}
+import gen.freevars.{usedNamesIn, walkExpr, walkStmt, walkStmtDeep}
 import check.schema.{enumOrderFns, schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sExprBlock, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed, textReader}
 import syntax.visitor.{NodeVisitor}
 import check.changes.{Changes}
@@ -964,7 +964,8 @@ class Checker(let loader: ModuleLoader) {
         warnings.addAll(kept.distinct())
     }
 
-    // fn main() or fn main(args: List<String>): the command-line arguments are the only thing main can take
+    // fn main() or fn main(args: List<String>): the command-line arguments are the only thing main can take. A file with
+    // one only declares things at its top level
     fn checkMain(program: List<Stmt>) {
         for stmt in program {
             match stmt {
@@ -978,11 +979,38 @@ class Checker(let loader: ModuleLoader) {
                     if !ok {
                         error("main() takes no parameters, or the command-line arguments: fn main(args: List<String>)", main.pos)
                     }
+                    let gives = norm(sig.ret)
+                    if simpleName(gives) == "Result" {
+                        if ok && errors.isEmpty() {
+                            runMain(main)
+                        }
+                    } else if main.returnType != null && !(gives is ErrorType) && simpleName(gives) != "Unit" && simpleName(gives) != "Nothing" {
+                        error("main() can't give {aType(gives)}: nothing would use it. To end the program with an exit code, call exit(code) from std.system", main.pos)
+                    }
+                    let loose = program.find({ s -> !isDeclaration(s) && !(s is LetStmt) })
+                    if loose != null {
+                        error("This file has fn main(), so the top level can only declare things (fn, let, var, data, enum, class, interface). Move this code into main()", stmtStart(loose))
+                    }
                     return
                 }
                 _ -> {}
             }
         }
+    }
+
+    // For a [main] that returns a Result: what runs instead of it, `fn __runMain(args) { __orExit(main(args)) }`, so that an
+    // Err ends the program with its error, as `try` in main does
+    private fn runMain(main: FnNode) {
+        let at = main.pos
+        let args = main.params.map({ p -> Variable(p.name, at, nextId()) })
+        let call = Call(CallNode(Variable("main", at, nextId()), args, at, [], [], [], nextId()))
+        let ends = Call(CallNode(Variable("__orExit", at, nextId()), [call], at, [], [], [], nextId()))
+        let made = FnNode(RUN_MAIN, main.params, null, Block([ExprStmt(ends, at, nextId())], at), false, at, [], null, false, false, false, [], nextId())
+        let sym = FnInfo(made, scope)
+        topFile[made.id] = ""
+        hiddenSyms[made.name] = FnSym(sym)
+        addGenerated("", FnDecl(made))
+        checkFunctionBody(sym)
     }
 
     fn error(message: String, at: Pos) {
@@ -1846,6 +1874,7 @@ class Checker(let loader: ModuleLoader) {
                 declInfos[e.id] = IsEnum(info)
                 info.pos = e.pos
                 info.decl = e
+                info.showsItself = customToString(statements, e.name) != null
                 for f in enumOrderFns(e, statements) {
                     fnDecls.add(f)
                     addGenerated(currentFile, FnDecl(f))
@@ -6898,22 +6927,25 @@ class Checker(let loader: ModuleLoader) {
             if viaGetter != null {
                 return viaGetter
             }
-            if !safe {
-                let enumValue = enumValueMember(obj, o, name, at, getId)
-                if enumValue != null {
-                    return enumValue
-                }
+            let enumValue = enumValueMember(obj, o, name, at, getId, safe)
+            if enumValue != null {
+                return enumValue
             }
             let onType = memberOfType(obj, name)
             if onType != null {
                 error(onType, at)
                 return ErrorType
             }
-            let isMethod = methods.containsKey(name) || (name == "copy" && isData(o)) ||
-                (o is SimpleType && findMethod(o, name) != null) || extensionsOn(o, name).isNotEmpty() ||
+            let named = extensionsOn(o, name) + (methods[name] ?? [])
+            let isMethod = (name == "copy" && isData(o)) || (o is SimpleType && findMethod(o, name) != null) ||
+                named.any({ sig -> receiverFits(nonNull(o), sig.receiver ?? tUnit, sig) }) ||
                 (o is SimpleType && javaMethods(o, name).isNotEmpty())
             if isMethod {
                 error("'{name}' is a method, so it needs parentheses: .{name}()", at)
+            } else if named.isNotEmpty() && !isUnion(o) {
+                // 1.5.seconds
+                let owners = named.map({ sig -> show(sig.receiver ?? tUnit) }).distinct()
+                error("{show(o)} has no member '{name}': it's for {owners.joinToString(" and ")}", at)
             } else if isUnion(o) {
                 error("{show(o)} has no member '{name}': the value might be any of those types. Check which with match or 'is' first", at)
             } else {
@@ -6965,21 +6997,24 @@ class Checker(let loader: ModuleLoader) {
     fn isSimpleEnum(info: EnumInfo): Bool = info.typeParams.isEmpty() && info.variants.all({ v -> v.fields == null })
 
     // `Color.valueOf(text)` is `__valueOf(Color.entries, text)`
-    fn enumValueOf(call: CallNode, enumRef: Expr, at: Pos): Type {
+    fn enumValueOf(info: EnumInfo, call: CallNode, enumRef: Expr, at: Pos): Type {
         if call.args.size != 1 || call.named.isNotEmpty() {
             error("valueOf takes the name of a case, like valueOf(\"Red\")", call.pos)
             checkArgsLoosely(call)
             return ErrorType
         }
         let entries = Get(enumRef, "entries", at, false, nextId())
-        let made = Call(CallNode(Variable("__valueOf", at, nextId()), [entries, call.args[0]], call.pos, [], [], [], nextId()))
+        let made = Call(CallNode(Variable("__valueOf", at, nextId()), [entries, caseNames(info, at), call.args[0]], call.pos, [], [], [], nextId()))
         loader.replacements[call.id] = made
         operatorPositions[made.pos()] = true
         return checkExpr(made)
     }
 
+    // The names of an enum's cases, in order, as a list
+    fn caseNames(info: EnumInfo, at: Pos): Expr = ListLit(info.variants.map({ v -> sStr(v.name, at) }), at, nextId())
+
     // `color.name` and `color.ordinal` for a simple enum: its case's name, and its place in the enum from 0
-    fn enumValueMember(obj: Expr, o: Type, name: String, at: Pos, getId: Int): Type? {
+    fn enumValueMember(obj: Expr, o: Type, name: String, at: Pos, getId: Int, safe: Bool = false): Type? {
         if name != "name" && name != "ordinal" {
             return null
         }
@@ -6991,10 +7026,13 @@ class Checker(let loader: ModuleLoader) {
             error("'{name}' is for enums whose cases carry no data, and {info.name}'s do", at)
             return ErrorType
         }
-        let made = if name == "name" {
-            StringTemplate([ExprChunk(obj)], at, nextId())
+        let ordinal = Call(CallNode(Get(obj, "__ordinal", at, safe, nextId()), [], at, [], [], [], nextId()))
+        let made = if name == "ordinal" {
+            ordinal
+        } else if info.showsItself || safe {
+            Call(CallNode(Get(ordinal, "__caseOf", at, safe, nextId()), [caseNames(info, at)], at, [], [], [], nextId()))
         } else {
-            Call(CallNode(Get(obj, "__ordinal", at, false, nextId()), [], at, [], [], [], nextId()))
+            StringTemplate([ExprChunk(obj)], at, nextId())
         }
         preChecked[obj.id()] = true
         loader.replacements[getId] = made
@@ -7066,6 +7104,15 @@ class Checker(let loader: ModuleLoader) {
         error("'is' can't check a function type: functions can't be checked for their parameters at run time", at)
     }
 
+    // Whether [target] is a type, whatever else has its name
+    private fn isTargetName(target: TypeRef): Bool {
+        let saved = errors
+        errors = mutableListOf()
+        let t = resolveType(target)
+        errors = saved
+        return !(norm(t) is ErrorType)
+    }
+
     // `value as T` and `value as? T`: T, or T? for `as?`
     fn castType(value: Expr, target: TypeRef, safe: Bool, at: Pos, asId: Int): Type {
         let from = norm(checkExpr(value))
@@ -7082,7 +7129,9 @@ class Checker(let loader: ModuleLoader) {
             return ErrorType
         }
         let sym = scope.lookup(name)
-        if name.contains(".") || sym is UnitVariantSym || sym is AmbiguousSym || isVariantConstructor(sym) {
+        // (A type can have a variant's name, like List beside an enum's case List)
+        let names = !name.contains(".") && isTargetName(target)
+        if !names && (name.contains(".") || sym is UnitVariantSym || sym is AmbiguousSym || isVariantConstructor(sym)) {
             error("'as' needs a type, not an enum variant. Use match, or 'is', to look at a variant", at)
             return ErrorType
         }
@@ -7555,7 +7604,8 @@ class Checker(let loader: ModuleLoader) {
     fn fieldValue(value: Expr, type: Type, ref: TypeRef, typeParams: List<String>, at: Pos): Expr {
         let n = norm(type)
         let plain = nonNull(n)
-        if norm(plain) is ParamType {
+        // (An Any? fits as it is)
+        if norm(plain) is ParamType || assignable(nullable(tAny), n) {
             return value
         }
         // A distinct type can't be cast to: its hidden function makes one, checking its where condition
@@ -7589,11 +7639,21 @@ class Checker(let loader: ModuleLoader) {
         FnNode(name, params, NamedType(returns, [], false, at), Block([ReturnStmt(value, at, nextId())], at), false, at, [], null, false, false, false, [], nextId())
 
     // __SchemaField(name, key, node, hasDefault, skip) for each field
-    fn schemaFields(fields: List<Param>, types: List<Field>, typeParams: List<String>, at: Pos): Result<List<Expr>, String> {
+    fn schemaFields(fields: List<Param>, types: List<Field>, typeParams: List<String>, at: Pos, variant: Bool = false): Result<List<Expr>, String> {
         let made = mutableListOf<Expr>()
+        let keys = mutableMapOf<String, String>()
         for i in 0..<fields.size {
             let p = fields[i]
             let skip = isSkipped(p)
+            let key = fieldKey(p)
+            if !skip && variant && key == "type" {
+                return Err("in data, \"type\" is where a variant's name goes, so its field '{p.name}' needs another name there: @Name(\"kind\") {p.name}")
+            }
+            let other = keys[key]
+            if !skip && other != null {
+                return Err("its fields '{other}' and '{p.name}' are both \"{key}\" in data")
+            }
+            keys[key] = p.name
             let node = if skip {
                 sCall("__schemaBasic", [sStr("Any", at)], at)
             } else {
@@ -7612,6 +7672,17 @@ class Checker(let loader: ModuleLoader) {
                     }, at))
                 }
             }
+            let default = p.default
+            let shown = if default != null { plainValue(default, types[i].type) } else { null }
+            if shown != null {
+                notes.add(sStr("=", at))
+                notes.add(sStr(shown, at))
+            }
+            let within = p.cond?.let({ c -> boundsOf(c.expr) })
+            if within != null {
+                notes.add(sStr("in", at))
+                notes.add(sStr((within.first?.toString() ?? "") + ".." + (within.second?.toString() ?? ""), at))
+            }
             // The comment above a field on its own line says what it's for, unless @Help does
             var start = p.pos
             for a in p.annotations {
@@ -7624,9 +7695,68 @@ class Checker(let loader: ModuleLoader) {
                 notes.add(sStr("Help", at))
                 notes.add(sStr(comment, at))
             }
-            made.add(sCall("__SchemaField", [sStr(p.name, at), sStr(fieldKey(p), at), node, sBool(p.default != null, at), sBool(skip, at), sList(notes, at)], at))
+            made.add(sCall("__SchemaField", [sStr(p.name, at), sStr(key, at), node, sBool(p.default != null, at), sBool(skip, at), sList(notes, at)], at))
         }
         return Ok(made)
+    }
+
+    // The least and the greatest number that the condition [e] lets `it` be (null: any), or null if it isn't just that:
+    // `it in 1..12`, `it > 0 && it < 100`
+    fn boundsOf(e: Expr): Pair<Int?, Int?>? = match e {
+        Binary(left, op, right, _, _) if op.text == "&&" -> {
+            let a = boundsOf(left)
+            let b = boundsOf(right)
+            if a == null || b == null { null } else { Pair(a.first ?? b.first, a.second ?? b.second) }
+        }
+        Binary(Variable("it", _, _), op, RangeExpr(start, end, inclusive, _, _), _, _) if op.text == "in" -> {
+            let last = wholeNumber(end)
+            let first = wholeNumber(start)
+            if first == null || last == null { null } else { Pair(first, if inclusive { last } else { last - 1 }) }
+        }
+        Binary(Variable("it", _, _), op, right, _, _) -> {
+            let n = wholeNumber(right)
+            if n == null {
+                null
+            } else {
+                match op.text {
+                    ">" -> if n == 9_223_372_036_854_775_807 { null } else { Pair(n + 1, null) }
+                    ">=" -> Pair(n, null)
+                    "<" -> Pair(null, n - 1)
+                    "<=" -> Pair(null, n)
+                    _ -> null
+                }
+            }
+        }
+        _ -> null
+    }
+
+    private fn wholeNumber(e: Expr): Int? = match e {
+        IntLit(value, _, _) -> value
+        Unary(op, IntLit(value, _, _), _, _) if op.text == "-" -> -value
+        _ -> null
+    }
+
+    // The [default] of a field of type [t] as text, if it's written as a plain value: 10, "out.txt", true, Level.info or
+    // Port(8080). (A Secret's is never one)
+    fn plainValue(default: Expr, t: Type): String? {
+        let own = distinctOf(nonNull(t))
+        let cases = enumInfo(simpleName(nonNull(t)) ?? "")
+        return match default {
+            IntLit(value, _, _) -> "{value}"
+            FloatLit(value, _, _) -> "{value}"
+            StringLit(value, _, _) -> value
+            BoolLit(value, _, _) -> "{value}"
+            CharLit(value, _, _) -> "{value}"
+            Unary(op, operand, _, _) -> if op.text == "-" { plainValue(operand, t)?.let({ text -> "-" + text }) } else { null }
+            Variable(name, _, _) -> cases?.variants?.find({ v -> v.name == name })?.name
+            Get(Variable(owner, _, _), name, _, _, _) -> if owner == cases?.name { cases?.variants?.find({ v -> v.name == name })?.name } else { null }
+            // (Port(8080) for a distinct type Port)
+            Call(c) -> match c.callee {
+                Variable(name, _, _) -> if own != null && name == own.name && c.args.size == 1 { plainValue(c.args[0], own.target) } else { null }
+                _ -> null
+            }
+            _ -> null
+        }
     }
 
     // The `//` comment right above [pos], when what's at [pos] starts its line: what a field or variant on a line of
@@ -7734,7 +7864,7 @@ class Checker(let loader: ModuleLoader) {
             if declared.any({ p -> isSkipped(p) }) || declared.size != types.size {
                 return Err("{info.name} isn't fully declared")
             }
-            let fieldNodes = match schemaFields(declared, types, tps, at) {
+            let fieldNodes = match schemaFields(declared, types, tps, at, true) {
                 Ok(list) -> list
                 Err(why) -> return Err(if why == "" { "" } else { "its variant {v.name}: {why}" })
             }
@@ -7844,19 +7974,23 @@ class Checker(let loader: ModuleLoader) {
             _ -> {}
         }
         // assert(condition): checked as written, then made to show its parts' values if it fails
-        if !inPowerAssert && call.args.size == 1 && call.named.isEmpty() && !call.tagged && (match call.callee {
-            Variable(n, _, _) -> n == "assert" && match resolve("assert") {
-                SymRef(sym) -> sym is BuiltinSym
-                _ -> false
-            }
-            _ -> false
-        }) {
+        if !inPowerAssert && call.args.size == 1 && call.named.isEmpty() && !call.tagged && isBuiltinCall(call, "assert") {
             inPowerAssert = true
             let before = errors.size
             let t = callType(call, expected)
             inPowerAssert = false
             if errors.size == before && powerAssertable(call.args[0], true) {
                 powerAssert(call)
+            }
+            return t
+        }
+        // assertEq on a Secret's value fails without showing it
+        if call.args.size == 2 && call.named.isEmpty() && call.id != checkedAssertEq && isBuiltinCall(call, "assertEq") {
+            let before = errors.size
+            checkedAssertEq = call.id
+            let t = callType(call, expected)
+            if errors.size == before && call.args.any({ a -> revealsIn(a) }) {
+                secretAssertEq(call)
             }
             return t
         }
@@ -8008,7 +8142,7 @@ class Checker(let loader: ModuleLoader) {
                                 // Color.valueOf("Red"): the case with that name, or null
                                 if v == null && name == "valueOf" {
                                     if isSimpleEnum(info) {
-                                        return enumValueOf(call, obj, namePos)
+                                        return enumValueOf(info, call, obj, namePos)
                                     }
                                     error("valueOf finds a case by its name, so it's for enums whose cases carry no data, and {info.name}'s do", namePos)
                                     checkArgsLoosely(call)
@@ -8416,6 +8550,8 @@ class Checker(let loader: ModuleLoader) {
     // already, so their own nodes aren't checked again
 
     var inPowerAssert = false
+    // The assertEq call being checked as written, before it's looked through for a Secret's value
+    var checkedAssertEq = -1
 
     // Whether [e] can go inside a lambda as it is: no `try`, and no blocks that could return or break
     fn powerAssertable(e: Expr, top: Bool): Bool = match e {
@@ -8445,6 +8581,74 @@ class Checker(let loader: ModuleLoader) {
             _ -> true
         } })
         _ -> true
+    }
+
+    // Whether [call] calls the built-in function [name], not one the program declares
+    fn isBuiltinCall(call: CallNode, name: String): Bool = match call.callee {
+        Variable(n, _, _) -> n == name && match resolve(name) {
+            SymRef(sym) -> sym is BuiltinSym
+            _ -> false
+        }
+        _ -> false
+    }
+
+    // For list.get(0) and map.get("a"), which other languages have: ". An item is read with [ ], like map["a"]"
+    fn indexHint(type: String?, name: String, call: CallNode): String? {
+        if name != "get" || call.args.size != 1 || type == null || !["Map", "MutableMap", "List", "MutableList"].contains(type) {
+            return null
+        }
+        let read = match call.callee {
+            Get(Variable(n, _, _), _, _, _, _) -> n
+            _ -> if type.contains("Map") { "map" } else { "list" }
+        }
+        let index = match call.args[0] {
+            Variable(n, _, _) -> n
+            StringLit(text, _, _) -> "\"{text}\""
+            _ -> if type.contains("Map") { "key" } else { "0" }
+        }
+        return ". An item is read with [ ], like {read}[{index}]"
+    }
+
+    // Whether a Secret's reveal(), or a call that a Secret is given to, is anywhere in [e], in a lambda or a string's
+    // \{\} too: then a failed assert doesn't show what [e] was
+    fn revealsIn(e: Expr): Bool {
+        var found = false
+        walkExpr(e, { x -> found = found || revealsHere(x) })
+        return found
+    }
+
+    fn revealsHere(e: Expr): Bool = match e {
+        Get(obj, "reveal", _, _, _) -> exprTypes[obj.id()] == null || isSecret(obj)
+        Call(call) -> call.args.any({ a -> isSecret(a) }) || match call.callee {
+            Get(obj, _, _, _, _) -> isSecret(obj)
+            _ -> false
+        }
+        Lambda(_, body, _, _) -> {
+            var found = false
+            for s in body.statements {
+                walkStmtDeep(s, { x -> found = found || revealsHere(x) })
+            }
+            found
+        }
+        _ -> false
+    }
+
+    private fn isSecret(e: Expr): Bool {
+        let t = exprTypes[e.id()]
+        return t != null && simpleName(t) == "Secret"
+    }
+
+    // assertEq(a, b) where a Secret's value is in one: compiled as assert(a == b, message)
+    fn secretAssertEq(call: CallNode) {
+        let at = call.pos
+        for a in call.args {
+            preChecked[a.id()] = true
+        }
+        let same = Binary(call.args[0], Token(EQ_EQ, "==", NoValue, at), call.args[1], at, nextId())
+        let message = StringLit("the two aren't equal (not shown, as a Secret's value is in them)", at, nextId())
+        let made = Call(CallNode(Variable("assert", at, nextId()), [same, message], at, [], [], [], nextId()))
+        checkExpr(made)
+        loader.replacements[call.id] = made
     }
 
     fn powerAssert(call: CallNode) {
@@ -8484,7 +8688,9 @@ class Checker(let loader: ModuleLoader) {
                 made
             } else {
                 texts.add(exprText(e))
-                Call(CallNode(Get(Variable("__r", at, nextId()), "record", at, false, nextId()), [IntLit(texts.size - 1, at, nextId()), made], at, [], [], [], nextId()))
+                // What a Secret's reveal() gives, and what's worked out from it, stays hidden
+                let how = if revealsIn(e) { "hide" } else { "record" }
+                Call(CallNode(Get(Variable("__r", at, nextId()), how, at, false, nextId()), [IntLit(texts.size - 1, at, nextId()), made], at, [], [], [], nextId()))
             }
         }
         if t == null || isError(t) {
@@ -9156,7 +9362,7 @@ class Checker(let loader: ModuleLoader) {
                 }
                 error("Can't {name}: this {rName ?? ""} is read-only. Create it with {make}", call.pos)
             } else {
-                error("{show(receiver)} has no member '{name}'{didYouMean(name, memberNames(receiver))}", call.pos)
+                error("{show(receiver)} has no member '{name}'{indexHint(rName, name, call) ?? didYouMean(name, memberNames(receiver))}", call.pos)
             }
             checkArgsLoosely(call)
             return ErrorType

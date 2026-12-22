@@ -1,0 +1,85 @@
+// The network's low-level functions, for a server and a client that do what std.http never would
+import std.concurrent.{spawn}
+import std.http.*
+import std.time.{milliseconds}
+
+// Answers one connection after the other with the raw texts in [answers], and gives what each client sent
+fn answering(answers: List<String>, pause: Int = 0): Pair<Int, () -> List<String>> {
+    let listening = __netListen("127.0.0.1", 0)
+    let listener = listening[1].toInt().unwrap()
+    let got = mutableListOf<String>()
+    let task = spawn({
+        for answer in answers {
+            let c = __netAccept(listener, 5000)[1].toInt().unwrap()
+            let lines = mutableListOf<String>()
+            var line = __netReadLine(c)
+            while line != null && line != "" {
+                lines.add(line)
+                line = __netReadLine(c)
+            }
+            got.add(lines.joinToString(" | "))
+            if pause > 0 {
+                for part in answer.split("") {
+                    if __netWrite(c, part) != null { break }
+                    __sleepMillis(pause)
+                }
+            } else {
+                __netWrite(c, answer)
+            }
+            __netClose(c)
+        }
+        __netClose(listener)
+    })
+    let wait = {
+        task.await()
+        got.toList()
+    }
+    return listening[2].toInt().unwrap() to wait
+}
+
+fn get(answer: String): String {
+    let (port, _) = answering([answer])
+    return "{httpGet("http://127.0.0.1:{port}/")}"
+}
+
+fn main() {
+    println(get("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort"))
+    println(get("HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\nshort"))
+    println(get("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nshort!"))
+    println(get("HTTP/1.1 200 OK\r\nContent-Length: 5"))
+    println(get("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nshort"))
+    println(get("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nshort\r\nA\r\n0123456789\r\n0\r\nTrailer: x\r\n\r\n"))
+    println(get("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-5\r\nshort\r\n0\r\n\r\n"))
+    println(get("HTTP/1.1 200 OK\r\n\r\nuntil the end"))
+
+    println("-- a slow answer, a byte at a time")
+    let (slow, _) = answering(["HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + "x".repeat(1000)], pause = 20)
+    println(httpGet("http://127.0.0.1:{slow}/", timeout = 300.milliseconds))
+
+    println("-- redirects")
+    let (other, otherGot) = answering(["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"])
+    let (first, firstGot) = answering(["HTTP/1.1 302 Found\r\nLocation: ?page=2\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: ../c/./d?x=/../y\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{other}/there\r\nContent-Length: 0\r\n\r\n"])
+    println(httpGet("http://127.0.0.1:{first}/a/b?page=1", headers = ["Authorization": "Bearer abc", "Cookie": "s=1", "X-Mine": "yes"]).unwrap().body)
+    for g in firstGot() + otherGot() {
+        println(g.replace("{first}", "PORT").replace("{other}", "OTHER"))
+    }
+
+    println("-- a user in the URL")
+    let (named, namedGot) = answering(["HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n"])
+    println(httpGetJson<Int>("http://ada:sec%20ret@127.0.0.1:{named}/x y/é").toString().replace("{named}", "PORT"))
+    println(namedGot()[0].replace("{named}", "PORT"))
+    println(httpGet("http://ada:secret@/"))
+    println(httpGet("http://ada:secret@host:99999/"))
+    println(httpGet("http://ho st/"))
+    println(httpGet("http://a\r\nb/"))
+
+    println("-- line breaks")
+    println(httpGet("http://127.0.0.1:1/", headers = ["X-A": "1\r\nX-B: 2"]))
+    println(httpGet("http://127.0.0.1:1/", headers = ["X A": "1"]))
+    println(httpRequest("GET / HTTP/1.1\r\nX: 1\r\n", "http://127.0.0.1:1/"))
+    let (injected, injectedGot) = answering(["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"])
+    println(httpGet("http://127.0.0.1:{injected}/a\r\nX-B: 2").unwrap().status)
+    println(injectedGot()[0].replace("{injected}", "PORT"))
+}

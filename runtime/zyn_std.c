@@ -200,7 +200,7 @@ void zyn_set_args(int argc, char** argv) {
 ZynVal zs_fn_args__(int line) {
     (void)line;
     ZynList* l = zyn_list_new(program_argc);
-    for (int i = 1; i < program_argc; i++) zyn_list_push(l, zyn_v_str(zyn_string(program_argv[i], (int64_t)strlen(program_argv[i]))));
+    for (int i = 1; i < program_argc; i++) zyn_list_push(l, zyn_v_str(zyn_outside_text(program_argv[i], (int64_t)strlen(program_argv[i]))));
     return zyn_v_list(l);
 }
 ZynVal zs_fn_mutableListOf__V(int64_t n, ZynVal* xs, int line) { (void)line; return zyn_list_lit(n, xs); }
@@ -235,10 +235,14 @@ ZynVal zs_fn_abs__v(ZynVal x, int line) {
     return zyn_v_float(fabs(x.f));
 }
 
-int64_t zs_fn_floor__v(ZynVal x, int line) { (void)line; return (int64_t)floor(zyn_as_float(x)); }
-int64_t zs_fn_ceil__v(ZynVal x, int line) { (void)line; return (int64_t)ceil(zyn_as_float(x)); }
+int64_t zs_fn_floor__v(ZynVal x, int line) { return zs_float_toInt__(floor(zyn_as_float(x)), line); }
+int64_t zs_fn_ceil__v(ZynVal x, int line) { return zs_float_toInt__(ceil(zyn_as_float(x)), line); }
 /* Java's Math.round: halves round up (toward positive infinity) */
-int64_t zs_fn_round__v(ZynVal x, int line) { (void)line; return (int64_t)floor(zyn_as_float(x) + 0.5); }
+int64_t zs_fn_round__v(ZynVal x, int line) {
+    double value = zyn_as_float(x), down = floor(value);
+    /* (value + 0.5 would itself be rounded, up for 0.49999999999999994) */
+    return zs_float_toInt__(value - down >= 0.5 ? down + 1 : down, line);
+}
 ZynVal zs_fn_minOf__vv(ZynVal a, ZynVal b, int line) { return zyn_compare(b, a, line) < 0 ? b : a; }
 ZynVal zs_fn_maxOf__vv(ZynVal a, ZynVal b, int line) { return zyn_compare(b, a, line) > 0 ? b : a; }
 
@@ -1715,28 +1719,62 @@ static int utf8_valid_at(const uint8_t* p, int64_t n) {
     return len;
 }
 
+/* How many of the bytes at [p] (n left), which aren't a valid sequence, become one U+FFFD: a character's start that's cut
+   short counts as one, as on the JVM */
+static int utf8_bad_length(const uint8_t* p, int64_t n) {
+    uint8_t c = p[0];
+    int len = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 1;
+    if (len < 3 || n < 2 || (p[1] & 0xC0) != 0x80) return 1;
+    if ((c == 0xE0 && p[1] < 0xA0) || (c == 0xF0 && p[1] < 0x90) || (c == 0xF4 && p[1] > 0x8F)) return 1;
+    int i = 2;
+    while (i < len && i < n && (p[i] & 0xC0) == 0x80) i++;
+    return i;
+}
+
+/* How many of the [len] bytes at [data] are valid UTF-8 text, from the start */
+static int64_t utf8_valid_until(const char* data, int64_t len) {
+    const uint8_t* p = (const uint8_t*)data;
+    int64_t i = 0;
+    while (i < len) {
+        uint64_t eight;
+        if (i + 8 <= len && (memcpy(&eight, p + i, 8), (eight & 0x8080808080808080ULL) == 0)) {
+            i += 8;
+            continue;
+        }
+        int n = utf8_valid_at(p + i, len - i);
+        if (n == 0) return i;
+        i += n;
+    }
+    return len;
+}
+
 /* The bytes as UTF-8 text. A byte that isn't part of valid UTF-8 becomes U+FFFD, like the JVM does */
+ZynString* zyn_outside_text(const char* data, int64_t len) {
+    int64_t valid = utf8_valid_until(data, len);
+    if (valid == len) return zyn_string(data, len);
+    ZynBuilder sb;
+    zyn_sb_init(&sb);
+    while (len > 0) {
+        zyn_sb_add_bytes(&sb, data, valid);
+        if (valid < len) {
+            zyn_sb_add_bytes(&sb, "\xEF\xBF\xBD", 3);
+            valid += utf8_bad_length((const uint8_t*)data + valid, len - valid);
+        }
+        data += valid;
+        len -= valid;
+        valid = utf8_valid_until(data, len);
+    }
+    return zyn_sb_done(&sb);
+}
+
+ZynString* zyn_checked_text(ZynString* text) {
+    return utf8_valid_until(text->data, text->len) == text->len ? text : zyn_outside_text(text->data, text->len);
+}
+
 ZynString* zs_fn___bytesToString__v(ZynVal bytes, int line) {
     (void)line;
     ZynString* b = bytes.p;
-    const uint8_t* p = (const uint8_t*)b->data;
-    ZynBuilder sb;
-    zyn_sb_init(&sb);
-    int64_t start = 0;
-    int64_t i = 0;
-    while (i < b->len) {
-        int len = utf8_valid_at(p + i, b->len - i);
-        if (len > 0) {
-            i += len;
-            continue;
-        }
-        zyn_sb_add_bytes(&sb, b->data + start, i - start);
-        zyn_sb_add_bytes(&sb, "\xEF\xBF\xBD", 3);
-        i++;
-        start = i;
-    }
-    zyn_sb_add_bytes(&sb, b->data + start, b->len - start);
-    return zyn_sb_done(&sb);
+    return zyn_outside_text(b->data, b->len);
 }
 
 ZynVal zs_fn___bytesToList__v(ZynVal bytes, int line) {

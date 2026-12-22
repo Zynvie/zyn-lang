@@ -98,7 +98,13 @@ fn loadConfig<T>(file: String? = null, envPrefix: String? = null, flags: List<St
         let value = if eq >= 0 {
             arg.substring(eq + 1)
         } else if leaf.isBool {
-            "true"
+            // --debug, and --debug false
+            if i < flags.size && ["true", "false"].contains(flags[i]) {
+                i += 1
+                flags[i - 1]
+            } else {
+                "true"
+            }
         } else if i < flags.size {
             i += 1
             flags[i - 1]
@@ -137,13 +143,17 @@ fn readEnvFile(path: String): Result<Map<String, String>, String> {
         if name.isEmpty() || !name.toList().all({ c -> c.isLetter() || c.isDigit() || c == '_' || c == '.' }) {
             return Err("{path}:{i + 1}: expected NAME=value")
         }
-        vars[name] = try envValue(line.substring(eq + 1).trim()).mapErr({ why -> "{path}:{i + 1}: {name}'s value {why}" })
+        vars[name] = try envValue(line.substring(eq + 1)).mapErr({ why -> "{path}:{i + 1}: {name}'s value {why}" })
     }
     return Ok(vars)
 }
 
 // A .env line's value, after its =
-private fn envValue(text: String): Result<String, String> {
+private fn envValue(line: String): Result<String, String> {
+    let text = line.trim()
+    if line != text && text.startsWith("#") {
+        return Ok("")
+    }
     if text.startsWith("\"") {
         let out = StringBuilder()
         let chars = text.toList()
@@ -184,16 +194,20 @@ private fn envValue(text: String): Result<String, String> {
 // A setting of the config: a field that holds a value (not more settings), by its keys from the top
 private data Setting(path: List<String>, isBool: Bool)
 
-// The settings of a data type node, its fields' fields included
-private fn settingsOf(node: __SchemaNode, path: List<String>, out: MutableList<Setting>) {
+// The settings of a data type node, its fields' fields included. [inside]: the types it's in, as a type that holds itself
+// would never end (such a field can only come from the file)
+private fn settingsOf(node: __SchemaNode, path: List<String>, out: MutableList<Setting>, inside: List<String> = []) {
     let inner = plainNode(node)
+    if inner.kind == "Data" && inside.contains(inner.name) {
+        return
+    }
     if inner.kind != "Data" {
         out.add(Setting(path, inner.kind == "Bool"))
         return
     }
     for field in inner.members()[0].fields {
         if !field.skip {
-            settingsOf(field.node, path + [field.key], out)
+            settingsOf(field.node, path + [field.key], out, inside + [inner.name])
         }
     }
 }
@@ -237,7 +251,9 @@ private fn explained(message: String, sources: Map<String, String>, file: String
     }
     let path = message.substring(0, colon)
     let rest = message.substring(colon + 2)
-    let source = sources[path]
+    // (A flag or variable has a whole list: ports[1] comes from --ports)
+    let bracket = path.indexOf("[")
+    let source = sources[if bracket < 0 { path } else { path.substring(0, bracket) }]
     if source != null {
         return "{path} ({source}): {rest}"
     }

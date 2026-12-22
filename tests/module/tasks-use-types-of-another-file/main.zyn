@@ -1,0 +1,13 @@
+import shop.*
+import std.concurrent.{spawn}
+import std.json.{decodeJson, toJson}
+import std.time.{Date}
+
+fn main() {
+    // What checks a condition, describes a type for JSON or stands in for an interface is made by the compiler, in the
+    // file of the type: a task needs it too, even one that's the first to use it
+    println(spawn({ Order(1, Date(2027, 1, 4), listOf(Item("tea", 2))).toJson() }).await())
+    println(spawn({ decodeJson<Order>("\{\"id\": 2, \"on\": \"2027-02-01\", \"items\": []}") }).await())
+    println(spawn({ runCatching({ Item("tea", "".length) }) }).await())
+    println(spawn({ fake<Counter>(count = { name -> name.length }).count("four") }).await())
+}

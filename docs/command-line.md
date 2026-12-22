@@ -28,7 +28,7 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 | `zyn repl` | Type Zyn and see results at once |
 | `zyn lsp` | Runs the language server, for editors (over stdin and stdout) |
 | `zyn dap` | Runs the [debugger](editors.md#debugging), for editors (over stdin and stdout) |
-| `zyn -C FOLDER ...` | Runs the rest of the command as if started in `FOLDER` |
+| `zyn -C FOLDER ...` | Runs the rest of the command, and the program it starts, as if started in `FOLDER` |
 | `zyn --version` | Shows Zyn's version |
 | `zyn upgrade [version]` | Replaces `zyn` with the newest [release](https://github.com/Zynvie/zyn-lang/releases), or the version given (`0.2.0`) |
 
@@ -47,6 +47,7 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | Option | For | What it does |
 |---|---|---|
 | `--jvm` | `run`, `test` | Compile to JVM bytecode and run that, instead of interpreting |
+| `--full-trace` | `run`, `test`, `build` | Runtime errors show the calls inside the standard library too: see [stack traces](errors.md#stack-traces) |
 | `--strict` | `run`, `test`, `build`, `check` | Warnings are errors: stop with exit code 65 if there are any (see [strict mode](projects.md#strict-mode)) |
 | `--unchecked` | `run`, `test`, `build` | Leave out the checks of [`where` conditions](functions.md#where-conditions) |
 | `--only "name"` | `test`, `bench` | Run only the test (or bench) with this name (for tests in a project without a file: wherever it is) |
@@ -161,7 +162,7 @@ match parsed.command {
 
 ### Options as a data type
 
-`parseArgs<Options>(args())` reads the options straight into a data type, whose fields are the options: `fontSize` is `--font-size`, a `Bool` field is a flag, and a list can be given more than once. Values are read as the fields' types, so a number that isn't one is a mistake, said as `--port: expected an Int, found "abc"`. A field with a default can be left out, and so can one that can be `null`; the others must be given. A field's comment says what it's for in the help (or `@Help("...")`, for a field that shares its line), `@Short("v")` gives it a one-letter name, and `@Positional` reads it from the positional arguments instead, in order (a list takes all that are left):
+`parseArgs<Options>(args())` reads the options straight into a data type, whose fields are the options: `fontSize` is `--font-size`, a `Bool` field is a flag (and `--no-color` turns off a field `color`, for one that's `true` by default), and a list can be given more than once. Values are read as the fields' types, so a number that isn't one is a mistake, said as `--port: expected an Int, found "abc"`. A field with a default can be left out, and so can one that can be `null`; the others must be given. A field's comment says what it's for in the help (or `@Help("...")`, for a field that shares its line), `@Short("v")` gives it a one-letter name, and `@Positional` reads it from the positional arguments instead, in order (a list takes all that are left):
 
 ```zyn args="access.log errors.log -v --top 5 --level warn"
 import std.cli.{parseArgsOrExit}
@@ -187,7 +188,7 @@ println(options)
 Options(files=[access.log, errors.log], verbose=true, top=5, level=warn, output=null)
 ```
 
-`-h` or `--help` shows the help made from the fields, and exits:
+`-h` or `--help` shows the help made from the fields, with the defaults that are plain values, and exits:
 
 ```
 Usage: logs [options] <files>...
@@ -199,8 +200,8 @@ Arguments:
 
 Options:
   -v, --verbose                  Say more
-      --top <int>                How many lines to show
-      --level <debug|info|warn>
+      --top <int>                How many lines to show (default: 10)
+      --level <debug|info|warn>   (default: info)
       --output <text>
   -h, --help                     Shows this help
 ```
@@ -267,12 +268,14 @@ something to read.
 | Code | Meaning |
 |---|---|
 | 0 | Everything went well |
-| 1 | `zyn test`: some tests failed |
+| 1 | `zyn test`: some tests failed; `zyn fmt --check`: some files aren't formatted; `zyn explain`: there's no such error code; or `main` ended with an `Err` (see [`try`](errors.md#passing-errors-on-with-try)) |
 | 64 | The command was used wrongly |
 | 65 | The program (or `build.zyn`) has errors, found before it ran (or warnings, in [strict mode](projects.md#strict-mode)) |
+| 66 | A file or folder that was named isn't there |
 | 69 | A project's dependencies couldn't be downloaded |
 | 70 | The program stopped with an error while running (`panic`, a failed `assert`, an index out of bounds, ...) |
 | 71 | A bug in Zyn itself |
+| 73 | `zyn init`: there's already a project in that folder |
 
 Programs see these too: a program that panics ends with 70, whether interpreted, a jar or native. A program chooses its own exit code with `exit(code)` from `std.system` (see [Files and programs](files.md#the-program-itself)).
 

@@ -13,6 +13,7 @@ import std.concurrent.{Lock, Task, spawn}
 import std.encoding.{encodeBase64}
 import std.fs.{fileExists, isDirectory, readBytes}
 import std.json.{Json, decode, parseJson, toJson}
+import std.math.{maxOf}
 import std.system.{env, onShutdown}
 import std.time.{Duration, seconds}
 
@@ -132,9 +133,9 @@ fn contentTypeOf(fileName: String): String {
 // A request that came to a server: its method (GET, POST, ...), its path (like /users/7), the values in its query
 // string (?page=2&sort=name), its headers and body, and the address of the computer that sent it. [bytes] is the body
 // as it was sent, for binary data, and [params] the parts of the path that a Router's pattern named, like id in
-// /users/:id
+// /users/:id. [target] is the path and query string as they were sent, like /files/a%2Fb?raw=1
 data HttpRequest(method: String, path: String, query: Map<String, String>, headers: List<HttpHeader>, body: String,
-    remoteAddress: String, bytes: Bytes = bytesOf(), params: Map<String, String> = mutableMapOf<String, String>())
+    remoteAddress: String, bytes: Bytes = bytesOf(), params: Map<String, String> = mutableMapOf<String, String>(), target: String = "")
 
 // The value of the header [name] (whatever its case), or null if there's none
 fn HttpRequest.header(name: String): String? = findHeader(headers, name)
@@ -144,6 +145,10 @@ fn HttpRequest.json(): Result<Json, String> = parseJson(body)
 
 // The body read as JSON into a T, or what's wrong with it: decode<NewUser>()
 fn HttpRequest.decode<T>(schema: Schema<T>): Result<T, String> = decodeBody<T>(body, schema)
+
+// The values of an HTML form that was posted, by the names of its fields (application/x-www-form-urlencoded, which is what
+// a <form method="post"> sends)
+fn HttpRequest.form(): Map<String, String> = parseQuery(body)
 
 private fn findHeader(headers: List<HttpHeader>, name: String): String? {
     let wanted = name.lowercase()
@@ -155,10 +160,40 @@ private fn findHeader(headers: List<HttpHeader>, name: String): String? {
     return null
 }
 
+// Why the header [name] can't be sent with [value], or null if it can. A line break in one would start a header of its own,
+// or end the headers: a way for text that came from someone else to change the message
+private fn headerProblem(name: String, value: String): String? {
+    if name.isEmpty() || !name.toList().all({ c -> isTokenChar(c) }) {
+        return "'{shown(name)}' can't be the name of a header"
+    }
+    if value.toList().any({ c -> c == '\n' || c == '\r' || c.code == 0 }) {
+        return "The header {name} has a line break in it: '{shown(value)}'"
+    }
+    return null
+}
+
+private fn shown(text: String): String =
+    text.replace("\r", "\\r").replace("\n", "\\n").replace("\0", "\\0")
+
+private fn isTokenChar(c: Char): Bool =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "!#$%&'*+-.^_`|~".contains(c.toString())
+
+// The same response, if its headers can be sent
+private fn sendable(response: HttpResponse): HttpResponse {
+    for h in response.headers {
+        let problem = headerProblem(h.name, h.value)
+        if problem != null {
+            panic(problem)
+        }
+    }
+    return response
+}
+
 // ---- The client ----
 
 // Gets [url]: Ok with the server's response (whatever its status), or Err if there was none (the server can't be
-// reached, it took longer than [timeout], ...)
+// reached, it took longer than [timeout], ...). A name and password in the URL (https://ada:secret@example.com) are sent
+// as its Authorization header
 fn httpGet(url: String, headers: Map<String, String> = mutableMapOf<String, String>(), timeout: Duration = 30.seconds): Result<HttpResponse, String> =
     httpRequest("GET", url, null, headers, timeout)
 
@@ -173,22 +208,31 @@ fn httpPost(url: String, body: String, contentType: String = "text/plain; charse
 }
 
 // Sends a request with any [method] (GET, POST, PUT, DELETE, ...), and a [body] if it has one, or [bytes] for a
-// binary one. Redirects are followed, up to 10 of them, unless [followRedirects] is false.
+// binary one. Redirects are followed, up to 10 of them, unless [followRedirects] is false; one to another server gets the
+// request without its Authorization and Cookie headers. [timeout] is for all of it: connecting, sending, redirects and
+// the whole response.
 fn httpRequest(method: String, url: String, body: String? = null, headers: Map<String, String> = mutableMapOf<String, String>(),
     timeout: Duration = 30.seconds, followRedirects: Bool = true, bytes: Bytes? = null): Result<HttpResponse, String> {
+    if method.isEmpty() || !method.toList().all({ c -> isTokenChar(c) }) {
+        return Err("'{shown(method)}' can't be the method of a request")
+    }
+    for name, value in headers {
+        let problem = headerProblem(name, value)
+        if problem != null {
+            return Err(problem)
+        }
+    }
+    let end = __monotonicNanos() + timeout.nanos
     var currentMethod = method.uppercase()
     var currentUrl = url
     var currentBody = bytes ?? body?.toBytes()
+    var currentHeaders = headers
     var redirects = 0
     while true {
-        let target = match parseUrl(currentUrl) {
-            Ok(u) -> u
-            Err(e) -> return Err(e)
-        }
-        let response = match exchange(currentMethod, target, currentBody, headers, timeout) {
-            Ok(r) -> r
-            Err(e) -> return Err(e)
-        }
+        let target = try parseUrl(currentUrl)
+        // (At least 1: 0 would be no wait at all, even for a server that answers at once)
+        let left = maxOf((end - __monotonicNanos()) / 1_000_000, 1)
+        let response = try exchange(currentMethod, target, currentBody, currentHeaders, left)
         let location = response.header("Location")
         let redirect = response.status == 301 || response.status == 302 || response.status == 303 || response.status == 307 ||
             response.status == 308
@@ -197,16 +241,25 @@ fn httpRequest(method: String, url: String, body: String? = null, headers: Map<S
         }
         redirects += 1
         if redirects > 10 {
-            return Err("{url} redirects more than 10 times")
+            return Err("{withoutUser(url)} redirects more than 10 times")
         }
         currentUrl = resolveUrl(target, location)
         // After a 303, and a 301 or 302 for a POST, browsers get the new address
         if response.status == 303 || (currentMethod == "POST" && (response.status == 301 || response.status == 302)) {
-            currentMethod = "GET"
+            currentMethod = if currentMethod == "HEAD" { "HEAD" } else { "GET" }
             currentBody = null
+            currentHeaders = without(currentHeaders, ["content-type", "content-encoding", "content-language", "content-location"])
+        }
+        let next = try parseUrl(currentUrl)
+        if next.scheme != target.scheme || next.host.lowercase() != target.host.lowercase() || next.port != target.port {
+            currentHeaders = without(currentHeaders, ["authorization", "cookie", "proxy-authorization"])
         }
     }
 }
+
+// The headers but the ones named in [names] (in lowercase)
+private fn without(headers: Map<String, String>, names: List<String>): Map<String, String> =
+    headers.filterKeys({ name -> !names.contains(name.lowercase()) })
 
 // [text] made safe for a URL's query string or path: everything but letters, digits and -_.~ as %XX
 fn urlEncode(text: String): String {
@@ -232,9 +285,10 @@ fn urlDecode(text: String): String {
     while i < chars.size {
         let c = chars[i]
         if c == '%' && i + 2 < chars.size {
-            let value = "{chars[i + 1]}{chars[i + 2]}".toIntOrNull(16)
-            if value != null {
-                bytes.add(value)
+            let high = hexDigit(chars[i + 1])
+            let low = hexDigit(chars[i + 2])
+            if high >= 0 && low >= 0 {
+                bytes.add(high * 16 + low)
                 i += 3
                 continue
             }
@@ -249,12 +303,21 @@ fn urlDecode(text: String): String {
     return __bytesOf(bytes).decodeToString()
 }
 
-// A URL taken apart
-private data Url(scheme: String, host: String, port: Int, target: String)
+// What the digit [c] of a hexadecimal number stands for, or -1
+private fn hexDigit(c: Char): Int =
+    if c >= '0' && c <= '9' { c.code - '0'.code } else if c >= 'a' && c <= 'f' { c.code - 'a'.code + 10 } else if c >= 'A' && c <= 'F' {
+        c.code - 'A'.code + 10
+    } else {
+        -1
+    }
+
+// A URL taken apart. [user] is the name and password in it, like ada:secret, or null
+private data Url(scheme: String, host: String, port: Int, target: String, user: String?)
 
 private fn parseUrl(url: String): Result<Url, String> {
+    let named = withoutUser(url)
     let scheme = if url.lowercase().startsWith("https://") { "https" } else if url.lowercase().startsWith("http://") { "http" } else {
-        return Err("Only http:// and https:// URLs can be fetched, not {url}")
+        return Err("Only http:// and https:// URLs can be fetched, not {named}")
     }
     var rest = url.substring(scheme.length + 3)
     let hash = rest.indexOf("#")
@@ -267,7 +330,8 @@ private fn parseUrl(url: String): Result<Url, String> {
     if target.startsWith("?") {
         target = "/" + target
     }
-    let at = authority.indexOf("@")
+    let at = authority.lastIndexOf("@")
+    let user = if at < 0 { null } else { authority.substring(0, at) }
     if at >= 0 {
         authority = authority.substring(at + 1)
     }
@@ -277,7 +341,7 @@ private fn parseUrl(url: String): Result<Url, String> {
         // An IPv6 address, like [::1]:8080
         let end = authority.indexOf("]")
         if end < 0 {
-            return Err("{url} isn't a URL: its [ has no ]")
+            return Err("{named} isn't a URL: its [ has no ]")
         }
         host = authority.substring(1, end)
         let after = authority.substring(end + 1)
@@ -292,42 +356,91 @@ private fn parseUrl(url: String): Result<Url, String> {
         }
     }
     if host.isEmpty() {
-        return Err("{url} has no host")
+        return Err("{named} has no host")
+    }
+    if host.toList().any({ c -> c <= ' ' || c.code == 127 }) {
+        return Err("{shown(named)} has a host with a space or a line break in it")
     }
     if port < 1 || port > 65535 {
-        return Err("{url} has a port that isn't a number from 1 to 65535")
+        return Err("{named} has a port that isn't a number from 1 to 65535")
     }
-    return Ok(Url(scheme, host, port, target.replace(" ", "%20")))
+    return Ok(Url(scheme, host, port, escaped(target), user))
+}
+
+// [target] with what can't stand in a request's first line (spaces, line breaks, letters like é) as %XX
+private fn escaped(target: String): String {
+    if target.toList().all({ c -> c > ' ' && c.code < 127 }) {
+        return target
+    }
+    let out = StringBuilder()
+    for b in target.toBytes() {
+        if b <= 32 || b >= 127 {
+            out.append("%")
+            out.append(hexByte(b))
+        } else {
+            out.append(b.toChar())
+        }
+    }
+    return out.toString()
+}
+
+// [url] without the name and password it may have, to show in a message
+private fn withoutUser(url: String): String {
+    let start = url.indexOf("://")
+    if start < 0 {
+        return url
+    }
+    let rest = url.substring(start + 3)
+    let end = firstOf(rest, ["/", "?", "#"])
+    let at = (if end < 0 { rest } else { rest.substring(0, end) }).lastIndexOf("@")
+    return if at < 0 { url } else { url.substring(0, start + 3) + rest.substring(at + 1) }
 }
 
 // Where [location] (from a Location header) points, from [base]
 private fn resolveUrl(base: Url, location: String): String {
-    let lower = location.lowercase()
-    if lower.startsWith("http://") || lower.startsWith("https://") {
-        return location
+    let part = firstOf(location, ["/", "?", "#"])
+    let colon = location.indexOf(":")
+    if colon > 0 && (part < 0 || colon < part) {
+        return location // it has a scheme of its own
     }
     if location.startsWith("//") {
         return "{base.scheme}:{location}"
     }
     let origin = "{base.scheme}://{hostPart(base)}"
-    if location.startsWith("/") {
-        return origin + location
-    }
     let path = base.target.split("?")[0]
-    let folder = path.substring(0, lastSlash(path) + 1)
-    return origin + folder + location
+    if location.isEmpty() || location.startsWith("#") {
+        return origin + base.target
+    }
+    if location.startsWith("?") {
+        return origin + path + location
+    }
+    let full = if location.startsWith("/") { location } else { path.substring(0, path.lastIndexOf("/") + 1) + location }
+    let query = firstOf(full, ["?", "#"])
+    return origin + (if query < 0 { withoutDots(full) } else { withoutDots(full.substring(0, query)) + full.substring(query) })
 }
 
-private fn lastSlash(text: String): Int {
-    var last = -1
-    var i = 0
-    for c in text.toList() {
-        if c == '/' {
-            last = i
-        }
-        i += 1
+// A path with its . and .. parts worked out: /a/b/../c is /a/c
+private fn withoutDots(path: String): String {
+    let parts = path.split("/")
+    if !parts.contains("..") && !parts.contains(".") {
+        return path
     }
-    return last
+    let kept = mutableListOf<String>()
+    for i, p in parts {
+        if p == ".." {
+            if kept.size > 1 {
+                kept.removeAt(kept.size - 1)
+            }
+        } else if p != "." {
+            kept.add(p)
+            continue
+        }
+        // One at the end stands for a folder, whose path ends with a /
+        if i == parts.size - 1 {
+            kept.add("")
+        }
+    }
+    return kept.joinToString("/")
 }
 
 // host:port, without the port when it's the scheme's own
@@ -362,7 +475,7 @@ private fn proxyFor(u: Url): Url? {
     let noProxy = env("NO_PROXY") ?? env("no_proxy") ?? ""
     for entry in noProxy.split(",") {
         let e = entry.trim().lowercase()
-        let bare = if e.startsWith(".") { e.substring(1) } else { e }
+        let bare = if e.startsWith("*.") { e.substring(2) } else if e.startsWith(".") { e.substring(1) } else { e }
         if e == "*" || (bare.isNotEmpty() && (host == bare || host.endsWith("." + bare))) {
             return null
         }
@@ -378,23 +491,12 @@ private fn proxyFor(u: Url): Url? {
     }
 }
 
-// The Proxy-Authorization header for the user and password in a proxy setting, or null
-private fn proxyAuthorization(u: Url): String? {
-    let setting = if u.scheme == "https" { env("HTTPS_PROXY") ?? env("https_proxy") } else { env("HTTP_PROXY") ?? env("http_proxy") }
-    if setting == null {
-        return null
-    }
-    let afterScheme = if setting.contains("://") { setting.substring(setting.indexOf("://") + 3) } else { setting }
-    let at = afterScheme.indexOf("@")
-    if at < 0 {
-        return null
-    }
-    return "Basic " + encodeBase64(urlDecode(afterScheme.substring(0, at)).toBytes())
-}
+// The header that says who's asking, for the name and password in a URL like http://ada:secret@example.com, or null
+private fn basicAuthorization(u: Url): String? = u.user?.let({ user -> "Basic " + encodeBase64(urlDecode(user.replace("+", "%2B")).toBytes()) })
 
-// One request and its response, on a new connection
-private fn exchange(method: String, u: Url, body: Bytes?, headers: Map<String, String>, timeout: Duration): Result<HttpResponse, String> {
-    let millis = timeout.nanos / 1_000_000
+// One request and its response, on a new connection, in at most [millis]
+private fn exchange(method: String, u: Url, body: Bytes?, headers: Map<String, String>, millis: Int): Result<HttpResponse, String> {
+    let end = __monotonicNanos() + millis * 1_000_000
     let proxy = proxyFor(u)
     let via = proxy ?? u
     let opened = __netConnect(via.host, via.port, millis)
@@ -402,6 +504,7 @@ private fn exchange(method: String, u: Url, body: Bytes?, headers: Map<String, S
         return Err(opened[1])
     }
     let connection = opened[1].toIntOrNull() ?? -1
+    __netSetDeadline(connection, maxOf((end - __monotonicNanos()) / 1_000_000, 1))
     let result = runCatching({ talk(connection, method, u, proxy, body, headers) })
     __netClose(connection)
     return match result {
@@ -415,7 +518,7 @@ private fn talk(connection: Int, method: String, u: Url, proxy: Url?, body: Byte
         if proxy != null {
             // A tunnel through the proxy, then TLS inside it
             var connect = "CONNECT {u.host}:{u.port} HTTP/1.1\r\nHost: {u.host}:{u.port}\r\n"
-            let auth = proxyAuthorization(u)
+            let auth = basicAuthorization(proxy)
             if auth != null {
                 connect += "Proxy-Authorization: {auth}\r\n"
             }
@@ -445,10 +548,14 @@ private fn talk(connection: Int, method: String, u: Url, proxy: Url?, body: Byte
         }
     }
     if proxy != null && u.scheme == "http" {
-        let auth = proxyAuthorization(u)
+        let auth = basicAuthorization(proxy)
         if auth != null {
             lines.append("Proxy-Authorization: {auth}\r\n")
         }
+    }
+    let auth = basicAuthorization(u)
+    if auth != null && !hasKey(headers, "Authorization") {
+        lines.append("Authorization: {auth}\r\n")
     }
     if body != null {
         lines.append("Content-Length: {body.size}\r\n")
@@ -495,9 +602,12 @@ private fn statusOf(line: String): Int {
 private fn readHeaders(connection: Int): List<HttpHeader> {
     let headers = mutableListOf<HttpHeader>()
     while true {
-        let line = __netReadLine(connection) ?? ""
+        let line = __netReadLine(connection) ?? panic("The connection ended in the middle of the headers")
         if line.isEmpty() {
             return headers
+        }
+        if headers.size == 1000 {
+            panic("There are more than 1000 headers")
         }
         let colon = line.indexOf(":")
         if colon > 0 {
@@ -506,19 +616,69 @@ private fn readHeaders(connection: Int): List<HttpHeader> {
     }
 }
 
+// What a body that's longer than a server takes fails with
+private let TOO_LARGE = "The body is larger than this server takes"
+
 // The body after [headers]: as long as Content-Length says, in chunks, or (for a response) until the connection
-// ends
-private fn readBody(connection: Int, headers: List<HttpHeader>, untilEnd: Bool): Bytes {
+// ends. One that's cut short, or longer than [most] bytes, fails
+private fn readBody(connection: Int, headers: List<HttpHeader>, untilEnd: Bool, most: Int? = null): Bytes {
     let encoding = findHeader(headers, "Transfer-Encoding")
     if encoding != null && encoding.lowercase().contains("chunked") {
-        return __netReadChunkedBytes(connection)
+        return readChunked(connection, most)
     }
     let length = findHeader(headers, "Content-Length")
     if length != null {
-        let n = length.toIntOrNull() ?? panic("The Content-Length isn't a number: {length}")
-        return __netReadBytes(connection, n)
+        let n = lengthOf(length)
+        for h in headers {
+            if h.name.lowercase() == "content-length" && lengthOf(h.value) != n {
+                panic("There are two Content-Lengths: {n} and {h.value}")
+            }
+        }
+        return readExactly(connection, n, most)
     }
     return if untilEnd { __netReadBytes(connection, -1) } else { bytesOf() }
+}
+
+private fn lengthOf(text: String): Int =
+    if text.isNotEmpty() && text.toList().all({ c -> c >= '0' && c <= '9' }) {
+        text.toIntOrNull() ?? panic("The Content-Length is too big: {text}")
+    } else {
+        panic("The Content-Length isn't a number: {text}")
+    }
+
+private fn readExactly(connection: Int, count: Int, most: Int?): Bytes {
+    if most != null && count > most {
+        panic(TOO_LARGE)
+    }
+    let bytes = __netReadBytes(connection, count)
+    if bytes.size < count {
+        panic("The connection ended in the middle of the body")
+    }
+    return bytes
+}
+
+// A body sent in chunks (Transfer-Encoding: chunked), put together, with the trailer lines after it skipped
+private fn readChunked(connection: Int, most: Int?): Bytes {
+    let body = ByteBuilder()
+    while true {
+        let line = __netReadLine(connection) ?? panic("The connection ended in the middle of the body")
+        // (What comes after a ; is an extension, which nothing uses)
+        let digits = line.split(";")[0].trim()
+        if digits.isEmpty() || digits.length > 15 || !digits.toList().all({ c -> hexDigit(c) >= 0 }) {
+            panic("The body's chunks are malformed")
+        }
+        let size = digits.toIntOrNull(16) ?? 0
+        if size == 0 {
+            break
+        }
+        body.append(readExactly(connection, size, if most == null { null } else { most - body.size }))
+        let end = __netReadLine(connection) ?? panic("The connection ended in the middle of the body")
+        if end.isNotEmpty() {
+            panic("The body's chunks are malformed")
+        }
+    }
+    while (__netReadLine(connection) ?? "").isNotEmpty() {}
+    return body.toBytes()
 }
 
 // ---- The server ----
@@ -574,7 +734,7 @@ class Router {
     // The response of the route that fits [request]: 404 if no route has its path, and 405 Method Not Allowed
     // (saying which methods are) if some do but not for its method
     fn handle(request: HttpRequest): HttpResponse {
-        let path = segments(request.path)
+        let path = pathSegments(request)
         let allowed = mutableListOf<String>()
         for r in routes {
             let params = matchRoute(r.parts, path)
@@ -601,6 +761,13 @@ private data Route(method: String, parts: List<String>, handler: (HttpRequest) -
 
 // The non-empty parts of a path: /users/7/ has users and 7
 private fn segments(path: String): List<String> = path.split("/").filter({ p -> p.isNotEmpty() })
+
+// The parts of a request's path. It's split as it was sent, so that a / in a part (as %2F) stays in it
+private fn pathSegments(request: HttpRequest): List<String> {
+    let sent = request.target.split("?")[0]
+    // (A handler can have changed the path, or a test made the request without a target)
+    return if decodePath(sent) == request.path { segments(sent).map({ p -> decodePath(p) }) } else { segments(request.path) }
+}
 
 // The params of [path] if [pattern] fits it, or null
 private fn matchRoute(pattern: List<String>, path: List<String>): Map<String, String>? {
@@ -708,11 +875,11 @@ private fn answerOf<T>(method: String, url: String, response: HttpResponse, sche
     if !response.isSuccess() {
         let body = response.body.trim()
         let shown = if sentSecret || schema.node.holdsSecret() { "" } else if body.length > 200 { body.substring(0, 200) + "..." } else { body }
-        return Err("{method} {url} answered {response.status}{if shown.isEmpty() { "" } else { ": " + shown }}")
+        return Err("{method} {withoutUser(url)} answered {response.status}{if shown.isEmpty() { "" } else { ": " + shown }}")
     }
     return match response.decode<T>(schema) {
         Ok(value) -> Ok(value)
-        Err(problem) -> Err("{method} {url} answered with a body that doesn't fit: {problem}")
+        Err(problem) -> Err("{method} {withoutUser(url)} answered with a body that doesn't fit: {problem}")
     }
 }
 
@@ -744,8 +911,6 @@ class TestClient(private let handler: (HttpRequest) -> HttpResponse) {
     fn patch(path: String, body: String, contentType: String = "text/plain; charset=utf-8", headers: Map<String, String> = mutableMapOf<String, String>()): HttpResponse =
         request("PATCH", path, body, withType(headers, contentType))
 
-    // Sends a request with [method] for [path] (which can have a query string, like /search?q=zyn), and gives the
-    // handler's response, without a body for HEAD
     // Posts [body] as JSON
     fn postJson<B>(path: String, body: B, headers: Map<String, String> = mutableMapOf<String, String>(), revealSecrets: Bool = false,
         schema: Schema<B>): HttpResponse =
@@ -761,6 +926,8 @@ class TestClient(private let handler: (HttpRequest) -> HttpResponse) {
         schema: Schema<B>): HttpResponse =
         patch(path, body.toJson(revealSecrets = revealSecrets, schema = schema), "application/json", headers)
 
+    // Sends a request with [method] for [path] (which can have a query string, like /search?q=zyn), and gives the
+    // handler's response, without a body for HEAD
     fn request(method: String, path: String, body: String? = null, headers: Map<String, String> = mutableMapOf<String, String>()): HttpResponse {
         let sent = mutableListOf<HttpHeader>()
         for name, value in headers {
@@ -777,7 +944,7 @@ class TestClient(private let handler: (HttpRequest) -> HttpResponse) {
         }
         let target = parseTarget(path)
         let upper = method.uppercase()
-        let response = handler(HttpRequest(upper, target.path, target.query, sent, body ?? "", "127.0.0.1", bytes))
+        let response = sendable(handler(HttpRequest(upper, target.path, target.query, sent, body ?? "", "127.0.0.1", bytes, target = path)))
         return if upper == "HEAD" { response.copy(body = "", bytes = null) } else { response }
     }
 
@@ -795,7 +962,8 @@ class TestClient(private let handler: (HttpRequest) -> HttpResponse) {
 fn testClient(router: Router): TestClient = TestClient(router.handler())
 
 // A server started by startServer, answering requests on [port] until it's stopped
-class HttpServer(let port: Int, protected let host: String, protected let listener: Int, protected let lock: Lock) {
+class HttpServer(let port: Int, protected let host: String, protected let listener: Int, protected let lock: Lock,
+    protected let maxBodySize: Int) {
     protected var stopped = false
     protected var loop: Task<Unit>? = null
     // How many requests are being answered
@@ -848,13 +1016,14 @@ class HttpServer(let port: Int, protected let host: String, protected let listen
 // Starts a server on [port] that answers each request with what [handler] returns, at the same time as the rest of
 // the program: requests are answered in tasks of their own, so [handler] can run in several at once. Port 0 picks a
 // free port (the server's port says which). It listens on [host]: 127.0.0.1 is for this computer only, and 0.0.0.0
-// for other computers too.
-fn startServer(port: Int, handler: (HttpRequest) -> HttpResponse, host: String = "127.0.0.1"): Result<HttpServer, String> {
+// for other computers too. A request with a body of more than [maxBodySize] bytes (64 MB unless given) gets 413 Content
+// Too Large, without the handler.
+fn startServer(port: Int, handler: (HttpRequest) -> HttpResponse, host: String = "127.0.0.1", maxBodySize: Int = 67_108_864): Result<HttpServer, String> {
     let r = __netListen(host, port)
     if r[0] != "ok" {
         return Err(r[1])
     }
-    let server = HttpServer(r[2].toIntOrNull() ?? port, host, r[1].toIntOrNull() ?? -1, Lock())
+    let server = HttpServer(r[2].toIntOrNull() ?? port, host, r[1].toIntOrNull() ?? -1, Lock(), maxBodySize)
     server.start(handler)
     return Ok(server)
 }
@@ -862,11 +1031,8 @@ fn startServer(port: Int, handler: (HttpRequest) -> HttpResponse, host: String =
 // Runs a server on [port] until the program is stopped, answering each request with what [handler] returns (see
 // startServer). Err if it can't start (the port is in use, say). Stopped by Ctrl+C or SIGTERM, it stops taking
 // requests and answers the ones it has taken before the program ends (see onShutdown in std.system).
-fn serve(port: Int, handler: (HttpRequest) -> HttpResponse, host: String = "127.0.0.1"): Result<Unit, String> {
-    let server = match startServer(port, handler, host) {
-        Ok(s) -> s
-        Err(e) -> return Err(e)
-    }
+fn serve(port: Int, handler: (HttpRequest) -> HttpResponse, host: String = "127.0.0.1", maxBodySize: Int = 67_108_864): Result<Unit, String> {
+    let server = try startServer(port, handler, host, maxBodySize)
     // Ctrl+C or SIGTERM: the requests being answered are answered first, then the program ends (serve doesn't return)
     var shuttingDown = false
     onShutdown({
@@ -889,12 +1055,12 @@ private fn answer(connection: Int, address: String, handler: (HttpRequest) -> Ht
     var keepOpen = true
     while keepOpen && !server.isStopped() {
         keepOpen = false
-        match runCatching({ readRequest(connection, address, if first { 30000 } else { 5000 }) }) {
+        match runCatching({ readRequest(connection, address, if first { 30_000 } else { 5000 }, server) }) {
             Ok(incoming) -> {
                 if incoming != null {
                     server.lock.withLock({ server.answering += 1 })
                     let request = incoming.request
-                    let response = match runCatching({ handler(request) }) {
+                    let response = match runCatching({ sendable(handler(request)) }) {
                         Ok(r) -> r
                         Err(message) -> {
                             eprintln("Error while answering {request.method} {request.path}: {message}")
@@ -909,9 +1075,14 @@ private fn answer(connection: Int, address: String, handler: (HttpRequest) -> Ht
                     }
                 }
             }
-            Err(_) -> {
-                // A request that isn't HTTP; after the first, a client that went quiet
-                if first {
+            Err(problem) -> {
+                if problem == TOO_LARGE {
+                    runCatching({ send(connection, textResponse("Content Too Large", 413), false, false) })
+                    // The client is still sending: closing now could lose the answer, so what comes in a second is thrown away
+                    __netSetDeadline(connection, 1000)
+                    runCatching({ while __netReadBytes(connection, 65_536).size == 65_536 {} })
+                } else if first {
+                    // A request that isn't HTTP; after the first, a client that went quiet
                     runCatching({ send(connection, textResponse("Bad Request", 400), false, false) })
                 }
             }
@@ -924,13 +1095,32 @@ private fn answer(connection: Int, address: String, handler: (HttpRequest) -> Ht
 // A request, and whether the client wants the connection kept open for another
 private data Incoming(request: HttpRequest, keepAlive: Bool)
 
+// The first line of the next request, or null if there's none: the connection closed, or the server was stopped. A client
+// can keep a connection open without a word, so this waits in short steps, to notice that the server was stopped
+private fn firstLine(connection: Int, timeoutMillis: Int, server: HttpServer): String? {
+    let end = __monotonicNanos() + timeoutMillis * 1_000_000
+    __netSetTimeout(connection, 200)
+    while true {
+        match runCatching({ __netReadLine(connection) }) {
+            Ok(line) -> return line
+            Err(problem) -> {
+                if server.isStopped() {
+                    return null
+                }
+                if __monotonicNanos() > end || !problem.contains("too long to answer") {
+                    panic("There was no request")
+                }
+            }
+        }
+    }
+}
+
 // The request on [connection], or null if it closed without sending one
-private fn readRequest(connection: Int, address: String, timeoutMillis: Int): Incoming? {
-    __netSetTimeout(connection, timeoutMillis)
+private fn readRequest(connection: Int, address: String, timeoutMillis: Int, server: HttpServer): Incoming? {
     // Blank lines before a request are skipped
-    var next = __netReadLine(connection)
+    var next = firstLine(connection, timeoutMillis, server)
     while next == "" {
-        next = __netReadLine(connection)
+        next = firstLine(connection, timeoutMillis, server)
     }
     let line = next
     if line == null {
@@ -940,14 +1130,23 @@ private fn readRequest(connection: Int, address: String, timeoutMillis: Int): In
     if parts.size != 3 || !parts[2].startsWith("HTTP/") {
         panic("Not an HTTP request: {line}")
     }
+    // All headers have 30 seconds, and then each part of the body (and of the response)
+    __netSetTimeout(connection, 30_000)
+    __netSetDeadline(connection, 30_000)
     let headers = readHeaders(connection)
-    __netSetTimeout(connection, 30000)
-    let body = readBody(connection, headers, false)
+    __netSetDeadline(connection, -1)
+    if (findHeader(headers, "Expect") ?? "").lowercase() == "100-continue" {
+        __netWrite(connection, "HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    if findHeader(headers, "Transfer-Encoding") != null && findHeader(headers, "Content-Length") != null {
+        panic("A request with both a Transfer-Encoding and a Content-Length")
+    }
+    let body = readBody(connection, headers, false, server.maxBodySize)
     let target = parseTarget(parts[1])
     // HTTP/1.1 keeps the connection open unless the client says close; HTTP/1.0 closes it unless it says keep-alive
     let connectionHeader = (findHeader(headers, "Connection") ?? "").lowercase()
     let keepAlive = if parts[2] == "HTTP/1.0" { connectionHeader.contains("keep-alive") } else { !connectionHeader.contains("close") }
-    return Incoming(HttpRequest(parts[0].uppercase(), target.path, target.query, headers, body.decodeToString(), address, body), keepAlive)
+    return Incoming(HttpRequest(parts[0].uppercase(), target.path, target.query, headers, body.decodeToString(), address, body, target = parts[1]), keepAlive)
 }
 
 // A request's path and the values in its query string, from what it asks for, like /search?q=zyn
@@ -955,26 +1154,37 @@ private data Target(path: String, query: Map<String, String>)
 
 private fn parseTarget(target: String): Target {
     let question = target.indexOf("?")
-    let path = urlDecode(if question < 0 { target } else { target.substring(0, question) }.replace("+", "%2B"))
+    return if question < 0 {
+        Target(decodePath(target), mutableMapOf<String, String>())
+    } else {
+        Target(decodePath(target.substring(0, question)), parseQuery(target.substring(question + 1)))
+    }
+}
+
+// A path with its %XX turned back into what they stand for. (A + is a + there, unlike in a query string)
+private fn decodePath(path: String): String = if path.contains("%") { urlDecode(path.replace("+", "%2B")) } else { path }
+
+// The values in a query string or a form's body, like page=2&sort=name
+private fn parseQuery(text: String): Map<String, String> {
     let query = mutableMapOf<String, String>()
-    if question >= 0 {
-        for pair in target.substring(question + 1).split("&") {
-            if pair.isNotEmpty() {
-                let eq = pair.indexOf("=")
-                if eq < 0 {
-                    query[urlDecode(pair)] = ""
-                } else {
-                    query[urlDecode(pair.substring(0, eq))] = urlDecode(pair.substring(eq + 1))
-                }
+    for pair in text.split("&") {
+        if pair.isNotEmpty() {
+            let eq = pair.indexOf("=")
+            if eq < 0 {
+                query[urlDecode(pair)] = ""
+            } else {
+                query[urlDecode(pair.substring(0, eq))] = urlDecode(pair.substring(eq + 1))
             }
         }
     }
-    return Target(path, query)
+    return query
 }
 
 // Sends [response]: true if it all went
 private fn send(connection: Int, response: HttpResponse, head: Bool, keepAlive: Bool): Bool {
-    let bytes = response.bytes ?? response.body.toBytes()
+    // (204 No Content and 304 Not Modified have no body: one would be taken for the start of the next response)
+    let noBody = response.status == 204 || response.status == 304
+    let bytes = if noBody { bytesOf() } else { response.bytes ?? response.body.toBytes() }
     let failed = __netWrite(connection, responseHead(response, bytes.size, keepAlive))
     if failed != null {
         return false
@@ -1003,7 +1213,10 @@ private fn responseHead(response: HttpResponse, length: Int, keepAlive: Bool): S
         let kind = if response.bytes != null { "application/octet-stream" } else { "text/plain; charset=utf-8" }
         out.append("Content-Type: {kind}\r\n")
     }
-    out.append("Content-Length: {length}\r\nConnection: {if keepAlive { "keep-alive" } else { "close" }}\r\n\r\n")
+    if response.status != 204 && response.status != 304 {
+        out.append("Content-Length: {length}\r\n")
+    }
+    out.append("Connection: {if keepAlive { "keep-alive" } else { "close" }}\r\n\r\n")
     return out.toString()
 }
 

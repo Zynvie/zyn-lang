@@ -96,11 +96,11 @@ private fn contextFields(): List<Pair<String, Any?>> {
     return if fields is List<Any?> { fields.map({ f -> __unchecked<Pair<String, Any?>>(f) }) } else { [] }
 }
 
-// A field's value as a line shows it: in quotes if it has a space, a quote or an = in it
+// A field's value as a line shows it: in quotes if it has a space, a line break, a quote or an = in it
 private fn fieldText(value: Any?): String {
     let text = "{value}"
-    return if text.isEmpty() || text.contains(" ") || text.contains("\"") || text.contains("=") {
-        "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    return if text.isEmpty() || text.toList().any({ c -> " \"=\n\r\t".contains(c) }) {
+        "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\""
     } else {
         text
     }

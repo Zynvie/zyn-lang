@@ -98,7 +98,7 @@ fn tag(name: String, vararg classes: String): String =
 println(tag("div", "card", "wide"))
 ```
 
-Only the last parameter can be `vararg`, and its arguments are given without a name.
+Only the last parameter can be `vararg`, and its arguments are given without a name. They're given one by one: a list can't be passed in their place, so a function that's mostly called with a list is better off taking a `List`.
 
 ## Calling before declaring
 
@@ -129,7 +129,7 @@ fn factorial(n: Int): Int = if n <= 1 { 1 } else { n * factorial(n - 1) }
 println(factorial(20))
 ```
 
-A recursive function needs its return type written out.
+A recursive function sometimes needs its return type written out: when what it returns can't be worked out without already knowing it, an error says so. Run with `zyn run`, functions can call each other 10,000 deep; programs built for the JVM or natively go much deeper.
 
 ## Keeping results
 
@@ -484,11 +484,11 @@ println(work(1))
 println(work(2))
 ```
 
-Several defers run in reverse order, the last one first, so things are undone in the opposite order to how they were set up. A `defer` goes directly in a function's body (not in an `if`, a loop or a lambda), and can't `return` itself.
+Several defers run in reverse order, the last one first, so things are undone in the opposite order to how they were set up. They also run when an error stops the function, before [`runCatching`](errors.md#catching-runtime-errors) gives the error to its caller or the program ends with it, and when [`exit`](files.md#the-program-itself) ends the program. A `defer` goes directly in a function's body (not in an `if`, a loop or a lambda), and can't `return` itself.
 
 ### use
 
-`x.use { ... }` runs a block with a value that has a `close()` method, and closes it afterwards, even when the block returns early. Any class with `close()` works, and so do Java's closeable classes:
+`x.use { ... }` runs a block with a value that has a `close()` method, and closes it afterwards, also when an error stops the block or `exit` ends the program. Any class with `close()` works, and so do Java's closeable classes:
 
 ```zyn
 class Connection(let name: String) {

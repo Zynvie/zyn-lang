@@ -4,7 +4,7 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{labels, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, text}
+import syntax.ast.{RUN_MAIN, labels, isDeclaration, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, text}
 import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, isStdCode}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
@@ -102,8 +102,8 @@ data TestResult(name: String, error: StopError?)
 // A named argument, evaluated
 data NamedValue(name: String, value: Any?)
 
-// A `defer` that ran: its block and the scope it was in
-data Deferred(body: Block, scope: Env)
+// A `defer` that ran: its block, the scope it was in, and how many calls its function was in
+data Deferred(body: Block, scope: Env, callDepth: Int, frames: Int, trace: Int)
 
 // The items as a list of any values
 fn anyList(items: List<Any?>): MutableList<Any?> {
@@ -152,8 +152,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // program's error, not the interpreter's
     let processes: MutableList<Int> = parent?.processes ?? mutableListOf<Int>()
     var returnValue: Any? = null
-    // The defers of the function running now, in the order they ran
-    var fnDefers = mutableListOf<Deferred>()
+    // The defers of the functions running, in the order they ran: a function that ends runs its own
+    let defers = mutableListOf<Deferred>()
     // Names of data types, enums and classes declared by the program
     let userTypes: MutableMap<String, Bool> = parent?.userTypes ?? mutableMapOf<String, Bool>()
     // Names of type parameters, anywhere in the program
@@ -215,10 +215,30 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         return match ran {
             Ok(result) -> match result {
                 Ok(_) -> null
-                Err(e) -> withTrace(e)
+                Err(e) -> unwound(e, 0)
             }
             Err(message) -> panic(message)
         }
+    }
+
+    // [e] with its stack trace, after an error that the functions running don't catch: runs their defers first, down
+    // to the first [kept] ones, the last one first. After an error in one the others still run, and it's the one
+    // that goes on
+    fn unwound(e: StopError, kept: Int): StopError {
+        var error = withTrace(e)
+        while defers.size > kept {
+            let d = defers.removeLast()
+            // (With some room, as the error may be a stack overflow)
+            callDepth = maxOf(d.callDepth - 100, 0)
+            dropFrames(d.frames)
+            dropTrace(d.trace)
+            flow = 0
+            match catchingErrors({ executeBlock(d.body, newEnv(d.scope)) }) {
+                Ok(_) -> {}
+                Err(next) -> error = withTrace(next)
+            }
+        }
+        return error
     }
 
     // When the program has ended: waits for the tasks it started. The error of a task that failed while nothing
@@ -325,33 +345,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
         }
         let mainFn = main
-        if mainFn != null {
-            for s in program {
-                let loose = match s {
-                    FnDecl(_) -> false
-                    LetStmt(_) -> false
-                    DataDecl(_) -> false
-                    EnumDecl(_) -> false
-                    ClassDecl(_) -> false
-                    TypeAliasDecl(_) -> false
-                    ImportStmt(_, _, _, _, _, _) -> false
-                    CImportStmt(_, _, _, _, _) -> false
-                    FileAnnotation(_, _) -> false
-                    TestDecl(_, _, _, _) -> false
-                    _ -> true
-                }
-                if loose {
-                    err("This file has fn main(), so the top level can only declare things (fn, let, var, data, enum, class, interface). Move this code into main()", s.pos())
-                }
-            }
-            if mainFn.params.size > 1 {
-                err("main() takes no parameters, or one: fn main(args: List<String>)", mainFn.pos)
-            }
-        }
         executeStatements(loader.withGenerated("", program))
         if mainFn != null {
             let args: List<Any?> = if mainFn.params.size == 1 { [anyList(programArgs)] } else { [] }
-            let binding = globals.values["main"]
+            let binding = globals.values[RUN_MAIN] ?? globals.values["main"]
             if binding != null {
                 // (The trace doesn't show the top level calling main)
                 trace[0].quiet = true
@@ -392,7 +389,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                         executeBlock(body, scope)
                     })
                     ran = match ran {
-                        Err(e) -> Err(withTrace(e))
+                        Err(e) -> Err(unwound(e, 0))
                         _ -> ran
                     }
                     dropFrames(depth)
@@ -404,7 +401,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                         here = globals
                         trace.add(Running("test \"{name}\"", at))
                         let cleanup = match catchingErrors({ callValue(after.value, [], at, []) }) {
-                            Err(e) -> Err(withTrace(e))
+                            Err(e) -> Err(unwound(e, 0))
                             Ok(v) -> Ok(v)
                         }
                         dropTrace(1)
@@ -480,8 +477,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         let savedTrace = trace.size
         here = newEnv(scope)
         flow = 0
+        let savedDefers = defers.size
         evaluating = true
-        let result = catchingErrors({ executeStatements(statements) })
+        let result = match catchingErrors({ executeStatements(statements) }) {
+            Ok(v) -> Ok(v)
+            Err(e) -> Err(unwound(e, savedDefers))
+        }
         evaluating = false
         here = savedHere
         flow = savedFlow
@@ -512,7 +513,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 flow = 0
             }
             Err(e) -> {
-                let traced = withTrace(e)
+                let traced = unwound(e, 0)
                 here = previous
                 callDepth = 0
                 flow = 0
@@ -613,7 +614,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             LetStmt(d) if comptimeOnly && d.comptime && here == moduleOf(here) -> {
                 match catchingErrors({ evaluate(d.value) }) {
                     Ok(v) -> define(here, d.name, v, false, d.pos, null)
-                    Err(e) -> comptimeFailures[d.id] = e
+                    Err(e) -> comptimeFailures[d.id] = unwound(e, 0)
                 }
             }
             // An imported file's top-level value, which its functions may use while compiling. One that fails is
@@ -621,7 +622,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             LetStmt(d) if comptimeOnly && here == moduleOf(here) && here != globals -> {
                 match catchingErrors({ evaluate(d.value) }) {
                     Ok(v) -> define(here, d.name, v, d.mutable, d.pos, null)
-                    _ -> {}
+                    Err(e) -> unwound(e, 0)
                 }
             }
             LetStmt(d) -> {
@@ -696,7 +697,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 flow = FLOW_CONTINUE
                 flowLabel = labels[jumpId]
             }
-            DeferStmt(body, _, _) -> fnDefers.add(Deferred(body, here))
+            DeferStmt(body, _, _) -> defers.add(Deferred(body, here, callDepth, frames.size, trace.size))
             _ -> {}
         }
     }
@@ -1058,8 +1059,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
     }
 
-    // The hidden functions that check where conditions, by name
-    let hiddenFns = mutableMapOf<String, Slot?>()
+    // The hidden functions that check where conditions or describe types, and the classes of fakes, by name
+    let hiddenFns: MutableMap<String, Slot?> = parent?.hiddenFns ?? mutableMapOf<String, Slot?>()
 
     fn groupOf(value: Any?): ExtGroup? {
         if value is Fn {
@@ -1293,7 +1294,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         let home = if receiver is Record { receiver.shape.env } else if receiver is ZObject { receiver.klass.env } else { null }
         let there = if home != null { findExtensionFrom(name, receiver, home, given) } else { null }
         // (Calling one that takes another number gives the error that says so)
-        return there ?? (if wrongCount { findExtension(name, receiver, scope) } else { null })
+        return there ?? (if wrongCount && bindBuiltin(receiver, name) == null { findExtension(name, receiver, scope) } else { null })
     }
 
     // Whether the last search for an extension function left one out because it takes another number of arguments
@@ -1629,16 +1630,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             frames.add(Frame(name, scope, pos))
         }
-        let outerDefers = fnDefers
-        fnDefers = mutableListOf<Deferred>()
+        let outerDefers = defers.size
         let value = executeBlock(body, scope)
-        if fnDefers.isNotEmpty() {
-            // The defers run last first, whatever ended the function
+        if defers.size > outerDefers {
+            // Its defers run, the last one first. (After an error, whatever catches it runs them: see unwound)
             let savedFlow = flow
             let savedValue = returnValue
             let savedLabel = flowLabel
             flow = 0
-            for d in fnDefers.reversed() {
+            while defers.size > outerDefers {
+                let d = defers.removeLast()
                 executeBlock(d.body, newEnv(d.scope))
                 flow = 0
             }
@@ -1646,7 +1647,6 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             returnValue = savedValue
             flowLabel = savedLabel
         }
-        fnDefers = outerDefers
         dropFrames(depth)
         trace.removeAt(trace.size - 1)
         var result: Any? = value
@@ -2169,7 +2169,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 if flow != 0 {
                     return null
                 }
-                if isCheck(v, target, pos) {
+                // (A cast is to a type, also where a variant has the same name)
+                if if v == null { isCheck(v, target, pos) } else { matchesType(target, v, here) } {
                     v
                 } else if safe {
                     null
@@ -2401,6 +2402,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             // runCatching doesn't catch this: the test fails with it
             exitedInTest = true
             err("exit({code}) was called in a test", p)
+        }
+        while defers.isNotEmpty() {
+            let d = defers.removeLast()
+            executeBlock(d.body, newEnv(d.scope))
         }
         debugger?.exiting(code)
         exit(code)
@@ -3159,7 +3164,6 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__secureRandomBytes", 1, 1)
         function("__readResource", 1, 1)
         function("__netReadBytes", 2, 2)
-        function("__netReadChunkedBytes", 1, 1)
         function("__netWriteBytes", 2, 2)
         function("__bytesOf", 1, 1)
         function("__bytesFromString", 1, 1)
@@ -3175,6 +3179,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__deleteFile", 1, 1)
         function("__appendFile", 2, 2)
         function("__moveFile", 2, 2)
+        function("__copyFile", 2, 2)
         function("__fileInfo", 1, 1)
         function("__runCommand", 2, 2)
         function("__catch", 1, 1)
@@ -3211,12 +3216,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__fence", 0, 0)
         function("__netConnect", 3, 3)
         function("__netSetTimeout", 2, 2)
+        function("__netSetDeadline", 2, 2)
         function("__netStartTls", 2, 2)
         function("__netListen", 2, 2)
         function("__netAccept", 2, 2)
         function("__netReadLine", 1, 1)
         function("__netRead", 2, 2)
-        function("__netReadChunked", 1, 1)
         function("__netWrite", 2, 2)
         function("__netClose", 1, 1)
         function("panic", 1, 1)
@@ -4246,7 +4251,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 return ZBytes(out)
             }
-            "__bytesToString" -> return utf8Decode(bytesArg(a[0], p).items)
+            "__bytesToString" -> return __bytesToString(__bytesOf(bytesArg(a[0], p).items))
             "__bytesToList" -> return bytesArg(a[0], p).items.toMutableList()
             "__writeFile" -> return __writeFile(strArg(a[0], "writeFile", p), strArg(a[1], "writeFile", p))
             "__listFiles" -> return listOfStrings(__listFiles(atBase(strArg(a[0], "listFiles", p))))
@@ -4254,6 +4259,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__deleteFile" -> return __deleteFile(strArg(a[0], "deleteFile", p))
             "__appendFile" -> return __appendFile(strArg(a[0], "appendFile", p), strArg(a[1], "appendFile", p))
             "__moveFile" -> return __moveFile(strArg(a[0], "moveFile", p), strArg(a[1], "moveFile", p))
+            "__copyFile" -> return __copyFile(strArg(a[0], "copyFile", p), strArg(a[1], "copyFile", p))
             "__fileInfo" -> return __fileInfo(strArg(a[0], "fileInfo", p)).toMutableList()
             "__runCommand" -> {
                 let command = stringsOf(a[0], "runCommand", p)
@@ -4395,6 +4401,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 hostErrors(p, { __netSetTimeout(id, millis) })
                 return UNIT
             }
+            "__netSetDeadline" -> {
+                let id = intArg(a[0], "setDeadline", p)
+                let millis = intArg(a[1], "setDeadline", p)
+                hostErrors(p, { __netSetDeadline(id, millis) })
+                return UNIT
+            }
             "__netStartTls" -> {
                 let id = intArg(a[0], "startTls", p)
                 let host = strArg(a[1], "startTls", p)
@@ -4423,12 +4435,6 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 hostErrors(p, { result = waitingOn(turns, { __netRead(id, count) }) })
                 return result
             }
-            "__netReadChunked" -> {
-                let id = intArg(a[0], "readChunked", p)
-                var result = ""
-                hostErrors(p, { result = waitingOn(turns, { __netReadChunked(id) }) })
-                return result
-            }
             "__netWrite" -> {
                 let id = intArg(a[0], "write", p)
                 let text = strArg(a[1], "write", p)
@@ -4441,12 +4447,6 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let count = intArg(a[1], "read", p)
                 var result: List<Int> = []
                 hostErrors(p, { result = waitingOn(turns, { __bytesToList(__netReadBytes(id, count)) }) })
-                return ZBytes(result)
-            }
-            "__netReadChunkedBytes" -> {
-                let id = intArg(a[0], "readChunked", p)
-                var result: List<Int> = []
-                hostErrors(p, { result = waitingOn(turns, { __bytesToList(__netReadChunkedBytes(id)) }) })
                 return ZBytes(result)
             }
             "__netWriteBytes" -> {
@@ -4470,15 +4470,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let action = fnArg(a[0], "__ensure", p)
                 let cleanup = fnArg(a[1], "__ensure", p)
                 let savedEnv = here
+                let savedDefers = defers.size
                 match runCatching({ callValue(action, [], p, []) }) {
                     Ok(_) -> callValue(cleanup, [], p, [])
                     Err(message) -> {
-                        // The error goes on as it was (its trace is still there), once [cleanup] has run
+                        // The error goes on as it was (with its trace), once [cleanup] has run
                         let error = takeStopError()
+                        let traced = if error != null { unwound(error, savedDefers) } else { null }
                         here = savedEnv
                         flow = 0
                         callValue(cleanup, [], p, [])
-                        rethrowStop(message, error)
+                        rethrowStop(message, traced)
                     }
                 }
                 return UNIT
@@ -4489,15 +4491,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let savedDepth = callDepth
                 let savedFrames = frames.size
                 let savedTrace = trace.size
+                let savedDefers = defers.size
                 catching += 1
                 let caught = catchingErrors({ callValue(action, [], p, []) })
                 catching -= 1
                 match caught {
                     Ok(_) -> return null
-                    Err(e) -> {
+                    Err(thrown) -> {
                         if exitedInTest {
-                            stop(e.kind, e.message, e.pos)
+                            stop(thrown.kind, thrown.message, thrown.pos)
                         }
+                        let e = if defers.size > savedDefers { unwound(thrown, savedDefers) } else { thrown }
                         here = savedEnv
                         callDepth = savedDepth
                         dropFrames(savedFrames)
@@ -4598,63 +4602,6 @@ fn utf8Encode(text: String): List<Int> {
     return out
 }
 
-// The text of UTF-8 [bytes]. A byte that isn't part of valid UTF-8 becomes U+FFFD, as in the other runtimes
-fn utf8Decode(bytes: List<Int>): String {
-    let out = StringBuilder()
-    var i = 0
-    while i < bytes.size {
-        let c = bytes[i]
-        var size = 0
-        var code = 0
-        if c < 0x80 {
-            size = 1
-            code = c
-        } else if c in 0xC2..0xDF {
-            size = 2
-            code = c and 0x1F
-        } else if c in 0xE0..0xEF {
-            size = 3
-            code = c and 0x0F
-        } else if c in 0xF0..0xF4 {
-            size = 4
-            code = c and 0x07
-        }
-        var valid = size > 0 && i + size <= bytes.size
-        if valid {
-            for k in 1..<size {
-                let b = bytes[i + k]
-                if (b and 0xC0) != 0x80 {
-                    valid = false
-                } else {
-                    code = (code shl 6) or (b and 0x3F)
-                }
-            }
-        }
-        if valid && ((size == 3 && code < 0x800) || (size == 4 && (code < 0x10000 || code > 0x10FFFF)) || code in 0xD800..0xDFFF) {
-            valid = false
-        }
-        if valid {
-            out.append(code.toCharString())
-            i += size
-        } else {
-            out.append(65533.toCharString())
-            i += 1
-        }
-    }
-    return out.toString()
-}
-
 // True for a statement that runs where it is (not a declaration, an import or a test): the kind a debugger stops at
 // and coverage counts
-fn runsAsStatement(s: Stmt): Bool = match s {
-    FnDecl(_) -> false
-    DataDecl(_) -> false
-    EnumDecl(_) -> false
-    ClassDecl(_) -> false
-    TypeAliasDecl(_) -> false
-    ImportStmt(_, _, _, _, _, _) -> false
-    CImportStmt(_, _, _, _, _) -> false
-    FileAnnotation(_, _) -> false
-    TestDecl(_, _, _, _) -> false
-    _ -> true
-}
+fn runsAsStatement(s: Stmt): Bool = !isDeclaration(s)

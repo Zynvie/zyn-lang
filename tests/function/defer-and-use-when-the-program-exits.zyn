@@ -1,0 +1,25 @@
+// exit() runs what defer and use hold back, from the inside out
+import std.system.{exit}
+
+class File(let name: String) {
+    fn close() {
+        println("closed {name}")
+    }
+}
+
+fn leave() {
+    defer { println("left") }
+    File("a").use { f ->
+        println("in {f.name}")
+        File("b").use { g ->
+            // (Nothing catches an exit)
+            println(runCatching({ exit(g.name.length + 2) }))
+        }
+    }
+}
+
+fn main() {
+    defer { println("main is done") }
+    leave()
+    println("not reached")
+}

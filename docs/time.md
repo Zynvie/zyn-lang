@@ -75,6 +75,8 @@ println(isLeapYear(2028))
 println(daysInMonth(2028, 2))
 ```
 
+A `Date` is always a day that exists: `Date(2026, 2, 30)` stops the program, and [`parseDate`](#parsing) gives an `Err` for one, so use that for dates that come from users. Years go from -200000 to 200000.
+
 Dates sort from the earliest to the latest, and so do the other types here: `dates.sorted()`, `tasks.sortedBy { it.due }`.
 
 `dayOfWeek()` gives a `Weekday` (`Monday` to `Sunday`), `dayOfYear()` the day's number in its year (from 1), and `epochDay()` the number of days since 1970-01-01, handy for storing or comparing dates. `plusMonths` and `plusYears` keep the day when they can, and use the month's last day when they can't: a month after January 31 is February 28 (or 29).
@@ -95,7 +97,9 @@ println(moment.toUtc().hour)
 println(moment.until(parseInstant("2026-12-19T12:00:00Z").unwrap()).format())
 ```
 
-Two `DateTime`s at different offsets can be the same moment; compare their `toInstant()` to find out.
+When clocks are put forward for summer time, an hour is skipped: `at` with a time in it gives the time an hour later. When they're put back, an hour happens twice, and `at` gives the first one.
+
+`<`, `>` and `sorted()` put `DateTime`s in the order they happen, whatever their offsets. `==` compares what they show, so the same moment at two offsets isn't equal: compare their `toInstant()` for that.
 
 ## Formatting
 
@@ -125,6 +129,8 @@ println(t.date().format("dd.MM.yy"))
 | `S`, `SS`, `SSS` | Tenths, hundredths, thousandths of a second |
 | `X`, `Z` | The offset: `Z` or `+01:00`; `+0100` |
 | `'text'` | That text as it is (`''` for a `'`) |
+
+Letters that aren't in this table need quotes, so a mistake like `YYYY` stops the program instead of showing up in a date.
 
 ## Parsing
 

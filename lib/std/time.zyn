@@ -12,7 +12,7 @@
 // A length of time, in nanoseconds (up to about 292 years either way). Make one with 5.seconds, 200.milliseconds,
 // ...
 @AsText(parseDuration)
-data Duration(nanos: Int)
+data Duration(nanos: Int where it >= -9_223_372_036_854_775_807)
 
 private let NANOS_PER_MICRO = 1_000
 private let NANOS_PER_MILLI = 1_000_000
@@ -110,7 +110,7 @@ fn parseDuration(text: String): Result<Duration, String> {
             continue
         }
         let start = i
-        while i < chars.size && (chars[i].isDigit() || chars[i] == '.') {
+        while i < chars.size && (isDecimalDigit(chars[i]) || chars[i] == '.') {
             i += 1
         }
         let number = chars.slice(start..<i).joinToString("")
@@ -213,9 +213,9 @@ private fn decimal(value: Int, unit: Int, digits: Int): String {
 
 // ---- The clock ----
 
-// A moment in time: milliseconds since the start of 1970 in UTC
+// A moment in time: milliseconds since the start of 1970 in UTC, from the year -199999 to 199999
 @AsText(parseInstant)
-data Instant(epochMillis: Int)
+data Instant(epochMillis: Int where it in -6_373_525_996_800_000..6_249_223_180_799_999)
 
 // The time now, from the system's clock
 fn now(): Instant = Instant(__epochMillis())
@@ -288,9 +288,12 @@ fn Instant.format(): String = toUtc().format()
 
 // The moment in ISO 8601 text: "2026-12-19T10:15:30Z", "2026-12-19T11:15:30.5+01:00", ... (without an offset it's
 // taken as local time), or what's wrong with it
-fn parseInstant(text: String): Result<Instant, String> = match parseDateTime(text) {
-    Ok(dt) -> Ok(dt.toInstant())
-    Err(e) -> Err(e)
+fn parseInstant(text: String): Result<Instant, String> {
+    let ms = (try parseDateTime(text)).epochMillis()
+    if ms < -6_373_525_996_800_000 || ms > 6_249_223_180_799_999 {
+        return Err("'{text}' isn't between the years -199999 and 199999")
+    }
+    return Ok(Instant(ms))
 }
 
 // ---- Dates ----
@@ -307,10 +310,14 @@ enum Weekday {
 }
 
 // A day on the calendar (the Gregorian one, also before it was used), with no time of day or time zone. [month] and
-// [day] count from 1. parseDate checks a date's numbers; Date(2026, 2, 30) is taken as it is, and plusDays and the
-// others move on from it as from March 2nd
+// [day] count from 1. A date that isn't on it, like Date(2026, 2, 30), stops the program: for one that may be wrong,
+// parseDate gives a Result
 @AsText(parseDate)
-data Date(year: Int, month: Int, day: Int)
+data Date(
+    year: Int where it in -200_000..200_000,
+    month: Int where it in 1..12,
+    day: Int where it in 1..31,
+) where day in 1..daysInMonth(year, month)
 
 private let MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 private let WEEKDAYS: List<Weekday> = [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday]
@@ -373,13 +380,18 @@ fn Date.isAfter(other: Date): Bool = epochDay() > other.epochDay()
 // Compares two dates, so `<`, `>`, `<=` and `>=` work on them: negative if this one is earlier
 operator fn Date.compareTo(other: Date): Int = compareInts(epochDay(), other.epochDay())
 
-// This date at a time of day, as clocks show it where this computer is
-fn Date.at(hour: Int, minute: Int, second: Int = 0): DateTime {
-    let asIfUtc = (epochDay() * 86_400 + hour * 3600 + minute * 60 + second)
-    // The offset at that moment; once more from the moment that gives, in case a summer time change is between them
-    let guess = __utcOffsetSeconds(asIfUtc)
-    let offset = __utcOffsetSeconds(asIfUtc - guess)
-    return DateTime(year, month, day, hour, minute, second, 0, offset)
+// This date at a time of day, as clocks show it where this computer is. A time that summer time skips is that much
+// later (2:30 becomes 3:30), and one that comes twice, when it ends, is the first of the two
+fn Date.at(hour: Int where it in 0..23, minute: Int where it in 0..59, second: Int where it in 0..59 = 0): DateTime {
+    let asIfUtc = epochDay() * 86_400 + hour * 3600 + minute * 60 + second
+    // The offsets a day before and after, which are only different around a change
+    let before = __utcOffsetSeconds(asIfUtc - 86_400)
+    for offset in [before, __utcOffsetSeconds(asIfUtc + 86_400)] {
+        if __utcOffsetSeconds(asIfUtc - offset) == offset {
+            return DateTime(year, month, day, hour, minute, second, 0, offset)
+        }
+    }
+    return Instant((asIfUtc - before) * 1000).toLocal()
 }
 
 // How it prints: as format() gives it
@@ -420,7 +432,16 @@ private fn dateOfEpochDay(days: Int): Date {
 // A date and a time of day, at [offsetSeconds] ahead of UTC (negative: behind), as clocks show it somewhere:
 // localNow(), utcNow(), instant.toLocal(), date.at(9, 30), parseDateTime(...)
 @AsText(parseDateTime)
-data DateTime(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, millis: Int, offsetSeconds: Int)
+data DateTime(
+    year: Int where it in -200_000..200_000,
+    month: Int where it in 1..12,
+    day: Int where it in 1..31,
+    hour: Int where it in 0..23,
+    minute: Int where it in 0..59,
+    second: Int where it in 0..59,
+    millis: Int where it in 0..999,
+    offsetSeconds: Int where it in -64_800..64_800,
+) where day in 1..daysInMonth(year, month)
 
 // Its date
 fn DateTime.date(): Date = Date(year, month, day)
@@ -429,10 +450,15 @@ fn DateTime.date(): Date = Date(year, month, day)
 fn DateTime.dayOfWeek(): Weekday = date().dayOfWeek()
 
 // The moment it is
-fn DateTime.toInstant(): Instant {
+fn DateTime.toInstant(): Instant = Instant(epochMillis())
+
+private fn DateTime.epochMillis(): Int {
     let seconds = date().epochDay() * 86_400 + hour * 3600 + minute * 60 + second - offsetSeconds
-    return Instant(seconds * 1000 + millis)
+    return seconds * 1000 + millis
 }
+
+// Compares the moments they are, so `<`, `>`, `<=`, `>=` and sorting work on them: negative if this one is earlier
+operator fn DateTime.compareTo(other: DateTime): Int = compareInts(epochMillis(), other.epochMillis())
 
 // The same moment [duration] later, at the same offset from UTC: `dateTime + duration`
 operator fn DateTime.plus(duration: Duration): DateTime = toInstant().plus(duration).atOffset(offsetSeconds)
@@ -454,7 +480,7 @@ fn DateTime.toString(): String = format()
 //     mm    minute (00-59)    ss    second (00-59)      SSS   milliseconds
 //     XXX   offset: +01:00, or Z for UTC                Z     offset: +0100      yy    year's last two digits
 //
-// and text in 'single quotes' (two of them for a quote) is written as it is: "dd.MM.yyyy 'at' HH:mm"
+// and text in 'single quotes' (two of them for a quote) is written as it is (other letters without them are an error): "dd.MM.yyyy 'at' HH:mm"
 fn DateTime.format(pattern: String = ""): String {
     if pattern.isEmpty() {
         let base = format("yyyy-MM-dd'T'HH:mm:ss")
@@ -522,17 +548,24 @@ private fn DateTime.field(c: Char, n: Int): String {
         'S' -> pad(millis, 3).substring(0, minOf(n, 3))
         'X' -> if offsetSeconds == 0 { "Z" } else { offsetText(true) }
         'Z' -> offsetText(false)
-        _ -> c.toString().repeat(n)
+        _ -> if c.code < 128 {
+            let meant = if "YD".contains(c) { ": the year is yyyy, the day dd and the month MM" } else { "" }
+            panic("'{c}' isn't a part of a date or time that a pattern can have{meant}. Text in it goes in 'single quotes'")
+        } else {
+            c.toString().repeat(n)
+        }
     }
 }
 
-// +01:00, or +0100 without [colon]
+// +01:00, or +0100 without [colon] (and +00:19:32, as some places had long ago)
 private fn DateTime.offsetText(colon: Bool): String {
     let sign = if offsetSeconds < 0 { "-" } else { "+" }
     let total = if offsetSeconds < 0 { -offsetSeconds } else { offsetSeconds }
     let h = total / 3600
     let m = (total % 3600) / 60
-    return sign + pad(h, 2) + (if colon { ":" } else { "" }) + pad(m, 2)
+    let s = total % 60
+    let between = if colon { ":" } else { "" }
+    return sign + pad(h, 2) + between + pad(m, 2) + if s != 0 { between + pad(s, 2) } else { "" }
 }
 
 // The date and time in ISO 8601 text: "2026-12-19T10:15", "2026-12-19 10:15:30", "2026-12-19T10:15:30.250Z",
@@ -572,7 +605,7 @@ fn parseDateTime(text: String): Result<DateTime, String> {
             let start = r.i
             var digits = 0
             var value = 0
-            while !r.atEnd() && r.peek().isDigit() {
+            while !r.atEnd() && isDecimalDigit(r.peek()) {
                 if digits < 3 {
                     value = value * 10 + (r.peek().code - '0'.code)
                 }
@@ -612,7 +645,20 @@ fn parseDateTime(text: String): Result<DateTime, String> {
                 Err(e) -> return Err(e)
             }
         }
-        offset = (h * 3600 + m * 60) * (if z == '-' { -1 } else { 1 })
+        if !r.atEnd() && r.peek() == ':' {
+            r.i += 1
+        }
+        var s = 0
+        if !r.atEnd() {
+            s = match r.number(2, "offset's seconds", 0, 59) {
+                Ok(v) -> v
+                Err(e) -> return Err(e)
+            }
+        }
+        offset = (h * 3600 + m * 60 + s) * (if z == '-' { -1 } else { 1 })
+        if offset < -64_800 || offset > 64_800 {
+            return Err("The offset can't be more than 18 hours")
+        }
     } else {
         return Err(r.unexpected())
     }
@@ -623,6 +669,8 @@ fn parseDateTime(text: String): Result<DateTime, String> {
 }
 
 private fn DateTime.withMillis(ms: Int): DateTime = DateTime(year, month, day, hour, minute, second, ms, offsetSeconds)
+
+private fn isDecimalDigit(c: Char): Bool = c >= '0' && c <= '9'
 
 // Reads dates and times, saying where they're wrong
 private class DateReader(let s: List<Char>) {
@@ -649,7 +697,7 @@ private class DateReader(let s: List<Char>) {
     fn number(digits: Int, what: String, low: Int, high: Int): Result<Int, String> {
         let start = i
         var value = 0
-        while i < s.size && s[i].isDigit() && (i - start < digits || what == "year") {
+        while i < s.size && isDecimalDigit(s[i]) && i - start < (if what == "year" { 8 } else { digits }) {
             value = value * 10 + (s[i].code - '0'.code)
             i += 1
         }
@@ -668,7 +716,7 @@ private class DateReader(let s: List<Char>) {
             sign = if peek() == '-' { -1 } else { 1 }
             i += 1
         }
-        let year = match number(4, "year", 0, 999_999_999) {
+        let year = match number(4, "year", 0, 200_000) {
             Ok(v) -> v * sign
             Err(e) -> return Err(e)
         }
@@ -714,6 +762,9 @@ private fn floorDiv(a: Int, b: Int): Int {
 }
 
 // The remainder that goes with floorDiv: never negative for a positive [b]
-private fn floorMod(a: Int, b: Int): Int = a - floorDiv(a, b) * b
+private fn floorMod(a: Int, b: Int): Int {
+    let rest = a % b
+    return if rest != 0 && (rest < 0) != (b < 0) { rest + b } else { rest }
+}
 
 private fn minOf(a: Int, b: Int): Int = if a < b { a } else { b }
