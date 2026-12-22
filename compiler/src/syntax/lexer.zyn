@@ -313,8 +313,18 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
     // True if the next non-blank line starts with an operator that continues the previous line
     fn nextLineContinues(): Bool {
         var i = current
-        while i < chars.size && (chars[i] == ' ' || chars[i] == '\t' || chars[i] == '\r' || chars[i] == '\n') {
-            i += 1
+        while true {
+            while i < chars.size && (chars[i] == ' ' || chars[i] == '\t' || chars[i] == '\r' || chars[i] == '\n') {
+                i += 1
+            }
+            // A comment line between `.a()` and `.b()` doesn't end the expression: look past it
+            if i + 1 < chars.size && chars[i] == '/' && chars[i + 1] == '/' {
+                while i < chars.size && chars[i] != '\n' {
+                    i += 1
+                }
+            } else {
+                break
+            }
         }
         if i >= chars.size {
             return false

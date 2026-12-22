@@ -590,6 +590,50 @@ ZynVal zs_fn___catch__v(ZynVal action, int line) {
 }
 
 /**
+ * Runs [action], then [after], even if [action] fails: then the error goes on as it was, with where it happened,
+ * once [after] has run. For cleanup in the standard library that must happen however a block ends.
+ */
+void zs_fn___ensure__vv(ZynVal action, ZynVal after, int line) {
+    Catcher frame;
+    frame.outer = catcher;
+    frame.test = false;
+    int64_t depth = zyn_depth;
+    ZynFrame* top = zyn_top;
+    if (setjmp(frame.jump) == 0) {
+        catcher = &frame;
+        zyn_call(action, NULL, line);
+        catcher = frame.outer;
+        zyn_call(after, NULL, line);
+        return;
+    }
+    catcher = frame.outer;
+    zyn_depth = depth;
+    zyn_top = top;
+    char* message = caught;
+    char* whole = caught_full;
+    caught = NULL;
+    caught_full = NULL;
+    zyn_call(after, NULL, line);
+    Catcher* c = catcher;
+    if (c != NULL) {
+        free(caught);
+        free(caught_full);
+        caught_full = whole;
+        if (c->test) {
+            caught = strdup(whole);
+            free(message);
+        } else {
+            caught = message;
+        }
+        longjmp(c->jump, 1);
+    }
+    fflush(stdout);
+    fprintf(stderr, "%s\n", whole);
+    fflush(stderr);
+    exit(70);
+}
+
+/**
  * Runs a task's [action] on this (new) thread. Null if it went well, or the message of the error that stopped it
  * (malloc'd), with the whole error (with where it happened) in [*full].
  */

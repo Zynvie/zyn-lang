@@ -51,6 +51,27 @@ http.info("GET /users")
 cache.warn("Miss for users:1")
 ```
 
+## Context for a block
+
+`withLogContext` adds fields to every line logged while its block runs, including lines from the [tasks](concurrent.md) the block starts. A server handling many requests at once can give each request's lines its id, so they can be picked out later:
+
+```zyn
+import std.log.{logInfo, setLogTime, setLogOutput, withLogContext}
+
+setLogTime(false)
+setLogOutput({ line -> println(line) })
+
+withLogContext(["request": "7f3a", "user": "Ada Lovelace"]) {
+    logInfo("Order placed")
+    withLogContext(["step": 2]) {
+        logInfo("Paid")
+    }
+}
+logInfo("Next")
+```
+
+Each field goes at the end of the line as `name=value`, with the value in quotes if it has a space, a quote or an `=` in it. A block inside another has the fields of both, and a name given again takes its new value. The fields end with the block, even when the block fails, and the block's value is what `withLogContext` gives. A [Secret](serialization.md#secrets) shows as `***`, like everywhere else.
+
 ## Where lines go
 
 `setLogTime(false)` leaves the date and time out of each line (for tests, or a system that adds its own). `setLogOutput` sends each line to a function instead of the error output, to write it to a file, say. `setLogOutput({ line -> eprintln(line) })` goes back.

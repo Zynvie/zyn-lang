@@ -1,0 +1,22 @@
+// Type arguments go to the first type parameters, and the rest are worked out from the arguments
+fn convert<R, T>(value: T, how: (T) -> R): R = how(value)
+
+fn pairOf<A, B>(a: A, b: B): Pair<A, B> = Pair(a, b)
+
+class Box {
+    fn put(item: String): String = "put {item}"
+}
+
+// An extension with a method's name is used when the call gives type arguments the method doesn't take
+fn Box.put<T>(item: T, show: (T) -> String): String = "put typed {show(item)}"
+
+fn main() {
+    let n: Int? = convert<Int?>("42", { s -> s.toIntOrNull() })
+    println(n)
+    println(convert<String, Int>(7, { i -> "#{i}" }))
+    let p = pairOf<Any>(1, "b")
+    println(p)
+    let box = Box()
+    println(box.put("plain"))
+    println(box.put<Int>(5, { i -> "{i * 2}" }))
+}

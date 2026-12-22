@@ -177,6 +177,19 @@ println('Ω'.isLetter())
 println('٣'.isDigit())
 ```
 
+### Naming styles
+
+`words()` splits a name into its words however it's written, and `toSnakeCase()`, `toKebabCase()`, `toCamelCase()` and `toPascalCase()` write them in another style: for turning field names into keys, flags or column names. A capital letter starts a word, except in a run of capitals, so `HTTPServer` is `HTTP` and `Server`:
+
+```zyn
+println("userAccountID".words())
+println("userAccountID".toSnakeCase())
+println("HTTPServer".toKebabCase())
+println("max_retry_count".toCamelCase())
+println("max-retry count".toPascalCase())
+println("fontSize".toSnakeCase().uppercase())
+```
+
 ## Converting
 
 Anything can become a string with interpolation or `toString()`. Strings become numbers with `toInt()` and `toFloat()`, which return a [`Result`](errors.md), or with `toIntOrNull()` and `toFloatOrNull()`, which return `null` if the text isn't a number:

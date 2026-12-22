@@ -1321,8 +1321,15 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         if value is Record {
             return value.values.isNotEmpty()
         }
+        // A Secret shows only "***": what it holds isn't listed
+        if value is ZObject && isSecret(value) {
+            return false
+        }
         return value is ZObject || value is ZRange
     }
+
+    // std's Secret, the one class that implements __Revealable
+    fn isSecret(value: ZObject): Bool = value.klass.interfaces.any({ c -> c.name == "__Revealable" })
 
     // A value's parts: a list's items, a map's entries, a record's or object's fields
     fn childrenOf(value: Any?): List<Variable> {
@@ -1340,7 +1347,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             for k in 0..<value.values.size {
                 result.add(Variable(if k < names.size { names[k] } else { "{k}" }, value.values[k]))
             }
-        } else if value is ZObject {
+        } else if value is ZObject && !isSecret(value) {
             for name, slot in value.fields {
                 result.add(Variable(name, slot.value))
             }

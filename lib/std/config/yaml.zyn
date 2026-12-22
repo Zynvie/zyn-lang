@@ -1155,16 +1155,16 @@ fn decodeYaml<T>(text: String, schema: Schema<T>): Result<T, String> {
 // The T this value holds, or what's wrong with it and where
 fn Yaml.decode<T>(schema: Schema<T>): Result<T, String> = fromPlain<T>(plainYaml(this))
 
-// The value as a YAML document (a data type's fields become its keys)
-fn T.toYaml<T>(schema: Schema<T>): String = this.toYamlValue(schema).toYaml()
+// The value as a YAML document (a data type's fields become its keys). A Secret in it is a compile error, unless [revealSecrets] says to write its value
+fn T.toYaml<T>(revealSecrets: Bool = false, schema: Schema<T>): String = this.toYamlValue(revealSecrets, schema).toYaml()
 
-// The value as a Yaml value
-fn T.toYamlValue<T>(schema: Schema<T>): Yaml {
+// The value as a Yaml value. A Secret in it is a compile error, unless [revealSecrets] says to write its value
+fn T.toYamlValue<T>(revealSecrets: Bool = false, schema: Schema<T>): Yaml {
     let value: Any? = this
     if value is Yaml {
         return value
     }
-    return yamlOf(this.toPlain(schema))
+    return yamlOf(this.toPlain(revealSecrets, schema))
 }
 
 private fn plainYaml(value: Yaml): Any? = match value {

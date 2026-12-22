@@ -5,13 +5,13 @@
 
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{labels, isRecordName, Stmt, Expr, TypeRef, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, functionTypeText}
-import report.{stop, catchingErrors, StopError, TraceFrame, traceTypeName, isStdCode}
+import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, isStdCode}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
 import std.io.{inputReady, readInput, readLine}
 import std.math.{abs, acos, asin, atan, atan2, ceil, cos, exp, floor, log, log10, maxOf, minOf, pow, round, sin, sqrt, tan}
 import std.system.{env, executablePath, exit}
-import std.terminal.{isTerminal, __terminalSize}
+import std.terminal.{isTerminal, __terminalSize, __readHiddenLine}
 import std.concurrent.{Condition, Lock, cpuCount, spawn}
 import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
@@ -2745,7 +2745,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 // An enum's fields can't be read with a dot, so a call on a variant goes to an extension function
                 // even when the variant has a field with that name (as the type checker decided)
                 var ext: Fn? = null
-                if obj is Record && obj.shape.isVariant {
+                if (obj is Record && obj.shape.isVariant) || loader.extensionOverMethod.contains(c.id) {
                     ext = findExtension(name, obj, here)
                 }
                 let e = ext
@@ -2986,6 +2986,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("env", 1, 1)
         function("executablePath", 0, 0)
         function("isTerminal", 0, 0)
+        function("__readHiddenLine", 0, 0)
         function("__terminalSize", 0, 0)
         function("readLine", 0, 0)
         function("inputReady", 0, 0)
@@ -3014,6 +3015,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__deleteFile", 1, 1)
         function("__runCommand", 2, 2)
         function("__catch", 1, 1)
+        function("__ensure", 2, 2)
         function("__runAttached", 2, 2)
         function("__startProcess", 2, 2)
         function("__processWrite", 2, 2)
@@ -3042,6 +3044,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__conditionWait", 2, 2)
         function("__conditionNotify", 2, 2)
         function("__cpuCount", 0, 0)
+        function("__taskId", 0, 0)
         function("__netConnect", 3, 3)
         function("__netSetTimeout", 2, 2)
         function("__netStartTls", 2, 2)
@@ -4006,6 +4009,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "env" -> return env(strArg(a[0], "env", p))
             "executablePath" -> return executablePath()
             "isTerminal" -> return isTerminal()
+            "__readHiddenLine" -> return if debugger != null { null } else { waitingOn(turns, { __readHiddenLine() }) }
             "__terminalSize" -> return anyList(__terminalSize())
             // A debugger's messages come on the input, so the program sees it as ended
             "readLine" -> return if debugger != null { null } else { waitingOn(turns, { readLine() }) }
@@ -4209,6 +4213,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 return UNIT
             }
             "__cpuCount" -> return cpuCount()
+            "__taskId" -> return taskId
             "__netConnect" -> {
                 let host = strArg(a[0], "connect", p)
                 let port = intArg(a[1], "connect", p)
@@ -4292,6 +4297,23 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__rangeFirst" -> return rangeArg(a[0], "random", p).first
             "__rangeLast" -> return rangeArg(a[0], "random", p).last
             "__rangeStep" -> return rangeArg(a[0], "random", p).step
+            "__ensure" -> {
+                let action = fnArg(a[0], "__ensure", p)
+                let cleanup = fnArg(a[1], "__ensure", p)
+                let savedEnv = here
+                match runCatching({ callValue(action, [], p, []) }) {
+                    Ok(_) -> callValue(cleanup, [], p, [])
+                    Err(message) -> {
+                        // The error goes on as it was (its trace is still there), once [cleanup] has run
+                        let error = takeStopError()
+                        here = savedEnv
+                        flow = 0
+                        callValue(cleanup, [], p, [])
+                        rethrowStop(message, error)
+                    }
+                }
+                return UNIT
+            }
             "__catch" -> {
                 let action = fnArg(a[0], "runCatching", p)
                 let savedEnv = here

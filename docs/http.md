@@ -107,6 +107,36 @@ server.stop()
 
 Routes are tried in the order they were added. A path that no route has gets 404 Not Found (`notFound` sets a handler for those), and one that has routes but not for the request's method gets 405 Method Not Allowed. A GET route answers HEAD requests too. With `files("/static", "public")`, `/static/css/site.css` gets the file `public/css/site.css`, with the `Content-Type` its extension calls for; a folder gets its `index.html`, and paths with `..` get 404, so nothing outside the folder is served.
 
+## Typed bodies
+
+Most APIs send and take JSON. A route with a type argument reads the request's body into that type first, using [automatic serialization](serialization.md), so the handler gets a value instead of text to pick apart. A body that doesn't fit (not JSON, a field missing, a field of the wrong type) gets 400 Bad Request saying what's wrong, and the handler isn't called. `toJsonResponse` makes a response with a value as its JSON body:
+
+```zyn
+import std.http.*
+
+data NewUser(name: String, age: Int)
+data User(id: Int, name: String, age: Int)
+
+let users = mutableListOf<User>()
+let router = Router()
+    .get("/users", { _ -> users.toList().toJsonResponse() })
+    .post<NewUser>("/users") { request, user ->
+        let made = User(users.size + 1, user.name, user.age)
+        users.add(made)
+        made.toJsonResponse(201)
+    }
+
+let server = startServer(0, router.handler()).unwrap()
+println(httpPostJson<User>("{server.url()}/users", NewUser("Ada", 36)))
+println(httpPost("{server.url()}/users", "\{\"name\": \"Grace\"\}", "application/json").unwrap().body)
+println(httpGetJson<List<User>>("{server.url()}/users"))
+server.stop()
+```
+
+`post<T>`, `put<T>` and `patch<T>` take a typed body; the routes without a type argument work as before, side by side with these. `request.decode<T>()` reads a body the same way in any handler, and `response.decode<T>()` reads a response's.
+
+On the client's side, `httpGetJson<T>(url)` gets a URL and reads the response's body into a `T`, and `httpPostJson<T>(url, body)`, `httpPutJson` and `httpPatchJson` send `body` as JSON too. Each gives `Err` if there was no response, if its status isn't 2xx (with the status and the start of the body), or if the body isn't a `T`. Like every encoder, they and `toJsonResponse` won't write a [Secret](serialization.md#secrets) unless told to with `revealSecrets = true`.
+
 ## Running a server
 
 For a program that is only a server, `serve` starts one and runs until the program is stopped:
@@ -167,6 +197,6 @@ test "notes can be added and read" {
 }
 ```
 
-The client has `get`, `head`, `delete`, `post`, `put` and `patch` (the last three take a body, and a `contentType` that is plain text unless you say otherwise), and `request(method, path, body)` for any other method. A path can have a query string (`/search?q=zyn&page=2`), which the request's `query` gets as a server would give it. `headers = ["Accept": "text/html"]` adds headers to one request, and `client.defaultHeaders["Authorization"] = "Bearer abc"` to every request after it.
+The client has `get`, `head`, `delete`, `post`, `put` and `patch` (the last three take a body, and a `contentType` that is plain text unless you say otherwise), and `request(method, path, body)` for any other method. `postJson(path, value)`, `putJson` and `patchJson` send a value as JSON, for routes with [typed bodies](#typed-bodies). A path can have a query string (`/search?q=zyn&page=2`), which the request's `query` gets as a server would give it. `headers = ["Accept": "text/html"]` adds headers to one request, and `client.defaultHeaders["Authorization"] = "Bearer abc"` to every request after it.
 
 Where a server would answer 500 when a handler fails, the test client lets the failure through, so the test fails and shows where. For a handler that isn't a router, `TestClient(handler)` makes a client for any `(HttpRequest) -> HttpResponse`.

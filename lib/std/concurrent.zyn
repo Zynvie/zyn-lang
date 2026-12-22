@@ -45,8 +45,62 @@ class Task<T>(protected let handle: Any, protected let value: MutableList<T>) {
 // that fails while nothing awaits it stops the program when the program ends.
 fn spawn<T>(action: () -> T): Task<T> {
     let value = mutableListOf<T>()
-    let handle = __spawn({ value.add(action()) })
+    let passed = PASSED.lock.withLock({ PASSED.byTask[__taskId()] })
+    if passed == null {
+        return Task(__spawn({ value.add(action()) }), value)
+    }
+    let handle = __spawn({
+        let id = __taskId()
+        PASSED.lock.withLock({ PASSED.byTask[id] = passed })
+        __ensure({ value.add(action()) }, { PASSED.lock.withLock({ PASSED.byTask.remove(id) }) })
+    })
     return Task(handle, value)
+}
+
+// ---- Values tasks pass on ----
+
+// Values a task passes on to the tasks it starts, by task: what std.log's withLogContext adds, say
+private class Passed {
+    let lock = Lock()
+    let byTask = mutableMapOf<Int, Map<String, Any?>>()
+}
+
+private let PASSED = Passed()
+
+// Puts back the values task [id] had before
+private fn putBack(id: Int, values: Map<String, Any?>?) {
+    if values == null {
+        PASSED.byTask.remove(id)
+    } else {
+        PASSED.byTask[id] = values
+    }
+}
+
+// The value under [key] that this task has, from __withTaskValue here or in a task that started it, or null
+fn __taskValue(key: String): Any? {
+    let values = PASSED.lock.withLock({ PASSED.byTask[__taskId()] }) ?? return null
+    return values[key]
+}
+
+// Runs [block] with [value] under [key] for this task and the tasks it starts meanwhile, then puts back what was
+// there before
+fn __withTaskValue<R>(key: String, value: Any?, block: () -> R): R {
+    let id = __taskId()
+    let before = PASSED.lock.withLock({
+        let old = PASSED.byTask[id]
+        let changed = mutableMapOf<String, Any?>()
+        if old != null {
+            for k, v in old {
+                changed[k] = v
+            }
+        }
+        changed[key] = value
+        PASSED.byTask[id] = changed
+        old
+    })
+    let result = mutableListOf<R>()
+    __ensure({ result.add(block()) }, { PASSED.lock.withLock({ putBack(id, before) }) })
+    return result[0]
 }
 
 // Waits for every task and gives their values, in order
@@ -121,12 +175,9 @@ class Lock {
 // Runs [action] while holding the lock, and gives its value. The lock is let go even if [action] fails.
 fn Lock.withLock<T>(action: () -> T): T {
     lock()
-    let result = runCatching(action)
-    unlock()
-    return match result {
-        Ok(value) -> value
-        Err(error) -> panic(error)
-    }
+    let value = mutableListOf<T>()
+    __ensure({ value.add(action()) }, { unlock() })
+    return value[0]
 }
 
 // Lets tasks wait until something changes. Wait while holding [lock]: wait() lets go of it while waiting, and

@@ -1678,6 +1678,10 @@ public class ZynDebug {
             sb.append("]");
             return;
         }
+        if (isSecret(o)) {
+            sb.append("***");
+            return;
+        }
         if (isZynClass(o.referenceType())) {
             // Dog(name=Rex, energy=10)
             sb.append(simpleName(type)).append("(");
@@ -1862,8 +1866,14 @@ public class ZynDebug {
     }
 
     // An object's fields (also its superclasses'), but not static ones or the compiler's own
+    // std's Secret, the one class that implements __Revealable: shown as "***", with nothing in it listed
+    static boolean isSecret(ObjectReference o) {
+        return o.referenceType() instanceof ClassType c && c.allInterfaces().stream().anyMatch(i -> i.name().endsWith("__Revealable"));
+    }
+
     List<Var> fieldsOf(ObjectReference o) {
         List<Var> result = new ArrayList<>();
+        if (isSecret(o)) return result;
         List<ReferenceType> chain = new ArrayList<>();
         ReferenceType at = o.referenceType();
         while (at != null && !at.name().equals("java.lang.Object")) {

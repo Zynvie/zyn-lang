@@ -230,9 +230,48 @@ Err(name: missing: set it with --name)
 
 - **The file** is named by the first argument, and must exist when it's given. Leave it out to read only the environment and flags.
 - **Environment variables** are read when `envPrefix` is given: `SHOP_DATABASE_POOL_SIZE` sets `database.poolSize` for the prefix `"SHOP"`.
+- **A `.env` file** in the folder the program runs in, if there is one, adds variables of its own when `envPrefix` is given: a line for each, like `SHOP_API_KEY=sk-test-4f9a`, with `#` comments. The real environment goes over it. It's where the keys for running a program on your own computer go, kept out of git with a `.gitignore` line; `envFile = "dev.env"` reads another file, and `envFile = ""` none. `readEnvFile(path)` reads one into a map.
 - **Flags** come from `flags`, usually `args()`: `--database.pool-size=50`, `--database.pool-size 50`, or `--debug` alone for `true`. An unknown flag is an error that lists the ones there are.
 
 Text from the environment and flags is read as the number, `Bool`, enum or list (split at commas) the field needs, and an error says where the bad value came from.
+
+## Secrets
+
+A `Secret<T>` holds a value that must never be shown, like an API key or a password. Printed, logged, put in a string, shown by a failed `assert`, in the REPL or in the debugger, it's `***`. `reveal()` gives the value, for the one place that needs it. A config file, an environment variable or a flag fills a `Secret` field like any other, and a value that's wrong doesn't show in the error:
+
+```zyn
+import std.config.{loadConfig}
+import std.fs.{writeFile}
+
+data Api(url: String, key: Secret<String>)
+
+data Config(name: String, api: Api, pin: Secret<Int>? = null)
+
+writeFile("app.toml", "name = \"shop\"\n\n[api]\nurl = \"https://api.example.com\"\nkey = \"sk-live-4f9a\"\n").unwrap()
+
+let config = loadConfig<Config>("app.toml").unwrap()
+println(config)
+println("Calling {config.api.url} with {config.api.key}")
+println(config.api.key.reveal().length)
+println(loadConfig<Config>("app.toml", flags = ["--pin=12ab"]))
+```
+
+```
+Config(name=shop, api=Api(url=https://api.example.com, key=***), pin=null)
+Calling https://api.example.com with ***
+12
+Err(pin (from --pin): expected an Int, found a string)
+```
+
+Writing a value that holds a `Secret` with `toJson`, `toToml`, `toYaml`, `toCsv` or `toPlain` is a compile error, which says where the `Secret` is:
+
+```
+'toJson' would write the Secret at api.key in a Config, showing its value: pass revealSecrets = true to write it
+```
+
+`config.toJson(revealSecrets = true)` writes its value: say so only where that's meant, like saving the settings back to their file. A generic function that writes values it gets a `Schema<T>` for can't be checked this way, so writing a `Secret` there without `revealSecrets = true` stops the program instead.
+
+Two `Secret`s are equal only if they're the same one: `a.reveal() == b.reveal()` compares their values.
 
 ## What can't be serialized
 

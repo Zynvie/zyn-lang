@@ -1,15 +1,22 @@
-// std.terminal: colors and styles for text in a terminal, and the terminal's size.
+// std.terminal: colors and styles for text in a terminal, questions to answer, progress bars and spinners, and the
+// terminal's size.
 //
-//     import std.terminal.{red, bold, terminalSize}
+//     import std.terminal.{red, bold, ask, confirm}
 //
 //     println("{red("error")}: {bold("disk full")}")
+//     let name = ask("Project name", default = "hello")
+//     if confirm("Create {name}?", default = true) { ... }
 //
 // Colors are only added when the output goes to a terminal: piped into a file or another program, the text stays
 // plain. The NO_COLOR environment variable turns them off and FORCE_COLOR on, and setColors() decides for the program.
 //
 // Built in: isTerminal() is true when the output goes to a terminal.
 
+import std.concurrent.{Lock, spawn}
+import std.io.{readLine}
 import std.system.{env}
+import std.math.{maxOf, minOf}
+import std.time.{sleep, milliseconds}
 
 // The colors a terminal knows. Rgb is any color, for the terminals that show 16 million (most of today's)
 enum Color {
@@ -203,4 +210,261 @@ fn hideCursor() {
 
 fn showCursor() {
     print("{ESC}[?25h")
+}
+
+// ---- Questions ----
+
+// Asks [question] and gives the answer typed, without spaces around it. [default] is the answer when nothing is
+// typed, shown in brackets. [check] gives what's wrong with an answer (or null when it's fine), and the question is
+// asked again:
+//
+//     let port = ask("Port", default = "8080", check = { a -> if a.toIntOrNull() == null { "a number, like 8080" } else { null } })
+//
+// Answers can be piped in too, one a line. When the output isn't a terminal, each answer is written after its
+// question, so what was asked and answered can be read back. If the input ends first, this gives [default], or fails
+// without one.
+fn ask(question: String, default: String? = null, check: (String) -> String? = { _ -> null }): String {
+    while true {
+        print(if default == null { "{question}: " } else { "{question} {dim("[" + default + "]")}: " })
+        let typed = readLine()
+        if typed == null {
+            println()
+            return default ?? panic("The input ended before '{question}' was answered")
+        }
+        if !isTerminal() {
+            println(typed)
+        }
+        let answer = if typed.trim().isEmpty() && default != null { default } else { typed.trim() }
+        if answer.isEmpty() {
+            continue
+        }
+        let wrong = check(answer)
+        if wrong == null {
+            return answer
+        }
+        println(red("  Not that: {wrong}"))
+    }
+    panic("unreachable")
+}
+
+// Asks [question] without showing what's typed, for a password or a key, and gives it as a Secret (which prints as
+// ***). Asks again until something is typed. Like ask, it fails if the input ends first.
+fn askSecret(question: String): Secret<String> {
+    while true {
+        print("{question}: ")
+        let typed = __readHiddenLine() ?? panic("The input ended before '{question}' was answered")
+        if !isTerminal() {
+            println()
+        }
+        if typed.isNotEmpty() {
+            return Secret(typed)
+        }
+    }
+    panic("unreachable")
+}
+
+// Asks a yes or no question: y or yes, n or no (in any case). [default] is the answer when nothing is typed, shown as
+// [Y/n] or [y/N]. Like ask, it gives [default] if the input ends first, or fails without one.
+fn confirm(question: String, default: Bool? = null): Bool {
+    let choices = if default == true { "Y/n" } else if default == false { "y/N" } else { "y/n" }
+    while true {
+        print("{question} {dim("[" + choices + "]")} ")
+        let typed = readLine()
+        if typed == null {
+            println()
+            return default ?? panic("The input ended before '{question}' was answered")
+        }
+        if !isTerminal() {
+            println(typed)
+        }
+        let answer = typed.trim().lowercase()
+        if answer == "y" || answer == "yes" {
+            return true
+        }
+        if answer == "n" || answer == "no" {
+            return false
+        }
+        if answer.isEmpty() && default != null {
+            return default
+        }
+        println(red("  Not that: answer y or n"))
+    }
+    panic("unreachable")
+}
+
+// Asks [question] with [options] to choose from, numbered from 1, and gives the one chosen: by its number, or by
+// what [show] gives for it (in any case). [default] is the index of the one chosen when nothing is typed. Like ask,
+// it gives that if the input ends first, or fails without one.
+fn choose<T>(question: String, options: List<T>, show: (T) -> String = { o -> "{o}" }, default: Int? = null): T {
+    if options.isEmpty() {
+        panic("choose needs options to choose from")
+    }
+    if default != null && (default < 0 || default >= options.size) {
+        panic("The default for choose is an index of the options, 0 to {options.size - 1}, but it's {default}")
+    }
+    let names = options.map(show)
+    println(question)
+    for i, name in names {
+        println("  {dim("{i + 1})")} {name}")
+    }
+    let index = ask("Choose 1 to {options.size}", default = if default == null { null } else { "{default + 1}" }, check = { a ->
+        if chosenIndex(a, names) == null { "a number from 1 to {names.size}, or one of the names" } else { null }
+    })
+    return options[chosenIndex(index, names) ?? 0]
+}
+
+private fn chosenIndex(answer: String, names: List<String>): Int? {
+    let n = answer.toIntOrNull()
+    if n != null {
+        return if n >= 1 && n <= names.size { n - 1 } else { null }
+    }
+    let i = names.map({ name -> name.lowercase() }).indexOf(answer.lowercase())
+    return if i < 0 { null } else { i }
+}
+
+// ---- Progress ----
+
+// A bar that shows how much of some work is done, like `Copying ███████░░░░░░░ 48% 120/250 · 6s left`. It's drawn
+// again in place as the work goes on, at most every tenth of a second. When the output isn't a terminal, it writes
+// one line when the work is done, instead. Tasks running at once can all advance it.
+//
+//     let bar = ProgressBar(files.size, "Copying")
+//     for f in files {
+//         copy(f)
+//         bar.advance()
+//     }
+//     bar.done()
+//
+// withProgress calls done() itself.
+class ProgressBar(let total: Int, let label: String = "") {
+    private let lock = Lock()
+    private var count = 0
+    private var finished = false
+    private var drawnAt = -1000000000
+    private var drawnPercent = -1
+    private let started = __monotonicNanos()
+
+    // How much is done so far
+    fn current(): Int = lock.withLock({ count })
+
+    // Counts [by] more as done
+    fn advance(by: Int = 1) {
+        lock.withLock({ change(count + by) })
+    }
+
+    // Sets how much is done
+    fn set(done: Int) {
+        lock.withLock({ change(done) })
+    }
+
+    // Ends the bar: it's drawn one last time, and the next output goes on the next line. Only the first call does
+    // anything
+    fn done() {
+        lock.withLock({
+            if !finished {
+                finished = true
+                if isTerminal() {
+                    draw()
+                    println()
+                } else {
+                    let name = if label.isEmpty() { "Done" } else { label }
+                    println(if count >= total { "{name}: done ({count}/{total})" } else { "{name}: stopped at {count}/{total}" })
+                }
+            }
+        })
+    }
+
+    private fn change(done: Int) {
+        if finished {
+            return
+        }
+        count = maxOf(0, done)
+        if !isTerminal() {
+            return
+        }
+        let now = __monotonicNanos()
+        if percent() != drawnPercent || now - drawnAt >= 100_000_000 {
+            draw()
+            drawnAt = now
+        }
+    }
+
+    private fn percent(): Int = if total <= 0 { 100 } else { minOf(100, count * 100 / total) }
+
+    private fn draw() {
+        drawnPercent = percent()
+        let numbers = "{drawnPercent.toString().padStart(3)}% {count}/{total}{timeLeft()}"
+        let name = if label.isEmpty() { "" } else { label + " " }
+        let width = maxOf(10, minOf(40, terminalWidth() - visibleLength(name) - numbers.length - 2))
+        let filled = width * drawnPercent / 100
+        print("\r{ESC}[2K{name}{green("█".repeat(filled))}{dim("░".repeat(width - filled))} {numbers}")
+    }
+
+    // " · 6s left", once there's been long enough to tell
+    private fn timeLeft(): String {
+        let spent = __monotonicNanos() - started
+        if finished || count <= 0 || count >= total || spent < 1_000_000_000 {
+            return ""
+        }
+        let seconds = spent / count * (total - count) / 1_000_000_000
+        let left = if seconds >= 3600 { "{seconds / 3600}h {seconds % 3600 / 60}m" } else if seconds >= 60 { "{seconds / 60}m {seconds % 60}s" } else { "{seconds}s" }
+        return " · {left} left"
+    }
+}
+
+// Runs [block] with a ProgressBar for [total] steps, and ends the bar after it, even if it fails. Gives what [block]
+// gives:
+//
+//     withProgress(urls.size, "Downloading") { bar ->
+//         urls.mapConcurrently({ u -> fetch(u).also({ bar.advance() }) })
+//     }
+fn withProgress<R>(total: Int, label: String, block: (ProgressBar) -> R): R {
+    let bar = ProgressBar(total, label)
+    let result = mutableListOf<R>()
+    __ensure({ result.add(block(bar)) }, { bar.done() })
+    return result[0]
+}
+
+// Runs [action] on each item, with a progress bar that counts them
+fn List<T>.forEachWithProgress<T>(label: String, action: (T) -> Unit) {
+    let items = this
+    withProgress(items.size, label) { bar ->
+        for item in items {
+            action(item)
+            bar.advance()
+        }
+    }
+}
+
+// Runs [block] with a spinner next to [label] while it works, for work that takes a while and doesn't know how
+// far along it is. Then the line says ✓ (or ✗ if [block] failed). Gives what [block] gives. When the output isn't a
+// terminal, it writes the label once, instead. Best for work that doesn't write output of its own meanwhile.
+fn withSpinner<R>(label: String, block: () -> R): R {
+    let result = mutableListOf<R>()
+    if !isTerminal() {
+        println("{label}...")
+        __ensure({ result.add(block()) }, {})
+        return result[0]
+    }
+    let lock = Lock()
+    var running = true
+    var ok = false
+    let spinner = spawn({
+        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        var i = 0
+        while lock.withLock({ running }) {
+            print("\r{ESC}[2K{cyan(frames[i % frames.size])} {label}")
+            i += 1
+            sleep(80.milliseconds)
+        }
+    })
+    __ensure({
+        result.add(block())
+        ok = true
+    }, {
+        lock.withLock({ running = false })
+        spinner.await()
+        println("\r{ESC}[2K{if ok { green("✓") } else { red("✗") }} {label}")
+    })
+    return result[0]
 }

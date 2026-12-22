@@ -1,0 +1,46 @@
+import std.http.{Router, testClient, textResponse, toJsonResponse, startServer, httpGetJson, httpPostJson}
+
+data NewUser(name: String, age: Int)
+data User(id: Int, name: String, age: Int)
+
+fn main() {
+    let users = mutableListOf<User>()
+    let router = Router()
+        .get("/users", { _ -> users.toList().toJsonResponse() })
+        .post<NewUser>("/users") { request, user ->
+            let made = User(users.size + 1, user.name, user.age)
+            users.add(made)
+            made.toJsonResponse(201)
+        }
+        .put<NewUser>("/users/:id") { request, user ->
+            let id = request.params["id"]?.toIntOrNull() ?? 0
+            if id < 1 || id > users.size {
+                textResponse("No user {id}", 404)
+            } else {
+                users[id - 1] = User(id, user.name, user.age)
+                users[id - 1].toJsonResponse()
+            }
+        }
+        // The plain form still works next to the typed one
+        .post("/echo", { request -> textResponse(request.body) })
+
+    let client = testClient(router)
+    let made = client.postJson("/users", NewUser("Ada", 36))
+    println("{made.status} {made.body}")
+    println(made.decode<User>())
+    println(client.post("/users", "\{\"name\": \"Grace\"\}", "application/json").body)
+    println(client.post("/users", "not json", "application/json").body)
+    println(client.putJson("/users/1", NewUser("Ada Lovelace", 37)).body)
+    println(client.putJson("/users/9", NewUser("Nobody", 1)).status)
+    println(client.post("/echo", "plain").body)
+    println(client.get("/users").decode<List<User>>())
+
+    // A real server, with the typed client
+    let server = startServer(0, router.handler()).unwrap()
+    let url = server.url()
+    println(httpPostJson<User>("{url}/users", NewUser("Grace", 85)))
+    println(httpGetJson<List<User>>("{url}/users").map({ list -> list.map({ u -> u.name }) }))
+    println(httpGetJson<User>("{url}/users").mapErr({ e -> e.replace(url, "URL") }))
+    println(httpGetJson<User>("{url}/missing").mapErr({ e -> e.replace(url, "URL") }))
+    server.stop()
+}

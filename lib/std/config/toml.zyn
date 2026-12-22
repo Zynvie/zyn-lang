@@ -764,16 +764,16 @@ fn decodeToml<T>(text: String, schema: Schema<T>): Result<T, String> {
 fn Toml.decode<T>(schema: Schema<T>): Result<T, String> = fromPlain<T>(plainToml(this))
 
 // The value as a TOML document (a data type's fields become its keys). TOML has no null, so fields that are null
-// are left out
-fn T.toToml<T>(schema: Schema<T>): String = this.toTomlValue(schema).toToml()
+// are left out. A Secret in it is a compile error, unless [revealSecrets] says to write its value
+fn T.toToml<T>(revealSecrets: Bool = false, schema: Schema<T>): String = this.toTomlValue(revealSecrets, schema).toToml()
 
-// The value as a Toml value, null fields left out
-fn T.toTomlValue<T>(schema: Schema<T>): Toml {
+// The value as a Toml value, null fields left out. A Secret in it is a compile error, unless [revealSecrets] says to write its value
+fn T.toTomlValue<T>(revealSecrets: Bool = false, schema: Schema<T>): Toml {
     let value: Any? = this
     if value is Toml {
         return value
     }
-    return tomlOf(this.toPlain(schema)) ?? TomlTable(mapOf())
+    return tomlOf(this.toPlain(revealSecrets, schema)) ?? TomlTable(mapOf())
 }
 
 private fn plainToml(value: Toml): Any? = match value {

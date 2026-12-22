@@ -55,6 +55,20 @@ fn stop(kind: String, message: String, pos: Pos): Nothing {
 // Reports a syntax error: it stops the lexer or parser
 fn syntaxError(message: String, pos: Pos): Nothing = stop("Syntax error", message, pos)
 
+// The error stop is reporting, while its panic goes up (taken, so code run meanwhile can stop with its own)
+fn takeStopError(): StopError? {
+    let error = lastStopError
+    lastStopError = null
+    return error
+}
+
+// Lets a panic that runCatching caught go on up as it was: [message] is what runCatching gave, and [error] what
+// takeStopError gave then
+fn rethrowStop(message: String, error: StopError?): Nothing {
+    lastStopError = error
+    panic(message)
+}
+
 // Runs [work] (lexing, parsing, ...), giving the error that stopped it as Err
 fn catchingErrors<T>(work: () -> T): Result<T, StopError> {
     match runCatching(work) {

@@ -1,0 +1,36 @@
+import std.terminal.{ask, askSecret, confirm, choose, forEachWithProgress, ProgressBar, withProgress, withSpinner}
+
+enum Size { Small, Medium, Large }
+
+fn main() {
+    let name = ask("Project name", default = "hello")
+    let port = ask("Port", default = "8080", check = { a -> if a.toIntOrNull() == null { "a number, like 8080" } else { null } })
+    let key = askSecret("API key")
+    let go = confirm("Create {name} on port {port}?", default = true)
+    let careful = confirm("Overwrite files?")
+    let size = choose("Size", Size.entries, show = { s -> s.name.lowercase() })
+    let again = choose("Size again", Size.entries, default = 1)
+    println("name={name} port={port} key={key} revealed={key.reveal().length} chars go={go} careful={careful} size={size} again={again}")
+
+    // Not a terminal: one line when the work is done
+    let bar = ProgressBar(3, "Copying")
+    bar.advance()
+    bar.advance(2)
+    bar.done()
+    bar.done()
+    let total = withProgress(10, "Counting") { b ->
+        var sum = 0
+        for i in 1..5 {
+            sum += i
+            b.advance()
+        }
+        sum
+    }
+    println("total={total}")
+    [1, 2].forEachWithProgress("Each", { _ -> })
+    println(withSpinner("Thinking") { 6 * 7 })
+
+    // The input has ended: the default, or a failure without one
+    println(ask("Anything else", default = "no"))
+    println(runCatching({ ask("Last one") }))
+}

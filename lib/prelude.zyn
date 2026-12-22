@@ -117,6 +117,59 @@ fn String.padStart(length: Int, padChar: Char = ' '): String =
 fn String.padEnd(length: Int, padChar: Char = ' '): String =
     if this.length >= length { this } else { this + padChar.toString().repeat(length - this.length) }
 
+// The words of a name, however it's written: "userId", "UserID", "user_id", "user-id" and "user id" all have the
+// words user and id. A capital letter starts a word, except in a run of capitals ("HTTPServer" is HTTP and Server);
+// digits belong to the word before them
+fn String.words(): List<String> {
+    let words = mutableListOf<String>()
+    let word = StringBuilder()
+    let chars = this.toList()
+    for i in 0..<chars.size {
+        let c = chars[i]
+        if !c.isLetter() && !c.isDigit() {
+            if word.length > 0 {
+                words.add(word.toString())
+                word.clear()
+            }
+            continue
+        }
+        if word.length > 0 && c.isLetter() && c.uppercase() == c && c.lowercase() != c {
+            let before = chars[i - 1]
+            let beforeIsUpper = before.isLetter() && before.uppercase() == before && before.lowercase() != before
+            let nextIsLower = i + 1 < chars.size && chars[i + 1].isLetter() && chars[i + 1].lowercase() == chars[i + 1] && chars[i + 1].uppercase() != chars[i + 1]
+            if !beforeIsUpper || nextIsLower {
+                words.add(word.toString())
+                word.clear()
+            }
+        }
+        word.append(c)
+    }
+    if word.length > 0 {
+        words.add(word.toString())
+    }
+    return words
+}
+
+// The name in snake_case: "userId".toSnakeCase() is "user_id" (see words)
+fn String.toSnakeCase(): String = words().map({ w -> w.lowercase() }).joinToString("_")
+
+// The name in kebab-case: "userId".toKebabCase() is "user-id" (see words)
+fn String.toKebabCase(): String = words().map({ w -> w.lowercase() }).joinToString("-")
+
+// The name in camelCase: "user_id".toCamelCase() is "userId", and "HTTP server" is "httpServer" (see words)
+fn String.toCamelCase(): String {
+    let parts = words()
+    return parts.mapIndexed({ i, w -> if i == 0 { w.lowercase() } else { __capitalized(w) } }).joinToString("")
+}
+
+// The name in PascalCase: "user_id".toPascalCase() is "UserId" (see words)
+fn String.toPascalCase(): String = words().map({ w -> __capitalized(w) }).joinToString("")
+
+fn __capitalized(word: String): String {
+    let lower = word.lowercase()
+    return if lower.isEmpty() { lower } else { lower.substring(0, 1).uppercase() + lower.substring(1) }
+}
+
 // ---- Numbers ----
 
 // The number with [decimals] digits after the point, rounded half away from zero: `3.14159.format(2)` is "3.14".
@@ -827,6 +880,32 @@ fn T.takeUnless<T>(predicate: (T) -> Bool): T? = if predicate(this) { null } els
 // `Color.valueOf(name)` (the checker turns it into this): the case of [entries] with that name, or null
 fn __valueOf<T>(entries: List<T>, name: String): T? = entries.find({ e -> "{e}" == name })
 
+// ---- Secrets ----
+
+// A value that must never be shown, like an API key or a password: printed, logged, put in a string, shown by
+// assert or the debugger, it's "***". reveal() gives the value, for the one place that needs it:
+//
+//     let key = Secret(readEnv("API_KEY") ?? "")
+//     println("Using {key}")                       // Using ***
+//     httpGet(url, headers = ["Authorization": "Bearer {key.reveal()}"])
+//
+// loadConfig fills a Secret field from a config file, the environment or a flag. Writing a value that holds one with
+// toJson, toToml, toYaml or toCsv is a compile error, unless the call says revealSecrets = true.
+// == is true only for the same Secret: comparing two by their values takes reveal() too
+class Secret<T>(private let value: T) : __Revealable {
+    // The value, for where it's needed
+    fn reveal(): T = value
+
+    fn toString(): String = "***"
+
+    override fn __revealAny(): Any? = value
+}
+
+// What a Secret is when its type isn't known, as when writing values of any type
+interface __Revealable {
+    fn __revealAny(): Any?
+}
+
 // ---- Lazy values, objects and use ----
 
 // What a `lazy let` (and an object) keeps: the value, worked out by [make] the first time it's asked for
@@ -878,7 +957,9 @@ fn __powerAssert(text: String, texts: List<String>, check: (__PowerAssert) -> Bo
         let value = parts.values[i]
         if value != null && value != texts[i] && !shown.contains(texts[i]) {
             shown.add(texts[i])
-            message.append("\n    {texts[i]} = {value}")
+            // What a Secret's reveal() gives, and what's worked out from it, stays hidden
+            let hidden = texts[i].contains(".reveal()")
+            message.append("\n    {texts[i]} = {if hidden { "***" } else { value }}")
         }
     }
     __PowerFailure.message = message.toString()
@@ -1043,7 +1124,7 @@ class Schema<T>(let node: __SchemaNode) {
 }
 
 // A type as a schema sees it. [kind] is String, Int, Float, Bool, Char, Any, Nullable, List, Set, Map (with [parts]
-// the types inside), Distinct (parts: the plain type), Data or Enum (see [members])
+// the types inside), Distinct (parts: the plain type), Secret (parts: the type it holds), Data or Enum (see [members])
 class __SchemaNode(
     let kind: String,
     let name: String,
@@ -1114,6 +1195,10 @@ fn __schemaEnum(name: String, cases: () -> List<__SchemaCase>, make: (Int, List<
 fn __schemaDistinct(name: String, inner: __SchemaNode, wrap: (Any?) -> Any?): __SchemaNode =
     __SchemaNode("Distinct", name, [inner], wrap = wrap)
 
+// A secret: its node reads the plain value it's made from (from a config file, an environment variable or a flag)
+// and wraps it, and writing one gives its value only where revealSecrets = true says to
+fn __schemaSecret(inner: __SchemaNode): __SchemaNode = __SchemaNode("Secret", "Secret<{inner.name}>", [inner], wrap = { v -> Secret(v) })
+
 fn __schemaOrNull<T>(value: Any?, make: (Any?) -> T): T? = if value == null { null } else { make(value) }
 
 // ---- Property tests ----
@@ -1179,6 +1264,7 @@ fn __makeValue(maker: __Maker, node: __SchemaNode, depth: Int): Any? {
             }
             entries
         }
+        "Secret" -> node.wrap(__makeValue(maker, node.parts[0], depth))
         "Distinct" -> {
             var tries = 0
             while tries < 1000 {
@@ -1316,6 +1402,9 @@ fn __smaller(node: __SchemaNode, value: Any?): List<Any?> {
                     add(changed)
                 }
             }
+        }
+        "Secret" -> for c in __smaller(node.parts[0], (value as __Revealable).__revealAny()) {
+            add(node.wrap(c))
         }
         "Distinct" -> for c in __smaller(node.parts[0], value) {
             var made: Any? = null

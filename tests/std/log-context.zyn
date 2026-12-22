@@ -1,0 +1,27 @@
+import std.log.{logInfo, logWarn, setLogTime, withLogContext, Logger}
+import std.concurrent.{spawn}
+
+fn handle(id: Int): Int {
+    logInfo("Handling")
+    return id * 2
+}
+
+fn main() {
+    setLogTime(false)
+    logInfo("Starting")
+    let total = withLogContext(["request": "7f3a", "user": "Ada Lovelace"]) {
+        logInfo("Order placed")
+        withLogContext(["step": 2, "user": "grace"]) {
+            Logger("db").warn("Slow query")
+        }
+        // Tasks started inside get the fields too (awaited one by one, so the lines come in order)
+        [1, 2, 3].map({ i -> spawn({ withLogContext(["item": i]) { handle(i) } }).await() }).sum()
+    }
+    logInfo("Done: {total}")
+    withLogContext(["key": Secret("sk-1"), "empty": "", "eq": "a=b"]) {
+        logWarn("Odd values")
+    }
+    // The fields end with the block, even when it fails
+    let failed = runCatching({ withLogContext(["doomed": true]) { panic("no") } })
+    logInfo("After a failure: {failed.isErr()}")
+}

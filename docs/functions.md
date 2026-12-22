@@ -286,7 +286,18 @@ println([7, 8, 9].secondOrZero())
 println("pipes too" |> shout)
 ```
 
-A class's own methods win over extensions with the same name, and your extensions win over the built-in ones.
+A class's own methods win over extensions with the same name, and your extensions win over the built-in ones. The one exception: a call with type arguments that the method doesn't take goes to an extension of the same name that takes them. That's how [std.http](http.md#typed-bodies)'s `router.post<NewUser>(...)` sits beside `Router`'s own `post`:
+
+```zyn
+class Box {
+    fn put(item: String): String = "put {item}"
+}
+
+fn Box.put<T>(item: T, show: (T) -> String): String = "put {show(item)}, shown"
+
+println(Box().put("a hat"))
+println(Box().put<Int>(5, { n -> "{n} socks" }))
+```
 
 An extension property works the same way, but is used without parentheses. It has nothing to store a value in, so its getter works the value out each time it's read:
 
@@ -469,6 +480,16 @@ println(firstOrDefault([3, 4], 0))
 println(firstOrDefault(listOf<String>(), "none"))
 ```
 
+They can also be given, in angle brackets after the name, where there's nothing to work them out from or the one worked out isn't the one wanted. Type arguments go to the first type parameters, and the rest are still worked out from the arguments:
+
+```zyn
+fn convert<R, T>(value: T, how: (T) -> R): R = how(value)
+
+let n = convert<Int?>("42", { s -> s.toIntOrNull() })
+println(n)
+println(convert<String, Int>(7, { i -> "#{i}" }))
+```
+
 ### Bounds
 
 A bound after a colon says what a type parameter must be. Inside the function, values of that type have the bound's members, and each call is checked:
@@ -577,3 +598,19 @@ println(sum(1, 2))
 ```
 
 The message is optional: `@Deprecated` alone works too. The warning is the `deprecated` [inspection](editors.md#inspections), so `@Suppress("deprecated")` turns it off where an old name still has to be used.
+
+`replaceWith` says what to write instead, and editors offer a quick fix that writes it. It can be a name, which replaces the old one and keeps the arguments, or code that uses the function's parameters, which the fix fills in with each call's arguments:
+
+```zyn warning
+@Deprecated("use repeat", replaceWith = "text.repeat(times)")
+fn copies(text: String, times: Int): String = text.repeat(times)
+
+@Deprecated(replaceWith = "LIMIT")
+let maxItems = 100
+
+let LIMIT = 100
+
+println(copies("ab", 3).length + maxItems)
+```
+
+The fix turns `copies("ab", 3)` into `"ab".repeat(3)`, and `maxItems` into `LIMIT`. A method's `replaceWith` is written as it's called on the same object: `@Deprecated(replaceWith = "isEmpty()")` on `fn hasNothing()` turns `cart.hasNothing()` into `cart.isEmpty()`. `replaceWith` is a string like any other, so braces in it are written `\{` and `\}`. Without a message, the warning says what to write: `'maxItems' is deprecated: write 'LIMIT' instead`.

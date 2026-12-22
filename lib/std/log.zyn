@@ -12,7 +12,7 @@
 //     2026-03-14 09:26:53.589 INFO  Starting
 //     2026-03-14 09:26:53.590 WARN  [db] Slow query: 2.5 s
 
-import std.concurrent.{Lock}
+import std.concurrent.{Lock, __taskValue, __withTaskValue}
 import std.time.{localNow}
 
 // How much a message matters, from least to most
@@ -66,6 +66,46 @@ fn logWarn(message: String) = write(LogLevel.Warn, null, message)
 // Logs [message] at Error: something that went wrong
 fn logError(message: String) = write(LogLevel.Error, null, message)
 
+// Adds [fields] to every line logged while [block] runs, in this task and in the tasks it starts meanwhile, and
+// gives what [block] gives. To tell apart the lines of each request a server handles at once, say:
+//
+//     withLogContext(["request": id, "user": name]) {
+//         logInfo("Order placed")     // INFO  Order placed request=7f3a user=ada
+//     }
+//
+// Inside another withLogContext, both add their fields; a name given again takes its new value in its old place
+fn withLogContext<R>(fields: Map<String, Any?>, block: () -> R): R {
+    let outer = contextFields()
+    let merged = mutableListOf<Pair<String, Any?>>()
+    for p in outer {
+        merged.add(if fields.containsKey(p.first) { Pair(p.first, fields[p.first]) } else { p })
+    }
+    for k, v in fields {
+        if outer.none({ p -> p.first == k }) {
+            merged.add(Pair(k, v))
+        }
+    }
+    return __withTaskValue(CONTEXT_KEY, merged.toList(), block)
+}
+
+private let CONTEXT_KEY = "std.log.context"
+
+// The fields withLogContext adds to this task's lines
+private fn contextFields(): List<Pair<String, Any?>> {
+    let fields = __taskValue(CONTEXT_KEY)
+    return if fields is List<Any?> { fields.map({ f -> __unchecked<Pair<String, Any?>>(f) }) } else { [] }
+}
+
+// A field's value as a line shows it: in quotes if it has a space, a quote or an = in it
+private fn fieldText(value: Any?): String {
+    let text = "{value}"
+    return if text.isEmpty() || text.contains(" ") || text.contains("\"") || text.contains("=") {
+        "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    } else {
+        text
+    }
+}
+
 // Logs with [name] in each line, to tell apart the parts of a program
 class Logger(let name: String) {
     fn debug(message: String) = write(LogLevel.Debug, name, message)
@@ -94,6 +134,7 @@ private fn label(level: LogLevel): String = match level {
 }
 
 private fn write(level: LogLevel, name: String?, message: String) {
+    let fields = contextFields()
     // Each line is made and written under the lock, so lines from tasks running at once don't mix
     SETTINGS.lock.withLock({
         if rank(level) >= rank(SETTINGS.level) && SETTINGS.level != LogLevel.Off {
@@ -106,6 +147,9 @@ private fn write(level: LogLevel, name: String?, message: String) {
                 out.append("[{name}] ")
             }
             out.append(message)
+            for f in fields {
+                out.append(" ").append(f.first).append("=").append(fieldText(f.second))
+            }
             let output = SETTINGS.output
             output(out.toString())
         }

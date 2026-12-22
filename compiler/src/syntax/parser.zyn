@@ -1261,11 +1261,27 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return EnumDecl(EnumNode(name.text, variants, keyword.pos, typeParams, nextId()))
     }
 
-    fn isBodyMember(): Bool = check(FN) || check(LET) || check(VAR) || check(PRIVATE) || check(PROTECTED) || isOperatorKeyword() || isInfixKeyword()
+    fn isBodyMember(): Bool = check(FN) || check(LET) || check(VAR) || check(PRIVATE) || check(PROTECTED) || check(AT) || isOperatorKeyword() || isInfixKeyword()
 
     // `fn opposite(): Direction = ...` in `enum Direction \{ ... \}` is `fn Direction.opposite(): Direction`, and
     // `let isHome: Bool get() = ...` is `let Planet.isHome: Bool get() = ...`. The same in a data type's body
     fn bodyMember(typeName: String, typeParams: List<TypeParam>, what: String): Stmt {
+        // Annotations, like @Deprecated, before the member
+        if check(AT) {
+            let annotations = mutableListOf<Annotation>()
+            while check(AT) {
+                annotations.add(annotationAfter(advance()))
+                skipNewlines()
+            }
+            if !isBodyMember() {
+                syntaxError("Annotations can only go before fn, let or var here", annotations.first().pos)
+            }
+            return match bodyMember(typeName, typeParams, what) {
+                FnDecl(f) -> FnDecl(f.copy(annotations = annotations + f.annotations))
+                LetStmt(l) -> LetStmt(l.copy(annotations = annotations + l.annotations))
+                other -> other
+            }
+        }
         let modifier = if check(PRIVATE) || check(PROTECTED) { advance() } else { null }
         if check(LET) || check(VAR) {
             let keyword = advance()

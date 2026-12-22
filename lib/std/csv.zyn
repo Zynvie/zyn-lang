@@ -176,8 +176,8 @@ fn decodeCsv<T>(text: String, separator: Char = ',', schema: Schema<T>): Result<
 // The rows as CSV text, a line for each (ending with \n). Rows can be lists of fields, as parseCsv gives them, or
 // values of a data type: its fields (see std.schema) are then the columns, under a header row of their keys, a list
 // is written as its items split by commas, and null as an empty field. Fields that hold the separator, a quote or a
-// line break are put in quotes, with their quotes doubled
-fn List<T>.toCsv<T>(separator: Char = ',', schema: Schema<T>): String {
+// line break are put in quotes, with their quotes doubled. A Secret in it is a compile error, unless [revealSecrets] says to write its value
+fn List<T>.toCsv<T>(separator: Char = ',', revealSecrets: Bool = false, schema: Schema<T>): String {
     let node = if schema.node.kind == "Nullable" { schema.node.parts[0] } else { schema.node }
     if node.kind == "List" {
         return writeRows(this.map({ row -> csvRow(row) }), separator)
@@ -188,7 +188,7 @@ fn List<T>.toCsv<T>(separator: Char = ',', schema: Schema<T>): String {
     let keys = node.members()[0].fields.filter({ f -> !f.skip }).map({ f -> f.key })
     let rows = mutableListOf<List<String>>(keys)
     for item in this {
-        let plain = item.toPlain(schema)
+        let plain = item.toPlain(revealSecrets, schema)
         if plain is Map<Any?, Any?> {
             rows.add(keys.map({ k -> csvText(plain[k]) }))
         } else {
@@ -208,7 +208,7 @@ private fn textFields(node: __SchemaNode): List<String> {
     return node.members()[0].fields.filter({ f -> plainKind(f.node) == "String" }).map({ f -> f.key })
 }
 
-private fn plainKind(node: __SchemaNode): String = if node.kind == "Distinct" { plainKind(node.parts[0]) } else { node.kind }
+private fn plainKind(node: __SchemaNode): String = if node.kind == "Distinct" || node.kind == "Secret" { plainKind(node.parts[0]) } else { node.kind }
 
 private fn csvText(value: Any?): String {
     if value == null {

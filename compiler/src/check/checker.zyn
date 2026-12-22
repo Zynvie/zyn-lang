@@ -25,7 +25,7 @@ import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
 import check.java.{isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop, sources}
 import check.schema.{schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sExprBlock, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed}
-import check.inspections.{Inspector, Fix, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
+import check.inspections.{Inspector, Fix, Deprecation, Suppression, inspectionNamed, inspectionIds, suppressionsIn, isSuppressed, hasRealAnnotations}
 
 // A narrowed type for a name, from a check like `x != null`
 data Fact(name: String, type: Type, original: VarInfo?)
@@ -341,8 +341,8 @@ class Checker(let loader: ModuleLoader) {
     let javaOverrides = mutableMapOf<Int, JMethod>()
     // The annotations of fn, class and let declarations, by their node's id
     let annotationsOf = mutableMapOf<Int, List<ResolvedAnnotation>>()
-    // Declarations marked with Zyn's @Deprecated, by their position: the message, or ""
-    let deprecatedDecls = mutableMapOf<Pos, String>()
+    // Declarations marked with Zyn's @Deprecated, by their position: its message ("" for none) and what to write instead
+    let deprecatedDecls = mutableMapOf<Pos, Deprecation>()
 
     // ---- For editors (the language server), by the position of the node ----
 
@@ -883,6 +883,7 @@ class Checker(let loader: ModuleLoader) {
                     _ -> []
                 }
             }, schemaUses)
+            inspector.deprecations = deprecatedDecls
             inspector.run(p)
             found.addAll(inspector.problems)
             for at, endId in inspector.ends {
@@ -895,10 +896,12 @@ class Checker(let loader: ModuleLoader) {
         // Uses of declarations marked @Deprecated
         if deprecatedDecls.isNotEmpty() {
             for at, decl in definitions {
-                let message = deprecatedDecls[decl]
-                if message != null && at != decl && at.file != PRELUDE_FILE && !isStdFile(at.file) {
+                let d = deprecatedDecls[decl]
+                if d != null && at != decl && at.file != PRELUDE_FILE && !isStdFile(at.file) {
                     let name = useNames[at] ?? "it"
-                    found.add(Problem("Warning", if message.isEmpty() { "'{name}' is deprecated" } else { "'{name}' is deprecated: {message}" }, at, "deprecated"))
+                    let instead = d.replaceWith
+                    let why = if d.message.isNotEmpty() { ": {d.message}" } else if instead != null { ": write '{instead}' instead" } else { "" }
+                    found.add(Problem("Warning", "'{name}' is deprecated{why}", at, "deprecated"))
                 }
             }
         }
@@ -1596,7 +1599,7 @@ class Checker(let loader: ModuleLoader) {
         checkInheritanceCycles(classes)
         for stmt in statements {
             match stmt {
-                FnDecl(f) -> checkAnnotations(f.id, f.pos, f.annotations, "METHOD")
+                FnDecl(f) -> checkAnnotations(f.id, f.pos, f.annotations, "METHOD", f.params.map({ p -> p.name }))
                 LetStmt(l) -> checkAnnotations(l.id, l.pos, l.annotations, "FIELD")
                 _ -> {}
             }
@@ -2406,7 +2409,7 @@ class Checker(let loader: ModuleLoader) {
     // ---- Annotations ----
 
     // [target] is where they are: "TYPE" (a class), "METHOD" (a method or function) or "FIELD" (a property)
-    fn checkAnnotations(declId: Int, at: Pos, annotations: List<Annotation>, target: String) {
+    fn checkAnnotations(declId: Int, at: Pos, annotations: List<Annotation>, target: String, params: List<String> = []) {
         if annotations.isEmpty() {
             return
         }
@@ -2423,7 +2426,7 @@ class Checker(let loader: ModuleLoader) {
             }
             // @Deprecated("use sum instead") is Zyn's own, unless java.lang.Deprecated is imported
             if a.name == "Deprecated" && !(scope.lookup(a.name) is JavaClassSym) {
-                deprecatedDecls[at] = deprecationMessage(a)
+                deprecatedDecls[at] = deprecationOf(a, params)
                 continue
             }
             let c = match scope.lookup(a.name) {
@@ -2472,19 +2475,24 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // @Suppress("id", ...): each id names an inspection
-    // The message of @Deprecated("..."), or "" without one
-    fn deprecationMessage(a: Annotation): String {
-        if a.args.isEmpty() {
-            return ""
-        }
-        if a.args.size == 1 && a.args[0].name == "value" {
-            match a.args[0].value {
-                StringLit(text, _, _) -> return text
-                _ -> {}
+    // What @Deprecated("why", replaceWith = "what to write") says: both can be left out
+    fn deprecationOf(a: Annotation, params: List<String>): Deprecation {
+        var message = ""
+        var instead: String? = null
+        for arg in a.args {
+            let text = match arg.value {
+                StringLit(t, _, _) -> t
+                _ -> null
+            }
+            if text != null && arg.name == "value" {
+                message = text
+            } else if text != null && arg.name == "replaceWith" && text.trim().isNotEmpty() {
+                instead = text.trim()
+            } else {
+                error("@Deprecated takes a message and what to write instead, like @Deprecated(\"use total\", replaceWith = \"total(items)\")", a.pos)
             }
         }
-        error("@Deprecated takes a message, like @Deprecated(\"use sum instead\")", a.pos)
-        return ""
+        return Deprecation(message, instead, params)
     }
 
     fn checkSuppress(a: Annotation) {
@@ -4490,7 +4498,7 @@ class Checker(let loader: ModuleLoader) {
         checkAnnotations(decl.id, decl.pos, decl.annotations, "TYPE")
         for member in decl.members {
             match member {
-                FnDecl(f) -> checkAnnotations(f.id, f.pos, f.annotations, "METHOD")
+                FnDecl(f) -> checkAnnotations(f.id, f.pos, f.annotations, "METHOD", f.params.map({ p -> p.name }))
                 LetStmt(l) -> checkAnnotations(l.id, l.pos, l.annotations, "FIELD")
                 _ -> {}
             }
@@ -6143,6 +6151,83 @@ class Checker(let loader: ModuleLoader) {
         _ -> false
     }
 
+    // std's Secret<T> (from the prelude)
+    fn isSecretType(t: Type): Bool = match norm(t) {
+        SimpleType(n, args) -> n == "Secret" && args.size == 1 && typeFiles[n] == PRELUDE_FILE
+        _ -> false
+    }
+
+    // An argument for revealSecrets that says to write Secrets: any but a missing one or `false`
+    fn revealsSecrets(given: List<Expr>?): Bool = match given {
+        null -> false
+        [BoolLit(false, _, _)] -> false
+        _ -> true
+    }
+
+    // Where a Secret is in a value of type [t], like "apiKey" or "servers[].password" ("" for [t] itself), or null if
+    // it holds none. [seen]: the data types and enums already looked in
+    fn secretIn(t: Type, seen: MutableSet<String>): String? {
+        let n = norm(t)
+        if isSecretType(n) {
+            return ""
+        }
+        match n {
+            NullableType(inner) -> return secretIn(inner, seen)
+            SimpleType(name, args) -> {
+                if args.size == 1 && (name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet") {
+                    return secretPath("[]", secretIn(args[0], seen) ?? return null)
+                }
+                if args.size == 2 && (name == "Map" || name == "MutableMap") {
+                    return secretPath("[]", secretIn(args[1], seen) ?? return null)
+                }
+                if seen.contains(name) {
+                    return null
+                }
+                seen.add(name)
+                match allTypes[name] {
+                    IsData(d) -> return secretInFields(d.fields, d.typeParams, args, seen)
+                    IsEnum(e) -> {
+                        for v in e.variants {
+                            return secretPath(v.name, secretInFields(v.fields ?? [], e.typeParams, args, seen) ?? continue)
+                        }
+                        return null
+                    }
+                    _ -> return null
+                }
+            }
+            _ -> return null
+        }
+    }
+
+    fn secretInFields(fields: List<Field>, typeParams: List<String>, args: List<Type>, seen: MutableSet<String>): String? {
+        let map = mutableMapOf<String, Type>()
+        for i in 0..<minOf(typeParams.size, args.size) {
+            map[typeParams[i]] = args[i]
+        }
+        for f in fields {
+            return secretPath(f.name, secretIn(substitute(f.type, map), seen) ?? continue)
+        }
+        return null
+    }
+
+    // Whether a call of [sig] writes out values of the type that [schema] (a Schema<T> parameter's type) is for: when
+    // it's the receiver's type or a value parameter's (and not only what's read back, like httpPostJson's answer)
+    fn writes(sig: Sig, schema: Type): Bool {
+        let name = match norm(simpleArgs(schema).firstOrNull() ?? ErrorType) {
+            ParamType(n) -> n
+            _ -> return true
+        }
+        let receiver = sig.receiver
+        if receiver != null && mentionsParam(receiver, name) {
+            return true
+        }
+        return sig.params.any({ q -> !isSchemaType(q.type) && mentionsParam(q.type, name) })
+    }
+
+    // [inner] (a path in what [outer] names) after [outer]: "logins" and "[].password" make "logins[].password"
+    fn secretPath(outer: String, inner: String): String =
+        if inner == "" { outer } else if inner.startsWith("[") { outer + inner } else { "{outer}.{inner}" }
+
     // A call that leaves out Schema<T> parameters: the call with them, as `schema = __schema(<T's schema node>)`. Null
     // when it gives them all
     fn withSchemas(sig: Sig, call: CallNode, binding: Binding, map: Map<String, Type>): CallNode? {
@@ -6164,6 +6249,17 @@ class Checker(let loader: ModuleLoader) {
                 }
                 error("'{sig.name}' needs to know the type it works with: say it, like {sig.name}<User>(...)", call.pos)
                 return null
+            }
+            // A function that writes values out (it takes revealSecrets) mustn't write a Secret unless told to
+            for r in 0..<sig.params.size {
+                if sig.params[r].name == "revealSecrets" && writes(sig, p.type) && !revealsSecrets(binding.args[r]) {
+                    let place = secretIn(of, mutableSetOf())
+                    if place != null {
+                        let what = if place == "" { "a Secret" } else { "the Secret at {place} in {withA(show(of))}" }
+                        error("'{sig.name}' would write {what}, showing its value: pass revealSecrets = true to write it", call.pos)
+                        return null
+                    }
+                }
             }
             match schemaNode(of, call.pos) {
                 Ok(node) -> named.add(NamedArg(p.name, sCall("__schema", [node], call.pos)))
@@ -6206,6 +6302,10 @@ class Checker(let loader: ModuleLoader) {
             SimpleType(name, args) -> {
                 if name == "String" || name == "Int" || name == "Float" || name == "Bool" || name == "Char" || name == "Any" {
                     return Ok(sCall("__schemaBasic", [sStr(name, at)], at))
+                }
+                if isSecretType(n) {
+                    let inner = try schemaNode(args[0], at, params)
+                    return Ok(sCall("__schemaSecret", [inner], at))
                 }
                 if args.size == 1 && (name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet") {
                     let item = try schemaNode(args[0], at, params)
@@ -7754,7 +7854,15 @@ class Checker(let loader: ModuleLoader) {
             }
         }
 
-        let classMethod = if o is SimpleType { findMethod(o, name) } else { null }
+        let found = if o is SimpleType { findMethod(o, name) } else { null }
+        // A call with type arguments that the method doesn't take goes to an extension function of the same name that
+        // takes them: router.post<NewUser>("/users") { request, user -> ... } beside Router's own post
+        let extensionInstead = found != null && call.typeArgs.isNotEmpty() && found.method.decl().typeParams.isEmpty() &&
+            extensionsOn(o, name).any({ sig -> sig.typeParams.isNotEmpty() && receiverFits(o, sig.receiver ?? tUnit, sig) })
+        if extensionInstead {
+            loader.extensionOverMethod.add(call.id)
+        }
+        let classMethod = if extensionInstead { null } else { found }
         let javaFound = if classMethod == null && o is SimpleType { javaMethods(o, name) } else { [] }
         var result = ErrorType
         if classMethod != null {
@@ -8155,11 +8263,13 @@ class Checker(let loader: ModuleLoader) {
         }
         let map = freshMap(sig.typeParams)
 
+        // Type arguments go to the first type parameters, and the rest are worked out from the arguments:
+        // router.post<NewUser>(...) { request, user -> ... } gives the body's type, and the reply's comes from the lambda
         if call.typeArgs.isNotEmpty() {
-            if call.typeArgs.size != sig.typeParams.size {
+            if call.typeArgs.size > sig.typeParams.size {
                 error("'{sig.name}' takes {sig.typeParams.size} type argument(s), but got {call.typeArgs.size}", call.pos)
             } else {
-                for i in 0..<sig.typeParams.size {
+                for i in 0..<call.typeArgs.size {
                     assignable(map[sig.typeParams[i].name] ?? ErrorType, resolveType(call.typeArgs[i]))
                 }
             }

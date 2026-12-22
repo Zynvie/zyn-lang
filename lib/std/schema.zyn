@@ -12,8 +12,8 @@
 // becomes a map with the variant's name under "type" and its fields beside it. Distinct types become the type they're
 // made from, and are checked against their where condition when read back.
 
-// [value] as a plain value
-fn T.toPlain<T>(schema: Schema<T>): Any? = plainOf(schema.node, this)
+// [value] as a plain value. A Secret in it is a compile error, unless [revealSecrets] says to write its value
+fn T.toPlain<T>(revealSecrets: Bool = false, schema: Schema<T>): Any? = plainOf(schema.node, this, revealSecrets)
 
 // The T that the plain [value] holds, or what's wrong with it and where. A field that's missing is fine if it has a
 // default (which it then gets) or can be null; a key no field has is skipped. With [lenient], text is read as the
@@ -26,25 +26,26 @@ private fn unchecked<T>(value: Any?): T = ([value] as List<T>)[0]
 
 // ---- Writing ----
 
-private fn plainOf(node: __SchemaNode, value: Any?): Any? {
+private fn plainOf(node: __SchemaNode, value: Any?, reveal: Bool): Any? {
     if value == null {
         return null
     }
     match sameAs(node.kind) {
-        "Nullable" -> return plainOf(node.parts[0], value)
+        "Nullable" -> return plainOf(node.parts[0], value, reveal)
+        "Secret" -> return plainOf(node.parts[0], revealed(value, reveal), reveal)
         "Char" -> return "{value}"
-        "Any" -> return anyPlain(value)
+        "Any" -> return anyPlain(value, reveal)
         "List" -> {
             let items = mutableListOf<Any?>()
             for item in if value is Set<Any?> { value.toList() } else { value as List<Any?> } {
-                items.add(plainOf(node.parts[0], item))
+                items.add(plainOf(node.parts[0], item, reveal))
             }
             return items
         }
         "Map" -> {
             let fields = mutableMapOf<String, Any?>()
             for k, v in value as Map<Any?, Any?> {
-                fields[keyText(node.parts[0], k)] = plainOf(node.parts[1], v)
+                fields[keyText(node.parts[0], k)] = plainOf(node.parts[1], v, reveal)
             }
             return fields
         }
@@ -61,7 +62,7 @@ private fn plainOf(node: __SchemaNode, value: Any?): Any? {
             for i in 0..<member.fields.size {
                 let field = member.fields[i]
                 if !field.skip {
-                    fields[field.key] = plainOf(field.node, read.values[i])
+                    fields[field.key] = plainOf(field.node, read.values[i], reveal)
                 }
             }
             return fields
@@ -70,20 +71,32 @@ private fn plainOf(node: __SchemaNode, value: Any?): Any? {
     }
 }
 
+// A Secret's value, if [reveal] says it may be written. The checker stops calls that would write one without
+// revealSecrets = true, unless its type isn't known there (in a generic function, or as Any): then this does
+private fn revealed(secret: Any?, reveal: Bool): Any? {
+    if !reveal {
+        panic("A Secret can't be written unless the call that writes it says revealSecrets = true")
+    }
+    return (secret as __Revealable).__revealAny()
+}
+
 // A value whose type isn't known (Any): lists and maps item by item, others as they are
-private fn anyPlain(value: Any?): Any? {
+private fn anyPlain(value: Any?, reveal: Bool): Any? {
     if value is List<Any?> {
-        return value.map({ item -> anyPlain(item) })
+        return value.map({ item -> anyPlain(item, reveal) })
     }
     if value is Set<Any?> {
-        return value.map({ item -> anyPlain(item) })
+        return value.map({ item -> anyPlain(item, reveal) })
     }
     if value is Map<Any?, Any?> {
         let fields = mutableMapOf<String, Any?>()
         for k, v in value {
-            fields["{k}"] = anyPlain(v)
+            fields["{k}"] = anyPlain(v, reveal)
         }
         return fields
+    }
+    if value is __Revealable {
+        return anyPlain(revealed(value, reveal), reveal)
     }
     if value is Char {
         return "{value}"
@@ -113,6 +126,12 @@ private fn sameAs(kind: String): String = match kind {
 // ---- Reading ----
 
 private class Decoder(let lenient: Bool) {
+    // How many Secrets the value being read is in: what's wrong with one doesn't show its value
+    private var secrets = 0
+
+    // What was found, for an error: in a Secret, only what kind of value it is
+    private fn shown(value: Any?): String = if secrets == 0 { found(value) } else { foundKind(value) }
+
     fn decode(node: __SchemaNode, value: Any?, path: String): Any? {
         let kind = node.kind
         if kind == "Nullable" {
@@ -177,7 +196,7 @@ private class Decoder(let lenient: Bool) {
                     return value[0]
                 }
                 if value is String {
-                    fail(path, "expected one character, found {found(value)}")
+                    fail(path, "expected one character, found {shown(value)}")
                 }
             }
             "List" -> {
@@ -207,6 +226,12 @@ private class Decoder(let lenient: Bool) {
                     return made
                 }
             }
+            "Secret" -> {
+                secrets += 1
+                let inner = decode(node.parts[0], value, path)
+                secrets -= 1
+                return node.wrap(inner)
+            }
             "Distinct" -> {
                 let inner = decode(node.parts[0], value, path)
                 match runCatching({ node.wrap(inner) }) {
@@ -230,7 +255,7 @@ private class Decoder(let lenient: Bool) {
                             return make(node, i, mapOf(), path)
                         }
                     }
-                    fail(path, "expected {wanted(node)}, found {found(value)}")
+                    fail(path, "expected {wanted(node)}, found {shown(value)}")
                 }
                 if value is Map<Any?, Any?> {
                     let type = value["type"]
@@ -242,12 +267,12 @@ private class Decoder(let lenient: Bool) {
                             return make(node, i, value, path)
                         }
                     }
-                    fail(join(path, "type"), "expected {wanted(node)}, found {found(type)}")
+                    fail(join(path, "type"), "expected {wanted(node)}, found {shown(type)}")
                 }
             }
             _ -> {}
         }
-        fail(path, "expected {wanted(node)}, found {found(value)}")
+        fail(path, "expected {wanted(node)}, found {shown(value)}")
     }
 
     // Member [index] of a data type or enum, from the fields in [map]
@@ -300,6 +325,7 @@ private fn quoted(text: String): String =
 private fn wanted(node: __SchemaNode): String = match node.kind {
     "Nullable" -> wanted(node.parts[0])
     "Distinct" -> wanted(node.parts[0])
+    "Secret" -> wanted(node.parts[0])
     "Int" -> "an Int"
     "List" -> "a list"
     "Set" -> "a list"
@@ -317,6 +343,22 @@ private fn wanted(node: __SchemaNode): String = match node.kind {
 }
 
 // What a value is, for errors: "abc" (shortened), 12, true, null, a list, a map
+private fn foundKind(value: Any?): String {
+    if value is String {
+        return "a string"
+    }
+    if value is Bool {
+        return "a Bool"
+    }
+    if value is Int || value is Float {
+        return "a number"
+    }
+    if value is List<Any?> {
+        return "a list"
+    }
+    return if value is Map<Any?, Any?> { "a map" } else { "something else" }
+}
+
 private fn found(value: Any?): String {
     if value == null {
         return "null"

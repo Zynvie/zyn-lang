@@ -742,6 +742,17 @@ public final class Std {
         }
     }
 
+    /** Reads a line like readLine, without showing what's typed when there's a terminal to type in (passwords). */
+    public static Object fn___readHiddenLine() {
+        java.io.Console c = System.console();
+        if (c != null && fn_isTerminal()) {
+            System.out.flush();
+            char[] typed = c.readPassword();
+            return typed == null ? null : new String(typed);
+        }
+        return fn_readLine();
+    }
+
     public static Object fn_readLine() {
         try {
             java.io.InputStream in = input();
@@ -1268,6 +1279,15 @@ public final class Std {
     public static long fn___rangeLast(Object range) { return ((Range) range).last; }
     public static long fn___rangeStep(Object range) { return ((Range) range).step; }
 
+    // Runs action, then after, even if action fails: then the error goes on as it was, once after has run
+    public static void fn___ensure(Object action, Object after) {
+        try {
+            fn(action).call0();
+        } finally {
+            fn(after).call0();
+        }
+    }
+
     public static Object fn___catch(Object action) {
         try {
             fn(action).call0();
@@ -1526,6 +1546,10 @@ public final class Std {
     }
 
     public static long fn___cpuCount() { return Runtime.getRuntime().availableProcessors(); }
+
+    // The task this thread runs, for __taskId: its thread's id (getId, as threadId is Java 19's)
+    @SuppressWarnings("deprecation")
+    public static long fn___taskId() { return Thread.currentThread().getId(); }
 
     // ---- Network (std.http) ----------------------------------------------------------
     // Mirrors runtime/zyn_net.c and zyn_tls.c: same results, same messages.

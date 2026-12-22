@@ -1788,9 +1788,13 @@ class LanguageServer(let output: (Json) -> Unit) {
                 StmtNode(st) -> st.pos()
                 _ -> c.definitions[node.pos()]
             }
-            let message = if declared != null { c.deprecatedDecls[declared] } else { null }
-            if message != null {
-                value += if message.isEmpty() { "\n\n**Deprecated**" } else { "\n\n**Deprecated:** {message}" }
+            let d = if declared != null { c.deprecatedDecls[declared] } else { null }
+            if d != null {
+                value += if d.message.isEmpty() { "\n\n**Deprecated**" } else { "\n\n**Deprecated:** {d.message}" }
+                let instead = d.replaceWith
+                if instead != null {
+                    value += "\n\nWrite instead: `{instead}`"
+                }
             }
         }
         if docs != null {
@@ -3761,7 +3765,8 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // A completion item that also adds an import: shown with where it comes from
     fn importItem(items: MutableMap<String, Json>, name: String, kind: Int, from: String, change: TextChange, rank: String, key: String, signature: String? = null) {
-        if items.containsKey(key) || isHiddenName(name) {
+        // (Names starting with __ are std's and the compiler's own helpers, imported only by name)
+        if items.containsKey(key) || isHiddenName(name) || name.startsWith("__") {
             return
         }
         // A std module's declaration: completionItem/resolve finds its docs in the module's source

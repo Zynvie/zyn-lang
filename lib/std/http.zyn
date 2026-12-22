@@ -12,7 +12,7 @@
 import std.concurrent.{Lock, Task, spawn}
 import std.encoding.{encodeBase64}
 import std.fs.{fileExists, isDirectory, readBytes}
-import std.json.{Json, parseJson}
+import std.json.{Json, decode, parseJson, toJson}
 import std.system.{env, onShutdown}
 import std.time.{Duration, seconds}
 
@@ -39,6 +39,22 @@ fn HttpResponse.withHeader(name: String, value: String): HttpResponse =
 
 // The body read as JSON
 fn HttpResponse.json(): Result<Json, String> = parseJson(body)
+
+// The body read as JSON into a T, or what's wrong with it: decode<User>()
+fn HttpResponse.decode<T>(schema: Schema<T>): Result<T, String> = decodeBody<T>(body, schema)
+
+private fn decodeBody<T>(body: String, schema: Schema<T>): Result<T, String> {
+    let json = match parseJson(body) {
+        Ok(j) -> j
+        Err(problem) -> return Err("the body isn't JSON: {problem}")
+    }
+    return json.decode<T>(schema)
+}
+
+// A response with this value as its JSON body: user.toJsonResponse(201). Secrets in it can't be written unless
+// [revealSecrets] is true
+fn T.toJsonResponse<T>(status: Int = 200, revealSecrets: Bool = false, schema: Schema<T>): HttpResponse =
+    jsonResponse(this.toJson(revealSecrets = revealSecrets, schema = schema), status)
 
 // A response with a plain text body
 fn textResponse(body: String, status: Int = 200): HttpResponse =
@@ -125,6 +141,9 @@ fn HttpRequest.header(name: String): String? = findHeader(headers, name)
 
 // The body read as JSON
 fn HttpRequest.json(): Result<Json, String> = parseJson(body)
+
+// The body read as JSON into a T, or what's wrong with it: decode<NewUser>()
+fn HttpRequest.decode<T>(schema: Schema<T>): Result<T, String> = decodeBody<T>(body, schema)
 
 private fn findHeader(headers: List<HttpHeader>, name: String): String? {
     let wanted = name.lowercase()
@@ -617,6 +636,88 @@ private fn fileIn(folder: String, path: String): HttpResponse {
     return if isDirectory(file) { fileResponse("{file}/index.html") } else { fileResponse(file) }
 }
 
+// ---- Routes with typed bodies ----
+
+// Routes POST requests for [pattern] to [handler], with the body read as JSON into a B first:
+//
+//     router.post<NewUser>("/users") { request, user -> users.add(user).toJsonResponse(201) }
+//
+// A body that isn't a B (not JSON, a field missing or of the wrong type, ...) gets 400 Bad Request saying what's
+// wrong, and [handler] isn't called
+fn Router.post<B>(pattern: String, handler: (HttpRequest, B) -> HttpResponse, schema: Schema<B>): Router =
+    route("POST", pattern, typedHandler(handler, schema))
+
+// Routes PUT requests with a typed body, as post<B> does
+fn Router.put<B>(pattern: String, handler: (HttpRequest, B) -> HttpResponse, schema: Schema<B>): Router =
+    route("PUT", pattern, typedHandler(handler, schema))
+
+// Routes PATCH requests with a typed body, as post<B> does
+fn Router.patch<B>(pattern: String, handler: (HttpRequest, B) -> HttpResponse, schema: Schema<B>): Router =
+    route("PATCH", pattern, typedHandler(handler, schema))
+
+private fn typedHandler<B>(handler: (HttpRequest, B) -> HttpResponse, schema: Schema<B>): (HttpRequest) -> HttpResponse = { request ->
+    match request.decode<B>(schema) {
+        Ok(body) -> handler(request, body)
+        Err(problem) -> textResponse("Bad Request: {problem}", 400)
+    }
+}
+
+// ---- The client, with typed bodies ----
+
+// Gets [url] and reads the response's body as JSON into a T: httpGetJson<User>(url). Err if there was no response,
+// its status isn't 2xx (with the status and the body), or the body isn't a T
+fn httpGetJson<T>(url: String, headers: Map<String, String> = mutableMapOf<String, String>(), timeout: Duration = 30.seconds,
+    schema: Schema<T>): Result<T, String> {
+    let response = try httpRequest("GET", url, null, jsonHeaders(headers, false), timeout)
+    return answerOf<T>("GET", url, response, schema)
+}
+
+// Posts [body] as JSON to [url] and reads the response's body as JSON into a T: httpPostJson<User>(url, NewUser("Ada")).
+// Err as httpGetJson's. A Secret in [body] is only written with revealSecrets = true
+fn httpPostJson<T, B>(url: String, body: B, headers: Map<String, String> = mutableMapOf<String, String>(), timeout: Duration = 30.seconds,
+    revealSecrets: Bool = false, schema: Schema<T>, bodySchema: Schema<B>): Result<T, String> =
+    sendJson<T, B>("POST", url, body, headers, timeout, revealSecrets, schema, bodySchema)
+
+// Puts [body] as JSON at [url], as httpPostJson posts
+fn httpPutJson<T, B>(url: String, body: B, headers: Map<String, String> = mutableMapOf<String, String>(), timeout: Duration = 30.seconds,
+    revealSecrets: Bool = false, schema: Schema<T>, bodySchema: Schema<B>): Result<T, String> =
+    sendJson<T, B>("PUT", url, body, headers, timeout, revealSecrets, schema, bodySchema)
+
+// Patches [url] with [body] as JSON, as httpPostJson posts
+fn httpPatchJson<T, B>(url: String, body: B, headers: Map<String, String> = mutableMapOf<String, String>(), timeout: Duration = 30.seconds,
+    revealSecrets: Bool = false, schema: Schema<T>, bodySchema: Schema<B>): Result<T, String> =
+    sendJson<T, B>("PATCH", url, body, headers, timeout, revealSecrets, schema, bodySchema)
+
+private fn sendJson<T, B>(method: String, url: String, body: B, headers: Map<String, String>, timeout: Duration,
+    revealSecrets: Bool, schema: Schema<T>, bodySchema: Schema<B>): Result<T, String> {
+    let text = body.toJson(revealSecrets = revealSecrets, schema = bodySchema)
+    let response = try httpRequest(method, url, text, jsonHeaders(headers, true), timeout)
+    return answerOf<T>(method, url, response, schema)
+}
+
+private fn jsonHeaders(headers: Map<String, String>, withBody: Bool): Map<String, String> {
+    let all = headers.toMutableMap()
+    if !hasKey(all, "Accept") {
+        all["Accept"] = "application/json"
+    }
+    if withBody && !hasKey(all, "Content-Type") {
+        all["Content-Type"] = "application/json"
+    }
+    return all
+}
+
+private fn answerOf<T>(method: String, url: String, response: HttpResponse, schema: Schema<T>): Result<T, String> {
+    if !response.isSuccess() {
+        let body = response.body.trim()
+        let shown = if body.length > 200 { body.substring(0, 200) + "..." } else { body }
+        return Err("{method} {url} answered {response.status}{if shown.isEmpty() { "" } else { ": " + shown }}")
+    }
+    return match response.decode<T>(schema) {
+        Ok(value) -> Ok(value)
+        Err(problem) -> Err("{method} {url} answered with a body that doesn't fit: {problem}")
+    }
+}
+
 // ---- Testing ----
 
 // Sends requests straight to a handler, as a server would but without one: no port and no network, and a crash in
@@ -647,6 +748,21 @@ class TestClient(private let handler: (HttpRequest) -> HttpResponse) {
 
     // Sends a request with [method] for [path] (which can have a query string, like /search?q=zyn), and gives the
     // handler's response, without a body for HEAD
+    // Posts [body] as JSON
+    fn postJson<B>(path: String, body: B, headers: Map<String, String> = mutableMapOf<String, String>(), revealSecrets: Bool = false,
+        schema: Schema<B>): HttpResponse =
+        post(path, body.toJson(revealSecrets = revealSecrets, schema = schema), "application/json", headers)
+
+    // Puts [body] as JSON
+    fn putJson<B>(path: String, body: B, headers: Map<String, String> = mutableMapOf<String, String>(), revealSecrets: Bool = false,
+        schema: Schema<B>): HttpResponse =
+        put(path, body.toJson(revealSecrets = revealSecrets, schema = schema), "application/json", headers)
+
+    // Patches with [body] as JSON
+    fn patchJson<B>(path: String, body: B, headers: Map<String, String> = mutableMapOf<String, String>(), revealSecrets: Bool = false,
+        schema: Schema<B>): HttpResponse =
+        patch(path, body.toJson(revealSecrets = revealSecrets, schema = schema), "application/json", headers)
+
     fn request(method: String, path: String, body: String? = null, headers: Map<String, String> = mutableMapOf<String, String>()): HttpResponse {
         let sent = mutableListOf<HttpHeader>()
         for name, value in headers {

@@ -1,0 +1,20 @@
+import std.config.{loadConfig, readEnvFile}
+
+data Database(url: String = "localhost", poolSize: Int = 10)
+
+data Config(name: String, debug: Bool = false, apiKey: Secret<String>, database: Database = Database())
+
+fn main() {
+    let config = loadConfig<Config>(envPrefix = "SHOP").unwrap()
+    println(config)
+    println(config.apiKey.reveal())
+    // Flags still go over it
+    println(loadConfig<Config>(envPrefix = "SHOP", flags = ["--name=flag"]).map({ c -> c.name }))
+    // Without a prefix, no environment is read
+    println(loadConfig<Config>())
+    println(loadConfig<Config>(envPrefix = "SHOP", envFile = "").map({ c -> c.name }))
+    println(loadConfig<Config>(envPrefix = "SHOP", envFile = "broken.env"))
+    println(loadConfig<Config>(envPrefix = "SHOP", envFile = "missing.env").map({ c -> c.name }))
+    println(readEnvFile(".env").map({ vars -> vars.keys.toList().sorted() }))
+    println(readEnvFile("nope.env"))
+}

@@ -521,7 +521,7 @@ private fn commandLineFor(fields: List<__SchemaField>, name: String, description
 
 // The node under any Nullable and Distinct
 private fn bare(node: __SchemaNode): __SchemaNode =
-    if node.kind == "Nullable" || node.kind == "Distinct" { bare(node.parts[0]) } else { node }
+    if node.kind == "Nullable" || node.kind == "Distinct" || node.kind == "Secret" { bare(node.parts[0]) } else { node }
 
 // If a field of [node] is a subcommand: an enum with data
 private fn isCommand(node: __SchemaNode): Bool {
@@ -529,28 +529,13 @@ private fn isCommand(node: __SchemaNode): Bool {
     return inner.kind == "Enum" && inner.members().any({ c -> c.hasData })
 }
 
-// font-size for fontSize (and Add for a command)
-private fn optionName(key: String): String {
-    let out = StringBuilder()
-    for c in key.toList() {
-        if c == '_' || c == ' ' {
-            out.append("-")
-        } else if c.isLetter() && c.uppercase() == c && c.lowercase() != c {
-            if out.length > 0 {
-                out.append("-")
-            }
-            out.append(c.lowercase())
-        } else {
-            out.append(c)
-        }
-    }
-    return out.toString()
-}
+// font-size for fontSize (and add for a command Add)
+private fn optionName(key: String): String = key.toKebabCase()
 
 private fn plainKind(node: __SchemaNode): String = bare(node).kind
 
 private fn itemNode(node: __SchemaNode): __SchemaNode {
-    let n = if node.kind == "Nullable" || node.kind == "Distinct" { itemNode(node.parts[0]) } else { node }
+    let n = if node.kind == "Nullable" || node.kind == "Distinct" || node.kind == "Secret" { itemNode(node.parts[0]) } else { node }
     return if n.kind == "List" || n.kind == "Set" { n.parts[0] } else { n }
 }
 
@@ -565,7 +550,7 @@ private fn valueName(node: __SchemaNode): String {
     let kind = plainKind(item)
     if kind == "Enum" {
         var inner = item
-        while inner.kind == "Nullable" || inner.kind == "Distinct" {
+        while inner.kind == "Nullable" || inner.kind == "Distinct" || inner.kind == "Secret" {
             inner = inner.parts[0]
         }
         let names = inner.members().map({ c -> c.key })

@@ -9,9 +9,10 @@
 //     let config = loadConfig<Config>("app.toml", envPrefix = "APP", flags = args()).unwrap()
 //
 // Each setting comes from the first of these that has it: a flag (--server.port=9000), an environment variable
-// (APP_SERVER_PORT=9000), the file, and last the field's default. The file can be TOML, YAML or JSON.
+// (APP_SERVER_PORT=9000, or a line of a .env file), the file, and last the field's default. The file can be TOML,
+// YAML or JSON.
 
-import std.fs.{readFile}
+import std.fs.{readFile, fileExists}
 import std.system.{env}
 import std.json.{parseJson}
 import std.config.toml.{parseToml}
@@ -23,8 +24,10 @@ import std.schema.{fromPlain}
 // [envPrefix], none are read), then [flags] (--server.port=9000, --server.port 9000, or --debug for true), each
 // over the one before. A field none of them has gets its default. Text from the environment and flags is read as the
 // number, Bool or list (split at commas) the field needs. An error says which setting is wrong and where it came
-// from: "server.port (from APP_SERVER_PORT): expected an Int, found "abc""
-fn loadConfig<T>(file: String? = null, envPrefix: String? = null, flags: List<String> = [], schema: Schema<T>): Result<T, String> {
+// from: "server.port (from APP_SERVER_PORT): expected an Int, found "abc"". With [envPrefix], the variables can also
+// be lines of [envFile] (".env" unless given; "" for none), read if it exists: the real environment goes over it.
+// It's where keys for a program on your own computer go, kept out of git
+fn loadConfig<T>(file: String? = null, envPrefix: String? = null, flags: List<String> = [], envFile: String = ".env", schema: Schema<T>): Result<T, String> {
     let settings = mutableMapOf<String, Any?>()
     // Where each setting given by the environment or a flag came from, by its path
     let sources = mutableMapOf<String, String>()
@@ -58,12 +61,17 @@ fn loadConfig<T>(file: String? = null, envPrefix: String? = null, flags: List<St
     let leaves = mutableListOf<Setting>()
     settingsOf(schema.node, [], leaves)
     if envPrefix != null {
+        let fromFile = if envFile != "" && fileExists(envFile) { try readEnvFile(envFile) } else { mapOf<String, String>() }
         for leaf in leaves {
             let name = envName(envPrefix, leaf.path)
             let value = env(name)
+            let inFile = fromFile[name]
             if value != null {
                 put(settings, leaf.path, value)
                 sources[leaf.path.joinToString(".")] = "from {name}"
+            } else if inFile != null {
+                put(settings, leaf.path, inFile)
+                sources[leaf.path.joinToString(".")] = "from {name} in {envFile}"
             }
         }
     }
@@ -100,6 +108,73 @@ fn loadConfig<T>(file: String? = null, envPrefix: String? = null, flags: List<St
     }
 }
 
+// The variables a .env file sets, by name: a line for each, NAME=value, with blank lines and lines starting with #
+// left out. A value can be in quotes: "..." takes the escapes \n, \t, \" and \\, and '...' is as written; without
+// quotes, a # after a space starts a comment. `export NAME=value` works too. An error gives the line, never the value
+fn readEnvFile(path: String): Result<Map<String, String>, String> {
+    let text = match readFile(path) {
+        Ok(t) -> t
+        Err(_) -> return Err("{path} can't be read: it doesn't exist, or isn't a file")
+    }
+    let vars = mutableMapOf<String, String>()
+    let lines = text.replace("\r\n", "\n").split("\n")
+    for i in 0..<lines.size {
+        var line = lines[i].trim()
+        if line.isEmpty() || line.startsWith("#") {
+            continue
+        }
+        if line.startsWith("export ") {
+            line = line.substring(7).trimStart()
+        }
+        let eq = line.indexOf("=")
+        let name = if eq > 0 { line.substring(0, eq).trim() } else { "" }
+        if name.isEmpty() || !name.toList().all({ c -> c.isLetter() || c.isDigit() || c == '_' || c == '.' }) {
+            return Err("{path}:{i + 1}: expected NAME=value")
+        }
+        vars[name] = try envValue(line.substring(eq + 1).trim()).mapErr({ why -> "{path}:{i + 1}: {name}'s value {why}" })
+    }
+    return Ok(vars)
+}
+
+// A .env line's value, after its =
+private fn envValue(text: String): Result<String, String> {
+    if text.startsWith("\"") {
+        let out = StringBuilder()
+        let chars = text.toList()
+        var i = 1
+        while i < chars.size {
+            let c = chars[i]
+            if c == '"' {
+                let rest = text.substring(i + 1).trim()
+                return if rest.isEmpty() || rest.startsWith("#") { Ok(out.toString()) } else { Err("goes on after its closing quote") }
+            }
+            if c == '\\' && i + 1 < chars.size {
+                i += 1
+                out.append(match chars[i] {
+                    'n' -> "\n"
+                    't' -> "\t"
+                    'r' -> "\r"
+                    other -> "{other}"
+                })
+            } else {
+                out.append(c)
+            }
+            i += 1
+        }
+        return Err("has no closing quote")
+    }
+    if text.startsWith("'") {
+        let end = text.indexOf("'", 1)
+        if end < 0 {
+            return Err("has no closing quote")
+        }
+        let rest = text.substring(end + 1).trim()
+        return if rest.isEmpty() || rest.startsWith("#") { Ok(text.substring(1, end)) } else { Err("goes on after its closing quote") }
+    }
+    let comment = text.indexOf(" #")
+    return Ok(if comment >= 0 { text.substring(0, comment).trimEnd() } else { text })
+}
+
 // A setting of the config: a field that holds a value (not more settings), by its keys from the top
 private data Setting(path: List<String>, isBool: Bool)
 
@@ -118,7 +193,7 @@ private fn settingsOf(node: __SchemaNode, path: List<String>, out: MutableList<S
 }
 
 private fn plainNode(node: __SchemaNode): __SchemaNode =
-    if node.kind == "Nullable" || node.kind == "Distinct" { plainNode(node.parts[0]) } else { node }
+    if node.kind == "Nullable" || node.kind == "Distinct" || node.kind == "Secret" { plainNode(node.parts[0]) } else { node }
 
 // Sets the setting at [path] in [settings], making the maps on the way
 private fn put(settings: MutableMap<String, Any?>, path: List<String>, value: String) {
@@ -143,34 +218,10 @@ private fn put(settings: MutableMap<String, Any?>, path: List<String>, value: St
 
 // APP_SERVER_PORT for server.port, APP_FONT_SIZE for fontSize
 private fn envName(prefix: String, path: List<String>): String =
-    ([prefix] + path.map({ key -> words(key).joinToString("_") })).filter({ p -> p != "" }).joinToString("_").uppercase()
+    ([prefix] + path.map({ key -> key.toSnakeCase() })).filter({ p -> p != "" }).joinToString("_").uppercase()
 
 // server.port, font-size for fontSize
-private fn flagName(path: List<String>): String = path.map({ key -> words(key).joinToString("-").lowercase() }).joinToString(".")
-
-// The words of a key: fontSize, font_size and font-size are font and size
-private fn words(key: String): List<String> {
-    let found = mutableListOf<String>()
-    var word = StringBuilder()
-    for c in key.toList() {
-        if c == '_' || c == '-' || c == '.' || c == ' ' {
-            if word.length > 0 {
-                found.add(word.toString())
-                word = StringBuilder()
-            }
-        } else {
-            if c.isLetter() && c.uppercase() == c && c.lowercase() != c && word.length > 0 {
-                found.add(word.toString())
-                word = StringBuilder()
-            }
-            word.append(c)
-        }
-    }
-    if word.length > 0 {
-        found.add(word.toString())
-    }
-    return found
-}
+private fn flagName(path: List<String>): String = path.map({ key -> key.toKebabCase() }).joinToString(".")
 
 // [message] from std.schema, with where its setting came from
 private fn explained(message: String, sources: Map<String, String>, file: String?, envPrefix: String?, leaves: List<Setting>): String {

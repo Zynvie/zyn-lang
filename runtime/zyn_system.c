@@ -35,6 +35,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #endif
 extern char** environ;
 #ifdef __APPLE__
@@ -298,6 +299,40 @@ bool zs_fn_isTerminal__(int line) {
     return false;
 #else
     return isatty(1) == 1;
+#endif
+}
+
+/**
+ * Reads a line like readLine, without showing what's typed when the input is a terminal (for passwords). The
+ * newline the typing would have shown is written after it.
+ */
+ZynVal zs_fn___readHiddenLine__(int line) {
+    fflush(stdout);
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    bool hidden = GetConsoleMode(h, &mode) && SetConsoleMode(h, mode & ~(DWORD)ENABLE_ECHO_INPUT);
+    ZynVal typed = zs_fn_readLine__(line);
+    if (hidden) {
+        SetConsoleMode(h, mode);
+        fputs("\n", stdout);
+        fflush(stdout);
+    }
+    return typed;
+#elif defined(__wasi__)
+    return zs_fn_readLine__(line);
+#else
+    struct termios before;
+    bool hidden = isatty(0) && tcgetattr(0, &before) == 0;
+    if (hidden) {
+        struct termios quiet = before;
+        quiet.c_lflag &= ~(tcflag_t)ECHO;
+        quiet.c_lflag |= ECHONL;
+        hidden = tcsetattr(0, TCSAFLUSH, &quiet) == 0;
+    }
+    ZynVal typed = zs_fn_readLine__(line);
+    if (hidden) tcsetattr(0, TCSAFLUSH, &before);
+    return typed;
 #endif
 }
 
@@ -1549,15 +1584,23 @@ typedef struct {
     Task* task;
     void* thread;
     int64_t depth;
+    int64_t id;
     bool background; /* not waited for when the program ends */
 } TaskStart;
+
+/* The task this thread runs, for __taskId: 0 for the program's own, then 1, 2, ... in the order they start */
+static _Thread_local int64_t current_task = 0;
+static int64_t last_task = 0;
 
 static void run_task(TaskStart* start) {
     Task* t = start->task;
     void* thread = start->thread;
     int64_t depth = start->depth;
     bool background = start->background;
+    int64_t id = start->id;
     free(start);
+    int64_t outer = current_task;
+    current_task = id;
     zyn_gc_thread_begin(thread, __builtin_frame_address(0));
     zyn_depth = depth;
     /* The task's trace starts at the function it runs */
@@ -1585,6 +1628,8 @@ static void run_task(TaskStart* start) {
     zyn_cond_signal(&tasks_cond, true);
     zyn_mutex_unlock(&tasks_lock);
     zyn_gc_thread_end(thread);
+    /* (In WebAssembly the task ran inside the one that started it) */
+    current_task = outer;
 }
 
 #ifdef _WIN32
@@ -1641,8 +1686,10 @@ static ZynVal spawn_task(ZynVal action, bool background, int line) {
     zyn_mutex_lock(&tasks_lock);
     spawned = true;
     if (!background) live_tasks++;
+    int64_t id = ++last_task;
     zyn_mutex_unlock(&tasks_lock);
     TaskStart* start = malloc(sizeof(TaskStart));
+    start->id = id;
     start->task = t;
     start->thread = thread;
     start->background = background;
@@ -1795,6 +1842,11 @@ void zs_fn___conditionNotify__vb(ZynVal condition, bool all, int line) {
     Condition* c = handle(condition, &condition_class, line);
     if (c->lock->owner != &me) zyn_error("Runtime error", "notify() needs the condition's lock, but this task doesn't hold it", line);
     zyn_cond_signal(&c->cond, all);
+}
+
+int64_t zs_fn___taskId__(int line) {
+    (void)line;
+    return current_task;
 }
 
 int64_t zs_fn___cpuCount__(int line) {

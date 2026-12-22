@@ -76,6 +76,10 @@ fn inspectionIds(): List<String> = INSPECTIONS.map({ i -> i.id })
 data FixEdit(start: Pos, end: Pos, text: String)
 data Fix(title: String, edits: List<FixEdit>)
 
+// What @Deprecated says about a declaration: why, and what to write instead (for its quick fix), with the names of
+// its parameters (a function's), which [replaceWith] can use for its arguments
+data Deprecation(message: String, replaceWith: String?, params: List<String>)
+
 // The key of a problem's fix
 fn fixKey(p: Problem): String = "{p.pos.file}:{p.pos.line}:{p.pos.col}:{p.code}"
 
@@ -519,6 +523,8 @@ class Inspector(
     // How far each problem's code goes: the node it ends with, by the problem's position
     let ends = mutableMapOf<Pos, Int>()
     let fixes = mutableMapOf<String, List<Fix>>()
+    // The declarations marked @Deprecated, by their position (set by the checker)
+    var deprecations: Map<Pos, Deprecation> = mapOf()
 
     let lines: List<String> = (source ?? "").split("\n")
     // Each declaration in this file -> where it's used
@@ -558,7 +564,8 @@ class Inspector(
         }
         // Every name used, for unused imports
         let visitor = NodeVisitor({ e -> noteNames(e) }, { t -> match t {
-            NamedType(n, _, _, _) -> {
+            NamedType(n, _, _, p) -> {
+                deprecatedName(p, n)
                 names[n] = true
                 for part in n.split(".") {
                     names[part] = true
@@ -581,11 +588,20 @@ class Inspector(
 
     fn noteNames(e: Expr) {
         match e {
-            Variable(n, _, _) -> names[n] = true
-            Get(_, n, _, _, _) -> names[n] = true
-            Call(c) -> match c.callee {
-                Variable(_, p, _) -> calledAt[p] = true
-                _ -> {}
+            Variable(n, p, _) -> {
+                names[n] = true
+                deprecatedName(p, n)
+            }
+            Get(_, n, p, _, _) -> {
+                names[n] = true
+                deprecatedName(p, n)
+            }
+            Call(c) -> {
+                match c.callee {
+                    Variable(_, p, _) -> calledAt[p] = true
+                    _ -> {}
+                }
+                deprecatedCall(e, c)
             }
             MatchExpr(_, arms, _, _) -> {
                 for arm in arms {
@@ -651,6 +667,118 @@ class Inspector(
             _ -> {}
         }
     }
+
+    // ---- Deprecations ----
+
+    // The quick fix of a use of something deprecated, by the key the checker's warning has
+    fn deprecationFix(at: Pos, fix: Fix, replace: Bool) {
+        let key = fixKey(Problem("Warning", "", at, "deprecated"))
+        if replace || !fixes.containsKey(key) {
+            fixes[key] = [fix]
+        }
+    }
+
+    // [name], written at [at]: if it names something deprecated that says to write a name instead, the fix that does
+    // (a call's arguments stay as they are)
+    fn deprecatedName(at: Pos, name: String) {
+        if source == null || at.file != file {
+            return
+        }
+        let decl = definitions[at] ?? return
+        let d = deprecations[decl] ?? return
+        let instead = d.replaceWith ?? return
+        if !isPlainName(instead) || name.isEmpty() {
+            return
+        }
+        let end = Pos(at.line, at.col + utf16Size(name), at.file)
+        if slice(at, end) != name {
+            return
+        }
+        deprecationFix(at, Fix("Replace with '{instead}'", [FixEdit(at, end, instead)]), false)
+    }
+
+    // A call of something deprecated that says what to write instead, using its parameters, like "total(items, 0)":
+    // the fix that writes that, with the call's arguments for the parameters. A method call keeps what it's called on
+    fn deprecatedCall(e: Expr, c: CallNode) {
+        if source == null {
+            return
+        }
+        let at = match c.callee {
+            Variable(_, p, _) -> p
+            Get(_, _, p, _, _) -> p
+            _ -> return
+        }
+        if at.file != file {
+            return
+        }
+        let decl = definitions[at] ?? return
+        let d = deprecations[decl] ?? return
+        let instead = d.replaceWith ?? return
+        if isPlainName(instead) {
+            return
+        }
+        let given = mutableMapOf<String, String>()
+        for i in 0..<c.args.size {
+            if i < d.params.size {
+                given[d.params[i]] = termText(c.args[i]) ?? return
+            }
+        }
+        for a in c.named {
+            given[a.name] = termText(a.value) ?? return
+        }
+        let text = withArguments(instead, d.params, given) ?? return
+        let end = endOf(e) ?? return
+        deprecationFix(at, Fix("Replace with '{text}'", [FixEdit(at, end, text)]), true)
+    }
+
+    // [template] with each of [params] it names replaced by its argument's code; null if it names one the call
+    // doesn't give. Names after a dot and text in quotes stay as they are
+    fn withArguments(template: String, params: List<String>, given: Map<String, String>): String? {
+        let out = StringBuilder()
+        let chars = template.toList()
+        var i = 0
+        while i < chars.size {
+            let c = chars[i]
+            if c == '"' {
+                // A string: as it is, up to its closing quote
+                out.append(c)
+                i += 1
+                while i < chars.size && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.size {
+                        out.append(chars[i])
+                        i += 1
+                    }
+                    out.append(chars[i])
+                    i += 1
+                }
+                if i < chars.size {
+                    out.append(chars[i])
+                    i += 1
+                }
+            } else if c.isLetter() || c == '_' {
+                let word = StringBuilder()
+                while i < chars.size && (chars[i].isLetter() || chars[i].isDigit() || chars[i] == '_') {
+                    word.append(chars[i])
+                    i += 1
+                }
+                let name = word.toString()
+                let afterDot = out.length > 0 && out.toString().endsWith(".")
+                if !afterDot && params.contains(name) {
+                    out.append(given[name] ?? return null)
+                } else {
+                    out.append(name)
+                }
+            } else {
+                out.append(c)
+                i += 1
+            }
+        }
+        return out.toString()
+    }
+
+    // A name (perhaps qualified, like Shapes.circle), not an expression to write in a call's place
+    fn isPlainName(text: String): Bool =
+        text.isNotEmpty() && text.toList().all({ c -> c.isLetter() || c.isDigit() || c == '_' || c == '.' })
 
     // ---- Reporting ----
 

@@ -551,19 +551,19 @@ fn decodeJson<T>(text: String, schema: Schema<T>): Result<T, String> {
 // The T this value holds, or what's wrong with it and where
 fn Json.decode<T>(schema: Schema<T>): Result<T, String> = fromPlain<T>(plainJson(this))
 
-// The value as JSON text: on one line, or with [indent], over several lines (see Json.pretty)
-fn T.toJson<T>(indent: Int? = null, schema: Schema<T>): String {
-    let json = this.toJsonValue(schema = schema)
+// The value as JSON text: on one line, or with [indent], over several lines (see Json.pretty). A Secret in it is a compile error, unless [revealSecrets] says to write its value
+fn T.toJson<T>(indent: Int? = null, revealSecrets: Bool = false, schema: Schema<T>): String {
+    let json = this.toJsonValue(revealSecrets, schema = schema)
     return if indent == null { json.stringify() } else { json.pretty(indent) }
 }
 
-// The value as a Json value
-fn T.toJsonValue<T>(schema: Schema<T>): Json {
+// The value as a Json value. A Secret in it is a compile error, unless [revealSecrets] says to write its value
+fn T.toJsonValue<T>(revealSecrets: Bool = false, schema: Schema<T>): Json {
     let value: Any? = this
     if value is Json {
         return value
     }
-    return jsonOf(this.toPlain(schema))
+    return jsonOf(this.toPlain(revealSecrets, schema))
 }
 
 private fn plainJson(value: Json): Any? = match value {
