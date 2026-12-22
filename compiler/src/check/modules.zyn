@@ -3,7 +3,8 @@
 
 import std.fs.{fileExists, isDirectory, readFile}
 import std.math.{minOf}
-import syntax.ast.{Stmt, Expr, CallNode, runOrder}
+import syntax.token.{Pos}
+import syntax.ast.{Stmt, Expr, CallNode, ImportName, runOrder}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, StopError}
@@ -104,6 +105,9 @@ data Module(name: String, file: String, program: List<Stmt>)
 // A file the tolerant parser read (for editors), with what it found: kept to reuse while the file doesn't change
 data ParsedFile(source: String, program: List<Stmt>, errors: List<StopError>)
 
+// The module an import reads and the names it takes from it (null for the module itself): see ModuleLoader.importOf
+data Imported(path: List<String>, names: List<ImportName>?)
+
 // By project folder and file
 let parsedFiles = mutableMapOf<String, ParsedFile>()
 // The same for zyn check, which stops at the first syntax error
@@ -202,6 +206,15 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
             return [library] + path
         }
         return path
+    }
+
+    // What an import brings: `import geometry.Point` is `import geometry.{Point}` unless geometry/Point.zyn exists.
+    // [lastPos] is where Point is
+    fn importOf(path: List<String>, names: List<ImportName>?, lastPos: Pos, from: String): Imported {
+        if names != null || path.size < 2 || path.size == 2 && path[0] == "std" || exists(path, from) || !exists(path.dropLast(1), from) {
+            return Imported(path, names)
+        }
+        return Imported(path.dropLast(1), [ImportName(path.last(), lastPos)])
     }
 
     // True if `import` of [path] (in the file [from]) finds a .zyn file

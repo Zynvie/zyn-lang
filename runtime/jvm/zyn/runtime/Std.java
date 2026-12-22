@@ -895,6 +895,60 @@ public final class Std {
         return data[(int) index] & 0xFF;
     }
 
+    /** Only zyn run has regexes built in: see lib/std/regex.zyn. */
+    public static Object fn___hostRegex(String pattern, boolean ignoreCase, boolean multiline) { return null; }
+
+    public static Object fn___hostRegexFind(String pattern, boolean ignoreCase, boolean multiline, String text, long start, boolean whole) { return null; }
+
+    public static long fn___crc32(Object bytes) {
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(((Bytes) bytes).data);
+        return crc.getValue();
+    }
+
+    public static Object fn___deflate(Object bytes) {
+        java.util.zip.Deflater deflater = new java.util.zip.Deflater(java.util.zip.Deflater.DEFAULT_COMPRESSION, true);
+        try {
+            deflater.setInput(((Bytes) bytes).data);
+            deflater.finish();
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] part = new byte[8192];
+            while (!deflater.finished()) out.write(part, 0, deflater.deflate(part));
+            return new Bytes(out.toByteArray());
+        } finally {
+            deflater.end();
+        }
+    }
+
+    /** [the bytes, where the deflated data ended], nothing if it's damaged, or [0] if it's more than [most] bytes (-1: no limit). */
+    public static Object fn___inflate(Object bytes, long from, long most) {
+        byte[] data = ((Bytes) bytes).data;
+        List<Object> result = new ArrayList<>();
+        if (from < 0 || from > data.length) return result;
+        java.util.zip.Inflater inflater = new java.util.zip.Inflater(true);
+        try {
+            inflater.setInput(data, (int) from, data.length - (int) from);
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] part = new byte[8192];
+            while (!inflater.finished()) {
+                int n = inflater.inflate(part);
+                if (n == 0 && !inflater.finished()) return result;
+                if (most >= 0 && out.size() + n > most) {
+                    result.add(0L);
+                    return result;
+                }
+                out.write(part, 0, n);
+            }
+            result.add(new Bytes(out.toByteArray()));
+            result.add(from + inflater.getBytesRead());
+            return result;
+        } catch (java.util.zip.DataFormatException e) {
+            return result;
+        } finally {
+            inflater.end();
+        }
+    }
+
     public static Object fn___bytesSlice(Object bytes, long from, long to) {
         byte[] data = ((Bytes) bytes).data;
         if (from < 0 || to > data.length || from > to) {
@@ -1013,15 +1067,28 @@ public final class Std {
         return l;
     }
 
-    /** A program to start, in [folder] ("" for this one's). */
-    private static ProcessBuilder builder(List<String> cmd, String folder) {
+    /** A program to start, in [folder] ("" for this one's), with [env]'s changes ("NAME=value", or "NAME" to leave it out). */
+    private static ProcessBuilder builder(List<String> cmd, String folder, Object env) {
         ProcessBuilder b = new ProcessBuilder(forWindows(cmd));
         if (!folder.isEmpty()) b.directory(new java.io.File(folder));
+        for (Object change : (List<?>) env) {
+            String text = (String) change;
+            int name = text.indexOf('=');
+            if (name < 0) b.environment().remove(text);
+            else b.environment().put(text.substring(0, name), text.substring(name + 1));
+        }
         return b;
     }
 
-    /** ["ok", exit code, output, error output] or ["err", message]. */
-    public static Object fn___runCommand(Object command, String folder) {
+    /** Waits for [thread] to end, until [until] (System.nanoTime()): false if it's still running. */
+    private static boolean joined(Thread thread, long until) throws InterruptedException {
+        long left = (until - System.nanoTime()) / 1_000_000;
+        if (left > 0) thread.join(left);
+        return !thread.isAlive();
+    }
+
+    /** ["ok", exit code, output, error output], ["err", message], or ["late"] if it took longer than [millis] (-1: no limit). */
+    public static Object fn___runCommand(Object command, String folder, Object env, long millis) {
         List<String> cmd = new ArrayList<>();
         for (Object x : (List<?>) command) cmd.add((String) x);
         if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
@@ -1029,24 +1096,40 @@ public final class Std {
         if (!folder.isEmpty() && !new java.io.File(folder).isDirectory()) return okOr("err", "Can't run '" + name + "': there's no folder '" + folder + "'");
         Process process;
         try {
-            process = builder(cmd, folder).redirectInput(ProcessBuilder.Redirect.from(new java.io.File(WINDOWS ? "NUL" : "/dev/null"))).start();
+            process = builder(cmd, folder, env).redirectInput(ProcessBuilder.Redirect.from(new java.io.File(WINDOWS ? "NUL" : "/dev/null"))).start();
         } catch (java.io.IOException e) {
             return okOr("err", cantStart(name, e));
         }
-        byte[][] out = new byte[2][];
-        Thread errReader = new Thread(() -> {
-            try { out[1] = process.getErrorStream().readAllBytes(); } catch (java.io.IOException e) { out[1] = new byte[0]; }
-        });
-        errReader.start();
+        byte[][] out = { new byte[0], new byte[0] };
+        Thread outReader = reader(process.getInputStream(), out, 0);
+        Thread errReader = reader(process.getErrorStream(), out, 1);
         try {
-            out[0] = process.getInputStream().readAllBytes();
-            errReader.join();
-            int code = process.waitFor();
-            return okOr("ok", Integer.toString(code), new String(out[0], java.nio.charset.StandardCharsets.UTF_8), new String(out[1], java.nio.charset.StandardCharsets.UTF_8));
+            if (millis < 0) {
+                outReader.join();
+                errReader.join();
+                process.waitFor();
+            } else {
+                long until = System.nanoTime() + Math.min(millis, 1L << 40) * 1_000_000;
+                if (!process.waitFor(millis, java.util.concurrent.TimeUnit.MILLISECONDS) || !joined(outReader, until) || !joined(errReader, until)) {
+                    process.destroyForcibly();
+                    return okOr("late");
+                }
+            }
+            return okOr("ok", Integer.toString(process.exitValue()), new String(out[0], java.nio.charset.StandardCharsets.UTF_8), new String(out[1], java.nio.charset.StandardCharsets.UTF_8));
         } catch (Exception e) {
             process.destroy();
             return okOr("err", "Can't run '" + name + "': " + reason(e));
         }
+    }
+
+    /** A thread that reads all of [from] into out[i]. */
+    private static Thread reader(java.io.InputStream from, byte[][] out, int i) {
+        Thread t = new Thread(() -> {
+            try { out[i] = from.readAllBytes(); } catch (java.io.IOException e) { /* nothing more to read */ }
+        });
+        t.setDaemon(true);
+        t.start();
+        return t;
     }
 
     private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
@@ -1092,8 +1175,8 @@ public final class Std {
         return "Can't run '" + name + "': " + m;
     }
 
-    /** ["ok", exit code] or ["err", message]. The program uses this one's input and outputs. */
-    public static Object fn___runAttached(Object command, String folder) {
+    /** ["ok", exit code], ["err", message] or ["late"]. The program uses this one's input and outputs. */
+    public static Object fn___runAttached(Object command, String folder, Object env, long millis) {
         List<String> cmd = new ArrayList<>();
         for (Object x : (List<?>) command) cmd.add((String) x);
         if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
@@ -1103,11 +1186,15 @@ public final class Std {
         STDERR.flush();
         Process process;
         try {
-            process = builder(cmd, folder).inheritIO().start();
+            process = builder(cmd, folder, env).inheritIO().start();
         } catch (java.io.IOException e) {
             return okOr("err", cantStart(name, e));
         }
         try {
+            if (millis >= 0 && !process.waitFor(millis, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly().waitFor();
+                return okOr("late");
+            }
             return okOr("ok", Integer.toString(process.waitFor()));
         } catch (InterruptedException e) {
             process.destroy();
@@ -1122,19 +1209,83 @@ public final class Std {
         final Process process;
         final java.io.InputStream out;
         java.io.OutputStream in;
+        // Held while its output is read, into [kept]: what readLine hasn't returned yet, from [start] to [end]
+        final java.util.concurrent.locks.ReentrantLock reading = new java.util.concurrent.locks.ReentrantLock();
+        byte[] kept = new byte[0];
+        int start, end;
         boolean ended;
-        Integer code;
+        // Its exit code after stop() on Windows, where it isn't a signal's
+        volatile int stopped;
 
         Proc(String name, Process process) {
             this.name = name;
             this.process = process;
-            this.out = new java.io.BufferedInputStream(process.getInputStream());
+            this.out = process.getInputStream();
             this.in = process.getOutputStream();
+        }
+
+        /** Reads more of its output, or drops it unless [keep]. */
+        void fill(boolean keep) {
+            if (start > 0) {
+                System.arraycopy(kept, start, kept, 0, end - start);
+                end -= start;
+                start = 0;
+            }
+            if (end + 8192 > kept.length) kept = java.util.Arrays.copyOf(kept, kept.length * 2 + 8192);
+            int n;
+            try {
+                n = out.read(kept, end, 8192);
+            } catch (java.io.IOException e) {
+                n = -1;
+            }
+            if (n < 0) ended = true;
+            else if (keep) end += n;
+        }
+
+        /** True if there's something to read right now. */
+        boolean printed() {
+            try {
+                return !ended && out.available() > 0;
+            } catch (java.io.IOException e) {
+                return false;
+            }
+        }
+
+        /** Waits for it to end, [millis] at most (-1: as long as it takes), reading what it prints so it isn't stuck printing. */
+        boolean ends(long millis, boolean keep) {
+            long until = System.nanoTime() + Math.min(millis, 1L << 40) * 1_000_000;
+            long step = 0;
+            try {
+                while (!process.waitFor(step, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    long left = (until - System.nanoTime() + 999_999) / 1_000_000;
+                    if (millis >= 0 && left <= 0) return false;
+                    boolean read = false;
+                    if (reading.tryLock()) {
+                        try {
+                            read = printed();
+                            if (read) fill(keep);
+                        } finally {
+                            reading.unlock();
+                        }
+                    }
+                    step = read ? 0 : Math.min(step + 1, 10);
+                    if (millis >= 0) step = Math.min(step, left);
+                }
+                return true;
+            } catch (InterruptedException e) {
+                process.destroy();
+                return true;
+            }
+        }
+
+        long code() {
+            if (process.isAlive()) return -1;
+            return WINDOWS && stopped != 0 ? stopped : process.exitValue();
         }
     }
 
     // Each one started, by its number (from 1)
-    private static final List<Proc> PROCS = new ArrayList<>();
+    private static final List<Proc> PROCS = Collections.synchronizedList(new ArrayList<>());
 
     private static Proc proc(long id) {
         if (id < 1 || id > PROCS.size()) throw new ZynException("Runtime error", "There's no process with that number");
@@ -1142,7 +1293,7 @@ public final class Std {
     }
 
     /** ["ok", its number] or ["err", message]. Its error output is this one's. */
-    public static Object fn___startProcess(Object command, String folder) {
+    public static Object fn___startProcess(Object command, String folder, Object env) {
         List<String> cmd = new ArrayList<>();
         for (Object x : (List<?>) command) cmd.add((String) x);
         if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
@@ -1152,12 +1303,14 @@ public final class Std {
         STDERR.flush();
         Process process;
         try {
-            process = builder(cmd, folder).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            process = builder(cmd, folder, env).redirectError(ProcessBuilder.Redirect.INHERIT).start();
         } catch (java.io.IOException e) {
             return okOr("err", cantStart(name, e));
         }
-        PROCS.add(new Proc(name, process));
-        return okOr("ok", Integer.toString(PROCS.size()));
+        synchronized (PROCS) {
+            PROCS.add(new Proc(name, process));
+            return okOr("ok", Integer.toString(PROCS.size()));
+        }
     }
 
     public static Object fn___processWrite(long id, String text) {
@@ -1181,29 +1334,28 @@ public final class Std {
     /** The next line of its output, without the line break ("\n" or "\r\n"); null at the end. */
     public static Object fn___processReadLine(long id) {
         Proc p = proc(id);
-        if (p.ended) return null;
         System.out.flush();
-        java.io.ByteArrayOutputStream line = new java.io.ByteArrayOutputStream();
+        p.reading.lock();
         try {
+            int at = p.start;
             for (;;) {
-                int b = p.out.read();
-                if (b < 0) {
-                    p.ended = true;
-                    if (line.size() == 0) return null;
-                    break;
+                while (at < p.end && p.kept[at] != '\n') at++;
+                if (at < p.end || (p.ended && p.end > p.start)) {
+                    boolean line = at < p.end;
+                    int n = at - p.start;
+                    if (line && n > 0 && p.kept[at - 1] == '\r') n--;
+                    String text = new String(p.kept, p.start, n, java.nio.charset.StandardCharsets.UTF_8);
+                    p.start = line ? at + 1 : at;
+                    return text;
                 }
-                if (b == '\n') {
-                    byte[] bytes = line.toByteArray();
-                    int n = bytes.length > 0 && bytes[bytes.length - 1] == '\r' ? bytes.length - 1 : bytes.length;
-                    return new String(bytes, 0, n, java.nio.charset.StandardCharsets.UTF_8);
-                }
-                line.write(b);
+                if (p.ended) return null;
+                int read = at - p.start;
+                p.fill(true);
+                at = p.start + read;
             }
-        } catch (java.io.IOException e) {
-            p.ended = true;
-            if (line.size() == 0) return null;
+        } finally {
+            p.reading.unlock();
         }
-        return new String(line.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
     }
 
     public static void fn___processCloseInput(long id) {
@@ -1220,22 +1372,32 @@ public final class Std {
     /** Closes its input, skips the rest of its output, waits for it to end and gives its exit code. */
     public static long fn___processWait(long id) {
         Proc p = proc(id);
-        if (p.code != null) return p.code;
         fn___processCloseInput(id);
-        try {
-            p.out.transferTo(java.io.OutputStream.nullOutputStream());
-        } catch (java.io.IOException e) {
-            // nothing more to skip
+        p.ends(-1, false);
+        if (p.reading.tryLock()) {
+            p.ended = true;
+            p.kept = new byte[0];
+            p.start = p.end = 0;
+            p.reading.unlock();
         }
-        p.ended = true;
-        try {
-            p.code = p.process.waitFor();
-        } catch (InterruptedException e) {
-            p.process.destroy();
-            p.code = -1;
-        }
-        return p.code;
+        return p.code();
     }
+
+    /** Its exit code once it ended, or null if it's still running after [millis]. */
+    public static Object fn___processWaitFor(long id, long millis) {
+        Proc p = proc(id);
+        return p.ends(Math.max(millis, 0), true) ? (Object) p.code() : null;
+    }
+
+    public static void fn___processStop(long id, boolean force) {
+        Proc p = proc(id);
+        if (!p.process.isAlive()) return;
+        p.stopped = force ? 137 : 143;
+        if (force) p.process.destroyForcibly();
+        else p.process.destroy();
+    }
+
+    public static boolean fn___processRunning(long id) { return proc(id).process.isAlive(); }
 
     /** runCatching: null if [action] went well, or the message of the runtime error that stopped it. exit() isn't caught. */
     public static long fn___epochMillis() { return System.currentTimeMillis(); }

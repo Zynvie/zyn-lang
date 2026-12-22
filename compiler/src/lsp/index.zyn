@@ -28,6 +28,8 @@ data SymbolKind(type: String, readonly: Bool, deprecated: Bool = false)
 class SymbolIndex {
     let occurrences = mutableMapOf<SymbolKey, MutableList<Occurrence>>()
     let kinds = mutableMapOf<SymbolKey, SymbolKind>()
+    // The names that imports give declarations with `as`, like P in `import geometry.{Point as P}`, and the declarations
+    let aliases = mutableMapOf<SymbolKey, SymbolKey>()
 
     fn add(key: SymbolKey, occurrence: Occurrence) {
         let list = occurrences[key] ?? mutableListOf<Occurrence>()
@@ -46,6 +48,9 @@ class SymbolIndex {
         for k, kind in other.kinds {
             kinds[k] = kind
         }
+        for k, of in other.aliases {
+            aliases[k] = of
+        }
     }
 
     // The declaration of the name at this place (line and column from 1), if the index knows it
@@ -59,6 +64,12 @@ class SymbolIndex {
     }
 
     fn of(key: SymbolKey): List<Occurrence> = occurrences[key] ?? []
+
+    // Where [key] is used, under the names that imports give it too
+    fn usesOf(key: SymbolKey): List<Occurrence> {
+        let declaration = aliases[key] ?? key
+        return of(declaration) + aliases.keys.filter({ k -> aliases[k] == declaration }).flatMap({ k -> of(k) })
+    }
 }
 
 fn withFile(p: Pos, file: String): Pos = if p.file.isEmpty() { Pos(p.line, p.col, file) } else { p }
@@ -296,13 +307,14 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
                 }
                 PatternNode(p) -> match p {
                     NamePattern(name, at, _) -> {
-                        if name.isNotEmpty() && name[0].lowercase() == name[0] && name[0].uppercase() != name[0] {
+                        // (Of `Circle(r), Square(r)`, the first r declares it)
+                        if name.isNotEmpty() && name[0].lowercase() == name[0] && name[0].uppercase() != name[0] && !checker.definitions.containsKey(at) {
                             found.add(at)
                             names.add(name)
                         }
                         kind = SymbolKind("variable", true)
                     }
-                    TypePattern(name, _, at, _) -> if name != null {
+                    TypePattern(name, _, at, _) -> if name != null && !checker.definitions.containsKey(at) {
                         found.add(at)
                         names.add(name)
                         kind = SymbolKind("variable", true)
@@ -456,7 +468,10 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
         }
         for stmt in all {
             match stmt {
-                ImportStmt(path, importNames, importPos, _, _, _) -> {
+                ImportStmt(asked, askedNames, importPos, _, _, aliases, lastPos) -> {
+                    let what = checker.loader.importOf(asked, askedNames, lastPos, importPos.file)
+                    let path = what.path
+                    let importNames = what.names
                     let file = path.joinToString("/") + ".zyn"
                     let decls = modules[file]
                     if importNames == null || decls == null {
@@ -480,6 +495,17 @@ class IndexBuilder(let program: List<Stmt>, let checker: Checker, let mainFile: 
                         let uri = uriOfFile(if imported.pos.file.isEmpty() { importPos.file } else { imported.pos.file })
                         if k != null && uri != null {
                             index.add(k, Occurrence(uri, imported.pos.line, imported.pos.col, name, false))
+                            // Point as P: P is a name of its own, which this file's uses have
+                            let alias = aliases[name]
+                            if alias != null {
+                                let own = SymbolKey(k.uri, k.line, k.col, alias.name)
+                                index.add(own, Occurrence(uri, alias.pos.line, alias.pos.col, alias.name, false))
+                                index.aliases[own] = k
+                                let kind = index.kinds[k]
+                                if kind != null {
+                                    index.kinds[own] = kind
+                                }
+                            }
                         }
                     }
                 }

@@ -15,7 +15,8 @@ import std.terminal.{isTerminal, __terminalSize, __readHiddenLine}
 import std.concurrent.{Condition, Lock, cpuCount, spawn}
 import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
-import interp.values.{ZRange, ZBytes, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, ZAlias, typeName}
+import interp.hostregex.{hostRegex, hostRegexFind}
+import interp.values.{ZRange, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, ZAlias, typeName}
 import check.builtins.{PRELUDE_FILE}
 import resources.{interpretedResources, resourceBytes}
 
@@ -304,12 +305,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // all of its top-level values
     fn forComptime(statements: List<Stmt>, allLets: Bool = false): List<Stmt> = statements.filter({ s -> match s {
         LetStmt(d) -> d.comptime || allLets
-        FnDecl(_) -> true
-        DataDecl(_) -> true
-        EnumDecl(_) -> true
-        ClassDecl(_) -> true
-        TypeAliasDecl(_) -> true
-        ImportStmt(_, _, _, _, _, _) -> true
+        FnDecl(_), DataDecl(_), EnumDecl(_), ClassDecl(_), TypeAliasDecl(_), ImportStmt(_, _, _, _, _, _, _) -> true
         _ -> false
     } })
 
@@ -531,7 +527,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn executeStatements(statements: List<Stmt>): Any? {
         for s in statements {
             match s {
-                ImportStmt(path, names, pos, _, _, _) -> importModule(path, names, pos)
+                ImportStmt(path, names, pos, _, _, aliases, lastPos) -> {
+                    let what = loader.importOf(path, names, lastPos, pos.file)
+                    importModule(what.path, what.names, pos, aliases)
+                }
                 _ -> {}
             }
         }
@@ -567,27 +566,15 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             if hook != null && !skipped {
                 match s {
-                    FnDecl(_) -> {}
-                    DataDecl(_) -> {}
-                    EnumDecl(_) -> {}
-                    ClassDecl(_) -> {}
-                    TypeAliasDecl(_) -> {}
-                    ImportStmt(_, _, _, _, _, _) -> {}
-                    CImportStmt(_, _, _, _, _) -> {}
-                    FileAnnotation(_, _) -> {}
+                    FnDecl(_), DataDecl(_), EnumDecl(_), ClassDecl(_), TypeAliasDecl(_) -> {}
+                    ImportStmt(_, _, _, _, _, _, _), CImportStmt(_, _, _, _, _), FileAnnotation(_, _) -> {}
                     TestDecl(_, _, _, _) -> {}
                     _ -> hook.statement(this, s.pos())
                 }
             }
             last = match s {
-                FnDecl(_) -> UNIT
-                DataDecl(_) -> UNIT
-                EnumDecl(_) -> UNIT
-                ClassDecl(_) -> UNIT
-                TypeAliasDecl(_) -> UNIT
-                ImportStmt(_, _, _, _, _, _) -> UNIT
-                CImportStmt(_, _, _, _, _) -> UNIT
-                FileAnnotation(_, _) -> UNIT
+                FnDecl(_), DataDecl(_), EnumDecl(_), ClassDecl(_), TypeAliasDecl(_) -> UNIT
+                ImportStmt(_, _, _, _, _, _, _), CImportStmt(_, _, _, _, _), FileAnnotation(_, _) -> UNIT
                 TestDecl(_, _, _, _) -> UNIT
                 ExprStmt(e, _, _) -> if skipped { UNIT } else { evaluate(e) }
                 LetStmt(_) -> {
@@ -797,7 +784,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
     }
 
-    fn importModule(path: List<String>, names: List<ImportName>?, pos: Pos) {
+    fn importModule(path: List<String>, names: List<ImportName>?, pos: Pos, aliases: Map<String, ImportName>) {
         let module = match loader.load(path, pos.file) {
             Ok(m) -> m
             Err(message) -> err(message, pos)
@@ -831,7 +818,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         let menv = moduleEnv
         if names == null {
-            define(here, path[path.size - 1], ZModule(module.name, menv), false, pos, null)
+            define(here, aliases[path.last()]?.name ?? path.last(), ZModule(module.name, menv), false, pos, null)
             return
         }
         if names.size == 1 && names[0].name == "*" {
@@ -840,17 +827,28 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         for n in names {
             let found = menv.values[n.name]
+            // An object or lazy let is kept in __lazy_x, and a class's companion object comes with the class
+            for holder in ["__lazy_", "__lazy___companion_"] {
+                let kept = menv.values[holder + n.name]
+                if kept != null {
+                    here.values[holder + (aliases[n.name]?.name ?? n.name)] = kept
+                }
+            }
+            if found == null && menv.values.containsKey("__lazy_" + n.name) {
+                continue
+            }
             if found == null {
                 err("'{module.name}' has nothing named '{n.name}'", n.pos)
             }
             let value = found.value
             // import m.{Shape, Circle}: the enum Shape brought its variant Circle already
-            let already = here.values[n.name]
+            let own = aliases[n.name]?.name ?? n.name
+            let already = here.values[own]
             if already == null || already.value != value {
-                define(here, n.name, value, false, n.pos, null)
+                define(here, own, value, false, n.pos, null)
             }
             // The same variable as in the module: changes to a `var` are seen on both sides
-            here.values[n.name] = found
+            here.values[own] = found
             // Importing an enum brings its variants too
             if value is EnumType {
                 for variant in value.variants.keys {
@@ -2373,6 +2371,21 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         ConstructorPattern(path, args, pos, _) -> matchConstructor(path, args, pos, value, scope)
         ListPattern(items, restAt, rest, _, _) -> matchList(items, restAt, rest, value, scope)
+        OrPattern(patterns, _) -> {
+            // Each in a scope of its own: one that fits only in part has named some values already
+            var fits = false
+            for p in patterns {
+                let names = newEnv(scope)
+                if matchPattern(p, value, names) {
+                    for name, slot in names.values {
+                        scope.values[name] = slot
+                    }
+                    fits = true
+                    break
+                }
+            }
+            fits
+        }
         StringPattern(prefix, rest, suffix, _, _) -> {
             if !(value is String) || value.length < prefix.length + suffix.length || !value.startsWith(prefix) || !value.endsWith(suffix) {
                 false
@@ -2698,11 +2711,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             return null
         }
         return match t {
-            PLUS -> arithmetic(t, left, right, pos)
-            MINUS -> arithmetic(t, left, right, pos)
-            STAR -> arithmetic(t, left, right, pos)
-            SLASH -> arithmetic(t, left, right, pos)
-            PERCENT -> arithmetic(t, left, right, pos)
+            PLUS, MINUS, STAR, SLASH, PERCENT -> arithmetic(t, left, right, pos)
             EQ_EQ -> left == right
             BANG_EQ -> left != right
             LT -> compareValues(left, right, op.pos, op.text) < 0
@@ -2712,9 +2721,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             BIT_AND -> intOperand(left, op) and intOperand(right, op)
             BIT_OR -> intOperand(left, op) or intOperand(right, op)
             BIT_XOR -> intOperand(left, op) xor intOperand(right, op)
-            SHL -> shift(t, intOperand(left, op), intOperand(right, op), op.pos)
-            SHR -> shift(t, intOperand(left, op), intOperand(right, op), op.pos)
-            USHR -> shift(t, intOperand(left, op), intOperand(right, op), op.pos)
+            SHL, SHR, USHR -> shift(t, intOperand(left, op), intOperand(right, op), op.pos)
             _ -> err("Unknown operator {op.text}", pos)
         }
     }
@@ -2977,9 +2984,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         if value is ZSet {
             return "[" + value.items.keys.map({ v -> stringify(v) }).joinToString(", ") + "]"
         }
-        if value is ZBytes {
-            let digits = "0123456789abcdef"
-            return "Bytes(" + value.items.map({ b -> "{digits[b / 16]}{digits[b % 16]}" }).joinToString(" ") + ")"
+        if value is Bytes {
+            return "{value}"
         }
         if value is ZRange {
             return if value.step == 1 { "{value.first}..{value.last}" } else { "{value.first}..{value.last} step {value.step}" }
@@ -3162,6 +3168,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__readBytes", 1, 1)
         function("__writeBytes", 2, 2)
         function("__secureRandomBytes", 1, 1)
+        function("__crc32", 1, 1)
+        function("__hostRegex", 3, 3)
+        function("__hostRegexFind", 6, 6)
+        function("__deflate", 1, 1)
+        function("__inflate", 3, 3)
         function("__readResource", 1, 1)
         function("__netReadBytes", 2, 2)
         function("__netWriteBytes", 2, 2)
@@ -3181,15 +3192,18 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__moveFile", 2, 2)
         function("__copyFile", 2, 2)
         function("__fileInfo", 1, 1)
-        function("__runCommand", 2, 2)
+        function("__runCommand", 4, 4)
         function("__catch", 1, 1)
         function("__ensure", 2, 2)
-        function("__runAttached", 2, 2)
-        function("__startProcess", 2, 2)
+        function("__runAttached", 4, 4)
+        function("__startProcess", 3, 3)
         function("__processWrite", 2, 2)
         function("__processReadLine", 1, 1)
         function("__processCloseInput", 1, 1)
         function("__processWait", 1, 1)
+        function("__processWaitFor", 2, 2)
+        function("__processStop", 2, 2)
+        function("__processRunning", 1, 1)
         function("__epochMillis", 0, 0)
         function("__monotonicNanos", 0, 0)
         function("__sleepMillis", 1, 1)
@@ -3651,8 +3665,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         return match name {
             "take" -> taken
             "any" -> false
-            "none" -> true
-            "all" -> true
+            "none", "all" -> true
             "find" -> null
             _ -> if f == null { err("'first' was called on an empty list", p) } else { err("'first' found no matching item", p) }
         }
@@ -3907,10 +3920,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 return groups
             }
-            "toList" -> return list.toMutableList()
-            "toMutableList" -> return list.toMutableList()
-            "toSet" -> return newSet(list)
-            "toMutableSet" -> return newSet(list)
+            "toList", "toMutableList" -> return list.toMutableList()
+            "toSet", "toMutableSet" -> return newSet(list)
             _ -> {}
         }
         if r is MutableList<Any?> {
@@ -3957,8 +3968,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn mapMethod(name: String, m: MutableMap<Any?, Any?>, a: List<Any?>, p: Pos): Any? {
         let keys = m.keys.toList()
         match name {
-            "containsKey" -> return m.containsKey(a[0])
-            "contains" -> return m.containsKey(a[0])
+            "containsKey", "contains" -> return m.containsKey(a[0])
             "getOrDefault" -> return if m.containsKey(a[0]) { m[a[0]] } else { a[1] }
             "isEmpty" -> return m.isEmpty()
             "isNotEmpty" -> return m.isNotEmpty()
@@ -4111,8 +4121,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
         }
         "toFloatOrNull" -> s.trim().toFloatOrNull()
-        "toList" -> anyList(s.toList())
-        "toMutableList" -> anyList(s.toList())
+        "toList", "toMutableList" -> anyList(s.toList())
         _ -> err("'{name}' can't be used on a String", p)
     }
 
@@ -4199,20 +4208,21 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "fileExists" -> return fileExists(atBase(strArg(a[0], "fileExists", p)))
             "isDirectory" -> return isDirectory(atBase(strArg(a[0], "isDirectory", p)))
             "__readFile" -> return listOfStrings(__readFile(atBase(strArg(a[0], "readFile", p))))
-            "__readBytes" -> {
-                let r = __readBytes(atBase(strArg(a[0], "readBytes", p)))
-                if r[0] == "ok" {
-                    return anyList(["ok", ZBytes(__bytesToList(r[1] as Bytes))])
-                }
-                return anyList(r)
-            }
-            "__writeBytes" -> return __writeBytes(strArg(a[0], "writeBytes", p), __bytesOf(bytesArg(a[1], p).items))
+            "__readBytes" -> return anyList(__readBytes(atBase(strArg(a[0], "readBytes", p))))
+            "__writeBytes" -> return __writeBytes(strArg(a[0], "writeBytes", p), bytesArg(a[1], p))
             "__readResource" -> {
                 let files = interpretedResources ?? return null
-                let bytes = resourceBytes(files, strArg(a[0], "readResource", p)) ?? return null
-                return ZBytes(__bytesToList(bytes))
+                return resourceBytes(files, strArg(a[0], "readResource", p))
             }
-            "__secureRandomBytes" -> return ZBytes(__bytesToList(__secureRandomBytes(intArg(a[0], "secureRandomBytes", p))))
+            "__secureRandomBytes" -> return __secureRandomBytes(intArg(a[0], "secureRandomBytes", p))
+            "__hostRegex" -> return anyList(hostRegex(strArg(a[0], "Regex", p), a[1] == true, a[2] == true))
+            "__hostRegexFind" -> {
+                let places = hostRegexFind(strArg(a[0], "find", p), a[1] == true, a[2] == true, strArg(a[3], "find", p), intArg(a[4], "find", p), a[5] == true)
+                return anyList(places)
+            }
+            "__crc32" -> return __crc32(bytesArg(a[0], p))
+            "__deflate" -> return __deflate(bytesArg(a[0], p))
+            "__inflate" -> return anyList(__inflate(bytesArg(a[0], p), intArg(a[1], "inflate", p), intArg(a[2], "inflate", p)))
 
             "__bytesOf" -> {
                 let values = mutableListOf<Int>()
@@ -4221,14 +4231,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     if x < -128 || x > 255 {
                         err("{x} doesn't fit in a byte (0 to 255, or -128 to 127)", p)
                     }
-                    values.add(if x < 0 { x + 256 } else { x })
+                    values.add(x)
                 }
-                return ZBytes(values)
+                return __bytesOf(values)
             }
-            "__bytesFromString" -> return ZBytes(utf8Encode(strArg(a[0], "toBytes", p)))
-            "__bytesSize" -> return bytesArg(a[0], p).items.size
+            "__bytesFromString" -> return __bytesFromString(strArg(a[0], "toBytes", p))
+            "__bytesSize" -> return bytesArg(a[0], p).size
             "__bytesGet" -> {
-                let b = bytesArg(a[0], p).items
+                let b = bytesArg(a[0], p)
                 let i = intArg(a[1], "get", p)
                 if i < 0 || i >= b.size {
                     err("Index {i} is out of bounds for Bytes of size {b.size}", p)
@@ -4236,23 +4246,23 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 return b[i]
             }
             "__bytesSlice" -> {
-                let b = bytesArg(a[0], p).items
+                let b = bytesArg(a[0], p)
                 let from = intArg(a[1], "slice", p)
                 let to = intArg(a[2], "slice", p)
                 if from < 0 || to > b.size || from > to {
                     err("slice({from}, {to}) is out of bounds for Bytes of size {b.size}", p)
                 }
-                return ZBytes(b.drop(from).take(to - from))
+                return b.slice(from, to)
             }
             "__bytesJoin" -> {
-                let out = mutableListOf<Int>()
+                let parts = mutableListOf<Bytes>()
                 for part in listArg(a[0], "join", p) {
-                    out.addAll(bytesArg(part, p).items)
+                    parts.add(bytesArg(part, p))
                 }
-                return ZBytes(out)
+                return __bytesJoin(parts)
             }
-            "__bytesToString" -> return __bytesToString(__bytesOf(bytesArg(a[0], p).items))
-            "__bytesToList" -> return bytesArg(a[0], p).items.toMutableList()
+            "__bytesToString" -> return __bytesToString(bytesArg(a[0], p))
+            "__bytesToList" -> return anyList(bytesArg(a[0], p).toList())
             "__writeFile" -> return __writeFile(strArg(a[0], "writeFile", p), strArg(a[1], "writeFile", p))
             "__listFiles" -> return listOfStrings(__listFiles(atBase(strArg(a[0], "listFiles", p))))
             "__makeDirectory" -> return __makeDirectory(strArg(a[0], "makeDirectory", p))
@@ -4264,15 +4274,19 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__runCommand" -> {
                 let command = stringsOf(a[0], "runCommand", p)
                 let folder = strArg(a[1], "runCommand", p)
-                return listOfStrings(waitingOn(turns, { __runCommand(command, folder) }))
+                let changes = stringsOf(a[2], "runCommand", p)
+                let millis = intArg(a[3], "runCommand", p)
+                return listOfStrings(waitingOn(turns, { __runCommand(command, folder, changes, millis) }))
             }
             "__runAttached" -> {
                 let command = stringsOf(a[0], "runAttached", p)
                 let folder = strArg(a[1], "runAttached", p)
-                return listOfStrings(waitingOn(turns, { __runAttached(command, folder) }))
+                let changes = stringsOf(a[2], "runAttached", p)
+                let millis = intArg(a[3], "runAttached", p)
+                return listOfStrings(waitingOn(turns, { __runAttached(command, folder, changes, millis) }))
             }
             "__startProcess" -> {
-                let r = __startProcess(stringsOf(a[0], "startProcess", p), strArg(a[1], "startProcess", p))
+                let r = __startProcess(stringsOf(a[0], "startProcess", p), strArg(a[1], "startProcess", p), stringsOf(a[2], "startProcess", p))
                 if r[0] == "ok" {
                     processes.add(r[1].toIntOrNull() ?? -1)
                 }
@@ -4295,6 +4309,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let id = processArg(a[0], "wait", p)
                 return waitingOn(turns, { __processWait(id) })
             }
+            "__processWaitFor" -> {
+                let id = processArg(a[0], "waitFor", p)
+                let millis = intArg(a[1], "waitFor", p)
+                return waitingOn(turns, { __processWaitFor(id, millis) })
+            }
+            "__processStop" -> {
+                __processStop(processArg(a[0], "stop", p), a[1] == true)
+                return UNIT
+            }
+            "__processRunning" -> return __processRunning(processArg(a[0], "isRunning", p))
             "__epochMillis" -> return __epochMillis()
             "__monotonicNanos" -> return __monotonicNanos()
             "__sleepMillis" -> {
@@ -4445,13 +4469,13 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__netReadBytes" -> {
                 let id = intArg(a[0], "read", p)
                 let count = intArg(a[1], "read", p)
-                var result: List<Int> = []
-                hostErrors(p, { result = waitingOn(turns, { __bytesToList(__netReadBytes(id, count)) }) })
-                return ZBytes(result)
+                var result = bytesOf()
+                hostErrors(p, { result = waitingOn(turns, { __netReadBytes(id, count) }) })
+                return result
             }
             "__netWriteBytes" -> {
                 let id = intArg(a[0], "write", p)
-                let bytes = __bytesOf(bytesArg(a[1], p).items)
+                let bytes = bytesArg(a[1], p)
                 var result: String? = null
                 hostErrors(p, { result = waitingOn(turns, { __netWriteBytes(id, bytes) }) })
                 return result
@@ -4524,10 +4548,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 return UNIT
             }
-            "listOf" -> return a.toMutableList()
-            "mutableListOf" -> return a.toMutableList()
-            "setOf" -> return newSet(a)
-            "mutableSetOf" -> return newSet(a)
+            "listOf", "mutableListOf" -> return a.toMutableList()
+            "setOf", "mutableSetOf" -> return newSet(a)
             _ -> err("Unknown function '{name}'", p)
         }
     }
@@ -4570,36 +4592,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         return v
     }
 
-    fn bytesArg(v: Any?, pos: Pos): ZBytes {
-        if !(v is ZBytes) {
+    fn bytesArg(v: Any?, pos: Pos): Bytes {
+        if !(v is Bytes) {
             err("Expected Bytes, but got {typeName(v)}", pos)
         }
         return v
     }
-}
-
-// The UTF-8 bytes of [text]
-fn utf8Encode(text: String): List<Int> {
-    let out = mutableListOf<Int>()
-    for c in text {
-        let code = c.code
-        if code < 0x80 {
-            out.add(code)
-        } else if code < 0x800 {
-            out.add(0xC0 or (code shr 6))
-            out.add(0x80 or (code and 0x3F))
-        } else if code < 0x10000 {
-            out.add(0xE0 or (code shr 12))
-            out.add(0x80 or ((code shr 6) and 0x3F))
-            out.add(0x80 or (code and 0x3F))
-        } else {
-            out.add(0xF0 or (code shr 18))
-            out.add(0x80 or ((code shr 12) and 0x3F))
-            out.add(0x80 or ((code shr 6) and 0x3F))
-            out.add(0x80 or (code and 0x3F))
-        }
-    }
-    return out
 }
 
 // True for a statement that runs where it is (not a declaration, an import or a test): the kind a debugger stops at

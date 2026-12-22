@@ -34,13 +34,18 @@ fn __moveFile(from: String, to: String): String?
 fn __copyFile(from: String, to: String): String?
 // Its size and when it last changed, in milliseconds since 1970; empty if there's no such file
 fn __fileInfo(path: String): List<Int>
-fn __runCommand(command: List<String>, folder: String): List<String>
-fn __runAttached(command: List<String>, folder: String): List<String>
-fn __startProcess(command: List<String>, folder: String): List<String>
+// In [folder] ("" for this program's), with the changes in [env] to this program's environment ("NAME=value", or "NAME" to
+// leave it out), for [millis] at most (-1: no limit). ["ok", exit code, output, error output], ["err", why] or ["late"]
+fn __runCommand(command: List<String>, folder: String, env: List<String>, millis: Int): List<String>
+fn __runAttached(command: List<String>, folder: String, env: List<String>, millis: Int): List<String>
+fn __startProcess(command: List<String>, folder: String, env: List<String>): List<String>
 fn __processWrite(id: Int, text: String): String?
 fn __processReadLine(id: Int): String?
 fn __processCloseInput(id: Int): Unit
 fn __processWait(id: Int): Int
+fn __processWaitFor(id: Int, millis: Int): Int?
+fn __processStop(id: Int, force: Bool): Unit
+fn __processRunning(id: Int): Bool
 fn __catch(action: () -> Unit): String?
 // Runs [action], then [after], even if [action] fails: then the error goes on as it was, once [after] has run
 fn __ensure(action: () -> Unit, after: () -> Unit): Unit
@@ -93,6 +98,15 @@ fn __bytesToList(bytes: Bytes): List<Int>
 fn __readBytes(path: String): List<Any>
 fn __writeBytes(path: String, bytes: Bytes): String?
 fn __secureRandomBytes(count: Int): Bytes
+// Zyn's regex engine as it is in zyn, for programs that zyn run interprets (null in programs that are built): [what's wrong
+// with the pattern] or [how many groups it has, their names' numbers]; and a match's places, or nothing without one
+fn __hostRegex(pattern: String, ignoreCase: Bool, multiline: Bool): List<Any>?
+fn __hostRegexFind(pattern: String, ignoreCase: Bool, multiline: Bool, text: String, start: Int, whole: Bool): List<Int>?
+fn __crc32(bytes: Bytes): Int
+fn __deflate(bytes: Bytes): Bytes
+// Unpacks deflated data that starts at [from]: [the bytes, where it ended], nothing if it's damaged, or [0] if it unpacks
+// to more than [most] bytes (-1: no limit)
+fn __inflate(bytes: Bytes, from: Int, most: Int): List<Any>
 fn __readResource(path: String): Bytes?
 
 fn Iterable<T>.map<T, R>(transform: (T) -> R): List<R>

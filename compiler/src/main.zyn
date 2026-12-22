@@ -155,8 +155,7 @@ let shownErrors = mutableMapOf<String, Bool>()
 fn command(given0: List<String>) {
     // --full-trace (or ZYN_FULL_TRACE=1): runtime errors' traces show the standard library's frames too
     let traced = match given0[0] {
-        "build" -> given0.contains("--full-trace")
-        "test" -> given0.contains("--full-trace")
+        "build", "test" -> given0.contains("--full-trace")
         "run" -> flagBeforeFile(given0, "--full-trace")
         _ -> false
     }
@@ -165,8 +164,7 @@ fn command(given0: List<String>) {
     }
     let all = if traced { withoutFirst(given0, "--full-trace") } else { given0 }
     let unchecked = match all[0] {
-        "build" -> all.contains("--unchecked")
-        "test" -> all.contains("--unchecked")
+        "build", "test" -> all.contains("--unchecked")
         "run" -> flagBeforeFile(all, "--unchecked")
         _ -> false
     }
@@ -182,9 +180,7 @@ fn command(given0: List<String>) {
         afterProperty
     }
     let strict = match given[0] {
-        "build" -> given.contains("--strict")
-        "test" -> given.contains("--strict")
-        "check" -> given.contains("--strict")
+        "build", "test", "check" -> given.contains("--strict")
         "run" -> flagBeforeFile(given, "--strict")
         _ -> false
     }
@@ -229,11 +225,8 @@ fn command(given0: List<String>) {
             }
             exit(upgradeZyn(args.drop(1)))
         }
-        "--version" -> println("zyn {ZYN_VERSION}")
-        "-v" -> println("zyn {ZYN_VERSION}")
-        "--help" -> help()
-        "-h" -> help()
-        "help" -> help()
+        "--version", "-v" -> println("zyn {ZYN_VERSION}")
+        "--help", "-h", "help" -> help()
         "lsp" -> exit(runLanguageServer())
         "dap" -> exit(runDebugAdapter({ launch, say -> debugTarget(launch, say) }))
         "repl" -> {
@@ -742,8 +735,7 @@ fn buildStep(project: Project, work: () -> Unit) {
 // The exit code for an error of build.zyn: a dependency that can't be had, a step that failed, or a mistake
 fn buildErrorCode(error: StopError): Int = match error.kind {
     "Dependency error" -> 69
-    "Prepare error" -> 1
-    "Task error" -> 1
+    "Prepare error", "Task error" -> 1
     _ -> 65
 }
 
@@ -2226,10 +2218,7 @@ fn withBenchmarks(statements: List<Stmt>, benchmarks: List<String>, target: Prog
         match s {
             TestDecl(_, _, _, _) -> false
             FnDecl(d) -> d.name != "main" && !d.name.startsWith("__beforeEach") && !d.name.startsWith("__afterEach")
-            ExprStmt(_, _, _) -> false
-            AssignStmt(_, _, _, _, _) -> false
-            WhileStmt(_, _, _, _) -> false
-            ForStmt(_, _, _, _, _) -> false
+            ExprStmt(_, _, _), AssignStmt(_, _, _, _, _), WhileStmt(_, _, _, _), ForStmt(_, _, _, _, _) -> false
             _ -> true
         }
     })
@@ -2286,7 +2275,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     let parsed = catchingErrors({ parser.parseProgram() + if docTestsFlag { docTests(text, target.name, target.only) } else { [] } })
     let at = Pos(1, 1, target.name)
     let written = match parsed {
-        Ok(p) -> target.modules.map({ m -> ImportStmt(m, [], at, nextId(), false, mutableMapOf()) }) + p.filter({ s -> keepTest(s, target.only) })
+        Ok(p) -> target.modules.map({ m -> ImportStmt(m, [], at, nextId(), false, mutableMapOf(), at) }) + p.filter({ s -> keepTest(s, target.only) })
         Err(error) -> {
             saySyntaxError(error.formatted())
             return null
@@ -2547,7 +2536,7 @@ fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text ->
     if checked.checker.usesJava {
         let firstImport = checked.program.find({ s -> s is ImportStmt })
         let at = match firstImport {
-            ImportStmt(_, _, p, _, _, _) -> p
+            ImportStmt(_, _, p, _, _, _, _) -> p
             _ -> Pos(1, 1, target.name)
         }
         say(formatError("Compile error", "Native programs can't use Java classes: build this one for the JVM (zyn build without --native)", at))

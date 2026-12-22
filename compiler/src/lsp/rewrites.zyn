@@ -56,7 +56,7 @@ fn moreIntentions(a: Analysis, cursor: Pos): List<Intention> {
     let found = call
     if found != null {
         match found {
-            Call(cn) -> {
+            Call(cn) if !cn.tagged -> {
                 namedArgRewrites(c, cn.id, cn.args, cn.named, cn.namedPos, out)
                 argumentLines(src, cn.args, cn.named, cn.namedPos, out)
             }
@@ -109,20 +109,9 @@ fn asOperand(src: Source, e: Expr): String? {
 }
 
 fn isTerm(e: Expr): Bool = match e {
-    Variable(_, _, _) -> true
-    IntLit(_, _, _) -> true
-    FloatLit(_, _, _) -> true
-    StringLit(_, _, _) -> true
-    StringTemplate(_, _, _) -> true
-    CharLit(_, _, _) -> true
-    BoolLit(_, _, _) -> true
-    NullLit(_, _) -> true
-    ThisExpr(_, _) -> true
-    Call(_) -> true
-    Get(_, _, _, _, _) -> true
-    Index(_, _, _, _) -> true
-    ListLit(_, _, _) -> true
-    MapLit(_, _, _) -> true
+    Variable(_, _, _), IntLit(_, _, _), FloatLit(_, _, _), StringLit(_, _, _), StringTemplate(_, _, _) -> true
+    CharLit(_, _, _), BoolLit(_, _, _), NullLit(_, _), ThisExpr(_, _), Call(_), Get(_, _, _, _, _) -> true
+    Index(_, _, _, _), ListLit(_, _, _), MapLit(_, _, _) -> true
     _ -> false
 }
 
@@ -514,9 +503,7 @@ fn stmtsOf(s: Stmt, out: MutableList<Stmt>) {
 fn jumps(statements: List<Stmt>): Bool {
     for s in statements {
         let found = match s {
-            BreakStmt(_, _) -> true
-            ContinueStmt(_, _) -> true
-            ReturnStmt(_, _, _) -> true
+            BreakStmt(_, _), ContinueStmt(_, _), ReturnStmt(_, _, _) -> true
             WhileStmt(_, body, _, _) -> jumps(body.statements)
             ForStmt(_, _, body, _, _) -> jumps(body.statements)
             ExprStmt(e, _, _) -> exprJumps(e)

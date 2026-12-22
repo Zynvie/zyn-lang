@@ -203,7 +203,7 @@ fn label(name: String): String {
 println(label("Ada"))
 ```
 
-`name` is a `String`, which is never null, so `?? "nobody"` never runs and `name == null` is always false; `?.` on a value that's never null is reported the same way. Statements after a `return`, `break`, `continue` or a call to a function that never returns (like `panic`) are never reached. Using something marked `@Deprecated`, in Zyn or in Java, is reported too. Values that come from Java are left out of the null warnings: a Java method can return null whatever its type says.
+`name` is a `String`, which is never null, so `?? "nobody"` never runs and `name == null` is always false; `?.` on a value that's never null is reported the same way. Statements after a `return`, `break`, `continue` or a call to a function that never returns (like `panic`) are never reached, and neither is a `match` case once the ones above it cover everything. Using something marked `@Deprecated`, in Zyn or in Java, is reported too. Values that come from Java are left out of the null warnings: a Java method can return null whatever its type says.
 
 ## Inspections
 
@@ -240,7 +240,7 @@ Here the editor offers `return age >= 18`, `items.isEmpty()` and `"first: {items
 | `unused-import` | warning | An import whose names aren't used |
 | `unused-expression` | warning | An expression whose value is thrown away, like `a + b` on its own line |
 | `assigned-never-read` | warning | A variable that's assigned but whose value is never read |
-| `unreachable-code` | warning | Code after return, break, continue or panic, which never runs |
+| `unreachable-code` | warning | Code after return, break, continue or panic, which never runs, and match cases that can't be reached |
 | `var-could-be-let` | warning | A var that never changes |
 | `redundant-cast` | warning | `as` to the type the value already has |
 | `redundant-elvis` | warning | `??` after a value that can't be null |
@@ -252,6 +252,7 @@ Here the editor offers `return age >= 18`, `items.isEmpty()` and `"first: {items
 | `self-assignment` | warning | `x = x`, which does nothing |
 | `self-comparison` | warning | `x == x` and the like, which always give the same answer |
 | `duplicate-condition` | warning | A condition already checked by an earlier branch, or written twice |
+| `slow-regex` | warning | A regex that can take very long on some texts |
 | `deprecated` | warning | A use of something marked `@Deprecated` (see [Deprecating](functions.md#deprecating)) |
 | `unnecessary-local` | hint | A value that's only returned right after it's made |
 | `redundant-return` | hint | `return` at the end of a function that returns nothing |

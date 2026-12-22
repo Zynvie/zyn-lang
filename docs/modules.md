@@ -72,6 +72,20 @@ println(distance(origin, Point(8.0, 15.0)))
 
 `*` brings what the module itself declares (not what it imports from elsewhere), and only what this file is allowed to use (see [Visibility](#visibility)). The file's own names, and names imported by name, win over those. When two `*` imports both have a name, using it is an error that says to import it by name from the one you mean.
 
+`as` gives what's imported another name in this file: a module, or one of its names. It's for names that are long, or that two modules both use:
+
+```zyn
+import geometry as geo
+import geometry.{Point as Place, distance as howFar}
+
+data Point(label: String)
+
+println(howFar(geo.origin, Place(3.0, 4.0)))
+println(Point("home"))
+```
+
+`import geometry.distance as howFar` is the same without braces, for just one name.
+
 Each file's types are its own: two files can both declare a `Point`, and each file's functions get its own. In an error message, the one declared later shows with its module, like `grid.Point`.
 
 ## Folders
@@ -151,6 +165,7 @@ println(readFile("circle.txt").unwrap())
 | `std.cli` | `CommandLine`, `ParsedArgs`, `parseArgs`, `parseArgsOrExit` ([guide](command-line.md#reading-options)) |
 | `std.log` | `logDebug`, `logInfo`, `logWarn`, `logError`, `setLogLevel`, `Logger`, `LogLevel` ([guide](logging.md)) |
 | `std.process` | `runCommand`, `runAttached`, `startProcess`, `Process`, `CommandResult` ([guide](files.md#running-other-programs)) |
+| `std.zip` | `unzip`, `zipFolder`, `readZip`, `parseZip`, `ZipBuilder`, `Zip`, `gzip`, `gunzip` ([guide](files.md#zip-files)) |
 | `std.system` | `args`, `exit`, `env`, `executablePath` ([guide](files.md#the-program-itself)) |
 | `std.terminal` | `red`, `green`, `bold`, `styled` and the other colors and styles, `setColors`, `isTerminal`, `terminalSize`, `stripStyles`, `clearLine`, `Color` ([guide](terminal.md)) |
 | `std.collections` | `Deque`, `PriorityQueue`, `SortedMap`, `SortedSet`, `priorityQueueOf`, `sortedMapOf`, `sortedSetOf` ([guide](collections.md#more-collections)) |

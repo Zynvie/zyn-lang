@@ -3,6 +3,8 @@
  * Mirrors the "system" part of Std.java: same results, same messages. POSIX and Windows.
  */
 #define _POSIX_C_SOURCE 200809L
+/* For posix_spawn_file_actions_addchdir_np */
+#define _GNU_SOURCE
 #define _CRT_RAND_S
 #define _DEFAULT_SOURCE
 /* macOS hides some of what's used here (like _SC_NPROCESSORS_ONLN) in strict POSIX mode */
@@ -78,6 +80,21 @@ static ZynVal exit_code_list(long code) {
     return zyn_v_list(l);
 }
 
+/** ["late"]: it took longer than it was given, and was stopped. */
+static ZynVal late_list(void) {
+    ZynList* l = zyn_list_new(1);
+    zyn_list_push(l, zyn_v_str(str("late")));
+    return zyn_v_list(l);
+}
+
+/** ["ok", exit code, output, error output], from __runCommand. */
+static ZynVal output_list(long code, const char* out, size_t out_len, const char* err, size_t err_len) {
+    ZynList* l = exit_code_list(code).p;
+    zyn_list_push(l, zyn_v_str(zyn_outside_text(out ? out : "", (int64_t)out_len)));
+    zyn_list_push(l, zyn_v_str(zyn_outside_text(err ? err : "", (int64_t)err_len)));
+    return zyn_v_list(l);
+}
+
 static int compare_names(const void* a, const void* b) {
     ZynString* x = zyn_as_str(*(const ZynVal*)a);
     ZynString* y = zyn_as_str(*(const ZynVal*)b);
@@ -134,12 +151,30 @@ static size_t in_pos = 0, in_len = 0;
 static bool in_ended = false;
 static ZynMutex in_lock;
 
-/* Processes started with startProcess: procs_lock is held while the list changes or is read */
+/* Processes started with startProcess: procs_lock is held while the list changes or is read, and while one is found to
+   have ended */
 static ZynMutex procs_lock;
+
+/* Held while a program is started, so another one that's started meanwhile doesn't get the ends of its pipes too (its
+   output would only end once both programs do) */
+static ZynMutex spawn_lock;
+
+/* What every system knows about a program started with startProcess */
+#define PROC_FIELDS \
+    char* name; \
+    ZynMutex reading; /* held while its output is read, into the buffer: */ \
+    char* buf; \
+    size_t start, len, cap; \
+    bool ended;  /* its output ended */ \
+    bool waited; /* it ended, with this exit code: */ \
+    long code;
+
+static int64_t now_millis(void) { return zs_fn___monotonicNanos__(0) / 1000000; }
 
 __attribute__((constructor)) static void init_locks(void) {
     zyn_mutex_init(&in_lock);
     zyn_mutex_init(&procs_lock);
+    zyn_mutex_init(&spawn_lock);
 }
 
 static _Noreturn void cant_read(int line) {
@@ -608,20 +643,72 @@ static DWORD WINAPI read_all(LPVOID p) {
     return 0;
 }
 
-ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
-    (void)line;
-    ZynList* items = command.p;
-    if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
-    ZynString* name = zyn_as_str(items->items[0]);
-    if (!is_folder(folder)) return err_list(message("Can't run '", name->data, "': there's no folder '", folder->data, "'", NULL));
+/* The command line that starts the program with its arguments */
+static wchar_t* command_line(ZynList* items) {
     ZynBuilder sb;
     zyn_sb_init(&sb);
     for (int64_t i = 0; i < items->len; i++) {
         if (i > 0) zyn_sb_add_bytes(&sb, " ", 1);
         add_argument(&sb, zyn_as_str(items->items[i]));
     }
-    ZynString* commandLine = zyn_sb_done(&sb);
+    return wide(zyn_sb_done(&sb)->data);
+}
 
+/* This program's environment with the changes in [env] ("NAME=value", or "NAME" to leave it out), or NULL without any */
+static wchar_t* environment(ZynList* env) {
+    if (env->len == 0) return NULL;
+    wchar_t** changes = zyn_alloc(sizeof(wchar_t*) * (size_t)env->len);
+    size_t size = 1;
+    for (int64_t i = 0; i < env->len; i++) {
+        changes[i] = wide(zyn_as_str(env->items[i])->data);
+        size += wcslen(changes[i]) + 1;
+    }
+    wchar_t* now = GetEnvironmentStringsW();
+    for (wchar_t* v = now; *v != 0; v += wcslen(v) + 1) size += wcslen(v) + 1;
+    wchar_t* block = zyn_alloc_atomic(size * sizeof(wchar_t));
+    size_t at = 0;
+    for (wchar_t* v = now; *v != 0; v += wcslen(v) + 1) {
+        /* A variable can start with '=' (a drive's folder) */
+        size_t name = 1 + wcscspn(v + 1, L"=");
+        bool changed = false;
+        for (int64_t i = 0; i < env->len && !changed; i++) {
+            changed = wcscspn(changes[i], L"=") == name && _wcsnicmp(changes[i], v, name) == 0;
+        }
+        if (changed) continue;
+        wcscpy(block + at, v);
+        at += wcslen(v) + 1;
+    }
+    for (int64_t i = 0; i < env->len; i++) {
+        if (wcschr(changes[i], L'=') == NULL) continue;
+        wcscpy(block + at, changes[i]);
+        at += wcslen(changes[i]) + 1;
+    }
+    block[at] = 0;
+    FreeEnvironmentStringsW(now);
+    return block;
+}
+
+static ZynString* cant_start(ZynString* name, DWORD e) {
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return message("Can't run '", name->data, "': it wasn't found", NULL);
+    return message("Can't run '", name->data, "': ", win_reason(e), NULL);
+}
+
+static DWORD as_millis(int64_t millis) {
+    return millis < 0 ? INFINITE : millis >= INFINITE ? INFINITE - 1 : (DWORD)millis;
+}
+
+ZynVal zs_fn___runCommand__vsvi(ZynVal command, ZynString* folder, ZynVal env, int64_t millis, int line) {
+    (void)line;
+    ZynList* items = command.p;
+    if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
+    ZynString* name = zyn_as_str(items->items[0]);
+    if (!is_folder(folder)) return err_list(message("Can't run '", name->data, "': there's no folder '", folder->data, "'", NULL));
+    wchar_t* commandLine = command_line(items);
+    wchar_t* variables = environment(env.p);
+    wchar_t* where = folder->len > 0 ? wide(folder->data) : NULL;
+    fflush(stdout);
+
+    zyn_mutex_lock(&spawn_lock);
     SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
     HANDLE outRead, outWrite, errRead, errWrite;
     CreatePipe(&outRead, &outWrite, &inherit, 0);
@@ -629,7 +716,6 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0);
     HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, NULL);
-
     STARTUPINFOW si;
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
@@ -638,85 +724,83 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     si.hStdOutput = outWrite;
     si.hStdError = errWrite;
     PROCESS_INFORMATION pi;
-    fflush(stdout);
-    BOOL started = CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, folder->len > 0 ? wide(folder->data) : NULL, &si, &pi);
+    BOOL started = CreateProcessW(NULL, commandLine, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, variables, where, &si, &pi);
     DWORD startError = GetLastError();
     CloseHandle(outWrite);
     CloseHandle(errWrite);
     CloseHandle(nul);
+    zyn_mutex_unlock(&spawn_lock);
     if (!started) {
         CloseHandle(outRead);
         CloseHandle(errRead);
-        if (startError == ERROR_FILE_NOT_FOUND || startError == ERROR_PATH_NOT_FOUND) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
-        return err_list(message("Can't run '", name->data, "': ", win_reason(startError), NULL));
+        return err_list(cant_start(name, startError));
     }
     Reader out = {outRead, NULL, 0, 0}, err = {errRead, NULL, 0, 0};
-    HANDLE errThread = CreateThread(NULL, 0, read_all, &err, 0, NULL);
     bool parked = zyn_park();
-    read_all(&out);
-    WaitForSingleObject(errThread, INFINITE);
-    CloseHandle(errThread);
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    HANDLE all[3] = {CreateThread(NULL, 0, read_all, &out, 0, NULL), CreateThread(NULL, 0, read_all, &err, 0, NULL), pi.hProcess};
+    bool late = WaitForMultipleObjects(3, all, TRUE, as_millis(millis)) == WAIT_TIMEOUT;
+    if (late) {
+        TerminateProcess(pi.hProcess, 137);
+        /* A program that it started may still have the pipes: the reads are given up */
+        while (WaitForMultipleObjects(2, all, TRUE, 10) == WAIT_TIMEOUT) {
+            CancelSynchronousIo(all[0]);
+            CancelSynchronousIo(all[1]);
+        }
+    }
     zyn_unpark(parked);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(all[0]);
+    CloseHandle(all[1]);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     CloseHandle(outRead);
     CloseHandle(errRead);
-
-    char number[24];
-    snprintf(number, sizeof number, "%lu", (unsigned long)code);
-    ZynList* l = zyn_list_new(4);
-    zyn_list_push(l, zyn_v_str(str("ok")));
-    zyn_list_push(l, zyn_v_str(str(number)));
-    zyn_list_push(l, zyn_v_str(zyn_outside_text(out.data ? out.data : "", (int64_t)out.len)));
-    zyn_list_push(l, zyn_v_str(zyn_outside_text(err.data ? err.data : "", (int64_t)err.len)));
+    ZynVal result = late ? late_list() : output_list((long)code, out.data, out.len, err.data, err.len);
     free(out.data);
     free(err.data);
-    return zyn_v_list(l);
+    return result;
 }
 
 static BOOL WINAPI ignore_ctrl(DWORD kind) {
     return kind == CTRL_C_EVENT || kind == CTRL_BREAK_EVENT;
 }
 
-ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
+ZynVal zs_fn___runAttached__vsvi(ZynVal command, ZynString* folder, ZynVal env, int64_t millis, int line) {
     (void)line;
     ZynList* items = command.p;
     if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
     ZynString* name = zyn_as_str(items->items[0]);
     if (!is_folder(folder)) return err_list(message("Can't run '", name->data, "': there's no folder '", folder->data, "'", NULL));
-    ZynBuilder sb;
-    zyn_sb_init(&sb);
-    for (int64_t i = 0; i < items->len; i++) {
-        if (i > 0) zyn_sb_add_bytes(&sb, " ", 1);
-        add_argument(&sb, zyn_as_str(items->items[i]));
-    }
-    ZynString* commandLine = zyn_sb_done(&sb);
-
+    wchar_t* commandLine = command_line(items);
+    wchar_t* variables = environment(env.p);
+    wchar_t* where = folder->len > 0 ? wide(folder->data) : NULL;
     STARTUPINFOW si;
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
     PROCESS_INFORMATION pi;
     fflush(stdout);
     fflush(stderr);
-    if (!CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, folder->len > 0 ? wide(folder->data) : NULL, &si, &pi)) {
-        DWORD startError = GetLastError();
-        if (startError == ERROR_FILE_NOT_FOUND || startError == ERROR_PATH_NOT_FOUND) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
-        return err_list(message("Can't run '", name->data, "': ", win_reason(startError), NULL));
-    }
+    zyn_mutex_lock(&spawn_lock);
+    BOOL started = CreateProcessW(NULL, commandLine, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, variables, where, &si, &pi);
+    DWORD startError = GetLastError();
+    zyn_mutex_unlock(&spawn_lock);
+    if (!started) return err_list(cant_start(name, startError));
     /* Ctrl+C goes to the program too: this one waits for it to end */
     SetConsoleCtrlHandler(ignore_ctrl, TRUE);
     bool parked = zyn_park();
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    bool late = WaitForSingleObject(pi.hProcess, as_millis(millis)) == WAIT_TIMEOUT;
+    if (late) {
+        TerminateProcess(pi.hProcess, 137);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+    }
     zyn_unpark(parked);
     SetConsoleCtrlHandler(ignore_ctrl, FALSE);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    return exit_code_list((long)code);
+    return late ? late_list() : exit_code_list((long)code);
 }
 
 
@@ -725,31 +809,24 @@ typedef struct {
     HANDLE process;
     HANDLE in;  /* its input; NULL once closed */
     HANDLE out; /* its output; NULL once closed */
-    char* name;
-    char* buf;
-    size_t start, len, cap;
-    bool ended; /* its output ended */
-    bool waited;
-    long code;
+    PROC_FIELDS
 } Proc;
 
-static ZynString* start_proc(ZynList* items, ZynString* folder, Proc* proc) {
+static ZynString* start_proc(ZynList* items, ZynString* folder, ZynList* env, Proc* proc) {
     ZynString* name = zyn_as_str(items->items[0]);
-    ZynBuilder sb;
-    zyn_sb_init(&sb);
-    for (int64_t i = 0; i < items->len; i++) {
-        if (i > 0) zyn_sb_add_bytes(&sb, " ", 1);
-        add_argument(&sb, zyn_as_str(items->items[i]));
-    }
-    ZynString* commandLine = zyn_sb_done(&sb);
+    wchar_t* commandLine = command_line(items);
+    wchar_t* variables = environment(env);
+    wchar_t* where = folder->len > 0 ? wide(folder->data) : NULL;
+    fflush(stdout);
+    fflush(stderr);
 
+    zyn_mutex_lock(&spawn_lock);
     SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
     HANDLE inRead, inWrite, outRead, outWrite;
     CreatePipe(&inRead, &inWrite, &inherit, 0);
     CreatePipe(&outRead, &outWrite, &inherit, 0);
     SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
-
     STARTUPINFOW si;
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
@@ -758,17 +835,15 @@ static ZynString* start_proc(ZynList* items, ZynString* folder, Proc* proc) {
     si.hStdOutput = outWrite;
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION pi;
-    fflush(stdout);
-    fflush(stderr);
-    BOOL started = CreateProcessW(NULL, wide(commandLine->data), NULL, NULL, TRUE, 0, NULL, folder->len > 0 ? wide(folder->data) : NULL, &si, &pi);
+    BOOL started = CreateProcessW(NULL, commandLine, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, variables, where, &si, &pi);
     DWORD startError = GetLastError();
     CloseHandle(inRead);
     CloseHandle(outWrite);
+    zyn_mutex_unlock(&spawn_lock);
     if (!started) {
         CloseHandle(inWrite);
         CloseHandle(outRead);
-        if (startError == ERROR_FILE_NOT_FOUND || startError == ERROR_PATH_NOT_FOUND) return message("Can't run '", name->data, "': it wasn't found", NULL);
-        return message("Can't run '", name->data, "': ", win_reason(startError), NULL);
+        return cant_start(name, startError);
     }
     CloseHandle(pi.hThread);
     proc->process = pi.hProcess;
@@ -785,6 +860,20 @@ static long proc_read(Proc* p, char* into, size_t n) {
     zyn_unpark(parked);
     if (!ok) return 0;
     return (long)got;
+}
+
+/* Waits up to [millis] for it to print something: true if it did, or if its output ended */
+static bool proc_printed(Proc* p, int64_t millis) {
+    int64_t until = now_millis() + millis;
+    for (;;) {
+        DWORD ready = 0;
+        if (!PeekNamedPipe(p->out, NULL, 0, NULL, &ready, NULL) || ready > 0) return true;
+        if (now_millis() >= until) return false;
+        bool parked = zyn_park();
+        bool ended = WaitForSingleObject(p->process, 5) == WAIT_OBJECT_0;
+        zyn_unpark(parked);
+        if (ended) return PeekNamedPipe(p->out, NULL, 0, NULL, &ready, NULL) == 0 || ready > 0;
+    }
 }
 
 /* NULL, or why it couldn't be written */
@@ -814,14 +903,32 @@ static void proc_close_output(Proc* p) {
     p->out = NULL;
 }
 
-static long proc_wait(Proc* p) {
+/* True if it has ended. (Its handle stays open while a task waits for it) */
+static bool proc_exited(Proc* p) {
+    zyn_mutex_lock(&procs_lock);
+    if (!p->waited && WaitForSingleObject(p->process, 0) == WAIT_OBJECT_0) {
+        DWORD code = 0;
+        GetExitCodeProcess(p->process, &code);
+        p->code = (long)code;
+        p->waited = true;
+    }
+    bool ended = p->waited;
+    zyn_mutex_unlock(&procs_lock);
+    return ended;
+}
+
+/* Waits up to [millis] for it to end, or as long as it takes for -1 */
+static void proc_wait_exit(Proc* p, int64_t millis) {
     bool parked = zyn_park();
-    WaitForSingleObject(p->process, INFINITE);
+    WaitForSingleObject(p->process, as_millis(millis));
     zyn_unpark(parked);
-    DWORD code = 0;
-    GetExitCodeProcess(p->process, &code);
-    CloseHandle(p->process);
-    return (long)code;
+}
+
+/* (Windows has no signal that asks a program to end) */
+static void proc_stop(Proc* p, bool force) {
+    zyn_mutex_lock(&procs_lock);
+    if (!p->waited) TerminateProcess(p->process, force ? 137 : 143);
+    zyn_mutex_unlock(&procs_lock);
 }
 
 #define PROC_INPUT_CLOSED(p) ((p)->in == NULL)
@@ -1024,64 +1131,196 @@ static bool is_folder(ZynString* folder) {
     return folder->len == 0 || (stat(folder->data, &st) == 0 && S_ISDIR(st.st_mode));
 }
 
-ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
-    (void)command; (void)folder; (void)line;
+ZynVal zs_fn___runCommand__vsvi(ZynVal command, ZynString* folder, ZynVal env, int64_t millis, int line) {
+    (void)command; (void)folder; (void)env; (void)millis; (void)line;
     return err_list(str(NO_PROCESSES));
 }
 
-ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
-    (void)command; (void)folder; (void)line;
+ZynVal zs_fn___runAttached__vsvi(ZynVal command, ZynString* folder, ZynVal env, int64_t millis, int line) {
+    (void)command; (void)folder; (void)env; (void)millis; (void)line;
     return err_list(str(NO_PROCESSES));
 }
 
 typedef struct {
     int in;
-    char* name;
-    char* buf;
-    size_t start, len, cap;
-    bool ended;
-    bool waited;
-    long code;
+    PROC_FIELDS
 } Proc;
 
-static ZynString* start_proc(ZynList* items, ZynString* folder, Proc* proc) {
-    (void)items; (void)folder; (void)proc;
+static ZynString* start_proc(ZynList* items, ZynString* folder, ZynList* env, Proc* proc) {
+    (void)items; (void)folder; (void)env; (void)proc;
     return str(NO_PROCESSES);
 }
 
 static long proc_read(Proc* p, char* into, size_t n) { (void)p; (void)into; (void)n; return 0; }
+static bool proc_printed(Proc* p, int64_t millis) { (void)p; (void)millis; return true; }
 static const char* proc_write(Proc* p, const char* data, size_t n) { (void)p; (void)data; (void)n; return NO_PROCESSES; }
 static void proc_close_input(Proc* p) { p->in = -1; }
 static void proc_close_output(Proc* p) { (void)p; }
-static long proc_wait(Proc* p) { (void)p; return -1; }
+static bool proc_exited(Proc* p) { p->waited = true; return true; }
+static void proc_wait_exit(Proc* p, int64_t millis) { (void)p; (void)millis; }
+static void proc_stop(Proc* p, bool force) { (void)p; (void)force; }
 
 #define PROC_INPUT_CLOSED(p) ((p)->in < 0)
 
 #else
-/* posix_spawnp, in [folder] ("" for this program's): the folder is changed around it, as nothing else runs meanwhile */
-static int spawn_in(ZynString* folder, pid_t* pid, const char* name, posix_spawn_file_actions_t* actions, char** argv) {
+/* Where posix_spawn can start a program in another folder itself. Elsewhere this program's own folder is changed around
+   it, which other tasks would notice */
+#if defined(__APPLE__)
+#define SPAWN_CHDIR 1
+#elif defined(__linux__) && !defined(__GLIBC__)
+#define SPAWN_CHDIR 1
+#elif defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 29)
+#define SPAWN_CHDIR 1
+#endif
+#endif
+
+#ifdef __APPLE__
+/* A path like ./tool is the program's in [folder], as elsewhere: macOS would look for it from this program's folder */
+static char* path_in(ZynString* folder, const char* name) {
+    if (folder->len == 0 || name[0] == '/' || strchr(name, '/') == NULL) return strdup(name);
+    char* here = folder->data[0] == '/' ? strdup("") : getcwd(NULL, 0);
+    if (here == NULL) return strdup(name);
+    size_t size = strlen(here) + (size_t)folder->len + strlen(name) + 3;
+    char* path = malloc(size);
+    snprintf(path, size, "%s%s%s/%s", here, folder->data[0] == '/' ? "" : "/", folder->data, name);
+    free(here);
+    return path;
+}
+#endif
+
+/* This program's environment with the changes in [env] ("NAME=value", or "NAME" to leave it out) */
+static char** environment(ZynList* env) {
+    size_t count = 0;
+    while (environ[count] != NULL) count++;
+    char** all = malloc(sizeof(char*) * (count + (size_t)env->len + 1));
+    size_t at = 0;
+    for (size_t k = 0; k < count; k++) {
+        size_t name = strcspn(environ[k], "=");
+        bool changed = false;
+        for (int64_t i = 0; i < env->len && !changed; i++) {
+            const char* change = zyn_as_str(env->items[i])->data;
+            changed = strcspn(change, "=") == name && memcmp(change, environ[k], name) == 0;
+        }
+        if (!changed) all[at++] = environ[k];
+    }
+    for (int64_t i = 0; i < env->len; i++) {
+        char* change = zyn_as_str(env->items[i])->data;
+        if (strchr(change, '=') != NULL) all[at++] = change;
+    }
+    all[at] = NULL;
+    return all;
+}
+
+/* Starts a program in [folder] ("" for this program's): 0, or why it couldn't (errno). spawn_lock is held */
+static int spawn_in(ZynList* items, ZynString* folder, ZynList* env, pid_t* pid, posix_spawn_file_actions_t* actions) {
+    char** argv = malloc(sizeof(char*) * (size_t)(items->len + 1));
+    for (int64_t i = 0; i < items->len; i++) argv[i] = zyn_as_str(items->items[i])->data;
+    argv[items->len] = NULL;
+    char** variables = environment(env);
+    /* The program takes signals as usual, whatever this one does with them */
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    sigset_t none, usual;
+    sigemptyset(&none);
+    sigemptyset(&usual);
+    sigaddset(&usual, SIGPIPE);
+    posix_spawnattr_setsigmask(&attributes, &none);
+    posix_spawnattr_setsigdefault(&attributes, &usual);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    int started = 0;
+#ifdef SPAWN_CHDIR
+    if (folder->len > 0) posix_spawn_file_actions_addchdir_np(actions, folder->data);
+#ifdef __APPLE__
+    char* path = path_in(folder, argv[0]);
+    started = posix_spawnp(pid, path, actions, &attributes, argv, variables);
+    free(path);
+#else
+    started = posix_spawnp(pid, argv[0], actions, &attributes, argv, variables);
+#endif
+#else
     char* here = NULL;
     if (folder->len > 0) {
         here = getcwd(NULL, 0);
-        if (here == NULL) return errno;
-        if (chdir(folder->data) != 0) {
-            int e = errno;
-            free(here);
-            return e;
-        }
+        if (here == NULL || chdir(folder->data) != 0) started = errno;
     }
-    int started = posix_spawnp(pid, name, actions, NULL, argv, environ);
+    if (started == 0) started = posix_spawnp(pid, argv[0], actions, &attributes, argv, variables);
     if (here != NULL) {
         if (chdir(here) != 0) {}
         free(here);
     }
+#endif
+    posix_spawnattr_destroy(&attributes);
+    free(variables);
+    free(argv);
     return started;
+}
+
+static ZynString* cant_start(ZynString* name, int e) {
+    if (e == ENOENT) return message("Can't run '", name->data, "': it wasn't found", NULL);
+    return message("Can't run '", name->data, "': ", reason(e), NULL);
 }
 
 /* True for "" (this program's folder) or a folder */
 static bool is_folder(ZynString* folder) {
     struct stat st;
     return folder->len == 0 || (stat(folder->data, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+/* Two pipes, or neither. Their ends aren't for other programs (only for the one they're given to, through dup2) */
+static int two_pipes(int a[2], int b[2]) {
+    if (pipe(a) != 0) return errno;
+    if (pipe(b) != 0) {
+        int e = errno;
+        close(a[0]);
+        close(a[1]);
+        return e;
+    }
+    for (int i = 0; i < 2; i++) {
+        fcntl(a[i], F_SETFD, FD_CLOEXEC);
+        fcntl(b[i], F_SETFD, FD_CLOEXEC);
+    }
+    return 0;
+}
+
+/* The milliseconds left until [until] for poll: -1 (as long as it takes) without a limit */
+static int millis_left(int64_t until) {
+    if (until < 0) return -1;
+    int64_t left = until - now_millis();
+    return left < 0 ? 0 : left > 1000000000 ? 1000000000 : (int)left;
+}
+
+static int exit_code_of(int status) {
+    return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+}
+
+/* Waits for a program to end, until [until] if that isn't -1: then it's stopped, and this is false */
+static bool wait_for(pid_t pid, int64_t until, int* code) {
+    int status = 0;
+    bool ended = true;
+    bool parked = zyn_park();
+    if (until >= 0) {
+        long step = 1;
+        for (;;) {
+            pid_t got = waitpid(pid, &status, WNOHANG);
+            if (got == pid || (got < 0 && errno != EINTR)) break;
+            int left = millis_left(until);
+            if (left == 0) {
+                ended = false;
+                kill(pid, SIGKILL);
+                break;
+            }
+            struct timespec pause = {0, (step < left ? step : left) * 1000000L};
+            nanosleep(&pause, NULL);
+            if (step < 16) step *= 2;
+        }
+    }
+    if (until < 0 || !ended) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+    zyn_unpark(parked);
+    *code = exit_code_of(status);
+    return ended;
 }
 
 typedef struct { char* data; size_t len; size_t cap; } Buffer;
@@ -1095,43 +1334,36 @@ static void buffer_add(Buffer* b, const char* data, size_t n) {
     b->len += n;
 }
 
-ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
+ZynVal zs_fn___runCommand__vsvi(ZynVal command, ZynString* folder, ZynVal env, int64_t millis, int line) {
     (void)line;
     ZynList* items = command.p;
     if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
     ZynString* name = zyn_as_str(items->items[0]);
     if (!is_folder(folder)) return err_list(message("Can't run '", name->data, "': there's no folder '", folder->data, "'", NULL));
-    char** argv = malloc(sizeof(char*) * (size_t)(items->len + 1));
-    for (int64_t i = 0; i < items->len; i++) argv[i] = zyn_as_str(items->items[i])->data;
-    argv[items->len] = NULL;
+    int64_t until = millis < 0 ? -1 : now_millis() + millis;
+    fflush(stdout);
 
     int out[2], err[2];
-    if (pipe(out) != 0 || pipe(err) != 0) {
-        free(argv);
-        return err_list(message("Can't run '", name->data, "': ", reason(errno), NULL));
+    pid_t pid = 0;
+    zyn_mutex_lock(&spawn_lock);
+    int started = two_pipes(out, err);
+    if (started == 0) {
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+        posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+        posix_spawn_file_actions_adddup2(&actions, err[1], 2);
+        started = spawn_in(items, folder, env.p, &pid, &actions);
+        posix_spawn_file_actions_destroy(&actions);
+        close(out[1]);
+        close(err[1]);
+        if (started != 0) {
+            close(out[0]);
+            close(err[0]);
+        }
     }
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
-    posix_spawn_file_actions_adddup2(&actions, err[1], 2);
-    posix_spawn_file_actions_addclose(&actions, out[0]);
-    posix_spawn_file_actions_addclose(&actions, err[0]);
-    posix_spawn_file_actions_addclose(&actions, out[1]);
-    posix_spawn_file_actions_addclose(&actions, err[1]);
-    fflush(stdout);
-    pid_t pid;
-    int started = spawn_in(folder, &pid, name->data, &actions, argv);
-    posix_spawn_file_actions_destroy(&actions);
-    free(argv);
-    close(out[1]);
-    close(err[1]);
-    if (started != 0) {
-        close(out[0]);
-        close(err[0]);
-        if (started == ENOENT) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
-        return err_list(message("Can't run '", name->data, "': ", reason(started), NULL));
-    }
+    zyn_mutex_unlock(&spawn_lock);
+    if (started != 0) return err_list(cant_start(name, started));
 
     /* Read both outputs as they come, so a program that fills one of them doesn't wait forever */
     Buffer bufs[2] = {{NULL, 0, 0}, {NULL, 0, 0}};
@@ -1140,13 +1372,14 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
     char chunk[8192];
     while (open_count > 0) {
         bool parked = zyn_park();
-        int polled = poll(fds, 2, -1);
+        int polled = poll(fds, 2, millis_left(until));
         int e = errno;
         zyn_unpark(parked);
         if (polled < 0) {
             if (e == EINTR) continue;
             break;
         }
+        if (polled == 0) break; /* out of time */
         for (int i = 0; i < 2; i++) {
             if (fds[i].fd < 0 || fds[i].revents == 0) continue;
             ssize_t n = read(fds[i].fd, chunk, sizeof chunk);
@@ -1159,22 +1392,15 @@ ZynVal zs_fn___runCommand__vs(ZynVal command, ZynString* folder, int line) {
             }
         }
     }
-    int status = 0;
-    bool waiting = zyn_park();
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    zyn_unpark(waiting);
-    int code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
-
-    char number[24];
-    snprintf(number, sizeof number, "%d", code);
-    ZynList* l = zyn_list_new(4);
-    zyn_list_push(l, zyn_v_str(str("ok")));
-    zyn_list_push(l, zyn_v_str(str(number)));
-    zyn_list_push(l, zyn_v_str(zyn_outside_text(bufs[0].data ? bufs[0].data : "", (int64_t)bufs[0].len)));
-    zyn_list_push(l, zyn_v_str(zyn_outside_text(bufs[1].data ? bufs[1].data : "", (int64_t)bufs[1].len)));
+    for (int i = 0; i < 2; i++) {
+        if (fds[i].fd >= 0) close(fds[i].fd);
+    }
+    int code = 0;
+    bool ended = wait_for(pid, until, &code) && open_count == 0;
+    ZynVal result = ended ? output_list(code, bufs[0].data, bufs[0].len, bufs[1].data, bufs[1].len) : late_list();
     free(bufs[0].data);
     free(bufs[1].data);
-    return zyn_v_list(l);
+    return result;
 }
 
 /* The program runAttached waits for, to pass SIGTERM on to */
@@ -1184,15 +1410,13 @@ static void pass_signal(int sig) {
     if (sig == SIGTERM && attached_child > 0) kill(attached_child, SIGTERM);
 }
 
-ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
+ZynVal zs_fn___runAttached__vsvi(ZynVal command, ZynString* folder, ZynVal env, int64_t millis, int line) {
     (void)line;
     ZynList* items = command.p;
     if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
     ZynString* name = zyn_as_str(items->items[0]);
     if (!is_folder(folder)) return err_list(message("Can't run '", name->data, "': there's no folder '", folder->data, "'", NULL));
-    char** argv = malloc(sizeof(char*) * (size_t)(items->len + 1));
-    for (int64_t i = 0; i < items->len; i++) argv[i] = zyn_as_str(items->items[i])->data;
-    argv[items->len] = NULL;
+    int64_t until = millis < 0 ? -1 : now_millis() + millis;
     fflush(stdout);
     fflush(stderr);
     /* While it runs, Ctrl+C (which goes to it too) doesn't stop this program, and SIGTERM is passed on to it: it can
@@ -1204,24 +1428,24 @@ ZynVal zs_fn___runAttached__vs(ZynVal command, ZynString* folder, int line) {
     passing.sa_flags = SA_RESTART;
     sigaction(SIGINT, &passing, &oldInt);
     sigaction(SIGTERM, &passing, &oldTerm);
-    pid_t pid;
-    int started = spawn_in(folder, &pid, name->data, NULL, argv);
-    free(argv);
-    if (started != 0) {
-        sigaction(SIGINT, &oldInt, NULL);
-        sigaction(SIGTERM, &oldTerm, NULL);
+    pid_t pid = 0;
+    zyn_mutex_lock(&spawn_lock);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    int started = spawn_in(items, folder, env.p, &pid, &actions);
+    posix_spawn_file_actions_destroy(&actions);
+    zyn_mutex_unlock(&spawn_lock);
+    int code = 0;
+    bool ended = true;
+    if (started == 0) {
+        attached_child = pid;
+        ended = wait_for(pid, until, &code);
+        attached_child = 0;
     }
-    if (started == ENOENT) return err_list(message("Can't run '", name->data, "': it wasn't found", NULL));
-    if (started != 0) return err_list(message("Can't run '", name->data, "': ", reason(started), NULL));
-    attached_child = pid;
-    int status = 0;
-    bool waiting = zyn_park();
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    zyn_unpark(waiting);
-    attached_child = 0;
     sigaction(SIGINT, &oldInt, NULL);
     sigaction(SIGTERM, &oldTerm, NULL);
-    return exit_code_list(WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+    if (started != 0) return err_list(cant_start(name, started));
+    return ended ? exit_code_list(code) : late_list();
 }
 
 
@@ -1230,55 +1454,34 @@ typedef struct {
     pid_t pid;
     int in;  /* its input; -1 once closed */
     int out; /* its output; -1 once closed */
-    char* name;
-    char* buf;
-    size_t start, len, cap;
-    bool ended; /* its output ended */
-    bool waited;
-    long code;
+    PROC_FIELDS
 } Proc;
 
-/* A pipe whose ends later programs don't inherit (only the one it's given to, through dup2) */
-static int private_pipe(int fds[2]) {
-    if (pipe(fds) != 0) return -1;
-    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
-    return 0;
-}
-
-static ZynString* start_proc(ZynList* items, ZynString* folder, Proc* proc) {
-    ZynString* name = zyn_as_str(items->items[0]);
+static ZynString* start_proc(ZynList* items, ZynString* folder, ZynList* env, Proc* proc) {
     /* Writing to a program that has ended is an error to report, not a reason to end this one */
     signal(SIGPIPE, SIG_IGN);
-    int in[2], out[2];
-    if (private_pipe(in) != 0) return message("Can't run '", name->data, "': ", reason(errno), NULL);
-    if (private_pipe(out) != 0) {
-        int e = errno;
-        close(in[0]);
-        close(in[1]);
-        return message("Can't run '", name->data, "': ", reason(e), NULL);
-    }
-    char** argv = malloc(sizeof(char*) * (size_t)(items->len + 1));
-    for (int64_t i = 0; i < items->len; i++) argv[i] = zyn_as_str(items->items[i])->data;
-    argv[items->len] = NULL;
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
-    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
     fflush(stdout);
     fflush(stderr);
-    pid_t pid;
-    int started = spawn_in(folder, &pid, name->data, &actions, argv);
-    posix_spawn_file_actions_destroy(&actions);
-    free(argv);
-    close(in[0]);
-    close(out[1]);
-    if (started != 0) {
-        close(in[1]);
-        close(out[0]);
-        if (started == ENOENT) return message("Can't run '", name->data, "': it wasn't found", NULL);
-        return message("Can't run '", name->data, "': ", reason(started), NULL);
+    int in[2], out[2];
+    pid_t pid = 0;
+    zyn_mutex_lock(&spawn_lock);
+    int started = two_pipes(in, out);
+    if (started == 0) {
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+        posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+        started = spawn_in(items, folder, env, &pid, &actions);
+        posix_spawn_file_actions_destroy(&actions);
+        close(in[0]);
+        close(out[1]);
+        if (started != 0) {
+            close(in[1]);
+            close(out[0]);
+        }
     }
+    zyn_mutex_unlock(&spawn_lock);
+    if (started != 0) return cant_start(zyn_as_str(items->items[0]), started);
     proc->pid = pid;
     proc->in = in[1];
     proc->out = out[0];
@@ -1299,6 +1502,15 @@ static long proc_read(Proc* p, char* into, size_t n) {
     }
     zyn_unpark(parked);
     return result;
+}
+
+/* Waits up to [millis] for it to print something: true if it did, or if its output ended */
+static bool proc_printed(Proc* p, int64_t millis) {
+    struct pollfd fd = {p->out, POLLIN, 0};
+    bool parked = zyn_park();
+    int polled = poll(&fd, 1, (int)millis);
+    zyn_unpark(parked);
+    return polled > 0;
 }
 
 /* NULL, or why it couldn't be written */
@@ -1329,12 +1541,48 @@ static void proc_close_output(Proc* p) {
     p->out = -1;
 }
 
-static long proc_wait(Proc* p) {
-    int status = 0;
+/* True if it has ended. (Its number is free for another program from here on: nothing is sent to it any more) */
+static bool proc_exited(Proc* p) {
+    zyn_mutex_lock(&procs_lock);
+    if (!p->waited) {
+        int status = 0;
+        pid_t got = waitpid(p->pid, &status, WNOHANG);
+        if (got == p->pid || (got < 0 && errno == ECHILD)) {
+            p->code = got == p->pid ? exit_code_of(status) : -1;
+            p->waited = true;
+        }
+    }
+    bool ended = p->waited;
+    zyn_mutex_unlock(&procs_lock);
+    return ended;
+}
+
+/* Waits up to [millis] for it to end, or as long as it takes for -1. (proc_exited then takes its exit code) */
+static void proc_wait_exit(Proc* p, int64_t millis) {
     bool parked = zyn_park();
-    while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
+    siginfo_t info;
+    if (millis < 0) {
+        while (waitid(P_PID, (id_t)p->pid, &info, WEXITED | WNOWAIT) < 0 && errno == EINTR) {}
+    } else {
+        long step = 1;
+        int64_t until = now_millis() + millis;
+        for (;;) {
+            info.si_pid = 0;
+            if (waitid(P_PID, (id_t)p->pid, &info, WEXITED | WNOWAIT | WNOHANG) < 0 || info.si_pid != 0) break;
+            int left = millis_left(until);
+            if (left == 0) break;
+            struct timespec pause = {0, (step < left ? step : left) * 1000000L};
+            nanosleep(&pause, NULL);
+            if (step < 16) step *= 2;
+        }
+    }
     zyn_unpark(parked);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+}
+
+static void proc_stop(Proc* p, bool force) {
+    zyn_mutex_lock(&procs_lock);
+    if (!p->waited) kill(p->pid, force ? SIGKILL : SIGTERM);
+    zyn_mutex_unlock(&procs_lock);
 }
 
 #define PROC_INPUT_CLOSED(p) ((p)->in < 0)
@@ -1356,13 +1604,13 @@ static Proc* proc_of(int64_t id, int line) {
     return p;
 }
 
-ZynVal zs_fn___startProcess__vs(ZynVal command, ZynString* folder, int line) {
+ZynVal zs_fn___startProcess__vsv(ZynVal command, ZynString* folder, ZynVal env, int line) {
     (void)line;
     ZynList* items = command.p;
     if (items->len == 0) return err_list(str("The command is empty: it needs at least the program to run"));
     if (!is_folder(folder)) return err_list(message("Can't run '", zyn_as_str(items->items[0])->data, "': there's no folder '", folder->data, "'", NULL));
     Proc* p = calloc(1, sizeof(Proc));
-    ZynString* error = start_proc(items, folder, p);
+    ZynString* error = start_proc(items, folder, env.p, p);
     if (error != NULL) {
         free(p);
         return err_list(error);
@@ -1370,6 +1618,7 @@ ZynVal zs_fn___startProcess__vs(ZynVal command, ZynString* folder, int line) {
     ZynString* name = zyn_as_str(items->items[0]);
     p->name = malloc((size_t)name->len + 1);
     memcpy(p->name, name->data, (size_t)name->len + 1);
+    zyn_mutex_init(&p->reading);
     zyn_mutex_lock(&procs_lock);
     procs = realloc(procs, sizeof(Proc*) * (size_t)(proc_count + 1));
     procs[proc_count++] = p;
@@ -1385,67 +1634,111 @@ ZynVal zs_fn___startProcess__vs(ZynVal command, ZynString* folder, int line) {
 
 ZynVal zs_fn___processWrite__is(int64_t id, ZynString* text, int line) {
     Proc* p = proc_of(id, line);
-    if (p->waited || PROC_INPUT_CLOSED(p)) return zyn_v_str(message("Can't write to '", p->name, "': its input is closed", NULL));
+    if (PROC_INPUT_CLOSED(p)) return zyn_v_str(message("Can't write to '", p->name, "': its input is closed", NULL));
     const char* error = proc_write(p, text->data, (size_t)text->len);
     if (error != NULL) return zyn_v_str(message("Can't write to '", p->name, "': ", error, NULL));
     return ZYN_NULLV;
 }
 
+/* Reads more of its output into its buffer (after what readLine hasn't returned yet), or drops it unless [keep].
+   p->reading is held */
+static void proc_fill(Proc* p, bool keep) {
+    if (p->start > 0) {
+        memmove(p->buf, p->buf + p->start, p->len - p->start);
+        p->len -= p->start;
+        p->start = 0;
+    }
+    if (p->len + 8192 > p->cap) {
+        p->cap = p->cap * 2 + 8192;
+        p->buf = realloc(p->buf, p->cap);
+    }
+    long got = proc_read(p, p->buf + p->len, 8192);
+    if (got <= 0) {
+        p->ended = true;
+        proc_close_output(p);
+    } else if (keep) {
+        p->len += (size_t)got;
+    }
+}
+
 /* The next line of its output, without the line break ("\n" or "\r\n"); null at the end */
 ZynVal zs_fn___processReadLine__i(int64_t id, int line) {
     Proc* p = proc_of(id, line);
+    fflush(stdout); /* what this program printed shows before it waits */
+    zyn_mutex_lock(&p->reading);
+    ZynVal result = ZYN_NULLV;
     for (;;) {
         char* nl = p->len > p->start ? memchr(p->buf + p->start, '\n', p->len - p->start) : NULL;
         if (nl != NULL || (p->ended && p->len > p->start)) {
             size_t end = nl != NULL ? (size_t)(nl - p->buf) : p->len;
             size_t textEnd = end;
             if (nl != NULL && textEnd > p->start && p->buf[textEnd - 1] == '\r') textEnd--;
-            ZynString* text = zyn_outside_text(p->buf + p->start, (int64_t)(textEnd - p->start));
+            result = zyn_v_str(zyn_outside_text(p->buf + p->start, (int64_t)(textEnd - p->start)));
             p->start = nl != NULL ? end + 1 : end;
-            return zyn_v_str(text);
+            break;
         }
-        if (p->ended || p->waited) return ZYN_NULLV;
-        /* Keep only what's not been returned yet, then read more */
-        if (p->start > 0) {
-            memmove(p->buf, p->buf + p->start, p->len - p->start);
-            p->len -= p->start;
-            p->start = 0;
-        }
-        if (p->len + 8192 > p->cap) {
-            p->cap = p->cap * 2 + 8192;
-            p->buf = realloc(p->buf, p->cap);
-        }
-        fflush(stdout); /* what this program printed shows before it waits */
-        long got = proc_read(p, p->buf + p->len, 8192);
-        if (got <= 0) {
-            p->ended = true;
-            proc_close_output(p);
-        } else {
-            p->len += (size_t)got;
-        }
+        if (p->ended) break;
+        proc_fill(p, true);
     }
+    zyn_mutex_unlock(&p->reading);
+    return result;
 }
 
 void zs_fn___processCloseInput__i(int64_t id, int line) {
     proc_close_input(proc_of(id, line));
 }
 
+/* Waits for it to end, [millis] at most (-1: as long as it takes), and says whether it did. It isn't left stuck printing:
+   what it prints is read meanwhile, and kept for readLine or dropped. (A task in readLine reads it itself) */
+static bool proc_wait(Proc* p, int64_t millis, bool keep) {
+    int64_t until = millis < 0 ? -1 : now_millis() + millis;
+    while (!proc_exited(p)) {
+        int64_t left = -1;
+        if (until >= 0) {
+            left = until - now_millis();
+            if (left <= 0) return false;
+        }
+        int64_t step = left < 0 || left > 50 ? 50 : left;
+        if (!zyn_mutex_try_lock(&p->reading)) {
+            proc_wait_exit(p, step);
+            continue;
+        }
+        bool ended = p->ended;
+        if (!ended && proc_printed(p, step)) proc_fill(p, keep);
+        zyn_mutex_unlock(&p->reading);
+        if (ended) proc_wait_exit(p, left);
+    }
+    return true;
+}
+
 /* Closes its input, skips the rest of its output, waits for it to end and gives its exit code */
 int64_t zs_fn___processWait__i(int64_t id, int line) {
     Proc* p = proc_of(id, line);
-    if (p->waited) return p->code;
     proc_close_input(p);
-    char chunk[8192];
-    while (!p->ended) {
-        if (proc_read(p, chunk, sizeof chunk) <= 0) p->ended = true;
+    proc_wait(p, -1, false);
+    if (zyn_mutex_try_lock(&p->reading)) {
+        p->ended = true;
+        proc_close_output(p);
+        free(p->buf);
+        p->buf = NULL;
+        p->start = p->len = p->cap = 0;
+        zyn_mutex_unlock(&p->reading);
     }
-    proc_close_output(p);
-    free(p->buf);
-    p->buf = NULL;
-    p->start = p->len = p->cap = 0;
-    p->code = proc_wait(p);
-    p->waited = true;
     return p->code;
+}
+
+/* Its exit code once it ended, or null if it's still running after [millis] */
+ZynVal zs_fn___processWaitFor__ii(int64_t id, int64_t millis, int line) {
+    Proc* p = proc_of(id, line);
+    return proc_wait(p, millis < 0 ? 0 : millis, true) ? zyn_v_int(p->code) : ZYN_NULLV;
+}
+
+void zs_fn___processStop__ib(int64_t id, bool force, int line) {
+    proc_stop(proc_of(id, line), force);
+}
+
+bool zs_fn___processRunning__i(int64_t id, int line) {
+    return !proc_exited(proc_of(id, line));
 }
 
 

@@ -511,10 +511,7 @@ fn negation(src: Source, e: Expr): String? {
         _ -> {}
     }
     return match e {
-        Variable(_, _, _) -> "!{code}"
-        Get(_, _, _, _, _) -> "!{code}"
-        Call(_) -> "!{code}"
-        Index(_, _, _, _) -> "!{code}"
+        Variable(_, _, _), Get(_, _, _, _, _), Call(_), Index(_, _, _, _) -> "!{code}"
         _ -> "!({code})"
     }
 }
@@ -587,18 +584,14 @@ fn equalityTest(src: Source, c: Checker, e: Expr): EqualityTest? {
 
 // A name, `this` or a chain of properties: safe to read more than once
 fn isSimpleSubject(e: Expr): Bool = match e {
-    Variable(_, _, _) -> true
-    ThisExpr(_, _) -> true
+    Variable(_, _, _), ThisExpr(_, _) -> true
     Get(obj, _, _, safe, _) -> !safe && isSimpleSubject(obj)
     _ -> false
 }
 
 // The pattern for a constant compared with: a literal, or an enum's variant without fields
 fn patternFor(src: Source, c: Checker, e: Expr, subjectType: Type?): String? = match e {
-    IntLit(_, _, _) -> src.textOf(e)
-    StringLit(_, _, _) -> src.textOf(e)
-    CharLit(_, _, _) -> src.textOf(e)
-    BoolLit(_, _, _) -> src.textOf(e)
+    IntLit(_, _, _), StringLit(_, _, _), CharLit(_, _, _), BoolLit(_, _, _) -> src.textOf(e)
     NullLit(_, _) -> "null"
     Unary(op, operand, _, _) -> if op.type == MINUS && operand is IntLit { src.textOf(e) } else { null }
     Variable(name, _, _) -> if isVariantOf(c, subjectType, name) { name } else { null }
@@ -772,9 +765,7 @@ fn createFromUsage(a: Analysis, call: UnknownCall, at: Pos): Intention? {
         let end = a.ends[stmtId(s)]
         if end != null && before(s.pos(), at) && before(at, end) {
             after = match s {
-                FnDecl(_) -> end
-                ClassDecl(_) -> end
-                TestDecl(_, _, _, _) -> end
+                FnDecl(_), ClassDecl(_), TestDecl(_, _, _, _) -> end
                 _ -> null
             }
         }

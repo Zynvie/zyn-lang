@@ -60,10 +60,8 @@ fn keywordPlace(text: String, cursor: Pos): KeywordPlace {
     var topImports = true
     for t in tokens {
         match t.type {
-            LPAREN -> depth += 1
-            LBRACKET -> depth += 1
-            RPAREN -> depth = maxOf(depth - 1, 0)
-            RBRACKET -> depth = maxOf(depth - 1, 0)
+            LPAREN, LBRACKET -> depth += 1
+            RPAREN, RBRACKET -> depth = maxOf(depth - 1, 0)
             _ -> {}
         }
         // `import a.{B, C}`: those braces don't open anything
@@ -119,37 +117,8 @@ fn keywordPlace(text: String, cursor: Pos): KeywordPlace {
 }
 
 fn keywordToken(t: TokenType): Bool = match t {
-    LET -> true
-    VAR -> true
-    FN -> true
-    RETURN -> true
-    IF -> true
-    ELSE -> true
-    WHILE -> true
-    FOR -> true
-    IN -> true
-    BREAK -> true
-    CONTINUE -> true
-    MATCH -> true
-    ENUM -> true
-    DATA -> true
-    CLASS -> true
-    INTERFACE -> true
-    OPEN -> true
-    OVERRIDE -> true
-    PRIVATE -> true
-    PROTECTED -> true
-    IMPORT -> true
-    JIMPORT -> true
-    CIMPORT -> true
-    TEST -> true
-    TRY -> true
-    TRUE -> true
-    FALSE -> true
-    NULL -> true
-    IS -> true
-    THIS -> true
-    SUPER -> true
+    LET, VAR, FN, RETURN, IF, ELSE, WHILE, FOR, IN, BREAK, CONTINUE, MATCH, ENUM, DATA, CLASS, INTERFACE, OPEN -> true
+    OVERRIDE, PRIVATE, PROTECTED, IMPORT, JIMPORT, CIMPORT, TEST, TRY, TRUE, FALSE, NULL, IS, THIS, SUPER -> true
     _ -> false
 }
 
@@ -212,15 +181,10 @@ fn braceKind(segment: List<Token>): String {
     return match head {
         FN -> if assigned { "lambda" } else { "fn" }
         TEST -> "fn"
-        CLASS -> "class"
-        INTERFACE -> "class"
-        ENUM -> "class"
-        DATA -> "class"
-        FOR -> "loop"
-        WHILE -> "loop"
+        CLASS, INTERFACE, ENUM, DATA -> "class"
+        FOR, WHILE -> "loop"
         MATCH -> "match"
-        IF -> "block"
-        ELSE -> "block"
+        IF, ELSE -> "block"
         _ -> if last == ARROW { "block" } else if segment.drop(i).any({ t -> t.type == MATCH }) { "match" } else if head == IDENTIFIER && segment.size == 1 { "lambda" } else if last == IDENTIFIER || last == RPAREN { "lambda" } else { "block" }
     }
 }
@@ -391,10 +355,8 @@ fn typePlace(text: String, cursor: Pos): List<String>? {
     let inArgs = opens.isNotEmpty() && !declaring[declaring.size - 1]
     let yes = match last.type {
         COLON -> brackets <= 0 && prev != null && prev.type != STRING
-        IS -> true
-        BAR -> true
-        LT -> inArgs
-        COMMA -> inArgs
+        IS, BAR -> true
+        LT, COMMA -> inArgs
         LPAREN -> prev != null && (prev.type == COLON || prev.type == ARROW)
         QUESTION -> prev != null && prev.type == IDENTIFIER && prev.text == "as"
         IDENTIFIER -> last.text == "as"

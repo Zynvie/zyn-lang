@@ -1,0 +1,29 @@
+// The std tagged strings, re"...", json"..." and sh"...": what's wrong with one is found as the program is checked, with
+// std's own code. (Other tag fns' conditions run once the program type-checks: see comptime.zyn)
+
+import std.json.{__jsonProblem}
+import std.process.{__shProblem}
+import std.regex.{__regexProblem, __slowRegex}
+import syntax.ast.{Expr}
+
+// True for the std tag [name], declared in [file]
+fn isStdTag(file: String, name: String): Bool = ["std/regex.zyn re", "std/json.zyn json", "std/process.zyn sh"].contains("{file} {name}")
+
+// What's wrong with the text parts of a string with the std tag [name], or null
+fn tagProblem(name: String, parts: List<String>): String? = match name {
+    "re" -> __regexProblem(parts)
+    "json" -> __jsonProblem(parts)
+    _ -> __shProblem(parts)
+}
+
+// The part of a regex that can make it very slow, or null (see __slowRegex). [java]: it's for Java's regexes
+fn slowPart(pattern: String, java: Bool): String? = __slowRegex(pattern, java)
+
+// The texts in a list of string literals
+fn literalTexts(list: Expr): List<String> = match list {
+    ListLit(items, _, _) -> items.map({ item -> match item {
+        StringLit(text, _, _) -> text
+        _ -> ""
+    } })
+    _ -> []
+}

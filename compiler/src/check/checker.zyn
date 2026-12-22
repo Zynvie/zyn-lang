@@ -25,6 +25,7 @@ import check.builtins.{STDLIB_SIGNATURES, PRELUDE_FILE}
 import check.java.{isArrayName, arrayItemType, JavaClass, JMethod, JConstructor, JField, JParam, javaType, javaParamType, javaReturnType, javaFieldType, javaMethodsNamed, javaPublicMethods, javaFieldNamed, javaPublicFields, javaConstructors, javaSamMethod, javaClassVars, javaSupertypes, javaCost, javaShortName, javaClassType, isJavaType, isPrimitiveName}
 import report.{stop, sources}
 import gen.freevars.{usedNamesIn, walkExpr, walkStmt, walkStmtDeep}
+import check.tags.{isStdTag, literalTexts, tagProblem}
 import check.schema.{enumOrderFns, schemaFnName, castFnName, sVar, sStr, sInt, sBool, sList, sGet, sExprBlock, sIndex, sAs, sCall, sCallOf, sLet, sLambda, sIf, sMatch, sArm, sIntPattern, sNamed, textReader}
 import syntax.visitor.{NodeVisitor}
 import check.changes.{Changes}
@@ -382,6 +383,8 @@ class Checker(let loader: ModuleLoader) {
     let paramTypes = mutableMapOf<Pos, Type>()
     // The types of each `for` loop's variables
     let forTypes = mutableMapOf<Pos, List<Type>>()
+    // The match patterns that can't match anything, as the ones before them match everything
+    let deadPatterns = mutableMapOf<Pos, Bool>()
     // For quick fixes: a match's missing cases as patterns ("Circle", "null"), by the match's position
     let missingCases = mutableMapOf<Pos, List<String>>()
     // For quick fixes: the methods a class must still implement, as declarations, by the class's position
@@ -733,6 +736,8 @@ class Checker(let loader: ModuleLoader) {
     // The text parts of tagged strings, by id: a where condition on them is checked while compiling
     let tagChecks = mutableListOf<Int>()
     let partsOf = mutableMapOf<Int, Expr>()
+    // The text parts already checked (see tags.zyn): the program needn't check them as it runs
+    let checkedTags = mutableListOf<Int>()
     let comptimeCallFiles = mutableMapOf<Int, String>()
     // The scope and file each of them is in, for type-checking the values they're replaced with
     let comptimeScopes = mutableMapOf<Int, Scope>()
@@ -840,8 +845,7 @@ class Checker(let loader: ModuleLoader) {
         let showValue = if statements.isEmpty() { false } else {
             match statements.last() {
                 ExprStmt(e, _, _) -> match e {
-                    IfExpr(_, _, _, _, _) -> false
-                    MatchExpr(_, _, _, _) -> false
+                    IfExpr(_, _, _, _, _), MatchExpr(_, _, _, _) -> false
                     _ -> true
                 }
                 _ -> false
@@ -881,6 +885,9 @@ class Checker(let loader: ModuleLoader) {
         checkStatements(program, null, false)
         checkSchemaFns()
         checkMain(program)
+        for id in checkedTags {
+            loader.whereWraps.remove(id)
+        }
         warnUnusedPrivate(program)
         // A value from Java may be null whatever its type says
         for w in nullWarnings {
@@ -921,6 +928,7 @@ class Checker(let loader: ModuleLoader) {
                     _ -> []
                 }
             }, uses[file] ?? mutableMapOf())
+            inspector.deadPatterns = deadPatterns
             inspector.deprecations = deprecatedDecls
             inspector.run(p)
             found.addAll(inspector.problems)
@@ -1786,10 +1794,11 @@ class Checker(let loader: ModuleLoader) {
     fn hoist(statements: List<Stmt>) {
         for stmt in statements {
             match stmt {
-                ImportStmt(path, names, at, _, java, aliases) -> if java {
+                ImportStmt(path, names, at, _, java, aliases, lastPos) -> if java {
                     importJava(path, names, at, aliases)
                 } else {
-                    importModule(path, names, at)
+                    let what = loader.importOf(path, names, lastPos, at.file)
+                    importModule(what.path, what.names, at, aliases)
                 }
                 CImportStmt(header, alias, at, aliasPos, _) -> importC(header, alias, at, aliasPos)
                 FileAnnotation(a, _) -> {
@@ -2063,12 +2072,9 @@ class Checker(let loader: ModuleLoader) {
         }
         match name {
             "String" -> addAllNew(names, ["length", "indices"])
-            "List" -> addAllNew(names, ["size", "indices"])
-            "MutableList" -> addAllNew(names, ["size", "indices"])
-            "Set" -> addNew(names, "size")
-            "MutableSet" -> addNew(names, "size")
-            "Map" -> addAllNew(names, ["size", "keys", "values"])
-            "MutableMap" -> addAllNew(names, ["size", "keys", "values"])
+            "List", "MutableList" -> addAllNew(names, ["size", "indices"])
+            "Set", "MutableSet" -> addNew(names, "size")
+            "Map", "MutableMap" -> addAllNew(names, ["size", "keys", "values"])
             "Char" -> addAllNew(names, ["code"])
             _ -> {}
         }
@@ -2211,8 +2217,7 @@ class Checker(let loader: ModuleLoader) {
         let n = norm(t)
         return match simpleName(n) {
             "String" -> [SimpleType("java.lang.CharSequence", []), SimpleType("java.lang.Comparable", [tString])]
-            "Int" -> [SimpleType("java.lang.Number", []), SimpleType("java.lang.Comparable", [n])]
-            "Float" -> [SimpleType("java.lang.Number", []), SimpleType("java.lang.Comparable", [n])]
+            "Int", "Float" -> [SimpleType("java.lang.Number", []), SimpleType("java.lang.Comparable", [n])]
             "List" -> [SimpleType("java.util.Collection", simpleArgs(n)), SimpleType("java.lang.Iterable", simpleArgs(n))]
             "MutableList" -> [SimpleType("java.util.Collection", simpleArgs(n)), SimpleType("java.lang.Iterable", simpleArgs(n))]
             "Set" -> [SimpleType("java.util.Collection", simpleArgs(n)), SimpleType("java.lang.Iterable", simpleArgs(n))]
@@ -3126,11 +3131,8 @@ class Checker(let loader: ModuleLoader) {
         let pointer = SimpleType("CPointer", [])
         let offset = SigParam("offset", tInt, true, false)
         let sig = match name {
-            "readByte" -> Sig(name, [], null, [offset], tInt, KindMethod)
-            "readInt32" -> Sig(name, [], null, [offset], tInt, KindMethod)
-            "readInt64" -> Sig(name, [], null, [offset], tInt, KindMethod)
-            "readFloat32" -> Sig(name, [], null, [offset], tFloat, KindMethod)
-            "readFloat64" -> Sig(name, [], null, [offset], tFloat, KindMethod)
+            "readByte", "readInt32", "readInt64" -> Sig(name, [], null, [offset], tInt, KindMethod)
+            "readFloat32", "readFloat64" -> Sig(name, [], null, [offset], tFloat, KindMethod)
             "readPointer" -> Sig(name, [], null, [offset], nullable(pointer), KindMethod)
             "readString" -> Sig(name, [], null, [offset], tString, KindMethod)
             "writeByte" -> Sig(name, [], null, [SigParam("value", tInt, false, false), offset], tUnit, KindMethod)
@@ -3150,7 +3152,7 @@ class Checker(let loader: ModuleLoader) {
     // ---- Modules ----
 
     // Checks an imported file (once) and brings the names asked for into the current scope
-    fn importModule(path: List<String>, names: List<ImportName>?, at: Pos) {
+    fn importModule(path: List<String>, names: List<ImportName>?, at: Pos, aliases: Map<String, ImportName>) {
         let module = match loader.load(path, at.file) {
             Ok(m) -> m
             Err(message) -> {
@@ -3160,7 +3162,7 @@ class Checker(let loader: ModuleLoader) {
                     let text = path.joinToString(".") + (if names != null { ".\{" + names.map({ n -> n.name }).joinToString(", ") + "\}" } else { "" })
                     let what = if names == null { "a Java class" } else { "a Java package" }
                     error("'{path.joinToString(".")}' is {what}: use jimport {text}", at)
-                    importJava(path, names, at, mutableMapOf<String, ImportName>())
+                    importJava(path, names, at, aliases)
                 } else {
                     errors.add(Problem("Import error", message, at))
                 }
@@ -3205,7 +3207,8 @@ class Checker(let loader: ModuleLoader) {
         }
 
         if names == null {
-            defineSymbol(scope, path.last(), ModuleSym(module.name, ms), at)
+            let alias = aliases[path.last()]
+            defineSymbol(scope, alias?.name ?? path.last(), ModuleSym(module.name, ms), alias?.pos ?? at)
             return
         }
         if names.size == 1 && names[0].name == "*" {
@@ -3215,19 +3218,22 @@ class Checker(let loader: ModuleLoader) {
         for importName in names {
             let name = importName.name
             let namePos = importName.pos
+            // The name it has in this file
+            let own = aliases[name]?.name ?? name
+            let ownPos = aliases[name]?.pos ?? namePos
             let type = ms.types[name]
             let sym = ms.symbols[name]
             // An object or lazy let: what keeps it
             let holder = ms.symbols["__lazy_{name}"]
             if type == null && sym == null && holder != null {
                 checkTopLevelAccess(ms, "__lazy_{name}", holder, namePos)
-                defineSymbol(scope, "__lazy_{name}", holder, namePos)
+                defineSymbol(scope, "__lazy_{own}", holder, ownPos)
                 continue
             }
             // A class's companion object comes with it
             let companion = ms.symbols["__lazy___companion_{name}"]
             if type != null && companion != null {
-                scope.symbols["__lazy___companion_{name}"] = companion
+                scope.symbols["__lazy___companion_{own}"] = companion
             }
             if type == null && sym == null {
                 error("'{module.name}' has nothing named '{name}'{didYouMean(name, (ms.symbols.keys + ms.types.keys.filter({ k -> !ms.symbols.containsKey(k) })).filter({ k -> canUseTopLevel(ms, k, sym) }))}", namePos)
@@ -3236,10 +3242,11 @@ class Checker(let loader: ModuleLoader) {
             // An error if this file can't use it; it's imported anyway, so its uses aren't errors too
             checkTopLevelAccess(ms, name, sym, namePos)
             if type != null {
-                if scope.types.containsKey(name) {
-                    error("The type '{name}' is already defined", namePos)
+                if scope.types.containsKey(own) {
+                    let hint = if own == name && scope.types[name] != type { ": give this one another name with 'as' (import {module.name}.\{{name} as My{name}\})" } else { "" }
+                    error("The type '{own}' is already defined{hint}", ownPos)
                 } else {
-                    scope.types[name] = type
+                    scope.types[own] = type
                 }
             }
             if sym != null {
@@ -3251,8 +3258,8 @@ class Checker(let loader: ModuleLoader) {
                     _ -> sym
                 }
                 // import m.{Shape, Circle}: the enum Shape brought its variant Circle already
-                if variantOwnerName(usable) == null || scope.symbols[name] != usable {
-                    defineSymbol(scope, name, usable, namePos)
+                if variantOwnerName(usable) == null || scope.symbols[own] != usable {
+                    defineSymbol(scope, own, usable, ownPos)
                 }
             }
             // Importing an enum brings its variants too, so they can be used without the enum's name
@@ -3578,8 +3585,7 @@ class Checker(let loader: ModuleLoader) {
                 checkReturn(value, at)
                 return true
             }
-            BreakStmt(_, _) -> return true
-            ContinueStmt(_, _) -> return true
+            BreakStmt(_, _), ContinueStmt(_, _) -> return true
             WhileStmt(condition, body, _, _) -> {
                 let changes = Changes(body.statements)
                 let outside = scope
@@ -4805,8 +4811,7 @@ class Checker(let loader: ModuleLoader) {
             let sym = s.symbols[name]
             match sym {
                 null -> {}
-                FnSym(_) -> return sym
-                BuiltinSym(_) -> return sym
+                FnSym(_), BuiltinSym(_) -> return sym
                 ExtensionSym(functions) -> if functions.any({ f ->
                     let sig = sigOf(f)
                     receiverFits(norm(t), sig.receiver ?? tUnit, sig)
@@ -5241,8 +5246,7 @@ class Checker(let loader: ModuleLoader) {
 
     // True if [t] has a part that's not known yet, or wrong
     fn hasUnknowns(t: Type): Bool = match norm(t) {
-        VarType(_) -> true
-        ErrorType -> true
+        VarType(_), ErrorType -> true
         SimpleType(_, args) -> args.any({ a -> hasUnknowns(a) })
         FnType(params, ret) -> params.any({ p -> hasUnknowns(p) }) || hasUnknowns(ret)
         NullableType(inner) -> hasUnknowns(inner)
@@ -5551,7 +5555,7 @@ class Checker(let loader: ModuleLoader) {
         // A class's name as a value is its companion object: User.guest()
         match sym {
             ConstructorSym(_, _, _, klass) if klass != null -> {
-                let companion = "__lazy___companion_{klass.decl.name}"
+                let companion = "__lazy___companion_{name}"
                 if resolve(companion) != null {
                     return lazyRead(Variable(companion, at, nextId()), varId, at, false, name, declPos(sym))
                 }
@@ -6809,12 +6813,9 @@ class Checker(let loader: ModuleLoader) {
                 "indices" -> tRange
                 _ -> null
             }
-            "List" -> listProperty(name)
-            "MutableList" -> listProperty(name)
-            "Set" -> if name == "size" { tInt } else { null }
-            "MutableSet" -> if name == "size" { tInt } else { null }
-            "Map" -> mapProperty(name, args)
-            "MutableMap" -> mapProperty(name, args)
+            "List", "MutableList" -> listProperty(name)
+            "Set", "MutableSet" -> if name == "size" { tInt } else { null }
+            "Map", "MutableMap" -> mapProperty(name, args)
             "Char" -> if name == "code" { tInt } else { null }
             _ -> match zynType(typeName) {
                 IsData(info) -> {
@@ -6852,9 +6853,7 @@ class Checker(let loader: ModuleLoader) {
             // `x.` with no name yet (the parser's stand-in, in editors): only the type of x matters, for completion
             let isStatic = match obj {
                 Variable(objName, _, _) -> match scope.lookup(objName) {
-                    EnumTypeSym(_) -> true
-                    ModuleSym(_, _) -> true
-                    JavaClassSym(_) -> true
+                    EnumTypeSym(_), ModuleSym(_, _), JavaClassSym(_) -> true
                     _ -> false
                 }
                 _ -> false
@@ -6884,12 +6883,26 @@ class Checker(let loader: ModuleLoader) {
                     }
                     ModuleSym(moduleName, moduleScope) -> {
                         let member = moduleScope.symbols[name]
+                        // geometry.Config, an object, or a lazy let: what keeps it
+                        let holder = moduleScope.symbols["__lazy_{name}"]
+                        if member == null && holder != null {
+                            if !checkTopLevelAccess(moduleScope, "__lazy_{name}", holder, at) {
+                                return ErrorType
+                            }
+                            return lazyRead(Get(obj, "__lazy_{name}", at, false, nextId()), getId, at, false, name, declPos(holder))
+                        }
                         if member == null {
                             nothingInModule(moduleName, moduleScope, name, at)
                             return ErrorType
                         }
                         if !checkTopLevelAccess(moduleScope, name, member, at) {
                             return ErrorType
+                        }
+                        // A class's name as a value is its companion object: geometry.Box.unit()
+                        match member {
+                            ConstructorSym(_, _, _, klass) if klass != null && moduleScope.symbols.containsKey("__lazy___companion_{name}") ->
+                                return lazyRead(Get(obj, "__lazy___companion_{name}", at, false, nextId()), getId, at, false, name, declPos(member))
+                            _ -> {}
                         }
                         recordRef(getId, member)
                         define(at, declPos(member), name)
@@ -7362,8 +7375,7 @@ class Checker(let loader: ModuleLoader) {
                     return Ok(sCall(schemaFnName(name), [], at))
                 }
                 match allTypes[name] {
-                    IsData(_) -> {}
-                    IsEnum(_) -> {}
+                    IsData(_), IsEnum(_) -> {}
                     IsClass(c) -> if !isTextType(name) {
                         return Err("{name} is {if c.isInterface() { "an interface" } else { "a class" }}: only data types, enums and distinct types have fields that can be read and written")
                     }
@@ -8072,6 +8084,12 @@ class Checker(let loader: ModuleLoader) {
                     CHeaderSym(h) -> return cCall(h, name, namePos, call)
                     ModuleSym(moduleName, moduleScope) -> {
                         let member = moduleScope.symbols[name]
+                        match moduleScope.types[name] {
+                            IsAlias(a) -> if member == null && a.decl.distinct {
+                                return distinctCall(a, name, namePos, call)
+                            }
+                            _ -> {}
+                        }
                         if member == null {
                             nothingInModule(moduleName, moduleScope, name, namePos)
                             checkArgsLoosely(call)
@@ -8555,16 +8573,9 @@ class Checker(let loader: ModuleLoader) {
 
     // Whether [e] can go inside a lambda as it is: no `try`, and no blocks that could return or break
     fn powerAssertable(e: Expr, top: Bool): Bool = match e {
-        TryExpr(_, _, _) -> false
-        JumpExpr(_, _, _) -> false
-        IfExpr(_, _, _, _, _) -> false
-        MatchExpr(_, _, _, _) -> false
+        TryExpr(_, _, _), JumpExpr(_, _, _), IfExpr(_, _, _, _, _), MatchExpr(_, _, _, _) -> false
         // Something to show: a literal alone has nothing
-        IntLit(_, _, _) -> !top
-        FloatLit(_, _, _) -> !top
-        StringLit(_, _, _) -> !top
-        CharLit(_, _, _) -> !top
-        BoolLit(_, _, _) -> !top
+        IntLit(_, _, _), FloatLit(_, _, _), StringLit(_, _, _), CharLit(_, _, _), BoolLit(_, _, _) -> !top
         NullLit(_, _) -> !top
         Unary(_, operand, _, _) -> powerAssertable(operand, false)
         Binary(left, _, right, _, _) -> powerAssertable(left, false) && powerAssertable(right, false)
@@ -8787,17 +8798,10 @@ class Checker(let loader: ModuleLoader) {
     fn textPrecedence(type: TokenType): Int = match type {
         OR_OR -> 1
         AND_AND -> 2
-        EQ_EQ -> 3
-        BANG_EQ -> 3
-        LT -> 4
-        GT -> 4
-        LT_EQ -> 4
-        GT_EQ -> 4
-        PLUS -> 7
-        MINUS -> 7
-        STAR -> 8
-        SLASH -> 8
-        PERCENT -> 8
+        EQ_EQ, BANG_EQ -> 3
+        LT, GT, LT_EQ, GT_EQ -> 4
+        PLUS, MINUS -> 7
+        STAR, SLASH, PERCENT -> 8
         _ -> 5
     }
 
@@ -8832,7 +8836,7 @@ class Checker(let loader: ModuleLoader) {
             wrapSlot(arg, [SlotCond(cond, "'{name}'")])
         }
         loader.operatorCalls[call.id] = arg
-        return SimpleType(name, [])
+        return SimpleType(a.name, [])
     }
 
     // The distinct type [t] is, if it's one
@@ -9416,11 +9420,7 @@ class Checker(let loader: ModuleLoader) {
 
     // Whether [e]'s value is known while compiling: literals, comptime values, and what's made of them
     fn knownWhenCompiling(e: Expr): Bool = match e {
-        IntLit(_, _, _) -> true
-        FloatLit(_, _, _) -> true
-        StringLit(_, _, _) -> true
-        CharLit(_, _, _) -> true
-        BoolLit(_, _, _) -> true
+        IntLit(_, _, _), FloatLit(_, _, _), StringLit(_, _, _), CharLit(_, _, _), BoolLit(_, _, _) -> true
         NullLit(_, _) -> true
         StringTemplate(parts, _, _) -> parts.all({ p -> match p {
             ExprChunk(x) -> knownWhenCompiling(x)
@@ -9441,8 +9441,7 @@ class Checker(let loader: ModuleLoader) {
             let calleeOk = match c.callee {
                 Variable(name, _, _) -> match scope.lookup(name) {
                     FnSym(f) -> f.decl.isComptime
-                    ConstructorSym(_, _, _, _) -> true
-                    BuiltinSym(_) -> true
+                    ConstructorSym(_, _, _, _), BuiltinSym(_) -> true
                     _ -> false
                 }
                 Get(obj, _, _, _, _) -> knownWhenCompiling(obj)
@@ -9501,9 +9500,18 @@ class Checker(let loader: ModuleLoader) {
             if sig.decl?.isTag != true {
                 error("'{sig.name}' isn't a tag fn, so it can't go before a string. Declare it with tag fn {sig.name}(parts: List<String>, values: List<Any>)", call.pos)
             } else if call.args.isNotEmpty() {
-                tagChecks.add(call.args[0].id())
-                partsOf[call.args[0].id()] = call.args[0]
-                comptimeFiles[call.args[0].id()] = currentFile
+                let parts = call.args[0]
+                if isStdTag(sig.decl?.pos?.file ?? "", sig.name) {
+                    let problem = tagProblem(sig.name, literalTexts(parts))
+                    if problem != null {
+                        errors.add(Problem("Error", problem, parts.pos()))
+                    }
+                    checkedTags.add(parts.id())
+                } else {
+                    tagChecks.add(parts.id())
+                    partsOf[parts.id()] = parts
+                    comptimeFiles[parts.id()] = currentFile
+                }
             }
         }
         // A comptime fn called from code that runs: the call runs while compiling, so its arguments must be known then
@@ -9796,6 +9804,9 @@ class Checker(let loader: ModuleLoader) {
             var facts = Facts([], [])
             scope = armScope
             if subject != null && left != null && pattern != null {
+                if arms.size > 1 && everythingCovered(coverage, subjectType ?? left) {
+                    deadPatterns[pattern.pos()] = true
+                }
                 checkPattern(pattern, left)
                 facts = patternFacts(subject, left, pattern)
                 if arm.guard == null {
@@ -9879,13 +9890,7 @@ class Checker(let loader: ModuleLoader) {
 
     // What [p] matching [subject], or not matching it, says about the subject, whose type is [t]
     fn patternFacts(subject: Expr, t: Type, p: Pattern): Facts {
-        let matched = match p {
-            LiteralPattern(NullVal, _) -> null
-            TypePattern(null, _, _, id) -> patternTypes[id]
-            NamePattern(_, _, _) -> null
-            WildcardPattern(_) -> null
-            _ -> if isNullable(t) { nonNull(t) } else { null }
-        }
+        let matched = matchedType(t, p)
         let left = leftAfter(t, p)
         return Facts(
             if matched != null { factAbout(subject, { _ -> matched }) } else { [] },
@@ -9893,19 +9898,46 @@ class Checker(let loader: ModuleLoader) {
         )
     }
 
+    // The type of the values of type [t] that [p] matches, or null if it's just [t]
+    fn matchedType(t: Type, p: Pattern): Type? = match p {
+        LiteralPattern(NullVal, _) -> null
+        TypePattern(null, _, _, id) -> patternTypes[id]
+        NamePattern(_, _, _), WildcardPattern(_) -> null
+        OrPattern(patterns, _) -> {
+            let types = mutableListOf<Type>()
+            var left = t
+            for one in patterns {
+                types.add(match one {
+                    LiteralPattern(NullVal, _) -> nullable(tNothing)
+                    _ -> matchedType(left, one) ?? left
+                })
+                left = leftAfter(left, one)
+            }
+            let all = unionOf(types)
+            if all == t || nonNull(all) == tNothing { null } else { all }
+        }
+        _ -> if isNullable(t) { nonNull(t) } else { null }
+    }
+
     // The type of the values of type [t] that [p] doesn't match
     fn leftAfter(t: Type, p: Pattern): Type = match p {
         LiteralPattern(NullVal, _) -> nonNull(t)
         TypePattern(_, _, _, id) -> remainingMembers(t, patternTypes[id] ?? ErrorType) ?? t
+        OrPattern(patterns, _) -> patterns.fold(t, { left, one -> leftAfter(left, one) })
         _ -> t
     }
 
     fn addCoverage(coverage: Coverage, p: Pattern) {
         if irrefutable(p) {
+            match p {
+                OrPattern(patterns, _) -> addCoverageOf(coverage, patterns)
+                _ -> {}
+            }
             coverage.catchAll = true
             return
         }
         match p {
+            OrPattern(patterns, _) -> addCoverageOf(coverage, patterns)
             LiteralPattern(NullVal, _) -> {
                 coverage.nullCovered = true
             }
@@ -9931,6 +9963,24 @@ class Checker(let loader: ModuleLoader) {
                 }
             }
         }
+    }
+
+    fn addCoverageOf(coverage: Coverage, patterns: List<Pattern>) {
+        for one in patterns {
+            if coverage.catchAll {
+                deadPatterns[one.pos()] = true
+            }
+            addCoverage(coverage, one)
+        }
+    }
+
+    // True if nothing is left for another case. (A Java enum can have more constants when the program runs)
+    fn everythingCovered(coverage: Coverage, subject: Type): Bool {
+        if coverage.catchAll {
+            return true
+        }
+        let s = nonNull(subject)
+        return !(s is ErrorType) && !(s is VarType) && !(javaClassOf(s)?.isEnum ?? false) && missingCasesMessage(coverage, subject) == null
     }
 
     // An error message if a case is missing, or null if everything is covered
@@ -10030,6 +10080,7 @@ class Checker(let loader: ModuleLoader) {
                 _ -> false
             }
         }
+        OrPattern(patterns, _) -> patterns.any({ one -> irrefutable(one) })
         _ -> false
     }
 
@@ -10048,6 +10099,7 @@ class Checker(let loader: ModuleLoader) {
     fn checkPattern(p: Pattern, subject: Type) {
         match p {
             WildcardPattern(_) -> {}
+            OrPattern(patterns, _) -> checkOrPattern(patterns, subject)
             LiteralPattern(value, at) -> checkLiteralPattern(value, subject, at)
             RangePattern(start, end, _, at) -> {
                 checkLiteralPattern(start, subject, at)
@@ -10091,6 +10143,50 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // `[a, b]` and `[first, ..rest]`: each item is matched against the list's item type, and `..rest` is a list
+    // `1, 2` or `Circle(r), Square(r)`: the case's code can use the names, so each pattern gives the same ones, with
+    // the same types
+    fn checkOrPattern(patterns: List<Pattern>, subject: Type) {
+        let outer = scope
+        var left = subject
+        var first: Scope? = null
+        for p in patterns {
+            let own = Scope(outer)
+            scope = own
+            checkPattern(p, left)
+            scope = outer
+            left = leftAfter(left, p)
+            if first == null {
+                first = own
+                for name, sym in own.symbols {
+                    outer.symbols[name] = sym
+                }
+                continue
+            }
+            for name, sym in first.symbols {
+                let v = varOf(sym) ?? continue
+                let other = varOf(own.symbols[name])
+                if other == null {
+                    error("Each pattern of a case names the same values, and this one has no '{name}'. Write _ in the others, or give this one a case of its own", p.pos())
+                } else {
+                    if !isError(v.type) && !isError(other.type) && norm(v.type) != norm(other.type) {
+                        error("'{name}' is {aType(v.type)} in the case's first pattern, and {aType(other.type)} here", other.pos ?? p.pos())
+                    }
+                    // Renaming one renames them all
+                    let decl = v.pos
+                    let at = other.pos
+                    if decl != null && at != null {
+                        define(at, decl, name)
+                    }
+                }
+            }
+            for name, sym in own.symbols {
+                if !first.symbols.containsKey(name) {
+                    error("Each pattern of a case names the same values, and the first one has no '{name}'. Write _ here, or give this one a case of its own", varOf(sym)?.pos ?? p.pos())
+                }
+            }
+        }
+    }
+
     fn checkListPattern(items: List<Pattern>, rest: Pattern?, at: Pos, subject: Type) {
         let s = nonNull(subject)
         var item: Type = ErrorType

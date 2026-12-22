@@ -104,6 +104,20 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
                     if isPipe(call.pos) {
                         notValues[e.id()] = true
                     }
+                    // re"\\d" is a call of re with lists of the text's parts and values
+                    if call.tagged {
+                        for a in call.args {
+                            notValues[a.id()] = true
+                            match a {
+                                ListLit(items, _, _) -> if a.id() == call.args[0].id() {
+                                    for item in items {
+                                        notValues[item.id()] = true
+                                    }
+                                }
+                                _ -> {}
+                            }
+                        }
+                    }
                 }
                 _ -> {}
             }
@@ -623,8 +637,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
                 let end = stmtEnd(s)
                 if end != null && within(stmtStart(s), span.start, span.end) {
                     match s {
-                        WhileStmt(_, _, _, _) -> loops.add(Span(stmtStart(s), end))
-                        ForStmt(_, _, _, _, _) -> loops.add(Span(stmtStart(s), end))
+                        WhileStmt(_, _, _, _), ForStmt(_, _, _, _, _) -> loops.add(Span(stmtStart(s), end))
                         FnDecl(_) -> fns.add(Span(stmtStart(s), end))
                         _ -> {}
                     }
@@ -639,8 +652,7 @@ class Refactoring(let src: Source, let c: Checker, let program: List<Stmt>) {
                 }
                 let ok = match s {
                     ReturnStmt(_, _, _) -> fns.any({ f -> within(at, f.start, f.end) })
-                    BreakStmt(_, _) -> loops.any({ l -> within(at, l.start, l.end) })
-                    ContinueStmt(_, _) -> loops.any({ l -> within(at, l.start, l.end) })
+                    BreakStmt(_, _), ContinueStmt(_, _) -> loops.any({ l -> within(at, l.start, l.end) })
                     _ -> true
                 }
                 if !ok {
@@ -836,15 +848,8 @@ data Input(name: String, type: String)
 data Replacement(from: Pos, to: Pos, text: String)
 
 fn isDeclarationStmt(s: Stmt): Bool = match s {
-    FnDecl(_) -> true
-    ClassDecl(_) -> true
-    DataDecl(_) -> true
-    TypeAliasDecl(_) -> true
-    EnumDecl(_) -> true
-    ImportStmt(_, _, _, _, _, _) -> true
-    CImportStmt(_, _, _, _, _) -> true
-    FileAnnotation(_, _) -> true
-    TestDecl(_, _, _, _) -> true
+    FnDecl(_), ClassDecl(_), DataDecl(_), TypeAliasDecl(_), EnumDecl(_), ImportStmt(_, _, _, _, _, _, _) -> true
+    CImportStmt(_, _, _, _, _), FileAnnotation(_, _), TestDecl(_, _, _, _) -> true
     _ -> false
 }
 
@@ -900,12 +905,7 @@ fn children(e: Expr): List<Expr> {
 
 // Worth extracting from just a cursor: not a lone name or literal
 fn worthAName(e: Expr): Bool = match e {
-    Variable(_, _, _) -> false
-    IntLit(_, _, _) -> false
-    FloatLit(_, _, _) -> false
-    BoolLit(_, _, _) -> false
-    CharLit(_, _, _) -> false
-    NullLit(_, _) -> false
+    Variable(_, _, _), IntLit(_, _, _), FloatLit(_, _, _), BoolLit(_, _, _), CharLit(_, _, _), NullLit(_, _) -> false
     ThisExpr(_, _) -> false
     // A trailing lambda can't be replaced by a name, and a lambda in parentheses rarely wants one
     Lambda(_, _, _, _) -> false
@@ -929,24 +929,14 @@ fn binding(e: Expr): Int = match e {
     AsExpr(_, _, _, _, _) -> 11
     RangeExpr(_, _, _, _, _) -> 8
     Unary(_, _, _, _) -> 11
-    IfExpr(_, _, _, _, _) -> 0
-    MatchExpr(_, _, _, _) -> 0
-    Lambda(_, _, _, _) -> 0
-    TryExpr(_, _, _) -> 0
-    JumpExpr(_, _, _) -> 0
+    IfExpr(_, _, _, _, _), MatchExpr(_, _, _, _), Lambda(_, _, _, _), TryExpr(_, _, _), JumpExpr(_, _, _) -> 0
     _ -> 100
 }
 
 // Running it twice, or not at all, does nothing different
 fn isSimple(e: Expr): Bool = match e {
-    Variable(_, _, _) -> true
-    IntLit(_, _, _) -> true
-    FloatLit(_, _, _) -> true
-    StringLit(_, _, _) -> true
-    BoolLit(_, _, _) -> true
-    CharLit(_, _, _) -> true
-    NullLit(_, _) -> true
-    ThisExpr(_, _) -> true
+    Variable(_, _, _), IntLit(_, _, _), FloatLit(_, _, _), StringLit(_, _, _), BoolLit(_, _, _) -> true
+    CharLit(_, _, _), NullLit(_, _), ThisExpr(_, _) -> true
     Get(obj, _, _, _, _) -> isSimple(obj)
     _ -> false
 }
@@ -974,17 +964,12 @@ fn suggestedName(e: Expr, t: Type): String {
     let shown = show(norm(t)).replace("?", "")
     let simple = if shown.contains("<") { shown.substring(0, shown.indexOf("<")) } else { shown }
     return match simple {
-        "Int" -> "number"
-        "Float" -> "number"
+        "Int", "Float" -> "number"
         "String" -> "text"
         "Bool" -> "condition"
         "Char" -> "character"
-        "List" -> "items"
-        "MutableList" -> "items"
-        "Set" -> "items"
-        "MutableSet" -> "items"
-        "Map" -> "map"
-        "MutableMap" -> "map"
+        "List", "MutableList", "Set", "MutableSet" -> "items"
+        "Map", "MutableMap" -> "map"
         _ -> if simple.isNotEmpty() && simple.substring(0, 1).uppercase() == simple.substring(0, 1) && !simple.startsWith("(") { lowerFirst(simple) } else { "value" }
     }
 }

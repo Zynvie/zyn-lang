@@ -42,6 +42,7 @@ let REF_GROUPS = [
     RefGroup("std.cli", "std.cli", "Reading a program's command line: flags like `--verbose`, options with values like `--name Ada`, `-n Ada` or `--name=Ada`, and positional arguments, with a help text made from them. [Command line](command-line.md#reading-options) shows it in use.\n\n```zyn check\nimport std.cli.\{CommandLine}\n```"),
     RefGroup("std.log", "std.log", "Messages about what a program is doing, on the error output, each with the time and its level. Messages below the level set with `setLogLevel` (Info unless changed) are left out; a `Logger` puts its name in each line.\n\n```zyn check\nimport std.log.\{logInfo, Logger}\n```"),
     RefGroup("std.process", "std.process", "Running other programs. No shell is involved, so arguments need no quoting.\n\n```zyn check\nimport std.process.\{runCommand}\n```"),
+    RefGroup("std.zip", "std.zip", "Zip files, and gzip. `zipFolder` and `unzip` pack and unpack whole folders, `readZip` looks into a zip without unpacking it, and a `ZipBuilder` makes one a file at a time. [Files and programs](files.md#zip-files) shows them.\n\n```zyn check\nimport std.zip.\{unzip, zipFolder}\n```"),
     RefGroup("std.system", "std.system", "The program and the system it runs on.\n\n```zyn check\nimport std.system.\{args, exit}\n```"),
     RefGroup("std.terminal", "std.terminal", "Colors and styles for text in a terminal, and the terminal's size. Colors are only added when the output goes to a terminal, so text piped into a file stays plain; `NO_COLOR` turns them off and `FORCE_COLOR` on. [Terminal](terminal.md) shows them in use.\n\n```zyn check\nimport std.terminal.\{red, bold, terminalSize}\n```"),
     RefGroup("std.collections", "std.collections", "More kinds of collections: a `Deque` (quick at both ends), a `PriorityQueue` (smallest first), and a `SortedMap` and `SortedSet` (kept in order). Each orders its items by a comparison function, or with the `...Of` functions by the items' natural order. [Collections](collections.md#more-collections) shows them.\n\n```zyn check\nimport std.collections.\{Deque, PriorityQueue, sortedMapOf}\n```"),
@@ -52,7 +53,7 @@ let REF_GROUPS = [
 ]
 
 // The std modules, in the order the reference shows them
-let STD_ORDER = ["std.math", "std.io", "std.fs", "std.json", "std.regex", "std.encoding", "std.crypto", "std.time", "std.random", "std.concurrent", "std.http", "std.cli", "std.log", "std.process", "std.system", "std.terminal", "std.collections", "std.bignum", "std.csv", "std.config.toml", "std.config.yaml"]
+let STD_ORDER = ["std.math", "std.io", "std.fs", "std.json", "std.regex", "std.encoding", "std.crypto", "std.time", "std.random", "std.concurrent", "std.http", "std.cli", "std.log", "std.process", "std.zip", "std.system", "std.terminal", "std.collections", "std.bignum", "std.csv", "std.config.toml", "std.config.yaml"]
 
 let JSON_SIGNATURES = [
     "enum Json",
@@ -280,6 +281,15 @@ let PROCESS_SIGNATURES = [
     "fn readLine(): String?",
     "fn closeInput()",
     "fn wait(): Int",
+    "fn waitFor(limit: Duration): Int?",
+    "let isRunning: Bool",
+    "fn stop(force: Bool = false)",
+]
+
+let ZIP_TYPES = [
+    ["Zip", "class Zip", "let entries: List<ZipEntry>", "let names: List<String>", "fn read(name: String): Result<Bytes, String>", "fn readText(name: String): Result<String, String>", "fn unpack(folder: String): Result<Unit, String>"],
+    ["ZipEntry", "data ZipEntry(name: String, size: Int, compressedSize: Int)", "let isFolder: Bool"],
+    ["ZipBuilder", "class ZipBuilder", "fn add(name: String, content: Bytes): ZipBuilder", "fn addText(name: String, text: String): ZipBuilder", "fn addFile(path: String, name: String? = null): Result<Unit, String>", "fn addFolder(path: String, name: String = \"\"): Result<Unit, String>", "fn toBytes(): Bytes", "fn save(path: String): Result<Unit, String>"],
 ]
 
 // The std modules' files, like "fs.zyn" and "config/toml.zyn"
@@ -331,10 +341,7 @@ fn groupOf(receiver: String?, name: String, module: String): String {
     return match receiver {
         "Iterable" -> "collections"
         // Its compareTo, for sorting by two things
-        "Pair" -> "collections"
-        "List" -> "collections"
-        "Range" -> "collections"
-        "Sequence" -> "collections"
+        "Pair", "List", "Range", "Sequence" -> "collections"
         "MutableList" -> "mutable-lists"
         "Set" -> "sets"
         "MutableSet" -> "mutable-sets"
@@ -343,11 +350,8 @@ fn groupOf(receiver: String?, name: String, module: String): String {
         "String" -> if name == "toList" || name == "toMutableList" { "collections" } else if name == "toBytes" { "bytes" } else { "strings" }
         "Bytes" -> "bytes"
         "Char" -> if name == "toString" { "numbers" } else { "chars" }
-        "Int" -> "numbers"
-        "Float" -> "numbers"
-        "Bool" -> "numbers"
-        "Result" -> "result"
-        "Error" -> "result"
+        "Int", "Float", "Bool" -> "numbers"
+        "Result", "Error" -> "result"
         // let, also, takeIf: on any value
         "T" -> "functions"
         _ -> panic("No group for {receiver}.{name}")

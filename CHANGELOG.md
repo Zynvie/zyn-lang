@@ -19,11 +19,13 @@ The first release. Zyn so far, in short:
 - classes, interfaces, abstract classes, `object` and companion objects, `data` types, enums that carry data, sealed
   interfaces, union types, anonymous records, distinct types, type aliases, generics with constraints (type
   arguments can be given for only the first type parameters, and the rest are worked out)
-- `match` that must cover every case, with patterns for data types, enums, lists and strings, and guards
+- `match` that must cover every case, with patterns for data types, enums, lists and strings, several patterns per
+  case (`1, 2 -> ...`), and guards
 - errors as values (`Result`, `try`, error context) and typed Java exceptions (`catching<E>`)
 - `where` conditions on parameters, `lazy let`, `defer`, `use`, labels, `comptime`, `@Memo` functions, `@Deprecated` with what to
   write instead (a quick fix in the editor makes the change)
-- `private` and `protected`, modules, star and multiline imports
+- `private` and `protected`, modules, star and multiline imports, and other names for what's imported
+  (`import shapes.Point as Place`)
 - `test` blocks built in: parameterized tests, property tests (`for all`), snapshots, hooks, fakes
 
 ### Running programs
@@ -49,6 +51,9 @@ The first release. Zyn so far, in short:
 - `withLogContext` adds fields (a request's id, say) to every log line in a block and the tasks it starts
 - questions in the terminal (`ask`, `askSecret`, `confirm`, `choose`), progress bars and spinners, which write
   plain lines when the output isn't a terminal
+- zip files and gzip (`std.zip`), and running other programs with a time limit, environment variables of their own and
+  a way to stop them
+- regular expressions that stay fast whatever the pattern, with a warning for the few that can't be
 - concurrency with real threads (`spawn`, channels, locks), and HTTP clients and servers with TLS, graceful
   shutdown and a test client; routes and clients that read and write data types as JSON (`router.post<NewUser>`,
   `httpGetJson<T>`, `toJsonResponse`)

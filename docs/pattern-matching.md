@@ -54,20 +54,50 @@ fn next(light: Light): Light = match light {
 | `User(name, _)` | A data value, naming its fields |
 | `is Int` | A value of that type |
 | `n: Int` | A value of that type, and gives it the name `n` |
+| `1, 2` | What either pattern matches |
 | `pattern if condition` | The pattern, when the condition is also true |
 
 Patterns nest: `Login(User(name, _))` matches a `Login` whose user it names `name`.
 
-A branch has one pattern. For several values that do the same, use a condition:
+### Several patterns
+
+A branch can have several patterns, with commas between them. It runs when any of them matches:
 
 ```zyn
-fn isVowel(c: Char): Bool = match c {
-    _ if ['a', 'e', 'i', 'o', 'u'].contains(c) -> true
-    _ -> false
+fn describe(n: Int): String = match n {
+    0 -> "none"
+    1, 2 -> "a few"
+    3..9, 20 -> "some"
+    _ -> "many"
 }
 
-println(isVowel('e'))
+println((0..3).toList().map({ n -> describe(n) }))
+println(describe(20))
 ```
+
+```
+[none, a few, a few, some]
+some
+```
+
+They can name values too, as long as each of them names the same ones, with the same types:
+
+```zyn
+enum Shape {
+    Circle(size: Int)
+    Square(size: Int)
+    Dot
+}
+
+fn sizeOf(s: Shape): Int = match s {
+    Circle(n), Square(n) -> n
+    Dot -> 0
+}
+
+println(sizeOf(Square(4)))
+```
+
+A [guard](#guards) goes after all of them, and counts for each: `1, 2 if ready -> ...`.
 
 ### Ranges
 

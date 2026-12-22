@@ -12,6 +12,7 @@ import syntax.lexer.{Lexer}
 import syntax.ast.{operatorArity, TypeRef, Param, NamedArg, Expr, CallNode, TemplatePart, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, ClassNode, pos, id, stmtId, nodeEnds, parenthesized, Parens, isHiddenName, annotationsOf}
 import check.types.{Type, simpleName, isNullable}
 import check.symbols.{Problem}
+import check.tags.{literalTexts, slowPart}
 import syntax.visitor.{NodeVisitor}
 
 // An inspection: [id] names it in @Suppress and build.zyn; [level] is how it's shown unless the project says otherwise
@@ -29,7 +30,7 @@ let INSPECTIONS = [
     Inspection("unused-import", "warning", "Unused code", "An import whose names aren't used"),
     Inspection("unused-expression", "warning", "Unused code", "An expression whose value is thrown away, like `a + b` on its own line"),
     Inspection("assigned-never-read", "warning", "Unused code", "A variable that's assigned but whose value is never read"),
-    Inspection("unreachable-code", "warning", "Unused code", "Code after return, break, continue or panic, which never runs"),
+    Inspection("unreachable-code", "warning", "Unused code", "Code after return, break, continue or panic, which never runs, and match cases that can't be reached"),
     Inspection("var-could-be-let", "warning", "Redundant code", "A var that never changes"),
     Inspection("redundant-cast", "warning", "Redundant code", "`as` to the type the value already has"),
     Inspection("redundant-elvis", "warning", "Redundant code", "`??` after a value that can't be null"),
@@ -41,6 +42,7 @@ let INSPECTIONS = [
     Inspection("self-assignment", "warning", "Logic", "`x = x`, which does nothing"),
     Inspection("self-comparison", "warning", "Logic", "`x == x` and the like, which always give the same answer"),
     Inspection("duplicate-condition", "warning", "Logic", "A condition already checked by an earlier branch, or written twice"),
+    Inspection("slow-regex", "warning", "Logic", "A regex that can take very long on some texts"),
     Inspection("deprecated", "warning", "Logic", "A use of something deprecated"),
     // Simpler forms
     Inspection("unnecessary-local", "hint", "Redundant code", "A value that's only returned right after it's made"),
@@ -143,9 +145,7 @@ fn suppressionsInStmt(s: Stmt, into: MutableList<Suppression>) {
             }
             NodeVisitor({ _ -> }, { _ -> }, { inner -> if inner != s {
                 match inner {
-                    FnDecl(_) -> suppressionsInStmt(inner, into)
-                    LetStmt(_) -> suppressionsInStmt(inner, into)
-                    ClassDecl(_) -> suppressionsInStmt(inner, into)
+                    FnDecl(_), LetStmt(_), ClassDecl(_) -> suppressionsInStmt(inner, into)
                     _ -> {}
                 }
             } }).block(f.body)
@@ -201,6 +201,7 @@ fn patternShape(p: Pattern): String = match p {
             "[" + parts.joinToString(",") + "]"
         }
     }
+    OrPattern(patterns, _) -> patterns.map({ a -> patternShape(a) }).joinToString(",")
     StringPattern(prefix, rest, suffix, _, _) -> "\"{prefix}\"+" + patternShape(rest) + "+\"{suffix}\""
     ConstructorPattern(path, args, _, _) -> path.joinToString(".") + if args == null { "" } else { "(" + args.map({ a -> patternShape(a) }).joinToString(",") + ")" }
 }
@@ -335,6 +336,8 @@ class Inspector(
     // How far each problem's code goes: the node it ends with, by the problem's position
     let ends = mutableMapOf<Pos, Int>()
     let fixes = mutableMapOf<String, List<Fix>>()
+    // The match patterns that can't match anything, as the ones before them match everything (set by the checker)
+    var deadPatterns: Map<Pos, Bool> = mapOf()
     // The declarations marked @Deprecated, by their position (set by the checker)
     var deprecations: Map<Pos, Deprecation> = mapOf()
 
@@ -371,7 +374,7 @@ class Inspector(
         } }, { s -> noteStmtNames(s) })
         for s in program {
             match s {
-                ImportStmt(_, _, _, _, _, _) -> imports.add(s)
+                ImportStmt(_, _, _, _, _, _, _) -> imports.add(s)
                 FnDecl(f) if isHiddenName(f.name) -> {}
                 _ -> visitor.stmt(s)
             }
@@ -434,6 +437,9 @@ class Inspector(
                 }
             }
             StringPattern(_, rest, _, _, _) -> patternNames(rest)
+            OrPattern(patterns, _) -> for a in patterns {
+                patternNames(a)
+            }
             _ -> {}
         }
     }
@@ -713,30 +719,14 @@ class Inspector(
 
     // True if [e] does nothing but give a value (so it can be left out, or checked twice)
     fn isPure(e: Expr): Bool = match e {
-        IntLit(_, _, _) -> true
-        FloatLit(_, _, _) -> true
-        StringLit(_, _, _) -> true
-        CharLit(_, _, _) -> true
-        BoolLit(_, _, _) -> true
-        NullLit(_, _) -> true
-        ThisExpr(_, _) -> true
-        Variable(_, _, _) -> true
-        Lambda(_, _, _, _) -> true
+        IntLit(_, _, _), FloatLit(_, _, _), StringLit(_, _, _), CharLit(_, _, _), BoolLit(_, _, _) -> true
+        NullLit(_, _), ThisExpr(_, _), Variable(_, _, _), Lambda(_, _, _, _) -> true
         Unary(_, x, _, _) -> isPure(x) && (isPlain(x) || isBool(x))
         Binary(l, op, r, _, _) -> isPure(l) && isPure(r) && match op.type {
-            EQ_EQ -> true
-            BANG_EQ -> true
-            AND_AND -> true
-            OR_OR -> true
-            QUESTION_QUESTION -> true
-            PLUS -> isPlain(l)
-            MINUS -> isPlain(l)
-            STAR -> isPlain(l)
+            EQ_EQ, BANG_EQ, AND_AND, OR_OR, QUESTION_QUESTION -> true
+            PLUS, MINUS, STAR -> isPlain(l)
             SLASH -> isPlain(l) && typeName(l) == "Float"
-            LT -> isPlain(l)
-            LT_EQ -> isPlain(l)
-            GT -> isPlain(l)
-            GT_EQ -> isPlain(l)
+            LT, LT_EQ, GT, GT_EQ -> isPlain(l)
             _ -> false
         }
         IsExpr(v, _, _, _) -> isPure(v)
@@ -754,24 +744,14 @@ class Inspector(
     fn isTerm(e: Expr): Bool = match e {
         IntLit(v, _, _) -> v >= 0
         FloatLit(v, _, _) -> v >= 0.0
-        StringLit(_, _, _) -> true
-        CharLit(_, _, _) -> true
-        BoolLit(_, _, _) -> true
-        NullLit(_, _) -> true
-        ThisExpr(_, _) -> true
-        Variable(_, _, _) -> true
-        Call(_) -> true
-        Get(_, _, _, _, _) -> true
-        Index(_, _, _, _) -> true
-        StringTemplate(_, _, _) -> true
-        ListLit(_, _, _) -> true
+        StringLit(_, _, _), CharLit(_, _, _), BoolLit(_, _, _), NullLit(_, _), ThisExpr(_, _), Variable(_, _, _) -> true
+        Call(_), Get(_, _, _, _, _), Index(_, _, _, _), StringTemplate(_, _, _), ListLit(_, _, _) -> true
         MapLit(_, _, _) -> true
         _ -> false
     }
 
     fn isStable(e: Expr): Bool = match e {
-        Variable(_, _, _) -> true
-        ThisExpr(_, _) -> true
+        Variable(_, _, _), ThisExpr(_, _) -> true
         Get(o, _, _, safe, _) -> !safe && isStable(o)
         _ -> false
     }
@@ -819,9 +799,7 @@ class Inspector(
                 topParens(d.value, false)
             }
             TestDecl(_, body, _, _) -> function({ -> statements(body.statements, false, false) }, [])
-            ImportStmt(_, _, _, _, _, _) -> {}
-            CImportStmt(_, _, _, _, _) -> {}
-            FileAnnotation(_, _) -> {}
+            ImportStmt(_, _, _, _, _, _, _), CImportStmt(_, _, _, _, _), FileAnnotation(_, _) -> {}
             _ -> stmt(s, false, false)
         }
     }
@@ -1072,9 +1050,7 @@ class Inspector(
             DeferStmt(body, _, _) -> block(body, false)
             FnDecl(f) -> fnDecl(f, null)
             ClassDecl(c) -> classDecl(c)
-            DataDecl(_) -> topStmt(s)
-            EnumDecl(_) -> topStmt(s)
-            TypeAliasDecl(_) -> topStmt(s)
+            DataDecl(_), EnumDecl(_), TypeAliasDecl(_) -> topStmt(s)
             _ -> {}
         }
     }
@@ -1276,6 +1252,7 @@ class Inspector(
                     topParens(n.value, false)
                 }
                 callExpr(e, c)
+                slowRegex(e, c)
             }
             IsExpr(v, _, _, _) -> expr(v)
             AsExpr(v, _, _, _, _) -> expr(v)
@@ -1400,6 +1377,37 @@ class Inspector(
         }
     }
 
+    // re"(\\w+)+\\1", Regex("..."), or java.util.regex.Pattern.compile("...")
+    fn slowRegex(e: Expr, c: CallNode) {
+        if c.args.isEmpty() {
+            return
+        }
+        let made = match c.callee {
+            Variable(_, p, _) -> definitions[p]?.file == "std/regex.zyn"
+            Get(_, _, p, _, _) -> definitions[p]?.file == "std/regex.zyn"
+            _ -> false
+        }
+        let java = !made && match c.callee {
+            Get(_, name, _, _, _) -> name == "compile" && typeName(e) == "java.util.regex.Pattern"
+            _ -> false
+        }
+        if !java && !(made && (c.tagged || ["Regex", "Result"].contains(typeName(e) ?? ""))) {
+            return
+        }
+        let pattern = match c.args[0] {
+            StringLit(text, _, _) -> text
+            ListLit(_, _, _) if c.tagged -> literalTexts(c.args[0]).joinToString("x")
+            _ -> return
+        }
+        let part = slowPart(pattern, java) ?? return
+        let why = if java {
+            "and Java tries them all when the rest doesn't match, so a short text can take minutes. Zyn's own Regex (std.regex) doesn't"
+        } else {
+            "and a back-reference to a group in it means they're all tried when the rest doesn't match"
+        }
+        report("slow-regex", "This regex can be very slow: '{part}' can match the same text in many ways, {why}", c.args[0].pos(), if c.tagged { e.id() } else { c.args[0].id() })
+    }
+
     fn binary(e: Expr, l: Expr, op: Token, r: Expr) {
         let t = op.type
         let at = startOf(e)
@@ -1482,10 +1490,7 @@ class Inspector(
     }
 
     fn isConstant(e: Expr): Bool = match e {
-        IntLit(_, _, _) -> true
-        StringLit(_, _, _) -> true
-        CharLit(_, _, _) -> true
-        BoolLit(_, _, _) -> true
+        IntLit(_, _, _), StringLit(_, _, _), CharLit(_, _, _), BoolLit(_, _, _) -> true
         _ -> false
     }
 
@@ -1621,8 +1626,7 @@ class Inspector(
                         "first" -> "first"
                         "firstOrNull" -> "find"
                         "isEmpty" -> "none"
-                        "isNotEmpty" -> "any"
-                        "any" -> "any"
+                        "isNotEmpty", "any" -> "any"
                         "none" -> "none"
                         "count" -> "count"
                         "last" -> "last"
@@ -1940,16 +1944,34 @@ class Inspector(
                         seen[shape] = true
                     }
                     let p = arm.pattern
-                    if p != null && arm.guard == null {
+                    if p != null && deadPatterns.containsKey(p.pos()) {
+                        report("unreachable-code", "This case is never used: the ones above cover everything", p.pos())
+                    } else if p != null {
                         match p {
-                            LiteralPattern(_, pp) -> {
-                                let shape = patternShape(p)
-                                if seen.containsKey(shape) {
-                                    report("duplicate-condition", "This case is already covered above, so this branch never runs", pp)
+                            OrPattern(list, _) -> for one in list {
+                                if deadPatterns.containsKey(one.pos()) {
+                                    report("unreachable-code", "The case's patterns before this one match everything already", one.pos())
                                 }
-                                seen[shape] = true
                             }
                             _ -> {}
+                        }
+                    }
+                    if p != null && arm.guard == null && !deadPatterns.containsKey(p.pos()) {
+                        let patterns = match p {
+                            OrPattern(list, _) -> list
+                            _ -> [p]
+                        }
+                        for one in patterns {
+                            match one {
+                                LiteralPattern(_, pp) -> {
+                                    let shape = patternShape(one)
+                                    if seen.containsKey(shape) {
+                                        report("duplicate-condition", if patterns.size == 1 { "This case is already covered above, so this branch never runs" } else { "{shape} is already covered, so it's never used here" }, pp)
+                                    }
+                                    seen[shape] = true
+                                }
+                                _ -> {}
+                            }
                         }
                     }
                     let g = arm.guard
@@ -2012,7 +2034,7 @@ class Inspector(
 
     fn importUsed(s: Stmt) {
         match s {
-            ImportStmt(path, importNames, at, _, _, aliases) -> {
+            ImportStmt(path, importNames, at, _, _, aliases, _) -> {
                 if path.isEmpty() || path.last() == "*" {
                     return
                 }
@@ -2052,6 +2074,7 @@ fn bindsNames(p: Pattern?): Bool = match p {
     ConstructorPattern(_, args, _, _) -> (args ?? []).any({ a -> bindsNames(a) })
     ListPattern(items, _, rest, _, _) -> items.any({ a -> bindsNames(a) }) || bindsNames(rest)
     StringPattern(_, rest, _, _, _) -> bindsNames(rest)
+    OrPattern(patterns, _) -> patterns.any({ a -> bindsNames(a) })
     _ -> false
 }
 

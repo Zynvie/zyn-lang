@@ -1781,12 +1781,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             FnDecl(_) -> {} // done by statements()
             TestDecl(_, _, _, _) -> {}
             DataDecl(_) -> {} // types are set up when the class loads
-            EnumDecl(_) -> {}
-            ClassDecl(_) -> {}
-            TypeAliasDecl(_) -> {}
-            ImportStmt(_, _, _, _, _, _) -> {}
-            CImportStmt(_, _, _, _, _) -> {}
-            FileAnnotation(_, _) -> {}
+            EnumDecl(_), ClassDecl(_), TypeAliasDecl(_), ImportStmt(_, _, _, _, _, _, _) -> {}
+            CImportStmt(_, _, _, _, _), FileAnnotation(_, _) -> {}
             _ -> jvmNotYet("this statement", s.pos())
         }
     }
@@ -2581,19 +2577,12 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             _ if isArrayName(typeName) && name == "size" -> callCode("zyn.runtime.Zyn.arraySize({o.text})", TLong)
             _ if isArrayName(typeName) && name == "indices" -> callCode("new zyn.runtime.Range(0L, zyn.runtime.Zyn.arraySize({o.text}) - 1L, 1L)", TObj)
             "Char.code" -> plainCode("((long) ({o.text}))", TLong)
-            "String.indices" -> callCode("zyn.runtime.Zyn.indices({o.text})", TObj)
-            "List.indices" -> callCode("zyn.runtime.Zyn.indices({o.text})", TObj)
+            "String.indices", "List.indices" -> callCode("zyn.runtime.Zyn.indices({o.text})", TObj)
             "MutableList.indices" -> callCode("zyn.runtime.Zyn.indices({o.text})", TObj)
-            "List.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
-            "MutableList.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
-            "Map.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
-            "MutableMap.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
-            "Set.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
-            "MutableSet.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
-            "Map.keys" -> callCode("zyn.runtime.Zyn.keys({o.text})", TObj)
-            "MutableMap.keys" -> callCode("zyn.runtime.Zyn.keys({o.text})", TObj)
-            "Map.values" -> callCode("zyn.runtime.Zyn.values({o.text})", TObj)
-            "MutableMap.values" -> callCode("zyn.runtime.Zyn.values({o.text})", TObj)
+            "List.size", "MutableList.size", "Map.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
+            "MutableMap.size", "Set.size", "MutableSet.size" -> callCode("zyn.runtime.Zyn.size({o.text})", TLong)
+            "Map.keys", "MutableMap.keys" -> callCode("zyn.runtime.Zyn.keys({o.text})", TObj)
+            "Map.values", "MutableMap.values" -> callCode("zyn.runtime.Zyn.values({o.text})", TObj)
             _ -> jvmNotYet("the member '{name}' of {show(t)}", at)
         }
     }
@@ -3362,6 +3351,36 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     _ -> {}
                 }
             }
+            OrPattern(patterns, at) -> {
+                // The names the case's code uses, which the pattern that matches gives their values
+                let ok = fresh("ok")
+                let names = p.namesValues()
+                let types = names.map({ n -> valueJT(jc.checker.patternTypes[n.id] ?? compileError("This pattern was never type-checked", at), at) })
+                let vars = names.map({ n -> fresh("v") })
+                for i in 0..<names.size {
+                    emit("{javaTypeName(types[i])} {vars[i]} = {zeroOf(types[i])};")
+                }
+                emit("{ok}: \{")
+                for one in patterns {
+                    let other = fresh("alt")
+                    emit("{other}: \{")
+                    pushScope()
+                    pattern(one, subj, other)
+                    for i in 0..<names.size {
+                        emit("{vars[i]} = {(lookupVar(names[i].name) ?? compileError("This pattern was never type-checked", at)).code};")
+                    }
+                    popScope()
+                    emit("if (true) break {ok};")
+                    emit("\}")
+                }
+                emit("if (true) break {fail};")
+                emit("\}")
+                for i in 0..<names.size {
+                    let local = javaLocal(names[i].name)
+                    emit("{javaTypeName(types[i])} {local} = {vars[i]};")
+                    bind(names[i].name, JVar(local, types[i], false, null))
+                }
+            }
             StringPattern(prefix, rest, suffix, _, _) -> {
                 let text = fresh("s")
                 emit("if (!({boxed} instanceof java.lang.String)) break {fail};")
@@ -3555,9 +3574,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             voidCode
         }
         "long" -> plainCode(text, TLong)
-        "int" -> plainCode("((long) ({text}))", TLong)
-        "short" -> plainCode("((long) ({text}))", TLong)
-        "byte" -> plainCode("((long) ({text}))", TLong)
+        "int", "short", "byte" -> plainCode("((long) ({text}))", TLong)
         "double" -> plainCode(text, TDouble)
         "float" -> plainCode("((double) ({text}))", TDouble)
         "boolean" -> plainCode(text, TBool)
@@ -3767,12 +3784,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
 
 // How a value of the Java class [raw] is kept in Zyn
 fn rawJT(raw: String): JT = match raw {
-    "long" -> TLong
-    "int" -> TLong
-    "short" -> TLong
-    "byte" -> TLong
-    "double" -> TDouble
-    "float" -> TDouble
+    "long", "int", "short", "byte" -> TLong
+    "double", "float" -> TDouble
     "boolean" -> TBool
     "char" -> TChar
     "java.lang.String" -> TStr

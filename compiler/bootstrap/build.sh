@@ -68,7 +68,7 @@ done
 for pid in $pids; do
     wait "$pid"
 done
-(cd "$work" && "$@" cc $flags -o "$zyn" part?.o zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c zyn_net.c \
+(cd "$work" && "$@" cc $flags -o "$zyn" part?.o zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c zyn_net.c zyn_zip.c \
     zyn_tls.c tls/library/*.c $libs)
 
 # compiler/src/check/builtins.zyn and gen/runtime.zyn hold lib/ and runtime/: they must be up to date

@@ -1,0 +1,349 @@
+// std.zip: zip files, and gzip.
+//
+//     import std.zip.{unzip, zipFolder}
+//
+// zipFolder and unzip pack and unpack whole folders. readZip looks into a zip file without unpacking it, and a ZipBuilder
+// makes one out of files, folders and what the program has in memory. gzip and gunzip compress one piece of data, as in
+// .gz files.
+
+import std.fs.{fileName, isDirectory, joinPath, listFiles, makeDirectory, parentPath, readBytes, writeBytes}
+
+// The signatures of a zip's parts
+private let FILE_HEADER = 0x04034B50
+private let ENTRY_HEADER = 0x02014B50
+private let END_HEADER = 0x06054B50
+
+// The most a zip without extensions (zip64) can say
+private let MAX_32 = 0xFFFF_FFFF
+private let MAX_16 = 0xFFFF
+
+// Unit, the value of Ok in Result<Unit, String>
+private fn done(): Unit {}
+
+// The number in the [count] bytes at [index], the lowest first
+private fn Bytes.number(index: Int, count: Int): Int {
+    var value = 0
+    for i in 0..<count {
+        value = value or (this[index + i] shl (8 * i))
+    }
+    return value
+}
+
+private fn ByteBuilder.number(value: Int, count: Int): ByteBuilder {
+    for i in 0..<count {
+        addByte((value shr (8 * i)) and 255)
+    }
+    return this
+}
+
+// ---- Reading ----
+
+// A file or folder in a zip: its path ("docs/notes.txt"; a folder's ends with /), its size, and the room it takes in the
+// zip
+data ZipEntry(name: String, size: Int, compressedSize: Int) {
+    let isFolder: Bool get() = name.endsWith("/")
+}
+
+// Where an entry's data is in the zip, and how to unpack it
+private data ZipPlace(entry: ZipEntry, method: Int, encrypted: Bool, crc: Int, start: Int)
+
+// A zip that readZip or parseZip read: what's in it, by name
+class Zip(private let bytes: Bytes, private let places: Map<String, ZipPlace>, let entries: List<ZipEntry>) {
+    // The paths of all the files and folders in it
+    let names: List<String> get() = entries.map({ e -> e.name })
+
+    // `"notes.txt" in zip`
+    operator fn contains(name: String): Bool = places.containsKey(name)
+
+    // The bytes of the file [name], unpacked and checked
+    fn read(name: String): Result<Bytes, String> {
+        let place = places[name] ?? return Err("There's no '{name}' in the zip")
+        let entry = place.entry
+        if place.encrypted {
+            return Err("'{name}' needs a password, which std.zip can't read")
+        }
+        let header = place.start
+        if header < 0 || header + 30 > bytes.size || bytes.number(header, 4) != FILE_HEADER {
+            return Err(damaged(name))
+        }
+        let start = header + 30 + bytes.number(header + 26, 2) + bytes.number(header + 28, 2)
+        if start + entry.compressedSize > bytes.size {
+            return Err(damaged(name))
+        }
+        let content = match place.method {
+            0 -> bytes.slice(start, start + entry.compressedSize)
+            8 -> {
+                let unpacked = __inflate(bytes, start, entry.size)
+                if unpacked.size < 2 {
+                    return Err(damaged(name))
+                }
+                unpacked[0] as Bytes
+            }
+            _ -> return Err("'{name}' is compressed in a way std.zip can't read (method {place.method})")
+        }
+        if content.size != entry.size || __crc32(content) != place.crc {
+            return Err(damaged(name))
+        }
+        return Ok(content)
+    }
+
+    // The text (UTF-8) of the file [name]
+    fn readText(name: String): Result<String, String> = read(name).map({ b -> b.decodeToString() })
+
+    // Writes everything in it into the folder [folder], which is made if it's missing. Files that are already there are
+    // replaced. An entry that would end up outside the folder ("../x") is an Err, and then nothing is written
+    fn unpack(folder: String): Result<Unit, String> {
+        for entry in entries {
+            if !staysInside(entry.name) {
+                return Err("'{entry.name}' in the zip would end up outside the folder, so nothing was unpacked")
+            }
+        }
+        try makeDirectory(folder)
+        for entry in entries {
+            let path = joinPath(folder, entry.name)
+            if entry.isFolder {
+                try makeDirectory(path)
+                continue
+            }
+            let content = try read(entry.name)
+            try makeDirectory(parentPath(path) ?? folder)
+            try writeBytes(path, content)
+        }
+        return Ok(done())
+    }
+
+    fn toString(): String = "Zip({entries.size} {if entries.size == 1 { "entry" } else { "entries" }})"
+
+    private fn damaged(name: String): String = "'{name}' in the zip is damaged"
+}
+
+// Whether an entry with the path [name] is written into the folder that's unpacked to, and not elsewhere: "../x",
+// "/x" and "C:x" aren't
+private fn staysInside(name: String): Bool {
+    if name.isEmpty() || name.startsWith("/") || name.contains("\0") {
+        return false
+    }
+    return name.split("/").none({ part -> part == ".." || part.contains(":") })
+}
+
+// The zip in the file [path]
+fn readZip(path: String): Result<Zip, String> {
+    let bytes = try readBytes(path)
+    return match parseZip(bytes) {
+        Ok(zip) -> Ok(zip)
+        Err(message) -> Err("Can't read '{path}': {message}")
+    }
+}
+
+// The zip that [bytes] are, like one that was downloaded
+fn parseZip(bytes: Bytes): Result<Zip, String> {
+    // The list of what's in it is at the end, before a comment that may be up to 64 KB long
+    var end = bytes.size - 22
+    let first = if end > MAX_16 { end - MAX_16 } else { 0 }
+    while end >= first && !(bytes[end] == 0x50 && bytes.number(end, 4) == END_HEADER && end + 22 + bytes.number(end + 20, 2) <= bytes.size) {
+        end -= 1
+    }
+    if end < first {
+        return Err("it isn't a zip file")
+    }
+    let count = bytes.number(end + 10, 2)
+    let listSize = bytes.number(end + 12, 4)
+    let listStart = bytes.number(end + 16, 4)
+    if count == MAX_16 || listSize == MAX_32 || listStart == MAX_32 {
+        return Err("it's a zip64 file (for more than 65535 files or 4 GB), which std.zip can't read")
+    }
+    // Something else may come before the zip, like the program in a zip that unpacks itself: places count from its start
+    let shift = end - listSize - listStart
+    if shift < 0 {
+        return Err("it's damaged")
+    }
+    let entries = mutableListOf<ZipEntry>()
+    let places = mutableMapOf<String, ZipPlace>()
+    var at = listStart + shift
+    for _ in 0..<count {
+        if at + 46 > end || bytes.number(at, 4) != ENTRY_HEADER {
+            return Err("it's damaged")
+        }
+        let nameEnd = at + 46 + bytes.number(at + 28, 2)
+        if nameEnd > end {
+            return Err("it's damaged")
+        }
+        // (Some programs on Windows write \ between folders)
+        let name = bytes.slice(at + 46, nameEnd).decodeToString().replace("\\", "/")
+        let entry = ZipEntry(name, size = bytes.number(at + 24, 4), compressedSize = bytes.number(at + 20, 4))
+        // Of two with one name, the last one counts
+        if places.containsKey(name) {
+            entries.removeAll({ e -> e.name == name })
+        }
+        entries.add(entry)
+        places[name] = ZipPlace(entry, method = bytes.number(at + 10, 2), encrypted = (bytes.number(at + 8, 2) and 1) != 0,
+            crc = bytes.number(at + 16, 4), start = bytes.number(at + 42, 4) + shift)
+        at = nameEnd + bytes.number(at + 30, 2) + bytes.number(at + 32, 2)
+    }
+    return Ok(Zip(bytes, places, entries))
+}
+
+// Unpacks the zip file [path] into the folder [to], which is made if it's missing. Files that are already there are
+// replaced. A zip with an entry that would end up outside the folder ("../x") is an Err, and nothing is unpacked
+fn unzip(path: String, to: String): Result<Unit, String> {
+    let zip = try readZip(path)
+    return zip.unpack(to)
+}
+
+// ---- Writing ----
+
+// Makes a zip, a file at a time:
+//
+//     let zip = ZipBuilder()
+//     zip.addText("hello.txt", "Hello!")
+//     zip.addFolder("assets", "files")
+//     zip.save("bundle.zip").unwrap()
+//
+// The same files always make the same zip: when they last changed isn't kept
+class ZipBuilder {
+    private let files = ByteBuilder()
+    private let list = ByteBuilder()
+    private let names = mutableSetOf<String>()
+
+    // Adds a file with the path [name] in the zip ("docs/notes.txt") that holds [content]
+    fn add(name: String where isEntryName(it), content: Bytes): ZipBuilder {
+        if name in names {
+            panic("There's already a '{name}' in the zip")
+        }
+        if names.size == MAX_16 - 1 {
+            panic("A zip can hold 65534 files at most")
+        }
+        names.add(name)
+        let folder = name.endsWith("/")
+        let packed = if folder { content } else { __deflate(content) }
+        // What compressing doesn't make smaller is kept as it is
+        let smaller = packed.size < content.size
+        let kept = if smaller { packed } else { content }
+        let start = files.size
+        if start + kept.size > MAX_32 || content.size > MAX_32 {
+            panic("A zip can hold 4 GB at most")
+        }
+        let path = name.toBytes()
+        let about = ByteBuilder()
+        // Made for zip 2.0; names are UTF-8; the date is 1980-01-01, the first one there is
+        about.number(20, 2).number(0x800, 2).number(if smaller { 8 } else { 0 }, 2).number(0, 2).number(0x21, 2)
+        about.number(__crc32(content), 4).number(kept.size, 4).number(content.size, 4).number(path.size, 2).number(0, 2)
+        files.number(FILE_HEADER, 4).append(about.toBytes()).append(path).append(kept)
+        // The list at the end says it again, with the permissions the file has on Linux and macOS
+        let mode = if folder { 0x41ED_0010 } else { 0x81A4_0000 }
+        list.number(ENTRY_HEADER, 4).number(0x0314, 2).append(about.toBytes()).number(0, 6).number(mode, 4).number(start, 4).append(path)
+        return this
+    }
+
+    // Adds a file with the path [name] in the zip that holds [text] (UTF-8)
+    fn addText(name: String, text: String): ZipBuilder = add(name, text.toBytes())
+
+    // Adds the file [path], with the path [name] in the zip: its own name, if it isn't given
+    fn addFile(path: String, name: String? = null): Result<Unit, String> {
+        let content = try readBytes(path)
+        add(name ?? fileName(path), content)
+        return Ok(done())
+    }
+
+    // Adds everything in the folder [path], in the folder [name] of the zip: at its top, if it isn't given
+    fn addFolder(path: String, name: String = ""): Result<Unit, String> {
+        let inside = if name.isEmpty() || name.endsWith("/") { name } else { "{name}/" }
+        let children = try listFiles(path)
+        // A folder with nothing in it is there too
+        if children.isEmpty() && inside.isNotEmpty() && inside !in names {
+            add(inside, bytesOf())
+        }
+        for child in children {
+            let from = joinPath(path, child)
+            if isDirectory(from) {
+                // (Not a link to a folder: it can lead back to where it is)
+                let info = __fileInfo(from)
+                if info.size < 3 || info[2] == 0 {
+                    try addFolder(from, "{inside}{child}")
+                }
+            } else {
+                try addFile(from, "{inside}{child}")
+            }
+        }
+        return Ok(done())
+    }
+
+    // The zip, as the bytes of a zip file
+    fn toBytes(): Bytes {
+        let whole = ByteBuilder()
+        whole.append(files.toBytes()).append(list.toBytes())
+        whole.number(END_HEADER, 4).number(0, 4).number(names.size, 2).number(names.size, 2).number(list.size, 4).number(files.size, 4).number(0, 2)
+        return whole.toBytes()
+    }
+
+    // Writes the zip to the file [path], replacing what it had
+    fn save(path: String): Result<Unit, String> = writeBytes(path, toBytes())
+}
+
+// Whether a file in a zip can have the path [name]
+private fn isEntryName(name: String): Bool = staysInside(name) && !name.contains("\\")
+
+// Packs everything in the folder [folder] into the zip file [to]: unpacking it gives the same files. The folder's own
+// name isn't in it
+fn zipFolder(folder: String, to: String): Result<Unit, String> {
+    let zip = ZipBuilder()
+    try zip.addFolder(folder)
+    return zip.save(to)
+}
+
+// ---- gzip ----
+
+// [bytes] compressed, as a .gz file has them
+fn gzip(bytes: Bytes): Bytes {
+    let out = ByteBuilder()
+    // Deflated, with no name or date, made on no system in particular
+    out.append(bytesOf(0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255)).append(__deflate(bytes))
+    return out.number(__crc32(bytes), 4).number(bytes.size and MAX_32, 4).toBytes()
+}
+
+// What gzip compressed. A little data can stand for a lot, so for data that comes from elsewhere, [maxSize] says how
+// many bytes it may unpack to: more is an Err
+fn gunzip(bytes: Bytes, maxSize: Int? = null): Result<Bytes, String> {
+    let out = ByteBuilder()
+    var at = 0
+    // Usually there's one part, but there can be more
+    while true {
+        if at + 18 > bytes.size || bytes[at] != 0x1F || bytes[at + 1] != 0x8B || bytes[at + 2] != 8 {
+            return Err(if at == 0 { "The data isn't gzip" } else { "The gzip data is damaged" })
+        }
+        let flags = bytes[at + 3]
+        at += 10
+        if (flags and 4) != 0 {
+            at += 2 + bytes.number(at, 2)
+        }
+        // A name and a comment end with a 0
+        for flag in [8, 16] {
+            if (flags and flag) != 0 {
+                while at < bytes.size && bytes[at] != 0 {
+                    at += 1
+                }
+                at += 1
+            }
+        }
+        if (flags and 2) != 0 {
+            at += 2
+        }
+        let part = __inflate(bytes, at, if maxSize == null { -1 } else { maxSize - out.size })
+        if part.size == 1 {
+            return Err("The gzip data unpacks to more than {maxSize} bytes")
+        }
+        if part.isEmpty() {
+            return Err("The gzip data is damaged")
+        }
+        let content = part[0] as Bytes
+        at = part[1] as Int
+        if at + 8 > bytes.size || bytes.number(at, 4) != __crc32(content) || bytes.number(at + 4, 4) != (content.size and MAX_32) {
+            return Err("The gzip data is damaged")
+        }
+        at += 8
+        out.append(content)
+        if at >= bytes.size {
+            return Ok(out.toBytes())
+        }
+    }
+}

@@ -84,8 +84,8 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
     let modules = mutableMapOf<String, Bool>()
     for s in a.program ?? [] {
         match s {
-            ImportStmt(path, names, _, _, java, _) -> if !java && names == null {
-                modules[path.last()] = true
+            ImportStmt(path, names, _, _, java, aliases, lastPos) -> if !java && a.loader.importOf(path, names, lastPos, a.file).names == null {
+                modules[aliases[path.last()]?.name ?? path.last()] = true
             }
             _ -> {}
         }
@@ -198,16 +198,14 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
             "get" -> next?.type == LPAREN && after?.type == RPAREN && before?.type != DOT && (if i + 3 < all.size { all[i + 3].type == EQ || all[i + 3].type == LBRACE } else { false })
             "init" -> next?.type == LBRACE
             "comptime" -> next?.type == LET || next?.type == VAR || next?.type == FN
-            "tag" -> next?.type == FN
-            "infix" -> next?.type == FN
+            "tag", "infix" -> next?.type == FN
             "abstract" -> next?.type == CLASS || next?.type == FN
             "sealed" -> next?.type == CLASS || next?.type == INTERFACE
             "lazy" -> next?.type == LET || next?.type == VAR
             "companion" -> next?.text == "object"
             "object" -> (next?.type == IDENTIFIER || next?.type == LBRACE) && (before == null || before.type == NEWLINE || before.type == PRIVATE || before.type == PROTECTED || before.text == "companion")
             "defer" -> next?.type == LBRACE && (before == null || before.type == NEWLINE || before.type == LBRACE)
-            "beforeEach" -> next?.type == LBRACE && (before == null || before.type == NEWLINE)
-            "afterEach" -> next?.type == LBRACE && (before == null || before.type == NEWLINE)
+            "beforeEach", "afterEach" -> next?.type == LBRACE && (before == null || before.type == NEWLINE)
             "bench" -> next?.type == STRING && (before == null || before.type == NEWLINE)
             // `count: Int where it > 0`, `class Span(...) where start <= end`
             "where" -> before != null && (before.type == IDENTIFIER || before.type == GT || before.type == QUESTION || before.type == RPAREN) && next != null && next.type != EQ && next.type != RPAREN && next.type != COMMA && next.type != DOT
@@ -558,11 +556,7 @@ fn startOf(e: Expr): Pos = exprStart(e)
 
 // True if [value] makes its type [type] obvious: a literal, or a constructor call (User("Ada", 3))
 fn obvious(value: Expr, type: Type): Bool = match value {
-    IntLit(_, _, _) -> true
-    FloatLit(_, _, _) -> true
-    StringLit(_, _, _) -> true
-    StringTemplate(_, _, _) -> true
-    BoolLit(_, _, _) -> true
+    IntLit(_, _, _), FloatLit(_, _, _), StringLit(_, _, _), StringTemplate(_, _, _), BoolLit(_, _, _) -> true
     CharLit(_, _, _) -> true
     Call(c) -> match c.callee {
         Variable(name, _, _) -> startsUpper(name) && show(type).startsWith(name)
@@ -717,8 +711,7 @@ fn unwrittenTypeHints(a: Analysis, c: Checker, tokens: List<Token>, hint: (Int, 
     }).stmts(a.program ?? [])
     for line, e in chainEnds {
         let isLink = match e {
-            Call(_) -> true
-            Get(_, _, _, _, _) -> true
+            Call(_), Get(_, _, _, _, _) -> true
             _ -> false
         }
         let t = c.exprTypes[e.id()]

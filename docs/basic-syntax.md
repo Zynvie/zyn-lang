@@ -144,7 +144,7 @@ println((1..10).contains(4))
 
 ## `match`
 
-`match` picks the first branch whose pattern fits. It must cover every case.
+`match` picks the first branch whose pattern fits, or one of its patterns, as in `1, 2 -> ...`. It must cover every case.
 
 ```zyn
 fn describe(x: Int): String = match x {

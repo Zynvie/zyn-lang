@@ -168,8 +168,7 @@ fn TypeRef.text(): String = match this {
 // The `T.` of a function type T.() -> R, from its first parameter
 fn receiverOfRef(param: TypeRef): String? = match param {
     NamedType(name, [of], _, _) if name == RECEIVER -> match of {
-        NamedType("|", _, false, _) -> "({of.text()})."
-        FunctionType(_, _, false, _) -> "({of.text()})."
+        NamedType("|", _, false, _), FunctionType(_, _, false, _) -> "({of.text()})."
         _ -> of.text() + "."
     }
     _ -> null
@@ -257,7 +256,7 @@ enum TemplatePart {
 
 data MapEntry(key: Expr, value: Expr)
 
-// One branch of a match. With a subject it has a [pattern]; without one, a [condition]
+// One branch of a match. With a subject it has a [pattern] (an OrPattern for `1, 2 -> ...`); without one, a [condition]
 data MatchArm(pattern: Pattern?, condition: Expr?, guard: Expr?, body: Block, pos: Pos)
 
 // `{ statements }`. Each block has its own scope
@@ -351,6 +350,9 @@ enum Pattern {
     // `"!ban " + user`, `name + ".png"` or `"<" + tag + ">"`: text that starts with [prefix] and ends with [suffix].
     // [rest] (a NamePattern, or a WildcardPattern for `_`) is what's between them
     StringPattern(prefix: String, rest: Pattern, suffix: String, pos: Pos, id: Int)
+    // `1, 2` or `Circle(r), Square(r)`: a value that one of [patterns] matches. Only a whole case can be one, and each
+    // pattern names the same values
+    OrPattern(patterns: List<Pattern>, pos: Pos)
 }
 
 fn Pattern.pos(): Pos = match this {
@@ -362,6 +364,20 @@ fn Pattern.pos(): Pos = match this {
     TypePattern(_, _, p, _) -> p
     ListPattern(_, _, _, p, _) -> p
     StringPattern(_, _, _, p, _) -> p
+    OrPattern(_, p) -> p
+}
+
+// The names a pattern gives values, each with the id of the part that does (which the checker's patternTypes has)
+data PatternName(name: String, id: Int)
+
+fn Pattern.namesValues(): List<PatternName> = match this {
+    NamePattern(name, _, id) -> if name.isNotEmpty() && name[0].isLetter() && name[0].uppercase() == name[0] && name[0].lowercase() != name[0] { [] } else { [PatternName(name, id)] }
+    TypePattern(name, _, _, id) -> if name != null { [PatternName(name, id)] } else { [] }
+    ConstructorPattern(_, args, _, _) -> (args ?? []).flatMap({ a -> a.namesValues() })
+    ListPattern(items, _, rest, _, _) -> items.flatMap({ i -> i.namesValues() }) + (rest?.namesValues() ?? [])
+    StringPattern(_, rest, _, _, _) -> rest.namesValues()
+    OrPattern(patterns, _) -> patterns[0].namesValues()
+    _ -> []
 }
 
 // ---- Statements ----
@@ -393,8 +409,10 @@ enum Stmt {
     FileAnnotation(annotation: Annotation, id: Int)
     // `import geometry` or `import geometry.{Point, distance}`. [names] is null for the first form.
     // With [java], it's `jimport java.util.UUID` or `jimport java.util.{List as JList, UUID}`: Java classes.
-    // [aliases] maps an imported class's name (the last part of [path], or one of [names]) to the name it's used by
-    ImportStmt(path: List<String>, names: List<ImportName>?, pos: Pos, id: Int, java: Bool, aliases: Map<String, ImportName>)
+    // [aliases] maps an imported name (the last part of [path], or one of [names]) to the name it's used by. [lastPos] is
+    // where the last part of [path] is: `import geometry.Point` is `import geometry.{Point}` when there's no
+    // geometry/Point.zyn (see ModuleLoader.importOf)
+    ImportStmt(path: List<String>, names: List<ImportName>?, pos: Pos, id: Int, java: Bool, aliases: Map<String, ImportName>, lastPos: Pos)
     // `cimport "sqlite3.h" as sql`: a C header's functions and constants, used as sql.sqlite3_open(...) (native only)
     CImportStmt(header: String, alias: String, pos: Pos, aliasPos: Pos, id: Int)
     // `test "name" { ... }`
@@ -463,20 +481,9 @@ let OPERATOR_FUNCTIONS = ["plus (+)", "minus (-)", "times (*)", "div (/)", "rem 
 
 // How many parameters an operator fn takes, or null if [name] isn't one
 fn operatorArity(name: String): Int? = match name {
-    "plus" -> 1
-    "minus" -> 1
-    "times" -> 1
-    "div" -> 1
-    "rem" -> 1
-    "compareTo" -> 1
-    "contains" -> 1
-    "get" -> 1
+    "plus", "minus", "times", "div", "rem", "compareTo", "contains", "get" -> 1
     "set" -> 2
-    "unaryMinus" -> 0
-    "not" -> 0
-    "iterator" -> 0
-    "hasNext" -> 0
-    "next" -> 0
+    "unaryMinus", "not", "iterator", "hasNext", "next" -> 0
     _ -> if name.startsWith("component") && name.length > 9 && name.substring(9).toIntOrNull() != null { 0 } else { null }
 }
 
@@ -535,7 +542,7 @@ fn Stmt.pos(): Pos = match this {
     ClassDecl(d) -> d.pos
     TypeAliasDecl(d) -> d.pos
     InitBlock(_, p, _) -> p
-    ImportStmt(_, _, p, _, _, _) -> p
+    ImportStmt(_, _, p, _, _, _, _) -> p
     CImportStmt(_, _, p, _, _) -> p
     FileAnnotation(a, _) -> a.pos
     TestDecl(_, _, p, _) -> p
@@ -558,7 +565,7 @@ fn stmtId(s: Stmt): Int = match s {
     ClassDecl(d) -> d.id
     TypeAliasDecl(d) -> d.id
     InitBlock(_, _, i) -> i
-    ImportStmt(_, _, _, i, _, _) -> i
+    ImportStmt(_, _, _, i, _, _, _) -> i
     CImportStmt(_, _, _, _, i) -> i
     FileAnnotation(_, i) -> i
     TestDecl(_, _, _, i) -> i
@@ -567,15 +574,8 @@ fn stmtId(s: Stmt): Int = match s {
 
 // True for a declaration: it's hoisted, so where it's written doesn't matter
 fn isDeclaration(s: Stmt): Bool = match s {
-    FnDecl(_) -> true
-    DataDecl(_) -> true
-    EnumDecl(_) -> true
-    ClassDecl(_) -> true
-    TypeAliasDecl(_) -> true
-    ImportStmt(_, _, _, _, _, _) -> true
-    CImportStmt(_, _, _, _, _) -> true
-    FileAnnotation(_, _) -> true
-    TestDecl(_, _, _, _) -> true
+    FnDecl(_), DataDecl(_), EnumDecl(_), ClassDecl(_), TypeAliasDecl(_), ImportStmt(_, _, _, _, _, _, _) -> true
+    CImportStmt(_, _, _, _, _), FileAnnotation(_, _), TestDecl(_, _, _, _) -> true
     _ -> false
 }
 
@@ -669,12 +669,7 @@ fn optionalArg(e: Expr): OptionalArg = match e {
 
 // 5, -5, "text", true, 'a' or null
 fn isLiteral(e: Expr): Bool = match e {
-    IntLit(_, _, _) -> true
-    FloatLit(_, _, _) -> true
-    StringLit(_, _, _) -> true
-    BoolLit(_, _, _) -> true
-    CharLit(_, _, _) -> true
-    NullLit(_, _) -> true
+    IntLit(_, _, _), FloatLit(_, _, _), StringLit(_, _, _), BoolLit(_, _, _), CharLit(_, _, _), NullLit(_, _) -> true
     Unary(_, operand, _, _) -> operand is IntLit
     _ -> false
 }

@@ -2,31 +2,73 @@
 //
 //     import std.process.{runCommand}
 
+import std.time.{Duration}
+
 // Unit, the value of Ok in Result<Unit, String>
 private fn done(): Unit {}
+
+// The environment variables that [env] changes, as the built-ins take them, or what's wrong with one
+private fn changesOf(env: Map<String, String?>, program: String): Result<List<String>, String> {
+    let changes = mutableListOf<String>()
+    for name in env.keys {
+        if name.isEmpty() || name.contains("=") || name.contains("\0") {
+            return Err("Can't run '{program}': '{name}' can't be an environment variable's name")
+        }
+        let value = env[name]
+        if value != null && value.contains("\0") {
+            return Err("Can't run '{program}': {name}'s value has a character \\0 in it")
+        }
+        changes.add(if value == null { name } else { "{name}={value}" })
+    }
+    return Ok(changes)
+}
+
+private fn programOf(command: List<String>): String = if command.isEmpty() { "" } else { command[0] }
+
+// [limit] in milliseconds, rounded up, or -1 without one
+private fn millisOf(limit: Duration?): Int {
+    if limit == null {
+        return -1
+    }
+    let millis = limit.inWholeMilliseconds()
+    return if millis < 0 { 0 } else if limit.nanos % 1_000_000 != 0 { millis + 1 } else { millis }
+}
 
 // How a program that runCommand ran ended: its exit code, and what it printed
 data CommandResult(exitCode: Int, output: String, errorOutput: String)
 
 // Runs a program (the first item: a name found on the PATH, or a path) with arguments (the rest), waits for it
-// to end, and returns what it printed. No shell is involved, so arguments need no quoting. It runs in [folder],
-// or in this program's folder.
-fn runCommand(command: List<String>, folder: String? = null): Result<CommandResult, String> {
-    let r = __runCommand(command, folder ?? "")
-    if r[0] == "ok" {
-        return Ok(CommandResult(r[1].toIntOrNull() ?? -1, r[2], r[3]))
+// to end, and returns what it printed. No shell is involved, so arguments need no quoting.
+//
+// It runs in [folder], or in this program's folder, and gets this program's environment variables with the ones in [env]:
+// `env = ["LANG": "C", "DEBUG": null]` sets one and leaves the other out. If it takes longer than [limit], it's stopped
+// and the result is an Err.
+fn runCommand(command: List<String>, folder: String? = null, env: Map<String, String?> = mapOf(), limit: Duration? = null): Result<CommandResult, String> {
+    let changes = match changesOf(env, programOf(command)) {
+        Ok(c) -> c
+        Err(problem) -> return Err(problem)
     }
-    return Err(r[1])
+    let r = __runCommand(command, folder ?? "", changes, millisOf(limit))
+    return match r[0] {
+        "ok" -> Ok(CommandResult(r[1].toIntOrNull() ?? -1, r[2], r[3]))
+        "late" -> Err("'{programOf(command)}' took longer than {limit}, so it was stopped")
+        _ -> Err(r[1])
+    }
 }
 
 // Runs a program like runCommand, but attached to this one's input and outputs: what it prints shows up as it
 // prints it, and it can read what's typed. Waits for it to end and returns its exit code.
-fn runAttached(command: List<String>, folder: String? = null): Result<Int, String> {
-    let r = __runAttached(command, folder ?? "")
-    if r[0] == "ok" {
-        return Ok(r[1].toIntOrNull() ?? -1)
+fn runAttached(command: List<String>, folder: String? = null, env: Map<String, String?> = mapOf(), limit: Duration? = null): Result<Int, String> {
+    let changes = match changesOf(env, programOf(command)) {
+        Ok(c) -> c
+        Err(problem) -> return Err(problem)
     }
-    return Err(r[1])
+    let r = __runAttached(command, folder ?? "", changes, millisOf(limit))
+    return match r[0] {
+        "ok" -> Ok(r[1].toIntOrNull() ?? -1)
+        "late" -> Err("'{programOf(command)}' took longer than {limit}, so it was stopped")
+        _ -> Err(r[1])
+    }
 }
 
 // A program started by startProcess, running alongside this one: write to its input, read its output a line at a
@@ -51,15 +93,34 @@ class Process(let id: Int) {
         __processCloseInput(id)
     }
 
-    // Closes the program's input, skips the rest of its output, waits for it to end and returns its exit code
+    // Closes the program's input, skips the rest of its output, waits for it to end and returns its exit code. (It's
+    // 128 and the signal's number for a program that a signal ended: 143 after stop(), 137 after stop(force = true))
     fn wait(): Int = __processWait(id)
+
+    // Waits for the program to end, for [limit] at most: its exit code, or null if it's still running. What it prints
+    // meanwhile is kept for readLine
+    fn waitFor(limit: Duration): Int? = __processWaitFor(id, millisOf(limit))
+
+    // Whether it's still running
+    let isRunning: Bool get() = __processRunning(id)
+
+    // Asks the program to end (SIGTERM), so it can finish what it's doing first; with [force], ends it at once (SIGKILL).
+    // On Windows, which has no such question, it's always ended at once. This doesn't wait: wait() does, and returns its
+    // exit code. Nothing happens if it has already ended
+    fn stop(force: Bool = false) {
+        __processStop(id, force)
+    }
 }
 
 // Starts a program (the first item: a name found on the PATH, or a path) with arguments (the rest), without waiting
 // for it: write to it and read from it with the Process. No shell is involved, so arguments need no quoting. It
-// runs in [folder], or in this program's folder.
-fn startProcess(command: List<String>, folder: String? = null): Result<Process, String> {
-    let r = __startProcess(command, folder ?? "")
+// runs in [folder], or in this program's folder, with the environment variables in [env] changed (see runCommand).
+fn startProcess(command: List<String>, folder: String? = null, env: Map<String, String?> = mapOf()): Result<Process, String> {
+    let changes = match changesOf(env, programOf(command)) {
+        Ok(c) -> c
+        Err(problem) -> return Err(problem)
+    }
+    let r = __startProcess(command, folder ?? "", changes)
     if r[0] == "ok" {
         return Ok(Process(r[1].toIntOrNull() ?? -1))
     }
@@ -116,15 +177,21 @@ tag fn sh(parts: List<String> where shParts(it), values: List<Any?>): List<Strin
     return args
 }
 
-// The text parts of sh"...": true if their 'quotes' are closed and there's a command, or else it stops with what's
-// wrong
+// The text parts of sh"...": true if they make a command, or else it stops with what's wrong
 private fn shParts(parts: List<String>): Bool {
-    let text = parts.joinToString("x")
-    if text.toList().filter({ c -> c == '\'' }).size % 2 != 0 {
-        panic("A ' in sh\"{parts.joinToString("\{...\}")}\" isn't closed")
-    }
-    if text.isBlank() {
-        panic("sh\"\" needs a command")
+    let problem = __shProblem(parts)
+    if problem != null {
+        panic(problem)
     }
     return true
+}
+
+// What's wrong with the text parts of sh"...", or null: its 'quotes' must be closed, and there must be a command. The
+// compiler asks this
+fn __shProblem(parts: List<String>): String? {
+    let text = parts.joinToString("x")
+    if text.toList().filter({ c -> c == '\'' }).size % 2 != 0 {
+        return "A ' in sh\"{parts.joinToString("\{...\}")}\" isn't closed"
+    }
+    return if text.isBlank() { "sh\"\" needs a command" } else { null }
 }

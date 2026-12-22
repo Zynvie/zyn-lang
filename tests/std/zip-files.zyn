@@ -1,0 +1,52 @@
+// Packing a folder and unpacking it
+
+import std.fs.{deleteRecursively, isDirectory, joinPath, makeDirectory, makeTempFolder, readFile, walkFiles, writeBytes, writeFile}
+import std.zip.{ZipBuilder, readZip, unzip, zipFolder}
+
+fn main() {
+    let folder = makeTempFolder("zyn-zip").unwrap()
+    defer { deleteRecursively(folder) }
+    let site = joinPath(folder, "site")
+    makeDirectory(joinPath(site, "css/deep")).unwrap()
+    makeDirectory(joinPath(site, "empty")).unwrap()
+    writeFile(joinPath(site, "index.html"), "<p>Hé!</p>\n".repeat(1000)).unwrap()
+    writeFile(joinPath(site, "css/deep/a.css"), "body \{\}").unwrap()
+    writeFile(joinPath(site, "nothing"), "").unwrap()
+
+    let file = joinPath(folder, "site.zip")
+    println(zipFolder(site, file))
+    println(readZip(file).unwrap().names)
+    let back = joinPath(folder, "back/again")
+    println(unzip(file, back))
+    println(walkFiles(back))
+    println(isDirectory(joinPath(back, "empty")))
+    println(readFile(joinPath(back, "index.html")) == readFile(joinPath(site, "index.html")))
+    println(readFile(joinPath(back, "css/deep/a.css")))
+
+    let zip = ZipBuilder().addText("hello.txt", "Hello!")
+    println(zip.addFolder(site, "files"))
+    println(zip.addFile(joinPath(site, "nothing")))
+    println(zip.addFile(joinPath(site, "nothing"), "docs/none.txt"))
+    println(zip.addFile(joinPath(site, "missing")).isErr())
+    println(zip.addFolder(joinPath(site, "missing")).isErr())
+    zip.save(joinPath(folder, "bundle.zip")).unwrap()
+    println(readZip(joinPath(folder, "bundle.zip")).unwrap().names)
+
+    // An entry that leads out of the folder: "../x.txt", made from "aa/x.txt"
+    let plain = ZipBuilder().addText("ok.txt", "").addText("aa/x.txt", "").toBytes()
+    var evil = bytesOf()
+    var from = 0
+    for i in 0..<(plain.size - 1) {
+        if plain[i] == 97 && plain[i + 1] == 97 {
+            evil = evil + plain.slice(from, i) + "..".toBytes()
+            from = i + 2
+        }
+    }
+    evil = evil + plain.drop(from)
+    writeBytes(joinPath(folder, "evil.zip"), evil).unwrap()
+    println(unzip(joinPath(folder, "evil.zip"), joinPath(folder, "out")))
+    println(isDirectory(joinPath(folder, "out")))
+    println(readZip(joinPath(folder, "missing.zip")).isErr())
+    writeFile(joinPath(folder, "text.zip"), "not a zip").unwrap()
+    println(readZip(joinPath(folder, "text.zip")).isErr())
+}

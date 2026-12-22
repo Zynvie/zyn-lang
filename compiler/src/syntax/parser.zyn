@@ -1610,7 +1610,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             problem("Imports must be at the top level of a file", keyword.pos)
         }
         let first = if java { "Expected a Java package after 'jimport'" } else { "Expected a module name after 'import'" }
-        let path = mutableListOf(consume(IDENTIFIER, first).text)
+        var last = consume(IDENTIFIER, first)
+        let path = mutableListOf(last.text)
         var names: MutableList<ImportName>? = null
         let aliases = mutableMapOf<String, ImportName>()
         while matches(DOT) {
@@ -1633,7 +1634,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                     }
                     let name = consume(IDENTIFIER, "Expected a name to import")
                     list.add(ImportName(name.text, name.pos))
-                    let a = alias(java)
+                    let a = alias()
                     if a != null {
                         aliases[name.text] = a
                     }
@@ -1651,18 +1652,18 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 break
             }
             let next = if java { "Expected a package or class name after '.'" } else { "Expected a module name after '.'" }
-            path.add(consume(IDENTIFIER, next).text)
+            last = consume(IDENTIFIER, next)
+            path.add(last.text)
         }
         if names == null {
-            let a = alias(java)
+            let a = alias()
             if a != null {
                 aliases[path.last()] = a
             }
         }
-        return ImportStmt(path, names, keyword.pos, nextId(), java, aliases)
+        return ImportStmt(path, names, keyword.pos, nextId(), java, aliases, last.pos)
     }
 
-    // `as JList` after a Java class in a `jimport`: the name it's used by
     // `cimport "sqlite3.h" as sql`
     fn cImportStatement(): Stmt {
         let keyword = advance()
@@ -1686,15 +1687,13 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         return CImportStmt(header, name.text, keyword.pos, name.pos, nextId())
     }
 
-    fn alias(java: Bool): ImportName? {
+    // `as Dot` after an imported name, module or Java class: the name it's used by in this file
+    fn alias(): ImportName? {
         if !(check(IDENTIFIER) && peek().text == "as") {
             return null
         }
-        let token = advance()
-        if !java {
-            syntaxError("Only Java classes can be renamed with 'as' (jimport java.util.List as JList)", token.pos)
-        }
-        let name = consume(IDENTIFIER, "Expected the name to use for the class after 'as'")
+        advance()
+        let name = consume(IDENTIFIER, "Expected the name to use after 'as'")
         return ImportName(name.text, name.pos)
     }
 
@@ -1992,8 +1991,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         if t == EQ || t == PLUS_EQ || t == MINUS_EQ || t == STAR_EQ || t == SLASH_EQ || t == PERCENT_EQ {
             let op = advance()
             match expr {
-                Variable(_, _, _) -> {}
-                Index(_, _, _, _) -> {}
+                Variable(_, _, _), Index(_, _, _, _) -> {}
                 Get(_, _, p, safe, _) -> {
                     if safe {
                         syntaxError("Can't assign through '?.'", p)
@@ -2842,7 +2840,17 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         var pattern: Pattern? = null
         var condition: Expr? = null
         if withSubject {
-            pattern = parsePattern()
+            let first = parsePattern()
+            // `1, 2 -> "few"`: any of them
+            let patterns = mutableListOf(first)
+            while matches(COMMA) {
+                skipNewlines()
+                if check(ARROW) || check(IF) {
+                    break // trailing comma
+                }
+                patterns.add(parsePattern())
+            }
+            pattern = if patterns.size == 1 { first } else { OrPattern(patterns.toList(), start.pos) }
         } else if check(IDENTIFIER) && peek().text == "_" {
             advance()
             pattern = WildcardPattern(start.pos)
@@ -2852,7 +2860,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
         let guard = if matches(IF) { expression() } else { null }
         if check(COMMA) {
-            syntaxError("Expected '->' after the pattern, but found ','. A case has one pattern: write a case for each, or test for them all, like _ if [1, 2].contains(n) -> ...", peek().pos)
+            syntaxError(if withSubject { "Expected '->' after the condition, but found ','. The 'if' goes after all of the case's patterns" } else { "Expected '->' after the condition, but found ','. Write 'a || b' for a branch with either" }, peek().pos)
         }
         consume(ARROW, "Expected '->' after the pattern")
         skipNewlines()
@@ -3207,9 +3215,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 }
 
 fn isImport(s: Stmt): Bool = match s {
-    ImportStmt(_, _, _, _, _, _) -> true
-    CImportStmt(_, _, _, _, _) -> true
-    FileAnnotation(_, _) -> true
+    ImportStmt(_, _, _, _, _, _, _), CImportStmt(_, _, _, _, _), FileAnnotation(_, _) -> true
     _ -> false
 }
 

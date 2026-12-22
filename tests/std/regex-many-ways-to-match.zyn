@@ -1,0 +1,24 @@
+// Patterns that can match a text in very many ways, which take ages in engines that try them all
+
+import std.regex.{parseRegex, re}
+
+fn main() {
+    let a = "a".repeat(5000)
+    println(re"(a+)+c".containsMatchIn(a))
+    println(re"(a+)+b?c".matches(a))
+    println(re"^(a+)+$".matches(a))
+    println(re"(a*)*b".containsMatchIn(a))
+    println(re"(a|a)*b".containsMatchIn(a))
+    println(re"(a|ab|b)*c".containsMatchIn("ab".repeat(2000)))
+    println(re"(.*)*x".containsMatchIn(a))
+    println(re"(a+?)+?c".containsMatchIn(a))
+    println(re"(a{1,30}){1,30}c".containsMatchIn(a.take(300)))
+    println(re"(\w+\s?)*$x".containsMatchIn("some words here ".repeat(200)))
+    println(re"^([a-z0-9]+[._-]?)+@".containsMatchIn("a.b-c_d".repeat(300)))
+    println(re"(?=(a+)+c)a".containsMatchIn(a.take(300)))
+    println(re"(?!(a+)+c)a".find(a.take(300))?.start)
+    println(re"((a+)+)(b)".find("xaaab")?.groups)
+    // A pattern whose repeats multiply to a program that's too big
+    println(parseRegex("((a\{1000}){1000})\{1000}"))
+    println(parseRegex("a\{1000}").isOk())
+}

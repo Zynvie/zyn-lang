@@ -1,0 +1,42 @@
+// Stopping a started program, waiting for one only so long, and a limit for runCommand and runAttached
+
+import std.process.{runAttached, runCommand, startProcess}
+import std.system.{env}
+import std.time.{measureTime, milliseconds, seconds}
+
+fn main() {
+    let sleeper = startProcess(["sleep", "60"]).unwrap()
+    println(sleeper.isRunning)
+    println(sleeper.waitFor(50.milliseconds))
+    sleeper.stop()
+    println(sleeper.wait())
+    println(sleeper.isRunning)
+    sleeper.stop()
+
+    // One that doesn't stop when it's asked to (Windows has no way to ask)
+    let stubborn = startProcess(["sh", "-c", "trap '' TERM; echo ready; while true; do sleep 0.05; done"]).unwrap()
+    println(stubborn.readLine())
+    stubborn.stop()
+    let after = stubborn.waitFor(200.milliseconds)
+    println(after == (if env("OS") == "Windows_NT" { 143 } else { null }))
+    stubborn.stop(force = true)
+    println(stubborn.wait() == after ?? 137)
+
+    // What it prints while it's waited for is kept
+    let counter = startProcess(["sh", "-c", "seq 1 50000; exit 3"]).unwrap()
+    println(counter.waitFor(30.seconds))
+    var lines = 0
+    while true {
+        counter.readLine() ?? break
+        lines += 1
+    }
+    println("{lines} lines, then {counter.wait()}")
+
+    let took = measureTime {
+        println(runCommand(["sleep", "60"], limit = 100.milliseconds))
+        println(runCommand(["sh", "-c", "sleep 3 & echo hi"], limit = 100.milliseconds))
+        println(runAttached(["sleep", "60"], limit = 100.milliseconds))
+    }
+    println(took < 20.seconds)
+    println(runCommand(["echo", "in time"], limit = 30.seconds).map({ r -> r.output.trim() }))
+}

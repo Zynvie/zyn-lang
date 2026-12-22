@@ -51,9 +51,8 @@ fn Regex.matches(text: String): Bool = matchEntire(text) != null
 
 // The match of the whole of [text], or null
 fn Regex.matchEntire(text: String): RegexMatch? {
-    let chars = text.toList()
-    let m = RegexMatcher(program, chars)
-    return if m.runAt(0, true) { m.result(text) } else { null }
+    let m = matcher(text)
+    return if m.matchesWhole() { m.result() } else { null }
 }
 
 // True if some part of [text] matches
@@ -61,19 +60,17 @@ fn Regex.containsMatchIn(text: String): Bool = find(text) != null
 
 // The first match in [text] at or after [start], or null
 fn Regex.find(text: String, start: Int = 0): RegexMatch? {
-    let chars = text.toList()
-    let m = RegexMatcher(program, chars)
-    return if m.search(start) { m.result(text) } else { null }
+    let m = matcher(text)
+    return if m.search(start) { m.result() } else { null }
 }
 
 // Every match in [text], one after the other. An empty match moves on by one character, so it isn't found twice
 fn Regex.findAll(text: String): List<RegexMatch> {
-    let chars = text.toList()
-    let m = RegexMatcher(program, chars)
+    let m = matcher(text)
     let found = mutableListOf<RegexMatch>()
     var at = 0
-    while at <= chars.size && m.search(at) {
-        let r = m.result(text)
+    while at <= text.length && m.search(at) {
+        let r = m.result()
         found.add(r)
         at = if r.end == r.start { r.end + 1 } else { r.end }
     }
@@ -124,6 +121,8 @@ fn Regex.split(text: String, limit: Int = 0): List<String> {
     parts.add(text.substring(last))
     return parts
 }
+
+private fn Regex.matcher(text: String): RegexMatcher = RegexMatcher(program, if program.code.isEmpty() { [] } else { text.toList() }, this, text)
 
 // The text of the group called [name], or null if it took no part in the match
 fn RegexMatch.group(name: String): String? {
@@ -213,7 +212,11 @@ protected enum RegexInst {
 // A character class: single characters and ranges, \d \w \s and their opposites
 protected data RegexSet(singles: List<Char>, ranges: List<Char>, kinds: List<Char>, negated: Bool)
 
-protected data RegexProgram(code: List<RegexInst>, groups: Int, registers: Int, names: Map<String, Int>, ignoreCase: Bool, multiline: Bool, dotAll: Bool)
+// [refs]: the groups that back-references name
+protected data RegexProgram(code: List<RegexInst>, groups: Int, registers: Int, names: Map<String, Int>, ignoreCase: Bool, multiline: Bool, dotAll: Bool, refs: List<Int>)
+
+// How many instructions a regex can have: (a\{1000\})\{1000\} would have a million
+private let MAX_REGEX_SIZE = 100000
 
 private let A_START = 0
 private let A_END = 1
@@ -222,7 +225,13 @@ private let A_NOT_WORD = 3
 private let A_TEXT_START = 4
 private let A_TEXT_END = 5
 
+// ([pattern] as a program for RegexMatcher, or what's wrong with it. zyn run has this engine in it, compiled, so there the
+// program is empty: see RegexMatcher.hosted)
 protected fn compileRegex(pattern: String, ignoreCase: Bool, multiline: Bool): Result<RegexProgram, String> {
+    let known = __hostRegex(pattern, ignoreCase, multiline)
+    if known != null {
+        return if known.size == 1 { Err(known[0] as String) } else { Ok(RegexProgram([], known[0] as Int, 0, known[1] as Map<String, Int>, ignoreCase, multiline, false, [])) }
+    }
     let parser = RegexParser(pattern.toList())
     let tree = match parser.parse() {
         Ok(t) -> t
@@ -236,8 +245,11 @@ protected fn compileRegex(pattern: String, ignoreCase: Bool, multiline: Bool): R
     let compiler = RegexCompiler(parser.namedRefs.map({ n -> parser.names[n] ?? 0 }))
     let code = mutableListOf<RegexInst>()
     compiler.emit(code, RSave(0, tree))
+    if compiler.tooBig {
+        return Err("Its repeats multiply to more than {MAX_REGEX_SIZE} steps")
+    }
     code.add(IMatch)
-    return Ok(RegexProgram(code, parser.groups + 1, compiler.registers, parser.names, ignoreCase || parser.ignoreCase, multiline || parser.multiline, parser.dotAll))
+    return Ok(RegexProgram(code, parser.groups + 1, compiler.registers, parser.names, ignoreCase || parser.ignoreCase, multiline || parser.multiline, parser.dotAll, (parser.backrefs + compiler.namedGroups).distinct()))
 }
 
 // ---- Parsing ----
@@ -257,6 +269,8 @@ protected enum RegexNode {
     RLook(node: RegexNode, negated: Bool)
 }
 
+private data WrittenRepeat(node: RegexNode, start: Int, end: Int)
+
 private class RegexParser(let s: List<Char>) {
     var i = 0
     var groups = 0
@@ -267,6 +281,8 @@ private class RegexParser(let s: List<Char>) {
     let backrefs = mutableListOf<Int>()
     // Back-references by name, checked once every group is known
     let namedRefs = mutableListOf<String>()
+    // Each repeat with where it's written, those inside others first (see __slowRegex)
+    let repeats = mutableListOf<WrittenRepeat>()
 
     fn parse(): Result<RegexNode, String> {
         let node = alternatives()
@@ -366,7 +382,9 @@ private class RegexParser(let s: List<Char>) {
         if i < s.size && (s[i] == '*' || s[i] == '+' || s[i] == '?' || (s[i] == '\{' && countFollows())) {
             return Err("Nothing to repeat (at {i + 1})")
         }
-        return Ok(RRepeat(atom, min, max, greedy))
+        let made = RRepeat(atom, min, max, greedy)
+        repeats.add(WrittenRepeat(made, atomStart, i))
+        return Ok(made)
     }
 
     // `{2}`, `{2,}` or `{2,5}` at i; otherwise a { is just a character
@@ -669,8 +687,13 @@ private fn hexValue(c: Char): Int {
 
 private class RegexCompiler(let namedGroups: List<Int>) {
     var registers = 0
+    var tooBig = false
 
     fn emit(code: MutableList<RegexInst>, node: RegexNode) {
+        if tooBig || code.size > MAX_REGEX_SIZE {
+            tooBig = true
+            return
+        }
         match node {
             RChar(c) -> code.add(IChar(c))
             RAny -> code.add(IAny)
@@ -715,6 +738,9 @@ private class RegexCompiler(let namedGroups: List<Int>) {
             }
             RRepeat(inner, min, max, greedy) -> {
                 for _ in 0..<min {
+                    if tooBig {
+                        break
+                    }
                     emit(code, inner)
                 }
                 if max == -1 {
@@ -723,6 +749,9 @@ private class RegexCompiler(let namedGroups: List<Int>) {
                     // Each optional copy: split body, end
                     let splits = mutableListOf<Int>()
                     for _ in min..<max {
+                        if tooBig {
+                            break
+                        }
                         splits.add(code.size)
                         code.add(ISplit(-1, -1))
                         emit(code, inner)
@@ -757,12 +786,8 @@ private class RegexCompiler(let namedGroups: List<Int>) {
 }
 
 private fn canBeEmpty(node: RegexNode): Bool = match node {
-    RChar(_) -> false
-    RAny -> false
-    RSet(_) -> false
-    RAssert(_) -> true
-    RBackref(_) -> true
-    RLook(_, _) -> true
+    RChar(_), RAny, RSet(_) -> false
+    RAssert(_), RBackref(_), RLook(_, _) -> true
     RConcat(items) -> items.all({ x -> canBeEmpty(x) })
     RAlt(options) -> options.any({ x -> canBeEmpty(x) })
     RSave(_, inner) -> canBeEmpty(inner)
@@ -772,15 +797,23 @@ private fn canBeEmpty(node: RegexNode): Bool = match node {
 // ---- Matching ----
 
 // Runs a program on [text]. The backtracking is done with a stack, not recursion, so long texts are fine: each entry
-// is three numbers, a place to go back to (pc, position) or a slot or register to put back as it was
-protected class RegexMatcher(let program: RegexProgram, let text: List<Char>) {
+// is three numbers, a place to go back to (pc, position) or a slot or register to put back as it was. A search that
+// takes many steps starts to keep where it has been (see RegexSeen), so (a+)+b isn't slow on a text of only a's
+protected class RegexMatcher(let program: RegexProgram, let text: List<Char>, let regex: Regex? = null, let source: String = "") {
     var slots = mutableListOf<Int>()
     var registers = mutableListOf<Int>()
+    // The steps this search has taken, and where it has been, once they're many
     var steps = 0
+    var seen: RegexSeen? = null
 
     // A match at or after [from]
     fn search(from: Int): Bool {
+        if program.code.isEmpty() {
+            return hosted(from, false)
+        }
         var at = from
+        steps = 0
+        seen = null
         let first = firstChar()
         while at <= text.size {
             if first != null && !program.ignoreCase {
@@ -798,6 +831,23 @@ protected class RegexMatcher(let program: RegexProgram, let text: List<Char>) {
             at += 1
         }
         return false
+    }
+
+    // A match of the whole text
+    fn matchesWhole(): Bool {
+        if program.code.isEmpty() {
+            return hosted(0, true)
+        }
+        steps = 0
+        seen = null
+        return runAt(0, true)
+    }
+
+    // The match that zyn run's own copy of this engine finds, which isn't interpreted
+    private fn hosted(from: Int, whole: Bool): Bool {
+        let r = regex ?? return false
+        slots = (__hostRegexFind(r.pattern, r.ignoreCase, r.multiline, source, from, whole) ?? []).toMutableList()
+        return slots.isNotEmpty()
     }
 
     // The character every match starts with, if the pattern starts with one
@@ -824,11 +874,14 @@ protected class RegexMatcher(let program: RegexProgram, let text: List<Char>) {
         for _ in 0..<program.registers {
             registers.add(-1)
         }
-        return run(program.code, start, whole)
+        return run(program.code, start, whole, true)
     }
 
-    fn run(code: List<RegexInst>, start: Int, whole: Bool): Bool {
+    // [main]: this is the whole pattern, not a lookahead. Where one start's search has been counts for the next start's
+    fn run(code: List<RegexInst>, start: Int, whole: Bool, main: Bool): Bool {
         let stack = mutableListOf(0, start, 0)
+        var been = if main { seen } else { null }
+        let many = 10000 + 32 * text.size
         while stack.isNotEmpty() {
             let extra = stack.removeAt(stack.size - 1)
             var pos = stack.removeAt(stack.size - 1)
@@ -871,10 +924,20 @@ protected class RegexMatcher(let program: RegexProgram, let text: List<Char>) {
                         }
                     }
                     ISplit(first, second) -> {
-                        stack.add(second)
-                        stack.add(pos)
-                        stack.add(0)
-                        pc = first
+                        if been == null && steps > many {
+                            been = RegexSeen(code, program, text.size, main)
+                            if main {
+                                seen = been
+                            }
+                        }
+                        if been != null && been.again(pc, pos, registers, slots) {
+                            alive = false
+                        } else {
+                            stack.add(second)
+                            stack.add(pos)
+                            stack.add(0)
+                            pc = first
+                        }
                     }
                     IJump(to) -> pc = to
                     ISave(slot) -> {
@@ -920,7 +983,7 @@ protected class RegexMatcher(let program: RegexProgram, let text: List<Char>) {
                     }
                     ILook(sub, negated) -> {
                         let saved = slots.toList()
-                        let found = run(sub, pos, false)
+                        let found = run(sub, pos, false, false)
                         if found && negated {
                             restore(saved)
                         } else if found {
@@ -1008,7 +1071,7 @@ protected class RegexMatcher(let program: RegexProgram, let text: List<Char>) {
     }
 
     // The match found, from the slots
-    fn result(source: String): RegexMatch {
+    fn result(): RegexMatch {
         let groups = mutableListOf<String?>()
         for g in 0..<program.groups {
             let from = slots[g * 2]
@@ -1017,6 +1080,251 @@ protected class RegexMatcher(let program: RegexProgram, let text: List<Char>) {
         }
         return RegexMatch(groups[0] ?? "", slots[0], slots[1], groups, program.names)
     }
+}
+
+// Where a long search has been: the pattern's splits, each with the place in the text and what else decides whether the
+// rest of the pattern matches from there. That's whether a loop's body has matched anything yet, and the text of groups
+// that back-references name. It's the same every time, so coming back to one is a dead end
+protected class RegexSeen(code: List<RegexInst>, let program: RegexProgram, textSize: Int, main: Bool) {
+    // Each split's number, by its place in the code
+    let numbers: List<Int> = numbered(code)
+    let splits: Int = code.count({ inst -> inst is ISplit })
+    // Without back-references: a bit for each split, place and state of the loops. (Lookaheads are short, and there can be
+    // one at each place, so theirs aren't worth making)
+    let width: Int = if program.registers <= 6 { splits shl program.registers } else { 0 }
+    let simple: Bool = main && program.refs.isEmpty() && width > 0 && width * (textSize + 1) < 500000000
+    let bits: MutableList<Int> = if simple { emptyBits(width * (textSize + 1) / 62 + 1) } else { mutableListOf<Int>() }
+    let others = mutableSetOf<List<Int>>()
+
+    // True if the search has been here; from now on it has
+    fn again(pc: Int, pos: Int, registers: List<Int>, slots: List<Int>): Bool {
+        var loops = 0
+        for r in 0..<registers.size {
+            if registers[r] == pos {
+                loops = loops or (1 shl (r % 62))
+            }
+        }
+        if simple {
+            let bit = pos * width + numbers[pc] * (1 shl program.registers) + loops
+            let mask = 1 shl (bit % 62)
+            let word = bits[bit / 62]
+            if word and mask != 0 {
+                return true
+            }
+            bits[bit / 62] = word or mask
+            return false
+        }
+        let key = mutableListOf(pc, pos, loops)
+        for r in 62..<registers.size {
+            key.add(if registers[r] == pos { 1 } else { 0 })
+        }
+        for group in program.refs {
+            key.add(slots[group * 2])
+            key.add(slots[group * 2 + 1])
+        }
+        if others.contains(key) {
+            return true
+        }
+        // Forgetting some only means they're tried again
+        if others.size > 1000000 {
+            others.clear()
+        }
+        others.add(key)
+        return false
+    }
+}
+
+private fn numbered(code: List<RegexInst>): List<Int> {
+    var n = 0
+    return code.map({ inst ->
+        n += if inst is ISplit { 1 } else { 0 }
+        n - 1
+    })
+}
+
+private fn emptyBits(size: Int): MutableList<Int> {
+    let bits = mutableListOf<Int>()
+    for _ in 0..<size {
+        bits.add(0)
+    }
+    return bits
+}
+
+// ---- For zyn run ----
+
+// What a Regex that's interpreted needs to know of the compiled one: how many groups it has, and the named ones' numbers
+fn __regexGroups(regex: Regex): Int = regex.program.groups
+
+fn __regexNames(regex: Regex): Map<String, Int> = regex.program.names
+
+// Finds matches in [text], at or after a place or of the whole text: where the match and each group start and end (-1 for
+// a group that took no part), or nothing without a match
+fn __regexFinder(regex: Regex, text: String): (Int, Bool) -> List<Int> {
+    let m = regex.matcher(text)
+    return { start, whole -> if (if whole { m.matchesWhole() } else { m.search(start) }) { m.slots.toList() } else { [] } }
+}
+
+// ---- Slow patterns ----
+
+// The part of [pattern] that can make a match take very long on some texts, or null. It's a repeat like (a+)+ that can
+// match one text in many ways, all of which are tried when the rest doesn't match. This engine keeps where a search has
+// been, so here that takes a back-reference to a group inside the repeat. [everyWay]: for engines that don't, like Java's.
+// (zyn check and editors warn about these)
+fn __slowRegex(pattern: String, everyWay: Bool = false): String? {
+    let chars = pattern.toList()
+    let parser = RegexParser(chars)
+    if parser.parse() is Err {
+        return null
+    }
+    let named = (parser.backrefs + parser.namedRefs.map({ n -> parser.names[n] ?? 0 })).toSet()
+    if named.isEmpty() && !everyWay {
+        return null
+    }
+    for r in parser.repeats {
+        match r.node {
+            RRepeat(inner, _, max, _) if (max == -1 || max >= 10) && (everyWay || hasGroup(inner, named)) && matchesManyWays(inner, parser.ignoreCase) -> {
+                return pattern.substring(r.start, r.end)
+            }
+            _ -> {}
+        }
+    }
+    return null
+}
+
+private fn hasGroup(node: RegexNode, groups: Set<Int>): Bool = match node {
+    RSave(group, inner) -> groups.contains(group) || hasGroup(inner, groups)
+    RConcat(items) -> items.any({ x -> hasGroup(x, groups) })
+    RAlt(options) -> options.any({ x -> hasGroup(x, groups) })
+    RRepeat(inner, _, _, _) -> hasGroup(inner, groups)
+    _ -> false
+}
+
+// True if a repeat of [body] can match some text in more than one way, so that each longer text has many more ways.
+// Two searches go through the repeat side by side, over the same text: they must not part and meet again
+private fn matchesManyWays(body: RegexNode, ignoreCase: Bool): Bool {
+    let compiler = RegexCompiler([])
+    let code = mutableListOf<RegexInst>()
+    compiler.loop(code, smaller(body), true)
+    code.add(IMatch)
+    let places = code.indices.filter({ pc -> readsChar(code[pc]) })
+    if places.size > 150 {
+        return false
+    }
+    let matcher = RegexMatcher(RegexProgram(code, 1, 0, [:], ignoreCase, false, false, []), [])
+    let samples = sampleChars(code)
+    let accepts = places.map({ pc -> samples.map({ c -> match code[pc] {
+        IChar(x) -> matcher.sameChar(c, x)
+        IAny -> c != '\n'
+        ISet(set) -> matcher.inSet(set, c)
+        _ -> false
+    } }) })
+    let number = mutableMapOf<Int, Int>()
+    for i in 0..<places.size {
+        number[places[i]] = i
+    }
+    let next = places.map({ pc ->
+        let found = mutableListOf<Int>()
+        placesFrom(code, pc + 1, [], mutableMapOf<Int, Int>(), found)
+        found.map({ to -> number[to] ?? 0 })
+    })
+    let seen = mutableSetOf<Int>()
+    let queue = mutableListOf<Int>()
+    let reach = { a: Int, b: Int ->
+        let pair = if a < b { a * places.size + b } else { b * places.size + a }
+        if !seen.contains(pair) {
+            seen.add(pair)
+            queue.add(pair)
+        }
+    }
+    for to in next {
+        if to.distinct().size < to.size {
+            return true
+        }
+        for a in to {
+            for b in to {
+                if a < b {
+                    reach(a, b)
+                }
+            }
+        }
+    }
+    while queue.isNotEmpty() {
+        let pair = queue.removeLast()
+        let a = pair / places.size
+        let b = pair % places.size
+        if samples.indices.any({ k -> accepts[a][k] && accepts[b][k] }) {
+            for x in next[a] {
+                for y in next[b] {
+                    if x == y {
+                        return true
+                    }
+                    reach(x, y)
+                }
+            }
+        }
+    }
+    return false
+}
+
+// [node] with its counted repeats made short: x\{20,50\} can match in as many ways as x\{2,3\}
+private fn smaller(node: RegexNode): RegexNode = match node {
+    RConcat(items) -> RConcat(items.map({ x -> smaller(x) }))
+    RAlt(options) -> RAlt(options.map({ x -> smaller(x) }))
+    RSave(group, inner) -> RSave(group, smaller(inner))
+    RRepeat(inner, min, max, greedy) -> {
+        let low = if min > 2 { 2 } else { min }
+        let high = if low + 1 > 2 { low + 1 } else { 2 }
+        RRepeat(smaller(inner), low, if max == -1 { -1 } else if max == min { low } else if max < high { max } else { high }, greedy)
+    }
+    _ -> node
+}
+
+private fn readsChar(inst: RegexInst): Bool = inst is IChar || inst is IAny || inst is ISet
+
+// The instructions that read the next character after the search is at [pc], once for each way to get there (twice at
+// most). [marks]: the loops whose body has matched nothing yet
+private fn placesFrom(code: List<RegexInst>, pc: Int, marks: List<Int>, visits: MutableMap<Int, Int>, found: MutableList<Int>) {
+    let before = visits[pc] ?? 0
+    if before >= 2 {
+        return
+    }
+    visits[pc] = before + 1
+    match code[pc] {
+        IChar(_), IAny, ISet(_) -> found.add(pc)
+        ISplit(first, second) -> {
+            placesFrom(code, first, marks, visits, found)
+            placesFrom(code, second, marks, visits, found)
+        }
+        IJump(to) -> placesFrom(code, to, marks, visits, found)
+        IMark(register) -> placesFrom(code, pc + 1, marks + [register], visits, found)
+        ICheck(register) -> if !marks.contains(register) {
+            placesFrom(code, pc + 1, marks, visits, found)
+        }
+        IMatch -> {}
+        _ -> placesFrom(code, pc + 1, marks, visits, found)
+    }
+}
+
+// Characters that tell [code]'s classes apart: those it names with the ones just outside its ranges, and one of each kind
+private fn sampleChars(code: List<RegexInst>): List<Char> {
+    let chars = "aZ5_ \n-é".toMutableList()
+    for inst in code {
+        match inst {
+            IChar(c) -> chars.add(c)
+            ISet(set) -> {
+                chars.addAll(set.singles)
+                for c in set.ranges {
+                    chars.add(c)
+                    if c.code > 0 && c.code < 55000 {
+                        chars.add((c.code - 1).toChar())
+                        chars.add((c.code + 1).toChar())
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+    return chars.distinct()
 }
 
 private fn isWordChar(c: Char): Bool = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
@@ -1036,9 +1344,17 @@ tag fn re(parts: List<String> where regexParts(it), values: List<Any?>): Regex {
     return Regex(pattern.toString())
 }
 
-// The text parts of re"...": true if they make a regex (with a letter where each value goes), or else it stops
-// with what's wrong
-private fn regexParts(parts: List<String>): Bool = match compileRegex(parts.joinToString("x"), false, false) {
-    Ok(_) -> true
-    Err(message) -> panic("Invalid regex \"{parts.joinToString("\{...\}")}\": {message}")
+// The text parts of re"...": true if they make a regex, or else it stops with what's wrong
+private fn regexParts(parts: List<String>): Bool {
+    let problem = __regexProblem(parts)
+    if problem != null {
+        panic(problem)
+    }
+    return true
+}
+
+// What's wrong with the text parts of re"..." (with a letter where each value goes), or null. The compiler asks this
+fn __regexProblem(parts: List<String>): String? = match compileRegex(parts.joinToString("x"), false, false) {
+    Ok(_) -> null
+    Err(message) -> "Invalid regex \"{parts.joinToString("\{...\}")}\": {message}"
 }

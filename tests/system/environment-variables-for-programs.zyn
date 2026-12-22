@@ -1,0 +1,23 @@
+// runCommand, runAttached and startProcess give a program this one's environment variables, with some changed
+
+import std.concurrent.{spawn}
+import std.process.{runAttached, runCommand, startProcess}
+
+fn shown(env: Map<String, String?>): String = runCommand(["sh", "-c", "echo [$ZYN_ONE] [$ZYN_TWO] [$HOME]"], env = env).unwrap().output.trim()
+
+fn main() {
+    println(shown(["ZYN_ONE": "a b", "ZYN_TWO": "x=\"y\"", "HOME": null]))
+    println(shown(["HOME": "/h"]))
+    println(runAttached(["sh", "-c", "echo attached [$ZYN_ONE]"], env = ["ZYN_ONE": "é"]))
+    let started = startProcess(["sh", "-c", "echo started [$ZYN_ONE]"], env = ["ZYN_ONE": ""]).unwrap()
+    println(started.readLine())
+    println(started.wait())
+    println(runCommand(["echo"], env = ["A=B": "c"]))
+    println(startProcess(["echo"], env = ["": "c"]).isErr())
+
+    // Tasks that start programs at the same time, in their own folders: none waits for another's output to end
+    let tasks = (1..8).toList().map({ i -> spawn {
+        runCommand(["sh", "-c", "sleep 0.0{i}; basename \"$PWD\"; echo {i}"], folder = if i % 2 == 0 { ".." } else { "../.." }).unwrap().output.trim().replace("\n", " ").takeLast(1)
+    } })
+    println(tasks.map({ t -> t.await() }))
+}

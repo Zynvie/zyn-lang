@@ -34,8 +34,7 @@ private fn plainOf(node: __SchemaNode, value: Any?, reveal: Bool): Any? {
     match sameAs(node.kind) {
         "Nullable" -> return plainOf(node.parts[0], value, reveal)
         "Secret" -> return plainOf(node.parts[0], revealed(value, reveal), reveal)
-        "Char" -> return "{value}"
-        "Text" -> return "{value}"
+        "Char", "Text" -> return "{value}"
         "Any" -> return anyPlain(value, reveal)
         "List" -> {
             let items = mutableListOf<Any?>()
@@ -363,15 +362,11 @@ private fn quoted(text: String): String =
 
 // What a node wants, for errors: "an Int", "a list", "one of "Admin", "Guest""
 private fn wanted(node: __SchemaNode): String = match node.kind {
-    "Nullable" -> wanted(node.parts[0])
-    "Distinct" -> wanted(node.parts[0])
-    "Secret" -> wanted(node.parts[0])
+    "Nullable", "Distinct", "Secret" -> wanted(node.parts[0])
     "Int" -> "an Int"
     "Text" -> if "AEIOU".contains(node.name[0]) { "an {node.name}" } else { "a {node.name}" }
-    "List" -> "a list"
-    "Set" -> "a list"
-    "Map" -> "a map"
-    "Data" -> "a map"
+    "List", "Set" -> "a list"
+    "Map", "Data" -> "a map"
     "Enum" -> {
         let cases = node.members()
         if cases.size <= 6 {

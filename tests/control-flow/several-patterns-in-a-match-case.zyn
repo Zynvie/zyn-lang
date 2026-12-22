@@ -1,0 +1,95 @@
+// A match case with several patterns: 1, 2 -> ...
+
+enum Shape { Circle(r: Int), Square(side: Int), Rect(w: Int, h: Int), Dot }
+enum Color { Red, Green, Blue }
+data P(x: Int, y: Int)
+
+fn few(n: Int): String = match n {
+    0 -> "none"
+    1, 2 -> "few"
+    3..5, 10 -> "some"
+    x if x < 0 -> "negative {x}"
+    _ -> "many"
+}
+
+fn size(s: Shape): Int = match s {
+    Circle(r), Square(r) -> r
+    Rect(w, _) if w > 100 -> 100
+    Rect(_, _), Dot -> 0
+}
+
+fn warm(c: Color): Bool = match c {
+    Red -> true
+    Green, Blue -> false
+}
+
+fn text(x: Int | String | Bool | Float): String = match x {
+    is Int, is Float -> "number {x}"
+    is String -> "text {x.length}"
+    b: Bool -> "bool {b}"
+}
+
+fn first(items: List<Int>): Int = match items {
+    [a], [a, _], [_, _, a] -> a
+    [] -> -1
+    _ -> -2
+}
+
+fn later(f: () -> Int): () -> Int = f
+
+fn lambdas(s: Shape): () -> Int = match s {
+    Circle(n),
+    Square(n) -> later({ n * 2 })
+    Rect(a, b), Rect(b, a) if a > b -> later({ a - b })
+    _ -> later({ 0 })
+}
+
+fn maybe(n: Int?): String = match n {
+    null, 0 -> "nothing"
+    1, 2 -> "small"
+    _ -> "big {n + 1}"
+}
+
+fn either(x: Int | String | Bool?): String = match x {
+    null, is Bool -> "x"
+    is Int, is String -> "{x}"
+}
+
+fn suffix(s: String): String = match s {
+    "a" + rest, rest + "z", rest -> rest
+}
+
+fn quit(cmd: String): Bool = match cmd {
+    "q", "quit", "exit", -> true
+    _ -> false
+}
+
+fn main() {
+    println([0, 1, 2, 3, 6, 10, -4].map({ n -> few(n) }))
+    println([Circle(3), Square(4), Rect(200, 1), Rect(1, 2), Dot].map({ s -> size(s) }))
+    println(Color.entries.map({ c -> warm(c) }))
+    println(text(4))
+    println(text(4.5))
+    println(text("abc"))
+    println(text(true))
+    println([[1], [2, 3], [4, 5, 6], [], [1, 2, 3, 4]].map({ l -> first(l) }))
+    println([Circle(3), Square(4), Rect(5, 1), Rect(1, 6), Dot].map({ s -> lambdas(s)() }))
+    println([null, 0, 1, 2, 7].map({ n -> maybe(n) }))
+    println(either(null) + either(true) + either(5) + either("t"))
+    println(suffix("abc") + suffix("xyz") + suffix("mm"))
+    println(quit("quit"))
+    println(quit("no"))
+    match 5 {
+        1, 5 -> println("one or five")
+        _ -> {}
+    }
+    var total = 0
+    for i in 0..10 {
+        match i {
+            2, 4 -> continue
+            7, 8 -> break
+            _ -> total += i
+        }
+    }
+    println(total)
+}

@@ -277,6 +277,20 @@ The `.` in `ext` matches only a `.`, as `escapeRegex` would make it. A wrong pat
 | `x(?=y)`, `x(?!y)` | `x` followed by `y`; not followed by it |
 | `(?i)` | Ignore case (or `Regex(pattern, ignoreCase = true)`) |
 
+### Slow patterns
+
+In many languages, a pattern like `(a+)+c` can take minutes on a short text: the `a`s can be split up in very many ways, and all of them are tried when there's no `c`. Zyn's engine remembers where it has been, so the time a search takes only grows with the text's length:
+
+```zyn
+import std.regex.{re}
+
+println(re"(a+)+c".containsMatchIn("a".repeat(10000)))
+```
+
+Only a back-reference to a group in such a repeat, as in `(a+)+\1`, still has to try them all. `zyn check`, `zyn build` and editors warn about those (`slow-regex`), and about every such pattern given to Java's `Pattern.compile`, whose engine has no protection. A pattern whose repeats multiply to more than 100,000 steps, like `(a{1000}){1000}`, isn't accepted.
+
+### Patterns from users
+
 A wrong pattern stops the program with what's wrong; `parseRegex(pattern)` gives a `Result` instead, for patterns that come from users. `escapeRegex(text)` makes a pattern that matches just `text`.
 
 ## Comparing

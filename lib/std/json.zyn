@@ -628,9 +628,18 @@ private fn inJsonString(text: String, inside: Bool): Bool {
     return inString
 }
 
-// The text parts of json"...": true if they make JSON (with 0, or x in a string, where each value goes), or else
-// it stops with what's wrong
+// The text parts of json"...": true if they make JSON, or else it stops with what's wrong
 private fn jsonParts(parts: List<String>): Bool {
+    let problem = __jsonProblem(parts)
+    if problem != null {
+        panic(problem)
+    }
+    return true
+}
+
+// What's wrong with the text parts of json"..." (with 0, or x in a string, where each value goes), or null. The compiler
+// asks this
+fn __jsonProblem(parts: List<String>): String? {
     let text = StringBuilder()
     var inString = false
     for i in 0..<parts.size {
@@ -641,7 +650,7 @@ private fn jsonParts(parts: List<String>): Bool {
         }
     }
     return match parseJson(text.toString()) {
-        Ok(_) -> true
-        Err(message) -> panic("Invalid JSON: {message}")
+        Ok(_) -> null
+        Err(message) -> "Invalid JSON: {message}"
     }
 }

@@ -250,6 +250,11 @@ class TreePrinter {
                     pattern("rest", rest)
                 }
             }
+            OrPattern(patterns, p) -> node(label, "either {at(p)}") {
+                for a in patterns {
+                    pattern("", a)
+                }
+            }
             StringPattern(prefix, rest, suffix, p, _) -> node(label, "text {prefix} + .. + {suffix} {at(p)}") {
                 pattern("rest", rest)
             }
@@ -345,7 +350,7 @@ class TreePrinter {
                 annotations(c.annotations)
             }
             InitBlock(body, p, _) -> node(label, "Init {at(p)}") { block("body", body) }
-            ImportStmt(path, names, p, _, java, aliases) -> {
+            ImportStmt(path, names, p, _, java, aliases, _) -> {
                 let list = if names == null { "none" } else { "[" + names.map { n -> n.name + at(n.pos) + aliasText(aliases, n.name) }.joinToString(", ") + "]" }
                 let whole = if names == null { aliasText(aliases, path.last()) } else { "" }
                 let kind = if java { "JavaImport" } else { "Import" }

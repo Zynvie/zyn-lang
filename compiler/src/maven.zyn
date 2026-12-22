@@ -311,12 +311,7 @@ data Resolution(artifacts: List<LockedArtifact>, roots: List<DepNode>)
 
 // The extension and classifier of an artifact of a dependency [type] (as Maven's type registry says)
 fn extensionOf(type: String): String = match type {
-    "maven-plugin" -> "jar"
-    "ejb" -> "jar"
-    "ejb-client" -> "jar"
-    "test-jar" -> "jar"
-    "javadoc" -> "jar"
-    "java-source" -> "jar"
+    "maven-plugin", "ejb", "ejb-client", "test-jar", "javadoc", "java-source" -> "jar"
     _ -> type
 }
 
@@ -518,8 +513,7 @@ class Maven(let repositories: List<Repository>, let offline: Bool, let update: B
             let local = "{localRepository()}/{folder}/maven-metadata-{repo.name}.xml"
             if !offline && !repo.url.startsWith("file:") {
                 match fetchFrom(repo, "{folder}/maven-metadata.xml", local) {
-                    Ok(_) -> {}
-                    Err(_) -> {}
+                    Ok(_), Err(_) -> {}
                 }
             }
             let text = readFile(local).getOrElse("")

@@ -1,0 +1,48 @@
+// Regexes in programs that zyn run interprets: std.regex's engine, compiled into zyn, does the matching. Interpreting it
+// too would take hundreds of times longer
+
+import std.regex.{Regex, __regexFinder, __regexGroups, __regexNames, parseRegex}
+
+// The regexes the program has used, or what's wrong with them, by their flags and pattern
+let regexes = mutableMapOf<String, Result<Regex, String>>()
+
+// Where the last search was, as findAll looks through one text again and again
+var lastRegex: Regex? = null
+var lastText = ""
+var lastFinder: ((Int, Bool) -> List<Int>)? = null
+
+private fn regexOf(pattern: String, ignoreCase: Bool, multiline: Bool): Result<Regex, String> {
+    let key = "{ignoreCase} {multiline} {pattern}"
+    let known = regexes[key]
+    if known != null {
+        return known
+    }
+    let made = parseRegex(pattern, ignoreCase, multiline)
+    regexes[key] = made
+    return made
+}
+
+// [what's wrong with the pattern], or [how many groups it has, their names' numbers]
+fn hostRegex(pattern: String, ignoreCase: Bool, multiline: Bool): List<Any?> = match regexOf(pattern, ignoreCase, multiline) {
+    Err(message) -> [message]
+    Ok(regex) -> {
+        let names = mutableMapOf<Any?, Any?>()
+        for name, number in __regexNames(regex) {
+            names[name] = number
+        }
+        [__regexGroups(regex), names]
+    }
+}
+
+// Where the match and its groups are in [text], or nothing without one
+fn hostRegexFind(pattern: String, ignoreCase: Bool, multiline: Bool, text: String, start: Int, whole: Bool): List<Int> {
+    let regex = match regexOf(pattern, ignoreCase, multiline) {
+        Ok(r) -> r
+        Err(_) -> return []
+    }
+    let finder = if regex == lastRegex && text == lastText { lastFinder } else { null } ?? __regexFinder(regex, text)
+    lastRegex = regex
+    lastText = text
+    lastFinder = finder
+    return finder(start, whole)
+}

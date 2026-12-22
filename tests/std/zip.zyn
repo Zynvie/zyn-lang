@@ -1,0 +1,54 @@
+// Zips and gzip in memory
+
+import std.zip.{ZipBuilder, gunzip, gzip, parseZip}
+
+fn main() {
+    let made = ZipBuilder().addText("a.txt", "a".repeat(100)).add("raw", bytesOf(1, 2, 3)).addText("docs/é.md", "# Hé").toBytes()
+    let zip = parseZip(made).unwrap()
+    println(zip)
+    println(zip.entries.map({ e -> "{e.name} {e.size} {e.compressedSize < e.size} {e.isFolder}" }))
+    println(zip.read("raw"))
+    println(zip.readText("docs/é.md"))
+    println(zip.readText("a.txt").unwrap().length)
+    println(zip.readText("b.txt"))
+    println("raw" in zip)
+    println("b.txt" in zip)
+    // The same files always make the same zip
+    println(made == ZipBuilder().addText("a.txt", "a".repeat(100)).add("raw", bytesOf(1, 2, 3)).addText("docs/é.md", "# Hé").toBytes())
+    // Something may come before a zip
+    println(parseZip("a program".toBytes() + made).unwrap().read("raw"))
+    println(parseZip(ZipBuilder().toBytes()).unwrap().names)
+
+    // What's wrong with one
+    println(parseZip(bytesOf()))
+    println(parseZip(made.take(100)))
+    let broken = made.take(36) + bytesOf(made[36] xor 255) + made.drop(37)
+    println(parseZip(broken).unwrap().read("a.txt"))
+    println(parseZip(broken).unwrap().read("raw"))
+    println(runCatching({ ZipBuilder().addText("../a", "") }))
+    println(runCatching({ ZipBuilder().addText("/a", "") }))
+    println(runCatching({ ZipBuilder().addText("a", "").addText("a", "") }))
+
+    // Data of many kinds comes back as it was
+    let mixed = ByteBuilder()
+    var n = 1
+    for i in 0..<60000 {
+        n = (n * 1103515245 + 12345) and 0x7FFFFFFF
+        mixed.addByte(if i % 3000 < 1000 { n shr 16 and 255 } else if i % 3000 < 2000 { i / 7 and 255 } else { 65 + (n shr 16) % 4 })
+    }
+    for bytes in [mixed.toBytes(), "x".repeat(100000).toBytes(), bytesOf(7), bytesOf()] {
+        let packed = gzip(bytes)
+        println("{bytes.size} {packed.size < bytes.size} {gunzip(packed) == Ok(bytes)}")
+    }
+
+    // gzip
+    let g = gzip("hello gzip ".repeat(5000).toBytes())
+    println(gunzip(g + gzip("more".toBytes())).unwrap().size)
+    println(gunzip(g, maxSize = 1000))
+    println(gunzip(g, maxSize = 55000).isOk())
+    println(gunzip(g.take(g.size - 9)))
+    println(gunzip(g.take(g.size - 1) + bytesOf(9)))
+    println(gunzip("this is plain text".toBytes()))
+    // One that gzip made, with a file name in it
+    println(gunzip(bytesOf(31, 139, 8, 8, 0, 0, 0, 0, 0, 3, 97, 46, 116, 120, 116, 0, 203, 72, 205, 201, 201, 231, 2, 0, 32, 48, 58, 54, 6, 0, 0, 0)).map({ b -> b.decodeToString() }))
+}

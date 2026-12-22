@@ -253,8 +253,7 @@ fn defaultText(e: Expr): String {
             _ -> "…"
         }
         Unary(op, operand, _, _) -> match operand {
-            IntLit(_, _, _) -> op.text + defaultText(operand)
-            FloatLit(_, _, _) -> op.text + defaultText(operand)
+            IntLit(_, _, _), FloatLit(_, _, _) -> op.text + defaultText(operand)
             _ -> "…"
         }
         ListLit(items, _, _) -> if items.isEmpty() { "[]" } else { "[…]" }
@@ -1898,12 +1897,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         // Declared in Zyn code: its comment
         let decl = match node {
             StmtNode(s) -> match s {
-                FnDecl(_) -> s.pos()
-                LetStmt(_) -> s.pos()
-                ClassDecl(_) -> s.pos()
-                DataDecl(_) -> s.pos()
-                EnumDecl(_) -> s.pos()
-                TypeAliasDecl(_) -> s.pos()
+                FnDecl(_), LetStmt(_), ClassDecl(_), DataDecl(_), EnumDecl(_), TypeAliasDecl(_) -> s.pos()
                 _ -> c.definitions[node.pos()]
             }
             VariantNode(v) -> v.pos
@@ -2566,7 +2560,7 @@ class LanguageServer(let output: (Json) -> Unit) {
             return if java != null { jarray(javaClassReferences(uri, java)) } else { jarray([]) }
         }
         let withDeclaration = params.get("context")?.get("includeDeclaration")?.bool() != false
-        let found = projectIndex(uri).of(key).filter({ o -> withDeclaration || !o.isDeclaration })
+        let found = projectIndex(uri).usesOf(key).filter({ o -> withDeclaration || !o.isDeclaration })
             .sortedBy({ o -> o.col }).sortedBy({ o -> o.line }).sortedBy({ o -> o.uri })
         return jarray(found.map({ o -> location(o) }))
     }
@@ -2675,11 +2669,7 @@ class LanguageServer(let output: (Json) -> Unit) {
         let out = mutableListOf<Json>()
         for s in statements {
             let local = match s {
-                FnDecl(_) -> documentSymbol(a, s, false)
-                ClassDecl(_) -> documentSymbol(a, s, false)
-                DataDecl(_) -> documentSymbol(a, s, false)
-                EnumDecl(_) -> documentSymbol(a, s, false)
-                TypeAliasDecl(_) -> documentSymbol(a, s, false)
+                FnDecl(_), ClassDecl(_), DataDecl(_), EnumDecl(_), TypeAliasDecl(_) -> documentSymbol(a, s, false)
                 _ -> null
             }
             if local != null {
@@ -3064,15 +3054,8 @@ class LanguageServer(let output: (Json) -> Unit) {
             _ -> false
         } })
         let script = program.find({ s -> match s {
-            FnDecl(_) -> false
-            LetStmt(_) -> false
-            DataDecl(_) -> false
-            EnumDecl(_) -> false
-            ClassDecl(_) -> false
-            TypeAliasDecl(_) -> false
-            ImportStmt(_, _, _, _, _, _) -> false
-            CImportStmt(_, _, _, _, _) -> false
-            FileAnnotation(_, _) -> false
+            FnDecl(_), LetStmt(_), DataDecl(_), EnumDecl(_), ClassDecl(_), TypeAliasDecl(_) -> false
+            ImportStmt(_, _, _, _, _, _, _), CImportStmt(_, _, _, _, _), FileAnnotation(_, _) -> false
             TestDecl(_, _, _, _) -> false
             _ -> true
         } })
@@ -3298,11 +3281,13 @@ class LanguageServer(let output: (Json) -> Unit) {
         if keywords.containsKey(name) || name == "init" {
             requestFailed("'{name}' is a keyword")
         }
-        let occurrences = projectIndex(uri).of(key)
+        // A name given by an import, `Point as P`, is only this file's
+        let isAlias = projectIndex(uri).aliases.containsKey(key)
+        let occurrences = projectIndex(uri).of(key).filter({ o -> !isAlias || o.uri == uri })
         // A top-level declaration can't take the name of another one in the same file
         let programs = projectPrograms[projectOf(fileOf(uri))?.project?.dir ?? ""] ?? mutableMapOf<String, List<Stmt>>()
         let topLevel = programs[key.uri] ?? current(key.uri)?.program ?? []
-        if topLevel.any({ s -> s.pos().line == key.line && s.pos().col == key.col }) {
+        if !isAlias && topLevel.any({ s -> s.pos().line == key.line && s.pos().col == key.col }) {
             let clash = topLevel.find({ s -> match s {
                 FnDecl(d) -> d.name == name && d.receiver == null
                 LetStmt(d) -> d.name == name
@@ -3649,7 +3634,8 @@ class LanguageServer(let output: (Json) -> Unit) {
         let links = mutableListOf<Json>()
         for stmt in a.program {
             match stmt {
-                ImportStmt(path, _, p, _, java, _) -> {
+                ImportStmt(asked, askedNames, p, _, java, _, lastPos) -> {
+                    let path = a.loader.importOf(asked, askedNames, lastPos, a.file).path
                     let std = if path[0] == "std" { stdSourceFile(path.joinToString("/") + ".zyn") } else { null }
                     let file = std ?? normalize(absolutePath(a.baseDir + "/" + path.joinToString("/") + ".zyn"))
                     if java || !fileExists(file) || p.line - 1 >= lines.size {
@@ -5931,9 +5917,7 @@ fn suppressions(a: Analysis, lines: List<String>, code: String, line: Int): List
         searching = false
         for s in candidates {
             let inside = match s {
-                FnDecl(_) -> true
-                ClassDecl(_) -> true
-                LetStmt(_) -> true
+                FnDecl(_), ClassDecl(_), LetStmt(_) -> true
                 _ -> false
             }
             if inside && s.pos().line <= line && lastLineOf(s) >= line {

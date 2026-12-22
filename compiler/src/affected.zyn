@@ -5,6 +5,7 @@
 
 import std.fs.{fileExists, isDirectory, readFile}
 import std.process.{runCommand}
+import syntax.token.{Pos}
 import syntax.ast.{Stmt, ImportStmt}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
@@ -23,7 +24,8 @@ fn filesRead(file: String, root: String, libraries: Map<String, String>): Set<St
     let queue = mutableListOf(Pair(start, relativeTo(start, root) ?? start))
     while queue.isNotEmpty() {
         let next = queue.removeAt(queue.size - 1)
-        for path in importsOf(next.first) {
+        for asked in importsOf(next.first) {
+            let path = loader.importOf(asked, null, Pos(1, 1, ""), next.second).path
             if path[0] == "std" {
                 continue
             }
@@ -46,7 +48,7 @@ fn importsOf(file: String): List<List<String>> {
     for text in texts {
         for s in tolerantParse(text, file) {
             match s {
-                ImportStmt(path, _, _, _, java, _) -> if !java {
+                ImportStmt(path, _, _, _, java, _, _) -> if !java {
                     out.add(path)
                 }
                 _ -> {}

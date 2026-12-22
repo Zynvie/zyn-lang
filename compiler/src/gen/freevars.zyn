@@ -76,12 +76,7 @@ fn runsUnnamed(f: FnNode): Bool = f.isOperator || f.isInfix || f.isTag || ["toSt
 
 // True if a let with this value runs no code of the program's
 fn isPlain(e: Expr): Bool = match e {
-    IntLit(_, _, _) -> true
-    FloatLit(_, _, _) -> true
-    StringLit(_, _, _) -> true
-    CharLit(_, _, _) -> true
-    BoolLit(_, _, _) -> true
-    NullLit(_, _) -> true
+    IntLit(_, _, _), FloatLit(_, _, _), StringLit(_, _, _), CharLit(_, _, _), BoolLit(_, _, _), NullLit(_, _) -> true
     ListLit(items, _, _) -> items.all({ x -> isPlain(x) })
     MapLit(entries, _, _) -> entries.all({ x -> isPlain(x.key) && isPlain(x.value) })
     _ -> false
@@ -163,10 +158,7 @@ fn earlyLets(statements: List<Stmt>): MutableMap<Int, Bool> {
     for s in statements {
         let runs = match s {
             LetStmt(d) -> !isPlain(d.value)
-            ExprStmt(_, _, _) -> true
-            AssignStmt(_, _, _, _, _) -> true
-            WhileStmt(_, _, _, _) -> true
-            ForStmt(_, _, _, _, _) -> true
+            ExprStmt(_, _, _), AssignStmt(_, _, _, _, _), WhileStmt(_, _, _, _), ForStmt(_, _, _, _, _) -> true
             _ -> false
         }
         let typed = match s {
@@ -432,6 +424,11 @@ fn namesInPattern(p: Pattern?, note: (String) -> Unit) {
         }
         ListPattern(items, _, _, _, _) -> {
             for a in items {
+                namesInPattern(a, note)
+            }
+        }
+        OrPattern(patterns, _) -> {
+            for a in patterns {
                 namesInPattern(a, note)
             }
         }

@@ -1784,3 +1784,15 @@ ZynVal zs_fn___bytesToList__v(ZynVal bytes, int line) {
     for (int64_t i = 0; i < b->len; i++) zyn_list_push(l, zyn_v_int((uint8_t)b->data[i]));
     return zyn_v_list(l);
 }
+
+/* ---- Regexes: only zyn run has them built in (see lib/std/regex.zyn) ---- */
+
+ZynVal zs_fn___hostRegex__sbb(ZynString* pattern, bool ignore_case, bool multiline, int line) {
+    (void)pattern; (void)ignore_case; (void)multiline; (void)line;
+    return ZYN_NULLV;
+}
+
+ZynVal zs_fn___hostRegexFind__sbbsib(ZynString* pattern, bool ignore_case, bool multiline, ZynString* text, int64_t start, bool whole, int line) {
+    (void)pattern; (void)ignore_case; (void)multiline; (void)text; (void)start; (void)whole; (void)line;
+    return ZYN_NULLV;
+}

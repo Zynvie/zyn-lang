@@ -161,6 +161,59 @@ println(path"{home}/projects/../{name}.txt")
 /home/ada/notes.txt
 ```
 
+## Zip files
+
+`std.zip` packs a folder into a zip file, and unpacks one:
+
+```zyn check
+import std.zip.{unzip, zipFolder}
+
+zipFolder("site", "site.zip").unwrap()
+unzip("site.zip", "copy").unwrap()
+```
+
+`readZip` looks into a zip without unpacking it, and `parseZip` does the same with `Bytes`, such as a download. `ZipBuilder` makes one out of files, folders and what the program has in memory:
+
+```zyn
+import std.zip.{ZipBuilder, readZip}
+
+let zip = ZipBuilder().addText("hello.txt", "Hello!").addText("docs/notes.txt", "Some notes. ".repeat(100))
+zip.save("bundle.zip").unwrap()
+
+let bundle = readZip("bundle.zip").unwrap()
+for entry in bundle.entries {
+    println("{entry.name}: {entry.size} bytes, {entry.compressedSize} in the zip")
+}
+println(bundle.readText("hello.txt").unwrap())
+println("missing.txt" in bundle)
+```
+
+```
+hello.txt: 6 bytes, 6 in the zip
+docs/notes.txt: 1200 bytes, 24 in the zip
+Hello!
+false
+```
+
+- `zip.addFile("logo.png")` and `zip.addFolder("assets")` add what's on disk, under its own name or another: `zip.addFolder("assets", "files")`. `zip.add("data.bin", bytes)` adds `Bytes`.
+- The same files always make the same zip, down to the last byte: it doesn't keep when they were changed.
+- A zip can hold names like `../../.bashrc`, to write outside the folder it's unpacked to. `unzip` gives an `Err` for one, and unpacks nothing.
+- A damaged file in a zip is an `Err` when it's read, never wrong data.
+- Zips with a password, and those over 4 GB or 65,535 files, aren't supported: reading one says so.
+
+`gzip` and `gunzip` compress one piece of data, as in `.gz` files and in what web servers send:
+
+```zyn
+import std.zip.{gunzip, gzip}
+
+let text = "the same words again and again, ".repeat(1000)
+let small = gzip(text.toBytes())
+println(small.size < text.length / 50)
+println(gunzip(small).unwrap().decodeToString() == text)
+```
+
+A few bytes can unpack to gigabytes. For data that comes from someone else, `gunzip(bytes, maxSize = 10_000_000)` gives an `Err` instead of filling the memory.
+
 ## Running other programs
 
 `runCommand` runs a program, waits for it to finish, and gives its exit code and what it printed. The command is a list (the program, then each argument), and no shell is involved, so spaces and quotes in arguments need no escaping. `folder` says where it runs:
@@ -196,6 +249,23 @@ println(sh"grep -r 'two words' src")
 
 `runCommand` is an `Err` only when the program can't be started at all (it's not installed, say). A program that runs and fails is `Ok`, with its exit code.
 
+A `limit` stops a program that takes too long, and gives an `Err` that says so. `env` sets environment variables for the program, on top of this one's; `null` takes one away:
+
+```zyn check
+import std.process.{runCommand}
+import std.time.{seconds}
+
+let result = runCommand(["npm", "test"], env = ["CI": "true", "NODE_OPTIONS": null], limit = 60.seconds)
+match result {
+    Ok(r) -> println(r.output)
+    Err(message) -> eprintln(message)
+}
+```
+
+```
+'npm' took longer than 1m, so it was stopped
+```
+
 `runAttached` runs a program on the same terminal as yours, so what it prints shows as it goes and it can read what's typed. It gives the exit code:
 
 ```zyn check
@@ -220,6 +290,26 @@ while line != null {
 }
 println("exit code {sort.wait()}")
 ```
+
+A program that runs until it's told to stop, like a server, is stopped with `stop()`. `isRunning` says whether it still runs, and `waitFor` waits only so long, giving `null` if it hasn't ended by then:
+
+```zyn check
+import std.process.{startProcess}
+import std.time.{seconds}
+
+fn main() {
+    let server = startProcess(["python3", "-m", "http.server", "8080"], folder = "site").unwrap()
+    defer { server.stop() }
+    println("Running: {server.isRunning}")
+    if server.waitFor(2.seconds) != null {
+        panic("The server ended already")
+    }
+}
+```
+
+`stop()` asks the program to end, so it can still save its work; `stop(force = true)` ends it at once, whatever it's doing. (Windows can't ask, so there both end it.) Then `wait()` gives the exit code: 143 for one that was asked, 137 for one that was forced.
+
+The program you start isn't stopped when yours ends: stop it in a `defer`, or in [`onShutdown`](#shutting-down-cleanly).
 
 ## The program itself
 

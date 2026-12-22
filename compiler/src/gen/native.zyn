@@ -305,12 +305,9 @@ fn stdPrefix(receiver: Type?): String {
     }
     return match simpleName(receiver) ?? "" {
         "Iterable" -> "seq"
-        "List" -> "list"
-        "MutableList" -> "list"
-        "Set" -> "set"
-        "MutableSet" -> "set"
-        "Map" -> "map"
-        "MutableMap" -> "map"
+        "List", "MutableList" -> "list"
+        "Set", "MutableSet" -> "set"
+        "Map", "MutableMap" -> "map"
         "Range" -> "range"
         "String" -> "string"
         "Char" -> "char"
@@ -334,13 +331,9 @@ fn loopTypes(iterable: Type, names: Int): List<Type> {
         _ -> []
     }
     return match simpleName(iterable) ?? "" {
-        "Map" -> args
-        "MutableMap" -> args
-        "List" -> if names == 2 { [tInt, args[0]] } else { [args[0]] }
-        "MutableList" -> if names == 2 { [tInt, args[0]] } else { [args[0]] }
-        "Set" -> [args[0]]
-        "MutableSet" -> [args[0]]
-        "Iterable" -> [args[0]]
+        "Map", "MutableMap" -> args
+        "List", "MutableList" -> if names == 2 { [tInt, args[0]] } else { [args[0]] }
+        "Set", "MutableSet", "Iterable" -> [args[0]]
         "String" -> if names == 2 { [tInt, tChar] } else { [tChar] }
         _ -> if names == 2 { [tInt, tInt] } else { [tInt] } // Range
     }
@@ -357,10 +350,8 @@ fn elementType(collection: Type): Type {
         _ -> []
     }
     return match simpleName(collection) ?? "" {
-        "List" -> args[0]
-        "MutableList" -> args[0]
-        "Map" -> args[1]
-        "MutableMap" -> args[1]
+        "List", "MutableList" -> args[0]
+        "Map", "MutableMap" -> args[1]
         _ -> tChar // String
     }
 }
@@ -953,10 +944,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         }
         // Collections, ranges, nullable values and generic values are ZynVals
         match n {
-            NullableType(_) -> return "ZynVal"
-            VarType(_) -> return "ZynVal"
-            ParamType(_) -> return "ZynVal"
-            FnType(_, _) -> return "ZynVal"
+            NullableType(_), VarType(_), ParamType(_), FnType(_, _) -> return "ZynVal"
             SimpleType(name, _) -> {
                 if name == "Any" || name == UNION || name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet" || name == "Map" || name == "MutableMap" || name == "Range" || name == "Iterable" || name == "Bytes" {
                     return "ZynVal"
@@ -1762,9 +1750,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             FnDecl(_) -> {} // handled by statements()
             TestDecl(_, _, _, _) -> {}
             DataDecl(_) -> {} // types are set up as C shapes and classes
-            EnumDecl(_) -> {}
-            ClassDecl(_) -> {}
-            TypeAliasDecl(_) -> {}
+            EnumDecl(_), ClassDecl(_), TypeAliasDecl(_) -> {}
             _ -> nativeNotYet("this statement", s.pos())
         }
     }
@@ -2311,18 +2297,11 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             "String.length" -> Code("zyn_str_length({obj})", "int64_t")
             "String.indices" -> Code("zyn_string_indices({obj})", "ZynVal")
             "Char.code" -> Code("((int64_t)({obj}))", "int64_t")
-            "List.indices" -> Code("zyn_indices({obj})", "ZynVal")
-            "MutableList.indices" -> Code("zyn_indices({obj})", "ZynVal")
-            "List.size" -> Code("zyn_size({obj})", "int64_t")
-            "MutableList.size" -> Code("zyn_size({obj})", "int64_t")
-            "Map.size" -> Code("zyn_size({obj})", "int64_t")
-            "MutableMap.size" -> Code("zyn_size({obj})", "int64_t")
-            "Set.size" -> Code("zyn_size({obj})", "int64_t")
-            "MutableSet.size" -> Code("zyn_size({obj})", "int64_t")
-            "Map.keys" -> Code("zyn_keys({obj})", "ZynVal")
-            "MutableMap.keys" -> Code("zyn_keys({obj})", "ZynVal")
-            "Map.values" -> Code("zyn_values({obj})", "ZynVal")
-            "MutableMap.values" -> Code("zyn_values({obj})", "ZynVal")
+            "List.indices", "MutableList.indices" -> Code("zyn_indices({obj})", "ZynVal")
+            "List.size", "MutableList.size", "Map.size", "MutableMap.size" -> Code("zyn_size({obj})", "int64_t")
+            "Set.size", "MutableSet.size" -> Code("zyn_size({obj})", "int64_t")
+            "Map.keys", "MutableMap.keys" -> Code("zyn_keys({obj})", "ZynVal")
+            "Map.values", "MutableMap.values" -> Code("zyn_values({obj})", "ZynVal")
             _ -> nativeNotYet("the member '{name}' of {show(t)}", at)
         }
     }
@@ -3044,6 +3023,29 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     }
                     _ -> {}
                 }
+            }
+            OrPattern(patterns, at) -> {
+                // The names the case's code uses, which the pattern that matches gives their values
+                let ok = fresh("ok")
+                let names = p.namesValues()
+                let vars = names.map({ n ->
+                    let t = nc.checker.patternTypes[n.id] ?? compileError("This pattern was never type-checked", at)
+                    let c = declare(n.name, t)
+                    sb.append("{cType(t, at)} {c} = \{0\}; ")
+                    c
+                })
+                for one in patterns {
+                    let other = fresh("alt")
+                    pushScope()
+                    sb.append("\{ ")
+                    pattern(one, subj, subjC, other, sb)
+                    for i in 0..<names.size {
+                        sb.append("{vars[i]} = {(lookupLocal(names[i].name) ?? compileError("This pattern was never type-checked", at)).c}; ")
+                    }
+                    popScope()
+                    sb.append("goto {ok}; \} {other}: ; ")
+                }
+                sb.append("goto {fail}; {ok}: ; ")
             }
             StringPattern(prefix, rest, suffix, _, _) -> {
                 let text = fresh("str")
