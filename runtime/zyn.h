@@ -230,8 +230,13 @@ typedef enum { ZYN_NULL = 0, ZYN_UNIT, ZYN_INT, ZYN_FLOAT, ZYN_BOOL, ZYN_CHAR, Z
 /* An argument a call of a nested fn leaves out: the fn works out its default. Never a value a program can see */
 #define ZYN_MISSING 255
 
+/*
+ * The tag is as wide as the value, though it needs only a byte: with padding after it, the C compiler may keep the
+ * padding and the value together somewhere on the stack, at an address that isn't a multiple of 8, and the collector
+ * wouldn't find the pointer there.
+ */
 typedef struct ZynVal {
-    uint8_t tag;
+    uint64_t tag;
     union {
         int64_t i;
         double f;

@@ -1,4 +1,5 @@
-import std.fs.{deleteRecursively, glob, joinPath, makeDirectory, makeTempFolder, writeFile}
+// Patterns that start with folders, written with / or \
+import std.fs.{deleteRecursively, glob, globMatches, joinPath, makeDirectory, makeTempFolder, writeFile}
 
 fn main() {
     let t = makeTempFolder().unwrap()
@@ -15,6 +16,11 @@ fn main() {
     println(glob("sub/**", a))
     println(glob("sub/*.md", a))
     println(glob("**/*.md", a))
+    println(glob("sub\\*.md", a))
+    println(glob("{t}\\a\\*.md").unwrap().map({ f -> f.removePrefix(t) }))
+    println(glob("sub/..\\*.md", a))
+    println(globMatches("src\\**\\*.zyn", "src/app/main.zyn"))
+    println(globMatches("src/*.zyn", "src\\main.zyn"))
     println(glob("none/*.md", a))
     println(glob("*.md", joinPath(t, "none")).isErr())
     deleteRecursively(t).unwrap()

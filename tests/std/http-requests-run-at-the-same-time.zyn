@@ -6,9 +6,12 @@ fn main() {
     let count = AtomicInt(0)
     let server = startServer(0, { req ->
         count.incrementAndGet()
+        let n = req.query["n"]?.toIntOrNull() ?? 0
         // Each one waits, so they only finish quickly if they're answered at the same time
-        sleep(200.milliseconds)
-        textResponse("answer {req.query["n"]}")
+        if n < 100 {
+            sleep(200.milliseconds)
+        }
+        textResponse("answer {n}")
     }).unwrap()
 
     var bodies = listOf<String>()
@@ -19,5 +22,17 @@ fn main() {
     println(bodies)
     println(count.get())
     println(took.inWholeMilliseconds() < 1500)
+
+    // Many more, each with its own answer
+    var wrong = 0
+    for round in 1..15 {
+        let tasks = (1..16).map({ n -> spawn({ httpGet("{server.url()}/?n={round * 100 + n}").unwrap().body }) })
+        for i, body in awaitAll(tasks) {
+            if body != "answer {round * 100 + i + 1}" {
+                wrong += 1
+            }
+        }
+    }
+    println(wrong)
     server.stop()
 }

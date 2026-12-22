@@ -154,7 +154,7 @@ java Server.java > server.log 2>&1 &
 server=$!
 stop="$PWD/stop"
 trap 'touch "$stop"; kill $server 2>/dev/null' EXIT
-for i in $(seq 1 100); do [ -s port.txt ] && break; sleep 0.2; done
+for i in $(seq 1 400); do [ -s port.txt ] && break; sleep 0.2; done
 port=$(cat port.txt)
 cd lib
 withRepo() {

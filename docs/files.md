@@ -110,7 +110,7 @@ fn main() {
 
 ## Finding files
 
-`walkFiles` lists every file under a folder, in the folders inside it too, as paths relative to it, sorted. `glob` keeps the ones that match a pattern: `*` matches any characters but `/`, `**` any number of folders (or none), `?` one character, `[abc]` one of those characters and `{a,b}` either word (written `\{a,b\}` in a Zyn string, where `{` starts an interpolation). A pattern can also start with folders to look in, like `/etc/host*` or `../docs/*.md`. `globMatches` checks one path against a pattern:
+`walkFiles` lists every file under a folder, in the folders inside it too, as paths relative to it, sorted. `glob` keeps the ones that match a pattern: `*` matches any characters but `/`, `**` any number of folders (or none), `?` one character, `[abc]` one of those characters and `{a,b}` either word (written `\{a,b\}` in a Zyn string, where `{` starts an interpolation). A pattern can also start with folders to look in, like `/etc/host*` or `../docs/*.md`, and a `\` in one is the same as a `/`, so Windows paths work too. `globMatches` checks one path against a pattern:
 
 ```zyn
 import std.fs.{makeDirectory, writeFile, walkFiles, glob, globMatches}

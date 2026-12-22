@@ -31,12 +31,31 @@ fn main() {
 }
 
 fn links(t: String) {
-    for l in [[joinPath(t, "keep"), "a/link"], ["..", "a/b/up"], ["nowhere", "a/dangling"], ["run.sh", "a/file-link"]] {
-        runCommand(["ln", "-s", l[0], joinPath(t, l[1])]).unwrap()
+    let copy = joinPath(t, "a/copied.sh")
+    let system = runCommand(["uname", "-s"]).unwrap().output.trim()
+    if system == "Linux" || system == "Darwin" {
+        for l in [[joinPath(t, "keep"), "a/link"], ["..", "a/b/up"], ["nowhere", "a/dangling"], ["run.sh", "a/file-link"]] {
+            runCommand(["ln", "-s", l[0], joinPath(t, l[1])]).unwrap()
+        }
+        runCommand(["chmod", "755", joinPath(t, "a/run.sh")]).unwrap()
+        findAndCopy(t, [copy])
+    } else {
+        // On Windows, making a symbolic link takes a permission, but a folder can always have a junction
+        for l in [["keep", "a/link"], ["a", "a/b/up"]] {
+            let link = joinPath(t, l[1]).replace("/", "\\")
+            let target = joinPath(t, l[0]).replace("/", "\\")
+            assert(runCommand(["cmd", "/c", "mklink", "/J", link, target]).unwrap().exitCode == 0, "can't make a junction")
+        }
+        for f in ["a/dangling", "a/file-link"] {
+            writeFile(joinPath(t, f), "").unwrap()
+        }
+        findAndCopy(t, ["sh", copy])
     }
-    runCommand(["chmod", "755", joinPath(t, "a/run.sh")]).unwrap()
+}
+
+fn findAndCopy(t: String, run: List<String>) {
     println(walkFiles(joinPath(t, "a")))
     println(glob("**/*.sh", joinPath(t, "a")))
     copyFile(joinPath(t, "a/run.sh"), joinPath(t, "a/copied.sh")).unwrap()
-    println(runCommand([joinPath(t, "a/copied.sh")]).map({ r -> r.output.trim() }))
+    println(runCommand(run).map({ r -> r.output.trim() }))
 }
