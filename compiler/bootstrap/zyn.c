@@ -116384,24 +116384,24 @@ ZYN_DEF void zyn_roots_79(void) {
 #endif
 
 #if ZYN_HAS(79)
-static ZynString* zs_80[26];
+static ZynString* zs_80[27];
 ZYN_DEF ZynVal zg_m80_declarationCache;
 ZYN_DEF ZynVal zg_m80_declarationsCached;
 ZYN_DEF ZynVal zg_m80_lastImportsText;
 ZYN_DEF ZynVal zg_m80_lastImports;
 static ZynVal zlam_80_17(ZynFn* self, ZynVal* args);
 static ZynVal zlam_80_25(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_43(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_61(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_265(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_291(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_303(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_319(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_331(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_350(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_396(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_494(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_512(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_45(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_63(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_267(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_293(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_305(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_321(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_333(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_352(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_398(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_496(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_514(ZynFn* self, ZynVal* args);
 static int64_t zx_m80___ordinal_0_body(ZynVal zl_this) {
     return ({ int64_t m_0; ZynVal subj_2 = zl_this; { if (!zyn_has_shape(subj_2, &zshape_m80_ImportKind_ImportFunction)) goto next_3; {
     m_0 = INT64_C(0);
@@ -116498,21 +116498,25 @@ static ZynVal zlam_80_25_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
     ZynVal zl_p_26 = args[0];
     ZynVal zl_t_27 = zyn_field(zl_p_26, 1);
-    return zyn_v_str(({ ZynString* l_28 = zyn_as_str(zyn_field(zl_p_26, 0)); zyn_concat(l_28, ({ ZynString* t_29; if ((!zyn_eq(zl_t_27, ZYN_NULLV))) {
-    t_29 = zyn_concat(zyn_lit(&zs_80[3], ": ", 2), ({ ZynVal recv_30 = zl_t_27; zyn_at(80000041); zx_m13_text_0(recv_30); }));
+    return zyn_v_str(({ ZynString* l_28 = ({ ZynString* l_29 = ({ ZynString* t_30; if (zyn_as_bool(zyn_field(zl_p_26, 4))) {
+    t_30 = zyn_lit(&zs_80[3], "vararg ", 7);
 } else {
-    t_29 = zyn_lit(&zs_80[4], "", 0);
-} t_29; })); }));
+    t_30 = zyn_lit(&zs_80[4], "", 0);
+} t_30; }); zyn_concat(l_29, zyn_as_str(zyn_field(zl_p_26, 0))); }); zyn_concat(l_28, ({ ZynString* t_31; if ((!zyn_eq(zl_t_27, ZYN_NULLV))) {
+    t_31 = zyn_concat(zyn_lit(&zs_80[5], ": ", 2), ({ ZynVal recv_32 = zl_t_27; zyn_at(80000041); zx_m13_text_0(recv_32); }));
+} else {
+    t_31 = zyn_lit(&zs_80[4], "", 0);
+} t_31; })); }));
 }
 
 static ZynString* zf_m80_fnSignature_body(ZynVal zl_d_0) {
-    ZynString* zl_params_32 = ({ ZynVal r_22 = ({ ZynVal r_23 = zyn_field(zl_d_0, 1); ZynVal a_24 = zyn_closure(zlam_80_25, "<lambda>", 0, NULL); zs_seq_map__v(r_23, a_24, 80000039); }); ZynString* a_31 = zyn_lit(&zs_80[5], ", ", 2); zs_seq_joinToString__s(r_22, a_31, 80000042); });
-    ZynVal zl_r_33 = zyn_field(zl_d_0, 2);
-    return ({ ZynString* l_34 = ({ ZynString* t_36[6]; t_36[0] = zyn_lit(&zs_80[6], "fn ", 3); t_36[1] = zyn_as_str(zyn_field(zl_d_0, 0)); t_36[2] = ({ ZynVal a_35 = zyn_field(zl_d_0, 6); zyn_at(80000044); zf_m80_typeParamsText(a_35); }); t_36[3] = zyn_lit(&zs_80[7], "(", 1); t_36[4] = zl_params_32; t_36[5] = zyn_lit(&zs_80[8], ")", 1); zyn_text(6, t_36); }); zyn_concat(l_34, ({ ZynString* t_37; if ((!zyn_eq(zl_r_33, ZYN_NULLV))) {
-    t_37 = zyn_concat(zyn_lit(&zs_80[3], ": ", 2), ({ ZynVal recv_38 = zl_r_33; zyn_at(80000044); zx_m13_text_0(recv_38); }));
+    ZynString* zl_params_34 = ({ ZynVal r_22 = ({ ZynVal r_23 = zyn_field(zl_d_0, 1); ZynVal a_24 = zyn_closure(zlam_80_25, "<lambda>", 0, NULL); zs_seq_map__v(r_23, a_24, 80000039); }); ZynString* a_33 = zyn_lit(&zs_80[6], ", ", 2); zs_seq_joinToString__s(r_22, a_33, 80000042); });
+    ZynVal zl_r_35 = zyn_field(zl_d_0, 2);
+    return ({ ZynString* l_36 = ({ ZynString* t_38[6]; t_38[0] = zyn_lit(&zs_80[7], "fn ", 3); t_38[1] = zyn_as_str(zyn_field(zl_d_0, 0)); t_38[2] = ({ ZynVal a_37 = zyn_field(zl_d_0, 6); zyn_at(80000044); zf_m80_typeParamsText(a_37); }); t_38[3] = zyn_lit(&zs_80[8], "(", 1); t_38[4] = zl_params_34; t_38[5] = zyn_lit(&zs_80[9], ")", 1); zyn_text(6, t_38); }); zyn_concat(l_36, ({ ZynString* t_39; if ((!zyn_eq(zl_r_35, ZYN_NULLV))) {
+    t_39 = zyn_concat(zyn_lit(&zs_80[5], ": ", 2), ({ ZynVal recv_40 = zl_r_35; zyn_at(80000044); zx_m13_text_0(recv_40); }));
 } else {
-    t_37 = zyn_lit(&zs_80[4], "", 0);
-} t_37; })); });
+    t_39 = zyn_lit(&zs_80[4], "", 0);
+} t_39; })); });
     zyn_error("Runtime error", "'fnSignature' reached its end without returning a value", 80000038);
 }
 ZYN_DEF ZynString* zf_m80_fnSignature(ZynVal p0) {
@@ -116524,24 +116528,24 @@ ZYN_DEF ZynString* zf_m80_fnSignature(ZynVal p0) {
     return result;
 }
 
-static ZynVal zlam_80_43_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_43(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_45_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_45(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_43_body(self, args);
+    ZynVal result = zlam_80_45_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_43_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_45_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    ZynVal zl_tp_44 = args[0];
-    return zyn_v_str(({ ZynVal a_45 = zl_tp_44; zyn_at(80000052); zf_m80_typeParamText(a_45); }));
+    ZynVal zl_tp_46 = args[0];
+    return zyn_v_str(({ ZynVal a_47 = zl_tp_46; zyn_at(80000052); zf_m80_typeParamText(a_47); }));
 }
 
 static ZynString* zf_m80_typeParamsText_body(ZynVal zl_tps_0) {
-    (void)(({ if (({ ZynVal r_39 = zl_tps_0; zs_seq_isEmpty__(r_39, 80000049); })) {
+    (void)(({ if (({ ZynVal r_41 = zl_tps_0; zs_seq_isEmpty__(r_41, 80000049); })) {
     return zyn_lit(&zs_80[4], "", 0);
 } }));
-    return zyn_concat(zyn_concat(zyn_lit(&zs_80[9], "<", 1), ({ ZynVal r_40 = ({ ZynVal r_41 = zl_tps_0; ZynVal a_42 = zyn_closure(zlam_80_43, "<lambda>", 0, NULL); zs_seq_map__v(r_41, a_42, 80000052); }); ZynString* a_46 = zyn_lit(&zs_80[5], ", ", 2); zs_seq_joinToString__s(r_40, a_46, 80000052); })), zyn_lit(&zs_80[10], ">", 1));
+    return zyn_concat(zyn_concat(zyn_lit(&zs_80[10], "<", 1), ({ ZynVal r_42 = ({ ZynVal r_43 = zl_tps_0; ZynVal a_44 = zyn_closure(zlam_80_45, "<lambda>", 0, NULL); zs_seq_map__v(r_43, a_44, 80000052); }); ZynString* a_48 = zyn_lit(&zs_80[6], ", ", 2); zs_seq_joinToString__s(r_42, a_48, 80000052); })), zyn_lit(&zs_80[11], ">", 1));
     zyn_error("Runtime error", "'typeParamsText' reached its end without returning a value", 80000048);
 }
 ZYN_DEF ZynString* zf_m80_typeParamsText(ZynVal p0) {
@@ -116554,17 +116558,17 @@ ZYN_DEF ZynString* zf_m80_typeParamsText(ZynVal p0) {
 }
 
 static ZynString* zf_m80_typeParamText_body(ZynVal zl_tp_0) {
-    ZynVal zl_ref_47 = zyn_field(zl_tp_0, 3);
-    ZynVal zl_bound_48 = zyn_field(zl_tp_0, 1);
-    return ({ ZynString* t_49; if ((!zyn_eq(zl_ref_47, ZYN_NULLV))) {
-    t_49 = ({ ZynString* t_51[3]; t_51[0] = zyn_as_str(zyn_field(zl_tp_0, 0)); t_51[1] = zyn_lit(&zs_80[3], ": ", 2); t_51[2] = ({ ZynVal recv_50 = zl_ref_47; zyn_at(80000059); zx_m13_text_0(recv_50); }); zyn_text(3, t_51); });
+    ZynVal zl_ref_49 = zyn_field(zl_tp_0, 3);
+    ZynVal zl_bound_50 = zyn_field(zl_tp_0, 1);
+    return ({ ZynString* t_51; if ((!zyn_eq(zl_ref_49, ZYN_NULLV))) {
+    t_51 = ({ ZynString* t_53[3]; t_53[0] = zyn_as_str(zyn_field(zl_tp_0, 0)); t_53[1] = zyn_lit(&zs_80[5], ": ", 2); t_53[2] = ({ ZynVal recv_52 = zl_ref_49; zyn_at(80000059); zx_m13_text_0(recv_52); }); zyn_text(3, t_53); });
 } else {
-    t_49 = ({ ZynString* t_52; if (((!zyn_eq(zl_bound_48, ZYN_NULLV)) && (!(({ ZynString* r_53 = zyn_as_str(zl_bound_48); ZynString* a_54 = zyn_lit(&zs_80[11], "__", 2); zs_string_startsWith__s(r_53, a_54, 80000059); }))))) {
-    t_52 = ({ ZynString* t_55[3]; t_55[0] = zyn_as_str(zyn_field(zl_tp_0, 0)); t_55[1] = zyn_lit(&zs_80[3], ": ", 2); t_55[2] = zyn_as_str(zl_bound_48); zyn_text(3, t_55); });
+    t_51 = ({ ZynString* t_54; if (((!zyn_eq(zl_bound_50, ZYN_NULLV)) && (!(({ ZynString* r_55 = zyn_as_str(zl_bound_50); ZynString* a_56 = zyn_lit(&zs_80[12], "__", 2); zs_string_startsWith__s(r_55, a_56, 80000059); }))))) {
+    t_54 = ({ ZynString* t_57[3]; t_57[0] = zyn_as_str(zyn_field(zl_tp_0, 0)); t_57[1] = zyn_lit(&zs_80[5], ": ", 2); t_57[2] = zyn_as_str(zl_bound_50); zyn_text(3, t_57); });
 } else {
-    t_52 = zyn_as_str(zyn_field(zl_tp_0, 0));
-} t_52; });
-} t_49; });
+    t_54 = zyn_as_str(zyn_field(zl_tp_0, 0));
+} t_54; });
+} t_51; });
     zyn_error("Runtime error", "'typeParamText' reached its end without returning a value", 80000055);
 }
 ZYN_DEF ZynString* zf_m80_typeParamText(ZynVal p0) {
@@ -116577,7 +116581,7 @@ ZYN_DEF ZynString* zf_m80_typeParamText(ZynVal p0) {
 }
 
 static ZynString* zx_m80_importName_0_body(ZynVal zl_this) {
-    return zyn_as_str(({ ZynVal v_56 = zyn_field(zl_this, 4); zyn_is_null(v_56) ? zyn_v_str(zyn_as_str(zyn_field(zl_this, 0))) : v_56; }));
+    return zyn_as_str(({ ZynVal v_58 = zyn_field(zl_this, 4); zyn_is_null(v_58) ? zyn_v_str(zyn_as_str(zyn_field(zl_this, 0))) : v_58; }));
 }
 ZYN_DEF ZynString* zx_m80_importName_0(ZynVal pr) {
     ZYN_PUSH(frame, "importName");
@@ -116588,24 +116592,24 @@ ZYN_DEF ZynString* zx_m80_importName_0(ZynVal pr) {
     return result;
 }
 
-static ZynVal zlam_80_61_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_61(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_63_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_63(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_61_body(self, args);
+    ZynVal result = zlam_80_63_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_61_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_63_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    return ({ ZynVal recv_62 = ({ ZynVal a_63 = ({ ZynVal recv_64 = ({ ZynVal a_65 = zyn_v_str(zyn_as_str(self->caps[1])); ZynVal a_66 = zyn_v_str(zyn_as_str(self->caps[0])); ZynVal a_67 = zyn_v_int(INT64_C(1)); ZynVal a_68 = zyn_v_int(INT64_C(1)); ZynVal a_69 = zyn_v_bool(true); zyn_at(80000070); zc_Lexer((ZynVal[]){a_65, a_66, a_67, a_68, a_69}); }); zyn_method(recv_64, 82, NULL, 80000070); }); ZynVal a_70 = zyn_v_bool(false); ZynVal a_71 = zyn_v_bool(true); zyn_at(80000070); zc_Parser((ZynVal[]){a_63, a_70, a_71}); }); zyn_method(recv_62, 117, NULL, 80000070); });
+    return ({ ZynVal recv_64 = ({ ZynVal a_65 = ({ ZynVal recv_66 = ({ ZynVal a_67 = zyn_v_str(zyn_as_str(self->caps[1])); ZynVal a_68 = zyn_v_str(zyn_as_str(self->caps[0])); ZynVal a_69 = zyn_v_int(INT64_C(1)); ZynVal a_70 = zyn_v_int(INT64_C(1)); ZynVal a_71 = zyn_v_bool(true); zyn_at(80000070); zc_Lexer((ZynVal[]){a_67, a_68, a_69, a_70, a_71}); }); zyn_method(recv_66, 82, NULL, 80000070); }); ZynVal a_72 = zyn_v_bool(false); ZynVal a_73 = zyn_v_bool(true); zyn_at(80000070); zc_Parser((ZynVal[]){a_65, a_72, a_73}); }); zyn_method(recv_64, 117, NULL, 80000070); });
 }
 
 static ZynVal zf_m80_parseTolerantly_body(ZynString* zl_text_0, ZynString* zl_file_1) {
-    return ({ ZynVal m_57; ZynVal subj_59 = ({ ZynVal a_60 = zyn_closure(zlam_80_61, "<lambda>", 2, (ZynVal[]){zyn_v_str(zl_file_1), zyn_v_str(zl_text_0)}); zyn_at(80000070); zf_m11_catchingErrors(a_60); }); { if (!zyn_has_shape(subj_59, &zshape_m1_Result_Ok)) goto next_72; ZynVal fld_73 = zyn_field(subj_59, 0); ZynVal zl_program_74 = fld_73; {
-    m_57 = zl_program_74;
-} goto done_58; } next_72: ; { if (!zyn_has_shape(subj_59, &zshape_m1_Result_Err)) goto next_75; {
-    m_57 = zyn_list_lit(0, NULL);
-} goto done_58; } next_75: ; zyn_error("Runtime error", "No branch of 'match' matched", 80000070); done_58: ; m_57; });
+    return ({ ZynVal m_59; ZynVal subj_61 = ({ ZynVal a_62 = zyn_closure(zlam_80_63, "<lambda>", 2, (ZynVal[]){zyn_v_str(zl_file_1), zyn_v_str(zl_text_0)}); zyn_at(80000070); zf_m11_catchingErrors(a_62); }); { if (!zyn_has_shape(subj_61, &zshape_m1_Result_Ok)) goto next_74; ZynVal fld_75 = zyn_field(subj_61, 0); ZynVal zl_program_76 = fld_75; {
+    m_59 = zl_program_76;
+} goto done_60; } next_74: ; { if (!zyn_has_shape(subj_61, &zshape_m1_Result_Err)) goto next_77; {
+    m_59 = zyn_list_lit(0, NULL);
+} goto done_60; } next_77: ; zyn_error("Runtime error", "No branch of 'match' matched", 80000070); done_60: ; m_59; });
 }
 ZYN_DEF ZynVal zf_m80_parseTolerantly(ZynString* p0, ZynString* p1) {
     ZYN_PUSH(frame, "parseTolerantly");
@@ -116617,82 +116621,82 @@ ZYN_DEF ZynVal zf_m80_parseTolerantly(ZynString* p0, ZynString* p1) {
 }
 
 static ZynVal zf_m80_zynDeclarations_body(ZynString* zl_module_0, ZynString* zl_text_1) {
-    (void)(({ if ((zyn_eq(({ ZynVal m_76 = zg_m80_declarationCache; zyn_map_get(m_76, zyn_v_str(zl_module_0)); }), zyn_v_str(zl_text_1)))) {
-    return ({ ZynVal v_77 = ({ ZynVal m_78 = zg_m80_declarationsCached; zyn_map_get(m_78, zyn_v_str(zl_module_0)); }); zyn_is_null(v_77) ? zyn_list_lit(0, NULL) : v_77; });
+    (void)(({ if ((zyn_eq(({ ZynVal m_78 = zg_m80_declarationCache; zyn_map_get(m_78, zyn_v_str(zl_module_0)); }), zyn_v_str(zl_text_1)))) {
+    return ({ ZynVal v_79 = ({ ZynVal m_80 = zg_m80_declarationsCached; zyn_map_get(m_80, zyn_v_str(zl_module_0)); }); zyn_is_null(v_79) ? zyn_list_lit(0, NULL) : v_79; });
 } }));
-    ZynVal zl_out_80 = ({ zs_fn_mutableListOf__V(0, NULL, 80000080); });
+    ZynVal zl_out_82 = ({ zs_fn_mutableListOf__V(0, NULL, 80000080); });
     {
-        ZynIter it_81;
-        zyn_iter_init(&it_81, ({ ZynString* a_87 = zl_text_1; ZynString* a_88 = zl_module_0; zyn_at(80000081); zf_m80_parseTolerantly(a_87, a_88); }), 80000081);
-        ZynVal key_82, val_83;
-        int64_t n_84 = -1;
-        while (zyn_iter_next(&it_81, &key_82, &val_83)) {
+        ZynIter it_83;
+        zyn_iter_init(&it_83, ({ ZynString* a_89 = zl_text_1; ZynString* a_90 = zl_module_0; zyn_at(80000081); zf_m80_parseTolerantly(a_89, a_90); }), 80000081);
+        ZynVal key_84, val_85;
+        int64_t n_86 = -1;
+        while (zyn_iter_next(&it_83, &key_84, &val_85)) {
             ZYN_POLL();
-            n_84++;
-            ZynVal zl_s_89 = val_83;
+            n_86++;
+            ZynVal zl_s_91 = val_85;
             {
-                (void)(({ ZynVal subj_92 = zl_s_89; { if (!zyn_has_shape(subj_92, &zshape_m13_Stmt_FnDecl)) goto next_93; ZynVal fld_94 = zyn_field(subj_92, 0); ZynVal zl_d_95 = fld_94; {
-    ZynVal zl_receiver_96 = zyn_field(zl_d_95, 7);
-    ZynVal zl_receiverName_104 = ({ ZynVal m_97; ZynVal subj_99 = zl_receiver_96; { if (!zyn_has_shape(subj_99, &zshape_m13_TypeRef_NamedType)) goto next_100; ZynVal fld_101 = zyn_field(subj_99, 0); ZynString* zl_n_102 = zyn_as_str(fld_101); {
-    m_97 = zyn_v_str(zl_n_102);
-} goto done_98; } next_100: ; { {
-    m_97 = ZYN_NULLV;
-} goto done_98; } next_103: ; zyn_error("Runtime error", "No branch of 'match' matched", 80000085); done_98: ; m_97; });
-    (void)(({ if ((!zyn_eq(zl_receiverName_104, ZYN_NULLV))) {
-    (void)(({ ZynVal r_105 = zl_out_80; ZynVal a_106 = ({ ZynVal a_107 = zyn_v_str(zyn_as_str(zyn_field(zl_d_95, 0))); ZynVal a_108 = zyn_v_str(zl_module_0); ZynVal a_109 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportExtension_one}); ZynVal a_110 = zyn_v_str(zyn_as_str(zl_receiverName_104)); ZynVal a_111 = ZYN_NULLV; ZynVal a_112 = zyn_field(zl_d_95, 13); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_107, a_108, a_109, a_110, a_111, a_112, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_105, a_106, 80000090); }));
+                (void)(({ ZynVal subj_94 = zl_s_91; { if (!zyn_has_shape(subj_94, &zshape_m13_Stmt_FnDecl)) goto next_95; ZynVal fld_96 = zyn_field(subj_94, 0); ZynVal zl_d_97 = fld_96; {
+    ZynVal zl_receiver_98 = zyn_field(zl_d_97, 7);
+    ZynVal zl_receiverName_106 = ({ ZynVal m_99; ZynVal subj_101 = zl_receiver_98; { if (!zyn_has_shape(subj_101, &zshape_m13_TypeRef_NamedType)) goto next_102; ZynVal fld_103 = zyn_field(subj_101, 0); ZynString* zl_n_104 = zyn_as_str(fld_103); {
+    m_99 = zyn_v_str(zl_n_104);
+} goto done_100; } next_102: ; { {
+    m_99 = ZYN_NULLV;
+} goto done_100; } next_105: ; zyn_error("Runtime error", "No branch of 'match' matched", 80000085); done_100: ; m_99; });
+    (void)(({ if ((!zyn_eq(zl_receiverName_106, ZYN_NULLV))) {
+    (void)(({ ZynVal r_107 = zl_out_82; ZynVal a_108 = ({ ZynVal a_109 = zyn_v_str(zyn_as_str(zyn_field(zl_d_97, 0))); ZynVal a_110 = zyn_v_str(zl_module_0); ZynVal a_111 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportExtension_one}); ZynVal a_112 = zyn_v_str(zyn_as_str(zl_receiverName_106)); ZynVal a_113 = ZYN_NULLV; ZynVal a_114 = zyn_field(zl_d_97, 13); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_109, a_110, a_111, a_112, a_113, a_114, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_107, a_108, 80000090); }));
 } else {
-    (void)(({ ZynVal r_113 = zl_out_80; ZynVal a_114 = ({ ZynVal a_115 = zyn_v_str(zyn_as_str(zyn_field(zl_d_95, 0))); ZynVal a_116 = zyn_v_str(zl_module_0); ZynVal a_117 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportFunction_one}); ZynVal a_118 = ZYN_NULLV; ZynVal a_119 = ZYN_NULLV; ZynVal a_120 = zyn_field(zl_d_95, 13); ZynVal a_121 = zyn_v_str(({ ZynVal a_122 = zyn_field(zl_d_95, 1); zyn_at(80000092); zf_m80_fnCallSuffix(a_122); })); ZynVal a_123 = zyn_v_str(({ ZynVal a_124 = zl_d_95; zyn_at(80000092); zf_m80_fnSignature(a_124); })); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_115, a_116, a_117, a_118, a_119, a_120, a_121, a_123}); }); zs_list_add__v(r_113, a_114, 80000092); }));
+    (void)(({ ZynVal r_115 = zl_out_82; ZynVal a_116 = ({ ZynVal a_117 = zyn_v_str(zyn_as_str(zyn_field(zl_d_97, 0))); ZynVal a_118 = zyn_v_str(zl_module_0); ZynVal a_119 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportFunction_one}); ZynVal a_120 = ZYN_NULLV; ZynVal a_121 = ZYN_NULLV; ZynVal a_122 = zyn_field(zl_d_97, 13); ZynVal a_123 = zyn_v_str(({ ZynVal a_124 = zyn_field(zl_d_97, 1); zyn_at(80000092); zf_m80_fnCallSuffix(a_124); })); ZynVal a_125 = zyn_v_str(({ ZynVal a_126 = zl_d_97; zyn_at(80000092); zf_m80_fnSignature(a_126); })); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_117, a_118, a_119, a_120, a_121, a_122, a_123, a_125}); }); zs_list_add__v(r_115, a_116, 80000092); }));
 } }));
-} goto done_91; } next_93: ; { if (!zyn_has_shape(subj_92, &zshape_m13_Stmt_LetStmt)) goto next_125; ZynVal fld_126 = zyn_field(subj_92, 0); ZynVal zl_d_127 = fld_126; {
-    (void)(({ ZynVal r_128 = zl_out_80; ZynVal a_129 = ({ ZynVal a_130 = zyn_v_str(zyn_as_str(zyn_field(zl_d_127, 0))); ZynVal a_131 = zyn_v_str(zl_module_0); ZynVal a_132 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportValue_one}); ZynVal a_133 = ZYN_NULLV; ZynVal a_134 = ZYN_NULLV; ZynVal a_135 = zyn_field(zl_d_127, 7); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_130, a_131, a_132, a_133, a_134, a_135, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_128, a_129, 80000095); }));
-} goto done_91; } next_125: ; { if (!zyn_has_shape(subj_92, &zshape_m13_Stmt_ClassDecl)) goto next_136; ZynVal fld_137 = zyn_field(subj_92, 0); ZynVal zl_d_138 = fld_137; {
-    (void)(({ ZynVal r_139 = zl_out_80; ZynVal a_140 = ({ ZynVal a_141 = zyn_v_str(zyn_as_str(zyn_field(zl_d_138, 0))); ZynVal a_142 = zyn_v_str(zl_module_0); ZynVal a_143 = ({ ZynVal t_144; if (zyn_as_bool(zyn_field(zl_d_138, 6))) {
-    t_144 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportInterface_one});
+} goto done_93; } next_95: ; { if (!zyn_has_shape(subj_94, &zshape_m13_Stmt_LetStmt)) goto next_127; ZynVal fld_128 = zyn_field(subj_94, 0); ZynVal zl_d_129 = fld_128; {
+    (void)(({ ZynVal r_130 = zl_out_82; ZynVal a_131 = ({ ZynVal a_132 = zyn_v_str(zyn_as_str(zyn_field(zl_d_129, 0))); ZynVal a_133 = zyn_v_str(zl_module_0); ZynVal a_134 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportValue_one}); ZynVal a_135 = ZYN_NULLV; ZynVal a_136 = ZYN_NULLV; ZynVal a_137 = zyn_field(zl_d_129, 7); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_132, a_133, a_134, a_135, a_136, a_137, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_130, a_131, 80000095); }));
+} goto done_93; } next_127: ; { if (!zyn_has_shape(subj_94, &zshape_m13_Stmt_ClassDecl)) goto next_138; ZynVal fld_139 = zyn_field(subj_94, 0); ZynVal zl_d_140 = fld_139; {
+    (void)(({ ZynVal r_141 = zl_out_82; ZynVal a_142 = ({ ZynVal a_143 = zyn_v_str(zyn_as_str(zyn_field(zl_d_140, 0))); ZynVal a_144 = zyn_v_str(zl_module_0); ZynVal a_145 = ({ ZynVal t_146; if (zyn_as_bool(zyn_field(zl_d_140, 6))) {
+    t_146 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportInterface_one});
 } else {
-    t_144 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportClass_one});
-} t_144; }); ZynVal a_145 = ZYN_NULLV; ZynVal a_146 = ZYN_NULLV; ZynVal a_147 = zyn_field(zl_d_138, 10); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_141, a_142, a_143, a_145, a_146, a_147, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_139, a_140, 80000096); }));
-} goto done_91; } next_136: ; { if (!zyn_has_shape(subj_92, &zshape_m13_Stmt_DataDecl)) goto next_148; ZynVal fld_149 = zyn_field(subj_92, 0); ZynVal zl_d_150 = fld_149; {
-    (void)(({ ZynVal r_151 = zl_out_80; ZynVal a_152 = ({ ZynVal a_153 = zyn_v_str(zyn_as_str(zyn_field(zl_d_150, 0))); ZynVal a_154 = zyn_v_str(zl_module_0); ZynVal a_155 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportData_one}); ZynVal a_156 = ZYN_NULLV; ZynVal a_157 = ZYN_NULLV; ZynVal a_158 = zyn_field(zl_d_150, 5); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_153, a_154, a_155, a_156, a_157, a_158, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_151, a_152, 80000097); }));
-} goto done_91; } next_148: ; { if (!zyn_has_shape(subj_92, &zshape_m13_Stmt_TypeAliasDecl)) goto next_159; ZynVal fld_160 = zyn_field(subj_92, 0); ZynVal zl_t_161 = fld_160; {
-    (void)(({ ZynVal r_162 = zl_out_80; ZynVal a_163 = ({ ZynVal a_164 = zyn_v_str(zyn_as_str(zyn_field(zl_t_161, 0))); ZynVal a_165 = zyn_v_str(zl_module_0); ZynVal a_166 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportData_one}); ZynVal a_167 = ZYN_NULLV; ZynVal a_168 = ZYN_NULLV; ZynVal a_169 = zyn_field(zl_t_161, 5); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_164, a_165, a_166, a_167, a_168, a_169, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_162, a_163, 80000098); }));
-} goto done_91; } next_159: ; { if (!zyn_has_shape(subj_92, &zshape_m13_Stmt_EnumDecl)) goto next_170; ZynVal fld_171 = zyn_field(subj_92, 0); ZynVal zl_d_172 = fld_171; {
-    (void)(({ ZynVal r_173 = zl_out_80; ZynVal a_174 = ({ ZynVal a_175 = zyn_v_str(zyn_as_str(zyn_field(zl_d_172, 0))); ZynVal a_176 = zyn_v_str(zl_module_0); ZynVal a_177 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportEnum_one}); ZynVal a_178 = ZYN_NULLV; ZynVal a_179 = ZYN_NULLV; ZynVal a_180 = zyn_field(zl_d_172, 5); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_175, a_176, a_177, a_178, a_179, a_180, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_173, a_174, 80000100); }));
-    (void)(({ if ((!(({ ZynString* r_181 = zyn_as_str(zyn_field(zl_d_172, 0)); ZynString* a_182 = zyn_lit(&zs_80[11], "__", 2); zs_string_startsWith__s(r_181, a_182, 80000102); })))) {
+    t_146 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportClass_one});
+} t_146; }); ZynVal a_147 = ZYN_NULLV; ZynVal a_148 = ZYN_NULLV; ZynVal a_149 = zyn_field(zl_d_140, 10); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_143, a_144, a_145, a_147, a_148, a_149, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_141, a_142, 80000096); }));
+} goto done_93; } next_138: ; { if (!zyn_has_shape(subj_94, &zshape_m13_Stmt_DataDecl)) goto next_150; ZynVal fld_151 = zyn_field(subj_94, 0); ZynVal zl_d_152 = fld_151; {
+    (void)(({ ZynVal r_153 = zl_out_82; ZynVal a_154 = ({ ZynVal a_155 = zyn_v_str(zyn_as_str(zyn_field(zl_d_152, 0))); ZynVal a_156 = zyn_v_str(zl_module_0); ZynVal a_157 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportData_one}); ZynVal a_158 = ZYN_NULLV; ZynVal a_159 = ZYN_NULLV; ZynVal a_160 = zyn_field(zl_d_152, 5); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_155, a_156, a_157, a_158, a_159, a_160, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_153, a_154, 80000097); }));
+} goto done_93; } next_150: ; { if (!zyn_has_shape(subj_94, &zshape_m13_Stmt_TypeAliasDecl)) goto next_161; ZynVal fld_162 = zyn_field(subj_94, 0); ZynVal zl_t_163 = fld_162; {
+    (void)(({ ZynVal r_164 = zl_out_82; ZynVal a_165 = ({ ZynVal a_166 = zyn_v_str(zyn_as_str(zyn_field(zl_t_163, 0))); ZynVal a_167 = zyn_v_str(zl_module_0); ZynVal a_168 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportData_one}); ZynVal a_169 = ZYN_NULLV; ZynVal a_170 = ZYN_NULLV; ZynVal a_171 = zyn_field(zl_t_163, 5); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_166, a_167, a_168, a_169, a_170, a_171, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_164, a_165, 80000098); }));
+} goto done_93; } next_161: ; { if (!zyn_has_shape(subj_94, &zshape_m13_Stmt_EnumDecl)) goto next_172; ZynVal fld_173 = zyn_field(subj_94, 0); ZynVal zl_d_174 = fld_173; {
+    (void)(({ ZynVal r_175 = zl_out_82; ZynVal a_176 = ({ ZynVal a_177 = zyn_v_str(zyn_as_str(zyn_field(zl_d_174, 0))); ZynVal a_178 = zyn_v_str(zl_module_0); ZynVal a_179 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportEnum_one}); ZynVal a_180 = ZYN_NULLV; ZynVal a_181 = ZYN_NULLV; ZynVal a_182 = zyn_field(zl_d_174, 5); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_177, a_178, a_179, a_180, a_181, a_182, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_175, a_176, 80000100); }));
+    (void)(({ if ((!(({ ZynString* r_183 = zyn_as_str(zyn_field(zl_d_174, 0)); ZynString* a_184 = zyn_lit(&zs_80[12], "__", 2); zs_string_startsWith__s(r_183, a_184, 80000102); })))) {
     {
-        ZynIter it_183;
-        zyn_iter_init(&it_183, zyn_field(zl_d_172, 1), 80000103);
-        ZynVal key_184, val_185;
-        int64_t n_186 = -1;
-        while (zyn_iter_next(&it_183, &key_184, &val_185)) {
+        ZynIter it_185;
+        zyn_iter_init(&it_185, zyn_field(zl_d_174, 1), 80000103);
+        ZynVal key_186, val_187;
+        int64_t n_188 = -1;
+        while (zyn_iter_next(&it_185, &key_186, &val_187)) {
             ZYN_POLL();
-            n_186++;
-            ZynVal zl_v_189 = val_185;
+            n_188++;
+            ZynVal zl_v_191 = val_187;
             {
-                (void)(({ ZynVal r_190 = zl_out_80; ZynVal a_191 = ({ ZynVal a_192 = zyn_v_str(zyn_as_str(zyn_field(zl_v_189, 0))); ZynVal a_193 = zyn_v_str(zl_module_0); ZynVal a_194 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportVariant_one}); ZynVal a_195 = ZYN_NULLV; ZynVal a_196 = zyn_v_str(zyn_as_str(zyn_field(zl_d_172, 0))); ZynVal a_197 = zyn_field(zl_d_172, 5); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_192, a_193, a_194, a_195, a_196, a_197, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_190, a_191, 80000104); }));
+                (void)(({ ZynVal r_192 = zl_out_82; ZynVal a_193 = ({ ZynVal a_194 = zyn_v_str(zyn_as_str(zyn_field(zl_v_191, 0))); ZynVal a_195 = zyn_v_str(zl_module_0); ZynVal a_196 = ((ZynVal){.tag = ZYN_RECORD, .p = &zshape_m80_ImportKind_ImportVariant_one}); ZynVal a_197 = ZYN_NULLV; ZynVal a_198 = zyn_v_str(zyn_as_str(zyn_field(zl_d_174, 0))); ZynVal a_199 = zyn_field(zl_d_174, 5); zyn_record(&zshape_m80_ImportableDecl, (ZynVal[]){a_194, a_195, a_196, a_197, a_198, a_199, ZYN_NULLV, ZYN_NULLV}); }); zs_list_add__v(r_192, a_193, 80000104); }));
             }
-            cont_187: ;
+            cont_189: ;
         }
-        brk_188: ;
+        brk_190: ;
     }
 } }));
-} goto done_91; } next_170: ; { {
-} goto done_91; } next_198: ; zyn_error("Runtime error", "No branch of 'match' matched", 80000082); done_91: ; }));
+} goto done_93; } next_172: ; { {
+} goto done_93; } next_200: ; zyn_error("Runtime error", "No branch of 'match' matched", 80000082); done_93: ; }));
             }
-            cont_85: ;
+            cont_87: ;
         }
-        brk_86: ;
+        brk_88: ;
     }
     {
-        ZynVal c_199 = zg_m80_declarationCache;
-        ZynVal k_200 = zyn_v_str(zl_module_0);
-        zyn_map_put(c_199, k_200, zyn_v_str(zl_text_1));
-    }
-    {
-        ZynVal c_201 = zg_m80_declarationsCached;
+        ZynVal c_201 = zg_m80_declarationCache;
         ZynVal k_202 = zyn_v_str(zl_module_0);
-        zyn_map_put(c_201, k_202, zl_out_80);
+        zyn_map_put(c_201, k_202, zyn_v_str(zl_text_1));
     }
-    return zl_out_80;
+    {
+        ZynVal c_203 = zg_m80_declarationsCached;
+        ZynVal k_204 = zyn_v_str(zl_module_0);
+        zyn_map_put(c_203, k_204, zl_out_82);
+    }
+    return zl_out_82;
     zyn_error("Runtime error", "'zynDeclarations' reached its end without returning a value", 80000076);
 }
 ZYN_DEF ZynVal zf_m80_zynDeclarations(ZynString* p0, ZynString* p1) {
@@ -116717,7 +116721,7 @@ ZYN_DEF bool zx_m80_isMultiline_0(ZynVal pr) {
 }
 
 static bool zx_m80_covers_0_body(ZynVal zl_this, int64_t zl_l_0) {
-    return ({ ZynVal r_203 = zyn_range(zyn_as_int(zyn_field(zl_this, 0)), zyn_as_int(zyn_field(zl_this, 5)), true, 80000125); int64_t a_204 = zl_l_0; zs_range_contains__i(r_203, a_204, 80000125); });
+    return ({ ZynVal r_205 = zyn_range(zyn_as_int(zyn_field(zl_this, 0)), zyn_as_int(zyn_field(zl_this, 5)), true, 80000125); int64_t a_206 = zl_l_0; zs_range_contains__i(r_205, a_206, 80000125); });
 }
 ZYN_DEF bool zx_m80_covers_0(ZynVal pr, int64_t p0) {
     ZYN_PUSH(frame, "covers");
@@ -116730,7 +116734,7 @@ ZYN_DEF bool zx_m80_covers_0(ZynVal pr, int64_t p0) {
 
 static ZynVal zf_m80_importLines_body(ZynString* zl_text_0) {
     (void)(({ if ((!zyn_eq(zg_m80_lastImportsText, zyn_v_str(zl_text_0)))) {
-    zg_m80_lastImports = ({ ZynString* a_205 = zl_text_0; zyn_at(80000133); zf_m80_findImportLines(a_205); });
+    zg_m80_lastImports = ({ ZynString* a_207 = zl_text_0; zyn_at(80000133); zf_m80_findImportLines(a_207); });
     zg_m80_lastImportsText = zyn_v_str(zl_text_0);
 } }));
     return zg_m80_lastImports;
@@ -116745,83 +116749,83 @@ ZYN_DEF ZynVal zf_m80_importLines(ZynString* p0) {
     return result;
 }
 
-static ZynVal zlam_80_265_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_265(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_267_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_267(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_265_body(self, args);
+    ZynVal result = zlam_80_267_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_265_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_267_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    ZynVal zl_n_266 = args[0];
-    return zyn_v_str(zyn_as_str(zyn_field(zl_n_266, 0)));
+    ZynVal zl_n_268 = args[0];
+    return zyn_v_str(zyn_as_str(zyn_field(zl_n_268, 0)));
 }
 
 static ZynVal zf_m80_findImportLines_body(ZynString* zl_text_0) {
-    ZynVal zl_result_207 = ({ zs_fn_mutableListOf__V(0, NULL, 80000140); });
-    ZynVal zl_lines_209 = ({ ZynString* r_208 = zl_text_0; zs_string_lines__(r_208, 80000141); });
+    ZynVal zl_result_209 = ({ zs_fn_mutableListOf__V(0, NULL, 80000140); });
+    ZynVal zl_lines_211 = ({ ZynString* r_210 = zl_text_0; zs_string_lines__(r_210, 80000141); });
     {
-        ZynIter it_210;
-        zyn_iter_init(&it_210, ({ ZynString* a_216 = zl_text_0; ZynString* a_217 = zyn_lit(&zs_80[4], "", 0); zyn_at(80000142); zf_m80_parseTolerantly(a_216, a_217); }), 80000142);
-        ZynVal key_211, val_212;
-        int64_t n_213 = -1;
-        while (zyn_iter_next(&it_210, &key_211, &val_212)) {
+        ZynIter it_212;
+        zyn_iter_init(&it_212, ({ ZynString* a_218 = zl_text_0; ZynString* a_219 = zyn_lit(&zs_80[4], "", 0); zyn_at(80000142); zf_m80_parseTolerantly(a_218, a_219); }), 80000142);
+        ZynVal key_213, val_214;
+        int64_t n_215 = -1;
+        while (zyn_iter_next(&it_212, &key_213, &val_214)) {
             ZYN_POLL();
-            n_213++;
-            ZynVal zl_s_218 = val_212;
+            n_215++;
+            ZynVal zl_s_220 = val_214;
             {
-                (void)(({ ZynVal subj_221 = zl_s_218; { if (!zyn_has_shape(subj_221, &zshape_m13_Stmt_ImportStmt)) goto next_222; ZynVal fld_223 = zyn_field(subj_221, 0); ZynVal zl_path_224 = fld_223; ZynVal fld_225 = zyn_field(subj_221, 1); ZynVal zl_names_226 = fld_225; ZynVal fld_227 = zyn_field(subj_221, 2); ZynVal zl_at_228 = fld_227; ZynVal fld_229 = zyn_field(subj_221, 4); bool zl_java_230 = zyn_as_bool(fld_229); ZynVal fld_231 = zyn_field(subj_221, 5); ZynVal zl_aliases_232 = fld_231; {
-    ZynVal zl_named_234 = ({ ZynVal a_233 = zyn_list_lit(0, NULL); zyn_at(80000145); zf_m1_mutableMapOf(a_233); });
+                (void)(({ ZynVal subj_223 = zl_s_220; { if (!zyn_has_shape(subj_223, &zshape_m13_Stmt_ImportStmt)) goto next_224; ZynVal fld_225 = zyn_field(subj_223, 0); ZynVal zl_path_226 = fld_225; ZynVal fld_227 = zyn_field(subj_223, 1); ZynVal zl_names_228 = fld_227; ZynVal fld_229 = zyn_field(subj_223, 2); ZynVal zl_at_230 = fld_229; ZynVal fld_231 = zyn_field(subj_223, 4); bool zl_java_232 = zyn_as_bool(fld_231); ZynVal fld_233 = zyn_field(subj_223, 5); ZynVal zl_aliases_234 = fld_233; {
+    ZynVal zl_named_236 = ({ ZynVal a_235 = zyn_list_lit(0, NULL); zyn_at(80000145); zf_m1_mutableMapOf(a_235); });
     {
-        ZynIter it_235;
-        zyn_iter_init(&it_235, zyn_keys(zl_aliases_232), 80000146);
-        ZynVal key_236, val_237;
-        int64_t n_238 = -1;
-        while (zyn_iter_next(&it_235, &key_236, &val_237)) {
+        ZynIter it_237;
+        zyn_iter_init(&it_237, zyn_keys(zl_aliases_234), 80000146);
+        ZynVal key_238, val_239;
+        int64_t n_240 = -1;
+        while (zyn_iter_next(&it_237, &key_238, &val_239)) {
             ZYN_POLL();
-            n_238++;
-            ZynString* zl_k_241 = zyn_as_str(val_237);
+            n_240++;
+            ZynString* zl_k_243 = zyn_as_str(val_239);
             {
-                ZynVal zl_a_243 = ({ ZynVal m_242 = zl_aliases_232; zyn_map_get(m_242, zyn_v_str(zl_k_241)); });
-                (void)(({ if ((!zyn_eq(zl_a_243, ZYN_NULLV))) {
+                ZynVal zl_a_245 = ({ ZynVal m_244 = zl_aliases_234; zyn_map_get(m_244, zyn_v_str(zl_k_243)); });
+                (void)(({ if ((!zyn_eq(zl_a_245, ZYN_NULLV))) {
     {
-        ZynVal c_244 = zl_named_234;
-        ZynVal k_245 = zyn_v_str(zl_k_241);
-        zyn_map_put(c_244, k_245, zyn_v_str(zyn_as_str(zyn_field(zl_a_243, 0))));
+        ZynVal c_246 = zl_named_236;
+        ZynVal k_247 = zyn_v_str(zl_k_243);
+        zyn_map_put(c_246, k_247, zyn_v_str(zyn_as_str(zyn_field(zl_a_245, 0))));
     }
 } }));
             }
-            cont_239: ;
+            cont_241: ;
         }
-        brk_240: ;
+        brk_242: ;
     }
-    int64_t zl_first_246 = zyn_sub(zyn_as_int(zyn_field(zl_at_228, 0)), INT64_C(1), 80000153);
-    int64_t zl_last_247 = zl_first_246;
-    (void)(({ if (((((zl_first_246) < (zyn_size(zl_lines_209))) && ({ ZynString* r_248 = zyn_as_str(zyn_list_get(zl_lines_209, zl_first_246, 80000155)); ZynString* a_249 = zyn_lit(&zs_80[12], "{", 1); zs_string_contains__s(r_248, a_249, 80000155); })) && (!(({ ZynString* r_250 = zyn_as_str(zyn_list_get(zl_lines_209, zl_first_246, 80000155)); ZynString* a_251 = zyn_lit(&zs_80[13], "}", 1); zs_string_contains__s(r_250, a_251, 80000155); }))))) {
+    int64_t zl_first_248 = zyn_sub(zyn_as_int(zyn_field(zl_at_230, 0)), INT64_C(1), 80000153);
+    int64_t zl_last_249 = zl_first_248;
+    (void)(({ if (((((zl_first_248) < (zyn_size(zl_lines_211))) && ({ ZynString* r_250 = zyn_as_str(zyn_list_get(zl_lines_211, zl_first_248, 80000155)); ZynString* a_251 = zyn_lit(&zs_80[13], "{", 1); zs_string_contains__s(r_250, a_251, 80000155); })) && (!(({ ZynString* r_252 = zyn_as_str(zyn_list_get(zl_lines_211, zl_first_248, 80000155)); ZynString* a_253 = zyn_lit(&zs_80[14], "}", 1); zs_string_contains__s(r_252, a_253, 80000155); }))))) {
     while (1) {
         ZYN_POLL();
-        if (!((({ int64_t l_254 = zyn_add(zl_last_247, INT64_C(1), 80000156); ((l_254) < (zyn_size(zl_lines_209))); }) && (!(({ ZynString* r_255 = zyn_as_str(zyn_list_get(zl_lines_209, zl_last_247, 80000156)); ZynString* a_256 = zyn_lit(&zs_80[13], "}", 1); zs_string_contains__s(r_255, a_256, 80000156); })))))) break;
+        if (!((({ int64_t l_256 = zyn_add(zl_last_249, INT64_C(1), 80000156); ((l_256) < (zyn_size(zl_lines_211))); }) && (!(({ ZynString* r_257 = zyn_as_str(zyn_list_get(zl_lines_211, zl_last_249, 80000156)); ZynString* a_258 = zyn_lit(&zs_80[14], "}", 1); zs_string_contains__s(r_257, a_258, 80000156); })))))) break;
         {
-            zl_last_247 = zyn_add(zl_last_247, INT64_C(1), 80000157);
+            zl_last_249 = zyn_add(zl_last_249, INT64_C(1), 80000157);
         }
-        cont_252: ;
+        cont_254: ;
     }
-    brk_253: ;
+    brk_255: ;
 } }));
-    (void)(({ ZynVal r_257 = zl_result_207; ZynVal a_258 = ({ ZynVal a_259 = zyn_v_int(zl_first_246); ZynVal a_260 = zl_path_224; ZynVal a_261 = ({ ZynVal t_262; if ((!zyn_eq(zl_names_226, ZYN_NULLV))) {
-    t_262 = ({ ZynVal r_263 = zl_names_226; ZynVal a_264 = zyn_closure(zlam_80_265, "<lambda>", 0, NULL); zs_seq_map__v(r_263, a_264, 80000160); });
+    (void)(({ ZynVal r_259 = zl_result_209; ZynVal a_260 = ({ ZynVal a_261 = zyn_v_int(zl_first_248); ZynVal a_262 = zl_path_226; ZynVal a_263 = ({ ZynVal t_264; if ((!zyn_eq(zl_names_228, ZYN_NULLV))) {
+    t_264 = ({ ZynVal r_265 = zl_names_228; ZynVal a_266 = zyn_closure(zlam_80_267, "<lambda>", 0, NULL); zs_seq_map__v(r_265, a_266, 80000160); });
 } else {
-    t_262 = ZYN_NULLV;
-} t_262; }); ZynVal a_267 = zyn_v_bool(zl_java_230); ZynVal a_268 = zl_named_234; ZynVal a_269 = zyn_v_int(zl_last_247); zyn_record(&zshape_m80_ImportLine, (ZynVal[]){a_259, a_260, a_261, a_267, a_268, a_269}); }); zs_list_add__v(r_257, a_258, 80000160); }));
-} goto done_220; } next_222: ; { {
-} goto done_220; } next_270: ; zyn_error("Runtime error", "No branch of 'match' matched", 80000143); done_220: ; }));
+    t_264 = ZYN_NULLV;
+} t_264; }); ZynVal a_269 = zyn_v_bool(zl_java_232); ZynVal a_270 = zl_named_236; ZynVal a_271 = zyn_v_int(zl_last_249); zyn_record(&zshape_m80_ImportLine, (ZynVal[]){a_261, a_262, a_263, a_269, a_270, a_271}); }); zs_list_add__v(r_259, a_260, 80000160); }));
+} goto done_222; } next_224: ; { {
+} goto done_222; } next_272: ; zyn_error("Runtime error", "No branch of 'match' matched", 80000143); done_222: ; }));
             }
-            cont_214: ;
+            cont_216: ;
         }
-        brk_215: ;
+        brk_217: ;
     }
-    return zl_result_207;
+    return zl_result_209;
     zyn_error("Runtime error", "'findImportLines' reached its end without returning a value", 80000139);
 }
 ZYN_DEF ZynVal zf_m80_findImportLines(ZynString* p0) {
@@ -116834,7 +116838,7 @@ ZYN_DEF ZynVal zf_m80_findImportLines(ZynString* p0) {
 }
 
 static ZynString* zf_m80_renderImport_body(ZynVal zl_path_0, ZynVal zl_names_1) {
-    return ({ ZynVal a_271 = zl_path_0; ZynVal a_272 = zl_names_1; bool a_273 = false; ZynVal a_274 = ({ ZynVal a_275 = zyn_list_lit(0, NULL); zyn_at(80000168); zf_m1_mutableMapOf(a_275); }); zyn_at(80000168); zf_m80_renderAnyImport(a_271, a_272, a_273, a_274, false); });
+    return ({ ZynVal a_273 = zl_path_0; ZynVal a_274 = zl_names_1; bool a_275 = false; ZynVal a_276 = ({ ZynVal a_277 = zyn_list_lit(0, NULL); zyn_at(80000168); zf_m1_mutableMapOf(a_277); }); zyn_at(80000168); zf_m80_renderAnyImport(a_273, a_274, a_275, a_276, false); });
 }
 ZYN_DEF ZynString* zf_m80_renderImport(ZynVal p0, ZynVal p1) {
     ZYN_PUSH(frame, "renderImport");
@@ -116845,59 +116849,59 @@ ZYN_DEF ZynString* zf_m80_renderImport(ZynVal p0, ZynVal p1) {
     return result;
 }
 
-static ZynVal zlam_80_291_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_291(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_293_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_293(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_291_body(self, args);
+    ZynVal result = zlam_80_293_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_291_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_293_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    ZynString* zl_n_292 = zyn_as_str(args[0]);
-    ZynVal zl_a_294 = ({ ZynVal m_293 = self->caps[0]; zyn_map_get(m_293, zyn_v_str(zl_n_292)); });
-    return zyn_v_str(({ ZynString* t_295; if ((!zyn_eq(zl_a_294, ZYN_NULLV))) {
-    t_295 = zyn_concat(zyn_concat(zl_n_292, zyn_lit(&zs_80[19], " as ", 4)), zyn_as_str(zl_a_294));
+    ZynString* zl_n_294 = zyn_as_str(args[0]);
+    ZynVal zl_a_296 = ({ ZynVal m_295 = self->caps[0]; zyn_map_get(m_295, zyn_v_str(zl_n_294)); });
+    return zyn_v_str(({ ZynString* t_297; if ((!zyn_eq(zl_a_296, ZYN_NULLV))) {
+    t_297 = zyn_concat(zyn_concat(zl_n_294, zyn_lit(&zs_80[20], " as ", 4)), zyn_as_str(zl_a_296));
 } else {
-    t_295 = zl_n_292;
-} t_295; }));
+    t_297 = zl_n_294;
+} t_297; }));
 }
 
-static ZynVal zlam_80_303_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_303(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_305_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_305(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_303_body(self, args);
+    ZynVal result = zlam_80_305_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_303_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_305_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    ZynString* zl_p_304 = zyn_as_str(args[0]);
-    return zyn_v_str(({ ZynString* t_305[3]; t_305[0] = zyn_lit(&zs_80[21], "    ", 4); t_305[1] = zl_p_304; t_305[2] = zyn_lit(&zs_80[22], ",\012", 2); zyn_text(3, t_305); }));
+    ZynString* zl_p_306 = zyn_as_str(args[0]);
+    return zyn_v_str(({ ZynString* t_307[3]; t_307[0] = zyn_lit(&zs_80[22], "    ", 4); t_307[1] = zl_p_306; t_307[2] = zyn_lit(&zs_80[23], ",\012", 2); zyn_text(3, t_307); }));
 }
 
 static ZynString* zf_m80_renderAnyImport_body(ZynVal zl_path_0, ZynVal zl_names_1, bool zl_java_2, ZynVal zl_aliases_3, bool zl_multiline_4) {
-    ZynString* zl_keyword_277 = ({ ZynString* t_276; if (zl_java_2) {
-    t_276 = zyn_lit(&zs_80[14], "jimport ", 8);
+    ZynString* zl_keyword_279 = ({ ZynString* t_278; if (zl_java_2) {
+    t_278 = zyn_lit(&zs_80[15], "jimport ", 8);
 } else {
-    t_276 = zyn_lit(&zs_80[15], "import ", 7);
-} t_276; });
-    (void)(({ if (((!zyn_eq(zl_names_1, ZYN_NULLV)) && ({ ZynVal r_278 = zl_names_1; ZynVal a_279 = zyn_v_str(zyn_lit(&zs_80[16], "*", 1)); zs_list_contains__v(r_278, a_279, 80000174); }))) {
-    return zyn_concat(zyn_concat(zl_keyword_277, ({ ZynVal r_280 = zl_path_0; ZynString* a_281 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_280, a_281, 80000175); })), zyn_lit(&zs_80[18], ".*", 2));
+    t_278 = zyn_lit(&zs_80[16], "import ", 7);
+} t_278; });
+    (void)(({ if (((!zyn_eq(zl_names_1, ZYN_NULLV)) && ({ ZynVal r_280 = zl_names_1; ZynVal a_281 = zyn_v_str(zyn_lit(&zs_80[17], "*", 1)); zs_list_contains__v(r_280, a_281, 80000174); }))) {
+    return zyn_concat(zyn_concat(zl_keyword_279, ({ ZynVal r_282 = zl_path_0; ZynString* a_283 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_282, a_283, 80000175); })), zyn_lit(&zs_80[19], ".*", 2));
 } }));
     (void)(({ if ((zyn_eq(zl_names_1, ZYN_NULLV))) {
-    ZynVal zl_a_284 = ({ ZynVal m_282 = zl_aliases_3; zyn_map_get(m_282, zyn_v_str(zyn_as_str(({ ZynVal r_283 = zl_path_0; zs_seq_last__(r_283, 80000178); })))); });
-    return ({ ZynString* l_285 = zyn_concat(zl_keyword_277, ({ ZynVal r_286 = zl_path_0; ZynString* a_287 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_286, a_287, 80000179); })); zyn_concat(l_285, ({ ZynString* t_288; if ((!zyn_eq(zl_a_284, ZYN_NULLV))) {
-    t_288 = zyn_concat(zyn_lit(&zs_80[19], " as ", 4), zyn_as_str(zl_a_284));
+    ZynVal zl_a_286 = ({ ZynVal m_284 = zl_aliases_3; zyn_map_get(m_284, zyn_v_str(zyn_as_str(({ ZynVal r_285 = zl_path_0; zs_seq_last__(r_285, 80000178); })))); });
+    return ({ ZynString* l_287 = zyn_concat(zl_keyword_279, ({ ZynVal r_288 = zl_path_0; ZynString* a_289 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_288, a_289, 80000179); })); zyn_concat(l_287, ({ ZynString* t_290; if ((!zyn_eq(zl_a_286, ZYN_NULLV))) {
+    t_290 = zyn_concat(zyn_lit(&zs_80[20], " as ", 4), zyn_as_str(zl_a_286));
 } else {
-    t_288 = zyn_lit(&zs_80[4], "", 0);
-} t_288; })); });
+    t_290 = zyn_lit(&zs_80[4], "", 0);
+} t_290; })); });
 } }));
-    ZynVal zl_parts_296 = ({ ZynVal r_289 = zl_names_1; ZynVal a_290 = zyn_closure(zlam_80_291, "<lambda>", 1, (ZynVal[]){zl_aliases_3}); zs_seq_map__v(r_289, a_290, 80000181); });
+    ZynVal zl_parts_298 = ({ ZynVal r_291 = zl_names_1; ZynVal a_292 = zyn_closure(zlam_80_293, "<lambda>", 1, (ZynVal[]){zl_aliases_3}); zs_seq_map__v(r_291, a_292, 80000181); });
     (void)(({ if (zl_multiline_4) {
-    return zyn_concat(({ ZynString* l_297 = zyn_concat(zyn_concat(zl_keyword_277, ({ ZynVal r_298 = zl_path_0; ZynString* a_299 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_298, a_299, 80000186); })), zyn_lit(&zs_80[20], ".{\012", 3)); zyn_concat(l_297, ({ ZynVal r_300 = ({ ZynVal r_301 = zl_parts_296; ZynVal a_302 = zyn_closure(zlam_80_303, "<lambda>", 0, NULL); zs_seq_map__v(r_301, a_302, 80000186); }); ZynString* a_306 = zyn_lit(&zs_80[4], "", 0); zs_seq_joinToString__s(r_300, a_306, 80000186); })); }), zyn_lit(&zs_80[13], "}", 1));
+    return zyn_concat(({ ZynString* l_299 = zyn_concat(zyn_concat(zl_keyword_279, ({ ZynVal r_300 = zl_path_0; ZynString* a_301 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_300, a_301, 80000186); })), zyn_lit(&zs_80[21], ".{\012", 3)); zyn_concat(l_299, ({ ZynVal r_302 = ({ ZynVal r_303 = zl_parts_298; ZynVal a_304 = zyn_closure(zlam_80_305, "<lambda>", 0, NULL); zs_seq_map__v(r_303, a_304, 80000186); }); ZynString* a_308 = zyn_lit(&zs_80[4], "", 0); zs_seq_joinToString__s(r_302, a_308, 80000186); })); }), zyn_lit(&zs_80[14], "}", 1));
 } }));
-    return zyn_concat(({ ZynString* l_307 = zyn_concat(zyn_concat(zl_keyword_277, ({ ZynVal r_308 = zl_path_0; ZynString* a_309 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_308, a_309, 80000188); })), zyn_lit(&zs_80[23], ".{", 2)); zyn_concat(l_307, ({ ZynVal r_310 = zl_parts_296; ZynString* a_311 = zyn_lit(&zs_80[5], ", ", 2); zs_seq_joinToString__s(r_310, a_311, 80000188); })); }), zyn_lit(&zs_80[13], "}", 1));
+    return zyn_concat(({ ZynString* l_309 = zyn_concat(zyn_concat(zl_keyword_279, ({ ZynVal r_310 = zl_path_0; ZynString* a_311 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_310, a_311, 80000188); })), zyn_lit(&zs_80[24], ".{", 2)); zyn_concat(l_309, ({ ZynVal r_312 = zl_parts_298; ZynString* a_313 = zyn_lit(&zs_80[6], ", ", 2); zs_seq_joinToString__s(r_312, a_313, 80000188); })); }), zyn_lit(&zs_80[14], "}", 1));
     zyn_error("Runtime error", "'renderAnyImport' reached its end without returning a value", 80000172);
 }
 ZYN_DEF ZynString* zf_m80_renderAnyImport(ZynVal p0, ZynVal p1, bool p2, ZynVal p3, bool p4) {
@@ -116909,102 +116913,102 @@ ZYN_DEF ZynString* zf_m80_renderAnyImport(ZynVal p0, ZynVal p1, bool p2, ZynVal 
     return result;
 }
 
-static ZynVal zlam_80_319_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_319(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_321_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_321(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_319_body(self, args);
+    ZynVal result = zlam_80_321_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_319_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_321_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    ZynVal zl_l_320 = args[0];
-    ZynString* zl_newLine_321 = zyn_as_str(args[1]);
-    return ({ ZynVal a_322 = zyn_v_int(zyn_as_int(zyn_field(zl_l_320, 0))); ZynVal a_323 = zyn_v_int(INT64_C(0)); ZynVal a_324 = zyn_v_int(zyn_as_int(zyn_field(zl_l_320, 5))); ZynVal a_325 = zyn_v_int(({ ZynString* a_326 = zyn_as_str(zyn_list_get(self->caps[0], zyn_as_int(zyn_field(zl_l_320, 5)), 80000198)); zyn_at(80000198); zf_m80_utf16Units(a_326); })); ZynVal a_327 = zyn_v_str(zl_newLine_321); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_322, a_323, a_324, a_325, a_327}); });
+    ZynVal zl_l_322 = args[0];
+    ZynString* zl_newLine_323 = zyn_as_str(args[1]);
+    return ({ ZynVal a_324 = zyn_v_int(zyn_as_int(zyn_field(zl_l_322, 0))); ZynVal a_325 = zyn_v_int(INT64_C(0)); ZynVal a_326 = zyn_v_int(zyn_as_int(zyn_field(zl_l_322, 5))); ZynVal a_327 = zyn_v_int(({ ZynString* a_328 = zyn_as_str(zyn_list_get(self->caps[0], zyn_as_int(zyn_field(zl_l_322, 5)), 80000198)); zyn_at(80000198); zf_m80_utf16Units(a_328); })); ZynVal a_329 = zyn_v_str(zl_newLine_323); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_324, a_325, a_326, a_327, a_329}); });
 }
 
-static ZynVal zlam_80_331_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_331(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_333_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_333(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_331_body(self, args);
+    ZynVal result = zlam_80_333_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_331_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_333_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    ZynVal zl_l_332 = args[0];
-    return zyn_v_bool((((zyn_eq(zyn_field(zl_l_332, 1), self->caps[1])) && ({ ZynVal l_333 = zyn_field(zl_l_332, 2); (!zyn_eq(l_333, ZYN_NULLV)); })) && ((zyn_as_bool(zyn_field(zl_l_332, 3))) == (zyn_as_bool(self->caps[0])))));
+    ZynVal zl_l_334 = args[0];
+    return zyn_v_bool((((zyn_eq(zyn_field(zl_l_334, 1), self->caps[1])) && ({ ZynVal l_335 = zyn_field(zl_l_334, 2); (!zyn_eq(l_335, ZYN_NULLV)); })) && ((zyn_as_bool(zyn_field(zl_l_334, 3))) == (zyn_as_bool(self->caps[0])))));
 }
 
-static ZynVal zlam_80_350_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_350(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_352_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_352(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_350_body(self, args);
+    ZynVal result = zlam_80_352_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_350_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_352_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    ZynVal zl_l_351 = args[0];
-    return zyn_v_bool((((zyn_as_bool(zyn_field(zl_l_351, 3)) && ({ ZynVal l_352 = zyn_field(zl_l_351, 2); (zyn_eq(l_352, ZYN_NULLV)); })) && ((zyn_size(zyn_field(zl_l_351, 1))) > (INT64_C(1)))) && (zyn_eq(({ ZynVal r_353 = zyn_field(zl_l_351, 1); int64_t a_354 = zyn_sub(zyn_size(zyn_field(zl_l_351, 1)), INT64_C(1), 80000205); zs_seq_take__i(r_353, a_354, 80000205); }), self->caps[0]))));
+    ZynVal zl_l_353 = args[0];
+    return zyn_v_bool((((zyn_as_bool(zyn_field(zl_l_353, 3)) && ({ ZynVal l_354 = zyn_field(zl_l_353, 2); (zyn_eq(l_354, ZYN_NULLV)); })) && ((zyn_size(zyn_field(zl_l_353, 1))) > (INT64_C(1)))) && (zyn_eq(({ ZynVal r_355 = zyn_field(zl_l_353, 1); int64_t a_356 = zyn_sub(zyn_size(zyn_field(zl_l_353, 1)), INT64_C(1), 80000205); zs_seq_take__i(r_355, a_356, 80000205); }), self->caps[0]))));
 }
 
-static ZynVal zlam_80_396_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_396(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_398_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_398(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_396_body(self, args);
+    ZynVal result = zlam_80_398_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_396_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_398_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    ZynVal zl_l_397 = args[0];
-    return zyn_v_bool((zyn_str_cmp(({ ZynString* r_398 = zyn_as_str(zyn_list_get(self->caps[0], zyn_as_int(zyn_field(zl_l_397, 0)), 80000220)); zs_string_trim__(r_398, 80000220); }), zyn_as_str(self->caps[1])) < 0));
+    ZynVal zl_l_399 = args[0];
+    return zyn_v_bool((zyn_str_cmp(({ ZynString* r_400 = zyn_as_str(zyn_list_get(self->caps[0], zyn_as_int(zyn_field(zl_l_399, 0)), 80000220)); zs_string_trim__(r_400, 80000220); }), zyn_as_str(self->caps[1])) < 0));
 }
 
 static ZynVal zf_m80_addImport_body(ZynString* zl_text_0, ZynString* zl_module_1, ZynString* zl_name_2, bool zl_java_3) {
-    ZynVal zl_lines_313 = ({ ZynString* r_312 = zl_text_0; zs_string_lines__(r_312, 80000195); });
-    ZynVal zl_imports_315 = ({ ZynString* a_314 = zl_text_0; zyn_at(80000196); zf_m80_importLines(a_314); });
-    ZynVal zl_path_318 = ({ ZynString* r_316 = zl_module_1; ZynString* a_317 = zyn_lit(&zs_80[17], ".", 1); zs_string_split__s(r_316, a_317, 80000197); });
-    ZynVal zl_replace_328 = zyn_closure(zlam_80_319, "<lambda>", 1, (ZynVal[]){zl_lines_313});
-    ZynVal zl_named_334 = ({ ZynVal r_329 = zl_imports_315; ZynVal a_330 = zyn_closure(zlam_80_331, "<lambda>", 2, (ZynVal[]){zyn_v_bool(zl_java_3), zl_path_318}); zs_seq_find__v(r_329, a_330, 80000199); });
-    (void)(({ if ((!zyn_eq(zl_named_334, ZYN_NULLV))) {
-    return ({ ZynVal f_335 = zl_replace_328; ZynVal a_336 = zl_named_334; ZynVal a_337 = zyn_v_str(({ ZynVal a_338 = zl_path_318; ZynVal a_339 = ({ ZynVal r_340 = ({ ZynVal r_341 = ({ ZynVal l_342 = ({ ZynVal v_343 = zyn_field(zl_named_334, 2); zyn_is_null(v_343) ? zyn_list_lit(0, NULL) : v_343; }); zyn_concat_lists(l_342, zyn_list_lit(1, (ZynVal[]){zyn_v_str(zl_name_2)})); }); zs_seq_distinct__(r_341, 80000201); }); zs_seq_sorted__(r_340, 80000201); }); bool a_344 = zl_java_3; ZynVal a_345 = zyn_field(zl_named_334, 4); bool a_346 = ({ ZynVal recv_347 = zl_named_334; zyn_at(80000201); zx_m80_isMultiline_0(recv_347); }); zyn_at(80000201); zf_m80_renderAnyImport(a_338, a_339, a_344, a_345, a_346); })); zyn_call(f_335, (ZynVal[]){a_336, a_337}, 80000201); });
+    ZynVal zl_lines_315 = ({ ZynString* r_314 = zl_text_0; zs_string_lines__(r_314, 80000195); });
+    ZynVal zl_imports_317 = ({ ZynString* a_316 = zl_text_0; zyn_at(80000196); zf_m80_importLines(a_316); });
+    ZynVal zl_path_320 = ({ ZynString* r_318 = zl_module_1; ZynString* a_319 = zyn_lit(&zs_80[18], ".", 1); zs_string_split__s(r_318, a_319, 80000197); });
+    ZynVal zl_replace_330 = zyn_closure(zlam_80_321, "<lambda>", 1, (ZynVal[]){zl_lines_315});
+    ZynVal zl_named_336 = ({ ZynVal r_331 = zl_imports_317; ZynVal a_332 = zyn_closure(zlam_80_333, "<lambda>", 2, (ZynVal[]){zyn_v_bool(zl_java_3), zl_path_320}); zs_seq_find__v(r_331, a_332, 80000199); });
+    (void)(({ if ((!zyn_eq(zl_named_336, ZYN_NULLV))) {
+    return ({ ZynVal f_337 = zl_replace_330; ZynVal a_338 = zl_named_336; ZynVal a_339 = zyn_v_str(({ ZynVal a_340 = zl_path_320; ZynVal a_341 = ({ ZynVal r_342 = ({ ZynVal r_343 = ({ ZynVal l_344 = ({ ZynVal v_345 = zyn_field(zl_named_336, 2); zyn_is_null(v_345) ? zyn_list_lit(0, NULL) : v_345; }); zyn_concat_lists(l_344, zyn_list_lit(1, (ZynVal[]){zyn_v_str(zl_name_2)})); }); zs_seq_distinct__(r_343, 80000201); }); zs_seq_sorted__(r_342, 80000201); }); bool a_346 = zl_java_3; ZynVal a_347 = zyn_field(zl_named_336, 4); bool a_348 = ({ ZynVal recv_349 = zl_named_336; zyn_at(80000201); zx_m80_isMultiline_0(recv_349); }); zyn_at(80000201); zf_m80_renderAnyImport(a_340, a_341, a_346, a_347, a_348); })); zyn_call(f_337, (ZynVal[]){a_338, a_339}, 80000201); });
 } }));
     (void)(({ if (zl_java_3) {
-    ZynVal zl_single_355 = ({ ZynVal r_348 = zl_imports_315; ZynVal a_349 = zyn_closure(zlam_80_350, "<lambda>", 1, (ZynVal[]){zl_path_318}); zs_seq_find__v(r_348, a_349, 80000205); });
-    (void)(({ if ((!zyn_eq(zl_single_355, ZYN_NULLV))) {
-    return ({ ZynVal f_356 = zl_replace_328; ZynVal a_357 = zl_single_355; ZynVal a_358 = zyn_v_str(({ ZynVal a_359 = zl_path_318; ZynVal a_360 = ({ ZynVal r_361 = zyn_list_lit(2, (ZynVal[]){zyn_v_str(zyn_as_str(({ ZynVal r_362 = zyn_field(zl_single_355, 1); zs_seq_last__(r_362, 80000207); }))), zyn_v_str(zl_name_2)}); zs_seq_sorted__(r_361, 80000207); }); bool a_363 = true; ZynVal a_364 = zyn_field(zl_single_355, 4); zyn_at(80000207); zf_m80_renderAnyImport(a_359, a_360, a_363, a_364, false); })); zyn_call(f_356, (ZynVal[]){a_357, a_358}, 80000207); });
+    ZynVal zl_single_357 = ({ ZynVal r_350 = zl_imports_317; ZynVal a_351 = zyn_closure(zlam_80_352, "<lambda>", 1, (ZynVal[]){zl_path_320}); zs_seq_find__v(r_350, a_351, 80000205); });
+    (void)(({ if ((!zyn_eq(zl_single_357, ZYN_NULLV))) {
+    return ({ ZynVal f_358 = zl_replace_330; ZynVal a_359 = zl_single_357; ZynVal a_360 = zyn_v_str(({ ZynVal a_361 = zl_path_320; ZynVal a_362 = ({ ZynVal r_363 = zyn_list_lit(2, (ZynVal[]){zyn_v_str(zyn_as_str(({ ZynVal r_364 = zyn_field(zl_single_357, 1); zs_seq_last__(r_364, 80000207); }))), zyn_v_str(zl_name_2)}); zs_seq_sorted__(r_363, 80000207); }); bool a_365 = true; ZynVal a_366 = zyn_field(zl_single_357, 4); zyn_at(80000207); zf_m80_renderAnyImport(a_361, a_362, a_365, a_366, false); })); zyn_call(f_358, (ZynVal[]){a_359, a_360}, 80000207); });
 } }));
 } }));
-    ZynString* zl_newLine_373 = ({ ZynString* t_365; if (zl_java_3) {
-    t_365 = ({ ZynVal a_366 = zyn_concat_lists(zl_path_318, zyn_list_lit(1, (ZynVal[]){zyn_v_str(zl_name_2)})); ZynVal a_367 = ZYN_NULLV; bool a_368 = true; ZynVal a_369 = ({ ZynVal a_370 = zyn_list_lit(0, NULL); zyn_at(80000210); zf_m1_mutableMapOf(a_370); }); zyn_at(80000210); zf_m80_renderAnyImport(a_366, a_367, a_368, a_369, false); });
+    ZynString* zl_newLine_375 = ({ ZynString* t_367; if (zl_java_3) {
+    t_367 = ({ ZynVal a_368 = zyn_concat_lists(zl_path_320, zyn_list_lit(1, (ZynVal[]){zyn_v_str(zl_name_2)})); ZynVal a_369 = ZYN_NULLV; bool a_370 = true; ZynVal a_371 = ({ ZynVal a_372 = zyn_list_lit(0, NULL); zyn_at(80000210); zf_m1_mutableMapOf(a_372); }); zyn_at(80000210); zf_m80_renderAnyImport(a_368, a_369, a_370, a_371, false); });
 } else {
-    t_365 = ({ ZynVal a_371 = zl_path_318; ZynVal a_372 = zyn_list_lit(1, (ZynVal[]){zyn_v_str(zl_name_2)}); zyn_at(80000210); zf_m80_renderImport(a_371, a_372); });
-} t_365; });
-    (void)(({ if (({ ZynVal r_374 = zl_imports_315; zs_seq_isEmpty__(r_374, 80000211); })) {
-    int64_t zl_first_375 = INT64_C(0);
+    t_367 = ({ ZynVal a_373 = zl_path_320; ZynVal a_374 = zyn_list_lit(1, (ZynVal[]){zyn_v_str(zl_name_2)}); zyn_at(80000210); zf_m80_renderImport(a_373, a_374); });
+} t_367; });
+    (void)(({ if (({ ZynVal r_376 = zl_imports_317; zs_seq_isEmpty__(r_376, 80000211); })) {
+    int64_t zl_first_377 = INT64_C(0);
     while (1) {
         ZYN_POLL();
-        if (!((((zl_first_375) < (zyn_size(zl_lines_313))) && (({ ZynString* r_378 = ({ ZynString* r_379 = zyn_as_str(zyn_list_get(zl_lines_313, zl_first_375, 80000214)); zs_string_trim__(r_379, 80000214); }); zs_string_isEmpty__(r_378, 80000214); }) || ({ ZynString* r_380 = ({ ZynString* r_381 = zyn_as_str(zyn_list_get(zl_lines_313, zl_first_375, 80000214)); zs_string_trim__(r_381, 80000214); }); ZynString* a_382 = zyn_lit(&zs_80[24], "//", 2); zs_string_startsWith__s(r_380, a_382, 80000214); }))))) break;
+        if (!((((zl_first_377) < (zyn_size(zl_lines_315))) && (({ ZynString* r_380 = ({ ZynString* r_381 = zyn_as_str(zyn_list_get(zl_lines_315, zl_first_377, 80000214)); zs_string_trim__(r_381, 80000214); }); zs_string_isEmpty__(r_380, 80000214); }) || ({ ZynString* r_382 = ({ ZynString* r_383 = zyn_as_str(zyn_list_get(zl_lines_315, zl_first_377, 80000214)); zs_string_trim__(r_383, 80000214); }); ZynString* a_384 = zyn_lit(&zs_80[25], "//", 2); zs_string_startsWith__s(r_382, a_384, 80000214); }))))) break;
         {
-            zl_first_375 = zyn_add(zl_first_375, INT64_C(1), 80000215);
+            zl_first_377 = zyn_add(zl_first_377, INT64_C(1), 80000215);
         }
-        cont_376: ;
+        cont_378: ;
     }
-    brk_377: ;
-    bool zl_blankAfter_384 = (((zl_first_375) < (zyn_size(zl_lines_313))) && (!(({ ZynString* r_383 = zyn_as_str(zyn_list_get(zl_lines_313, zl_first_375, 80000217)); zs_string_isBlank__(r_383, 80000217); }))));
-    return ({ ZynVal a_385 = zyn_v_int(zl_first_375); ZynVal a_386 = zyn_v_int(INT64_C(0)); ZynVal a_387 = zyn_v_int(zl_first_375); ZynVal a_388 = zyn_v_int(INT64_C(0)); ZynVal a_389 = zyn_v_str(({ ZynString* l_390 = zyn_concat(zl_newLine_373, zyn_lit(&zs_80[25], "\012", 1)); zyn_concat(l_390, ({ ZynString* t_391; if (zl_blankAfter_384) {
-    t_391 = zyn_lit(&zs_80[25], "\012", 1);
+    brk_379: ;
+    bool zl_blankAfter_386 = (((zl_first_377) < (zyn_size(zl_lines_315))) && (!(({ ZynString* r_385 = zyn_as_str(zyn_list_get(zl_lines_315, zl_first_377, 80000217)); zs_string_isBlank__(r_385, 80000217); }))));
+    return ({ ZynVal a_387 = zyn_v_int(zl_first_377); ZynVal a_388 = zyn_v_int(INT64_C(0)); ZynVal a_389 = zyn_v_int(zl_first_377); ZynVal a_390 = zyn_v_int(INT64_C(0)); ZynVal a_391 = zyn_v_str(({ ZynString* l_392 = zyn_concat(zl_newLine_375, zyn_lit(&zs_80[26], "\012", 1)); zyn_concat(l_392, ({ ZynString* t_393; if (zl_blankAfter_386) {
+    t_393 = zyn_lit(&zs_80[26], "\012", 1);
 } else {
-    t_391 = zyn_lit(&zs_80[4], "", 0);
-} t_391; })); })); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_385, a_386, a_387, a_388, a_389}); });
+    t_393 = zyn_lit(&zs_80[4], "", 0);
+} t_393; })); })); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_387, a_388, a_389, a_390, a_391}); });
 } }));
-    ZynVal zl_after_406 = ({ ZynVal v_392 = ({ ZynVal r_393 = ({ ZynVal r_394 = zl_imports_315; ZynVal a_395 = zyn_closure(zlam_80_396, "<lambda>", 2, (ZynVal[]){zl_lines_313, zyn_v_str(zl_newLine_373)}); zs_seq_filter__v(r_394, a_395, 80000220); }); zs_seq_lastOrNull__(r_393, 80000220); }); zyn_is_null(v_392) ? ({ (void)((void)(({ {
-    return ({ ZynVal a_399 = zyn_v_int(zyn_as_int(zyn_field(({ ZynVal r_400 = zl_imports_315; zs_seq_first__(r_400, 80000220); }), 0))); ZynVal a_401 = zyn_v_int(INT64_C(0)); ZynVal a_402 = zyn_v_int(zyn_as_int(zyn_field(({ ZynVal r_403 = zl_imports_315; zs_seq_first__(r_403, 80000220); }), 0))); ZynVal a_404 = zyn_v_int(INT64_C(0)); ZynVal a_405 = zyn_v_str(zyn_concat(zl_newLine_373, zyn_lit(&zs_80[25], "\012", 1))); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_399, a_401, a_402, a_404, a_405}); });
-} ZYN_NULLV; }))); zyn_v_unit(); }) : v_392; });
-    int64_t zl_end_408 = ({ ZynString* a_407 = zyn_as_str(zyn_list_get(zl_lines_313, zyn_as_int(zyn_field(zl_after_406, 5)), 80000221)); zyn_at(80000221); zf_m80_utf16Units(a_407); });
-    return ({ ZynVal a_409 = zyn_v_int(zyn_as_int(zyn_field(zl_after_406, 5))); ZynVal a_410 = zyn_v_int(zl_end_408); ZynVal a_411 = zyn_v_int(zyn_as_int(zyn_field(zl_after_406, 5))); ZynVal a_412 = zyn_v_int(zl_end_408); ZynVal a_413 = zyn_v_str(zyn_concat(zyn_lit(&zs_80[25], "\012", 1), zl_newLine_373)); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_409, a_410, a_411, a_412, a_413}); });
+    ZynVal zl_after_408 = ({ ZynVal v_394 = ({ ZynVal r_395 = ({ ZynVal r_396 = zl_imports_317; ZynVal a_397 = zyn_closure(zlam_80_398, "<lambda>", 2, (ZynVal[]){zl_lines_315, zyn_v_str(zl_newLine_375)}); zs_seq_filter__v(r_396, a_397, 80000220); }); zs_seq_lastOrNull__(r_395, 80000220); }); zyn_is_null(v_394) ? ({ (void)((void)(({ {
+    return ({ ZynVal a_401 = zyn_v_int(zyn_as_int(zyn_field(({ ZynVal r_402 = zl_imports_317; zs_seq_first__(r_402, 80000220); }), 0))); ZynVal a_403 = zyn_v_int(INT64_C(0)); ZynVal a_404 = zyn_v_int(zyn_as_int(zyn_field(({ ZynVal r_405 = zl_imports_317; zs_seq_first__(r_405, 80000220); }), 0))); ZynVal a_406 = zyn_v_int(INT64_C(0)); ZynVal a_407 = zyn_v_str(zyn_concat(zl_newLine_375, zyn_lit(&zs_80[26], "\012", 1))); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_401, a_403, a_404, a_406, a_407}); });
+} ZYN_NULLV; }))); zyn_v_unit(); }) : v_394; });
+    int64_t zl_end_410 = ({ ZynString* a_409 = zyn_as_str(zyn_list_get(zl_lines_315, zyn_as_int(zyn_field(zl_after_408, 5)), 80000221)); zyn_at(80000221); zf_m80_utf16Units(a_409); });
+    return ({ ZynVal a_411 = zyn_v_int(zyn_as_int(zyn_field(zl_after_408, 5))); ZynVal a_412 = zyn_v_int(zl_end_410); ZynVal a_413 = zyn_v_int(zyn_as_int(zyn_field(zl_after_408, 5))); ZynVal a_414 = zyn_v_int(zl_end_410); ZynVal a_415 = zyn_v_str(zyn_concat(zyn_lit(&zs_80[26], "\012", 1), zl_newLine_375)); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_411, a_412, a_413, a_414, a_415}); });
     zyn_error("Runtime error", "'addImport' reached its end without returning a value", 80000194);
 }
 ZYN_DEF ZynVal zf_m80_addImport(ZynString* p0, ZynString* p1, ZynString* p2, bool p3) {
@@ -117017,28 +117021,28 @@ ZYN_DEF ZynVal zf_m80_addImport(ZynString* p0, ZynString* p1, ZynString* p2, boo
 }
 
 static int64_t zf_m80_utf16Units_body(ZynString* zl_text_0) {
-    int64_t zl_n_414 = INT64_C(0);
+    int64_t zl_n_416 = INT64_C(0);
     {
-        ZynIter it_415;
-        zyn_iter_init_str(&it_415, zl_text_0);
-        ZynVal key_416, val_417;
-        int64_t n_418 = -1;
-        while (zyn_iter_next(&it_415, &key_416, &val_417)) {
+        ZynIter it_417;
+        zyn_iter_init_str(&it_417, zl_text_0);
+        ZynVal key_418, val_419;
+        int64_t n_420 = -1;
+        while (zyn_iter_next(&it_417, &key_418, &val_419)) {
             ZYN_POLL();
-            n_418++;
-            uint32_t zl_c_421 = zyn_as_char(val_417);
+            n_420++;
+            uint32_t zl_c_423 = zyn_as_char(val_419);
             {
-                zl_n_414 = zyn_add(zl_n_414, ({ int64_t t_422; if (((((int64_t)(zl_c_421))) >= (INT64_C(65536)))) {
-    t_422 = INT64_C(2);
+                zl_n_416 = zyn_add(zl_n_416, ({ int64_t t_424; if (((((int64_t)(zl_c_423))) >= (INT64_C(65536)))) {
+    t_424 = INT64_C(2);
 } else {
-    t_422 = INT64_C(1);
-} t_422; }), 80000228);
+    t_424 = INT64_C(1);
+} t_424; }), 80000228);
             }
-            cont_419: ;
+            cont_421: ;
         }
-        brk_420: ;
+        brk_422: ;
     }
-    return zl_n_414;
+    return zl_n_416;
     zyn_error("Runtime error", "'utf16Units' reached its end without returning a value", 80000225);
 }
 ZYN_DEF int64_t zf_m80_utf16Units(ZynString* p0) {
@@ -117051,7 +117055,7 @@ ZYN_DEF int64_t zf_m80_utf16Units(ZynString* p0) {
 }
 
 static bool zf_m80_isNamePart_body(uint32_t zl_c_0) {
-    return ((({ uint32_t r_423 = zl_c_0; zs_char_isLetter__(r_423, 80000233); }) || (((zl_c_0) >= (((uint32_t)48))) && ((zl_c_0) <= (((uint32_t)57))))) || ((zl_c_0) == (((uint32_t)95))));
+    return ((({ uint32_t r_425 = zl_c_0; zs_char_isLetter__(r_425, 80000233); }) || (((zl_c_0) >= (((uint32_t)48))) && ((zl_c_0) <= (((uint32_t)57))))) || ((zl_c_0) == (((uint32_t)95))));
 }
 ZYN_DEF bool zf_m80_isNamePart(uint32_t p0) {
     ZYN_PUSH(frame, "isNamePart");
@@ -117063,40 +117067,40 @@ ZYN_DEF bool zf_m80_isNamePart(uint32_t p0) {
 }
 
 static bool zf_m80_usesName_body(ZynString* zl_text_0, ZynString* zl_name_1) {
-    ZynVal zl_chars_425 = ({ ZynString* r_424 = zl_text_0; zs_string_toList__(r_424, 80000237); });
-    ZynVal zl_w_427 = ({ ZynString* r_426 = zl_name_1; zs_string_toList__(r_426, 80000238); });
-    (void)(({ if (({ ZynVal r_428 = zl_w_427; zs_seq_isEmpty__(r_428, 80000239); })) {
+    ZynVal zl_chars_427 = ({ ZynString* r_426 = zl_text_0; zs_string_toList__(r_426, 80000237); });
+    ZynVal zl_w_429 = ({ ZynString* r_428 = zl_name_1; zs_string_toList__(r_428, 80000238); });
+    (void)(({ if (({ ZynVal r_430 = zl_w_429; zs_seq_isEmpty__(r_430, 80000239); })) {
     return true;
 } }));
-    int64_t zl_i_429 = INT64_C(0);
+    int64_t zl_i_431 = INT64_C(0);
     while (1) {
         ZYN_POLL();
-        if (!(({ int64_t l_432 = zyn_add(zl_i_429, zyn_size(zl_w_427), 80000243); ((l_432) <= (zyn_size(zl_chars_425))); }))) break;
+        if (!(({ int64_t l_434 = zyn_add(zl_i_431, zyn_size(zl_w_429), 80000243); ((l_434) <= (zyn_size(zl_chars_427))); }))) break;
         {
-            (void)(({ if (((({ uint32_t l_433 = zyn_as_char(zyn_list_get(zl_chars_425, zl_i_429, 80000244)); ((l_433) == (zyn_as_char(zyn_list_get(zl_w_427, INT64_C(0), 80000244)))); }) && (((zl_i_429) == (INT64_C(0))) || (!(({ uint32_t a_434 = zyn_as_char(zyn_list_get(zl_chars_425, zyn_sub(zl_i_429, INT64_C(1), 80000244), 80000244)); zyn_at(80000244); zf_m80_isNamePart(a_434); }))))) && (({ int64_t l_435 = zyn_add(zl_i_429, zyn_size(zl_w_427), 80000244); ((l_435) == (zyn_size(zl_chars_425))); }) || (!(({ uint32_t a_436 = zyn_as_char(zyn_list_get(zl_chars_425, zyn_add(zl_i_429, zyn_size(zl_w_427), 80000244), 80000244)); zyn_at(80000244); zf_m80_isNamePart(a_436); })))))) {
-    bool zl_same_437 = true;
-    int64_t zl_j_438 = INT64_C(1);
+            (void)(({ if (((({ uint32_t l_435 = zyn_as_char(zyn_list_get(zl_chars_427, zl_i_431, 80000244)); ((l_435) == (zyn_as_char(zyn_list_get(zl_w_429, INT64_C(0), 80000244)))); }) && (((zl_i_431) == (INT64_C(0))) || (!(({ uint32_t a_436 = zyn_as_char(zyn_list_get(zl_chars_427, zyn_sub(zl_i_431, INT64_C(1), 80000244), 80000244)); zyn_at(80000244); zf_m80_isNamePart(a_436); }))))) && (({ int64_t l_437 = zyn_add(zl_i_431, zyn_size(zl_w_429), 80000244); ((l_437) == (zyn_size(zl_chars_427))); }) || (!(({ uint32_t a_438 = zyn_as_char(zyn_list_get(zl_chars_427, zyn_add(zl_i_431, zyn_size(zl_w_429), 80000244), 80000244)); zyn_at(80000244); zf_m80_isNamePart(a_438); })))))) {
+    bool zl_same_439 = true;
+    int64_t zl_j_440 = INT64_C(1);
     while (1) {
         ZYN_POLL();
-        if (!((zl_same_437 && ((zl_j_438) < (zyn_size(zl_w_427)))))) break;
+        if (!((zl_same_439 && ((zl_j_440) < (zyn_size(zl_w_429)))))) break;
         {
-            (void)(({ if (({ uint32_t l_441 = zyn_as_char(zyn_list_get(zl_chars_425, zyn_add(zl_i_429, zl_j_438, 80000248), 80000248)); ((l_441) != (zyn_as_char(zyn_list_get(zl_w_427, zl_j_438, 80000248)))); })) {
-    zl_same_437 = false;
+            (void)(({ if (({ uint32_t l_443 = zyn_as_char(zyn_list_get(zl_chars_427, zyn_add(zl_i_431, zl_j_440, 80000248), 80000248)); ((l_443) != (zyn_as_char(zyn_list_get(zl_w_429, zl_j_440, 80000248)))); })) {
+    zl_same_439 = false;
 } }));
-            zl_j_438 = zyn_add(zl_j_438, INT64_C(1), 80000251);
+            zl_j_440 = zyn_add(zl_j_440, INT64_C(1), 80000251);
         }
-        cont_439: ;
+        cont_441: ;
     }
-    brk_440: ;
-    (void)(({ if (zl_same_437) {
+    brk_442: ;
+    (void)(({ if (zl_same_439) {
     return true;
 } }));
 } }));
-            zl_i_429 = zyn_add(zl_i_429, INT64_C(1), 80000257);
+            zl_i_431 = zyn_add(zl_i_431, INT64_C(1), 80000257);
         }
-        cont_430: ;
+        cont_432: ;
     }
-    brk_431: ;
+    brk_433: ;
     return false;
     zyn_error("Runtime error", "'usesName' reached its end without returning a value", 80000236);
 }
@@ -117110,39 +117114,39 @@ ZYN_DEF bool zf_m80_usesName(ZynString* p0, ZynString* p1) {
 }
 
 static ZynVal zf_m80_wordsIn_body(ZynString* zl_text_0) {
-    ZynVal zl_words_443 = ({ zs_fn_mutableSetOf__V(0, NULL, 80000264); });
-    int64_t zl_start_444 = zyn_neg(INT64_C(1), 80000265);
-    int64_t zl_i_445 = INT64_C(0);
+    ZynVal zl_words_445 = ({ zs_fn_mutableSetOf__V(0, NULL, 80000264); });
+    int64_t zl_start_446 = zyn_neg(INT64_C(1), 80000265);
+    int64_t zl_i_447 = INT64_C(0);
     {
-        ZynIter it_446;
-        zyn_iter_init_str(&it_446, zl_text_0);
-        ZynVal key_447, val_448;
-        int64_t n_449 = -1;
-        while (zyn_iter_next(&it_446, &key_447, &val_448)) {
+        ZynIter it_448;
+        zyn_iter_init_str(&it_448, zl_text_0);
+        ZynVal key_449, val_450;
+        int64_t n_451 = -1;
+        while (zyn_iter_next(&it_448, &key_449, &val_450)) {
             ZYN_POLL();
-            n_449++;
-            uint32_t zl_c_452 = zyn_as_char(val_448);
+            n_451++;
+            uint32_t zl_c_454 = zyn_as_char(val_450);
             {
-                (void)(({ if (({ uint32_t a_453 = zl_c_452; zyn_at(80000268); zf_m80_isNamePart(a_453); })) {
-    (void)(({ if (((zl_start_444) < (INT64_C(0)))) {
-    zl_start_444 = zl_i_445;
+                (void)(({ if (({ uint32_t a_455 = zl_c_454; zyn_at(80000268); zf_m80_isNamePart(a_455); })) {
+    (void)(({ if (((zl_start_446) < (INT64_C(0)))) {
+    zl_start_446 = zl_i_447;
 } }));
 } else {
-    (void)(({ if (((zl_start_444) >= (INT64_C(0)))) {
-    (void)(({ ZynVal r_454 = zl_words_443; ZynVal a_455 = zyn_v_str(({ ZynString* r_456 = zl_text_0; int64_t a_457 = zl_start_444; int64_t a_458 = zl_i_445; zs_string_substring__ii(r_456, a_457, a_458, 80000273); })); zs_set_add__v(r_454, a_455, 80000273); }));
-    zl_start_444 = zyn_neg(INT64_C(1), 80000274);
+    (void)(({ if (((zl_start_446) >= (INT64_C(0)))) {
+    (void)(({ ZynVal r_456 = zl_words_445; ZynVal a_457 = zyn_v_str(({ ZynString* r_458 = zl_text_0; int64_t a_459 = zl_start_446; int64_t a_460 = zl_i_447; zs_string_substring__ii(r_458, a_459, a_460, 80000273); })); zs_set_add__v(r_456, a_457, 80000273); }));
+    zl_start_446 = zyn_neg(INT64_C(1), 80000274);
 } }));
 } }));
-                zl_i_445 = zyn_add(zl_i_445, INT64_C(1), 80000276);
+                zl_i_447 = zyn_add(zl_i_447, INT64_C(1), 80000276);
             }
-            cont_450: ;
+            cont_452: ;
         }
-        brk_451: ;
+        brk_453: ;
     }
-    (void)(({ if (((zl_start_444) >= (INT64_C(0)))) {
-    (void)(({ ZynVal r_459 = zl_words_443; ZynVal a_460 = zyn_v_str(({ ZynString* r_461 = zl_text_0; int64_t a_462 = zl_start_444; zs_string_substring__i(r_461, a_462, 80000279); })); zs_set_add__v(r_459, a_460, 80000279); }));
+    (void)(({ if (((zl_start_446) >= (INT64_C(0)))) {
+    (void)(({ ZynVal r_461 = zl_words_445; ZynVal a_462 = zyn_v_str(({ ZynString* r_463 = zl_text_0; int64_t a_464 = zl_start_446; zs_string_substring__i(r_463, a_464, 80000279); })); zs_set_add__v(r_461, a_462, 80000279); }));
 } }));
-    return zl_words_443;
+    return zl_words_445;
     zyn_error("Runtime error", "'wordsIn' reached its end without returning a value", 80000263);
 }
 ZYN_DEF ZynVal zf_m80_wordsIn(ZynString* p0) {
@@ -117155,7 +117159,7 @@ ZYN_DEF ZynVal zf_m80_wordsIn(ZynString* p0) {
 }
 
 static bool zf_m80_startsUpperCase_body(ZynString* zl_s_0) {
-    return (({ ZynString* r_463 = zl_s_0; zs_string_isNotEmpty__(r_463, 80000284); }) && ({ uint32_t l_464 = ({ uint32_t r_465 = zyn_char_at(zl_s_0, INT64_C(0), 80000284); zs_char_lowercase__(r_465, 80000284); }); ((l_464) != (zyn_char_at(zl_s_0, INT64_C(0), 80000284))); }));
+    return (({ ZynString* r_465 = zl_s_0; zs_string_isNotEmpty__(r_465, 80000284); }) && ({ uint32_t l_466 = ({ uint32_t r_467 = zyn_char_at(zl_s_0, INT64_C(0), 80000284); zs_char_lowercase__(r_467, 80000284); }); ((l_466) != (zyn_char_at(zl_s_0, INT64_C(0), 80000284))); }));
 }
 ZYN_DEF bool zf_m80_startsUpperCase(ZynString* p0) {
     ZYN_PUSH(frame, "startsUpperCase");
@@ -117168,22 +117172,22 @@ ZYN_DEF bool zf_m80_startsUpperCase(ZynString* p0) {
 
 static void zf_m80_addNew_body(ZynVal zl_set_0, ZynVal zl_names_1) {
     {
-        ZynIter it_466;
-        zyn_iter_init(&it_466, zl_names_1, 80000288);
-        ZynVal key_467, val_468;
-        int64_t n_469 = -1;
-        while (zyn_iter_next(&it_466, &key_467, &val_468)) {
+        ZynIter it_468;
+        zyn_iter_init(&it_468, zl_names_1, 80000288);
+        ZynVal key_469, val_470;
+        int64_t n_471 = -1;
+        while (zyn_iter_next(&it_468, &key_469, &val_470)) {
             ZYN_POLL();
-            n_469++;
-            ZynString* zl_n_472 = zyn_as_str(val_468);
+            n_471++;
+            ZynString* zl_n_474 = zyn_as_str(val_470);
             {
-                (void)(({ if ((!(({ ZynVal r_473 = zl_set_0; ZynVal a_474 = zyn_v_str(zl_n_472); zs_list_contains__v(r_473, a_474, 80000289); })))) {
-    (void)(({ ZynVal r_475 = zl_set_0; ZynVal a_476 = zyn_v_str(zl_n_472); zs_list_add__v(r_475, a_476, 80000290); }));
+                (void)(({ if ((!(({ ZynVal r_475 = zl_set_0; ZynVal a_476 = zyn_v_str(zl_n_474); zs_list_contains__v(r_475, a_476, 80000289); })))) {
+    (void)(({ ZynVal r_477 = zl_set_0; ZynVal a_478 = zyn_v_str(zl_n_474); zs_list_add__v(r_477, a_478, 80000290); }));
 } }));
             }
-            cont_470: ;
+            cont_472: ;
         }
-        brk_471: ;
+        brk_473: ;
     }
 }
 ZYN_DEF void zf_m80_addNew(ZynVal p0, ZynVal p1) {
@@ -117194,274 +117198,274 @@ ZYN_DEF void zf_m80_addNew(ZynVal p0, ZynVal p1) {
     ZYN_POP(frame);
 }
 
-static ZynVal zlam_80_494_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_494(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_496_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_496(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_494_body(self, args);
+    ZynVal result = zlam_80_496_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_494_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_496_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    ZynVal zl_l_495 = args[0];
-    return zyn_v_bool(({ ZynVal recv_496 = zl_l_495; int64_t a_497 = zyn_as_int(self->caps[0]); zyn_at(80000307); zx_m80_covers_0(recv_496, a_497); }));
+    ZynVal zl_l_497 = args[0];
+    return zyn_v_bool(({ ZynVal recv_498 = zl_l_497; int64_t a_499 = zyn_as_int(self->caps[0]); zyn_at(80000307); zx_m80_covers_0(recv_498, a_499); }));
 }
 
-static ZynVal zlam_80_512_body(ZynFn* self, ZynVal* args);
-static ZynVal zlam_80_512(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_514_body(ZynFn* self, ZynVal* args);
+static ZynVal zlam_80_514(ZynFn* self, ZynVal* args) {
     ZYN_PUSH(frame, "lambda");
-    ZynVal result = zlam_80_512_body(self, args);
+    ZynVal result = zlam_80_514_body(self, args);
     ZYN_POP(frame);
     return result;
 }
-static ZynVal zlam_80_512_body(ZynFn* self, ZynVal* args) {
+static ZynVal zlam_80_514_body(ZynFn* self, ZynVal* args) {
     (void)self; (void)args;
-    ZynString* zl_name_513 = zyn_as_str(args[0]);
-    return zyn_v_bool(((zyn_str_eq(zl_name_513, zyn_lit(&zs_80[16], "*", 1))) || ({ ZynVal r_514 = self->caps[0]; ZynVal a_515 = zyn_v_str(zl_name_513); zs_set_contains__v(r_514, a_515, 80000320); })));
+    ZynString* zl_name_515 = zyn_as_str(args[0]);
+    return zyn_v_bool(((zyn_str_eq(zl_name_515, zyn_lit(&zs_80[17], "*", 1))) || ({ ZynVal r_516 = self->caps[0]; ZynVal a_517 = zyn_v_str(zl_name_515); zs_set_contains__v(r_516, a_517, 80000320); })));
 }
 
 static ZynVal zf_m80_organizeImports_body(ZynString* zl_text_0) {
-    ZynVal zl_lines_478 = ({ ZynString* r_477 = zl_text_0; zs_string_lines__(r_477, 80000298); });
-    ZynVal zl_imports_480 = ({ ZynString* a_479 = zl_text_0; zyn_at(80000299); zf_m80_importLines(a_479); });
-    (void)(({ if (({ ZynVal r_481 = zl_imports_480; zs_seq_isEmpty__(r_481, 80000300); })) {
+    ZynVal zl_lines_480 = ({ ZynString* r_479 = zl_text_0; zs_string_lines__(r_479, 80000298); });
+    ZynVal zl_imports_482 = ({ ZynString* a_481 = zl_text_0; zyn_at(80000299); zf_m80_importLines(a_481); });
+    (void)(({ if (({ ZynVal r_483 = zl_imports_482; zs_seq_isEmpty__(r_483, 80000300); })) {
     return ZYN_NULLV;
 } }));
-    int64_t zl_first_483 = zyn_as_int(zyn_field(({ ZynVal r_482 = zl_imports_480; zs_seq_first__(r_482, 80000303); }), 0));
-    int64_t zl_last_485 = zyn_as_int(zyn_field(({ ZynVal r_484 = zl_imports_480; zs_seq_last__(r_484, 80000304); }), 5));
+    int64_t zl_first_485 = zyn_as_int(zyn_field(({ ZynVal r_484 = zl_imports_482; zs_seq_first__(r_484, 80000303); }), 0));
+    int64_t zl_last_487 = zyn_as_int(zyn_field(({ ZynVal r_486 = zl_imports_482; zs_seq_last__(r_486, 80000304); }), 5));
     {
-        int64_t i_486 = zl_first_483;
-        int64_t end_487 = zl_last_485;
-        if (i_486 <= end_487) while (1) {
+        int64_t i_488 = zl_first_485;
+        int64_t end_489 = zl_last_487;
+        if (i_488 <= end_489) while (1) {
             ZYN_POLL();
-            int64_t zl_i_490 = i_486;
+            int64_t zl_i_492 = i_488;
             {
-                (void)(({ if (((!(({ ZynString* r_491 = zyn_as_str(zyn_list_get(zl_lines_478, zl_i_490, 80000307)); zs_string_isBlank__(r_491, 80000307); }))) && (!(({ ZynVal r_492 = zl_imports_480; ZynVal a_493 = zyn_closure(zlam_80_494, "<lambda>", 1, (ZynVal[]){zyn_v_int(zl_i_490)}); zs_seq_any__v(r_492, a_493, 80000307); }))))) {
+                (void)(({ if (((!(({ ZynString* r_493 = zyn_as_str(zyn_list_get(zl_lines_480, zl_i_492, 80000307)); zs_string_isBlank__(r_493, 80000307); }))) && (!(({ ZynVal r_494 = zl_imports_482; ZynVal a_495 = zyn_closure(zlam_80_496, "<lambda>", 1, (ZynVal[]){zyn_v_int(zl_i_492)}); zs_seq_any__v(r_494, a_495, 80000307); }))))) {
     return ZYN_NULLV;
 } }));
             }
-            cont_488:
-            if (i_486 >= end_487) break;
-            i_486++;
+            cont_490:
+            if (i_488 >= end_489) break;
+            i_488++;
         }
-        brk_489: ;
+        brk_491: ;
     }
-    ZynVal zl_restLines_499 = ({ zs_fn_mutableListOf__V(0, NULL, 80000311); });
+    ZynVal zl_restLines_501 = ({ zs_fn_mutableListOf__V(0, NULL, 80000311); });
     {
-        int64_t i_500 = INT64_C(0);
-        int64_t end_501 = zyn_sub(zyn_size(zl_lines_478), 1, 80000312);
-        if (i_500 <= end_501) while (1) {
+        int64_t i_502 = INT64_C(0);
+        int64_t end_503 = zyn_sub(zyn_size(zl_lines_480), 1, 80000312);
+        if (i_502 <= end_503) while (1) {
             ZYN_POLL();
-            int64_t zl_i_504 = i_500;
+            int64_t zl_i_506 = i_502;
             {
-                (void)(({ if ((((zl_i_504) < (zl_first_483)) || ((zl_i_504) > (zl_last_485)))) {
-    (void)(({ ZynVal r_505 = zl_restLines_499; ZynVal a_506 = zyn_v_str(zyn_as_str(zyn_list_get(zl_lines_478, zl_i_504, 80000314))); zs_list_add__v(r_505, a_506, 80000314); }));
+                (void)(({ if ((((zl_i_506) < (zl_first_485)) || ((zl_i_506) > (zl_last_487)))) {
+    (void)(({ ZynVal r_507 = zl_restLines_501; ZynVal a_508 = zyn_v_str(zyn_as_str(zyn_list_get(zl_lines_480, zl_i_506, 80000314))); zs_list_add__v(r_507, a_508, 80000314); }));
 } }));
             }
-            cont_502:
-            if (i_500 >= end_501) break;
-            i_500++;
+            cont_504:
+            if (i_502 >= end_503) break;
+            i_502++;
         }
-        brk_503: ;
+        brk_505: ;
     }
-    ZynString* zl_rest_509 = ({ ZynVal r_507 = zl_restLines_499; ZynString* a_508 = zyn_lit(&zs_80[25], "\012", 1); zs_seq_joinToString__s(r_507, a_508, 80000317); });
-    ZynVal zl_words_511 = ({ ZynString* a_510 = zl_rest_509; zyn_at(80000319); zf_m80_wordsIn(a_510); });
-    ZynVal zl_used_516 = zyn_closure(zlam_80_512, "<lambda>", 1, (ZynVal[]){zl_words_511});
-    ZynVal zl_zynNamedPaths_518 = ({ zs_fn_mutableListOf__V(0, NULL, 80000322); });
-    ZynVal zl_zynNamed_520 = ({ ZynVal a_519 = zyn_list_lit(0, NULL); zyn_at(80000323); zf_m1_mutableMapOf(a_519); });
-    ZynVal zl_multiline_522 = ({ zs_fn_mutableListOf__V(0, NULL, 80000325); });
+    ZynString* zl_rest_511 = ({ ZynVal r_509 = zl_restLines_501; ZynString* a_510 = zyn_lit(&zs_80[26], "\012", 1); zs_seq_joinToString__s(r_509, a_510, 80000317); });
+    ZynVal zl_words_513 = ({ ZynString* a_512 = zl_rest_511; zyn_at(80000319); zf_m80_wordsIn(a_512); });
+    ZynVal zl_used_518 = zyn_closure(zlam_80_514, "<lambda>", 1, (ZynVal[]){zl_words_513});
+    ZynVal zl_zynNamedPaths_520 = ({ zs_fn_mutableListOf__V(0, NULL, 80000322); });
+    ZynVal zl_zynNamed_522 = ({ ZynVal a_521 = zyn_list_lit(0, NULL); zyn_at(80000323); zf_m1_mutableMapOf(a_521); });
+    ZynVal zl_multiline_524 = ({ zs_fn_mutableListOf__V(0, NULL, 80000325); });
     {
-        ZynIter it_523;
-        zyn_iter_init(&it_523, zl_imports_480, 80000326);
-        ZynVal key_524, val_525;
-        int64_t n_526 = -1;
-        while (zyn_iter_next(&it_523, &key_524, &val_525)) {
+        ZynIter it_525;
+        zyn_iter_init(&it_525, zl_imports_482, 80000326);
+        ZynVal key_526, val_527;
+        int64_t n_528 = -1;
+        while (zyn_iter_next(&it_525, &key_526, &val_527)) {
             ZYN_POLL();
-            n_526++;
-            ZynVal zl_l_529 = val_525;
+            n_528++;
+            ZynVal zl_l_531 = val_527;
             {
-                (void)(({ if (({ ZynVal recv_530 = zl_l_529; zyn_at(80000327); zx_m80_isMultiline_0(recv_530); })) {
-    (void)(({ ZynVal r_531 = zl_multiline_522; ZynVal a_532 = zyn_v_str(({ ZynVal r_533 = ({ ZynVal t_534; if ((zyn_as_bool(zyn_field(zl_l_529, 3)) && ({ ZynVal l_535 = zyn_field(zl_l_529, 2); (zyn_eq(l_535, ZYN_NULLV)); }))) {
-    t_534 = ({ ZynVal r_536 = zyn_field(zl_l_529, 1); int64_t a_537 = zyn_sub(zyn_size(zyn_field(zl_l_529, 1)), INT64_C(1), 80000328); zs_seq_take__i(r_536, a_537, 80000328); });
+                (void)(({ if (({ ZynVal recv_532 = zl_l_531; zyn_at(80000327); zx_m80_isMultiline_0(recv_532); })) {
+    (void)(({ ZynVal r_533 = zl_multiline_524; ZynVal a_534 = zyn_v_str(({ ZynVal r_535 = ({ ZynVal t_536; if ((zyn_as_bool(zyn_field(zl_l_531, 3)) && ({ ZynVal l_537 = zyn_field(zl_l_531, 2); (zyn_eq(l_537, ZYN_NULLV)); }))) {
+    t_536 = ({ ZynVal r_538 = zyn_field(zl_l_531, 1); int64_t a_539 = zyn_sub(zyn_size(zyn_field(zl_l_531, 1)), INT64_C(1), 80000328); zs_seq_take__i(r_538, a_539, 80000328); });
 } else {
-    t_534 = zyn_field(zl_l_529, 1);
-} t_534; }); ZynString* a_538 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_533, a_538, 80000328); })); zs_list_add__v(r_531, a_532, 80000328); }));
+    t_536 = zyn_field(zl_l_531, 1);
+} t_536; }); ZynString* a_540 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_535, a_540, 80000328); })); zs_list_add__v(r_533, a_534, 80000328); }));
 } }));
             }
-            cont_527: ;
+            cont_529: ;
         }
-        brk_528: ;
+        brk_530: ;
     }
-    ZynVal zl_zynModules_540 = ({ zs_fn_mutableListOf__V(0, NULL, 80000331); });
-    ZynVal zl_javaPaths_542 = ({ zs_fn_mutableListOf__V(0, NULL, 80000332); });
-    ZynVal zl_javaByPackage_544 = ({ ZynVal a_543 = zyn_list_lit(0, NULL); zyn_at(80000333); zf_m1_mutableMapOf(a_543); });
-    ZynVal zl_javaAliases_546 = ({ ZynVal a_545 = zyn_list_lit(0, NULL); zyn_at(80000334); zf_m1_mutableMapOf(a_545); });
+    ZynVal zl_zynModules_542 = ({ zs_fn_mutableListOf__V(0, NULL, 80000331); });
+    ZynVal zl_javaPaths_544 = ({ zs_fn_mutableListOf__V(0, NULL, 80000332); });
+    ZynVal zl_javaByPackage_546 = ({ ZynVal a_545 = zyn_list_lit(0, NULL); zyn_at(80000333); zf_m1_mutableMapOf(a_545); });
+    ZynVal zl_javaAliases_548 = ({ ZynVal a_547 = zyn_list_lit(0, NULL); zyn_at(80000334); zf_m1_mutableMapOf(a_547); });
     {
-        ZynIter it_547;
-        zyn_iter_init(&it_547, zl_imports_480, 80000335);
-        ZynVal key_548, val_549;
-        int64_t n_550 = -1;
-        while (zyn_iter_next(&it_547, &key_548, &val_549)) {
+        ZynIter it_549;
+        zyn_iter_init(&it_549, zl_imports_482, 80000335);
+        ZynVal key_550, val_551;
+        int64_t n_552 = -1;
+        while (zyn_iter_next(&it_549, &key_550, &val_551)) {
             ZYN_POLL();
-            n_550++;
-            ZynVal zl_l_553 = val_549;
+            n_552++;
+            ZynVal zl_l_555 = val_551;
             {
-                ZynVal zl_names_554 = zyn_field(zl_l_553, 2);
-                (void)(({ if (zyn_as_bool(zyn_field(zl_l_553, 3))) {
-    ZynVal zl_p_558 = ({ ZynVal t_555; if ((zyn_eq(zl_names_554, ZYN_NULLV))) {
-    t_555 = ({ ZynVal r_556 = zyn_field(zl_l_553, 1); int64_t a_557 = zyn_sub(zyn_size(zyn_field(zl_l_553, 1)), INT64_C(1), 80000338); zs_seq_take__i(r_556, a_557, 80000338); });
+                ZynVal zl_names_556 = zyn_field(zl_l_555, 2);
+                (void)(({ if (zyn_as_bool(zyn_field(zl_l_555, 3))) {
+    ZynVal zl_p_560 = ({ ZynVal t_557; if ((zyn_eq(zl_names_556, ZYN_NULLV))) {
+    t_557 = ({ ZynVal r_558 = zyn_field(zl_l_555, 1); int64_t a_559 = zyn_sub(zyn_size(zyn_field(zl_l_555, 1)), INT64_C(1), 80000338); zs_seq_take__i(r_558, a_559, 80000338); });
 } else {
-    t_555 = zyn_field(zl_l_553, 1);
-} t_555; });
-    ZynString* zl_key_561 = ({ ZynVal r_559 = zl_p_558; ZynString* a_560 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_559, a_560, 80000339); });
+    t_557 = zyn_field(zl_l_555, 1);
+} t_557; });
+    ZynString* zl_key_563 = ({ ZynVal r_561 = zl_p_560; ZynString* a_562 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_561, a_562, 80000339); });
     {
-        ZynIter it_562;
-        zyn_iter_init(&it_562, ({ ZynVal v_568 = zl_names_554; zyn_is_null(v_568) ? zyn_list_lit(1, (ZynVal[]){zyn_v_str(zyn_as_str(({ ZynVal r_569 = zyn_field(zl_l_553, 1); zs_seq_last__(r_569, 80000340); })))}) : v_568; }), 80000340);
-        ZynVal key_563, val_564;
-        int64_t n_565 = -1;
-        while (zyn_iter_next(&it_562, &key_563, &val_564)) {
+        ZynIter it_564;
+        zyn_iter_init(&it_564, ({ ZynVal v_570 = zl_names_556; zyn_is_null(v_570) ? zyn_list_lit(1, (ZynVal[]){zyn_v_str(zyn_as_str(({ ZynVal r_571 = zyn_field(zl_l_555, 1); zs_seq_last__(r_571, 80000340); })))}) : v_570; }), 80000340);
+        ZynVal key_565, val_566;
+        int64_t n_567 = -1;
+        while (zyn_iter_next(&it_564, &key_565, &val_566)) {
             ZYN_POLL();
-            n_565++;
-            ZynString* zl_n_570 = zyn_as_str(val_564);
+            n_567++;
+            ZynString* zl_n_572 = zyn_as_str(val_566);
             {
-                ZynVal zl_alias_572 = ({ ZynVal m_571 = zyn_field(zl_l_553, 4); zyn_map_get(m_571, zyn_v_str(zl_n_570)); });
-                (void)(({ if ((!(zyn_as_bool(({ ZynVal f_573 = zl_used_516; ZynVal a_574 = zyn_v_str(zyn_as_str(({ ZynVal v_575 = zl_alias_572; zyn_is_null(v_575) ? zyn_v_str(zl_n_570) : v_575; }))); zyn_call(f_573, (ZynVal[]){a_574}, 80000342); }))))) {
-    goto cont_566;
+                ZynVal zl_alias_574 = ({ ZynVal m_573 = zyn_field(zl_l_555, 4); zyn_map_get(m_573, zyn_v_str(zl_n_572)); });
+                (void)(({ if ((!(zyn_as_bool(({ ZynVal f_575 = zl_used_518; ZynVal a_576 = zyn_v_str(zyn_as_str(({ ZynVal v_577 = zl_alias_574; zyn_is_null(v_577) ? zyn_v_str(zl_n_572) : v_577; }))); zyn_call(f_575, (ZynVal[]){a_576}, 80000342); }))))) {
+    goto cont_568;
 } }));
-                (void)(({ if ((!(({ ZynVal r_576 = zl_javaByPackage_544; ZynVal a_577 = zyn_v_str(zl_key_561); zs_map_containsKey__v(r_576, a_577, 80000345); })))) {
-    (void)(({ ZynVal r_578 = zl_javaPaths_542; ZynVal a_579 = zl_p_558; zs_list_add__v(r_578, a_579, 80000346); }));
+                (void)(({ if ((!(({ ZynVal r_578 = zl_javaByPackage_546; ZynVal a_579 = zyn_v_str(zl_key_563); zs_map_containsKey__v(r_578, a_579, 80000345); })))) {
+    (void)(({ ZynVal r_580 = zl_javaPaths_544; ZynVal a_581 = zl_p_560; zs_list_add__v(r_580, a_581, 80000346); }));
     {
-        ZynVal c_580 = zl_javaByPackage_544;
-        ZynVal k_581 = zyn_v_str(zl_key_561);
-        zyn_map_put(c_580, k_581, ({ zs_fn_mutableListOf__V(0, NULL, 80000347); }));
+        ZynVal c_582 = zl_javaByPackage_546;
+        ZynVal k_583 = zyn_v_str(zl_key_563);
+        zyn_map_put(c_582, k_583, ({ zs_fn_mutableListOf__V(0, NULL, 80000347); }));
     }
     {
-        ZynVal c_583 = zl_javaAliases_546;
-        ZynVal k_584 = zyn_v_str(zl_key_561);
-        zyn_map_put(c_583, k_584, ({ ZynVal a_585 = zyn_list_lit(0, NULL); zyn_at(80000348); zf_m1_mutableMapOf(a_585); }));
+        ZynVal c_585 = zl_javaAliases_548;
+        ZynVal k_586 = zyn_v_str(zl_key_563);
+        zyn_map_put(c_585, k_586, ({ ZynVal a_587 = zyn_list_lit(0, NULL); zyn_at(80000348); zf_m1_mutableMapOf(a_587); }));
     }
 } }));
-                (void)(({ ZynVal a_586 = ({ ZynVal v_587 = ({ ZynVal m_588 = zl_javaByPackage_544; zyn_map_get(m_588, zyn_v_str(zl_key_561)); }); zyn_is_null(v_587) ? ({ zs_fn_mutableListOf__V(0, NULL, 80000350); }) : v_587; }); ZynVal a_590 = zyn_list_lit(1, (ZynVal[]){zyn_v_str(zl_n_570)}); zyn_at(80000350); zf_m80_addNew(a_586, a_590); }));
-                ZynVal zl_target_592 = ({ ZynVal m_591 = zl_javaAliases_546; zyn_map_get(m_591, zyn_v_str(zl_key_561)); });
-                (void)(({ if (((!zyn_eq(zl_alias_572, ZYN_NULLV)) && (!zyn_eq(zl_target_592, ZYN_NULLV)))) {
+                (void)(({ ZynVal a_588 = ({ ZynVal v_589 = ({ ZynVal m_590 = zl_javaByPackage_546; zyn_map_get(m_590, zyn_v_str(zl_key_563)); }); zyn_is_null(v_589) ? ({ zs_fn_mutableListOf__V(0, NULL, 80000350); }) : v_589; }); ZynVal a_592 = zyn_list_lit(1, (ZynVal[]){zyn_v_str(zl_n_572)}); zyn_at(80000350); zf_m80_addNew(a_588, a_592); }));
+                ZynVal zl_target_594 = ({ ZynVal m_593 = zl_javaAliases_548; zyn_map_get(m_593, zyn_v_str(zl_key_563)); });
+                (void)(({ if (((!zyn_eq(zl_alias_574, ZYN_NULLV)) && (!zyn_eq(zl_target_594, ZYN_NULLV)))) {
     {
-        ZynVal c_593 = zl_target_592;
-        ZynVal k_594 = zyn_v_str(zl_n_570);
-        zyn_map_put(c_593, k_594, zyn_v_str(zyn_as_str(zl_alias_572)));
+        ZynVal c_595 = zl_target_594;
+        ZynVal k_596 = zyn_v_str(zl_n_572);
+        zyn_map_put(c_595, k_596, zyn_v_str(zyn_as_str(zl_alias_574)));
     }
 } }));
             }
-            cont_566: ;
+            cont_568: ;
         }
-        brk_567: ;
+        brk_569: ;
     }
 } else {
-    (void)(({ if ((!zyn_eq(zl_names_554, ZYN_NULLV))) {
-    ZynString* zl_key_597 = ({ ZynVal r_595 = zyn_field(zl_l_553, 1); ZynString* a_596 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_595, a_596, 80000357); });
-    (void)(({ if ((!(({ ZynVal r_598 = zl_zynNamed_520; ZynVal a_599 = zyn_v_str(zl_key_597); zs_map_containsKey__v(r_598, a_599, 80000358); })))) {
-    (void)(({ ZynVal r_600 = zl_zynNamedPaths_518; ZynVal a_601 = zyn_field(zl_l_553, 1); zs_list_add__v(r_600, a_601, 80000359); }));
+    (void)(({ if ((!zyn_eq(zl_names_556, ZYN_NULLV))) {
+    ZynString* zl_key_599 = ({ ZynVal r_597 = zyn_field(zl_l_555, 1); ZynString* a_598 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_597, a_598, 80000357); });
+    (void)(({ if ((!(({ ZynVal r_600 = zl_zynNamed_522; ZynVal a_601 = zyn_v_str(zl_key_599); zs_map_containsKey__v(r_600, a_601, 80000358); })))) {
+    (void)(({ ZynVal r_602 = zl_zynNamedPaths_520; ZynVal a_603 = zyn_field(zl_l_555, 1); zs_list_add__v(r_602, a_603, 80000359); }));
     {
-        ZynVal c_602 = zl_zynNamed_520;
-        ZynVal k_603 = zyn_v_str(zl_key_597);
-        zyn_map_put(c_602, k_603, ({ zs_fn_mutableListOf__V(0, NULL, 80000360); }));
+        ZynVal c_604 = zl_zynNamed_522;
+        ZynVal k_605 = zyn_v_str(zl_key_599);
+        zyn_map_put(c_604, k_605, ({ zs_fn_mutableListOf__V(0, NULL, 80000360); }));
     }
 } }));
-    (void)(({ ZynVal a_605 = ({ ZynVal v_606 = ({ ZynVal m_607 = zl_zynNamed_520; zyn_map_get(m_607, zyn_v_str(zl_key_597)); }); zyn_is_null(v_606) ? ({ zs_fn_mutableListOf__V(0, NULL, 80000362); }) : v_606; }); ZynVal a_609 = ({ ZynVal r_610 = zl_names_554; ZynVal a_611 = zl_used_516; zs_seq_filter__v(r_610, a_611, 80000362); }); zyn_at(80000362); zf_m80_addNew(a_605, a_609); }));
+    (void)(({ ZynVal a_607 = ({ ZynVal v_608 = ({ ZynVal m_609 = zl_zynNamed_522; zyn_map_get(m_609, zyn_v_str(zl_key_599)); }); zyn_is_null(v_608) ? ({ zs_fn_mutableListOf__V(0, NULL, 80000362); }) : v_608; }); ZynVal a_611 = ({ ZynVal r_612 = zl_names_556; ZynVal a_613 = zl_used_518; zs_seq_filter__v(r_612, a_613, 80000362); }); zyn_at(80000362); zf_m80_addNew(a_607, a_611); }));
 } else {
-    (void)(({ if ((zyn_as_bool(({ ZynVal f_612 = zl_used_516; ZynVal a_613 = zyn_v_str(zyn_as_str(({ ZynVal r_614 = zyn_field(zl_l_553, 1); zs_seq_last__(r_614, 80000363); }))); zyn_call(f_612, (ZynVal[]){a_613}, 80000363); })) && (!(({ ZynVal r_615 = zl_zynModules_540; ZynVal a_616 = zyn_field(zl_l_553, 1); zs_list_contains__v(r_615, a_616, 80000363); }))))) {
-    (void)(({ ZynVal r_617 = zl_zynModules_540; ZynVal a_618 = zyn_field(zl_l_553, 1); zs_list_add__v(r_617, a_618, 80000364); }));
+    (void)(({ if ((zyn_as_bool(({ ZynVal f_614 = zl_used_518; ZynVal a_615 = zyn_v_str(zyn_as_str(({ ZynVal r_616 = zyn_field(zl_l_555, 1); zs_seq_last__(r_616, 80000363); }))); zyn_call(f_614, (ZynVal[]){a_615}, 80000363); })) && (!(({ ZynVal r_617 = zl_zynModules_542; ZynVal a_618 = zyn_field(zl_l_555, 1); zs_list_contains__v(r_617, a_618, 80000363); }))))) {
+    (void)(({ ZynVal r_619 = zl_zynModules_542; ZynVal a_620 = zyn_field(zl_l_555, 1); zs_list_add__v(r_619, a_620, 80000364); }));
 } }));
 } }));
 } }));
             }
-            cont_551: ;
+            cont_553: ;
         }
-        brk_552: ;
+        brk_554: ;
     }
-    ZynVal zl_rendered_620 = ({ zs_fn_mutableListOf__V(0, NULL, 80000367); });
+    ZynVal zl_rendered_622 = ({ zs_fn_mutableListOf__V(0, NULL, 80000367); });
     {
-        ZynIter it_621;
-        zyn_iter_init(&it_621, zl_zynModules_540, 80000368);
-        ZynVal key_622, val_623;
-        int64_t n_624 = -1;
-        while (zyn_iter_next(&it_621, &key_622, &val_623)) {
+        ZynIter it_623;
+        zyn_iter_init(&it_623, zl_zynModules_542, 80000368);
+        ZynVal key_624, val_625;
+        int64_t n_626 = -1;
+        while (zyn_iter_next(&it_623, &key_624, &val_625)) {
             ZYN_POLL();
-            n_624++;
-            ZynVal zl_m_627 = val_623;
+            n_626++;
+            ZynVal zl_m_629 = val_625;
             {
-                (void)(({ ZynVal r_628 = zl_rendered_620; ZynVal a_629 = zyn_v_str(({ ZynVal a_630 = zl_m_627; ZynVal a_631 = ZYN_NULLV; zyn_at(80000369); zf_m80_renderImport(a_630, a_631); })); zs_list_add__v(r_628, a_629, 80000369); }));
+                (void)(({ ZynVal r_630 = zl_rendered_622; ZynVal a_631 = zyn_v_str(({ ZynVal a_632 = zl_m_629; ZynVal a_633 = ZYN_NULLV; zyn_at(80000369); zf_m80_renderImport(a_632, a_633); })); zs_list_add__v(r_630, a_631, 80000369); }));
             }
-            cont_625: ;
+            cont_627: ;
         }
-        brk_626: ;
+        brk_628: ;
     }
     {
-        ZynIter it_632;
-        zyn_iter_init(&it_632, zl_zynNamedPaths_518, 80000371);
-        ZynVal key_633, val_634;
-        int64_t n_635 = -1;
-        while (zyn_iter_next(&it_632, &key_633, &val_634)) {
+        ZynIter it_634;
+        zyn_iter_init(&it_634, zl_zynNamedPaths_520, 80000371);
+        ZynVal key_635, val_636;
+        int64_t n_637 = -1;
+        while (zyn_iter_next(&it_634, &key_635, &val_636)) {
             ZYN_POLL();
-            n_635++;
-            ZynVal zl_p_638 = val_634;
+            n_637++;
+            ZynVal zl_p_640 = val_636;
             {
-                ZynVal zl_names_643 = ({ ZynVal v_639 = ({ ZynVal m_640 = zl_zynNamed_520; zyn_map_get(m_640, zyn_v_str(({ ZynVal r_641 = zl_p_638; ZynString* a_642 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_641, a_642, 80000372); }))); }); zyn_is_null(v_639) ? zyn_list_lit(0, NULL) : v_639; });
-                (void)(({ if (({ ZynVal r_644 = zl_names_643; zs_seq_isNotEmpty__(r_644, 80000373); })) {
-    (void)(({ ZynVal r_645 = zl_rendered_620; ZynVal a_646 = zyn_v_str(({ ZynVal a_647 = zl_p_638; ZynVal a_648 = ({ ZynVal r_649 = zl_names_643; zs_seq_sorted__(r_649, 80000374); }); bool a_650 = false; ZynVal a_651 = ({ ZynVal a_652 = zyn_list_lit(0, NULL); zyn_at(80000374); zf_m1_mutableMapOf(a_652); }); bool a_653 = ({ ZynVal r_654 = zl_multiline_522; ZynVal a_655 = zyn_v_str(({ ZynVal r_656 = zl_p_638; ZynString* a_657 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_656, a_657, 80000374); })); zs_list_contains__v(r_654, a_655, 80000374); }); zyn_at(80000374); zf_m80_renderAnyImport(a_647, a_648, a_650, a_651, a_653); })); zs_list_add__v(r_645, a_646, 80000374); }));
+                ZynVal zl_names_645 = ({ ZynVal v_641 = ({ ZynVal m_642 = zl_zynNamed_522; zyn_map_get(m_642, zyn_v_str(({ ZynVal r_643 = zl_p_640; ZynString* a_644 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_643, a_644, 80000372); }))); }); zyn_is_null(v_641) ? zyn_list_lit(0, NULL) : v_641; });
+                (void)(({ if (({ ZynVal r_646 = zl_names_645; zs_seq_isNotEmpty__(r_646, 80000373); })) {
+    (void)(({ ZynVal r_647 = zl_rendered_622; ZynVal a_648 = zyn_v_str(({ ZynVal a_649 = zl_p_640; ZynVal a_650 = ({ ZynVal r_651 = zl_names_645; zs_seq_sorted__(r_651, 80000374); }); bool a_652 = false; ZynVal a_653 = ({ ZynVal a_654 = zyn_list_lit(0, NULL); zyn_at(80000374); zf_m1_mutableMapOf(a_654); }); bool a_655 = ({ ZynVal r_656 = zl_multiline_524; ZynVal a_657 = zyn_v_str(({ ZynVal r_658 = zl_p_640; ZynString* a_659 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_658, a_659, 80000374); })); zs_list_contains__v(r_656, a_657, 80000374); }); zyn_at(80000374); zf_m80_renderAnyImport(a_649, a_650, a_652, a_653, a_655); })); zs_list_add__v(r_647, a_648, 80000374); }));
 } }));
             }
-            cont_636: ;
+            cont_638: ;
         }
-        brk_637: ;
+        brk_639: ;
     }
     {
-        ZynIter it_658;
-        zyn_iter_init(&it_658, zl_javaPaths_542, 80000377);
-        ZynVal key_659, val_660;
-        int64_t n_661 = -1;
-        while (zyn_iter_next(&it_658, &key_659, &val_660)) {
+        ZynIter it_660;
+        zyn_iter_init(&it_660, zl_javaPaths_544, 80000377);
+        ZynVal key_661, val_662;
+        int64_t n_663 = -1;
+        while (zyn_iter_next(&it_660, &key_661, &val_662)) {
             ZYN_POLL();
-            n_661++;
-            ZynVal zl_p_664 = val_660;
+            n_663++;
+            ZynVal zl_p_666 = val_662;
             {
-                ZynVal zl_names_669 = ({ ZynVal v_665 = ({ ZynVal m_666 = zl_javaByPackage_544; zyn_map_get(m_666, zyn_v_str(({ ZynVal r_667 = zl_p_664; ZynString* a_668 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_667, a_668, 80000378); }))); }); zyn_is_null(v_665) ? zyn_list_lit(0, NULL) : v_665; });
-                (void)(({ if (({ ZynVal r_670 = zl_names_669; zs_seq_isEmpty__(r_670, 80000379); })) {
-    goto cont_662;
+                ZynVal zl_names_671 = ({ ZynVal v_667 = ({ ZynVal m_668 = zl_javaByPackage_546; zyn_map_get(m_668, zyn_v_str(({ ZynVal r_669 = zl_p_666; ZynString* a_670 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_669, a_670, 80000378); }))); }); zyn_is_null(v_667) ? zyn_list_lit(0, NULL) : v_667; });
+                (void)(({ if (({ ZynVal r_672 = zl_names_671; zs_seq_isEmpty__(r_672, 80000379); })) {
+    goto cont_664;
 } }));
-                ZynVal zl_aliases_676 = ({ ZynVal v_671 = ({ ZynVal m_672 = zl_javaAliases_546; zyn_map_get(m_672, zyn_v_str(({ ZynVal r_673 = zl_p_664; ZynString* a_674 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_673, a_674, 80000382); }))); }); zyn_is_null(v_671) ? ({ ZynVal a_675 = zyn_list_lit(0, NULL); zyn_at(80000382); zf_m1_mutableMapOf(a_675); }) : v_671; });
-                (void)(({ ZynVal r_677 = zl_rendered_620; ZynVal a_678 = zyn_v_str(({ ZynString* t_679; if (((zyn_size(zl_names_669)) == (INT64_C(1)))) {
-    t_679 = ({ ZynVal a_680 = zyn_concat_lists(zl_p_664, zyn_list_lit(1, (ZynVal[]){zyn_v_str(zyn_as_str(zyn_list_get(zl_names_669, INT64_C(0), 80000383)))})); ZynVal a_681 = ZYN_NULLV; bool a_682 = true; ZynVal a_683 = zl_aliases_676; zyn_at(80000383); zf_m80_renderAnyImport(a_680, a_681, a_682, a_683, false); });
+                ZynVal zl_aliases_678 = ({ ZynVal v_673 = ({ ZynVal m_674 = zl_javaAliases_548; zyn_map_get(m_674, zyn_v_str(({ ZynVal r_675 = zl_p_666; ZynString* a_676 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_675, a_676, 80000382); }))); }); zyn_is_null(v_673) ? ({ ZynVal a_677 = zyn_list_lit(0, NULL); zyn_at(80000382); zf_m1_mutableMapOf(a_677); }) : v_673; });
+                (void)(({ ZynVal r_679 = zl_rendered_622; ZynVal a_680 = zyn_v_str(({ ZynString* t_681; if (((zyn_size(zl_names_671)) == (INT64_C(1)))) {
+    t_681 = ({ ZynVal a_682 = zyn_concat_lists(zl_p_666, zyn_list_lit(1, (ZynVal[]){zyn_v_str(zyn_as_str(zyn_list_get(zl_names_671, INT64_C(0), 80000383)))})); ZynVal a_683 = ZYN_NULLV; bool a_684 = true; ZynVal a_685 = zl_aliases_678; zyn_at(80000383); zf_m80_renderAnyImport(a_682, a_683, a_684, a_685, false); });
 } else {
-    t_679 = ({ ZynVal a_684 = zl_p_664; ZynVal a_685 = ({ ZynVal r_686 = zl_names_669; zs_seq_sorted__(r_686, 80000383); }); bool a_687 = true; ZynVal a_688 = zl_aliases_676; bool a_689 = ({ ZynVal r_690 = zl_multiline_522; ZynVal a_691 = zyn_v_str(({ ZynVal r_692 = zl_p_664; ZynString* a_693 = zyn_lit(&zs_80[17], ".", 1); zs_seq_joinToString__s(r_692, a_693, 80000383); })); zs_list_contains__v(r_690, a_691, 80000383); }); zyn_at(80000383); zf_m80_renderAnyImport(a_684, a_685, a_687, a_688, a_689); });
-} t_679; })); zs_list_add__v(r_677, a_678, 80000383); }));
+    t_681 = ({ ZynVal a_686 = zl_p_666; ZynVal a_687 = ({ ZynVal r_688 = zl_names_671; zs_seq_sorted__(r_688, 80000383); }); bool a_689 = true; ZynVal a_690 = zl_aliases_678; bool a_691 = ({ ZynVal r_692 = zl_multiline_524; ZynVal a_693 = zyn_v_str(({ ZynVal r_694 = zl_p_666; ZynString* a_695 = zyn_lit(&zs_80[18], ".", 1); zs_seq_joinToString__s(r_694, a_695, 80000383); })); zs_list_contains__v(r_692, a_693, 80000383); }); zyn_at(80000383); zf_m80_renderAnyImport(a_686, a_687, a_689, a_690, a_691); });
+} t_681; })); zs_list_add__v(r_679, a_680, 80000383); }));
             }
-            cont_662: ;
+            cont_664: ;
         }
-        brk_663: ;
+        brk_665: ;
     }
-    ZynString* zl_newText_698 = ({ ZynVal r_694 = ({ ZynVal r_695 = ({ ZynVal r_696 = zl_rendered_620; zs_seq_sorted__(r_696, 80000385); }); zs_seq_distinct__(r_695, 80000385); }); ZynString* a_697 = zyn_lit(&zs_80[25], "\012", 1); zs_seq_joinToString__s(r_694, a_697, 80000385); });
-    ZynVal zl_oldLines_700 = ({ zs_fn_mutableListOf__V(0, NULL, 80000386); });
+    ZynString* zl_newText_700 = ({ ZynVal r_696 = ({ ZynVal r_697 = ({ ZynVal r_698 = zl_rendered_622; zs_seq_sorted__(r_698, 80000385); }); zs_seq_distinct__(r_697, 80000385); }); ZynString* a_699 = zyn_lit(&zs_80[26], "\012", 1); zs_seq_joinToString__s(r_696, a_699, 80000385); });
+    ZynVal zl_oldLines_702 = ({ zs_fn_mutableListOf__V(0, NULL, 80000386); });
     {
-        int64_t i_701 = zl_first_483;
-        int64_t end_702 = zl_last_485;
-        if (i_701 <= end_702) while (1) {
+        int64_t i_703 = zl_first_485;
+        int64_t end_704 = zl_last_487;
+        if (i_703 <= end_704) while (1) {
             ZYN_POLL();
-            int64_t zl_i_705 = i_701;
+            int64_t zl_i_707 = i_703;
             {
-                (void)(({ ZynVal r_706 = zl_oldLines_700; ZynVal a_707 = zyn_v_str(zyn_as_str(zyn_list_get(zl_lines_478, zl_i_705, 80000388))); zs_list_add__v(r_706, a_707, 80000388); }));
+                (void)(({ ZynVal r_708 = zl_oldLines_702; ZynVal a_709 = zyn_v_str(zyn_as_str(zyn_list_get(zl_lines_480, zl_i_707, 80000388))); zs_list_add__v(r_708, a_709, 80000388); }));
             }
-            cont_703:
-            if (i_701 >= end_702) break;
-            i_701++;
+            cont_705:
+            if (i_703 >= end_704) break;
+            i_703++;
         }
-        brk_704: ;
+        brk_706: ;
     }
-    (void)(({ if ((zyn_str_eq(zl_newText_698, ({ ZynVal r_708 = zl_oldLines_700; ZynString* a_709 = zyn_lit(&zs_80[25], "\012", 1); zs_seq_joinToString__s(r_708, a_709, 80000390); })))) {
+    (void)(({ if ((zyn_str_eq(zl_newText_700, ({ ZynVal r_710 = zl_oldLines_702; ZynString* a_711 = zyn_lit(&zs_80[26], "\012", 1); zs_seq_joinToString__s(r_710, a_711, 80000390); })))) {
     return ZYN_NULLV;
 } }));
-    (void)(({ if (((({ ZynString* r_710 = zl_newText_698; zs_string_isEmpty__(r_710, 80000394); }) && ({ int64_t l_711 = zyn_add(zl_last_485, INT64_C(1), 80000394); ((l_711) < (zyn_size(zl_lines_478))); })) && ({ ZynString* r_712 = zyn_as_str(zyn_list_get(zl_lines_478, zyn_add(zl_last_485, INT64_C(1), 80000394), 80000394)); zs_string_isBlank__(r_712, 80000394); }))) {
-    return ({ ZynVal a_713 = zyn_v_int(zl_first_483); ZynVal a_714 = zyn_v_int(INT64_C(0)); ZynVal a_715 = zyn_v_int(zyn_add(zl_last_485, INT64_C(2), 80000395)); ZynVal a_716 = zyn_v_int(INT64_C(0)); ZynVal a_717 = zyn_v_str(zyn_lit(&zs_80[4], "", 0)); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_713, a_714, a_715, a_716, a_717}); });
+    (void)(({ if (((({ ZynString* r_712 = zl_newText_700; zs_string_isEmpty__(r_712, 80000394); }) && ({ int64_t l_713 = zyn_add(zl_last_487, INT64_C(1), 80000394); ((l_713) < (zyn_size(zl_lines_480))); })) && ({ ZynString* r_714 = zyn_as_str(zyn_list_get(zl_lines_480, zyn_add(zl_last_487, INT64_C(1), 80000394), 80000394)); zs_string_isBlank__(r_714, 80000394); }))) {
+    return ({ ZynVal a_715 = zyn_v_int(zl_first_485); ZynVal a_716 = zyn_v_int(INT64_C(0)); ZynVal a_717 = zyn_v_int(zyn_add(zl_last_487, INT64_C(2), 80000395)); ZynVal a_718 = zyn_v_int(INT64_C(0)); ZynVal a_719 = zyn_v_str(zyn_lit(&zs_80[4], "", 0)); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_715, a_716, a_717, a_718, a_719}); });
 } }));
-    return ({ ZynVal a_718 = zyn_v_int(zl_first_483); ZynVal a_719 = zyn_v_int(INT64_C(0)); ZynVal a_720 = zyn_v_int(zl_last_485); ZynVal a_721 = zyn_v_int(({ ZynString* a_722 = zyn_as_str(zyn_list_get(zl_lines_478, zl_last_485, 80000397)); zyn_at(80000397); zf_m80_utf16Units(a_722); })); ZynVal a_723 = zyn_v_str(zl_newText_698); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_718, a_719, a_720, a_721, a_723}); });
+    return ({ ZynVal a_720 = zyn_v_int(zl_first_485); ZynVal a_721 = zyn_v_int(INT64_C(0)); ZynVal a_722 = zyn_v_int(zl_last_487); ZynVal a_723 = zyn_v_int(({ ZynString* a_724 = zyn_as_str(zyn_list_get(zl_lines_480, zl_last_487, 80000397)); zyn_at(80000397); zf_m80_utf16Units(a_724); })); ZynVal a_725 = zyn_v_str(zl_newText_700); zyn_record(&zshape_m80_TextChange, (ZynVal[]){a_720, a_721, a_722, a_723, a_725}); });
     zyn_error("Runtime error", "'organizeImports' reached its end without returning a value", 80000297);
 }
 ZYN_DEF ZynVal zf_m80_organizeImports(ZynString* p0) {
@@ -117482,8 +117486,8 @@ ZYN_DEF void zyn_init_80(void) {
     zyn_init_14();
     zyn_init_13();
     zyn_init_11();
-    zg_m80_declarationCache = ({ ZynVal a_724 = zyn_list_lit(0, NULL); zyn_at(80000066); zf_m1_mutableMapOf(a_724); });
-    zg_m80_declarationsCached = ({ ZynVal a_725 = zyn_list_lit(0, NULL); zyn_at(80000067); zf_m1_mutableMapOf(a_725); });
+    zg_m80_declarationCache = ({ ZynVal a_726 = zyn_list_lit(0, NULL); zyn_at(80000066); zf_m1_mutableMapOf(a_726); });
+    zg_m80_declarationsCached = ({ ZynVal a_727 = zyn_list_lit(0, NULL); zyn_at(80000067); zf_m1_mutableMapOf(a_727); });
     zg_m80_lastImportsText = ZYN_NULLV;
     zg_m80_lastImports = zyn_list_lit(0, NULL);
 }
