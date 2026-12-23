@@ -1,47 +1,10 @@
 // Paths of files and folders, as strings with '/' between the parts
 
-import std.process.{runCommand}
-import std.system.{env}
+// The current folder as an absolute path, or "." if it isn't known
+fn currentFolder(): String = startedIn
 
-// The current folder as an absolute path (from $PWD, which shells set, or else from pwd or cmd's cd), or "." if it
-// isn't known
-fn currentFolder(): String {
-    let given = givenFolder
-    if given != null {
-        return given
-    }
-    let pwd = env("PWD")
-    if pwd != null && !pwd.isBlank() {
-        return normalize(pwd)
-    }
-    let known = askedFolder
-    if known != null {
-        return known
-    }
-    askedFolder = askForFolder()
-    return askedFolder ?? "."
-}
-
-// The current folder, once currentFolder had to ask for it
-var askedFolder: String? = null
-
-// The current folder as zyn -C gave it (a program started in another folder inherits $PWD, so zyn says where it is)
-var givenFolder: String? = null
-
-// The current folder from pwd or cmd's cd, or "." if neither tells
-fn askForFolder(): String {
-    let command = if env("OS") == "Windows_NT" { ["cmd", "/c", "cd"] } else { ["pwd"] }
-    match runCommand(command) {
-        Ok(r) -> {
-            let shown = r.output.trim()
-            if r.exitCode == 0 && isAbsolute(shown) {
-                return normalize(shown)
-            }
-        }
-        Err(_) -> {}
-    }
-    return "."
-}
+// (A program can't change it)
+lazy let startedIn = __currentFolder()?.let({ f -> normalize(f) }) ?? "."
 
 fn isAbsolute(path: String): Bool =
     path.startsWith("/") || path.startsWith("\\") || (path.length > 1 && path.substring(1, 2) == ":")

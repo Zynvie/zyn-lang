@@ -28,6 +28,7 @@ class ZynSettings : SimplePersistentStateComponent<ZynSettings.Options>(Options(
         var zynPath by string("")
         var classpath by string("")
         var formatOnType by property(false)
+        var hotReloadOnSave by property(true)
     }
 
     companion object {
@@ -39,6 +40,7 @@ class ZynConfigurable : Configurable {
     private val path = TextFieldWithBrowseButton()
     private val classpath = JBTextField()
     private val formatOnType = JBCheckBox("Format code as you type")
+    private val hotReloadOnSave = JBCheckBox("While debugging, put saved code into the running program")
 
     override fun getDisplayName() = "Zyn"
 
@@ -55,13 +57,16 @@ class ZynConfigurable : Configurable {
             .addComponentToRightColumn(hint("Jars with Java classes your programs import, like zyn's --classpath (for example libs/*)"))
             .addComponent(formatOnType)
             .addComponent(hint("Lines are formatted when you type } or press Enter. Off by default: Code → Reformat Code still formats on request"))
+            .addComponent(hotReloadOnSave)
+            .addComponent(hint("The program goes on without starting again. Run → Debugging Actions → Reload Changed Zyn Code does it on request"))
             .addComponentFillVertically(JPanel(), 0)
             .panel
     }
 
     override fun isModified(): Boolean {
         val s = ZynSettings.getInstance().state
-        return path.text != (s.zynPath ?: "") || classpath.text != (s.classpath ?: "") || formatOnType.isSelected != s.formatOnType
+        return path.text != (s.zynPath ?: "") || classpath.text != (s.classpath ?: "") || formatOnType.isSelected != s.formatOnType ||
+            hotReloadOnSave.isSelected != s.hotReloadOnSave
     }
 
     override fun apply() {
@@ -69,6 +74,7 @@ class ZynConfigurable : Configurable {
         s.zynPath = path.text.trim()
         s.classpath = classpath.text.trim()
         s.formatOnType = formatOnType.isSelected
+        s.hotReloadOnSave = hotReloadOnSave.isSelected
         // Start the language servers again with the new settings
         for (project in ProjectManager.getInstance().openProjects) {
             LspClientManager.getInstance(project).stopAndRestartClientsIfNeeded(ZynLspIntegrationProvider::class.java)
@@ -80,5 +86,6 @@ class ZynConfigurable : Configurable {
         path.text = s.zynPath ?: ""
         classpath.text = s.classpath ?: ""
         formatOnType.isSelected = s.formatOnType
+        hotReloadOnSave.isSelected = s.hotReloadOnSave
     }
 }

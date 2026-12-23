@@ -50,6 +50,7 @@ ZynVal zs_fn___appendFile__ss(ZynString* path, ZynString* text, int line);
 ZynVal zs_fn___moveFile__ss(ZynString* from, ZynString* to, int line);
 ZynVal zs_fn___copyFile__ss(ZynString* from, ZynString* to, int line);
 ZynVal zs_fn___fileInfo__s(ZynString* path, int line);
+ZynVal zs_fn___currentFolder__(int line);
 ZynVal zs_fn___runCommand__vsvi(ZynVal command, ZynString* folder, ZynVal env, int64_t millis, int line);
 ZynVal zs_fn___runAttached__vsvi(ZynVal command, ZynString* folder, ZynVal env, int64_t millis, int line);
 ZynVal zs_fn___startProcess__vsv(ZynVal command, ZynString* folder, ZynVal env, int line);

@@ -4,11 +4,11 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{RUN_MAIN, labels, isDeclaration, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, text}
+import syntax.ast.{RUN_MAIN, labels, isDeclaration, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, EnumVariantDecl, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, text}
 import tracing.{TracedFn, tracedFn, tracedTest}
 import interp.profiler.{Profile, Profiler}
 import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, traceFnName, isStdCode}
-import check.modules.{ModuleLoader, Module, stdBuiltinNames}
+import check.modules.{ModuleLoader, Module, NewerCode, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
 import std.io.{inputReady, readInput, readLine}
 import std.math.{abs, acos, asin, atan, atan2, ceil, cos, exp, floor, log, log10, maxOf, minOf, pow, round, sin, sqrt, tan}
@@ -86,6 +86,9 @@ fn fail(kind: String, message: String, pos: Pos): Nothing {
 // A function running, for a debugger's call stack. [pos] is where it is: the statement it's running, or the call
 // it's in. [line] and [file]: the line of the last statement, to tell when it gets to a new one (-1: none yet)
 class Frame(let name: String, var scope: Env, var pos: Pos) {
+    // The id of its function, or minus its lambda's (0: the code outside functions), and what it runs
+    var code = 0
+    var body: Block? = null
     var line = -1
     var file = ""
     // Set once its first statement runs (for breakpoints on a function)
@@ -405,7 +408,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         let results = mutableListOf<TestResult>()
         for s in program {
             match s {
-                TestDecl(name, body, at, _) -> {
+                TestDecl(name, written, at, _) -> {
+                    let body = loader.newerTests[name] ?? written
                     here = globals
                     exitedInTest = false
                     let scope = newEnv(globals)
@@ -1016,8 +1020,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                             }
                         }
                     }
-                    let shape = Shape(d.name, v.name, fields ?? [], true, scope, here == prelude)
-                    variants[v.name] = if fields == null { Record(shape, []) } else { Fn(Constructor(shape, here)) }
+                    variants[v.name] = variantOf(d, v, scope)
                 }
                 define(here, d.name, EnumType(d.name, variants), false, d.pos, null)
                 for name in variants.keys {
@@ -1026,6 +1029,13 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             _ -> {}
         }
+    }
+
+    // The value a variant's name has: itself, or what makes one if it has fields
+    fn variantOf(d: EnumNode, v: EnumVariantDecl, scope: Env): Any? {
+        let fields = v.fields
+        let shape = Shape(d.name, v.name, fields ?? [], true, scope, here == prelude)
+        return if fields == null { Record(shape, []) } else { Fn(Constructor(shape, here)) }
     }
 
     // Variants can be used without the enum name: `Circle(2.0)`. If two enums share a variant name, the plain name
@@ -1211,6 +1221,25 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     // [d] as a value, that runs in [closure]
+    // After a debugger put new code into the program: [f], made before, runs what its function or lambda is now
+    fn renew(f: Fn) {
+        while true {
+            match f.kind {
+                UserFn(_, _, _, _, _, _, closure, id) -> {
+                    let now = loader.newer[id] ?? return
+                    f.kind = match now {
+                        NewerFn(d) -> UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, closure, d.id)
+                        NewerLambda(params, body, lambdaId) -> UserFn(lambdaName(lambdaId), params ?? [], params == null, null, body, true, closure, -lambdaId)
+                    }
+                }
+                _ -> return
+            }
+        }
+    }
+
+    // Passed for a User.() -> Unit, a lambda's first argument is `this`
+    fn lambdaName(id: Int): String = if loader.receiverLambdas.containsKey(id) { RECEIVER_LAMBDA } else { "<lambda>" }
+
     fn userFn(d: FnNode, closure: Env): Fn {
         if tracing || profile != null {
             tracedDecls[d.id] = d
@@ -1745,7 +1774,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         trace[trace.size - 1].pos = pos
         trace.add(Running(if name == "<lambda>" || name == RECEIVER_LAMBDA { "lambda" } else if owner != null { "{traceTypeName(owner.name)}.{name}" } else { traceFnName(name) }, pos))
         let timed = profiler
-        if timed != null && id != 0 {
+        if timed != null && id > 0 {
             var number = timed.profile.numbers[id]
             if number == null {
                 number = tracedAs(id, closure)?.number ?? 0
@@ -1773,7 +1802,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             if depth > 1 || (depth == 1 && pos.file != PRELUDE_FILE) {
                 frames[depth - 1].pos = pos
             }
-            frames.add(Frame(traceFnName(name), scope, pos))
+            let frame = Frame(traceFnName(name), scope, pos)
+            frame.code = id
+            frame.body = body
+            frames.add(frame)
         }
         let outerDefers = defers.size
         let value = executeBlock(body, scope)
@@ -1996,6 +2028,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // Calls any function value with already evaluated arguments. Used by the built-ins too
     fn callValue(callee: Any?, positional: List<Any?>, pos: Pos, named: List<NamedValue>): Any? {
+        if loader.newer.isNotEmpty() && callee is Fn {
+            renew(callee)
+        }
         let names = paramNames(callee)
         var args = positional
         if names != null {
@@ -2300,9 +2335,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                         validateType(t)
                     }
                 }
-                // Passed for a User.() -> Unit: its first argument is `this`
-                let name = if loader.receiverLambdas.containsKey(lambdaId) { RECEIVER_LAMBDA } else { "<lambda>" }
-                Fn(UserFn(name, params ?? [], params == null, null, body, true, here, 0))
+                Fn(UserFn(lambdaName(lambdaId), params ?? [], params == null, null, body, true, here, -lambdaId))
             }
             MatchExpr(subject, arms, pos, _) -> matchExpr(subject, arms, pos)
             IsExpr(valueExpr, target, pos, _) -> {
@@ -3346,6 +3379,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__moveFile", 2, 2)
         function("__copyFile", 2, 2)
         function("__fileInfo", 1, 1)
+        function("__currentFolder", 0, 0)
         function("__runCommand", 4, 4)
         function("__catch", 1, 1)
         function("__ensure", 2, 2)
@@ -4426,6 +4460,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__appendFile" -> return __appendFile(strArg(a[0], "appendFile", p), strArg(a[1], "appendFile", p))
             "__moveFile" -> return __moveFile(strArg(a[0], "moveFile", p), strArg(a[1], "moveFile", p))
             "__copyFile" -> return __copyFile(strArg(a[0], "copyFile", p), strArg(a[1], "copyFile", p))
+            "__currentFolder" -> return __currentFolder()
             "__fileInfo" -> return __fileInfo(strArg(a[0], "fileInfo", p)).toMutableList()
             "__runCommand" -> {
                 let command = stringsOf(a[0], "runCommand", p)

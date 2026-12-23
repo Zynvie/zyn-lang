@@ -2,8 +2,9 @@
 
 import syntax.ast.{Expr, Stmt, Block, FnNode, TypeRef, Param, TypeParam, TemplatePart}
 
-// Calls [onExpr] for each expression in [s] and [onType] for each type written in it
-class NodeVisitor(let onExpr: (Expr) -> Unit, let onType: (TypeRef) -> Unit, let onStmt: (Stmt) -> Unit = { _ -> }) {
+// Calls [onExpr] for each expression in [s] and [onType] for each type written in it. It goes into the lambdas and
+// functions there, unless [goesInto] says it doesn't, by their ids
+class NodeVisitor(let onExpr: (Expr) -> Unit, let onType: (TypeRef) -> Unit, let onStmt: (Stmt) -> Unit = { _ -> }, let goesInto: (Int) -> Bool = { _ -> true }) {
     fn stmts(list: List<Stmt>) {
         for s in list {
             stmt(s)
@@ -82,7 +83,9 @@ class NodeVisitor(let onExpr: (Expr) -> Unit, let onType: (TypeRef) -> Unit, let
                 expr(iterable)
                 block(body)
             }
-            FnDecl(f) -> fnNode(f)
+            FnDecl(f) -> if goesInto(f.id) {
+                fnNode(f)
+            }
             ReturnStmt(v, _, _) -> if v != null {
                 expr(v)
             }
@@ -186,7 +189,7 @@ class NodeVisitor(let onExpr: (Expr) -> Unit, let onType: (TypeRef) -> Unit, let
                     block(el)
                 }
             }
-            Lambda(ps, body, _, _) -> {
+            Lambda(ps, body, _, lambdaId) -> if goesInto(lambdaId) {
                 params(ps ?? [])
                 block(body)
             }

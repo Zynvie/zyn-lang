@@ -1075,6 +1075,17 @@ public final class Std {
         }
     }
 
+    /** PWD if it's that folder (with the links that led to it, as shells show it) */
+    public static Object fn___currentFolder() {
+        java.nio.file.Path here = java.nio.file.Path.of("").toAbsolutePath();
+        String given = System.getenv("PWD");
+        try {
+            if (given != null && java.nio.file.Files.isSameFile(java.nio.file.Path.of(given), here)) return given;
+        } catch (java.io.IOException | RuntimeException ignored) {
+        }
+        return here.toString();
+    }
+
     /** [size, when it last changed (ms), 1 for a link], or nothing if it isn't there */
     public static Object fn___fileInfo(String p) {
         List<Object> l = new ArrayList<>();

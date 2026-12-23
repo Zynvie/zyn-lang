@@ -4,7 +4,7 @@
 import std.fs.{fileExists, isDirectory, makeDirectory, readFile, writeFile}
 import std.process.{runCommand}
 import std.random.{randomInt}
-import gen.jvm.{JavaFile}
+import gen.hotnames.{JavaFile}
 import gen.jvmruntime.{JVM_RUNTIME_FILES}
 import paths.{nameOf}
 import gen.zig.{zynHome, hashName, onWindows}
@@ -68,7 +68,7 @@ fn nowReady(dir: String, made: String): Result<Unit, String> = writeFile("{dir}/
 // Writes [files] into [out]/src, each with the .zyn lines of its Java lines (in a .lines file next to it), and
 // compiles them into [out]/classes (for the Java [release], if given). Ok: the classes folder; Err: what went wrong
 // (javac's errors)
-fn compileJava(java: JavaClasses, files: List<JavaFile>, out: String, classpath: List<String>, release: Int?): Result<String, String> {
+fn compileJava(java: JavaClasses, files: List<JavaFile>, out: String, classpath: List<String>, release: Int?, raw: String = ""): Result<String, String> {
     let classes = "{out}/classes"
     let paths = mutableListOf<String>()
     for f in files {
@@ -101,7 +101,7 @@ fn compileJava(java: JavaClasses, files: List<JavaFile>, out: String, classpath:
         Err(e) -> return Err(e)
         Ok(_) -> {}
     }
-    return match java.compile(classes, classpath, paths, release) {
+    return match java.compile(classes, classpath, paths, release, raw) {
         Ok(_) -> Ok(classes)
         Err(e) -> Err(withJavaLines(e))
     }

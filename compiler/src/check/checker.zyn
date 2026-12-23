@@ -805,7 +805,12 @@ class Checker(let loader: ModuleLoader) {
                 let decl = v.original().topDecl
                 if decl != null {
                     topRefs[node] = TopLet(decl)
-                    if preludeScope.lookup(decl.name) != null {
+                    let hides = match preludeScope.lookup(decl.name) {
+                        null -> false
+                        VarSym(p) -> p.original().topDecl?.id != decl.id
+                        _ -> true
+                    }
+                    if hides {
                         loader.hidesPrelude.add(node)
                     }
                 }

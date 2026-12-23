@@ -12,6 +12,7 @@ import com.sun.jdi.DoubleValue;
 import com.sun.jdi.Field;
 import com.sun.jdi.FloatType;
 import com.sun.jdi.FloatValue;
+import com.sun.jdi.IncompatibleThreadStateException;
 import com.sun.jdi.IntegerType;
 import com.sun.jdi.IntegerValue;
 import com.sun.jdi.LocalVariable;
@@ -60,6 +61,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -68,6 +70,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -153,6 +156,21 @@ public class ZynDebug {
     ExceptionRequest exceptionRequest;
     MethodEntryRequest entryRequest;
     boolean entryStep;  // stepping to the program's first line, to stop there (stopOnEntry)
+
+    // New code for the program while it runs: zyn dap compiles it, asked with a file in this folder (1.ask, answered in
+    // 1.answer; empty if it can't). Where new classes go for the program to find them (empty when attached)
+    String hotFolder;
+    String hotClasses;
+    final ArrayDeque<Map<String, Object>> reloads = new ArrayDeque<>();
+    Map<String, Object> reloading;  // the request that's being answered
+    int reloadNumber;
+    boolean tookLast;  // the program runs the last new code it was given
+    MethodEntryRequest hotEntry;
+    Runnable hotThen;
+    boolean showsAgain;  // the editor can ask for the variables again
+    // The frames that run code from before a reload, which the JVM only knows as obsolete: by thread, and by how many frames
+    // are under them
+    final Map<Long, Map<Integer, Map<String, Object>>> oldFrames = new HashMap<>();
 
     // The loaded classes of each .zyn file (by key), and the file of each
     final Map<String, List<ReferenceType>> classes = new HashMap<>();
@@ -249,6 +267,9 @@ public class ZynDebug {
         breakOnUncaught = !Boolean.FALSE.equals(config.get("breakOnUncaught"));
         breakOnCaught = Boolean.TRUE.equals(config.get("breakOnCaught"));
         nextBreakpointId = intOf(config.get("nextBreakpointId"), 1);
+        hotFolder = strOf(config.get("hotFolder"));
+        hotClasses = strOf(config.get("hotClasses"));
+        showsAgain = Boolean.TRUE.equals(config.get("showsAgain"));
         for (Object b : listOf(config.get("breakpoints"))) {
             Map<String, Object> file = objOf(b);
             List<Bp> list = new ArrayList<>();
@@ -323,6 +344,7 @@ public class ZynDebug {
         for (Object c : listOf(config.get("java"))) command.add(strOf(c));
         int at = Math.min(intOf(config.get("agentAt"), 1), command.size());
         command.add(at, "-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=" + address);
+        if (!hotFolder.isEmpty()) command.add(at, "-Dzyn.hot=true");
         ProcessBuilder builder = new ProcessBuilder(command);
         String cwd = strOf(config.get("cwd"));
         if (!cwd.isEmpty()) builder.directory(new File(cwd));
@@ -443,6 +465,10 @@ public class ZynDebug {
         ThreadReference thread = null;
         List<Object> hit = new ArrayList<>();
         String description = null;
+        if (hotEntry != null && set.stream().anyMatch(e -> hotEntry.equals(e.request()))) {
+            startHotThread(set);
+            return;
+        }
         for (Event e : set) {
             if (e instanceof VMStartEvent) {
                 vmStarted = true;
@@ -593,6 +619,10 @@ public class ZynDebug {
             flushOutput(true);
             if (!process.isAlive()) event("exited", obj("exitCode", process.exitValue()));
         }
+        if (reloading != null) reloads.addFirst(reloading);
+        for (Map<String, Object> r : reloads) refuse(r, "The program has ended");
+        reloads.clear();
+        reloading = null;
         event("terminated", obj());
         handleDeferred();
         if (inputEnded) done = true;
@@ -1018,7 +1048,7 @@ public class ZynDebug {
     }
 
     // What's answered while the program runs; the rest waits until it stops
-    static final List<String> AT_ONCE = List.of("pause", "setBreakpoints", "setFunctionBreakpoints", "setExceptionBreakpoints", "threads", "terminate", "configurationDone", "source", "restart");
+    static final List<String> AT_ONCE = List.of("pause", "setBreakpoints", "setFunctionBreakpoints", "setExceptionBreakpoints", "threads", "terminate", "configurationDone", "source", "restart", "hotReload");
 
     void handle(Map<String, Object> m) {
         if (!"request".equals(m.get("type"))) return;
@@ -1027,7 +1057,23 @@ public class ZynDebug {
         boolean running = started && !ended && !stopped;
         // A restart waits behind the requests that wait for a stop
         boolean atOnce = AT_ONCE.contains(command) && !(command.equals("restart") && !deferred.isEmpty());
-        if (running && (pausing || !(atOnce || (attaching && command.equals("disconnect"))))) {
+        if (command.equals("disconnect")) {
+            // The end of a session ends the program, a moment later. If the input has ended by then, all the messages may
+            // have come at once (from a file, not an editor): then the program gets 30 seconds to finish first
+            atOnce = attaching || m.containsKey("now");
+            if (running && !atOnce) {
+                Runnable leave = () -> {
+                    if (!deferred.remove(m)) return;
+                    m.put("now", true);
+                    handle(m);
+                };
+                later(200, () -> {
+                    if (inputEnded) later(30000, leave);
+                    else leave.run();
+                });
+            }
+        }
+        if (running && (pausing || !atOnce)) {
             deferred.add(m);
             return;
         }
@@ -1037,6 +1083,7 @@ public class ZynDebug {
                 case "setFunctionBreakpoints" -> setFunctionBreakpoints(m, args);
                 case "setVariable" -> setVariable(m, args);
                 case "restart" -> restart(m, args);
+                case "hotReload" -> hotReload(m);
                 case "setExceptionBreakpoints" -> {
                     List<Object> filters = listOf(args.get("filters"));
                     breakOnUncaught = filters.contains("uncaught");
@@ -1103,6 +1150,8 @@ public class ZynDebug {
             return;
         }
         respond(m, obj());
+        if (reloading != null) reloads.addFirst(reloading);
+        for (Map<String, Object> r : reloads) refuse(r, "The program is starting again");
         restarting = true;
         if (process != null) process.destroyForcibly();
         Thread.sleep(100);
@@ -1133,6 +1182,400 @@ public class ZynDebug {
         Files.writeString(Path.of(configPath + ".restart"), Json.write(state), StandardCharsets.UTF_8);
         out.flush();
         System.exit(RESTART_EXIT);
+    }
+
+    // ---- New code while the program runs ----
+
+    static final String HOT_THREAD = "zyn-hot";
+
+    // The editor saved a file. zyn dap checks and compiles the program again, and this puts the code into it. The answer
+    // says whether it runs that now, what changed, and why not or what only a restart shows
+    void hotReload(Map<String, Object> m) {
+        if (hotFolder.isEmpty()) {
+            refuse(m, attaching ? "The debugger doesn't know the program that the JVM runs: name its main file, or its project's folder, with \"program\" in the launch configuration" : "The program can't get new code while it runs");
+            return;
+        }
+        if (!started || ended) {
+            refuse(m, "The program isn't running");
+            return;
+        }
+        reloads.add(m);
+        nextReload();
+    }
+
+    void nextReload() {
+        if (reloading != null || reloads.isEmpty()) return;
+        reloading = reloads.poll();
+        reloadNumber++;
+        try {
+            // (Written under another name first, so that it's all there when zyn dap sees it)
+            Path ask = Path.of(hotFolder, reloadNumber + ".ask");
+            Path part = Path.of(hotFolder, reloadNumber + ".asking");
+            Files.writeString(part, Json.write(obj("took", tookLast)), StandardCharsets.UTF_8);
+            Files.move(part, ask, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            reloadEnds(false, false, List.of(), "Not reloaded: " + message(e));
+            return;
+        }
+        tookLast = false;
+        awaitReload();
+    }
+
+    void awaitReload() {
+        if (ended || reloading == null) return;
+        Path answer = Path.of(hotFolder, reloadNumber + ".answer");
+        if (!Files.exists(answer)) {
+            reloadLater(15, this::awaitReload);
+            return;
+        }
+        Map<String, Object> code;
+        try {
+            code = objOf(Json.parse(Files.readString(answer, StandardCharsets.UTF_8)));
+            Files.delete(answer);
+        } catch (Exception e) {
+            reloadEnds(false, false, List.of(), "Not reloaded: " + message(e));
+            return;
+        }
+        trace("new code " + reloadNumber);
+        String said = strOf(code.get("said"));
+        if (!said.isEmpty()) output(said, "stderr");
+        if (!Boolean.TRUE.equals(code.get("ok"))) {
+            reloadEnds(false, Boolean.TRUE.equals(code.get("broken")), List.of(), strOf(code.get("message")));
+            return;
+        }
+        withHotThread(500, () -> {
+            try {
+                takeCode(code);
+            } catch (VMDisconnectedException e) {
+                throw e;
+            } catch (Exception e) {
+                notReloaded(message(e));
+            }
+        });
+    }
+
+    // The next part of a reload, in a while. Whatever goes wrong there, the reload ends with an answer
+    void reloadLater(int milliseconds, Runnable task) {
+        later(milliseconds, () -> {
+            try {
+                task.run();
+            } catch (VMDisconnectedException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                if (reloading == null) throw e;
+                notReloaded(message(e));
+            }
+        });
+    }
+
+    void later(int milliseconds, Runnable task) {
+        timer.schedule(new java.util.TimerTask() {
+            @Override
+            public void run() {
+                tasks.add(task);
+            }
+        }, milliseconds);
+    }
+
+    void notReloaded(String why) {
+        reloadEnds(false, false, List.of(), "Not reloaded: " + why + ". Restart the program to run its new code");
+    }
+
+    void reloadEnds(boolean reloaded, boolean broken, List<Object> changed, String message) {
+        if (!message.isEmpty()) output(message + "\n", "console");
+        Map<String, Object> m = reloading;
+        reloading = null;
+        tookLast = reloaded;
+        respond(m, obj("reloaded", reloaded, "broken", broken, "changed", changed, "message", message));
+        if (reloaded && stopped && showsAgain) event("invalidated", obj("areas", List.of("all")));
+        nextReload();
+    }
+
+    ThreadReference hotThread() {
+        for (ThreadReference t : vm.allThreads()) {
+            if (t.name().equals(HOT_THREAD)) return t;
+        }
+        return null;
+    }
+
+    ClassType runtimeClass(String name) {
+        for (ReferenceType t : vm.classesByName("zyn.runtime." + name)) {
+            if (t instanceof ClassType c && c.isPrepared()) return c;
+        }
+        return null;
+    }
+
+    // Does [then] when the program has the thread that runs a reload's code (zyn.runtime.Hot): a program that the debugger
+    // starts has it from the start, and one it attached to gets it the first time, in whichever thread calls something next
+    void withHotThread(int tries, Runnable then) {
+        if (ended || reloading == null) return;
+        if (hotThread() != null && runtimeClass("Hot") != null) {
+            then.run();
+            return;
+        }
+        if (!attaching) {
+            if (tries == 0) notReloaded("the program is still starting");
+            else reloadLater(10, () -> withHotThread(tries - 1, then));
+            return;
+        }
+        ClassType zyn = runtimeClass("Zyn");
+        if (zyn == null) {
+            notReloaded("the JVM hasn't run any of the program's code yet");
+            return;
+        }
+        if (zyn.concreteMethodByName("hot", "()V") == null) {
+            notReloaded("the program was built with an older Zyn, whose programs can't get new code");
+            return;
+        }
+        if (stopped && stopSet == null) {
+            notReloaded("the program is paused, and has to go on for its first new code");
+            return;
+        }
+        hotThen = () -> reloadLater(10, () -> withHotThread(tries, then));
+        if (stopped) {
+            try {
+                invoke(() -> zyn.invokeMethod(stopThread, zyn.concreteMethodByName("hot", "()V"), List.of(), ObjectReference.INVOKE_SINGLE_THREADED));
+            } catch (Exception e) {
+                notReloaded(message(e));
+                return;
+            }
+            hotThen.run();
+            return;
+        }
+        hotEntry = vm.eventRequestManager().createMethodEntryRequest();
+        hotEntry.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
+        // (Not only the next call: Java leaves out an event that comes before enable() has returned)
+        hotEntry.enable();
+        trace("waits for a call to start the thread for new code");
+    }
+
+    void startHotThread(EventSet set) {
+        ThreadReference thread = ((MethodEntryEvent) set.stream().filter(e -> hotEntry.equals(e.request())).findFirst().get()).thread();
+        vm.eventRequestManager().deleteEventRequest(hotEntry);
+        hotEntry = null;
+        ClassType zyn = runtimeClass("Zyn");
+        invoking = thread;
+        try {
+            zyn.invokeMethod(thread, zyn.concreteMethodByName("hot", "()V"), List.of(), ObjectReference.INVOKE_SINGLE_THREADED);
+        } catch (Exception e) {
+            notReloaded(message(e));
+            return;
+        } finally {
+            invoking = null;
+            set.resume();
+        }
+        trace("the thread for new code has started");
+        hotThen.run();
+    }
+
+    // Puts new code, which zyn dap compiled, into the program
+    void takeCode(Map<String, Object> code) throws Exception {
+        ClassType hot = runtimeClass("Hot");
+        Map<ReferenceType, byte[]> known = new LinkedHashMap<>();
+        Map<String, byte[]> added = new LinkedHashMap<>();
+        String folder = strOf(code.get("classes"));
+        if (!folder.isEmpty()) {
+            Path from = Path.of(folder);
+            List<Path> files;
+            try (java.util.stream.Stream<Path> all = Files.walk(from)) {
+                files = all.filter(p -> p.toString().endsWith(".class")).sorted().toList();
+            }
+            for (Path p : files) {
+                String path = from.relativize(p).toString();
+                added.put(path.substring(0, path.length() - 6).replace(File.separatorChar, '.'), Files.readAllBytes(p));
+            }
+            // The program's classes, all linked, so the JVM tells of them. The others are new
+            StringBuilder link = new StringBuilder();
+            for (String name : added.keySet()) {
+                if (loadedClass(hot, name) == null) link.append("link ").append(name).append('\n');
+            }
+            if (link.length() > 0 && !runInHotThread(hot, link.toString(), 5000)) {
+                notReloaded("the JVM didn't load its classes in time");
+                return;
+            }
+            for (String name : new ArrayList<>(added.keySet())) {
+                ReferenceType t = loadedClass(hot, name);
+                if (t != null) known.put(t, added.remove(name));
+            }
+        }
+        // Nothing runs while the code changes
+        vm.suspend();
+        List<Path> copied = new ArrayList<>();
+        try {
+            List<String> running = runningOld(code, known.keySet());
+            for (Map.Entry<String, byte[]> e : added.entrySet()) {
+                if (hotClasses.isEmpty()) break;
+                Path to = Path.of(hotClasses, e.getKey().replace('.', File.separatorChar) + ".class");
+                Files.createDirectories(to.getParent());
+                Files.write(to, e.getValue());
+                copied.add(to);
+            }
+            if (hotClasses.isEmpty() && !added.isEmpty()) {
+                String problem = define(hot, added);
+                if (problem != null) {
+                    notReloaded(problem);
+                    return;
+                }
+            }
+            if (!known.isEmpty()) {
+                deleteBreakpoints(known.keySet());
+                try {
+                    vm.redefineClasses(known);
+                } catch (UnsupportedOperationException | LinkageError e) {
+                    for (Path p : copied) Files.deleteIfExists(p);
+                    notReloaded(attaching && !tookAny ? "the JVM runs other code than the program's files had when the debugger attached (" + message(e) + ")" : "the JVM can't take the new code (" + message(e) + ")");
+                    return;
+                } finally {
+                    for (ReferenceType t : known.keySet()) {
+                        String file = fileOf.get(t);
+                        if (file == null || file.isEmpty()) continue;
+                        for (Bp bp : breakpoints.getOrDefault(key(file), List.of())) install(bp, t);
+                        for (Bp bp : functionBreakpoints) installFunction(bp, t);
+                    }
+                }
+            }
+            tookAny = true;
+            // @Memo functions' results may be from the old code
+            for (ReferenceType t : vm.classesByName(strOf(code.get("prelude")))) {
+                Field stale = t.fieldByName("__memosStale");
+                if (stale != null && t instanceof ClassType c) c.setValue(stale, vm.mirrorOf(true));
+            }
+            StringBuilder steps = new StringBuilder();
+            for (Object s : listOf(code.get("steps"))) steps.append(strOf(s)).append('\n');
+            if (steps.length() > 0) runInHotThread(hot, steps.toString(), 1500);
+            List<Object> changed = listOf(code.get("changed"));
+            List<String> lines = new ArrayList<>();
+            if (!changed.isEmpty()) lines.add("Reloaded: " + String.join(", ", changed.stream().map(ZynDebug::strOf).toList()));
+            for (Object n : listOf(code.get("notes"))) lines.add(strOf(n));
+            // (Unless nothing changed)
+            if (changed.isEmpty()) running.clear();
+            if (running.remove("")) lines.add("The code outside functions goes on calling the old ones, until a restart");
+            if (!running.isEmpty()) {
+                // (As the interpreter's debugger says it: runningNote in compiler/src/changes.zyn)
+                lines.add("Running now, so " + (running.size() == 1 ? "its" : "their") + " new code comes with the next call: " + String.join(", ", running));
+            }
+            reloadEnds(true, false, changed, String.join("\n", lines));
+        } finally {
+            vm.resume();
+        }
+    }
+
+    // The program's class [name] in the JVM (where another program's may have the same name), or null
+    ReferenceType loadedClass(ClassType hot, String name) {
+        for (ReferenceType t : vm.classesByName(name)) {
+            if (Objects.equals(t.classLoader(), hot.classLoader())) return t;
+        }
+        return null;
+    }
+
+    boolean tookAny;
+
+    void deleteBreakpoints(Set<ReferenceType> types) {
+        List<Bp> all = new ArrayList<>(functionBreakpoints);
+        breakpoints.values().forEach(all::addAll);
+        for (Bp bp : all) {
+            for (BreakpointRequest r : new ArrayList<>(bp.requests)) {
+                if (!types.contains(r.location().declaringType())) continue;
+                vm.eventRequestManager().deleteEventRequest(r);
+                bp.requests.remove(r);
+            }
+        }
+    }
+
+    // In an old frame's description: the function's name, if it goes on calling functions from before a reload
+    static final String CALLS_OLD = "callsOld";
+    // Whether that function runs only once: main(), or a file's code outside functions
+    static final String STAYS = "stays";
+
+    // What the frame of [thread] at [depth] was, if it runs code from before a reload, or else null. If an earlier reload
+    // left its method as it was, the JVM says that this is the new one, which isn't so for what runs only once
+    Map<String, Object> oldFrame(ThreadReference thread, int depth, Location l) {
+        Map<String, Object> old = oldFrames.getOrDefault(thread.uniqueID(), Map.of()).get(depth);
+        if (!l.method().isObsolete()) return old != null && Boolean.TRUE.equals(old.get(STAYS)) ? old : null;
+        return old != null ? old : obj("name", "old code", "line", 0, "column", 1, "presentationHint", "subtle");
+    }
+
+    // The functions whose old code a thread runs now (of code's "running", or from before an earlier reload if it still calls
+    // functions from then), by the names to show, "" for code outside functions. Also notes what the frames of the classes
+    // [changing] are, which the JVM forgets
+    List<String> runningOld(Map<String, Object> code, Set<ReferenceType> changing) {
+        List<String> names = new ArrayList<>();
+        for (ThreadReference t : vm.allThreads()) {
+            List<StackFrame> stack;
+            try {
+                stack = t.frames();
+            } catch (IncompatibleThreadStateException e) {
+                continue;
+            }
+            for (int i = 0; i < stack.size(); i++) {
+                Location l = stack.get(i).location();
+                ReferenceType type = l.declaringType();
+                Map<String, Object> old = oldFrame(t, stack.size() - i, l);
+                if (old != null) {
+                    if (old.get(CALLS_OLD) instanceof String name && !names.contains(name)) names.add(name);
+                    continue;
+                }
+                if (!changing.contains(type)) continue;
+                Object callsOld = null;
+                boolean stays = false;
+                for (Object r : listOf(code.get("running"))) {
+                    Map<String, Object> f = objOf(r);
+                    if (!type.name().equals(f.get("class")) || !l.method().name().equals(f.get("method"))) continue;
+                    String name = strOf(f.get("name"));
+                    if (!names.contains(name)) names.add(name);
+                    if (Boolean.TRUE.equals(f.get("callsOld"))) callsOld = name;
+                    stays = name.isEmpty() || name.equals("main()");
+                }
+                String file = fileOf.get(type);
+                Map<String, Object> shown = obj("name", frameName(l) + " (old code)", "line", Math.max(l.lineNumber(), 1), "column", 1);
+                if (file != null && !file.isEmpty()) shown.put("source", obj("name", Path.of(file).getFileName().toString(), "path", file));
+                else shown.put("presentationHint", "subtle");
+                shown.put(CALLS_OLD, callsOld);
+                shown.put(STAYS, stays);
+                oldFrames.computeIfAbsent(t.uniqueID(), k -> new HashMap<>()).put(stack.size() - i, shown);
+            }
+        }
+        return names;
+    }
+
+    // Has the program's helper thread do [task], alone while the others stand still, for as long as [most] milliseconds
+    // (code that waits for another thread goes on with it). True if it's done
+    boolean runInHotThread(ClassType hot, String task, int most) throws Exception {
+        ThreadReference thread = hotThread();
+        Field field = hot.fieldByName("task");
+        hot.setValue(field, vm.mirrorOf(task));
+        invoking = thread;
+        int stops = thread.suspendCount();
+        try {
+            while (thread.suspendCount() > 0) thread.resume();
+            long end = System.currentTimeMillis() + most;
+            while (hot.getValue(field) != null) {
+                if (System.currentTimeMillis() > end) return false;
+                Thread.sleep(3);
+            }
+            for (int i = 0; i < stops; i++) thread.suspend();
+            return true;
+        } finally {
+            invoking = null;
+        }
+    }
+
+    // Adds classes to a JVM that the debugger attached to. Null, or what went wrong
+    String define(ClassType hot, Map<String, byte[]> added) throws Exception {
+        StringBuilder task = new StringBuilder();
+        for (Map.Entry<String, byte[]> e : added.entrySet()) {
+            String folder = e.getKey().substring(0, e.getKey().lastIndexOf('.') + 1);
+            String beside = null;
+            for (ReferenceType t : fileOf.keySet()) {
+                String name = t.name();
+                if (Objects.equals(t.classLoader(), hot.classLoader()) && name.startsWith(folder) && name.indexOf('.', folder.length()) < 0) beside = name;
+            }
+            if (beside == null) return "there's a new folder with code";
+            task.append("define ").append(beside).append(' ').append(java.util.Base64.getEncoder().encodeToString(e.getValue())).append('\n');
+        }
+        if (!runInHotThread(hot, task.toString(), 5000)) return "the JVM didn't take its new classes in time";
+        Value problem = hot.getValue(hot.fieldByName("problem"));
+        return problem == null ? null : str(problem);
     }
 
     // A variable's new value: [value] (an expression, like `count + 1`) worked out where the program stopped, then
@@ -1288,7 +1731,9 @@ public class ZynDebug {
         List<Object> list = new ArrayList<>();
         if (vm != null && !ended) {
             if (stopThread != null) threadId(stopThread);
-            for (ThreadReference t : vm.allThreads()) list.add(obj("id", threadId(t), "name", t.name()));
+            for (ThreadReference t : vm.allThreads()) {
+                if (!t.name().equals(HOT_THREAD) || t.equals(stopThread)) list.add(obj("id", threadId(t), "name", t.name()));
+            }
         }
         respond(m, obj("threads", list));
     }
@@ -1321,6 +1766,15 @@ public class ZynDebug {
             int i = shown.get(at);
             Location l = stack.get(i).location();
             frames.add(new FrameRef(thread, i));
+            Map<String, Object> old = oldFrame(thread, stack.size() - i, l);
+            if (old != null) {
+                Map<String, Object> shownOld = new LinkedHashMap<>(old);
+                shownOld.remove(CALLS_OLD);
+                shownOld.remove(STAYS);
+                shownOld.put("id", frames.size());
+                result.add(shownOld);
+                continue;
+            }
             Map<String, Object> f = obj("id", frames.size(), "name", frameName(l));
             ReferenceType t = l.declaringType();
             String file = fileOf.get(t);
@@ -1346,14 +1800,18 @@ public class ZynDebug {
         ReferenceType t = l.declaringType();
         String name = l.method().name();
         if (!isZynClass(t)) return simpleName(t.name()) + "." + name;
-        if (name.equals("zyn$run") || name.equals("zyn$init") || name.equals("zyn$testInit") || name.equals("<clinit>")) {
+        if (List.of("zyn$run", "zyn$init", "zyn$testInit", "zyn$new", "zyn$again", "<clinit>").contains(name)) {
             try {
                 return t.sourceName();
             } catch (AbsentInformationException e) {
                 return name;
             }
         }
-        if (name.matches("call[0-3N]") && isFn(t)) return "lambda";
+        if (name.matches("call[0-3N]") && isFn(t)) {
+            // A nested fn's class: AppZyn$1fn$NAME$in$main$1
+            java.util.regex.Matcher nested = java.util.regex.Pattern.compile(".*\\$\\d+fn\\$([^$]+)\\$in\\$.*").matcher(t.name());
+            return nested.matches() ? nested.group(1) : "lambda";
+        }
         if (name.equals("<init>")) return simpleName(t.name());
         if (name.matches("test\\$\\d+")) return testName(t, Integer.parseInt(name.substring(5)));
         // An extension function or property: ext$name$1, with a setter's as ext$__set_name$1
@@ -1361,6 +1819,8 @@ public class ZynDebug {
             String own = name.substring(4, name.lastIndexOf('$'));
             return own.startsWith("__set_") ? "set " + own.substring(6) : own;
         }
+        // A method that a reload added to a type: m$TYPE$NAME
+        if (name.startsWith("m$") && name.indexOf('$', 2) > 0) return name.substring(name.indexOf('$', 2) + 1);
         return name.endsWith("$") ? name.substring(0, name.length() - 1) : name;
     }
 
@@ -1493,16 +1953,23 @@ public class ZynDebug {
     // The top-level values of the file [t] is in
     List<Var> globals(ReferenceType t) {
         ReferenceType file = fileClass(t);
-        List<Var> result = new ArrayList<>();
-        if (file == null) return result;
-        for (Field f : file.fields()) {
-            String name = f.name();
-            if (!f.isStatic() || f.isSynthetic() || name.startsWith("shape$")) continue;
-            if (name.endsWith("$")) name = name.substring(0, name.length() - 1);
-            if (name.indexOf('$') >= 0) continue;
-            result.add(new Var(name, unref(file.getValue(f))));
+        if (file == null) return new ArrayList<>();
+        Map<String, Var> result = new LinkedHashMap<>();
+        // What reloads added is in classes of its own, AppZyn$new1 and so on
+        List<ReferenceType> all = new ArrayList<>(List.of(file));
+        for (ReferenceType c : classes.getOrDefault(key(strOf(fileOf.get(file))), List.of())) {
+            if (c.name().startsWith(file.name() + "$new") && c.name().indexOf('$', file.name().length() + 1) < 0) all.add(c);
         }
-        return result;
+        for (ReferenceType c : all) {
+            for (Field f : c.fields()) {
+                String name = f.name();
+                if (!f.isStatic() || f.isSynthetic() || name.startsWith("shape$")) continue;
+                if (name.endsWith("$")) name = name.substring(0, name.length() - 1);
+                if (name.indexOf('$') >= 0) continue;
+                result.put(name, new Var(name, unref(c.getValue(f))));
+            }
+        }
+        return new ArrayList<>(result.values());
     }
 
     // The class of a .zyn file's own code (its fns and top-level values): the one with zyn$init
@@ -1552,7 +2019,7 @@ public class ZynDebug {
         static final UnitValue INSTANCE = new UnitValue();
     }
 
-    static String message(Exception e) {
+    static String message(Throwable e) {
         return e.getMessage() == null ? e.toString() : e.getMessage();
     }
 

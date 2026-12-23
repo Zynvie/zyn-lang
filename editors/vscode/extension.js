@@ -94,6 +94,74 @@ class ConfigurationProvider {
   }
 }
 
+// ---- Hot reload ----
+
+/** The programs being debugged. */
+const sessions = new Set();
+/** The reload that's about to start: "Save All" saves several files, and one reload takes them all. */
+let reloadTimer;
+let reloadAsked = false;
+
+/** Reloads the programs being debugged in a moment; [asked]: with the ⚡ button, not because a file was saved. */
+function reloadSoon(asked) {
+  reloadAsked = reloadAsked || asked;
+  clearTimeout(reloadTimer);
+  reloadTimer = setTimeout(() => {
+    const said = reloadAsked;
+    reloadAsked = false;
+    for (const session of sessions) hotReload(session, said);
+  }, 100);
+}
+
+/**
+ * Puts the saved files' code into a running program: `zyn dap` checks it, and answers with what changed, or with why
+ * that takes a restart. (It says so in the debug console too.) Without [asked], it's quiet about what isn't news.
+ */
+async function hotReload(session, asked) {
+  let answer;
+  try {
+    answer = await session.customRequest('hotReload');
+  } catch (e) {
+    // The program has ended, say
+    if (asked) vscode.window.showWarningMessage(`Zyn: ${e.message}`);
+    return;
+  }
+  // The first line: the console has the others
+  const message = answer.message.split('\n')[0];
+  if (answer.reloaded) {
+    if (message || asked) vscode.window.setStatusBarMessage(`$(zap) ${message || 'Nothing to reload'}`, 5000);
+  } else if (answer.broken) {
+    // Code that isn't finished gets saved too, and the editor shows its errors
+    vscode.window.setStatusBarMessage('$(zap) Not reloaded: the code has errors', 5000);
+  } else {
+    const restart = 'Restart';
+    const buttons = session.configuration.request === 'attach' ? [] : [restart];
+    const picked = await vscode.window.showWarningMessage(answer.message, ...buttons);
+    if (picked === restart && sessions.has(session)) {
+      await vscode.commands.executeCommand('workbench.action.debug.restart', undefined, { sessionId: session.id });
+    }
+  }
+}
+
+function watchForReloads(context) {
+  context.subscriptions.push(
+    vscode.debug.onDidStartDebugSession((session) => {
+      if (session.type === 'zyn') sessions.add(session);
+    }),
+    vscode.debug.onDidTerminateDebugSession((session) => sessions.delete(session)),
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (doc.languageId !== 'zyn' || sessions.size === 0) return;
+      if (vscode.workspace.getConfiguration('zyn').get('hotReloadOnSave')) reloadSoon(false);
+    }),
+    vscode.commands.registerCommand('zyn.hotReload', async () => {
+      for (const doc of vscode.workspace.textDocuments) {
+        if (doc.languageId === 'zyn' && doc.isDirty && !doc.isUntitled) await doc.save();
+      }
+      reloadSoon(true);
+    })
+  );
+}
+
 // ---- Testing view ----
 
 /** The `test "name" {` blocks in [text]: their names and lines. */
@@ -376,6 +444,7 @@ function createTests(context) {
 
 function activate(context) {
   createTests(context);
+  watchForReloads(context);
   const config = vscode.workspace.getConfiguration('zyn');
   const command = zynCommand();
   const serverOptions = {

@@ -2219,6 +2219,8 @@ class __MemoCache {
 
 private let __memoLock = __lockNew()
 private let __memoCaches = mutableMapOf<String, __MemoCache>()
+// Set when a debugger has put new code into the program: the results so far may be from the old code
+var __memosStale = false
 
 // The value [compute] gave before for [key] in the function [name]'s results, or what it gives now. A value older
 // than [expire] nanoseconds (unless that's negative) is worked out again. [compute] runs without a lock held, so
@@ -2226,6 +2228,10 @@ private let __memoCaches = mutableMapOf<String, __MemoCache>()
 // keeps nothing
 fn __memo<R>(name: String, key: List<Any?>, expire: Int, compute: () -> R): R {
     __lock(__memoLock)
+    if __memosStale {
+        __memosStale = false
+        __memoCaches.clear()
+    }
     let cache = __memoCacheOf(name)
     __unlock(__memoLock)
     __lock(cache.lock)

@@ -209,6 +209,7 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 | `compiler/src/project.zyn`, `deps.zyn`, `maven.zyn` | Projects: reading `build.zyn`, and their libraries (Maven resolution, `zyn.lock`) |
 | `compiler/src/lsp/` | `zyn lsp`, the language server for editors |
 | `compiler/src/dap/` | `zyn dap`, the debugger for editors (Debug Adapter Protocol), running programs in the interpreter (or on the JVM, with `ZynDebug.java`) |
+| `compiler/src/changes.zyn`, `interp/reload.zyn`, `gen/hot.zyn` | Hot reload: what changed in a program that's being debugged, and its new code for the interpreter and a JVM |
 | `compiler/src/format.zyn` | `zyn fmt`, Zyn's code style |
 | `compiler/src/embed.zyn` | Puts `lib/`, `runtime/`, the Java helper and the JVM debugger inside the compiler (it has no files of its own when it runs) |
 | `compiler/bootstrap/` | `zyn.c`, the C the compiler makes of its own source, `build.sh`, which builds `zyn` from it with Zig, and `release.sh`, which builds it for every system |

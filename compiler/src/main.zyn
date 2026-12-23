@@ -61,12 +61,13 @@ import syntax.ast.{Stmt, nextId}
 import syntax.token.{Pos}
 import gen.native.{NativeCompiler, programFiles}
 import gen.jvm.{JvmCompiler, jvmClassName}
+import gen.hot.{HotBuild, HotProgram}
 import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText, newFolderIn, nowReady, readyIn}
 import check.java.{jdkCommand}
 import check.suggest.{didYouMean}
 import format.{format}
 import gen.zig.{CProgram, buildExecutable, writeFileIfChanged, nativeDebug, nativeFlags, buildsForWindows, zynHome, hashName, onWindows}
-import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize, givenFolder, relativeTo}
+import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize, relativeTo}
 import json.{parseJson, write}
 import lsp.analysis.{analyzeText, dumpAnalysis}
 import lsp.server.{runLanguageServer}
@@ -76,7 +77,8 @@ import upgrade.{upgradeZyn}
 import interp.run.{interpret}
 import resources.{ResourceFiles, interpretedResources, allResources}
 import interp.repl.{Repl}
-import dap.adapter.{runDebugAdapter, DebugTarget, JvmTarget, Prepared, Launch}
+import changes.{CheckedCode}
+import dap.adapter.{runDebugAdapter, DebugTarget, JvmHot, JvmTarget, Prepared, Launch}
 import libraries.{LibraryFinder, withLibraryDependencies, newerTag}
 import comptime.{runComptime}
 import tasks.{runPrepares, runTask, deleteAll, isPrepared}
@@ -89,9 +91,8 @@ import explain.{EXPLANATIONS, explanationOf, explanationFor, explanationText, ex
 import checkcache.{CheckCache, sourcesRead}
 import project.{Project, BUILD_FILE, BUILD_INFO_FILE, describe, readProject, findProjectDir, buildFile, mainFile, sourceDir, outputDir, importRoot, sourceFiles, text, jvmPackage, resourcesDir, buildInfoSource, commandLineProperties, isPropertyKey, zynLiteral, Publishing, Repository, DEFAULT_GROUP, auth}
 
-fn main(given: List<String>) {
-    var args = given
-    match given {
+fn main(args: List<String>) {
+    match args {
         // zyn -C FOLDER ...: as if started in FOLDER, so it's started again there
         ["-C", folder, ..rest] -> {
             if !isDirectory(folder) {
@@ -99,10 +100,6 @@ fn main(given: List<String>) {
                 exit(66)
             }
             exit(runZynWith(rest, normalize(absolutePath(folder))))
-        }
-        ["--in", folder, ..rest] -> {
-            givenFolder = folder
-            args = rest
         }
         _ -> {}
     }
@@ -1329,7 +1326,7 @@ fn runZyn(given: List<String>, folder: String): Int {
     return runZynWith(args, folder)
 }
 
-fn runZynWith(args: List<String>, folder: String): Int = match runAttached([executablePath() ?? "zyn", "--in", folder] + args, folder) {
+fn runZynWith(args: List<String>, folder: String): Int = match runAttached([executablePath() ?? "zyn"] + args, folder, mapOf("PWD" to folder)) {
     Ok(code) -> code
     Err(message) -> {
         eprintln("Error: {message}")
@@ -1700,7 +1697,7 @@ fn debugTarget(launch: Launch, say: (String) -> Unit): Result<Prepared, String> 
         let project = ws.project
         if project == null {
             if launch.attach {
-                return Ok(OnJvm(JvmTarget([], 0, "", "", normalize(path))))
+                return Ok(OnJvm(JvmTarget([], 0, "", "", normalize(path), null)))
             }
             return Err("{path} is a folder without a build.zyn: name a .zyn file to debug")
         }
@@ -1709,8 +1706,17 @@ fn debugTarget(launch: Launch, say: (String) -> Unit): Result<Prepared, String> 
     let testMode = launch.tests
     let program = programIn(ws, path, false, [], testMode, launch.testName)
     let root = normalize(absolutePath(if program.root == "" { "." } else { program.root }))
+    let checkAgain = { sayError: (String) -> Unit ->
+        match check(program, true, { text -> sayError(text + "\n") }) {
+            null -> Err("{program.name} has errors: see the debug console")
+            c -> Ok(CheckedCode(c.checker, c.program))
+        }
+    }
+    let folder = "{zynHome()}/debug/hot-{randomInt(1_000_000_000)}"
     if launch.attach {
-        return Ok(OnJvm(JvmTarget([], 0, program.name, normalize(path), root)))
+        // What the JVM runs should be the program's files as they are now
+        let hot = JvmHot(folder, "", { -> attachedProgram(program, folder) }, checkAgain)
+        return Ok(OnJvm(JvmTarget([], 0, program.name, normalize(path), root, hot)))
     }
     let checked = check(program, true, { text -> say(text + "\n") }) ?? return Err("{program.name} has errors: see the debug console")
     if checked.checker.usesC {
@@ -1718,13 +1724,32 @@ fn debugTarget(launch: Launch, say: (String) -> Unit): Result<Prepared, String> 
     }
     if checked.checker.usesJava || launch.jvm {
         // On the JVM, as zyn run runs it: Zyn's debugger for the JVM takes over
-        let built = compileForJvm(program, checked)
+        let built = compileForJvm(program, checked, true)
         let resources = runResources(program, checked.checker.loader.java)
-        checked.checker.loader.java.close()
-        let command = jvmCommand(program, built, testMode, launch.args, resources)
-        return Ok(OnJvm(JvmTarget(command, command.indexOf(jdkCommand("java")) + 1, program.name, normalize(path), root)))
+        // New code that comes while it runs goes before what it was started with
+        let command = jvmCommand(program, built, testMode, launch.args, resources, ["{folder}/classes"])
+        let hot = JvmHot(folder, "{folder}/classes", { ->
+            Ok(HotProgram(hotBuild(program, checked, built.runtime), CheckedCode(checked.checker, checked.program), built.compiler, folder, built.raw, false))
+        }, checkAgain)
+        return Ok(OnJvm(JvmTarget(command, command.indexOf(jdkCommand("java")) + 1, program.name, normalize(path), root, hot)))
     }
-    return Ok(Interpreted(DebugTarget(checked.checker.loader, checked.program, checked.prelude, program.name, normalize(path), program.root, testMode, launch.args)))
+    return Ok(Interpreted(DebugTarget(checked.checker, checked.program, checked.prelude, program.name, normalize(path), program.root, testMode, launch.args)))
+}
+
+fn hotBuild(program: Program, checked: Checked, runtime: String): HotBuild =
+    HotBuild(program.name, program.basePackage, checked.prelude, checked.checker.loader.java, [runtime] + program.classpath, program.project?.javaVersion)
+
+// The program that runs in a JVM which the debugger attached to: what its files are now
+fn attachedProgram(program: Program, folder: String): Result<HotProgram, String> {
+    let checked = check(program, false, { _ -> }) ?? return Err("the program's files had errors when the debugger attached")
+    let release = program.project?.javaVersion
+    let runtime = match jvmRuntimeFolder(release) {
+        Ok(dir) -> dir
+        Err(message) -> return Err(message)
+    }
+    let compiler = JvmCompiler(checked.checker, program.name, program.basePackage)
+    compiler.compile(programFiles(checked.checker, checked.program, checked.prelude, program.name))
+    return Ok(HotProgram(hotBuild(program, checked, runtime), CheckedCode(checked.checker, checked.program), compiler, folder, "", true))
 }
 
 // zyn run and test: with the interpreter (or compiled for the JVM, when the program uses Java
@@ -2355,6 +2380,9 @@ fn read(path: String, name: String): String {
 // At most this many errors are shown
 let maxErrors = 10
 
+// The standard library's own functions: parsed once, however many programs are checked
+lazy let preludeCode = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
+
 // A type-checked program
 data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
 
@@ -2385,7 +2413,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     // zyn bench: the file's declarations, and a main that times its bench blocks
     let typed = if benchFlag { withBenchmarks(written, parser.benchmarks, target) } else { written }
     sources[PRELUDE_FILE] = PRELUDE
-    let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
+    let prelude = preludeCode
     let checker = Checker(ModuleLoader(target.root, generatedModules(target.project, target.root), false, target.classpath, target.libraries))
     // The file as imports would name it, for private and protected declarations
     checker.inspectionLevels = target.project?.inspections ?? mutableMapOf<String, String>()
@@ -2490,12 +2518,12 @@ fn generatedModules(project: Project?, root: String): Map<String, String> {
 }
 
 // A program compiled for the JVM: the folder of Zyn's runtime classes, that of the program's classes, and its main
-// class
-data JvmBuild(runtime: String, classes: String, mainClass: String)
+// class. [compiler] compiled it, and [raw] has the classes as javac wrote them, if that was asked for (or else "")
+data JvmBuild(runtime: String, classes: String, mainClass: String, compiler: JvmCompiler, raw: String)
 
 // Compiles a type-checked program for the JVM: gen/jvm.zyn writes Java, which javac compiles (once for each version
 // of the Java and its .zyn lines, which errors show: the classes are kept in ~/.zyn/jvm-run)
-fn compileForJvm(target: Program, checked: Checked): JvmBuild {
+fn compileForJvm(target: Program, checked: Checked, keepRaw: Bool = false): JvmBuild {
     let files = programFiles(checked.checker, checked.program, checked.prelude, target.name)
     let compiler = JvmCompiler(checked.checker, target.name, target.basePackage)
     let javaFiles = compiler.compile(files)
@@ -2524,17 +2552,17 @@ fn compileForJvm(target: Program, checked: Checked): JvmBuild {
     let dir = "{zynHome()}/jvm-run/{hashName(all.toString())}"
     let made = readyIn(dir)
     if made != null {
-        return JvmBuild(runtime, "{made}/classes", mainClass)
+        return JvmBuild(runtime, "{made}/classes", mainClass, compiler, if isDirectory("{made}/raw") { "{made}/raw" } else { "" })
     }
     let out = newFolderIn(dir)
-    match compileJava(checked.checker.loader.java, javaFiles, out, [runtime] + target.classpath, release) {
+    match compileJava(checked.checker.loader.java, javaFiles, out, [runtime] + target.classpath, release, if keepRaw { "{out}/raw" } else { "" }) {
         Ok(_) -> nowReady(dir, out).unwrap()
         Err(message) -> {
             eprintln("Error: javac couldn't compile the generated Java (a bug in the compiler):\n{message}")
             exit(70)
         }
     }
-    return JvmBuild(runtime, "{out}/classes", mainClass)
+    return JvmBuild(runtime, "{out}/classes", mainClass, compiler, if keepRaw { "{out}/raw" } else { "" })
 }
 
 // Ends the command unless the Java zyn uses (JAVA_HOME's, or else the PATH's) is at least the [version] the project
@@ -2601,9 +2629,9 @@ fn runResources(target: Program, java: JavaClasses): String? {
 }
 
 // The command that runs a program compiled for the JVM (or, with [testMode], its tests), with [resources] (from
-// runResources) on its classpath
-fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: List<String>, resources: String?): List<String> {
-    let cp = classpathText([built.runtime, built.classes] + (if resources != null { [resources] } else { [] }) + target.runtime)
+// runResources) on its classpath, and [first] before everything else
+fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: List<String>, resources: String?, first: List<String> = []): List<String> {
+    let cp = classpathText(first + [built.runtime, built.classes] + (if resources != null { [resources] } else { [] }) + target.runtime)
     // Java reads the command line in the system's encoding: UTF-8 unless a locale says otherwise
     let locale = env("LC_ALL") ?? env("LC_CTYPE") ?? env("LANG") ?? ""
     let utf8 = onWindows() || locale.lowercase().contains("utf-8") || locale.lowercase().contains("utf8")

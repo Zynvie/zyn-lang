@@ -814,7 +814,13 @@ class Inspector(
         }
     }
 
-    fn typeNameCheck(name: String, at: Pos) {
+    fn typeNameCheck(written: String, at: Pos) {
+        // `object Settings` is the class __Object_Settings, and a companion object without a name __Object___companion_User
+        let name = match written {
+            "__Object___companion_" + _ -> "Companion"
+            "__Object_" + own -> own
+            _ -> written
+        }
         if !isUpperCamel(name) {
             report("naming-convention", "'{name}' should be like '{camelCase(name, true)}': type names are written in UpperCamelCase", at)
         }

@@ -21,6 +21,7 @@ The extension starts the `zyn` it finds on your `PATH`; the `zyn.path` setting c
 | `zyn.inlayHints.types` | on | Types after names that don't spell theirs out (`let total: Int`) |
 | `zyn.inlayHints.parameterNames` | on | Parameter names before arguments whose meaning isn't clear from the call |
 | `zyn.organizeImportsOnSave` | off | Organize imports each time a `.zyn` file is saved: remove unused ones and sort them |
+| `zyn.hotReloadOnSave` | on | While debugging, saving a `.zyn` file puts its new code into the running program: see [Hot reload](#hot-reload) |
 | `zyn.referencesLens` | on | "N references" above functions, methods and types; click it to see them |
 
 ## IntelliJ IDEA
@@ -104,6 +105,7 @@ Any editor with LSP support can use Zyn: start `zyn lsp` for `.zyn` files. It ta
 - evaluate Zyn in the debug console, and hover over a name to see its value. The console can also change a variable: `count = 0`; so can "Set Value" on a variable, a list's item or an object's field, which takes any Zyn expression
 - stop when an error is about to end the program (on by default), or when `runCatching` is about to catch one
 - go back in time: step back, and run backwards to the last breakpoint (see [Going back in time](#going-back-in-time))
+- change the code while the program runs: save a file, and it goes on with the new code (see [Hot reload](#hot-reload))
 - restart the program (VS Code's ⟳), keeping the breakpoints
 - debug a file's tests, or one test
 - attach to a JVM that's already running, such as a server with a Zyn plugin
@@ -124,6 +126,37 @@ In VS Code, "Debug" next to "▶ Run" (and "Debug test" next to "▶ Run test") 
 `program` can also be a project's folder, to debug its main file. `"test": true` runs the file's tests, and `"testName"` only the one with that name. `cwd` is the folder the program runs in (the workspace folder if not given).
 
 While debugging, the program's output goes to the debug console, and its input reads as already ended.
+
+### Hot reload
+
+While a program is being debugged, saving a `.zyn` file puts its new code into the program, which goes on running. Nothing starts again: a server keeps its connections, a game its players, and every variable and object what it holds. The next call of a function runs what you just wrote.
+
+```zyn
+fn greeting(name: String): String = "Hello, {name}!"
+```
+
+Change `"Hello` to `"Welcome` here, save, and the program says `Welcome` from the next call on. The debug console says what was reloaded:
+
+```text
+Reloaded: greeting()
+```
+
+VS Code reloads when you save, unless the `zyn.hotReloadOnSave` setting is off, and the ⚡ button in the debug toolbar (*Zyn: Reload the changed code*) saves everything and reloads. IntelliJ reloads when it saves files, which it also does by itself, unless you turn that off in *Settings → Languages & Frameworks → Zyn*. *Reload Changed Zyn Code*, in the debugger's toolbar and under *Run → Debugging Actions*, does it on request. Code with errors stays out, and the program goes on with what it had.
+
+What can change:
+
+- what functions, methods, lambdas and tests do. Objects that are already there get their methods' new code, and lambdas made earlier run theirs
+- new functions, methods, types, enum cases, variables, imports and files
+- top-level `let`s whose value is plain, like `let LIMIT = 10 * SIZE`: they're worked out again. Other variables keep the value they have, and the console says so
+- the program while it's paused: a function that's running finishes with its old code, and its next call runs the new one. That goes for `main()` too, so a change to its own loop takes a restart, but not one in the functions it calls
+
+Some changes don't fit a running program: other properties for a class or fields for a data type that's in use, a variable with another type, or another parameter for a function that running code goes on calling. Then nothing changes, and the editor says why and offers to restart:
+
+```text
+Not reloaded: Player has other properties now, or extends something else. Restart the program to run its new code
+```
+
+All of this works the same way on the JVM, also when attached to a program that was already running, like a server with a Zyn plugin (`program` has to be in the configuration, and the files have to be what the jar was built from when you attach). There, a function can also get other parameters while old code still runs: that code goes on calling the old one.
 
 ### Going back in time
 
@@ -165,9 +198,9 @@ Then attach to it, with `program` set to the project (or file) the jar was built
 
 Breakpoints in the project's files work as soon as their classes load. Stopping the debugger detaches and leaves the JVM running.
 
-In IntelliJ IDEA 2026.3 and newer, the plugin debugs through IntelliJ's own debugger: click in the gutter of a `.zyn` file to add a breakpoint, then Debug (the bug icon) on a Zyn run configuration whose command is `run` or `test`, or Debug from the ▶ next to `fn main` or a `test`. Breakpoints can have conditions, hit counts and log messages; function breakpoints are under *Run → View Breakpoints → + → Zyn Function Breakpoints*. The program stops when an error is about to end it. Stepping, the call stack, variables, evaluating, the threads and Set Value work as above; going back in time is VS Code's for now. Older IntelliJ versions run Zyn programs but don't debug them.
+In IntelliJ IDEA 2026.3 and newer, the plugin debugs through IntelliJ's own debugger: click in the gutter of a `.zyn` file to add a breakpoint, then Debug (the bug icon) on a Zyn run configuration whose command is `run` or `test`, or Debug from the ▶ next to `fn main` or a `test`. Breakpoints can have conditions, hit counts and log messages; function breakpoints are under *Run → View Breakpoints → + → Zyn Function Breakpoints*. The program stops when an error is about to end it. Stepping, the call stack, variables, evaluating, the threads and Set Value work as above; going back in time is VS Code's for now. Saving files puts their new code into the program ([Hot reload](#hot-reload)). Older IntelliJ versions run Zyn programs but don't debug them.
 
-Other editors start `zyn dap` and talk to it over stdin and stdout; the launch and attach arguments are the ones above.
+Other editors start `zyn dap` and talk to it over stdin and stdout; the launch and attach arguments are the ones above. For hot reload, they send it a request of its own, `hotReload`, without arguments. The answer has `reloaded` (true or false), `broken` (true if the code has errors), `changed` (the names of what changed) and `message` (what to tell the user, or empty).
 
 ## Projects
 

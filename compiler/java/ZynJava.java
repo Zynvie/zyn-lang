@@ -109,6 +109,7 @@ public class ZynJava {
                 else if (line.equals("classes")) answer = classes();
                 else if (line.startsWith("public ")) answer = publicClasses(line.substring(7));
                 else if (line.startsWith("compile ")) answer = Compile.run(line.substring(8));
+                else if (line.startsWith("layouts ")) answer = Layouts.run(line.substring(8));
                 else if (line.startsWith("jar ")) answer = Jar.run(line.substring(4));
                 else if (line.startsWith("fetch ")) answer = Fetch.run(line.substring(6));
                 else if (line.startsWith("put ")) answer = Fetch.put(line.substring(4));
@@ -777,8 +778,10 @@ public class ZynJava {
             String out = parts[0];
             String cp = parts.length > 1 ? parts[1] : "";
             String release = parts.length > 2 ? parts[2] : "";
+            // Where the class files also go as javac wrote them: code compiled later can use those ("" for nowhere)
+            String raw = parts.length > 3 ? parts[3] : "";
             List<File> files = new ArrayList<>();
-            for (int i = 3; i < parts.length; i++) if (!parts[i].isEmpty()) files.add(new File(parts[i]));
+            for (int i = 4; i < parts.length; i++) if (!parts[i].isEmpty()) files.add(new File(parts[i]));
             javax.tools.JavaCompiler javac = javax.tools.ToolProvider.getSystemJavaCompiler();
             if (javac == null) {
                 return "{\"ok\":false,\"errors\":" + str("This Java has no compiler (javac): install a JDK, not just a JRE") + "}";
@@ -822,6 +825,11 @@ public class ZynJava {
             for (File c : written) {
                 byte[] bytes = Files.readAllBytes(c.toPath());
                 byte[] changed = ClassRewriter.rewrite(bytes, maps);
+                if (!raw.isEmpty()) {
+                    java.nio.file.Path copy = java.nio.file.Path.of(raw).resolve(java.nio.file.Path.of(out).toAbsolutePath().relativize(c.toPath().toAbsolutePath()));
+                    Files.createDirectories(copy.getParent());
+                    Files.write(copy, bytes);
+                }
                 // A class of the default package goes in the output folder itself
                 File to = c;
                 int marker = c.getPath().lastIndexOf(moved);
@@ -832,6 +840,79 @@ public class ZynJava {
                 Files.write(to.toPath(), changed);
             }
             return "{\"ok\":true}";
+        }
+    }
+
+    // What a JVM doesn't let new code of a loaded class change: what the class is, its fields in their order, and its methods.
+    // "layouts NEW OLD..." (folders of class files) gives the names of the classes in NEW whose first version in the OLD ones
+    // differs in that
+    static class Layouts {
+        static String run(String request) throws Exception {
+            String[] folders = request.split("\t");
+            java.nio.file.Path now = java.nio.file.Path.of(folders[0]);
+            List<String> different = new ArrayList<>();
+            List<java.nio.file.Path> classes;
+            try (java.util.stream.Stream<java.nio.file.Path> all = Files.walk(now)) {
+                classes = all.filter(p -> p.toString().endsWith(".class")).sorted().toList();
+            }
+            for (java.nio.file.Path p : classes) {
+                java.nio.file.Path name = now.relativize(p);
+                for (int i = 1; i < folders.length; i++) {
+                    java.nio.file.Path before = java.nio.file.Path.of(folders[i]).resolve(name);
+                    if (!Files.exists(before)) continue;
+                    if (!of(Files.readAllBytes(p)).equals(of(Files.readAllBytes(before)))) {
+                        String text = name.toString().replace(File.separatorChar, '.');
+                        different.add(str(text.substring(0, text.length() - 6)));
+                    }
+                    break;
+                }
+            }
+            return list(different);
+        }
+
+        static String of(byte[] b) throws java.io.IOException {
+            java.io.DataInputStream in = new java.io.DataInputStream(new java.io.ByteArrayInputStream(b));
+            in.skipBytes(8);
+            int count = in.readUnsignedShort();
+            Object[] pool = new Object[count];
+            for (int i = 1; i < count; i++) {
+                int tag = in.readUnsignedByte();
+                switch (tag) {
+                    case 1 -> pool[i] = in.readUTF();
+                    case 7 -> pool[i] = in.readUnsignedShort();
+                    case 8, 16, 19, 20 -> in.skipBytes(2);
+                    case 15 -> in.skipBytes(3);
+                    case 5, 6 -> {
+                        in.skipBytes(8);
+                        i++;
+                    }
+                    default -> in.skipBytes(4);
+                }
+            }
+            StringBuilder text = new StringBuilder();
+            text.append(in.readUnsignedShort());
+            int interfaces = 2;
+            for (int i = 0; i < interfaces; i++) {
+                int at = in.readUnsignedShort();
+                text.append(' ').append(at == 0 ? "" : pool[(Integer) pool[at]]);
+            }
+            interfaces = in.readUnsignedShort();
+            for (int i = 0; i < interfaces; i++) text.append(' ').append(pool[(Integer) pool[in.readUnsignedShort()]]);
+            for (int kind = 0; kind < 2; kind++) {
+                List<String> members = new ArrayList<>();
+                int size = in.readUnsignedShort();
+                for (int i = 0; i < size; i++) {
+                    members.add(in.readUnsignedShort() + " " + pool[in.readUnsignedShort()] + " " + pool[in.readUnsignedShort()]);
+                    int attributes = in.readUnsignedShort();
+                    for (int a = 0; a < attributes; a++) {
+                        in.skipBytes(2);
+                        in.skipBytes(in.readInt());
+                    }
+                }
+                if (kind == 1) Collections.sort(members);
+                text.append('\n').append(members);
+            }
+            return text.toString();
         }
     }
 
@@ -860,7 +941,9 @@ public class ZynJava {
 
     // Changes a class file's SourceFile (to the .zyn file) and its line numbers (to the .zyn lines). Classes that
     // belong in the default package are compiled in the package zyn_default_ (Java code in a package can't use
-    // classes in the default package, but the JVM can): that package is taken out of every name
+    // classes in the default package, but the JVM can): that package is taken out of every name. Zyn's classes also lose
+    // their NestMembers and NestHost, which only let nested classes use each other's private members: without the list, the
+    // debugger can swap in a class with another lambda in it
     static class ClassRewriter {
         static final String DEFAULT_PACKAGE = "zyn_default_/";
 
@@ -952,11 +1035,16 @@ public class ZynJava {
                 }
             }
             int sourceIndexAt = -1;
+            int attrsAt = at;
             int attrs = u2(at);
             at += 2;
+            List<int[]> nests = new ArrayList<>(); // where each NestMembers and NestHost starts and ends
             for (int a = 0; a < attrs; a++) {
-                if ("SourceFile".equals(utf8[u2(at)])) sourceIndexAt = at + 6;
-                at += 6 + u4(at + 2);
+                String name = utf8[u2(at)];
+                if ("SourceFile".equals(name)) sourceIndexAt = at + 6;
+                int end = at + 6 + u4(at + 2);
+                if ("NestMembers".equals(name) || "NestHost".equals(name)) nests.add(new int[]{at, end});
+                at = end;
             }
             LineMap map = sourceIndexAt < 0 ? null : find(maps, className, utf8[u2(sourceIndexAt)]);
             boolean moved = false;
@@ -975,6 +1063,7 @@ public class ZynJava {
                 // The .zyn file's name goes in a new constant at the end of the pool
                 put2(sourceIndexAt, count);
                 put2(8, count + 1);
+                put2(attrsAt, attrs - nests.size());
             }
             // The constants, with the default package's names changed
             int copied = 10;
@@ -993,7 +1082,12 @@ public class ZynJava {
                 d.writeUTF(map.source);
                 d.flush();
             }
-            pool.write(b, poolEnd, b.length - poolEnd);
+            copied = poolEnd;
+            for (int[] nest : map == null ? List.<int[]>of() : nests) {
+                pool.write(b, copied, nest[0] - copied);
+                copied = nest[1];
+            }
+            pool.write(b, copied, b.length - copied);
             return pool.toByteArray();
         }
     }

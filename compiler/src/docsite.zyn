@@ -10,13 +10,14 @@
 // default): with it, examples get a Run button that runs them in the browser.
 
 import std.fs.{fileExists, listFiles, readFile, writeFile}
-import std.system.{env, exit}
+import std.system.{exit}
 import std.cli.{parseArgsOrExit}
 import json.{Json, write}
 import docsite.highlight.{escapeHtml, isSpace}
 import docsite.examples.{ExampleRunner, shell, quote}
 import docsite.markdown.{Markdown, ReferenceData}
 import docsite.reference.{readStdlibDocs}
+import paths.{absolutePath}
 
 let REPO_URL = "https://github.com/Zynvie/zyn-lang"
 
@@ -267,13 +268,6 @@ fn collapseSpaces(text: String): String {
     return sb.toString()
 }
 
-fn absolute(path: String): String {
-    let pwd = env("PWD") ?? "."
-    // C:/dir on Windows is absolute too
-    let fromRoot = path.startsWith("/") || (path.length > 1 && path[1] == ':')
-    return if fromRoot { path } else { "{pwd}/{path}" }
-}
-
 data Options(
     // The folder of the pages
     @Positional docs: String = "docs",
@@ -289,7 +283,7 @@ fn main(args: List<String>) {
     let out = options.out
     let playground = options.playground ?? if fileExists("compiler/build/zyn.wasm") { "compiler/build/zyn.wasm" } else { null }
     let compiler = options.compiler
-    let site = Site(docs, out + "-examples", absolute(compiler), playground)
+    let site = Site(docs, out + "-examples", absolutePath(compiler), playground)
     let pages = site.build(out)
     if site.problems.isNotEmpty() {
         let n = site.problems.size

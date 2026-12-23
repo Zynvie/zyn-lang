@@ -4,7 +4,7 @@
 import std.fs.{fileExists, isDirectory, readFile}
 import std.math.{minOf}
 import syntax.token.{Pos}
-import syntax.ast.{Stmt, Expr, CallNode, DataNode, ImportName, SampleFile, runOrder}
+import syntax.ast.{Stmt, Expr, Block, CallNode, DataNode, FnNode, ImportName, Param, SampleFile, runOrder}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, stop, StopError}
@@ -114,6 +114,24 @@ data Imported(path: List<String>, names: List<ImportName>?)
 let parsedFiles = mutableMapOf<String, ParsedFile>()
 // The same for zyn check, which stops at the first syntax error
 let strictPrograms = mutableMapOf<String, ParsedFile>()
+
+// Files are parsed again from here on, so what a program is made of has new ids (see interp/reload.zyn)
+fn parseAgain() {
+    strictPrograms.clear()
+}
+
+// What a function or lambda is once a debugger has put new code into the program
+enum NewerCode {
+    NewerFn(decl: FnNode)
+    NewerLambda(params: List<Param>?, body: Block, lambdaId: Int)
+}
+
+// The id its calls have: a function's, or minus a lambda's
+fn NewerCode.id(): Int = match this {
+    NewerFn(d) -> d.id
+    NewerLambda(_, _, lambdaId) -> -lambdaId
+}
+
 let stdPrograms = mutableMapOf<String, List<Stmt>>()
 // What each sample file (by its absolute path) held when it was last read, with its text then
 let sampleKinds = mutableMapOf<String, Pair<String, Result<Kind, String>>>()
@@ -180,6 +198,30 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     // Declarations the checker made, by the file they belong to ("" for the program's own): the hidden functions that
     // give a type's schema (see Schema<T> in the prelude). The code generators compile them before the file's own
     let generated = mutableMapOf<String, MutableList<Stmt>>()
+    // For a program that got new code while it runs in a debugger (see interp/reload.zyn): what the functions and lambdas
+    // it was started with are now, by their ids
+    let newer = mutableMapOf<Int, NewerCode>()
+    // The ones of them that read otherwise now, or are on other lines
+    let outdated = mutableSetOf<Int>()
+    let newerTests = mutableMapOf<String, Block>()
+
+    // Takes over what [now] knows of the program's new code, beside what this knows of the code that's running
+    fn takeOver(now: ModuleLoader) {
+        cache.putAll(now.cache)
+        loadedSources.putAll(now.loadedSources)
+        operatorCalls.putAll(now.operatorCalls)
+        receiverLambdas.putAll(now.receiverLambdas)
+        outerThis.putAll(now.outerThis)
+        operatorStmts.putAll(now.operatorStmts)
+        whereWraps.putAll(now.whereWraps)
+        replacements.putAll(now.replacements)
+        rearranged.putAll(now.rearranged)
+        extensionOverMethod.addAll(now.extensionOverMethod)
+        optionalArgs.addAll(now.optionalArgs)
+        hidesPrelude.addAll(now.hidesPrelude)
+        functionsPastThis.addAll(now.functionsPastThis)
+        generated.putAll(now.generated)
+    }
 
     // The statements of the file at [path], with the types that each `data X from "file"` stands for in its place (see
     // samples.zyn)

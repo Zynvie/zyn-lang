@@ -30,6 +30,8 @@ import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind
 import check.java.{JavaClass, JMethod, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.modules.{isStdFile}
+import syntax.visitor.{NodeVisitor}
+import gen.hotnames.{JavaFile, JavaPlace, JLine, HotNames, methodKey}
 import gen.freevars.{earlyLets, EarlyProperties, capturedInside, sharedWithNested}
 import report.{isStdCode}
 import tracing.{TracedFn, profiling, tracedNames, tracedFn, tracedTest}
@@ -83,12 +85,6 @@ fn simpleCode(text: String, t: JT): JCode = JCode(text, t, true, false)
 let voidCode = JCode("", TVoid, true, false)
 
 let unitCode = simpleCode("zyn.runtime.Unit.INSTANCE", TObj)
-
-// A line of Java, and the .zyn line it came from
-data JLine(text: String, line: Int)
-
-// A Java file to compile: [path] in the output folder (with its package's folders), [zynFile] the file it came from
-data JavaFile(path: String, zynFile: String, lines: List<JLine>)
 
 // A variable: [code] is its Java local (a zyn.runtime.Ref when [cell]: a `var` that lambdas share), or a field.
 // [nested] is set for a fn declared inside another one (kept as a function value in a cell)
@@ -234,7 +230,10 @@ fn jvmClassName(className: String): String =
 // or "" for a single file)
 class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: String) {
     let files = mutableListOf<JavaFile>()
-    var counter = 0
+    // How many of the compiler's own locals each name has in the method that's being written (total$1, t_3)
+    let counters = mutableMapOf<String, Int>()
+    // When it's the new code of a program that runs (in a debugger): what the JVM has loaded
+    var hot: HotNames? = null
 
     // File key → its Java class (full name)
     let classes = mutableMapOf<String, String>()
@@ -259,16 +258,35 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
     let fileLets = mutableMapOf<String, MutableMap<String, LetDecl>>()
     let fileFns = mutableMapOf<String, MutableMap<String, FnNode>>()
 
+    // The classes of lambdas and nested fns, by the node's id: see ClosureNames
+    let closureNames = mutableMapOf<Int, String>()
+    // Those classes' full names in the JVM → the ids
+    let closureClasses = mutableMapOf<String, Int>()
+    // Every function's and method's class and name in Java, by its id
+    let places = mutableMapOf<Int, JavaPlace>()
+    // The classes with types' shapes, by the types' ids (and a variant's name, as "12 Circle")
+    let shapeOwners = mutableMapOf<String, String>()
+    // The main file's tests, by their numbers
+    let tests = mutableListOf<String>()
+
     fn fresh(prefix: String): String {
-        counter += 1
-        return "{prefix}_{counter}"
+        let number = (counters[prefix] ?? 0) + 1
+        counters[prefix] = number
+        return "{prefix}_{number}"
+    }
+
+    // The names of the compiler's own locals start again in each method, so that a method's code only changes when its own
+    // Zyn code does
+    fn startMethod() {
+        counters.clear()
     }
 
     // The Java local of a Zyn variable, parameter or pattern name: total$3. The debugger shows it as total (the
     // compiler's own locals, like t_5, have no $)
     fn local(name: String): String {
-        counter += 1
-        return "{name}${counter}"
+        let number = (counters[name + "$"] ?? 0) + 1
+        counters[name + "$"] = number
+        return "{name}${number}"
     }
 
     fn fnSig(f: FnNode): Sig = (checker.fnSigs[f.id] ?? compileError("'{f.name}' was never type-checked", f.pos)).varargsAsLists()
@@ -381,6 +399,22 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         for f in programFiles {
             declare(f)
             earlyFinder.declare(f.statements)
+            nameClosures(f)
+        }
+        let now = hot
+        if now != null {
+            tests.addAll(now.tests)
+            for id, name in closureNames.toMap() {
+                closureNames[id] = now.closures[id] ?? if now.taken.contains(name) { "{name}$r{now.round}" } else { continue }
+            }
+            for f in programFiles {
+                for s in f.statements {
+                    match s {
+                        ClassDecl(c) -> placeNewMethods(classOfDecl(c), classes[f.key] ?? "", now)
+                        _ -> {}
+                    }
+                }
+            }
         }
         for f in programFiles {
             for s in f.statements {
@@ -394,6 +428,77 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
             FileGen(this, f).compile()
         }
         return files
+    }
+
+    // New methods of a class that the JVM has loaded: static ones in the class for what's new in its [file]
+    fn placeNewMethods(info: ClassInfo, file: String, now: HotNames) {
+        let loaded = now.loaded(javaClassName(info)) ?? return
+        for m in info.methods.values.toList() + info.defaultMethods.values.toList() {
+            let was = now.functions[now.was(m.decl().id)]
+            if was != null && was.name.startsWith("m$") {
+                // It's from an earlier reload
+                movedMethods[m.decl().id] = was
+                continue
+            }
+            if loaded.has(methodKey(methodName(m), methodParams(m).map({ t -> javaTypeName(t) }), javaTypeName(methodReturn(m)))) {
+                continue
+            }
+            let replaces = rootOf(m) != m || info.decl.isInterface || m.decl().isAbstract || checker.javaOverrides.containsKey(m.decl().id)
+            let replaced = checker.declInfos.values.any({ d ->
+                match d {
+                    IsClass(other) -> other != info && other.methods.values.any({ x -> x.decl().name == m.decl().name && rootOf(x) == m })
+                    _ -> false
+                }
+            })
+            if replaces || replaced || m.decl().name == "toString" {
+                now.problems.add("{writtenName(info.name)}.{writtenName(m.decl().name)}() is new, and {if info.decl.isInterface { "in an interface" } else { "overrides another method, or another one overrides it" }}")
+                continue
+            }
+            movedMethods[m.decl().id] = JavaPlace(now.forNew(file), "m${info.name}${m.decl().name}")
+        }
+    }
+
+    // Methods that a loaded class can't have, as static ones: see placeNewMethods
+    let movedMethods = mutableMapOf<Int, JavaPlace>()
+
+    // Calls [m] on the object [receiver], with the arguments [args]
+    fn callOn(receiver: String, m: MethodInfo, args: String): String {
+        let moved = movedMethods[m.decl().id] ?? return "{receiver}.{methodName(m)}({args})"
+        if receiver.endsWith("super") {
+            hot?.problems?.add("super.{m.decl().name}() is new")
+        }
+        return "{moved.owner}.{moved.name}({receiver}{if args.isEmpty() { "" } else { ", " }}{args})"
+    }
+
+    fn nameClosures(f: ProgramFile) {
+        var tests = 0
+        for s in f.statements {
+            match s {
+                FnDecl(d) -> ClosureNames(this, methodNames[d.id] ?? d.name).visit([s], true)
+                LetStmt(d) -> ClosureNames(this, javaIdent(d.name)).visit([s], true)
+                TestDecl(_, body, _, _) -> {
+                    ClosureNames(this, "test${tests}").visit(body.statements, true)
+                    tests += 1
+                }
+                ClassDecl(c) -> {
+                    let made = c.members.filter({ m -> !(m is FnDecl) })
+                    ClosureNames(this, "new").visit([ClassDecl(c.copy(members = made))], true)
+                    for m in c.members {
+                        match m {
+                            FnDecl(d) -> ClosureNames(this, javaIdent(d.name)).visit([m], true)
+                            _ -> {}
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+        ClosureNames(this, "zyn$init").visit(f.statements.filter({ s ->
+            match s {
+                FnDecl(_), LetStmt(_), TestDecl(_, _, _, _), ClassDecl(_) -> false
+                _ -> true
+            }
+        }), true)
     }
 
     // Classes are JVM classes with their own names, in their file's package, so a class can't be named like a
@@ -460,30 +565,52 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         fileLets[f.key] = lets
         fileFns[f.key] = fns
         let early = earlyLets(f.statements)
-        var extensions = 0
+        let now = hot
+        // Extension functions of different types can share a name
+        let extensions = mutableMapOf<String, Int>()
         for stmt in f.statements {
             match stmt {
                 FnDecl(fnNode) -> {
-                    fnOwners[fnNode.id] = owner
+                    var place = JavaPlace(owner, fnMethodName(fnNode))
                     if fnNode.receiver != null {
-                        methodNames[fnNode.id] = "ext${fnNode.name}${extensions}"
-                        extensions += 1
+                        let before = extensions[fnNode.name] ?? 0
+                        place = JavaPlace(owner, "ext${fnNode.name}${before}")
+                        extensions[fnNode.name] = before + 1
                     } else {
                         fns[fnNode.name] = fnNode
-                        methodNames[fnNode.id] = fnMethodName(fnNode)
                     }
+                    if now != null {
+                        let was = now.functions[now.was(fnNode.id)]
+                        place = if was != null && !now.calledOtherwise.contains(fnNode.id) && now.loaded(was.owner)?.has(keyOf(fnNode, was.name)) == true { was } else { JavaPlace(now.forNew(owner), place.name) }
+                    }
+                    fnOwners[fnNode.id] = place.owner
+                    methodNames[fnNode.id] = place.name
+                    places[fnNode.id] = place
                 }
                 LetStmt(d) -> {
+                    var isEarly = early.containsKey(d.id)
                     letOwners[d.id] = owner
-                    if early.containsKey(d.id) {
-                        setFlags[d.id] = "{owner}.zyn$set${javaIdent(d.name)}"
+                    if now != null {
+                        let was = now.variables[now.was(d.id)]
+                        let type = javaTypeName(valueJT(checker.letTypes[d.id] ?? tAny, d.pos))
+                        let loaded = now.loaded(was ?? "")
+                        if was != null && loaded != null && loaded.has("{type} {javaIdent(d.name)}") {
+                            letOwners[d.id] = was
+                            isEarly = loaded.has("boolean zyn$set${javaIdent(d.name)}")
+                        } else {
+                            letOwners[d.id] = now.forNew(owner)
+                            isEarly = isEarly && now.loaded(owner) == null
+                        }
+                    }
+                    if isEarly {
+                        setFlags[d.id] = "{letOwners[d.id] ?? owner}.zyn$set${javaIdent(d.name)}"
                     }
                     lets[d.name] = d
                 }
                 DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
                     match checker.declInfos[d.id] {
                         IsData(info) -> {
-                            shapes[dataKey(info)] = "{owner}.shape${d.name}"
+                            shapes[dataKey(info)] = "{shapeOwner(d.id, d.name, isRecordName(d.name), owner)}.shape${d.name}"
                             recordParams[dataKey(info)] = d.fields
                         }
                         _ -> {}
@@ -494,7 +621,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
                         IsEnum(info) -> {
                             for i in 0..<minOf(info.variants.size, d.variants.size) {
                                 let v = info.variants[i]
-                                shapes[variantKey(v)] = "{owner}.shape${d.name}${v.name}"
+                                shapes[variantKey(v)] = "{shapeOwner(d.id, v.name, false, owner)}.shape${d.name}${v.name}"
                                 recordParams[variantKey(v)] = d.variants[i].fields ?? []
                             }
                         }
@@ -505,6 +632,23 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
                 _ -> {}
             }
         }
+    }
+
+    // The class with the shape of the type with [id], or of its variant [name], declared in the file with the class [owner]. An
+    // anonymous record ([shared]) has the same one in every file
+    fn shapeOwner(id: Int, name: String, shared: Bool, owner: String): String {
+        let now = hot
+        let place = if now == null { owner } else { now.shapes[if shared { name } else { "{now.was(id)} {name}" }] ?? now.forNew(owner) }
+        shapeOwners[if shared { name } else { "{id} {name}" }] = place
+        return place
+    }
+
+    // What tells a top-level fn's method called [name] from the others in its class
+    fn keyOf(f: FnNode, name: String): String {
+        let sig = fnSig(f)
+        let receiver = sig.receiver
+        let types = (if receiver != null { [receiver] } else { [] }) + sig.params.map({ p -> p.type })
+        return methodKey(name, types.map({ t -> javaTypeName(valueJT(t, f.pos)) }), javaTypeName(returnJT(sig.ret, f.pos)))
     }
 
     // A top-level fn's method name. With a twin for Java (see typedBridge) that has the same parameters, it gets
@@ -610,7 +754,10 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         return checker.classInfo(simpleName(s) ?? "")
     }
 
-    fn isEarly(owner: ClassInfo, name: String): Bool = earlyProperties[owner.decl.id]?.contains(name) ?? false
+    fn isEarly(owner: ClassInfo, name: String): Bool {
+        let loaded = hot?.loaded(javaClassName(owner))
+        return if loaded != null { loaded.has("boolean zyn$set${javaIdent(name)}") } else { earlyProperties[owner.decl.id]?.contains(name) ?? false }
+    }
 
     // True if [info] or a class it extends has a toString() of its own
     fn hasToString(info: ClassInfo): Bool {
@@ -689,6 +836,58 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
 
 data ClassField(owner: ClassInfo, prop: PropInfo)
 
+// Names the classes of the lambdas and nested fns in the code of [base] (a method, or a value): by their order in it, so
+// they stay the same when other code changes. The first lambda of main is lambda$main$0, and a fn double in it
+// fn$double$in$main$1. In one of those, the class's name in the JVM starts with the outer one's, so it's only l$2 (file
+// names can't be long)
+class ClosureNames(let jc: JvmCompiler, let base: String) {
+    var number = 0
+
+    fn visit(code: List<Stmt>, outer: Bool) {
+        let inner = mutableListOf<List<Stmt>>()
+        let within = if outer { "{base}$" } else { "" }
+        // What the checker wrote instead of an expression, like an assert's
+        let replaced = mutableListOf<Expr>()
+        let seen = mutableSetOf<Int>()
+        let visitor = NodeVisitor({ e ->
+            let made = jc.checker.loader.replacements[e.id()]
+            if made != null && seen.add(e.id()) {
+                replaced.add(made)
+            }
+            match e {
+                Lambda(_, body, _, id) -> {
+                    jc.closureNames[id] = "{if outer { "lambda" } else { "l" }}${within}{number}"
+                    number += 1
+                    inner.add(body.statements)
+                }
+                _ -> {}
+            }
+        }, { _ -> }, { s ->
+            match s {
+                FnDecl(f) if !(outer && code.contains(s)) -> {
+                    jc.closureNames[f.id] = "fn${f.name}$in${within}{number}"
+                    number += 1
+                    let defaults = f.params.map({ p -> p.default }).filterNotNull()
+                    inner.add(defaults.map({ d -> ExprStmt(d, d.pos(), 0) }) + f.body.statements)
+                }
+                _ -> {}
+            }
+        }, { _ -> false })
+        for s in code {
+            match s {
+                FnDecl(f) if outer -> visitor.fnNode(f)
+                _ -> visitor.stmt(s)
+            }
+        }
+        while replaced.isNotEmpty() {
+            visitor.expr(replaced.removeAt(0))
+        }
+        for more in inner {
+            visit(more, false)
+        }
+    }
+}
+
 // The text of a Java file being written, with the .zyn line of each line
 class JavaText(let zynFile: String) {
     let lines = mutableListOf<JLine>()
@@ -710,8 +909,12 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
     let shortName = simpleClassName(className)
     let pkg = packageOf(className)
     let checker = jc.checker
-    // The members of the file's class
-    let members = JavaText(file.name)
+    // The members of the class that's being written: the file's, or one that has what's new in it (see HotNames)
+    var members = JavaText(file.name)
+    let own = members
+    let others = mutableMapOf<String, JavaText>()
+    // Its full name
+    var writing = className
     // Classes for fns used as values: fn → the class's name; and their code
     let fnRefs = mutableMapOf<Int, String>()
     let refs = JavaText(file.name)
@@ -727,34 +930,43 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         }
     }
 
+    // Writes with [write] into the class [owner]
+    fn inClass(owner: String, write: () -> Unit) {
+        let before = members
+        let around = writing
+        members = if owner == className { own } else { others.getOrPut(owner, { -> JavaText(file.name) }) }
+        writing = owner
+        write()
+        members = before
+        writing = around
+    }
+
     fn compile() {
         let text = JavaText(file.name)
         header(text)
         text.add("public final class {shortName} \{", 1)
-        let shapesText = mutableListOf<JLine>()
         for stmt in file.statements {
             match stmt {
-                FnDecl(f) -> function(f)
-                LetStmt(d) -> {
+                FnDecl(f) -> inClass(jc.fnOwners[f.id] ?? className, { function(f) })
+                LetStmt(d) -> inClass(jc.letOwners[d.id] ?? className, {
                     let t = jc.valueJT(checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos), d.pos)
                     members.add("    public static {javaTypeName(t)} {javaIdent(d.name)};", d.pos.line)
                     if jc.setFlags.containsKey(d.id) {
                         members.add("    public static boolean zyn$set${javaIdent(d.name)};", d.pos.line)
                     }
-                }
+                    if jc.hot?.again?.contains(d.id) == true && jc.hot?.loaded(writing) != null {
+                        again.add(stmt)
+                    }
+                })
                 // An anonymous record's shape is made once, by the first file that uses it, and printed without a name
                 DataDecl(d) -> if !checker.sharedRecords.containsKey(d.id) {
-                    shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name} = {newShape(jc.typeKeyOf(d.id, d.name), if isRecordName(d.name) { "" } else { d.name }, d.fields, false)};", d.pos.line))
-                    showWith(shapesText, "shape${d.name}", customToString(file.statements, d.name))
-                    compareWith(shapesText, "shape${d.name}", customCompareTo(file.statements, d.name))
+                    shape(d.id, d.name, d.name, newShape(jc.typeKeyOf(d.id, d.name), if isRecordName(d.name) { "" } else { d.name }, d.fields, false), d.pos.line, customToString(file.statements, d.name), customCompareTo(file.statements, d.name))
                 }
                 EnumDecl(d) -> {
                     let show = customToString(file.statements, d.name)
                     let compare = customCompareTo(file.statements, d.name)
                     for v in d.variants {
-                        shapesText.add(JLine("    public static final zyn.runtime.RecordShape shape${d.name}${v.name} = {newShape(jc.typeKeyOf(d.id, d.name), v.name, v.fields ?? [], true)};", v.pos.line))
-                        showWith(shapesText, "shape${d.name}${v.name}", show)
-                        compareWith(shapesText, "shape${d.name}${v.name}", compare)
+                        shape(d.id, v.name, "{d.name}${v.name}", newShape(jc.typeKeyOf(d.id, d.name), v.name, v.fields ?? [], true), v.pos.line, show, compare)
                     }
                 }
                 ClassDecl(c) -> ClassGen(this, c).compile()
@@ -769,30 +981,120 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
             members.add("        zyn.runtime.Zyn.start({shortName}.class, args);", 0)
             members.add("    \}", 0)
         }
-        text.addAll(shapesText)
         text.addAll(members.lines)
         text.addAll(refs.lines)
         text.add("\}", 1)
         jc.files.add(JavaFile(javaPath(shortName), file.name, text.lines))
+        newClasses()
     }
 
-    // Values of a shape print with the toString() of their type's body, if it has one
-    fn showWith(lines: MutableList<JLine>, shape: String, f: FnNode?) {
-        if f == null {
-            return
+    // The classes with what's new in a file that a program runs already. Each one's variables get their values when it's
+    // first used, and zyn$again() then does the rest
+    fn newClasses() {
+        let now = jc.hot ?? return
+        let newest = "{className}$new{now.round}"
+        if again.isNotEmpty() || shows.isNotEmpty() {
+            now.made.add(newest)
         }
-        let sig = jc.fnSig(f)
-        let recv = sig.receiver ?? compileError("toString() has no receiver", f.pos)
-        let name = jc.methodNames[f.id] ?? f.name
-        lines.add(JLine("    static \{ {shape}.show = r -> zyn.runtime.Zyn.str({name}(({javaTypeName(jc.valueJT(recv, f.pos))}) r)); \}", f.pos.line))
+        for name in now.made {
+            if name.substringBeforeLast("$new") == className {
+                others.getOrPut(name, { -> JavaText(file.name) })
+            }
+        }
+        for name, body in others {
+            let text = JavaText(file.name)
+            header(text)
+            text.add("public final class {simpleClassName(name)} \{", 1)
+            members = body
+            writing = name
+            let lets = file.statements.filter({ s ->
+                match s {
+                    LetStmt(d) -> jc.letOwners[d.id] == name
+                    _ -> false
+                }
+            })
+            method("zyn$new", lets, [])
+            if name == newest {
+                method("zyn$again", again, shows)
+            }
+            members.add("    static \{ if ({className}.zyn$started) zyn.runtime.Zyn.reloaded({simpleClassName(name)}::zyn$new); \}", 0)
+            text.addAll(members.lines)
+            text.add("\}", 1)
+            jc.files.add(JavaFile(javaPath(simpleClassName(name)), file.name, text.lines))
+        }
+        members = own
+        writing = className
     }
 
-    // Sorting compares records of [shape] with [f], the type's own compareTo
-    fn compareWith(lines: MutableList<JLine>, shape: String, f: FnNode?) {
-        if f == null {
+    // A new method of a class that the JVM has loaded, as a static one in [place] (see placeNewMethods)
+    fn movedMethod(m: MethodInfo, info: ClassInfo, place: JavaPlace) {
+        let d = m.decl()
+        let sig = checker.methodSigOf(m).varargsAsLists()
+        let ret = jc.methodReturn(m)
+        jc.startMethod()
+        let gen = newGen(d.name, false, ret, capturedInside(d.body.statements), "        ")
+        gen.curLine = d.pos.line
+        let self = jc.fresh("self")
+        gen.thisVar = JVar(self, TObj, false, null)
+        gen.thisType = info.type()
+        let params = mutableListOf("java.lang.Object {self}")
+        for i, p in d.params {
+            let t = jc.valueJT(sig.params[i].type, d.pos)
+            let local = jc.local(p.name)
+            params.add("{javaTypeName(t)} {local}")
+            gen.bind(p.name, JVar(local, t, false, null))
+        }
+        members.add("    public static {javaTypeName(ret)} {place.name}({params.joinToString(", ")}) \{", d.pos.line)
+        gen.body(d)
+        members.addAll(gen.out)
+        members.add("    \}", d.pos.line)
+    }
+
+    // The variables to work out again, and what gives old shapes their new toString() or compareTo()
+    let again = mutableListOf<Stmt>()
+    let shows = mutableListOf<String>()
+
+    fn method(name: String, code: List<Stmt>, more: List<String>) {
+        members.add("    public static void {name}() \{", 0)
+        jc.startMethod()
+        let gen = newGen(name, true, TVoid, capturedInside(code), "        ")
+        gen.curLine = 0
+        gen.statements(code)
+        members.addAll(gen.out)
+        for line in more {
+            members.add("        {line}", 0)
+        }
+        members.add("    \}", 0)
+    }
+
+    // The shape [field] of the type with [id], or of its variant [name]. Its values print with the toString() of their type's
+    // body, and sort with its compareTo(), if it has those
+    fn shape(id: Int, name: String, field: String, made: String, line: Int, show: FnNode?, compare: FnNode?) {
+        let owner = jc.shapeOwners["{id} {name}"] ?? jc.shapeOwners[name] ?? className
+        let now = jc.hot
+        if now != null && now.loaded(owner) != null && now.loaded(owner)?.has("zyn.runtime.RecordShape shape${field}") != true {
             return
         }
-        lines.add(JLine("    static \{ {shape}.compare = (a, b) -> {compareCall(f, "a", "b")}; \}", f.pos.line))
+        inClass(owner, {
+            members.add("    public static final zyn.runtime.RecordShape shape${field} = {made};", line)
+            for on in listOf(show, compare).filterNotNull() {
+                let isShow = on == show
+                let helper = "{if isShow { "Show" } else { "Compare" }}${field}"
+                let set = "shape${field}.{if isShow { "show" } else { "compare" }} = new {owner}.{helper}();"
+                if now?.loaded(owner) != null && now?.loaded(owner)?.has("class {helper}") != true {
+                    shows.add("{owner}.{set}")
+                }
+                members.add("    static \{ {set} \}", on.pos.line)
+                members.add("    public static final class {helper} implements {if isShow { "java.util.function.Function<zyn.runtime.Record, java.lang.String>" } else { "java.util.function.ToLongBiFunction<zyn.runtime.Record, java.lang.Object>" }} \{", on.pos.line)
+                if isShow {
+                    let recv = jc.fnSig(on).receiver ?? compileError("toString() has no receiver", on.pos)
+                    members.add("        public java.lang.String apply(zyn.runtime.Record r) \{ return zyn.runtime.Zyn.str({jc.fnOwners[on.id] ?? className}.{jc.methodNames[on.id] ?? on.name}(({javaTypeName(jc.valueJT(recv, on.pos))}) r)); \}", on.pos.line)
+                } else {
+                    members.add("        public long applyAsLong(zyn.runtime.Record a, java.lang.Object b) \{ return {compareCall(on, "a", "b")}; \}", on.pos.line)
+                }
+                members.add("    \}", on.pos.line)
+            }
+        })
     }
 
     // [f], a compareTo that's an extension function, called on the Java values [a] and [b]
@@ -800,7 +1102,7 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         let sig = jc.fnSig(f)
         let recv = sig.receiver ?? compileError("compareTo() has no receiver", f.pos)
         let name = jc.methodNames[f.id] ?? f.name
-        return "{name}(({javaTypeName(jc.valueJT(recv, f.pos))}) {a}, ({javaTypeName(jc.valueJT(sig.params[0].type, f.pos))}) {b})"
+        return "{jc.fnOwners[f.id] ?? className}.{name}(({javaTypeName(jc.valueJT(recv, f.pos))}) {a}, ({javaTypeName(jc.valueJT(sig.params[0].type, f.pos))}) {b})"
     }
 
     fn newShape(typeName: String, name: String, fields: List<Param>, isVariant: Bool): String {
@@ -810,6 +1112,7 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
 
     fn newGen(name: String, topLevel: Bool, returnType: JT, cellNames: Map<String, Bool>, indent: String): JavaFnGen {
         let g = JavaFnGen(jc, this, null, name, topLevel, returnType, cellNames, false, false)
+        g.className = writing
         g.indent = indent
         return g
     }
@@ -819,6 +1122,7 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         let sig = jc.fnSig(f)
         let ret = jc.returnJT(sig.ret, f.pos)
         let name = jc.methodNames[f.id] ?? f.name
+        jc.startMethod()
         let gen = newGen(f.name, false, ret, capturedInside(f.body.statements), "        ")
         gen.curLine = f.pos.line
         let params = mutableListOf<String>()
@@ -913,6 +1217,7 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
             members.add("        zyn.runtime.Zyn.showTrace = now -> {className}.__tracePending(now);", 0)
         }
         let code = file.statements.filter({ s -> !(s is FnDecl) && !(s is TestDecl) && !(s is ClassDecl) && !(s is ImportStmt) && !(s is CImportStmt) })
+        jc.startMethod()
         let gen = newGen("zyn$init", true, TVoid, capturedInside(code), "        ")
         gen.curLine = 0
         initImports(gen)
@@ -952,34 +1257,42 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         // Tests skip the loose top-level code: mark the file as started, so its classes don't run it
         members.add("        zyn$started = true;", 0)
         let lets = file.statements.filter({ s -> s is LetStmt })
+        jc.startMethod()
         let gen = newGen("zyn$testInit", true, TVoid, capturedInside(lets), "        ")
         gen.curLine = 0
         initImports(gen)
         gen.statements(lets)
         members.addAll(gen.out)
         members.add("    \}", 0)
-        let names = mutableListOf<String>()
         for s in file.statements {
             match s {
                 TestDecl(name, body, at, _) -> {
+                    // (A program that runs already has the tests it started with)
+                    let number = if jc.hot == null { jc.tests.size } else { jc.tests.indexOf(name) }
+                    if number < 0 {
+                        continue
+                    }
                     let traced = tracedTest(name)
                     if traced != null {
-                        members.add("    public static void test${names.size}() \{", 0)
-                        jc.tracedCall(traced, "test${names.size}", [], [], TVoid, false, { line -> members.add("        " + line, 0) })
+                        members.add("    public static void test${number}() \{", 0)
+                        jc.tracedCall(traced, "test${number}", [], [], TVoid, false, { line -> members.add("        " + line, 0) })
                         members.add("    \}", 0)
                     }
-                    members.add("    public static void test${names.size}{if traced != null { "$traced" } else { "" }}() \{", at.line)
+                    members.add("    public static void test${number}{if traced != null { "$traced" } else { "" }}() \{", at.line)
                     let before = (jc.fileFns[file.key] ?? mutableMapOf<String, FnNode>())["__beforeEach"]
                     if traced != null && before != null {
                         // (Here instead of by the runner, so its calls are shown inside the test)
                         members.add("        {jc.methodNames[before.id] ?? before.name}();", 0)
                     }
+                    jc.startMethod()
                     let tg = newGen("test \"{name}\"", false, TVoid, capturedInside(body.statements), "        ")
                     tg.curLine = at.line
                     tg.statements(body.statements)
                     members.addAll(tg.out)
                     members.add("    \}", at.line)
-                    names.add(javaString(name))
+                    if jc.hot == null {
+                        jc.tests.add(name)
+                    }
                 }
                 _ -> {}
             }
@@ -996,10 +1309,22 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
             }
         }
         // (In a field too, for the debugger: it names test$N frames from it)
-        members.add("    public static final java.lang.String[] zyn$tests = \{{names.joinToString(", ")}\};", 0)
+        members.add("    public static final java.lang.String[] zyn$tests = \{{jc.tests.map({ name -> javaString(name) }).joinToString(", ")}\};", 0)
         members.add("    public static java.lang.String[] zyn$testNames() \{", 0)
         members.add("        return zyn$tests.clone();", 0)
         members.add("    \}", 0)
+    }
+
+    // The name of the class of the lambda or nested fn (called [name]) with [id]. The same code can be written more than once
+    // (a parameter's default, at each call), and each time is another class
+    let closuresWritten = mutableMapOf<String, Int>()
+
+    fn closureClass(id: Int, name: String): String {
+        let round = jc.hot?.round
+        let given = jc.closureNames[id] ?? "{if name == "<lambda>" { "l$x" } else { "fn${name}$in$x" }}{if round != null { "r{round}$" } else { "" }}"
+        let times = closuresWritten[given] ?? 0
+        closuresWritten[given] = times + 1
+        return if times == 0 { given } else { "{given}${times}" }
     }
 
     // A class whose objects call a top-level fn: for using the fn as a value, like map(::double)
@@ -1009,7 +1334,11 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
             return existing
         }
         let sig = jc.fnSig(f)
-        let name = jc.fresh("Ref${f.name}")
+        let owner = simpleClassName(jc.fnOwners[f.id] ?? className)
+        var name = "Ref${if owner == shortName { "" } else { "{owner}$" }}{jc.methodNames[f.id] ?? f.name}"
+        while fnRefs.values.contains("{className}.{name}") {
+            name += "$"
+        }
         let full = "{className}.{name}"
         fnRefs[f.id] = full
         let arity = sig.params.size
@@ -1166,14 +1495,15 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
             if !comparesOwnType(own.decl(), info.name, true) {
                 return null
             }
-            return "{jc.methodName(own)}(({javaTypeName(jc.methodParams(own)[0])}) other)"
+            return jc.callOn("this", own, "({javaTypeName(jc.methodParams(own)[0])}) other")
         }
         let beside = customCompareTo(fg.file.statements, info.name) ?? return null
-        return "{fg.className}.{fg.compareCall(beside, "this", "other")}"
+        return fg.compareCall(beside, "this", "other")
     }
 
     fn newGen(name: String, returnType: JT, cellNames: Map<String, Bool>): JavaFnGen {
         let g = JavaFnGen(jc, fg, null, name, false, returnType, cellNames, false, false)
+        g.className = javaName
         g.indent = "        "
         g.thisVar = JVar("this", TObj, false, null)
         g.thisType = info.type()
@@ -1195,6 +1525,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
                 _ -> {}
             }
         }
+        jc.startMethod()
         let gen = newGen("<init>", TVoid, capturedInside(code))
         let params = mutableListOf<String>()
         let names = mutableListOf<String>()
@@ -1238,7 +1569,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
             } else {
                 // super(...) with statements: Dog(a, b) { this(Dog.zyn$super1(a, b), a, b); }, and a private
                 // constructor that takes them
-                let helper = jc.fresh("zyn$super")
+                let helper = "zyn$super"
                 text.add("    private static java.lang.Object[] {helper}({params.joinToString(", ")}) \{", at)
                 text.addAll(gen.out)
                 text.add("        return new java.lang.Object[]\{{superArgs.map({ c -> boxText(c.text, c.type) }).joinToString(", ")}\};", at)
@@ -1308,9 +1639,16 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
     fn method(m: MethodInfo) {
         let d = m.decl()
         let at = d.pos.line
+        let moved = jc.movedMethods[d.id]
+        if moved != null {
+            jc.places[d.id] = moved
+            fg.inClass(moved.owner, { fg.movedMethod(m, info, moved) })
+            return
+        }
         let rootParams = jc.methodParams(m)
         let ret = jc.methodReturn(m)
         let name = jc.methodName(m)
+        jc.places[d.id] = JavaPlace(javaName, name)
         let sig = checker.methodSigOf(m).varargsAsLists()
         let jm = checker.javaOverrides[d.id]
         var bridged = false
@@ -1328,6 +1666,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
                 text.add("    {a}", at)
             }
         }
+        jc.startMethod()
         let incoming = mutableListOf<String>()
         let params = mutableListOf<String>()
         for i in 0..<rootParams.size {
@@ -1489,6 +1828,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     var indent = "        "
     // The .zyn line of what's being written
     var curLine = 0
+    // The class it's in, by its full name in the JVM
+    var className = ""
     let scopes = mutableListOf<MutableMap<String, JVar>>()
     let loops = mutableListOf<JLoop>()
     // The function's `defer` blocks: each one is a try whose finally runs it, closed at the end of the body
@@ -1777,7 +2118,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         for f in nestedFns {
             curLine = f.pos.line
             let v = lookupVar(f.name) ?? compileError("'{f.name}' was never declared", f.pos)
-            let c = closure(f.name, f.params.map({ p -> p.name }), jc.functionTypeOf(f), f.body, f)
+            let c = closure(f.name, f.params.map({ p -> p.name }), jc.functionTypeOf(f), f.body, f.id, f)
             emit("{v.code}.value = {c.text};")
         }
         popScope()
@@ -1808,7 +2149,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 let value = coerce(expr(d.value), type)
                 let early = earlyCells[d.id]
                 if topLevel && scopes.size == 1 {
-                    emit("{fg.className}.{javaIdent(d.name)} = {value.text};")
+                    emit("{jc.letOwners[d.id] ?? fg.className}.{javaIdent(d.name)} = {value.text};")
                     let flag = jc.setFlags[d.id]
                     if flag != null {
                         emit("{flag} = true;")
@@ -2293,7 +2634,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
             Index(obj, index, _, _) -> return indexValue(obj, index)
             Get(obj, name, at, safe, getId) -> return get(obj, name, at, safe, getId)
-            Lambda(params, body, _, _) -> {
+            Lambda(params, body, _, lambdaId) -> {
                 let type = norm(typeOf(e))
                 let paramTypes = match type {
                     FnType(ps, _) -> ps
@@ -2308,7 +2649,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 } else if own == 1 {
                     names = ["it"]
                 }
-                return closure("<lambda>", if receives { ["this"] + names } else { names }, type, body, null)
+                return closure("<lambda>", if receives { ["this"] + names } else { names }, type, body, lambdaId, null)
             }
             MatchExpr(subject, arms, at, _) -> return matchExpr(e, subject, arms, at)
             IsExpr(value, _, at, isId) -> return isCheck(value, at, isId)
@@ -2706,7 +3047,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
 
     // A function value: an object of a class extending zyn.runtime.Fn, whose call method runs [body]. It's in a
     // local: Java's classes inside methods see the method's variables
-    fn closure(name: String, paramNames: List<String>, type: Type, body: Block, decl: FnNode?): JCode {
+    fn closure(name: String, paramNames: List<String>, type: Type, body: Block, id: Int, decl: FnNode?): JCode {
         let paramTypes = match type {
             FnType(ps, _) -> ps
             _ -> []
@@ -2720,14 +3061,12 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let arity = paramNames.size
         let prefix = fresh("a") + "x"
         let f = fresh("fn")
-        // A nested fn is a local class named after it, so stack traces can name it (zyn.runtime.Zyn.frameName)
-        let localClass = "fn${name}${f}"
-        if decl != null {
-            emit("final class {localClass} extends zyn.runtime.Fn \{")
-            emit("    {localClass}() \{ super({javaString(name)}); \}")
-        } else {
-            emit("zyn.runtime.Fn {f} = new zyn.runtime.Fn({javaString("<lambda>")}) \{")
-        }
+        // It's a local class, whose name tells stack traces what it is (zyn.runtime.Zyn.frameName)
+        let localClass = fg.closureClass(id, name)
+        g.className = "{className}$1{localClass}"
+        jc.closureClasses[jvmClassName(g.className)] = id
+        emit("final class {localClass} extends zyn.runtime.Fn \{")
+        emit("    {localClass}() \{ super({javaString(name)}); \}")
         let traced = if decl != null { tracedFn(decl, null, false) } else { null }
         if traced != null {
             let passed = (0..<arity).map({ i -> plainCode(if arity <= 3 { "{prefix}{i}" } else { "args[{i}]" }, TObj) })
@@ -2789,12 +3128,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         }
         out.addAll(g.out)
         emit("    \}")
-        if decl != null {
-            emit("\}")
-            emit("zyn.runtime.Fn {f} = new {localClass}();")
-        } else {
-            emit("\};")
-        }
+        emit("\}")
+        emit("zyn.runtime.Fn {f} = new {localClass}();")
         return simpleCode(f, TObj)
     }
 
@@ -2948,7 +3283,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn callDefaultMethod(receiver: String, hidden: MethodInfo, values: List<JCode?>, at: Pos): JCode {
         let params = jc.methodParams(hidden)
         let args = (0..<params.size).map({ k -> coerce(values[k] ?? compileError("Missing argument", at), params[k]) })
-        return result("{receiver}.{jc.methodName(hidden)}({texts(args)})", jc.methodReturn(hidden))
+        return result(jc.callOn(receiver, hidden, texts(args)), jc.methodReturn(hidden))
     }
 
     fn texts(codes: List<JCode>): String = codes.map({ c -> c.text }).joinToString(", ")
@@ -3118,7 +3453,6 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let ch = jc.checker
         let params = jc.methodParams(m)
         let ret = jc.methodReturn(m)
-        let name = jc.methodName(m)
         let names = ch.methodSigOf(m).params.map({ p -> p.name })
         // A default that's more than a literal, or that a subclass can replace, has a hidden method
         let hidden = (0..<names.size).map({ i -> ch.findDefaultMethod(m.owner.type(), defaultMethodName(m.decl().name, i)) })
@@ -3133,7 +3467,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     let values = callValues([], names, positional, c.named, defaults, params, c.pos, { i, _, before ->
                         defaultOn(superPrefix(hidden[i]?.owner ?? m.owner), i, before)
                     })
-                    return result("{superPrefix(m.owner)}.{name}({texts(values)})", ret)
+                    return result(jc.callOn(superPrefix(m.owner), m, texts(values)), ret)
                 }
                 let receiverType = nonNull(typeOf(obj))
                 let receiverInfo = ch.classInfo(simpleName(receiverType) ?? "") ?? m.owner
@@ -3143,13 +3477,13 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                         let values = callValues([], names, positional, c.named, defaults, params, c.pos, { i, _, before ->
                             defaultOn("(({cls}) ({r.text}))", i, before)
                         })
-                        result("(({cls}) ({r.text})).{name}({texts(values)})", ret)
+                        result(jc.callOn("(({cls}) ({r.text}))", m, texts(values)), ret)
                     })
                 }
                 let values = callValues([{ coerce(expr(obj), TObj) }], names, positional, c.named, defaults, params, c.pos, { i, first, before ->
                     defaultOn("(({cls}) ({first[0].text}))", i, before)
                 })
-                return result("(({cls}) ({values[0].text})).{name}({texts(values.drop(1))})", ret)
+                return result(jc.callOn("(({cls}) ({values[0].text}))", m, texts(values.drop(1))), ret)
             }
             _ -> {
                 // On this: in an extension function, `this` is an Object
@@ -3157,7 +3491,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 let thisInfo = ch.classInfo(simpleName(nonNull(ch.implicitThis[c.id] ?? thisType ?? tAny)) ?? "") ?? m.owner
                 let r = if isThisCode(receiver) { receiver.text } else { "(({jc.javaClassName(thisInfo)}) ({receiver.text}))" }
                 let values = callValues([], names, positional, c.named, defaults, params, c.pos, { i, _, before -> defaultOn(r, i, before) })
-                return result("{r}.{name}({texts(values)})", ret)
+                return result(jc.callOn(r, m, texts(values)), ret)
             }
         }
     }
@@ -3174,6 +3508,10 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
         }
         let code = thisVar?.code ?? "this"
+        if thisClass.isEmpty() {
+            // (Only in a method that's new in a program that runs)
+            jc.hot?.problems?.add("{fnName}() is new, and uses super")
+        }
         return if code != "this" { "{thisClass}.super" } else { "super" }
     }
 

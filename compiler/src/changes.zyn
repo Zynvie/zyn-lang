@@ -1,0 +1,535 @@
+// What changed in a program that a debugger runs, between the code it was started with and its files now, and whether it can go
+// on with the new code. interp/reload.zyn puts it into the interpreter, and gen/hot.zyn into a JVM.
+//
+// The program was checked again, from newly parsed files (parseAgain), so nothing in its new code has an id that the old code
+// has.
+
+import syntax.ast.{Stmt, Expr, FnNode, ClassNode, EnumNode, LetDecl, Param, TypeParam, TypeRef, TemplatePart, Block}
+import syntax.visitor.{NodeVisitor}
+import check.checker.{Checker}
+import check.modules.{NewerCode, isStdFile}
+import check.symbols.{Target, TypeInfo}
+import check.types.{Type, show}
+import debug.{codeText, typeParamsText}
+import gen.freevars.{usedNames}
+import report.{traceFnName}
+
+// A program as the checker left it
+data CheckedCode(checker: Checker, program: List<Stmt>)
+
+// A file's code before and now. [same]: its text hasn't changed
+data FileCode(file: String, before: List<Stmt>, now: List<Stmt>, same: Bool)
+
+// A lambda or nested function in some code, by its id. [params] are only a lambda's (null for one with `it`)
+data Inner(id: Int, params: List<Param>?, body: Block, decl: FnNode?)
+
+// Code that may have changed: a function's, a class's constructor's, or what's outside functions. [names] are the variables
+// it declares, [used] the ones it reads, and [members] what it reads or calls on a value, all without its lambdas' and
+// nested functions'
+class Code(let parts: List<Stmt>) {
+    let inner = mutableListOf<Inner>()
+    let names = mutableSetOf<String>()
+    let used = mutableSetOf<String>()
+    let members = mutableSetOf<String>()
+
+    init {
+        let visitor = NodeVisitor({ e ->
+            match e {
+                Variable(name, _, _) -> used.add(name)
+                Get(_, name, _, _, _) -> members.add(name)
+                Lambda(params, body, _, id) -> inner.add(Inner(id, params, body, null))
+                MatchExpr(_, arms, _, _) -> {
+                    for arm in arms {
+                        names.addAll((arm.pattern?.namesValues() ?? []).map({ n -> n.name }))
+                    }
+                }
+                _ -> {}
+            }
+        }, { _ -> }, { s ->
+            match s {
+                FnDecl(f) -> {
+                    inner.add(Inner(f.id, null, f.body, f))
+                    names.add(f.name)
+                }
+                LetStmt(d) -> names.add(d.name)
+                ForStmt(loopNames, _, _, _, _) -> names.addAll(loopNames)
+                _ -> {}
+            }
+        }, { _ -> false })
+        for s in parts {
+            match s {
+                // (The function itself isn't one of its nested functions)
+                FnDecl(f) -> {
+                    names.addAll(f.params.map({ p -> p.name }))
+                    visitor.fnNode(f)
+                }
+                _ -> visitor.stmt(s)
+            }
+        }
+    }
+
+    // How it reads without the lambdas and nested functions [left]
+    fn text(left: Set<Int>): String = parts.map({ s -> codeText(s, left) }).joinToString("")
+}
+
+// Compares [before] with [now]
+class Changes(let before: CheckedCode, let now: CheckedCode) {
+    let files = mutableListOf<FileCode>()
+    // Why the program can't go on with the new code, if it can't
+    let problems = mutableListOf<String>()
+    // What it won't show of it until a restart
+    let notes = mutableListOf<String>()
+    // The names of what changed
+    let changed = mutableListOf<String>()
+    // What each function and lambda is now, by the id it had (minus a lambda's), and what each function was, by the id it has
+    let newer = mutableMapOf<Int, NewerCode>()
+    let older = mutableMapOf<Int, FnNode>()
+    // What each function, type, variable and lambda was, by the id it has: the id it had
+    let olderIds = mutableMapOf<Int, Int>()
+    // The variables to work out again, by the ids they have, and their names
+    let again = mutableSetOf<Int>()
+    let againNames = mutableSetOf<String>()
+    let newerTests = mutableMapOf<String, Block>()
+    // The functions whose own code changed (not only a lambda in it), by the ids they had, with their names to show. While one
+    // is running, it goes on with its old code
+    let otherCode = mutableMapOf<Int, String>()
+    // Every function's name to show, by the id it had
+    let functionNames = mutableMapOf<Int, String>()
+    // The functions and lambdas (by the ids they had) that read otherwise now, or are on other lines
+    let outdated = mutableSetOf<Int>()
+    // The functions that are called in another way now, by their names, and the methods and extension functions
+    let otherwise = mutableSetOf<String>()
+    let otherMethods = mutableSetOf<String>()
+    // Those that aren't methods, by the ids they have
+    let otherwiseIds = mutableSetOf<Int>()
+    // Lambdas that nothing takes the place of
+    let kept = mutableListOf<Inner>()
+
+    // Compares the files that the program has run, by [ran] (any other runs when the new code first imports it), the ones
+    // others import first
+    fn compare(ran: (String) -> Bool) {
+        let seen = mutableSetOf<String>()
+        visitFile("", ran, seen)
+        for file in now.checker.loader.cache.keys {
+            visitFile(file, ran, seen)
+        }
+        for f in files {
+            compareFile(f)
+        }
+    }
+
+    fn visitFile(file: String, ran: (String) -> Bool, seen: MutableSet<String>) {
+        if seen.contains(file) || isStdFile(file) {
+            return
+        }
+        seen.add(file)
+        for imported in now.checker.importsOf[file] ?? [] {
+            visitFile(imported, ran, seen)
+        }
+        let oldLoader = before.checker.loader
+        let newLoader = now.checker.loader
+        if file == "" {
+            files.add(FileCode("", oldLoader.withGenerated("", before.program), newLoader.withGenerated("", now.program), false))
+            return
+        }
+        if !ran(file) {
+            return
+        }
+        let old = oldLoader.cache[file] ?? return
+        let new = newLoader.cache[file] ?? return
+        files.add(FileCode(file, oldLoader.withGenerated(file, old.program), newLoader.withGenerated(file, new.program), oldLoader.loadedSources[file] == newLoader.loadedSources[file]))
+    }
+
+    // What the code [statements] calls (outside its lambdas) that's called in another way now
+    fn calledOtherwise(statements: List<Stmt>): List<String> {
+        let code = Code(statements)
+        return (otherwise.filter({ x -> code.used.contains(x) }) + otherMethods.filter({ x -> code.members.contains(x) })).map({ x -> "{shownType(x)}()" })
+    }
+
+    // Finds what each declaration of [f] was before, and whether the program can go on with what it is now
+    fn compareFile(f: FileCode) {
+        let old = byName(f.before)
+        let new = byName(f.now)
+        // A where condition's hidden function has another name each time. The ones that read the same are the same ones, and
+        // if as many are left, those are too, in order
+        let gone = old.keys.filter({ key -> isMade(key) && !new.containsKey(key) })
+        let added = new.keys.filter({ key -> isMade(key) && !old.containsKey(key) })
+        let replaced = if gone.size == added.size { added.zip(gone).toMap() } else { mapOf() }
+        for key, s in new {
+            let was = old[key] ?? old[replaced[key] ?? ""]
+            if was == null {
+                noteNew(s)
+                continue
+            }
+            match s {
+                FnDecl(d) -> match was {
+                    FnDecl(o) -> compareFn(o, d, fnName(d, null), false, f.same)
+                    _ -> {}
+                }
+                DataDecl(d) -> match was {
+                    DataDecl(o) -> if same(d.id, o.id) && fieldsText(o.typeParams, o.fields) != fieldsText(d.typeParams, d.fields) {
+                        problems.add("{d.name} has other fields now")
+                    }
+                    _ -> problems.add("{d.name} is a data type now")
+                }
+                EnumDecl(d) -> match was {
+                    EnumDecl(o) -> compareEnum(o, d)
+                    _ -> problems.add("{d.name} is an enum now")
+                }
+                ClassDecl(d) -> match was {
+                    ClassDecl(o) -> compareClass(o, d, f.same)
+                    _ -> problems.add("{d.name} is {if d.isInterface { "an interface" } else { "a class" }} now")
+                }
+                LetStmt(d) -> match was {
+                    LetStmt(o) -> compareLet(o, d, f.same)
+                    _ -> {}
+                }
+                TestDecl(name, body, _, _) -> match was {
+                    TestDecl(_, oldBody, _, _) -> {
+                        newerTests[name] = body
+                        compareCode(oldBody.statements, body.statements, "test \"{name}\"", f.same)
+                    }
+                    _ -> {}
+                }
+                _ -> {}
+            }
+        }
+        if f.file == "" || !f.same {
+            let ran = f.before.filter({ s -> isLoose(s) })
+            let runs = f.now.filter({ s -> isLoose(s) })
+            if compareCode(ran, runs, "", f.same) {
+                notes.add("The code outside functions has run: what changed there shows after a restart")
+            }
+        }
+    }
+
+    // A file's declarations by a name that tells each from the others
+    fn byName(statements: List<Stmt>): Map<String, Stmt> {
+        let found = mutableMapOf<String, Stmt>()
+        for s in statements {
+            let key = match s {
+                FnDecl(d) if isMade(d.name) -> "__where {codeText(s, setOf())}"
+                FnDecl(d) -> if d.receiver == null { d.name } else { "{plainType(d.receiver)}.{d.name}" }
+                DataDecl(d) -> d.name
+                EnumDecl(d) -> d.name
+                ClassDecl(d) -> d.name
+                LetStmt(d) -> d.name
+                TestDecl(name, _, _, _) -> "test {name}"
+                _ -> continue
+            }
+            // Extension functions of a type can share a name, like get(path) and get<T>(path, handler)
+            var number = 1
+            var unique = key
+            while found.containsKey(unique) {
+                number += 1
+                unique = "{key} {number}"
+            }
+            found[unique] = s
+        }
+        return found
+    }
+
+    // The name of a function that the parser made, like __where12
+    fn isMade(name: String): Bool = name.startsWith("__where")
+
+    fn isLoose(s: Stmt): Bool = match s {
+        FnDecl(_), DataDecl(_), EnumDecl(_), ClassDecl(_), TypeAliasDecl(_), LetStmt(_), TestDecl(_, _, _, _) -> false
+        ImportStmt(_, _, _, _, _, _, _), CImportStmt(_, _, _, _, _), FileAnnotation(_, _) -> false
+        _ -> true
+    }
+
+    fn noteNew(s: Stmt) {
+        let name = match s {
+            FnDecl(d) -> fnName(d, null)
+            DataDecl(d) -> d.name
+            EnumDecl(d) -> d.name
+            ClassDecl(d) -> d.name
+            LetStmt(d) -> letName(d)
+            _ -> return
+        }
+        if !name.startsWith("__") {
+            changed.add(name)
+        }
+    }
+
+    fn compareFn(o: FnNode, d: FnNode, name: String, isMethod: Bool, same: Bool) {
+        newer[o.id] = NewerFn(d)
+        older[d.id] = o
+        olderIds[d.id] = o.id
+        functionNames[o.id] = name
+        if !same && callText(o) != callText(d) {
+            (if isMethod || d.receiver != null { otherMethods } else { otherwise }).add(o.name)
+            if !isMethod {
+                otherwiseIds.add(d.id)
+            }
+        }
+        if compareCode([FnDecl(o)], [FnDecl(d)], name, same) {
+            otherCode[o.id] = name
+        }
+        if !same {
+            findOutdated(o.id, [FnDecl(o)], [FnDecl(d)])
+        }
+    }
+
+    // Notes that the declaration with the id [now] is the one that had the id [before]
+    fn same(now: Int, before: Int): Bool {
+        olderIds[now] = before
+        return true
+    }
+
+    fn compareEnum(o: EnumNode, d: EnumNode) {
+        olderIds[d.id] = o.id
+        if typeParamsText(o.typeParams) != typeParamsText(d.typeParams) {
+            problems.add("{d.name} has other type parameters now")
+        }
+        for v in o.variants {
+            let kept = d.variants.find({ x -> x.name == v.name })
+            let fields = v.fields
+            let newFields = kept?.fields
+            if kept == null {
+                problems.add("{d.name} has no {v.name} now")
+            } else if (fields == null) != (newFields == null) || fieldsText([], fields ?? []) != fieldsText([], newFields ?? []) {
+                problems.add("{d.name}.{v.name} has other fields now")
+            }
+        }
+        if d.variants.any({ v -> o.variants.none({ x -> x.name == v.name }) }) {
+            changed.add(d.name)
+        }
+    }
+
+    fn compareClass(o: ClassNode, d: ClassNode, same: Bool) {
+        let shown = shownType(d.name)
+        olderIds[d.id] = o.id
+        if !same {
+            if classText(o, before.checker) != classText(d, now.checker) {
+                problems.add("{shown} has other properties now, or extends something else")
+            }
+            if fieldsText([], o.params.map({ p -> p.param })) != fieldsText([], d.params.map({ p -> p.param })) {
+                otherwise.add(d.name)
+            }
+        }
+        let methods = mutableMapOf<String, FnNode>()
+        for m in o.members {
+            match m {
+                FnDecl(f) -> methods[f.name] = f
+                _ -> {}
+            }
+        }
+        for m in d.members {
+            match m {
+                FnDecl(f) -> {
+                    let was = methods[f.name]
+                    if was == null {
+                        changed.add(fnName(f, shown))
+                    } else {
+                        compareFn(was, f, fnName(f, shown), true, same)
+                    }
+                }
+                _ -> {}
+            }
+        }
+        // What runs as an object is made
+        compareCode(o.members.filter({ m -> !(m is FnDecl) }), d.members.filter({ m -> !(m is FnDecl) }), shown, same)
+    }
+
+    fn compareLet(o: LetDecl, d: LetDecl, same: Bool) {
+        let was = before.checker.letTypes[o.id]
+        let type = now.checker.letTypes[d.id]
+        if !same && was != null && type != null && show(was) != show(type) && !isWorkedOutAgain(d) {
+            problems.add("{letName(d)} is {show(type)} now, not {show(was)}")
+        }
+        olderIds[d.id] = o.id
+        let isOther = compareCode([LetStmt(o)], [LetStmt(d)], letName(d), same)
+        if isWorkedOutAgain(d) {
+            if isOther || usedNames([LetStmt(d)]).keys.any({ name -> againNames.contains(name) }) {
+                again.add(d.id)
+                againNames.add(d.name)
+            }
+        } else if isOther {
+            notes.add("{letName(d)} keeps its value: its new one shows after a restart")
+        }
+    }
+
+    // Notes that the code with [id] isn't what its file has any more, if that's so
+    fn findOutdated(id: Int, old: List<Stmt>, new: List<Stmt>) {
+        let placed = { code: List<Stmt> -> code.map({ s -> codeText(s, setOf(), true) }) }
+        if placed(old) != placed(new) {
+            outdated.add(id)
+        }
+    }
+
+    // Finds what each lambda and nested function in [old] is in [new], and in those in turn. Returns whether anything else in
+    // it changed, which only a new call of it shows
+    fn compareCode(old: List<Stmt>, new: List<Stmt>, name: String, same: Bool): Bool {
+        let o = Code(old)
+        let n = Code(new)
+        let fits = pairs(o, n, same)
+        let from = fits.map({ p -> p.first.id }).toSet()
+        let to = fits.map({ p -> p.second.id }).toSet()
+        let isOther = !same && o.text(from) != n.text(to)
+        if !same && name.isNotEmpty() && !name.startsWith("__") && (isOther || o.text(setOf()) != n.text(setOf())) {
+            changed.add(name)
+        }
+        for p in fits {
+            let was = p.first
+            let is2 = p.second
+            let decl = is2.decl
+            let id = if was.decl == null { -was.id } else { was.id }
+            olderIds[is2.id] = was.id
+            newer[id] = if decl != null { NewerFn(decl) } else { NewerLambda(is2.params, is2.body, is2.id) }
+            if !same {
+                findOutdated(id, insideOf(was), insideOf(is2))
+            }
+            compareCode(insideOf(was), insideOf(is2), "", same)
+        }
+        kept.addAll(o.inner.filter({ x -> !from.contains(x.id) }))
+        return isOther
+    }
+
+    // An inner function's or lambda's own code, with its parameters
+    fn insideOf(x: Inner): List<Stmt> {
+        let decl = x.decl
+        if decl != null {
+            return [FnDecl(decl)]
+        }
+        return (x.params ?? []).map({ p -> LetStmt(LetDecl(p.name, false, p.type, p.default ?? NullLit(p.pos, 0), p.pos, [], 0)) }) + x.body.statements
+    }
+
+    // Which lambda or nested function of [n] each one of [o] is now. The ones that read the same tell where the others are:
+    // between two of those, as many as there were are the same ones, changed
+    fn pairs(o: Code, n: Code, same: Bool): List<Pair<Inner, Inner>> {
+        if same {
+            return o.inner.zip(n.inner)
+        }
+        let result = mutableListOf<Pair<Inner, Inner>>()
+        // The nested functions, by their names
+        for x in o.inner {
+            let decl = x.decl ?? continue
+            let is2 = n.inner.find({ y -> y.decl?.name == decl.name })
+            if is2 != null {
+                result.add(Pair(x, is2))
+            }
+        }
+        let old = o.inner.filter({ x -> x.decl == null })
+        let new = n.inner.filter({ x -> x.decl == null })
+        let oldTexts = old.map({ x -> innerText(x) })
+        let newTexts = new.map({ x -> innerText(x) })
+        // common[a][b]: how many of old[a..] and new[b..] can be the same ones, in order
+        let common = (0..old.size).map({ _ -> (0..new.size).map({ _ -> 0 }).toMutableList() })
+        for a in (0..<old.size).reversed() {
+            for b in (0..<new.size).reversed() {
+                common[a][b] = if oldTexts[a] == newTexts[b] { common[a + 1][b + 1] + 1 } else if common[a + 1][b] > common[a][b + 1] { common[a + 1][b] } else { common[a][b + 1] }
+            }
+        }
+        var a = 0
+        var b = 0
+        let gapOld = mutableListOf<Inner>()
+        let gapNew = mutableListOf<Inner>()
+        let added = n.names.filter({ x -> !o.names.contains(x) })
+        let close = {
+            if gapOld.size == gapNew.size {
+                for k in 0..<gapOld.size {
+                    // One that uses a variable that wasn't there when it was made can't run
+                    let used = usedNames(gapNew[k].body.statements)
+                    let missing = added.find({ x -> used.containsKey(x) })
+                    if missing == null && (gapOld[k].params?.size ?? 1) == (gapNew[k].params?.size ?? 1) {
+                        result.add(Pair(gapOld[k], gapNew[k]))
+                    }
+                }
+            }
+            gapOld.clear()
+            gapNew.clear()
+        }
+        while a < old.size && b < new.size {
+            if oldTexts[a] == newTexts[b] {
+                close()
+                result.add(Pair(old[a], new[b]))
+                a += 1
+                b += 1
+            } else if common[a + 1][b] >= common[a][b + 1] {
+                gapOld.add(old[a])
+                a += 1
+            } else {
+                gapNew.add(new[b])
+                b += 1
+            }
+        }
+        gapOld.addAll(old.drop(a))
+        gapNew.addAll(new.drop(b))
+        close()
+        return result
+    }
+
+    fn innerText(x: Inner): String = insideOf(x).map({ s -> codeText(s, setOf()) }).joinToString("")
+
+    // ---- Texts to compare and names to show ----
+
+    fn fieldsText(typeParams: List<TypeParam>, fields: List<Param>): String =
+        typeParams.map({ t -> t.name }).joinToString(",") + "|" + fields.map({ p -> "{p.name}: {plainType(p.type)}" }).joinToString(", ")
+
+    // How a function is called: its parameters and what it gives
+    fn callText(f: FnNode): String =
+        f.params.map({ p -> "{p.name}: {plainType(p.type)}{if p.default != null { " =" } else { "" }}{if p.vararg { ".." } else { "" }}" }).joinToString(", ") + plainType(f.returnType)
+
+    fn classText(c: ClassNode, checker: Checker): String {
+        let out = StringBuilder()
+        out.append("{c.isInterface} {c.typeParams.map({ t -> t.name })} {c.supers.map({ s -> plainType(s.type) })} ")
+        match checker.declInfos[c.id] {
+            IsClass(info) -> for name, p in info.properties {
+                out.append("{name} {p.mutable} {show(p.type ?? SimpleType("Any", []))}, ")
+            }
+            _ -> {}
+        }
+        return out.toString()
+    }
+
+    fn plainType(t: TypeRef?): String = t?.text() ?? ""
+
+    fn fnName(f: FnNode, owner: String?): String {
+        let on = f.receiver
+        let name = match f.name {
+            "__memo_" + own -> own
+            other -> traceFnName(other)
+        }
+        if name.startsWith("__") {
+            return name
+        }
+        return if owner != null { "{owner}.{name}()" } else if on != null { "{plainType(on)}.{name}()" } else { "{name}()" }
+    }
+
+    fn letName(d: LetDecl): String = match d.name {
+        "__lazy_" + own -> own
+        name -> name
+    }
+
+    fn shownType(name: String): String = match name {
+        "__Object_" + own -> own
+        _ -> name
+    }
+
+    // Whether a top-level variable can be worked out again: a `let` whose value runs no code that does something, like
+    // `let LIMIT = 10 * SIZE`
+    fn isWorkedOutAgain(d: LetDecl): Bool = !d.mutable && !d.name.startsWith("__lazy_") && (d.comptime || isPlainValue(d.value))
+
+    fn isPlainValue(e: Expr): Bool = match e {
+        IntLit(_, _, _), FloatLit(_, _, _), StringLit(_, _, _), CharLit(_, _, _), BoolLit(_, _, _), NullLit(_, _), Variable(_, _, _) -> true
+        Unary(_, x, _, _) -> isPlainValue(x)
+        Binary(l, _, r, _, _) -> isPlainValue(l) && isPlainValue(r)
+        ListLit(items, _, _) -> items.all({ x -> isPlainValue(x) })
+        MapLit(entries, _, _) -> entries.all({ x -> isPlainValue(x.key) && isPlainValue(x.value) })
+        RangeExpr(from, to, _, _, _) -> isPlainValue(from) && isPlainValue(to)
+        StringTemplate(parts, _, _) -> parts.all({ p ->
+            match p {
+                TextChunk(_) -> true
+                ExprChunk(x) -> isPlainValue(x)
+            }
+        })
+        Get(x, _, _, _, _) -> isPlainValue(x)
+        // Making a data value: User("Ada", 36)
+        Call(c) -> now.checker.constructorTargets.containsKey(c.id) && !(now.checker.constructorTargets[c.id] is ClassTarget) && c.args.all({ a -> isPlainValue(a) }) && c.named.all({ n -> isPlainValue(n.value) })
+        _ -> false
+    }
+}
+
+// Says which of the program's functions are still running their old code
+fn runningNote(names: List<String>): String = "Running now, so {if names.size == 1 { "its" } else { "their" }} new code comes with the next call: {names.joinToString(", ")}"

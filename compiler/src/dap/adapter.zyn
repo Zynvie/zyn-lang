@@ -13,16 +13,20 @@
 // debugger for the JVM (compiler/java/ZynDebug.java), which runs it with Java's debugging agent. So does attaching to
 // a JVM that's already running (a server with a Zyn plugin).
 
-import std.fs.{isDirectory, makeDirectory, readFile, writeFile}
+import std.fs.{fileExists, isDirectory, listFiles, makeDirectory, moveFile, readFile, writeFile}
 import std.io.{inputReady, readInput, readLine}
 import std.math.{minOf}
 import std.process.{runAttached}
+import std.concurrent.{spawn}
 import std.system.{exit}
+import std.time.{Instant, days, milliseconds, now, sleep}
 import syntax.token.{Pos}
 import syntax.ast.{Stmt}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import check.modules.{ModuleLoader}
+import changes.{CheckedCode}
+import check.checker.{Checker}
+import check.modules.{parseAgain}
 import check.builtins.{PRELUDE, PRELUDE_FILE}
 import json.{Json, parseJson, write, get, text, int, bool, items}
 import lsp.protocol.{jstr, jint, jarray, jobj}
@@ -30,19 +34,31 @@ import paths.{absolutePath, normalize, nameOf, parentOf}
 import report.{catchingErrors}
 import interp.interpreter.{Interpreter, DebugHooks, Frame, setDebugHooks, RECEIVER_LAMBDA}
 import interp.values.{Env, Record, Shape, ZSet, ZObject, ZRange, Fn, FnKind, ZClass, EnumType, ZModule, ExtGroup, Ambiguous, typeName}
+import interp.reload.{Reload, isOutdated}
 import interp.run.{interpret}
 import resources.{ResourceFiles, interpretedResources}
 import check.java.{debuggerFolder, jdkCommand}
-import gen.zig.{zynHome, hashName}
+import gen.hot.{HotProgram}
+import gen.zig.{zynHome, hashName, deleteFolder}
 
 // A checked program to debug: what a launch request comes to. [name] is its file's name in positions, [root] the
 // folder its imports are found in
-data DebugTarget(loader: ModuleLoader, program: List<Stmt>, prelude: List<Stmt>, name: String, path: String, root: String, testMode: Bool, args: List<String>)
+data DebugTarget(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, name: String, path: String, root: String, testMode: Bool, args: List<String>)
 
 // A program to debug on the JVM: [java] is the command that runs it (empty when attaching), and the debugging
 // agent's option goes at [agentAt] in it. [name] is its main file's name in the class files, [root] the folder the
-// other files' names are relative to
-data JvmTarget(java: List<String>, agentAt: Int, name: String, path: String, root: String)
+// other files' names are relative to. [hot]: what gives it new code while it runs (null if the program isn't known)
+data JvmTarget(java: List<String>, agentAt: Int, name: String, path: String, root: String, hot: JvmHot?)
+
+// For a program on the JVM to get new code while it runs: [start] gives the program as it was started (it isn't
+// needed before the first new code), and [check] checks it again, saying its errors. [folder] is the session's own,
+// deleted at its end, and [classes] the one in it on the program's classpath ("" when attached)
+data JvmHot(folder: String, classes: String, start: () -> Result<HotProgram, String>, check: ((String) -> Unit) -> Result<CheckedCode, String>)
+
+// Whether a program on the JVM may still ask for new code
+class Serving {
+    var on = true
+}
 
 enum Prepared {
     Interpreted(target: DebugTarget)
@@ -111,6 +127,14 @@ let PRELUDE_REFERENCE = 1
 // How many statements run between looks at the editor's messages
 let POLL_EVERY = 100
 
+// A program that hasn't run a statement for this many of watch()'s looks (20 ms apart) is waiting for something
+let LOOKS_UNTIL_IDLE = 15
+
+// How many looks after the editor asked to disconnect the program ends: 200 ms, or 30 s if the input has ended by then. (So
+// all the messages may have come at once, from a file: then the program gets to finish first)
+let LOOKS_UNTIL_LEAVING = 10
+let LOOKS_WITHOUT_EDITOR = 1500
+
 // What stops the program's code for a restart (see checkRestart)
 let RESTART = "__zyn_debugger_restart__"
 
@@ -145,6 +169,8 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     let pending = mutableListOf<Json>()
     // The editor closed the adapter's input
     var inputEnded = false
+    // The editor's request to disconnect, which came while the program runs: it ends the session a moment later
+    protected var leaving: Json? = null
     var target: DebugTarget? = null
     var interpreter: Interpreter? = null
     // The tasks running (std.concurrent), each a thread for the editor; the program's own is thread 1
@@ -163,6 +189,8 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     // By file (see fileKey)
     let breakpoints = mutableMapOf<String, List<Breakpoint>>()
     var nextBreakpointId = 1
+    // The editor asks for the stack and variables again when it's told that they changed
+    var showsAgain = false
     var breakOnUncaught = true
     var breakOnCaught = false
     // How it goes on: RUN, or a step, which stops at a statement [stepDepth] frames deep (or less)
@@ -190,6 +218,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     // The present's place in history: the last step, if it was recorded where the program stopped, or one past it
     var liveAt = 0
     var recordedAt = -1
+    var watching = false
 
     // ---- Messages ----
 
@@ -237,6 +266,11 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         if pending.isNotEmpty() {
             return pending.removeAt(0)
         }
+        let last = leaving
+        if last != null {
+            leaving = null
+            return last
+        }
         if inputEnded {
             return null
         }
@@ -272,8 +306,8 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     // While the program runs: the messages that have come. Some are handled now (pause, breakpoints, ...), the
-    // rest when the program stops
-    fn takeMessages() {
+    // rest when the program stops. [idle]: from watch(), not from the program's own code
+    fn takeMessages(idle: Bool = false) {
         while !inputEnded && inputReady() {
             let m = readMessage()
             if m == null {
@@ -282,16 +316,61 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             }
             let command = m.get("command")?.text() ?? ""
             // A restart waits behind the requests that wait for a stop
-            let atOnce = ["pause", "setBreakpoints", "setExceptionBreakpoints", "threads", "disconnect", "terminate"].contains(command) || (command == "restart" && pending.isEmpty())
+            let atOnce = ["pause", "setBreakpoints", "setFunctionBreakpoints", "setExceptionBreakpoints", "threads", "hotReload", "terminate"].contains(command) || (command == "restart" && pending.isEmpty())
             if atOnce {
                 handle(m)
-                checkRestart()
+                if !idle {
+                    checkRestart()
+                }
                 if command == "pause" {
                     // What comes after a pause is for the paused program, so it waits until then
                     return
                 }
+            } else if command == "disconnect" {
+                leaving = m
             } else {
                 pending.add(m)
+            }
+        }
+    }
+
+    // While the program waits (a server for a request, or in sleep()), its code doesn't look at the editor's messages: this
+    // does, in a turn of its own
+    fn watch() {
+        if watching {
+            return
+        }
+        watching = true
+        spawn {
+            // How often it has looked since the program was to pause or restart
+            var looked = 0
+            // How often it has looked since the editor asked to disconnect
+            var left = 0
+            while !ended {
+                sleep(20.milliseconds)
+                let turns = interpreter?.turns ?? continue
+                turns.take()
+                if started && !ended && !stopped && turns == interpreter?.turns {
+                    takeMessages(true)
+                    let last = leaving
+                    left = if last != null { left + 1 } else { 0 }
+                    if last != null && left >= (if inputEnded { LOOKS_WITHOUT_EDITOR } else { LOOKS_UNTIL_LEAVING }) {
+                        handle(last)
+                    }
+                    looked = if pauseRequested || restartRequested { looked + 1 } else { 0 }
+                    if looked == LOOKS_UNTIL_IDLE {
+                        if restartRequested {
+                            // The code that waits can't be stopped, so the editor starts another debugger
+                            event("terminated", jobj(["restart": JsonBool(true)]))
+                        } else {
+                            // It pauses where it waits
+                            current = interpreter
+                            pause("pause", null, [], true)
+                            looked = 0
+                        }
+                    }
+                }
+                turns.give()
             }
         }
     }
@@ -309,6 +388,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             "setFunctionBreakpoints" -> setFunctionBreakpoints(m, args)
             "setVariable" -> setVariable(m, args)
             "restart" -> restart(m, args)
+            "hotReload" -> hotReload(m)
             "setExceptionBreakpoints" -> {
                 let filters = args.get("filters")?.items()?.map({ f -> f.text() ?? "" }) ?? []
                 breakOnUncaught = filters.contains("uncaught")
@@ -386,6 +466,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     fn initialize(m: Json) {
+        showsAgain = m.get("arguments")?.get("supportsInvalidatedEvent")?.bool() == true
         respond(m, jobj([
             "supportsConfigurationDoneRequest": JsonBool(true),
             "supportsEvaluateForHovers": JsonBool(true),
@@ -458,6 +539,61 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     fn checkRestart() {
         if restartRequested {
             panic(RESTART)
+        }
+    }
+
+    // The editor saved a file: the program is checked again, and goes on with its new code if that fits (see
+    // interp/reload.zyn). The answer says whether it does, what changed, and why not or what only a restart shows
+    fn hotReload(m: Json) {
+        let i = interpreter
+        let was = target
+        let launch = lastLaunch
+        if !started || ended || i == null || was == null || launch == null {
+            refuse(m, "The program isn't running")
+            return
+        }
+        let answer = { reloaded: Bool, broken: Bool, changed: List<String>, message: String ->
+            if message.isNotEmpty() {
+                event("output", jobj(["category": jstr("console"), "output": jstr(message + "\n")]))
+            }
+            respond(m, jobj([
+                "reloaded": JsonBool(reloaded),
+                // The code has errors, which the editor shows
+                "broken": JsonBool(broken),
+                "changed": jarray(changed.map({ c -> jstr(c) })),
+                "message": jstr(message),
+            ]))
+        }
+        parseAgain()
+        // (Warnings aren't shown again: the editor has them)
+        let said = StringBuilder()
+        let now = match prepare(launch, { text -> said.append(text) }) {
+            Ok(p) -> match p {
+                Interpreted(t) -> t
+                OnJvm(_) -> {
+                    answer(false, false, [], "Not reloaded: the program uses Java now, so it has to start again")
+                    return
+                }
+            }
+            Err(message) -> {
+                output(said.toString(), true)
+                answer(false, true, [], hasErrors(message))
+                return
+            }
+        }
+        evaluating = true
+        let reloaded = Reload(listOf(i) + tasks, CheckedCode(was.checker, was.program), CheckedCode(now.checker, now.program)).run()
+        evaluating = false
+        match reloaded {
+            Ok(r) -> {
+                target = now
+                let changes = if r.changed.isEmpty() { [] } else { ["Reloaded: {r.changed.joinToString(", ")}"] }
+                answer(true, false, r.changed, (changes + r.notes).joinToString("\n"))
+                if stopped && showsAgain {
+                    event("invalidated", jobj(["areas": jarray([jstr("all")])]))
+                }
+            }
+            Err(why) -> answer(false, false, [], notReloaded(why)["message"]?.text() ?? "")
         }
     }
 
@@ -548,16 +684,32 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                 "hitCondition": jstr(b.hitCondition ?? ""),
             ]) })),
             "answered": JsonBool(answered),
+            "hotFolder": jstr(t.hot?.folder ?? ""),
+            "hotClasses": jstr(t.hot?.classes ?? ""),
+            "showsAgain": JsonBool(showsAgain),
             "nextBreakpointId": jint(nextBreakpointId),
             "pending": jarray(pending),
         ]).write()
         let file = "{zynHome()}/debug/{hashName(session)}.json"
         makeDirectory("{zynHome()}/debug")
+        deleteOldSessions()
         writeFile(file, session)
         // They're the debugger's now
         pending.clear()
+        let serving = Serving()
+        let hot = t.hot
+        if hot != null {
+            makeDirectory(if hot.classes == "" { hot.folder } else { hot.classes })
+            spawn {
+                serveReloads(hot, serving)
+            }
+        }
         let ran = runAttached([jdkCommand("java"), "-cp", folder, "ZynDebug", file])
+        serving.on = false
         __deleteFile(file)
+        if hot != null {
+            deleteFolder(hot.folder)
+        }
         match ran {
             Ok(code) -> {
                 let state = if code == RESTART_EXIT { readFile(file + ".restart").getOrElse("") } else { "" }
@@ -575,6 +727,86 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             }
         }
     }
+
+    // What sessions that were killed left behind goes after two days
+    fn deleteOldSessions() {
+        let dir = "{zynHome()}/debug"
+        for name in listFiles(dir).getOrElse([]) {
+            let path = "{dir}/{name}"
+            let changed = __fileInfo(path).getOrNull(1) ?? continue
+            if Instant(changed) + 2.days > now() {
+                continue
+            }
+            if isDirectory(path) {
+                deleteFolder(path)
+            } else {
+                __deleteFile(path)
+            }
+        }
+    }
+
+    // Compiles the program's new code each time the JVM's debugger asks for it: with the file 1.ask, then 2.ask, and so
+    // on, in the session's folder. The answers go in 1.answer, ...
+    fn serveReloads(hot: JvmHot, serving: Serving) {
+        // Compiled before the first question, if it has to be, so that one is quick to answer
+        let program = hot.start()
+        match program {
+            Ok(p) -> p.prepare()
+            Err(_) -> {}
+        }
+        var number = 1
+        while serving.on {
+            let name = "{hot.folder}/{number}"
+            let ask = "{name}.ask"
+            if !fileExists(ask) {
+                sleep(15.milliseconds)
+                continue
+            }
+            let took = parseJson(readFile(ask).getOrElse("")).getOrElse(jobj(mutableMapOf<String, Json>())).get("took")?.bool() == true
+            __deleteFile(ask)
+            let answer = match program {
+                Ok(p) -> {
+                    if took {
+                        p.took()
+                    }
+                    jvmReload(p, hot)
+                }
+                Err(why) -> notReloaded(why)
+            }
+            // (Under another name first, so that it's all there when the debugger sees it)
+            writeFile("{name}.answering", jobj(answer).write())
+            moveFile("{name}.answering", "{name}.answer")
+            number += 1
+        }
+    }
+
+    fn jvmReload(program: HotProgram, hot: JvmHot): Map<String, Json> {
+        parseAgain()
+        let said = StringBuilder()
+        let now = match hot.check({ text -> said.append(text) }) {
+            Ok(code) -> code
+            Err(message) -> return ["ok": JsonBool(false), "broken": JsonBool(true), "said": jstr(said.toString()), "message": jstr(hasErrors(message))]
+        }
+        let code = match program.reload(now) {
+            Ok(c) -> c
+            Err(why) -> return notReloaded(why)
+        }
+        return [
+            "ok": JsonBool(true),
+            "classes": jstr(code.classes),
+            "prelude": jstr(code.prelude),
+            "steps": jarray(code.steps.map({ s -> jstr(s) })),
+            "running": jarray(code.running.map({ r -> jobj(["class": jstr(r.className), "method": jstr(r.method), "name": jstr(r.name), "callsOld": JsonBool(r.callsOld)]) })),
+            "changed": jarray(code.changed.map({ c -> jstr(c) })),
+            "notes": jarray(code.notes.map({ n -> jstr(n) })),
+        ]
+    }
+
+    // (The debug console says this, under the errors)
+    fn hasErrors(message: String): String = "Not reloaded: {message.removeSuffix(": see the debug console")}"
+
+    fn notReloaded(why: String): Map<String, Json> =
+        ["ok": JsonBool(false), "message": jstr("Not reloaded: {why}. Restart the program to run its new code")]
 
     // After Zyn's debugger for the JVM ended for a restart: what it knew ([state]: the breakpoints, the next message
     // number, the launch's settings if they changed), and the program checked again and launched again
@@ -669,6 +901,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             return
         }
         started = true
+        watch()
         var t = first
         while true {
             mode = if stopOnEntry && !noDebug { STEP_IN } else { RUN }
@@ -677,18 +910,21 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             let here = "{parentOf(absolutePath(program.path)) ?? "."}/resources"
             let inProject = "{parentOf(absolutePath(program.root)) ?? "."}/resources"
             interpretedResources = if isDirectory(here) { ResourceFiles(here, mutableMapOf()) } else if program.root != "" && isDirectory(inProject) { ResourceFiles(inProject, mutableMapOf()) } else { null }
-            let ran = runCatching({ interpret(program.loader, program.program, program.prelude, program.name, program.testMode, program.args, false, { i -> attach(i, program) }) })
+            let ran = runCatching({ interpret(program.checker.loader, program.program, program.prelude, program.name, program.testMode, program.args, false, { i -> attach(i, program) }) })
             setDebugHooks(null)
+            let turns = interpreter?.turns
             if !restartRequested {
                 match ran {
                     Ok(r) -> finished(r.exitCode)
                     Err(message) -> panic(message)
                 }
+                turns?.give()
                 return
             }
             // Again from the start, checked again
             restartRequested = false
             forgetRun()
+            turns?.give()
             let launch = lastLaunch
             if launch == null {
                 finished(0)
@@ -745,6 +981,9 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         interpreter = i
         current = i
         i.debugger = this
+        // (This thread has the first turn. Code that waits gives it up, so watch() can have one)
+        i.turns.started = true
+        i.turns.take()
         setDebugHooks(this)
         i.frames.add(Frame(t.name, i.globals, Pos(1, 1, t.name)))
     }
@@ -959,7 +1198,7 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
     }
 
     // Stops the program, answering the editor's requests until it says to go on
-    fn pause(reason: String, description: String?, hit: List<Json>) {
+    fn pause(reason: String, description: String?, hit: List<Json>, idle: Bool = false) {
         stopped = true
         resume = false
         pauseRequested = false
@@ -991,7 +1230,9 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
         }
         stopped = false
         handles.clear()
-        checkRestart()
+        if !idle {
+            checkRestart()
+        }
     }
 
     fn goOn(m: Json, how: Int, body: Json) {
@@ -1066,7 +1307,9 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
             let f = i.frames[i.frames.size - 1 - k]
             let fields = mutableMapOf<String, Json>()
             fields["id"] = jint(i.taskId * FRAME_IDS + k + 1)
-            fields["name"] = jstr(if f.name == "<lambda>" || f.name == RECEIVER_LAMBDA { "lambda" } else { f.name })
+            let name = if f.name == "<lambda>" || f.name == RECEIVER_LAMBDA { "lambda" } else { f.name }
+            // (After a reload, the function that was running then isn't what the editor shows)
+            fields["name"] = jstr(if isOutdated(f, i.loader) { "{name} (old code)" } else { name })
             fields["source"] = sourceOf(f.pos.file)
             fields["line"] = jint(f.pos.line)
             fields["column"] = jint(f.pos.col)

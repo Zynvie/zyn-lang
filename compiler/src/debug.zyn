@@ -1,6 +1,7 @@
 // Prints tokens and syntax trees as text (`zyn tokens FILE`, `zyn ast FILE`), for tests and for looking into the
 // compiler.
 
+import std.regex.{re}
 import syntax.token.{Pos, Literal, StringPart}
 import syntax.lexer.{Lexer}
 import check.java.{JavaClass, JParam, JType}
@@ -56,7 +57,8 @@ fn quote(text: String): String {
 // ---- Syntax trees ----
 
 // A tree, one node per line, indented under its parent. Each line is `label: what it is`.
-class TreePrinter {
+// The lambdas and nested functions [left], by their ids, are only named
+class TreePrinter(let left: Set<Int> = setOf<Int>()) {
     let out = StringBuilder()
     var depth = 0
 
@@ -208,6 +210,7 @@ class TreePrinter {
                     block("else", elseBlock)
                 }
             }
+            Lambda(_, _, p, id) if left.contains(id) -> line(label, "Lambda {at(p)}")
             Lambda(ps, body, p, _) -> node(label, "Lambda {at(p)}") {
                 if ps == null {
                     line("params", "none")
@@ -293,6 +296,7 @@ class TreePrinter {
             }
             BreakStmt(p, _) -> line(label, "Break {at(p)}")
             ContinueStmt(p, _) -> line(label, "Continue {at(p)}")
+            FnDecl(f) if left.contains(f.id) -> line(label, "Fn {f.name} {at(f.pos)}")
             FnDecl(f) -> {
                 let head = "Fn {f.name} {at(f.pos)} expressionBody={f.expressionBody} receiver={optType(f.receiver)} returns={optType(f.returnType)} typeParams={typeParamsText(f.typeParams)} open={f.isOpen} override={f.isOverride} abstract={f.isAbstract}"
                 node(label, head) {
@@ -369,7 +373,22 @@ fn dumpTree(program: List<Stmt>): String {
     return printer.out.toString()
 }
 
-fn at(p: Pos): String = "@{p.line}:{p.col}"
+// How a statement reads, as text that's the same wherever it is in its file (unless [placed]), for telling whether code
+// changed. The lambdas and nested functions [left] are left out
+fn codeText(s: Stmt, left: Set<Int>, placed: Bool = false): String {
+    placesShown = placed
+    let printer = TreePrinter(left)
+    printer.stmt("", s)
+    placesShown = true
+    let text = printer.out.toString()
+    // The names the parser makes have a number that's always another: __where12
+    return if text.contains("__") { MADE_NAME.replace(text, "$1") } else { text }
+}
+
+let MADE_NAME = re"(__[A-Za-z_]+)[0-9]+"
+var placesShown = true
+
+fn at(p: Pos): String = if placesShown { "@{p.line}:{p.col}" } else { "" }
 
 fn aliasText(aliases: Map<String, ImportName>, name: String): String {
     let a = aliases[name]

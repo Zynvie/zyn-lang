@@ -12,7 +12,7 @@ import java.util.function.Consumer;
 public final class Zyn {
     private Zyn() {}
 
-    private static final PrintStream STDOUT = new PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, StandardCharsets.UTF_8);
+    static final PrintStream STDOUT = new PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, StandardCharsets.UTF_8);
 
     /** Where print and println write. Tests replace it to capture the output. */
     public static Consumer<String> output = text -> {
@@ -519,6 +519,8 @@ public final class Zyn {
     }
 
     public static void start(Class<?> program) {
+        // The debugger may bring new code while it runs
+        if (Boolean.getBoolean("zyn.hot")) Hot.start();
         int[] exitCode = {0};
         Thread thread = new Thread(null, () -> exitCode[0] = run(program, System.err), "zyn-main", 1L << 30);
         thread.start();
@@ -529,6 +531,23 @@ public final class Zyn {
         }
         STDOUT.flush();
         if (exitCode[0] != 0) System.exit(exitCode[0]);
+    }
+
+    /** The debugger calls this in a JVM that it attached to, to bring new code. */
+    public static void hot() {
+        Hot.start();
+    }
+
+    /**
+     * Gives the variables that are new in a file, in a program that runs already, their values: the first time that
+     * something uses one
+     */
+    public static void reloaded(Runnable values) {
+        try {
+            values.run();
+        } catch (Throwable e) {
+            Hot.failed(e);
+        }
     }
 
     /** Runs a program and returns its exit code: 0, or 70 for a runtime error. */
@@ -637,6 +656,7 @@ public final class Zyn {
             System.exit(71);
             return;
         }
+        if (Boolean.getBoolean("zyn.hot")) Hot.start();
         int[] exitCode = {0};
         Thread thread = new Thread(null, () -> exitCode[0] = runTests(program, commandLine[2], System.err), "zyn-main", 1L << 30);
         thread.start();
@@ -773,11 +793,14 @@ public final class Zyn {
         if (method.equals("zyn$run") || method.equals("zyn$initialized") || method.equals("<clinit>") || method.equals("zyn$testNames")) return null;
         // What reads a property that may not have a value yet
         if (method.startsWith("zyn$get$")) return null;
-        if (method.equals("zyn$init") || method.equals("zyn$testInit")) return "top level";
-        // A nested fn is a local class named after it (fn$NAME$fn_N), a lambda an anonymous class
-        java.util.regex.Matcher local = java.util.regex.Pattern.compile("\\$\\d+fn\\$(.*)\\$fn_\\d+$").matcher(simple);
-        if (local.find()) return local.group(1);
-        if (simple.matches(".*\\$\\d+$")) return method.equals("<init>") ? null : "lambda";
+        if (method.equals("zyn$init") || method.equals("zyn$testInit") || method.equals("zyn$new") || method.equals("zyn$again")) return "top level";
+        // What a reload added to a file is in a class of its own: AppZyn$new1, with a type's new methods as m$TYPE$NAME
+        simple = simple.replaceAll("\\$new\\d+(?=\\$|$)", "");
+        if (method.startsWith("m$") && method.indexOf('$', 2) > 0) return method.substring(2).replaceFirst("\\$", ".");
+        // Lambdas and nested fns are local classes: AppZyn$1lambda$main$0, AppZyn$1fn$NAME$in$main$1, and inside another
+        // one AppZyn$1lambda$main$0$1l$2
+        java.util.regex.Matcher local = java.util.regex.Pattern.compile(".*\\$\\d+(?:l(?:ambda)?|fn\\$([^$]+)\\$in)\\$[^$].*").matcher(simple);
+        if (local.matches()) return local.group(1) != null ? local.group(1) : method.equals("<init>") ? null : "lambda";
         if (method.startsWith("ext$")) {
             // (A property's setter is __set_name)
             String name = method.substring(4, method.lastIndexOf('$'));

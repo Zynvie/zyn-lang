@@ -445,15 +445,20 @@ class JavaClasses(let classpath: List<String>) {
     }
 
     // Compiles Java files into the folder [out] with javac, in the helper (see ZynJava.java's compile), for the Java
-    // [release] if given. Err has javac's messages
-    fn compile(out: String, classpath: List<String>, files: List<String>, release: Int?): Result<Bool, String> {
+    // [release] if given, and also as javac writes them into [raw] ("" for nowhere). Err has javac's messages
+    fn compile(out: String, classpath: List<String>, files: List<String>, release: Int?, raw: String = ""): Result<Bool, String> {
         let separator = if onWindows() { ";" } else { ":" }
-        let answer = ask("compile " + ([out, classpath.joinToString(separator), if release != null { "{release}" } else { "" }] + files).joinToString("\t")) ?? return Err(problem ?? "The Java helper stopped working")
+        let answer = ask("compile " + ([out, classpath.joinToString(separator), if release != null { "{release}" } else { "" }, raw] + files).joinToString("\t")) ?? return Err(problem ?? "The Java helper stopped working")
         if answer.get("ok")?.bool() == true {
             return Ok(true)
         }
         return Err(answer.get("errors")?.text() ?? answer.get("error")?.text() ?? "javac failed")
     }
+
+    // The names of the classes in the folder [now] that a JVM which has them from [before] (the first folder with each) can't
+    // take on
+    fn otherLayouts(now: String, before: List<String>): List<String> =
+        (ask("layouts " + ([now] + before).joinToString("\t"))?.items() ?? []).map({ c -> c.text() ?? "" })
 
     // Writes a jar [out] (see ZynJava.java's Jar), runnable unless [mainClass] is "": [sources] are "D:<folder>"
     // (files as they are), "R:<folder>" (with placeholders filled in) or "L:<jar or folder>" (a library), and options:

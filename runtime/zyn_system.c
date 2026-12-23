@@ -586,6 +586,22 @@ ZynVal zs_fn___copyFile__ss(ZynString* from, ZynString* to, int line) {
 }
 
 /* [size, when it last changed (ms), 1 for a link], or nothing if it isn't there */
+/* PWD if it's that folder (its name as the user wrote it): it's an old one's when what started this program changed folders */
+ZynVal zs_fn___currentFolder__(int line) {
+    (void)line;
+    wchar_t here[32768];
+    DWORD n = GetCurrentDirectoryW(32768, here);
+    if (n == 0 || n >= 32768) return ZYN_NULLV;
+    wchar_t given[32768];
+    wchar_t full[32768];
+    DWORD len = GetEnvironmentVariableW(L"PWD", given, 32768);
+    if (len > 0 && len < 32768) {
+        DWORD size = GetFullPathNameW(given, 32768, full, NULL);
+        if (size > 0 && size < 32768 && _wcsicmp(full, here) == 0) return zyn_v_str(narrow(given, (int)len));
+    }
+    return zyn_v_str(narrow(here, (int)n));
+}
+
 ZynVal zs_fn___fileInfo__s(ZynString* path, int line) {
     (void)line;
     ZynList* l = zyn_list_new(3);
@@ -1104,6 +1120,26 @@ ZynVal zs_fn___copyFile__ss(ZynString* from, ZynString* to, int line) {
 }
 
 /* [size, when it last changed (ms), 1 for a link], or nothing if it isn't there */
+/* PWD if it's that folder (with the links that led to it, as shells show it): it's an old one's when what started this program
+ * changed folders */
+ZynVal zs_fn___currentFolder__(int line) {
+    (void)line;
+#ifdef __wasi__
+    return ZYN_NULLV;
+#else
+    const char* given = getenv("PWD");
+    struct stat a, b;
+    if (given != NULL && given[0] == '/' && stat(given, &a) == 0 && stat(".", &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
+        return zyn_v_str(zyn_outside_text(given, (int64_t)strlen(given)));
+    }
+    char* here = getcwd(NULL, 0);
+    if (here == NULL) return ZYN_NULLV;
+    ZynString* s = zyn_outside_text(here, (int64_t)strlen(here));
+    free(here);
+    return zyn_v_str(s);
+#endif
+}
+
 ZynVal zs_fn___fileInfo__s(ZynString* path, int line) {
     (void)line;
     ZynList* l = zyn_list_new(3);

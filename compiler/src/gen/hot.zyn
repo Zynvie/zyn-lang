@@ -1,0 +1,199 @@
+// New code for a program that runs in a JVM, in the debugger (compiler/java/ZynDebug.java asks for it when the editor saves a
+// file). What the program has done so far stays, as in interp/reload.zyn: a function, method or lambda runs its new code from
+// its next call on.
+//
+// A JVM lets a loaded class have new code, but not other methods or fields. So the generator keeps every name that's still in
+// the program (it's told what's loaded: HotNames), puts what's new into classes of their own, and what's gone stays in its
+// class. A lambda is an object of a class with the variables it uses as its fields: if those changed, it's another class now,
+// and lambdas made before keep their old code.
+
+import syntax.ast.{Stmt}
+import changes.{Changes, CheckedCode}
+import check.builtins.{PRELUDE_FILE}
+import check.java.{JavaClasses}
+import gen.hotnames.{HotNames, JavaFile, fitted}
+import gen.jvm.{JvmCompiler, jvmClassName}
+import gen.jvmbuild.{compileJava}
+import gen.native.{programFiles}
+
+// How a program was compiled: [classpath] is what it's compiled with, Zyn's runtime classes too
+data HotBuild(mainName: String, basePackage: String, prelude: List<Stmt>, java: JavaClasses, classpath: List<String>, release: Int?)
+
+// A function that a thread may be running with its old code: its class and method in the JVM, and its name to show ("" for a
+// file's code outside functions). If it [callsOld] ones, it goes on calling those when they get new code
+data HotRunning(className: String, method: String, name: String, callsOld: Bool)
+
+// New code to put into the JVM: the class files in the folder [classes] (some are loaded, some aren't). Then [steps] give the
+// program's variables their new values (see zyn.runtime.Hot): "init CLASS" for a file that's new in the program, "new CLASS
+// FILE'S-CLASS" for what's new in another. [prelude] is the standard library's own class
+data HotCode(classes: String, prelude: String, steps: List<String>, running: List<HotRunning>, changed: List<String>, notes: List<String>)
+
+// A program that runs in a JVM, started with [code], which [compiler] compiled (into [firstRaw] as javac wrote it, or "" if it's
+// gone). [folder] is for its new classes. If the debugger attached to the JVM, it [mayDiffer]: maybe it runs other code
+class HotProgram(let build: HotBuild, var code: CheckedCode, var compiler: JvmCompiler, let folder: String, firstRaw: String, let mayDiffer: Bool) {
+    // The Java files that the JVM runs, by their paths
+    var files = compiler.files.map({ f -> f.path to f }).toMap()
+    // Folders of its class files as javac wrote them, the newest first
+    var raw: List<String> = if firstRaw == "" { [] } else { [firstRaw] }
+    // Every name that a lambda's or nested function's class had
+    var taken = compiler.closureNames.values.toSet()
+    var round = 0
+    // What it will be if the JVM takes the last new code
+    var next: (() -> Unit)? = null
+
+    // Compiles what the program was started with, which its new code is compiled against. (It was compiled before, but without
+    // keeping what this needs, and maybe by an earlier session)
+    fn prepare(): Result<Bool, String> {
+        if raw.isNotEmpty() {
+            return Ok(true)
+        }
+        return match compileJava(build.java, compiler.files, "{folder}/0", build.classpath, build.release, "{folder}/0/raw") {
+            Ok(_) -> {
+                raw = ["{folder}/0/raw"]
+                Ok(true)
+            }
+            Err(e) -> Err(e)
+        }
+    }
+
+    // Compiles [now] for the JVM. Err: why it can't take it on
+    fn reload(now: CheckedCode): Result<HotCode, String> {
+        match prepare() {
+            Ok(_) -> {}
+            Err(e) -> return Err(e)
+        }
+        next = null
+        let changes = Changes(code, now)
+        changes.compare({ _ -> true })
+        if changes.problems.isNotEmpty() {
+            return Err(changes.problems.distinct().joinToString("; "))
+        }
+        round += 1
+        // The lambdas and nested functions that use other variables now
+        let renamed = mutableMapOf<Int, String>()
+        var tries = 0
+        while true {
+            tries += 1
+            let closures = mutableMapOf<Int, String>()
+            for id, before in changes.olderIds {
+                let name = renamed[id] ?? compiler.closureNames[before]
+                if name != null {
+                    closures[id] = name
+                }
+            }
+            // (The standard library's have the same ids)
+            for id, name in compiler.closureNames {
+                if !changes.olderIds.containsKey(id) {
+                    closures[id] = name
+                }
+            }
+            let names = HotNames(round, files, changes.olderIds, compiler.places, compiler.letOwners, compiler.shapeOwners, compiler.tests, closures, taken, changes.otherwiseIds, changes.again)
+            let made = JvmCompiler(now.checker, build.mainName, build.basePackage)
+            made.hot = names
+            let programFiles = programFiles(now.checker, now.program, build.prelude, build.mainName)
+            made.compile(programFiles)
+            let all = files.toMutableMap()
+            for f in made.files {
+                let before = files[f.path]
+                if before == null {
+                    all[f.path] = f
+                    continue
+                }
+                match fitted(f, before) {
+                    Ok(x) -> all[f.path] = x
+                    Err(what) -> names.problems.add(problemWith(f, what))
+                }
+            }
+            if names.problems.isNotEmpty() {
+                return Err("{names.problems.distinct().joinToString("; ")}, which Java can't change while it runs")
+            }
+            let out = "{folder}/{round}-{tries}"
+            // (All of it the first time that a JVM which may run other code gets some: it refuses what doesn't fit)
+            let isFirst = mayDiffer && raw.size == 1
+            let changedFiles = all.values.toList().filter({ f -> isFirst || files[f.path] != f })
+            if changedFiles.isNotEmpty() {
+                match compileJava(build.java, changedFiles, out, raw + build.classpath, build.release, "{out}/raw") {
+                    Ok(_) -> {}
+                    Err(e) -> return Err("javac couldn't compile the generated Java (a bug in the compiler):\n{e}")
+                }
+                let others = build.java.otherLayouts("{out}/raw", raw).map({ c -> jvmClassName(c) })
+                var isAgain = false
+                for name in others {
+                    let id = made.closureClasses[name]
+                    let had = made.closureNames[id ?? 0]
+                    if id == null || had == null || tries > 3 {
+                        return Err("{name.substringAfterLast(".")} is another kind of class now, which Java can't change while it runs")
+                    }
+                    if !renamed.containsKey(id) {
+                        renamed[id] = "{had}$r{round}"
+                        isAgain = true
+                    }
+                }
+                if isAgain {
+                    continue
+                }
+            }
+            let notes = changes.notes.toMutableList()
+            for id, _ in renamed {
+                let on = (compiler.closureNames[changes.olderIds[id] ?? 0] ?? "").split("$")
+                let where = if on.size > 2 && on[0] == "lambda" && on[1] != "ext" && on[1] != "new" { " in {on[1]}()" } else { "" }
+                notes.add("A lambda{where} uses other variables now: the ones made before keep their old code")
+            }
+            let running = mutableListOf<HotRunning>()
+            for was in changes.older.values {
+                let callsOld = changes.calledOtherwise([FnDecl(was)]).isNotEmpty()
+                let place = compiler.places[was.id] ?? continue
+                if callsOld || changes.otherCode.containsKey(was.id) {
+                    running.add(HotRunning(jvmClassName(place.owner), place.name, changes.functionNames[was.id] ?? was.name, callsOld))
+                }
+            }
+            for f in changes.files {
+                let own = compiler.classes[f.file] ?? continue
+                if changes.calledOtherwise(f.before.filter({ s -> changes.isLoose(s) })).isNotEmpty() {
+                    running.add(HotRunning(jvmClassName(own), "zyn$init", "", true))
+                }
+            }
+            let steps = mutableListOf<String>()
+            for f in programFiles {
+                let own = made.classes[f.key] ?? continue
+                if names.loaded(own) == null {
+                    steps.add("init {jvmClassName(own)}")
+                } else if names.made.contains("{own}$new{round}") {
+                    steps.add("new {jvmClassName(own)}$new{round} {jvmClassName(own)}")
+                }
+            }
+            let prelude = jvmClassName(made.classes[PRELUDE_FILE] ?? "")
+            next = {
+                code = now
+                compiler = made
+                files = all
+                taken = taken.union(made.closureNames.values)
+                if changedFiles.isNotEmpty() {
+                    raw = ["{out}/raw"] + raw
+                }
+            }
+            return Ok(HotCode(if changedFiles.isEmpty() { "" } else { "{out}/classes" }, prelude, steps, running, changes.changed.distinct(), notes.distinct()))
+        }
+    }
+
+    // The JVM runs the last new code now
+    fn took() {
+        let put = next
+        next = null
+        if put != null {
+            put()
+        }
+    }
+
+    // Why [file]'s class can't be what it is now: [what] is new in it ("" if the class itself is another one)
+    fn problemWith(file: JavaFile, what: String): String {
+        let name = file.path.substringAfterLast("/").removeSuffix(".java")
+        return if what == "" {
+            "{name} is declared in another way now"
+        } else if what.startsWith("{name}(") {
+            "{name} has other constructor parameters now"
+        } else {
+            "{name} has {what.substringBefore("(").substringAfterLast(" ")} now"
+        }
+    }
+}

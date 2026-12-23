@@ -19,7 +19,8 @@ It gives `.zyn` files:
 - debugging (IntelliJ 2026.3 and newer, which has a Debug Adapter Protocol client): Debug on a run
   configuration that runs a program or its tests starts `zyn dap`, with line breakpoints (with conditions, hit
   counts and log messages) and function breakpoints, stepping, the call stack and variables, evaluating, the
-  threads and Set Value. In older versions everything else works, without Debug
+  threads and Set Value. Saving a file puts its new code into the running program (hot reload); *Reload Changed
+  Zyn Code* in the debugger's toolbar does it on request. In older versions everything else works, without Debug
 - from Zyn's language server (`zyn lsp`):
   - errors and warnings as you type, with quick fixes (Alt+Enter); unused and unreachable code grayed out,
     deprecated Java APIs struck out

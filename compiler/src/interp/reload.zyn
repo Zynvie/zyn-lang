@@ -1,0 +1,294 @@
+// Puts a program's new code into the program while it runs in the debugger (zyn dap's hotReload request; for a program on the
+// JVM, see gen/hot.zyn). What the program has done so far stays: its variables, objects, tasks and open connections. A function,
+// method or lambda runs its new code from its next call on, and a call that's running finishes with the code it started with.
+//
+// The new code's ids are all new ones, so what the checker knows of both fits in the same tables (ModuleLoader.takeOver).
+
+import syntax.ast.{Stmt, ClassNode, ImportName, isHiddenName}
+import changes.{Changes, CheckedCode, FileCode, runningNote}
+import check.modules.{ModuleLoader}
+import interp.interpreter.{Frame, Interpreter}
+import interp.values.{Env, Slot, EnumType, Fn, ZClass, ZAlias}
+
+// What a reload did: the names of what changed, and what the program won't show of it until a restart
+data Reloaded(changed: List<String>, notes: List<String>)
+
+// Whether the function that [frame] runs reads otherwise now, or is on other lines
+fn isOutdated(frame: Frame, loader: ModuleLoader): Bool {
+    var id = frame.code
+    while !loader.outdated.contains(id) {
+        id = loader.newer[id]?.id() ?? return false
+    }
+    return true
+}
+
+// [threads] are the program's tasks, itself the first
+class Reload(let threads: List<Interpreter>, let before: CheckedCode, let now: CheckedCode) {
+    let loader = threads[0].loader
+    // What runs new code here, like a new variable's value, leaves the program's tasks where they are
+    let i = Interpreter(loader, threads[0])
+    let changes = Changes(before, now)
+    let notes = changes.notes
+
+    fn run(): Result<Reloaded, String> {
+        changes.compare({ file -> i.moduleEnvs.containsKey(file) })
+        for x in changes.kept {
+            for name in changes.calledOtherwise(x.body.statements) {
+                notes.add("A lambda that isn't in the new code calls {name}, which is called in another way now")
+            }
+        }
+        checkRunning()
+        if changes.problems.isNotEmpty() {
+            return Err(changes.problems.distinct().joinToString("; "))
+        }
+        loader.takeOver(now.checker.loader)
+        loader.newer.putAll(changes.newer)
+        loader.outdated.addAll(changes.outdated)
+        loader.newerTests.putAll(changes.newerTests)
+        // What each file declares goes in before what uses it: types and functions, then imports of those, then classes (which
+        // may extend an imported one), and values last, as they run code
+        for f in changes.files {
+            declare(f)
+        }
+        for f in changes.files {
+            addImports(f)
+        }
+        for f in changes.files {
+            declareClasses(f)
+        }
+        for f in changes.files {
+            setValues(f)
+        }
+        // @Memo functions' results may be from the old code
+        let stale = i.prelude.values["__memosStale"]
+        if stale != null {
+            stale.value = true
+        }
+        return Ok(Reloaded(changes.changed.distinct(), notes.distinct()))
+    }
+
+    // The code that's running goes on as it was, which may be from before an earlier reload: it can't call what's called in
+    // another way now. (Its lambdas get their new code when they're called)
+    fn checkRunning() {
+        let goingOn = mutableListOf<String>()
+        for t in threads {
+            // (Main runs after the code outside functions)
+            let inMain = t.frames.size > 1 && t.frames[1].name == "main"
+            for k, f in t.frames {
+                let name = changes.otherCode[latest(f.code)]
+                if name != null && !goingOn.contains(name) {
+                    goingOn.add(name)
+                }
+                let body = f.body
+                if body != null {
+                    checkOld(body.statements, if f.code < 0 { "A lambda" } else { "{f.name}()" })
+                } else if k == 0 && t == threads[0] && !inMain {
+                    checkOld(before.program.filter({ s -> changes.isLoose(s) }), "The code outside functions")
+                }
+            }
+        }
+        if goingOn.isNotEmpty() {
+            notes.add(runningNote(goingOn))
+        }
+    }
+
+    fn checkOld(statements: List<Stmt>, who: String) {
+        for name in changes.calledOtherwise(statements) {
+            changes.problems.add("{who} is running, and calls {name}, which is called in another way now")
+        }
+    }
+
+    // The id that the function or lambda with [id] has now, after the reloads before this one
+    fn latest(id: Int): Int {
+        var last = id
+        while true {
+            last = loader.newer[last]?.id() ?? return last
+        }
+    }
+
+    fn envOf(f: FileCode): Env = i.moduleEnvs[f.file] ?? i.globals
+
+    // [f]'s types and functions. What's there stays the same value, which other files, lists and maps may hold, and becomes
+    // the new code
+    fn declare(f: FileCode) {
+        let env = envOf(f)
+        i.here = env
+        for s in f.now {
+            match s {
+                DataDecl(d) -> {
+                    let shape = i.constructorShape(env.values[d.name]?.value)
+                    if shape != null && shape.name == d.name {
+                        shape.fields = d.fields
+                    } else if !env.values.containsKey(d.name) {
+                        i.registerTypeName(s)
+                        i.defineType(s)
+                    }
+                }
+                EnumDecl(d) -> {
+                    let type = env.values[d.name]?.value
+                    if type is EnumType {
+                        for v in d.variants {
+                            let there = type.variants[v.name]
+                            if there == null {
+                                let made = i.variantOf(d, v, i.typeParamScope(env, d.typeParams))
+                                type.variants[v.name] = made
+                                i.defineVariant(v.name, made, d)
+                                continue
+                            }
+                            let shape = i.constructorShape(there)
+                            if shape != null {
+                                shape.fields = v.fields ?? []
+                            }
+                        }
+                    } else {
+                        forget(env, d.name)
+                        i.registerTypeName(s)
+                        i.defineType(s)
+                    }
+                }
+                ClassDecl(c) -> {
+                    let klass = env.values[c.name]?.value
+                    if klass is ZClass {
+                        klass.becomes(c)
+                    }
+                }
+                TypeAliasDecl(t) -> {
+                    let alias = env.values[t.name]?.value
+                    if alias is ZAlias {
+                        alias.decl = t
+                    } else {
+                        forget(env, t.name)
+                        i.define(env, t.name, ZAlias(t, i.typeParamScope(env, t.typeParams)), false, t.pos, null)
+                    }
+                }
+                _ -> {}
+            }
+        }
+        declareFns(f)
+    }
+
+    fn declareFns(f: FileCode) {
+        let env = envOf(f)
+        // Extension functions: each name's group gets this file's anew
+        let grouped = mutableSetOf<String>()
+        for s in f.now {
+            match s {
+                FnDecl(d) -> {
+                    let there = env.values[d.name]
+                    if d.receiver != null {
+                        let group = if there != null { i.groupOf(there.value) } else { null }
+                        if group != null && !grouped.contains(d.name) {
+                            let others = group.functions.filter({ x -> x.decl.pos.file != d.pos.file })
+                            group.functions.clear()
+                            group.functions.addAll(others)
+                        } else if group == null {
+                            forget(env, d.name)
+                        }
+                        grouped.add(d.name)
+                        i.defineFunction(d)
+                        continue
+                    }
+                    let value = there?.value
+                    if value is Fn && i.groupOf(value) == null {
+                        value.kind = i.userFn(d, i.typeParamScope(env, d.typeParams)).kind
+                        if isHiddenName(d.name) {
+                            i.hiddenFns[d.name] = env.values[d.name]
+                        }
+                    } else {
+                        forget(env, d.name)
+                        i.defineFunction(d)
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    // A name that means something else now
+    fn forget(env: Env, name: String) {
+        env.values.remove(name)
+        env.starNames.remove(name)
+    }
+
+    // The imports [f] has now: files that weren't imported before run, and names that weren't there come in
+    fn addImports(f: FileCode) {
+        let env = envOf(f)
+        i.here = env
+        for s in f.now {
+            match s {
+                ImportStmt(path, names, pos, _, false, aliases, lastPos) -> {
+                    let what = loader.importOf(path, names, lastPos, pos.file)
+                    let wanted = what.names
+                    if wanted == null {
+                        if !env.values.containsKey(aliases[path.last()]?.name ?? path.last()) {
+                            i.importModule(what.path, null, pos, aliases)
+                        }
+                        continue
+                    }
+                    let module = loader.load(what.path, pos.file).getOrNull()
+                    let from = i.moduleEnvs[module?.file ?? ""]
+                    let missing = mutableListOf<ImportName>()
+                    for n in wanted {
+                        let own = aliases[n.name]?.name ?? n.name
+                        let there = env.values[own]
+                        let value = there?.value
+                        if there == null || from == null || n.name == "*" || value is EnumType {
+                            missing.add(n)
+                        } else if from.values[n.name] != there {
+                            forget(env, own)
+                            missing.add(n)
+                        }
+                    }
+                    if missing.isNotEmpty() {
+                        i.importModule(what.path, missing, pos, aliases)
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+
+    // The classes that are new, now that the ones they extend are there
+    fn declareClasses(f: FileCode) {
+        let env = envOf(f)
+        i.here = env
+        let made = mutableListOf<ClassNode>()
+        for s in f.now {
+            match s {
+                ClassDecl(c) -> if !(env.values[c.name]?.value is ZClass) {
+                    forget(env, c.name)
+                    i.registerTypeName(s)
+                    made.add(c)
+                }
+                _ -> {}
+            }
+        }
+        i.defineClasses(made)
+    }
+
+    // [f]'s new top-level variables get their values, and so does each `let` that's only worked out from others
+    fn setValues(f: FileCode) {
+        let env = envOf(f)
+        for s in f.now {
+            match s {
+                LetStmt(d) -> {
+                    let there = env.values[d.name]
+                    if there != null && !changes.again.contains(d.id) {
+                        continue
+                    }
+                    i.here = env
+                    match i.runWhilePaused(env, [ExprStmt(d.value, d.pos, 0)]) {
+                        Ok(v) -> if there != null {
+                            there.value = v
+                            there.type = d.type
+                        } else {
+                            env.values[d.name] = Slot(v, d.mutable, d.type)
+                        }
+                        Err(e) -> notes.add("{changes.letName(d)} has no value: {e.message}")
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+}

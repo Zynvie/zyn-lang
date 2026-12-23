@@ -74,7 +74,7 @@ The first release. Zyn so far, in short:
 - made for big projects too: files are checked one by one and only again when a change can affect them, and native
   builds use every core and compile just the parts that changed
 - a debugger (`zyn dap`) for the interpreter, with going back in time, and for the JVM, including attaching to a
-  running JVM
+  running JVM. Saving a file while debugging puts its new code into the running program (hot reload)
 - an extension for VS Code and a plugin for IntelliJ IDEA (debugging in 2026.3 and newer)
 - a docs site where every example is run when it's built, with a browser playground (WebAssembly)
 - `install.sh` and `install.ps1`
