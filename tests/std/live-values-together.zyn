@@ -1,0 +1,112 @@
+// Diamonds, values read only sometimes, mistakes, effects that fail, and tasks
+import std.concurrent.{awaitAll, spawn}
+import std.signal.{Computed, Effect, Live, batch, computed, effect, signal, untracked}
+
+class Cart {
+    let prices = signal<List<Int>>([])
+    let rate = signal(0.1)
+    let total = computed { prices.value.sum().toFloat() * (1.0 + rate.value) }
+
+    fn add(price: Int) {
+        prices.update({ ps -> ps + [price] })
+    }
+}
+
+fn show(what: String, value: Live<Int>): Effect = effect { println("{what}: {value.value}") }
+
+fn main() {
+    let cart = Cart()
+    let e = effect { println("total {cart.total.value}") }
+    cart.add(10)
+    cart.add(20)
+    cart.rate.value = 0.5
+    e.stop()
+    cart.add(1)
+    println(cart.total)
+
+    // A diamond: d runs once per change
+    let a = signal(1)
+    let b = computed { a.value + 1 }
+    let c = computed { a.value * 10 }
+    var runs = 0
+    let d = computed {
+        runs += 1
+        b.value + c.value
+    }
+    let s = show("d", d)
+    a.value = 2
+    a.value = 3
+    println("runs {runs}")
+    s.stop()
+
+    // What's read may change from one time to the next
+    let on = signal(true)
+    let left = signal("L")
+    let right = signal("R")
+    effect { println(if on.value { left.value } else { right.value }) }
+    right.value = "R2"
+    on.value = false
+    left.value = "L2"
+    right.value = "R3"
+
+    // An effect that changes signals
+    let n = signal(0)
+    effect {
+        if n.value < 5 {
+            n.value += 1
+        }
+    }
+    println("n {n.value}")
+
+    // Mistakes
+    println(runCatching({ effect { n.value = n.value + 1 } }).map({ _ -> "?" }))
+    println(runCatching({ computed { n.value = 1 }.value }).map({ _ -> "?" }))
+    var self: Computed<Int>? = null
+    let loop = computed { (self?.value ?? 0) + 1 }
+    self = loop
+    println(runCatching({ loop.value }).map({ _ -> "?" }))
+
+    // One that fails doesn't keep the others from running
+    let x = signal(1)
+    effect {
+        if x.value == 2 {
+            panic("two!")
+        }
+    }
+    effect { println("x is {x.value}") }
+    println(runCatching({ x.value = 2 }).map({ _ -> "?" }))
+    x.value = 3
+    println(runCatching({ batch {
+        x.value = 4
+        panic("in the batch")
+    } }).map({ _ -> "?" }))
+
+    // Many tasks at once
+    let count = signal(0)
+    let double = computed { count.value * 2 }
+    var last = -1
+    effect { last = double.value }
+    awaitAll((1..8).toList().map({ _ -> spawn {
+        for _ in 1..50 {
+            count.update({ v -> v + 1 })
+            untracked { double.value }
+        }
+    } }))
+    println("{count.value} {double.value} {last}")
+
+    // A long chain
+    let start = signal(0)
+    var end: Live<Int> = start
+    for _ in 1..200 {
+        let before = end
+        end = computed { before.value + 1 }
+    }
+    let chain = show("end", end)
+    start.value = 1
+    chain.stop()
+    let many = (1..2000).toList().map({ i -> signal(i) })
+    let sum = computed { many.sumOf({ m -> m.value }) }
+    println(sum.value)
+    many[7].value = 0
+    println(sum.value)
+}

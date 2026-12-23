@@ -16,7 +16,7 @@ The first release. Zyn so far, in short:
   casts, and `?? return` / `?? continue` / `?? break`
 - `fn`, `let`, `var`, lambdas, extension functions and properties, operator functions, default and named arguments,
   `vararg`, the pipe operator `|>`, string interpolation, tagged strings, destructuring
-- classes, interfaces, abstract classes, `object` and companion objects, `data` types (with `copy`, and `old.diff(new)`
+- classes (with properties that have a getter and a setter), interfaces, abstract classes, `object` and companion objects, `data` types (with `copy`, and `old.diff(new)`
   for what changed, and `data Weather from "weather.json"` for types worked out from a sample file), enums that carry data, sealed interfaces, union types, anonymous records, tables
   (`table<String, Int> { name | count ... }`), distinct types, type aliases, generics with constraints (type
   arguments can be given for only the first type parameters, and the rest are worked out)
@@ -55,6 +55,7 @@ The first release. Zyn so far, in short:
 - zip files and gzip (`std.zip`), and running other programs with a time limit, environment variables of their own and
   a way to stop them
 - regular expressions that stay fast whatever the pattern, with a warning for the few that can't be
+- live values (`std.signal`): change a signal, and what's computed from it and the effects that read it follow
 - concurrency with real threads (`spawn`, channels, locks), and HTTP clients and servers with TLS, graceful
   shutdown and a test client; routes and clients that read and write data types as JSON (`router.post<NewUser>`,
   `httpGetJson<T>`, `toJsonResponse`)

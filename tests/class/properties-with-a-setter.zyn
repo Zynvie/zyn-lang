@@ -1,0 +1,101 @@
+// `var area: Int get() = ... set(value) { ... }`: setting the property runs its setter
+class Rect(var width: Int, var height: Int) {
+    var area: Int
+        get() = width * height
+        set(value) {
+            width = value / height
+        }
+
+    private var side: Int
+        get() = width
+        set(value) {
+            width = value
+            height = value
+        }
+
+    var name: String get() = "{width}x{height}"
+        set(text) {
+            let parts = text.split("x")
+            width = parts[0].toIntOrNull() ?? 0
+            height = parts[1].toIntOrNull() ?? 0
+        }
+
+    fn square(n: Int) {
+        side = n
+        this.side += 1
+        area = area
+    }
+}
+
+class Box<T>(protected var kept: T) {
+    var changes = 0
+    var value: T
+        get() = kept
+        set(new) = change(new)
+
+    fn change(new: T) {
+        kept = new
+        changes += 1
+    }
+}
+
+var MutableList<Int>.head: Int
+    get() = this[0]
+    set(value) {
+        this[0] = value
+    }
+
+object Settings {
+    var level = 1
+    var shown: String
+        get() = "level {level}"
+        set(text) {
+            level = text.length
+        }
+}
+
+data Money(cents: Int) {
+    var euros: Int
+        get() = cents / 100
+        set(value) = println("not kept: {value}")
+}
+
+class Counters {
+    companion object {
+        var made = 0
+        var shownMade: String
+            get() = "{made} made"
+            set(text) {
+                made = text.length
+            }
+    }
+}
+
+fn main() {
+    let r = Rect(2, 3)
+    r.area = 12
+    println("{r.width} {r.height} {r.area}")
+    r.area += 6
+    println("{r.width} {r.height} {r.area}")
+    r.square(4)
+    println(r.name)
+    r.name = "7x8"
+    println(r.area)
+    let b = Box("a")
+    b.value = "b"
+    b.value += "c"
+    println("{b.value} {b.changes}")
+    let n: Box<Int?> = Box(1)
+    n.value = null
+    println(n.value)
+    let xs = mutableListOf(1, 2)
+    xs.head = 5
+    xs.head *= 2
+    println(xs)
+    Settings.shown = "abc"
+    println(Settings.shown)
+    let m = Money(250)
+    m.euros += 1
+    Counters.shownMade = "four"
+    println(Counters.shownMade)
+}

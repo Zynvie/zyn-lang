@@ -1427,6 +1427,8 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     let earlyCells = mutableMapOf<Int, String>()
     // `this`: the object in a method or constructor (in [thisClass]), the receiver in an extension function
     var thisVar: JVar? = null
+    // In a lambda with a receiver: the `this`es around it, the nearest first
+    var outerThis: List<JVar> = []
     var thisType: Type? = null
     var thisClass = ""
 
@@ -1456,8 +1458,10 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     // What an expression's value is in Java: TVoid for Unit and Nothing
     fn wanted(e: Expr): JT = returnJT(typeOf(e), e.pos())
 
-    fn thisCode(at: Pos): JCode {
-        let v = thisVar ?? compileError("'this' isn't available here", at)
+    // `this`, as the node [user] uses it: it may be one further out (see ModuleLoader.outerThis)
+    fn thisCode(user: Int, at: Pos): JCode {
+        let out = jc.checker.loader.outerThis[user] ?? 0
+        let v = (if out == 0 { thisVar } else { outerThis.getOrNull(out - 1) }) ?? compileError("'this' isn't available here", at)
         return JCode(v.code, v.type, true, false)
     }
 
@@ -1472,6 +1476,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             let code = if tv.code == "this" { "{thisClass}.this" } else { tv.code }
             g.thisVar = JVar(code, tv.type, false, null)
         }
+        g.outerThis = outerThis
         g.thisType = thisType
         g.thisClass = thisClass
         return g
@@ -1946,7 +1951,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 Variable(n, _, _) -> n
                 _ -> ""
             }
-            return assignProperty(op, value, implicit, name, { thisCode(at) }, at)
+            return assignProperty(op, value, implicit, name, { thisCode(assignId, at) }, at)
         }
         var topDecl: LetDecl? = null
         match jc.checker.topRefs[assignId] {
@@ -2135,10 +2140,10 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             Variable(name, at, varId) -> {
                 let t = ch.implicitThis[varId]
                 if t != null {
-                    return property(thisCode(at), t, name, at)
+                    return property(thisCode(varId, at), t, name, at)
                 }
             }
-            ThisExpr(at, _) -> return thisCode(at)
+            ThisExpr(at, thisId) -> return thisCode(thisId, at)
             _ -> {}
         }
         return exprRaw2(e)
@@ -2677,6 +2682,10 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 g.emit("{javaTypeName(t)} {local} = {unboxText(incoming, t)};")
             }
             if receiver {
+                let around = g.thisVar
+                if around != null {
+                    g.outerThis = [around] + g.outerThis
+                }
                 g.thisVar = JVar(local, t, false, null)
                 g.thisType = plainParam(paramTypes[0])
             } else {
@@ -2828,7 +2837,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     fn defaultValue(params: List<Param>, i: Int, values: List<JCode?>, at: Pos, receiver: JVar? = null, receiverType: Type? = null): JCode {
         let d = params[i].default ?? compileError("Missing argument '{params[i].name}'", at)
         let outer = scopes.toList()
-        let outerThis = thisVar
+        let nearThis = thisVar
         let outerType = thisType
         let outerCells = cellNames
         let own = mutableMapOf<String, JVar>()
@@ -2850,7 +2859,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         curLine = outerLine
         scopes.clear()
         scopes.addAll(outer)
-        thisVar = outerThis
+        thisVar = nearThis
         thisType = outerType
         cellNames = outerCells
         return value
@@ -2948,7 +2957,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 // A property of this that holds a function: handler(x) in a method
                 let thisT = ch.implicitThis[c.id]
                 if thisT != null {
-                    return callValue(property(thisCode(c.pos), thisT, name, c.pos), c.args, callType)
+                    return callValue(property(thisCode(c.id, c.pos), thisT, name, c.pos), c.args, callType)
                 }
                 if name == "println" || name == "print" {
                     if c.args.isEmpty() {
@@ -3062,7 +3071,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
             _ -> {
                 // On this: in an extension function, `this` is an Object
-                let receiver = thisCode(c.pos)
+                let receiver = thisCode(c.id, c.pos)
                 let thisInfo = ch.classInfo(simpleName(nonNull(ch.implicitThis[c.id] ?? thisType ?? tAny)) ?? "") ?? m.owner
                 let r = if isThisCode(receiver) { receiver.text } else { "(({jc.javaClassName(thisInfo)}) ({receiver.text}))" }
                 let values = callValues([], names, positional, c.named, defaults, params, c.pos, { i, _, before -> defaultOn(r, i, before) })
@@ -3101,7 +3110,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         }
         let positional = jc.checker.packVarargs(sig, c, c.args)
         if jc.checker.implicitThis[c.id] != null {
-            let values = callValues([{ coerce(thisCode(c.pos), recvJT) }], names, positional, c.named, defaults, types, c.pos, missing)
+            let values = callValues([{ coerce(thisCode(c.id, c.pos), recvJT) }], names, positional, c.named, defaults, types, c.pos, missing)
             return result("{method}({texts(values)})", ret)
         }
         match c.callee {
@@ -3178,7 +3187,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let re = receiverExpr
         let first = mutableListOf<() -> JCode>()
         if receiverType != null && implicit {
-            first.add({ coerce(thisCode(c.pos), recvJT) })
+            first.add({ coerce(thisCode(c.id, c.pos), recvJT) })
         } else if re != null && !safe {
             first.add({ coerce(expr(re), recvJT) })
         }
@@ -3658,7 +3667,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 }
                 let implicit = jc.checker.implicitThis[c.id]
                 if implicit != null {
-                    let r = receiverText(thisCode(c.pos), implicit, m.declaring)
+                    let r = receiverText(thisCode(c.id, c.pos), implicit, m.declaring)
                     let args = javaArgs(m.params, m.varargs, c.args)
                     return invoke("{r}.{m.name}({texts(args)})", m.rawReturns, m.checked, nullable, what)
                 }
@@ -3684,13 +3693,13 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     }
 
     // The object a Java field, getter or setter is used on: obj.name, or a bare name inside a subclass
-    fn javaReceiver(target: Expr, implicit: Type?, at: Pos): JCode {
+    fn javaReceiver(target: Expr, implicit: Type?, user: Int, at: Pos): JCode {
         if implicit != null {
-            return thisCode(at)
+            return thisCode(user, at)
         }
         return match target {
             Get(obj, _, _, _, _) -> expr(obj)
-            _ -> thisCode(at)
+            _ -> thisCode(user, at)
         }
     }
 
@@ -3721,7 +3730,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
             _ -> {}
         }
-        let r = javaReceiver(e, implicit, e.pos())
+        let r = javaReceiver(e, implicit, e.id(), e.pos())
         return fromJava("{receiverText(r, recvType, f.declaring)}.{f.name}", f.raw, nullable, what)
     }
 
@@ -3739,7 +3748,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             }
             _ -> {}
         }
-        let r = javaReceiver(e, implicit, e.pos())
+        let r = javaReceiver(e, implicit, e.id(), e.pos())
         return invoke("{receiverText(r, recvType, m.declaring)}.{m.name}()", m.rawReturns, m.checked, nullable, what)
     }
 
@@ -3748,7 +3757,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         let setter = s.setter
         let implicit = jc.checker.implicitThis[assignId]
         let recvType = javaReceiverType(target, implicit, at)
-        let receiver = javaReceiver(target, implicit, at)
+        let receiver = javaReceiver(target, implicit, assignId, at)
         let r = if isThisCode(receiver) { receiver } else { temp(coerce(receiver, TObj)) }
         let raw = setter.params[0].raw
         let getter = s.getter
@@ -3770,7 +3779,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         if !f.isStatic {
             let implicit = jc.checker.implicitThis[assignId]
             let recvType = javaReceiverType(target, implicit, at)
-            let receiver = javaReceiver(target, implicit, at)
+            let receiver = javaReceiver(target, implicit, assignId, at)
             let r = if isThisCode(receiver) { receiver } else { temp(coerce(receiver, TObj)) }
             place = "{receiverText(r, recvType, f.declaring)}.{f.name}"
         }

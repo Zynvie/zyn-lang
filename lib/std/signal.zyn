@@ -1,0 +1,481 @@
+// Values that others follow: change one, and what's worked out from it changes too
+
+import std.concurrent.{Lock}
+
+// How often one effect may run after one change, before it's taken to go on for ever
+private let MOST_RUNS = 100
+
+// What a computed value or an effect read, with the version it saw
+data __Read(source: __Source, version: Int)
+
+// Collects what a computed value or an effect reads while it runs
+class __Observer {
+    let reads = mutableMapOf<Int, __Read>()
+}
+
+// What a task is doing with live values
+class __Turn {
+    // The number of calls that use this
+    var uses = 0
+    var observer: __Observer? = null
+    // The effect that's running: effects that are started meanwhile are its own
+    var owner: Effect? = null
+    // The computed values that are being worked out
+    let computing = mutableSetOf<Int>()
+    var batches = 0
+    // The effects to run once the batches are over
+    let queue = mutableMapOf<Int, Effect>()
+    // The ones being run now, the last one first
+    var round = mutableListOf<Effect>()
+    var flushing = false
+}
+
+private class Graph {
+    // Guards everything about live values, but no code of the program runs while it's held
+    let lock = Lock()
+    // Goes up when any signal gets a new value
+    var changes = 0
+    var lastId = 0
+    let turns = mutableMapOf<Int, __Turn>()
+}
+
+private let GRAPH = Graph()
+
+private fn newId(): Int {
+    GRAPH.lock.lock()
+    GRAPH.lastId += 1
+    let id = GRAPH.lastId
+    GRAPH.lock.unlock()
+    return id
+}
+
+private fn withTurn<R>(action: (__Turn) -> R): R {
+    let task = __taskId()
+    GRAPH.lock.lock()
+    let turn = GRAPH.turns[task] ?? __Turn()
+    GRAPH.turns[task] = turn
+    turn.uses += 1
+    GRAPH.lock.unlock()
+    let result = mutableListOf<R>()
+    __ensure({ result.add(action(turn)) }, {
+        GRAPH.lock.lock()
+        turn.uses -= 1
+        if turn.uses == 0 {
+            GRAPH.turns.remove(task)
+        }
+        GRAPH.lock.unlock()
+    })
+    return result[0]
+}
+
+// Runs [action] with what it reads going to [observer] (or nowhere, for null)
+private fn observed<R>(turn: __Turn, observer: __Observer?, action: () -> R): R {
+    let before = turn.observer
+    turn.observer = observer
+    let result = mutableListOf<R>()
+    __ensure({ result.add(action()) }, { turn.observer = before })
+    return result[0]
+}
+
+// Something that can be read and followed
+abstract class __Source {
+    let __id = newId()
+    // Goes up with each new value
+    var __version = 0
+    // The effects, and the computed values that are followed themselves, that read this
+    let __followers = mutableMapOf<Int, __Follower>()
+
+    // Brings the value up to date
+    abstract fn __refresh(): Unit
+
+    // The first follower came, or the last one left
+    abstract fn __follow(on: Bool): Unit
+
+    // Notes that the task's computed value or effect read this. (With the lock)
+    fn __noteRead() {
+        if GRAPH.turns.isEmpty() {
+            return
+        }
+        let reads = GRAPH.turns[__taskId()]?.observer?.reads ?? return
+        if !reads.containsKey(__id) {
+            reads[__id] = __Read(this, __version)
+        }
+    }
+}
+
+// What runs again when something it read changes: a computed value, or an effect
+interface __Follower {
+    // Adds the effects that have to be looked at to [queue]. (With the lock)
+    fn __changed(queue: MutableMap<Int, Effect>, seen: MutableSet<Int>): Unit
+}
+
+// Makes [follower] follow what's in [now] and no longer what's only in [before]. (With the lock)
+private fn followOnly(id: Int, follower: __Follower, before: Map<Int, __Read>, now: Map<Int, __Read>) {
+    for _, read in now {
+        let followers = read.source.__followers
+        if !followers.containsKey(id) {
+            followers[id] = follower
+            if followers.size == 1 {
+                read.source.__follow(true)
+            }
+        }
+    }
+    for key, read in before {
+        if !now.containsKey(key) {
+            let followers = read.source.__followers
+            if followers.containsKey(id) {
+                followers.remove(id)
+                if followers.isEmpty() {
+                    read.source.__follow(false)
+                }
+            }
+        }
+    }
+}
+
+// Whether something in [reads] has another value than when it was read
+private fn outdated(reads: Map<Int, __Read>): Bool {
+    for _, read in reads {
+        read.source.__refresh()
+        GRAPH.lock.lock()
+        let version = read.source.__version
+        GRAPH.lock.unlock()
+        if version != read.version {
+            return true
+        }
+    }
+    return false
+}
+
+// Runs the effects that wait, unless a batch or an effect is still going on: they run once it ends
+private fn flush(turn: __Turn) {
+    if turn.batches > 0 || turn.flushing || (turn.queue.isEmpty() && turn.round.isEmpty()) {
+        return
+    }
+    turn.flushing = true
+    var done = false
+    __ensure({
+        let runs = mutableMapOf<Int, Int>()
+        while true {
+            if turn.round.isEmpty() {
+                if turn.queue.isEmpty() {
+                    break
+                }
+                // In the order they were started, so an effect runs before the ones it started, which it stops
+                turn.round = turn.queue.values.sortedByDescending({ e -> e.__id }).toMutableList()
+                turn.queue.clear()
+            }
+            let next = turn.round.removeLast()
+            let count = (runs[next.__id] ?? 0) + 1
+            if count > MOST_RUNS {
+                turn.round.clear()
+                turn.queue.clear()
+                panic("This effect changes a value that it reads itself, so it would run for ever")
+            }
+            runs[next.__id] = count
+            next.__run(turn, false)
+        }
+        done = true
+    }, {
+        turn.flushing = false
+        // One of them failed: the others still run
+        if !done {
+            flush(turn)
+        }
+    })
+}
+
+// A value that can be followed: a signal, or a value computed from others. [value] in a computed { } or an effect { }
+// makes that run again when this changes.
+abstract class Live<T> : __Source() {
+    // The value now
+    let value: T get() = __get()
+
+    abstract fn __get(): T
+
+    // Runs [action] with the value before and the new one each time this changes, until stop() is called on what this
+    // returns
+    fn onChange(action: (T, T) -> Unit): Effect {
+        let last = mutableListOf(untracked({ __get() }))
+        return effect({
+            let now = __get()
+            let before = last[0]
+            if now != before {
+                last[0] = now
+                untracked({ action(before, now) })
+            }
+        })
+    }
+
+    fn toString(): String = "{__get()}"
+}
+
+// A value that can be changed, made by signal(...)
+class Signal<T>(private var current: T) : Live<T>() {
+    // The value now. Setting it to another one runs what follows it: the effects that read it, also through computed
+    // values, have run when that's done. Setting it to an equal value does nothing.
+    var value: T
+        get() = __get()
+        set(value) {
+            __set(value, null)
+        }
+
+    // Changes the value to what [change] makes of it. No change of another task in between is lost, unlike with
+    // `count.value += 1`
+    fn update(change: (T) -> T): Unit {
+        while true {
+            GRAPH.lock.lock()
+            let version = __version
+            let old = current
+            GRAPH.lock.unlock()
+            if __set(untracked({ change(old) }), version) {
+                break
+            }
+        }
+    }
+
+    // False if it has another version than [version] by now, so nothing was changed
+    private fn __set(value: T, version: Int?): Bool {
+        GRAPH.lock.lock()
+        let old = current
+        GRAPH.lock.unlock()
+        let same = old == value
+        return withTurn({ turn ->
+            if turn.computing.isNotEmpty() {
+                panic("A computed value can't change a signal, as it's only worked out when it's read. Use effect \{ ... } for that")
+            }
+            GRAPH.lock.lock()
+            let fits = version == null || version == __version
+            if fits && !same {
+                current = value
+                __version += 1
+                GRAPH.changes += 1
+                let seen = mutableSetOf<Int>()
+                for _, follower in __followers {
+                    follower.__changed(turn.queue, seen)
+                }
+            }
+            GRAPH.lock.unlock()
+            flush(turn)
+            fits
+        })
+    }
+
+    override fn __get(): T {
+        GRAPH.lock.lock()
+        __noteRead()
+        let now = current
+        GRAPH.lock.unlock()
+        return now
+    }
+
+    override fn __refresh() {}
+
+    override fn __follow(on: Bool) {}
+}
+
+// A value worked out from others, made by computed { ... }
+class Computed<T>(private let make: () -> T) : Live<T>(), __Follower {
+    private let made = mutableListOf<T>()
+    // What it was worked out from
+    private var reads: Map<Int, __Read> = mapOf<Int, __Read>()
+    // It's up to date with this many changes
+    private var checked = -1
+
+    override fn __get(): T {
+        __refresh()
+        GRAPH.lock.lock()
+        __noteRead()
+        let now = made[0]
+        GRAPH.lock.unlock()
+        return now
+    }
+
+    override fn __refresh() {
+        GRAPH.lock.lock()
+        let changes = GRAPH.changes
+        let known = checked
+        let from = reads
+        GRAPH.lock.unlock()
+        if known == changes {
+            return
+        }
+        withTurn({ turn ->
+            if turn.computing.contains(__id) {
+                panic("This computed value needs itself to be worked out")
+            }
+            if known == -1 || outdated(from) {
+                work(turn, changes)
+            } else {
+                GRAPH.lock.lock()
+                if changes > checked {
+                    checked = changes
+                }
+                GRAPH.lock.unlock()
+            }
+        })
+    }
+
+    // (Two tasks may do this at the same time: that's no more than work done twice)
+    private fn work(turn: __Turn, changes: Int) {
+        let observer = __Observer()
+        turn.computing.add(__id)
+        let result = mutableListOf<T>()
+        __ensure({ result.add(observed(turn, observer, make)) }, { turn.computing.remove(__id) })
+        GRAPH.lock.lock()
+        let before = made.toList()
+        GRAPH.lock.unlock()
+        let same = before.isNotEmpty() && before[0] == result[0]
+        GRAPH.lock.lock()
+        if changes >= checked {
+            if !same {
+                made.clear()
+                made.add(result[0])
+                __version += 1
+            }
+            if __followers.isNotEmpty() {
+                followOnly(__id, this, reads, observer.reads)
+            }
+            reads = observer.reads
+            checked = changes
+        }
+        GRAPH.lock.unlock()
+    }
+
+    override fn __follow(on: Bool) {
+        if on {
+            followOnly(__id, this, mapOf<Int, __Read>(), reads)
+        } else {
+            followOnly(__id, this, reads, mapOf<Int, __Read>())
+        }
+    }
+
+    override fn __changed(queue: MutableMap<Int, Effect>, seen: MutableSet<Int>) {
+        if seen.add(__id) {
+            for _, follower in __followers {
+                follower.__changed(queue, seen)
+            }
+        }
+    }
+}
+
+// Code that runs again when something it read changes, started by effect { ... }
+class Effect(private let action: () -> Unit) : __Follower {
+    let __id = newId()
+    private var reads: Map<Int, __Read> = mapOf<Int, __Read>()
+    private var running = false
+    // Something changed while it ran
+    private var again = false
+    private var stopped = false
+    // The effects it started: they stop when it runs again, as it starts them again then
+    private var started = mutableListOf<Effect>()
+
+    // Stops it: it won't run again
+    fn stop(): Unit {
+        GRAPH.lock.lock()
+        stopped = true
+        followOnly(__id, this, reads, mapOf<Int, __Read>())
+        reads = mapOf<Int, __Read>()
+        GRAPH.lock.unlock()
+        stopStarted()
+    }
+
+    private fn stopStarted() {
+        let old = started
+        started = mutableListOf<Effect>()
+        for e in old {
+            e.stop()
+        }
+    }
+
+    fn __starts(other: Effect) {
+        started.add(other)
+    }
+
+    // Runs it if something it read has changed, or the [first] time
+    fn __run(turn: __Turn, first: Bool) {
+        GRAPH.lock.lock()
+        let busy = running
+        let over = stopped
+        if busy {
+            // Another task is running it, and runs it again
+            again = true
+        } else if !over {
+            running = true
+            again = false
+        }
+        let from = reads
+        let changes = GRAPH.changes
+        GRAPH.lock.unlock()
+        if busy || over {
+            return
+        }
+        let observer = __Observer()
+        var ran = false
+        __ensure({
+            if first || observed(turn, null, { outdated(from) }) {
+                ran = true
+                stopStarted()
+                let owner = turn.owner
+                turn.owner = this
+                __ensure({ observed(turn, observer, action) }, { turn.owner = owner })
+            }
+        }, {
+            GRAPH.lock.lock()
+            running = false
+            if ran && !stopped {
+                followOnly(__id, this, reads, observer.reads)
+                reads = observer.reads
+            }
+            // What it read may have changed before it was followed
+            if !stopped && (again || (ran && GRAPH.changes != changes)) {
+                turn.queue[__id] = this
+            }
+            GRAPH.lock.unlock()
+        })
+    }
+
+    override fn __changed(queue: MutableMap<Int, Effect>, seen: MutableSet<Int>) {
+        if !stopped {
+            queue[__id] = this
+        }
+    }
+}
+
+// A value that others can follow. Read and change it with `value`:
+//
+//     let count = signal(1)
+//     let double = computed { count.value * 2 }
+//     effect { println("{count.value} doubled is {double.value}") }
+//     count.value = 5    // prints 5 doubled is 10
+fn signal<T>(value: T): Signal<T> = Signal(value)
+
+// A value worked out from signals and other computed values. It's worked out when it's read, and only again after
+// something it read has changed.
+fn computed<T>(make: () -> T): Computed<T> = Computed(make)
+
+// Runs [action] now, and again each time something it read has changed, until stop() is called on what this returns.
+// Changes made in it are followed too. An effect that's started in another one stops when that one runs again.
+fn effect(action: () -> Unit): Effect {
+    let made = Effect(action)
+    withTurn({ turn ->
+        turn.owner?.__starts(made)
+        // (Also in a batch, it runs now)
+        __ensure({ made.__run(turn, true) }, { flush(turn) })
+    })
+    return made
+}
+
+// Makes several changes at once: the effects run once, when [block] is done
+fn batch<R>(block: () -> R): R = withTurn({ turn ->
+    turn.batches += 1
+    let result = mutableListOf<R>()
+    __ensure({ result.add(block()) }, {
+        turn.batches -= 1
+        flush(turn)
+    })
+    result[0]
+})
+
+// Runs [block] without following what it reads: a change to that won't run the computed value or effect this is in again
+fn untracked<R>(block: () -> R): R = withTurn({ turn -> observed(turn, null, block) })

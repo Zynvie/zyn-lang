@@ -338,6 +338,8 @@ class Inspector(
     let fixes = mutableMapOf<String, List<Fix>>()
     // The match patterns that can't match anything, as the ones before them match everything (set by the checker)
     var deadPatterns: Map<Pos, Bool> = mapOf()
+    // Whether an assignment calls a setter, which may do anything, by the assignment's id (set by the checker)
+    var callsSetter: (Int) -> Bool = { _ -> false }
     // The declarations marked @Deprecated, by their position (set by the checker)
     var deprecations: Map<Pos, Deprecation> = mapOf()
 
@@ -986,11 +988,13 @@ class Inspector(
                     localVars.add(d)
                 }
             }
-            AssignStmt(target, op, value, at, _) -> {
+            AssignStmt(target, op, value, at, id) -> {
                 expr(target)
                 expr(value)
                 topParens(value, false)
-                assignment(target, op, value, at)
+                if !callsSetter(id) {
+                    assignment(target, op, value, at)
+                }
             }
             ExprStmt(e, _, _) -> {
                 if !valueUsed && isPure(e) && !reported.containsKey(e.id()) {

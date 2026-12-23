@@ -371,6 +371,9 @@ fn formatGapOnly(chars: List<Char>): String {
 //         get() = width * height
 fn isGetterLine(tokens: List<Token>, code: List<Int>, i: Int): Bool {
     let at = { k: Int -> tokens[code[k]].type }
+    if i > 0 && isSetterLine(tokens, code, i) {
+        return true
+    }
     if i == 0 || i + 3 >= code.size || tokens[code[i]].text != "get" || at(i + 1) != LPAREN || at(i + 2) != RPAREN || (at(i + 3) != EQ && at(i + 3) != LBRACE) {
         return false
     }
@@ -385,6 +388,35 @@ fn isGetterLine(tokens: List<Token>, code: List<Int>, i: Int): Bool {
         k -= 1
     }
     return false
+}
+
+// At the `set` of a property's setter, below its getter:
+//     var width: Int
+//         get() = size.first
+//         set(value) { ... }
+fn isSetterLine(tokens: List<Token>, code: List<Int>, i: Int): Bool {
+    let at = { k: Int -> tokens[code[k]].type }
+    if i + 4 >= code.size || tokens[code[i]].text != "set" || at(i + 1) != LPAREN || at(i + 2) != IDENTIFIER {
+        return false
+    }
+    // Back over the getter's `{ ... }` to the start of its line
+    var k = i - 1
+    var depth = 0
+    while k >= 0 {
+        if at(k) == RBRACE {
+            depth += 1
+        } else if at(k) == LBRACE {
+            depth -= 1
+        }
+        if depth == 0 && (k == 0 || tokens[code[k - 1] + 1].type == NEWLINE) {
+            break
+        }
+        k -= 1
+    }
+    if k < 0 {
+        return false
+    }
+    return isGetterLine(tokens, code, k) || (at(k) != IDENTIFIER && (k..<i).any({ j -> at(j) == VAR }) && (k..<i).any({ j -> tokens[code[j]].text == "get" && at(j + 1) == LPAREN && at(j + 2) == RPAREN }))
 }
 
 // A line starting with one of these continues the line before

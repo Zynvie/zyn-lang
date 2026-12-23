@@ -205,6 +205,13 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
     // Words that are keywords only where they're used as one: `operator fn`, `vararg xs: Int`, `x as Int`,
     // `get() = ...` and `init { }`
     let all = a.tokens ?? []
+    // `set(value) { ... }` under a property's getter
+    for s in a.program ?? [] {
+        match s {
+            FnDecl(f) if f.name.startsWith("__set_") -> put(f.pos.line, f.pos.col, 3, "keyword", [])
+            _ -> {}
+        }
+    }
     for i in 0..<all.size {
         let t = all[i]
         if t.type != IDENTIFIER {

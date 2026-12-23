@@ -350,6 +350,20 @@ println(Rect(3, 4).area)
 println("hey".shouted)
 ```
 
+One that can be set too is a `var`, with a `set(value)` after its getter, like a [property in a class](classes.md#properties-with-a-getter):
+
+```zyn
+var MutableList<Int>.first: Int
+    get() = this[0]
+    set(value) {
+        this[0] = value
+    }
+
+let numbers = mutableListOf(1, 2, 3)
+numbers.first = 10
+println(numbers)
+```
+
 Another file's extension functions are imported by name, like its other functions (`import text.{shout}`). The ones a module declares for its own types are the exception: they come with the type, like members, so `json.stringify()` works on any [std.json](stdlib.md) `Json` without importing `stringify`.
 
 ## Operator functions

@@ -161,6 +161,7 @@ println(readFile("circle.txt").unwrap())
 | `std.time` | `now`, `today`, `localNow`, `utcNow`, `sleep`, `measureTime`, `seconds` and the other units, `parseDate`, `parseDateTime`, `parseInstant`, `Duration`, `Instant`, `Date`, `DateTime`, `Weekday` ([guide](time.md)) |
 | `std.random` | `randomInt`, `randomFloat`, `randomBool`, `random`, `shuffled`, `shuffle`, `randomUuid`, `Random` ([guide](random.md)) |
 | `std.concurrent` | `spawn`, `awaitAll`, `mapConcurrently`, `cpuCount`, `Task`, `Lock`, `Condition`, `Channel`, `AtomicInt` ([guide](concurrent.md)) |
+| `std.signal` | `signal`, `computed`, `effect`, `batch`, `untracked`, `Live`, `Signal`, `Computed`, `Effect` ([guide](live-values.md)) |
 | `std.http` | `httpGet`, `httpPost`, `httpRequest`, `startServer`, `serve`, `textResponse`, `htmlResponse`, `jsonResponse`, `urlEncode`, `urlDecode`, `HttpResponse`, `HttpRequest` ([guide](http.md)) |
 | `std.cli` | `CommandLine`, `ParsedArgs`, `parseArgs`, `parseArgsOrExit` ([guide](command-line.md#reading-options)) |
 | `std.log` | `logDebug`, `logInfo`, `logWarn`, `logError`, `setLogLevel`, `Logger`, `LogLevel` ([guide](logging.md)) |

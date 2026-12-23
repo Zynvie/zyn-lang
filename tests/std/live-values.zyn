@@ -1,0 +1,49 @@
+// std.signal: computed values and effects follow the signals they read
+import std.signal.{batch, computed, effect, signal, untracked}
+
+data Point(x: Int, y: Int)
+
+fn main() {
+    let count = signal(1)
+    var works = 0
+    let double = computed {
+        works += 1
+        count.value * 2
+    }
+    println("{count} {double} {works}")
+    println("{double.value} {works}")
+    let shown = effect { println("{count.value} doubled is {double.value}") }
+    count.value = 5
+    count.value = 5
+    count.value += 1
+    println(works)
+    let big = computed { count.value > 10 }
+    effect { println("big: {big.value}") }
+    count.value = 7
+    count.value = 20
+    count.value = 21
+    shown.stop()
+    count.value = 3
+    batch {
+        count.value = 100
+        count.value = 1
+        count.value = 50
+        println("in the batch: {double.value}")
+    }
+    let other = signal(Point(1, 2))
+    let sub = other.onChange({ old, new -> println("{old} -> {new}") })
+    other.value = Point(1, 2)
+    other.value = other.value.copy(x = 5)
+    other.update({ p -> p.copy(y = p.y + 1) })
+    sub.stop()
+    other.value = Point(0, 0)
+    effect {
+        println("x {other.value.x} count {untracked({ count.value })}")
+        effect { println("  inner y {other.value.y} {count.value}") }
+    }
+    count.value = 9
+    other.value = Point(3, 3)
+    let name = signal<String?>(null)
+    effect { println(name.value ?? "nobody") }
+    name.value = "Ada"
+}

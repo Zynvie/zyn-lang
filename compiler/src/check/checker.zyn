@@ -56,7 +56,8 @@ data FnContext(name: String, returnType: Type, isLambda: Bool, inferring: Bool, 
 // What a name refers to: a symbol, or a member of `this`
 enum Resolved {
     SymRef(sym: Sym)
-    MemberRef(thisType: Type, name: String)
+    // [out]: how many nearer `this`es there are, that don't have it
+    MemberRef(thisType: Type, name: String, out: Int)
 }
 
 // A method found on a class type, with the class's type arguments
@@ -356,6 +357,8 @@ class Checker(let loader: ModuleLoader) {
     let javaFields = mutableMapOf<Int, JField>()
     // Java getters read like properties: event.player → getPlayer(), player.isOp → isOp(). Get or Variable → the getter
     let javaGetters = mutableMapOf<Int, JMethod>()
+    // The types of the properties that are assigned to, by the position of their names, for hovers
+    let targetTypes = mutableMapOf<Pos, Type>()
     // Java setters set like properties: date.time = 0 → setTime(0). By the AssignStmt's id
     let javaSetters = mutableMapOf<Int, JavaSetter>()
     // Where a Java class is named (as a type or a value) -> its full name
@@ -932,6 +935,11 @@ class Checker(let loader: ModuleLoader) {
             }, uses[file] ?? mutableMapOf())
             inspector.deadPatterns = deadPatterns
             inspector.deprecations = deprecatedDecls
+            inspector.callsSetter = { id -> match loader.operatorStmts[id] {
+                null -> false
+                AssignStmt(_, _, _, _, _) -> false
+                _ -> true
+            } }
             inspector.run(p)
             found.addAll(inspector.problems)
             for at, endId in inspector.ends {
@@ -2069,7 +2077,6 @@ class Checker(let loader: ModuleLoader) {
             for s in supertypesOf(n) {
                 addAllNew(names, memberNames(s))
             }
-            return names
         }
         let javaC = javaClassOf(n)
         if javaC != null {
@@ -3723,8 +3730,9 @@ class Checker(let loader: ModuleLoader) {
             Variable(name, namePos, targetId) -> {
                 let resolved = resolve(name)
                 match resolved {
-                    MemberRef(thisType, _) -> {
+                    MemberRef(thisType, _, out) -> {
                         implicitThis[assignId] = thisType
+                        noteOuterThis(assignId, out)
                         define(namePos, memberPos(thisType, name), name)
                         let p = quietProperty(thisType, name)
                         if p != null {
@@ -3898,6 +3906,9 @@ class Checker(let loader: ModuleLoader) {
             checkExpr(value)
             return
         }
+        if isData(o) && dataOf(zynType(simpleName(o) ?? ""))?.fields?.any({ f -> f.name == name }) != true && setProperty(obj, o, name, op, value, at, assignId) {
+            return
+        }
         if isData(o) {
             let what = if isRecordName(simpleName(o) ?? "") { "records" } else { "data types" }
             error("Fields of {what} can't be changed. Use copy({name} = ...) to make a changed copy", at)
@@ -3940,10 +3951,13 @@ class Checker(let loader: ModuleLoader) {
             }
         }
         if found == null {
-            error("{show(o)} has no property '{name}'", at)
-            checkExpr(value)
+            if !setProperty(obj, o, name, op, value, at, assignId) {
+                error("{show(o)} has no property '{name}'", at)
+                checkExpr(value)
+            }
             return
         }
+        targetTypes[at] = found.type
         if !found.prop.mutable {
             error("Cannot change '{name}' because it was declared with 'let'. Use 'var' if it needs to change", at)
         }
@@ -3955,11 +3969,47 @@ class Checker(let loader: ModuleLoader) {
             if target != null {
                 let receiver = match target {
                     Get(obj, _, _, _, _) -> obj
-                    _ -> ThisExpr(at, nextId())
+                    _ -> thisFor(assignId, at)
                 }
                 whereAssign(propConds(found.prop, receiver), target, op, value, assignPos ?? at, assignId)
             }
         }
+    }
+
+    // `box.width = 5` for a property with a getter: a call of its setter, __set_width(5). False if there's no such property
+    fn setProperty(obj: Expr?, o: Type, name: String, op: Token, value: Expr, at: Pos, id: Int): Bool {
+        let fits = { sig: Sig -> receiverFits(o, sig.receiver ?? tUnit, sig) }
+        if !extensionsOn(o, name).any({ sig -> sig.decl?.isProperty == true && fits(sig) }) {
+            return false
+        }
+        if !extensionsOn(o, "__set_{name}").any(fits) {
+            error("'{name}' is worked out by its getter each time it's read, so there's nothing to set. To run code when it's set, make it a 'var' with a setter below the getter, like: set(value) \{ ... }", at)
+            checkExpr(value)
+            return true
+        }
+        let receiver = obj ?? thisFor(id, at)
+        if obj == null {
+            checkExpr(receiver)
+        }
+        let read = Get(receiver, name, at, false, nextId())
+        let type = checkSynthetic(read, [receiver])
+        let newType = assignedType(op, value, type)
+        if !assignable(newType, type) {
+            error("'{name}' has type {show(type)}, so it can't hold {showValue(newType)}", value.pos())
+            return true
+        }
+        // `box.width += 1` is box.width = box.width + 1
+        let newValue = if op.type == EQ { value } else { Binary(read, arithmeticToken(op), value, op.pos, nextId()) }
+        let call = Call(CallNode(Get(receiver, "__set_{name}", at, false, nextId()), [newValue], at, [], [], [], nextId()))
+        loader.operatorStmts[id] = ExprStmt(call, assignPos ?? at, nextId())
+        checkSynthetic(call, [receiver, value])
+        targetTypes[at] = type
+        // The property's name is written here, so editors can go to it
+        operatorPositions.remove(at)
+        operatorDefinitions.remove(at)
+        let property = extensionsOn(o, name).find({ sig -> sig.decl?.isProperty == true && fits(sig) })
+        define(at, property?.decl?.pos, name)
+        return true
     }
 
     // The type a variable gets from `=`, `+=`, ...
@@ -4027,6 +4077,10 @@ class Checker(let loader: ModuleLoader) {
         }
         let t = checkExpr(value, if isUnit { null } else { expected })
         if isUnit && norm(t) != tUnit {
+            if ctx.name.startsWith("__set_") {
+                error("A setter has no value to return, so 'return' stands alone in it", value.pos())
+                return
+            }
             error("'{ctx.name}' has no return type, so it can't return a value. Add one: fn {ctx.name}(...): {show(t)}", value.pos())
         } else if !assignable(t, expected) {
             error("'{ctx.name}' must return {show(expected)}, but got {showValue(t)}", value.pos())
@@ -4399,8 +4453,8 @@ class Checker(let loader: ModuleLoader) {
             checkStatement(stmt)
             tNothing
         }
-        ThisExpr(at, _) -> {
-            let t = thisType()
+        ThisExpr(at, thisId) -> {
+            let t = thisType(loader.outerThis[thisId] ?? 0)
             if t == null {
                 error(if inConstructorDefaults { "A constructor's defaults can't use 'this': they're worked out before the object is made" } else { "'this' can only be used inside a class or extension function" }, at)
                 ErrorType
@@ -4459,16 +4513,36 @@ class Checker(let loader: ModuleLoader) {
         return args[0]
     }
 
-    fn thisType(): Type? {
+    // The type of `this`, or of the one [out] further out
+    fn thisType(out: Int = 0): Type? {
         var s: Scope? = scope
+        var left = out
         while s != null {
             let t = s.thisType
             if t != null {
-                return t
+                if left == 0 {
+                    return t
+                }
+                left -= 1
             }
             s = s.parent
         }
         return null
+    }
+
+    fn noteOuterThis(id: Int, out: Int) {
+        if out > 0 {
+            loader.outerThis[id] = out
+        } else {
+            loader.outerThis.remove(id)
+        }
+    }
+
+    // `this`, as the bare name, call or assignment [id] uses it
+    fn thisFor(id: Int, at: Pos): Expr {
+        let made = ThisExpr(at, nextId())
+        noteOuterThis(made.id(), loader.outerThis[id] ?? 0)
+        return made
     }
 
     fn currentClass(): ClassInfo? {
@@ -4633,6 +4707,7 @@ class Checker(let loader: ModuleLoader) {
     // ([useId] is the variable's, if it's one in the program)
     fn resolve(name: String, useId: Int = 0): Resolved? {
         var s: Scope? = scope
+        var out = 0
         while s != null {
             let sym = s.known[name] ?? s.symbols[name]
             if sym != null {
@@ -4645,7 +4720,10 @@ class Checker(let loader: ModuleLoader) {
                     loader.functionsPastThis.add(useId)
                     return SymRef(nearer)
                 }
-                return MemberRef(t, name)
+                return MemberRef(t, name, out)
+            }
+            if t != null {
+                out += 1
             }
             s = s.parent
         }
@@ -5493,15 +5571,16 @@ class Checker(let loader: ModuleLoader) {
             }))
         }
         match resolved {
-            MemberRef(thisType, _) -> {
+            MemberRef(thisType, _, out) -> {
                 implicitThis[varId] = thisType
+                noteOuterThis(varId, out)
                 define(at, memberPos(thisType, name), name)
                 recordJavaField(varId, thisType, name)
                 checkMemberAccess(thisType, name, at)
                 let p = memberProperty(thisType, name, at)
                 if p == null {
                     // An extension property of `this`, like `size` in another extension of the same type
-                    let self = ThisExpr(at, nextId())
+                    let self = thisFor(varId, at)
                     checkExpr(self)
                     let viaGetter = extensionProperty(self, thisType, name, at, false, varId)
                     if viaGetter != null {
@@ -6288,9 +6367,13 @@ class Checker(let loader: ModuleLoader) {
                 let self = owner.thisType ?? return null
                 return if immutableProperty(self, name) { StablePath("this.{name}", selfOf(owner)) } else { null }
             }
-            ThisExpr(_, _) -> {
+            ThisExpr(_, thisId) -> {
                 var s = scope
-                while s.thisType == null {
+                var left = loader.outerThis[thisId] ?? 0
+                while s.thisType == null || left > 0 {
+                    if s.thisType != null {
+                        left -= 1
+                    }
                     s = s.parent ?? return null
                 }
                 return StablePath("this", selfOf(s))
@@ -8133,10 +8216,11 @@ class Checker(let loader: ModuleLoader) {
                 let resolved = resolve(name, varId)
                 match resolved {
                     // A method of `this`, called by name: speak()
-                    MemberRef(thisType, _) -> {
+                    MemberRef(thisType, _, out) -> {
                         implicitThis[call.id] = thisType
+                        noteOuterThis(call.id, out)
                         define(namePos, memberPos(thisType, name), name)
-                        return methodCall(ThisExpr(namePos, nextId()), name, false, namePos, call, thisType)
+                        return methodCall(thisFor(call.id, namePos), name, false, namePos, call, thisType)
                     }
                     SymRef(sym) -> {
                         define(namePos, declPos(sym), name)

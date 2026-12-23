@@ -5,7 +5,7 @@
 
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{RUN_MAIN, labels, isDeclaration, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, text}
-import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, isStdCode}
+import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, traceFnName, isStdCode}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
 import std.io.{inputReady, readInput, readLine}
@@ -742,12 +742,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         return if p != null { lookup(p, name) } else { null }
     }
 
-    // The nearest scope that has a `this`
-    fn findThis(scope: Env): Env? {
+    // The nearest scope that has a `this`, or the one [out] further
+    fn findThis(scope: Env, out: Int = 0): Env? {
         var current: Env? = scope
+        var left = out
         while current != null {
             if current.hasThis {
-                return current
+                if left == 0 {
+                    return current
+                }
+                left -= 1
             }
             current = current.parent
         }
@@ -1625,14 +1629,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         tick()
         let owner = closure.ownerClass
         trace[trace.size - 1].pos = pos
-        trace.add(Running(if name == "<lambda>" || name == RECEIVER_LAMBDA { "lambda" } else if owner != null { "{traceTypeName(owner.name)}.{name}" } else { name }, pos))
+        trace.add(Running(if name == "<lambda>" || name == RECEIVER_LAMBDA { "lambda" } else if owner != null { "{traceTypeName(owner.name)}.{name}" } else { traceFnName(name) }, pos))
         let depth = frames.size
         if debugger != null {
             // (The program's own frame doesn't move to the prelude's code, which sets up objects as it starts)
             if depth > 1 || (depth == 1 && pos.file != PRELUDE_FILE) {
                 frames[depth - 1].pos = pos
             }
-            frames.add(Frame(name, scope, pos))
+            frames.add(Frame(traceFnName(name), scope, pos))
         }
         let outerDefers = defers.size
         let value = executeBlock(body, scope)
@@ -2208,8 +2212,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 result.values[0]
             }
-            ThisExpr(pos, _) -> {
-                let scope = findThis(here)
+            ThisExpr(pos, thisId) -> {
+                let scope = findThis(here, loader.outerThis[thisId] ?? 0)
                 if scope == null {
                     err("'this' can only be used inside a class or extension function", pos)
                 }

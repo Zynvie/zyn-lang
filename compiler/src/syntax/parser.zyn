@@ -152,6 +152,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     // The class whose body is being parsed, and whether it's abstract (it can have abstract methods)
     var className = ""
+    // Whether that's an object, whose class is named __Object_...
+    var inObject = false
     var inAbstractClass = false
 
     // The block depth of the function body being parsed, where `defer` can go (-1: none, like in a lambda)
@@ -821,6 +823,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     fn objectDeclaration(keyword: Token, companionOf: String?): Stmt {
         let outerClass = className
         let outerAbstract = inAbstractClass
+        let wasInObject = inObject
+        inObject = true
         let made = if companionOf != null {
             // `companion object \{ ... \}`: the name is made up, so the class parses with the next token as its name
             classDeclaration(keyword, false, false, false, "__companion_{companionOf}")
@@ -829,6 +833,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         className = outerClass
         inAbstractClass = outerAbstract
+        inObject = wasInObject
         let decl = match made {
             ClassDecl(d) -> d
             _ -> return made
@@ -1045,7 +1050,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         }
         let receiver = receiverType()
         if receiver != null {
-            return extensionProperty(keyword, mutable, receiver)
+            let made = extensionProperty(keyword, mutable, receiver)
+            pending.addAll(setters.map({ f -> FnDecl(f) }))
+            setters.clear()
+            return made
         }
         let name = consume(IDENTIFIER, "Expected a variable name after '{keyword.text}'")
         let type = if matches(COLON) { typeRef() } else { null }
@@ -1064,13 +1072,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     }
 
     // `let Int.seconds: Duration get() = Duration(this * 1_000_000_000)`: a property added to a type, worked out
-    // by its getter each time it's read. It's a fn without parameters that's used without parentheses
+    // by its getter each time it's read. It's a fn without parameters that's used without parentheses. A `var` also has
+    // a `set(value) { ... }`, which runs when it's given a value: the hidden fn __set_name(value)
     fn extensionProperty(keyword: Token, mutable: Bool, receiver: TypeRef): Stmt {
         let name = consume(IDENTIFIER, "Expected a property name after the '.'")
         let typeParams = typeParameters()
-        if mutable {
-            problem("An extension property can't be a 'var': it has nothing to store a value in", keyword.pos)
-        }
         if blockDepth > 0 {
             problem("Extension properties must be declared at the top level of a file", keyword.pos)
         }
@@ -1088,6 +1094,59 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         advance()
         consume(LPAREN, "Expected '(' after 'get'")
         consume(RPAREN, "Expected ')' after 'get('")
+        let getter = accessorBody()
+        let at = setterAt(current)
+        if at == null {
+            if mutable {
+                problem("'{name.text}' has nothing to store a value in, so a 'var' needs a setter after its getter, like: set(value) \{ ... }", keyword.pos)
+            }
+        } else {
+            current = at
+            let word = advance()
+            if !mutable {
+                problem("'{name.text}' has a setter, so it's a 'var'", keyword.pos)
+            }
+            advance()
+            let value = consume(IDENTIFIER, "Expected the name of the new value, like: set(value) \{ ... }")
+            if check(COLON) {
+                let colon = advance()
+                typeRef()
+                problem("'{value.text}' always has the property's type, so it's written without one: set({value.text})", colon.pos)
+            }
+            consume(RPAREN, "Expected ')' after the setter's value")
+            let setter = accessorBody()
+            let param = Param(value.text, type, value.pos, null, false)
+            setters.add(FnNode("__set_{name.text}", [param], null, setter.first, false, word.pos, typeParams, receiver, false, false, false, listOf(), nextId()))
+        }
+        return FnDecl(FnNode(name.text, [], type, getter.first, getter.second, keyword.pos, typeParams, receiver, false, false, false, listOf(), nextId(), isProperty = true))
+    }
+
+    // The setters of the properties just read, for whoever adds the property to the program to add too (with the same type
+    // parameters and visibility)
+    let setters = mutableListOf<FnNode>()
+
+    // Where the `set` of a property's setter is if it's next, on this line or the ones below
+    fn setterAt(start: Int): Int? {
+        var i = start
+        while tokens[i].type == NEWLINE {
+            i += 1
+        }
+        if i + 3 >= tokens.size || tokens[i].type != IDENTIFIER || tokens[i].text != "set" || tokens[i + 1].type != LPAREN || tokens[i + 2].type != IDENTIFIER {
+            return null
+        }
+        // `set(value)` and a body: not a call
+        var k = i + 3
+        while tokens[k].type != RPAREN {
+            if tokens[k].type == EOF || tokens[k].type == NEWLINE || tokens[k].type == COMMA {
+                return null
+            }
+            k += 1
+        }
+        return if tokens[k + 1].type == EQ || tokens[k + 1].type == LBRACE { i } else { null }
+    }
+
+    // What follows `get()` or `set(value)`: `= expression` (then true) or `{ ... }`
+    fn accessorBody(): Pair<Block, Bool> {
         let wasInFunction = inFunction
         let wasInLambda = inLambda
         let outerLoopDepth = loopDepth
@@ -1108,7 +1167,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         inLambda = wasInLambda
         loopDepth = outerLoopDepth
         activeLabels = outerLabels
-        return FnDecl(FnNode(name.text, [], type, body, expressionBody, keyword.pos, typeParams, receiver, false, false, false, listOf(), nextId(), isProperty = true))
+        return Pair(body, expressionBody)
     }
 
     // Statements a statement made that go after it: the variables of `let (a, b) = pair`
@@ -1453,6 +1512,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 FnDecl(f) -> FnDecl(f.copy(typeParams = typeParams + f.typeParams))
                 _ -> made
             }
+            for f in setters {
+                let setter = FnDecl(f.copy(typeParams = typeParams + f.typeParams))
+                hiddenFns.add(if modifier != null { withVisibility(setter, modifier) } else { setter })
+            }
+            setters.clear()
             return if modifier != null { withVisibility(prop, modifier) } else { prop }
         }
         let isOperator = isOperatorKeyword()
@@ -1563,6 +1627,13 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                     let member = classMember(isInterface)
                     if liftedMember {
                         hiddenFns.add(member)
+                        for f in setters {
+                            hiddenFns.add(FnDecl(f.copy(visibility = match member {
+                                FnDecl(getter) -> getter.visibility
+                                _ -> f.visibility
+                            })))
+                        }
+                        setters.clear()
                         liftedMember = false
                     } else {
                         members.add(member)
@@ -1725,8 +1796,12 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         // property `let Box<T>.size: Int get() = ...`, after the class
         if (check(LET) || check(VAR)) && isGetterProperty() {
             let keyword = advance()
-            let made = extensionProperty(keyword, keyword.type == VAR, selfType(className, classTypeParams, keyword.pos))
+            let self = if inObject { "__Object_{className}" } else { className }
+            let made = extensionProperty(keyword, keyword.type == VAR, selfType(self, classTypeParams, keyword.pos))
             liftedMember = true
+            for i in 0..<setters.size {
+                setters[i] = setters[i].copy(typeParams = classTypeParams + setters[i].typeParams, inClass = true)
+            }
             return match made {
                 FnDecl(f) -> FnDecl(f.copy(typeParams = classTypeParams + f.typeParams, inClass = true))
                 _ -> made

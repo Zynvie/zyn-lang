@@ -1,0 +1,100 @@
+// The `this` that a bare name uses, in lambdas with a receiver
+class Room(var width: Int) {
+    var area: Int
+        get() = width * 10
+        set(value) {
+            width = value / 10
+        }
+    fn own() = "own {width}"
+}
+
+class House(let name: String) {
+    let r = Room(1)
+    var plain = 1
+    var n: Int
+        get() = plain + 100
+        set(value) {
+            plain = value - 100
+        }
+    let add = { x: Int -> println("{name} adds {x}") }
+
+    fn hi() = "hi from {name}"
+
+    fn g() {
+        r.apply {
+            println("{area} {n} {plain} {name} {hi()} {own()}")
+            plain = 3
+            plain += 3
+            n = 150
+            n += 7
+            area = 70
+            area += 10
+            add(area)
+            println(this.own())
+            // Two deep, and in a plain lambda inside
+            StringBuilder().apply {
+                append(name)
+                append(" {area} {n} ")
+                n += 1
+                area += 100
+                append(own())
+                [1, 2].forEach { x ->
+                    plain += x
+                    append("; {hi()} {x}")
+                    width += 1
+                }
+                println(toString())
+            }
+            shout()
+        }
+        println("{r.area} {plain}")
+    }
+}
+
+fn Room.shout() = println("shout {width}")
+
+fn House.loud() {
+    r.apply {
+        println("{name}! {width} {hi()} {n}")
+        loudly()
+        twice()
+    }
+}
+fn House.loudly() = println("loudly {name}")
+
+fn Any.twice() = println("twice")
+
+
+object Counter {
+    var count = 0
+    var next: Int
+        get() = count + 1
+        set(value) {
+            count = value
+        }
+
+    fn go() = Room(4).apply {
+        next = 5
+        next += 1
+        println("{next} {count} {area}")
+    }
+}
+
+fn String.lengths(): Int {
+    var total = 0
+    Room(2).apply {
+        total += width + length
+        println(uppercase())
+    }
+    return total
+}
+
+fn main() {
+    let o = House("Ann")
+    o.g()
+    o.loud()
+    Counter.go()
+    println("abc".lengths())
+    let made = Room(9).apply { width += 1 }.width
+    println(made)
+}

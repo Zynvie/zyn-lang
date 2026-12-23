@@ -146,6 +146,10 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     let operatorCalls = mutableMapOf<Int, Expr>()
     // Lambdas that get a receiver (passed for a User.() -> Unit), by their node id: their first argument is `this`
     let receiverLambdas = mutableMapOf<Int, Bool>()
+    // How far out the `this` is that a node uses, if it isn't the nearest: in a method's `list.apply \{ add(count) \}`,
+    // `count` is a property of the method's `this`, which is 1 further than the lambda's. By the ids of names, `this`
+    // expressions, calls and assignments
+    let outerThis = mutableMapOf<Int, Int>()
     // The same for assignments: `a += b` into `a = a.plus(b)`, `a[i] = v` into a.set(i, v)
     let operatorStmts = mutableMapOf<Int, Stmt>()
     // Values that must meet where conditions, by the value's node id: the call of the hidden function that checks

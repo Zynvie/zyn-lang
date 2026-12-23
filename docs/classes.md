@@ -85,7 +85,7 @@ basket.add(4)
 println("{basket.total} {basket.isEmpty}")
 ```
 
-It's read like any property, without parentheses. Since there's nothing to set, it can't be a `var`. The getter can be a block too, and go on a line of its own:
+It's read like any property, without parentheses. The getter can be a block too, and go on a line of its own:
 
 ```zyn
 class Rect(let width: Int, let height: Int) {
@@ -100,6 +100,27 @@ class Rect(let width: Int, let height: Int) {
 
 println(Rect(2, 3).shape)
 ```
+
+A `var` also has a `set(value)`, which runs when the property is given a new value. There's still nowhere for the value to go by itself, so the setter decides what it changes:
+
+```zyn
+class Temperature(var celsius: Float) {
+    var fahrenheit: Float
+        get() = celsius * 9.0 / 5.0 + 32.0
+        set(value) {
+            celsius = (value - 32.0) * 5.0 / 9.0
+        }
+}
+
+let outside = Temperature(20.0)
+println(outside.fahrenheit)
+outside.fahrenheit = 32.0
+println(outside.celsius)
+outside.fahrenheit += 9.0
+println(outside.celsius)
+```
+
+To check or watch a property that does store something, keep the value in a private one beside it: `private var kept = 0`.
 
 ### Lazy properties
 

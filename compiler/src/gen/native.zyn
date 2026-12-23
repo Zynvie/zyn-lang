@@ -12,6 +12,7 @@ import std.system.{exit}
 import check.java.{arrayItemType}
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{RUN_MAIN, labels, runOrder, writtenName, isRecordName, customToString, customCompareTo, comparesOwnType, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, pos, id}
+import syntax.visitor.{NodeVisitor}
 import check.types.{Type, UNION, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, MethodInfo, defaultMethodName, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator}
@@ -19,7 +20,7 @@ import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.cheaders.{CFunction, CConstant, CKind}
 import gen.runtime.{RuntimeFile}
 import gen.freevars.{earlyLets, EarlyProperties, usedNames, outsideNames, sharedWithNested, capturedInside, capturedInFunction}
-import report.{formatError, fullTrace, traceTypeName}
+import report.{formatError, fullTrace, traceTypeName, traceFnName}
 import paths.{absolutePath}
 import std.fs.{fileExists}
 import gen.zig.{CProgram, nativeDebug}
@@ -592,6 +593,31 @@ class NativeCompiler(let checker: Checker, let file: String) {
 
     fn fnSig(f: FnNode): Sig = (checker.fnSigs[f.id] ?? compileError("'{f.name}' was never type-checked", f.pos)).varargsAsLists()
 
+    // Whether [body] uses a `this` further out than the nearest
+    fn usesOuterThis(body: Block): Bool {
+        let outer = checker.loader.outerThis
+        if outer.isEmpty() {
+            return false
+        }
+        var found = false
+        let visitor = NodeVisitor({ e ->
+            let used = match e {
+                Call(c) -> outer.containsKey(c.id)
+                _ -> outer.containsKey(e.id())
+            }
+            if used {
+                found = true
+            }
+        }, { _ -> }, { s ->
+            match s {
+                AssignStmt(_, _, _, _, id) if outer.containsKey(id) -> found = true
+                _ -> {}
+            }
+        })
+        visitor.block(body)
+        return found
+    }
+
     fn newGen(name: String, topLevel: Bool = false, returnCType: String = "void", cellNames: Map<String, Bool> = mutableMapOf<String, Bool>(), boxedReturn: Bool = false, unitReturn: Bool = false): FnGen =
         FnGen(this, name, topLevel, returnCType, cellNames, boxedReturn, unitReturn, currentFile)
 
@@ -1030,7 +1056,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
         }
         let args = argList.joinToString(", ")
         sb.appendLine("ZYN_DEF " + prototype(f, "") + " \{")
-        sb.appendLine("    ZYN_PUSH(frame, {cString(f.name)});")
+        sb.appendLine("    ZYN_PUSH(frame, {cString(traceFnName(f.name))});")
         sb.appendLine("    zyn_enter({ln(f.pos)});")
         if ret == "void" {
             sb.appendLine("    {cName(f)}_body({args});")
@@ -1456,6 +1482,8 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
 
     // `this`: the object in a method or constructor, the receiver in an extension function
     var thisVar: NVar? = null
+    // In a lambda with a receiver: the `this`es around it, the nearest first
+    var outerThis: List<NVar> = []
 
     init {
         scopes.add(mutableMapOf<String, NVar>())
@@ -1474,20 +1502,27 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
 
     fn isNothing(e: Expr): Bool = norm(typeOf(e)) == tNothing
 
-    fn thisCode(at: Pos): Code {
-        let v = thisVar ?? compileError("'this' isn't available here", at)
+    // `this`, as the node [user] uses it: it may be one further out (see ModuleLoader.outerThis)
+    fn thisAt(user: Int, at: Pos): NVar {
+        let out = nc.checker.loader.outerThis[user] ?? 0
+        let v = if out == 0 { thisVar } else { outerThis.getOrNull(out - 1) }
+        return v ?? compileError("'this' isn't available here", at)
+    }
+
+    fn thisCode(user: Int, at: Pos): Code {
+        let v = thisAt(user, at)
         return Code(v.c, v.storage)
     }
 
-    fn thisBoxed(at: Pos): String {
-        let t = thisCode(at)
+    fn thisBoxed(user: Int, at: Pos): String {
+        let t = thisCode(user, at)
         return adapt(t.text, t.ctype, "ZynVal")
     }
 
     // `this` with the C type of its Zyn type
-    fn thisValue(at: Pos): String {
-        let code = thisCode(at)
-        let v = thisVar ?? compileError("'this' isn't available here", at)
+    fn thisValue(user: Int, at: Pos): String {
+        let code = thisCode(user, at)
+        let v = thisAt(user, at)
         return adapt(code.text, code.ctype, cType(v.type, at))
     }
 
@@ -1547,7 +1582,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     // it, whose values are in [temps], and nothing around the call
     fn inDefault(params: List<Param>, sig: Sig, i: Int, typed: Bool, temps: Map<Int, String>, receiver: NVar?, d: Expr, make: () -> String): String {
         let outer = scopes.toList()
-        let outerThis = thisVar
+        let nearThis = thisVar
         let outerCells = cellNames
         let own = mutableMapOf<String, NVar>()
         for k in 0..<i {
@@ -1562,7 +1597,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         let value = make()
         scopes.clear()
         scopes.addAll(outer)
-        thisVar = outerThis
+        thisVar = nearThis
         cellNames = outerCells
         return value
     }
@@ -1881,7 +1916,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 Variable(n, _, _) -> n
                 _ -> ""
             }
-            return assignProperty(op, value, at, implicit, name, thisBoxed(at), sb, indent)
+            return assignProperty(op, value, at, implicit, name, thisBoxed(assignId, at), sb, indent)
         }
         var found: NVar? = null
         match nc.checker.topRefs[assignId] {
@@ -2057,10 +2092,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             Variable(name, at, varId) -> {
                 let t = nc.checker.implicitThis[varId]
                 if t != null {
-                    return property(thisValue(at), t, name, at)
+                    return property(thisValue(varId, at), t, name, at)
                 }
             }
-            ThisExpr(at, _) -> return thisCode(at)
+            ThisExpr(at, thisId) -> return thisCode(thisId, at)
             _ -> {}
         }
         return raw2(e)
@@ -2589,7 +2624,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 // A property of this that holds a function: handler(x) in a method
                 let thisType = nc.checker.implicitThis[c.id]
                 if thisType != null {
-                    let p = property(thisValue(c.pos), thisType, name, c.pos)
+                    let p = property(thisValue(c.id, c.pos), thisType, name, c.pos)
                     return callValue(adapt(p.text, p.ctype, "ZynVal"), c.args, c.pos)
                 }
                 return userCall(c, name)
@@ -2619,13 +2654,13 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             Get(obj, _, _, isSafe, _) -> {
                 safe = isSafe
                 if obj is SuperExpr {
-                    let self = thisBoxed(c.pos)
+                    let self = thisBoxed(-1, c.pos)
                     let args = methodArgs(m, msig, positional, c, { d, before -> "zyn_invoke({nc.methodFn(d)}, {self}, {before}, {ln(c.pos)})" })
                     return Code("(\{ {args.text}zyn_invoke({nc.methodFn(m)}, {self}, {args.ctype}, {ln(c.pos)}); \})", "ZynVal")
                 }
                 receiver = boxed(obj)
             }
-            _ -> receiver = thisBoxed(c.pos)
+            _ -> receiver = thisBoxed(c.id, c.pos)
         }
         let args = methodArgs(m, msig, positional, c, { d, before -> "zyn_method({r}, {nc.slots[d.decl().name] ?? 0}, {before}, {ln(c.pos)})" })
         let callText = "zyn_method({r}, {nc.slots[m.decl().name] ?? 0}, {args.ctype}, {ln(c.pos)})"
@@ -2672,7 +2707,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         var args = c.args
         var receiver = ""
         if nc.checker.implicitThis[c.id] != null {
-            let t = thisCode(c.pos)
+            let t = thisCode(c.id, c.pos)
             receiver = adapt(t.text, t.ctype, if safe { "ZynVal" } else { recvC })
         } else {
             match c.callee {
@@ -2774,6 +2809,12 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             captureNames.add("this")
             captureVars["this"] = tv
         }
+        // The ones further out, if the body uses any: "this 1" is the nearest of them
+        let further = if nc.usesOuterThis(body) { (if tv != null && receives { [tv] } else { [] }) + outerThis } else { [] }
+        for i in 0..<further.size {
+            captureNames.add("this {i + 1}")
+            captureVars["this {i + 1}"] = further[i]
+        }
         let sortedNames = captureNames.sorted()
         let cName = fresh("zlam_{nc.part.name}")
         let paramTypes = match type {
@@ -2792,6 +2833,9 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
             let v = captureVars[n] ?? compileError("Unknown variable '{n}'", body.pos)
             if n == "this" {
                 gen.thisVar = NVar("self->caps[{i}]", v.type, "ZynVal")
+            } else if n.startsWith("this ") {
+                // (They come in order)
+                gen.outerThis = gen.outerThis + [NVar("self->caps[{i}]", v.type, "ZynVal")]
             } else if v.cell != null {
                 gen.bind(n, NVar("(*(ZynVal*)self->caps[{i}].p)", v.type, "ZynVal", "((ZynVal*)self->caps[{i}].p)", v.nested, v.early))
             } else {
@@ -3134,7 +3178,11 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         }
         let re = receiverExpr
         if receiverIsThis {
-            let t = thisCode(c.pos)
+            let user = match receiverExpr {
+                ThisExpr(_, thisId) -> thisId
+                _ -> c.id
+            }
+            let t = thisCode(user, c.pos)
             setup.append("{receiverC} {r} = {adapt(t.text, t.ctype, receiverC)}; ")
         } else if re != null {
             if safe {

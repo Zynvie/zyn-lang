@@ -18,6 +18,7 @@ const GROUPS = ["class", "collection", "control-flow", "data", "function", "resu
 const STACK = "needs a bigger stack than a browser has", FILES = "needs files", NETWORK = "needs the network", THREADS = "its tasks wait for tasks started later";
 const SKIPPED = {
   "function/deep-recursion-works": STACK,
+  "std/live-values-together": STACK,
   "function/defer-and-use-after-errors": STACK,
   "std/a-std-module-can-be-used-through-its-name": FILES,
   "std/bytes": FILES,
