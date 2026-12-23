@@ -80,6 +80,7 @@ int64_t zs_fn___splitMix__ii(int64_t seed, int64_t n, int line);
 int64_t zs_fn___rangeFirst__v(ZynVal range, int line);
 int64_t zs_fn___rangeLast__v(ZynVal range, int line);
 int64_t zs_fn___rangeStep__v(ZynVal range, int line);
+ZynVal zs_fn___dataFields__vb(ZynVal value, bool plain, int line);
 ZynVal zs_fn___spawn__v(ZynVal action, int line);
 void zs_fn___spawnBackground__v(ZynVal action, int line);
 int64_t zs_fn___signalWait__i(int64_t millis, int line);

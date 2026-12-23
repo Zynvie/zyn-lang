@@ -545,6 +545,18 @@ int64_t zs_fn___rangeFirst__v(ZynVal range, int line) { (void)line; return ((Zyn
 int64_t zs_fn___rangeLast__v(ZynVal range, int line) { (void)line; return ((ZynRange*)range.p)->last; }
 int64_t zs_fn___rangeStep__v(ZynVal range, int line) { (void)line; return ((ZynRange*)range.p)->step; }
 
+ZynVal zs_fn___dataFields__vb(ZynVal value, bool plain, int line) {
+    (void)line;
+    if (value.tag != ZYN_RECORD) return ZYN_NULLV;
+    const ZynShape* shape = ((ZynRecord*)value.p)->shape;
+    if (shape->is_variant || (plain && (shape->to_string != NULL || strcmp(shape->type_name, "Pair") == 0))) return ZYN_NULLV;
+    ZynVal map = zyn_map_lit(0, NULL);
+    for (int64_t i = 0; i < shape->nfields; i++) {
+        zyn_map_put(map, zyn_v_str(zyn_string(shape->fields[i], (int64_t)strlen(shape->fields[i]))), zyn_field(value, i));
+    }
+    return map;
+}
+
 /* ---- Random numbers ---- */
 
 /* The n-th number (from 0) of the SplitMix64 sequence that starts at seed. Unsigned math, so it wraps

@@ -7,6 +7,7 @@
 //     ```zyn check           only type-check it (for programs that wait for input, or never end)
 //     ```zyn ignore          not run at all (for pieces of programs)
 //     ```zyn file=lib/x.zyn  a file the later examples of the page can import; shown with its name
+//     ```json file=x.json    the same for other files, which the later examples can read
 //     ```zyn build           a build.zyn: it must be a correct build file (its dependencies aren't fetched)
 //     ```zyn build-error     a build.zyn with a mistake: the error is shown
 //     args="Ada 36"          command-line arguments for the program
@@ -129,6 +130,10 @@ class ExampleRunner(let page: String, let work: String, let compiler: String) {
     // Runs [block]. Gives the outcome to show, or stops (with panic) if the block doesn't do what it says
     fn run(block: CodeBlock, line: Int): Outcome? {
         if block.language != "zyn" {
+            let file = block.file
+            if file != null {
+                files[file] = block.code
+            }
             return null
         }
         let where = "{page}:{line}"

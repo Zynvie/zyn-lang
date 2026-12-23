@@ -16,8 +16,9 @@ The first release. Zyn so far, in short:
   casts, and `?? return` / `?? continue` / `?? break`
 - `fn`, `let`, `var`, lambdas, extension functions and properties, operator functions, default and named arguments,
   `vararg`, the pipe operator `|>`, string interpolation, tagged strings, destructuring
-- classes, interfaces, abstract classes, `object` and companion objects, `data` types, enums that carry data, sealed
-  interfaces, union types, anonymous records, distinct types, type aliases, generics with constraints (type
+- classes, interfaces, abstract classes, `object` and companion objects, `data` types (with `copy`, and `old.diff(new)`
+  for what changed, and `data Weather from "weather.json"` for types worked out from a sample file), enums that carry data, sealed interfaces, union types, anonymous records, tables
+  (`table<String, Int> { name | count ... }`), distinct types, type aliases, generics with constraints (type
   arguments can be given for only the first type parameters, and the rest are worked out)
 - `match` that must cover every case, with patterns for data types, enums, lists and strings, several patterns per
   case (`1, 2 -> ...`), and guards

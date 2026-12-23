@@ -11,8 +11,13 @@ import syntax.token.{Token, TokenType, Literal, keywords}
 let INDENT = "    "
 
 // An open bracket: its kind, the indentation of the line it's on, that line's number, and if it's the `{` of
-// `import a.{B, C}`, which has no spaces inside
-data Open(type: TokenType, indent: Int, line: Int, tight: Bool)
+// `import a.{B, C}`, which has no spaces inside. [rows]: the lines of the table that it opens, if it does
+data Open(type: TokenType, indent: Int, line: Int, tight: Bool, rows: MutableList<Row>? = null)
+
+// A line of a table in the formatted text: where it starts, and where its `|`s are
+class Row(let start: Int) {
+    let bars = mutableListOf<Int>()
+}
 
 // A comment in a gap between tokens: its text, how many line breaks come before it in the gap, and the spaces
 // between it and what came before
@@ -58,6 +63,7 @@ fn formatCode(source: String, file: String): String {
 
     let out = StringBuilder()
     let opened = mutableListOf<Open>()
+    let tables = mutableListOf<List<Row>>()
     var lineIndent = 0
     var prevIndex = -1
     var prevEnd = 0
@@ -107,7 +113,13 @@ fn formatCode(source: String, file: String): String {
                 writeGap(out, gap, if closing { indent + 1 } else { indent }, p, t) // comments before `}` belong inside
                 out.append(INDENT.repeat(indent))
                 lineIndent = indent
+                if !closing && !continues {
+                    inner?.rows?.add(Row(out.length))
+                }
             }
+        }
+        if t.type == BAR && opened.isNotEmpty() {
+            opened.last().rows?.lastOrNull()?.bars?.add(out.length)
         }
         out.append(t.text)
 
@@ -115,7 +127,13 @@ fn formatCode(source: String, file: String): String {
         if t.type == LBRACE || t.type == LPAREN || t.type == LBRACKET {
             // Several brackets opened on one line indent their contents once: each remembers the line's indentation
             let newLines = tokenChars.count({ c -> c == '\n' })
-            opened.add(Open(t.type, lineIndent, t.pos.line + newLines, t.type == LBRACE && prevIndex >= 0 && tokens[prevIndex].type == DOT))
+            // table<String, Int> \{ name | count
+            let isTable = t.type == LBRACE && i + 2 < code.size && tokens[code[i + 2]].type == BAR
+            let rows = if isTable { mutableListOf<Row>() } else { null }
+            if rows != null {
+                tables.add(rows)
+            }
+            opened.add(Open(t.type, lineIndent, t.pos.line + newLines, t.type == LBRACE && prevIndex >= 0 && tokens[prevIndex].type == DOT, rows))
         } else if t.type == RBRACE || t.type == RPAREN || t.type == RBRACKET {
             if opened.isNotEmpty() {
                 opened.removeAt(opened.size - 1)
@@ -135,7 +153,37 @@ fn formatCode(source: String, file: String): String {
     if commentsIn(tail).isNotEmpty() {
         writeGap(out, tail, 0, tokens[prevIndex], null)
     }
-    return trimEnd(out.toString()) + "\n"
+    return trimEnd(alignTables(out.toString(), tables)) + "\n"
+}
+
+// Lines up the columns of each table: spaces go before a `|` until it's under the one above. Lines whose values go over
+// more lines stay as they are
+fn alignTables(text: String, tables: List<List<Row>>): String {
+    // Where spaces go -> how many
+    let padding = mutableMapOf<Int, Int>()
+    for rows in tables {
+        let lines = rows.filter({ r -> r.bars.isNotEmpty() && !text.substring(r.start, r.bars.last()).contains("\n") })
+        for k in 0..<(lines.maxOfOrNull({ r -> r.bars.size }) ?? 0) {
+            let having = lines.filter({ r -> r.bars.size > k })
+            let widthOf = { r: Row -> r.bars[k] - (if k == 0 { r.start } else { r.bars[k - 1] }) }
+            let widest = having.maxOf(widthOf)
+            for r in having {
+                padding[r.bars[k]] = widest - widthOf(r)
+            }
+        }
+    }
+    if padding.isEmpty() {
+        return text
+    }
+    let out = StringBuilder()
+    var from = 0
+    for at in padding.keys.sorted() {
+        out.append(text.substring(from, at))
+        out.append(" ".repeat(padding[at] ?? 0))
+        from = at
+    }
+    out.append(text.substring(from))
+    return out.toString()
 }
 
 // Where [t] starts in [chars]: its column counts UTF-16 units

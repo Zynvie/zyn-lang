@@ -181,9 +181,15 @@ fn substitute(t: Type, map: Map<String, Type>): Type {
     }
 }
 
-// How a type is written in error messages. Unknown types show as `?`
+// What a type's key has after the @ when it's named like one of the prelude's types and no other
+let OVER_PRELUDE = "__"
+
+// The prelude's types that the program being checked has its own type instead of
+let hiddenBuiltIns = mutableListOf<String>()
+
 // A type's name as errors show it. A Java class: java.util.Map$Entry is shown as Map.Entry. A type whose name
-// another file's type has: Point@grid is shown as grid.Point, Id@model/user as model.user.Id
+// another file's type has: Point@grid is shown as grid.Point, Id@model/user as model.user.Id. The prelude's Pair, in a
+// program with its own: built-in Pair
 fn showTypeName(name: String): String {
     if name.contains(".") {
         return name.split(".").last().replace("$", ".")
@@ -196,7 +202,10 @@ fn showTypeName(name: String): String {
         "__Object_" + named -> named
         _ -> own
     }
-    return if at < 0 { shownOwn } else { name.substring(at + 1).replace("/", ".") + "." + shownOwn }
+    if at < 0 {
+        return if hiddenBuiltIns.contains(name) { "built-in {name}" } else { shownOwn }
+    }
+    return if name.substring(at + 1).startsWith(OVER_PRELUDE) { shownOwn } else { name.substring(at + 1).replace("/", ".") + "." + shownOwn }
 }
 
 // A receiver's type, in parentheses where `T.()` would read wrong
@@ -208,6 +217,7 @@ fn showReceiver(t: Type): String {
 // A type's name after "a" or "an", for messages: "an Int", "a String"
 fn withA(shown: String): String = if shown.isNotEmpty() && "AEIOU".contains(shown[0]) { "an {shown}" } else { "a {shown}" }
 
+// How a type is written in error messages. Unknown types show as `?`
 fn show(t: Type): String = match norm(t) {
     SimpleType(name, args) if name == UNION -> args.joinToString(" | ", { a -> if norm(a) is FnType { "({show(a)})" } else { show(a) } })
     // An anonymous record: (min: Int, max: Int)

@@ -1352,6 +1352,40 @@ fn __valueOf<T>(entries: List<T>, names: List<String>, name: String): T? {
 // `color.name` for an enum with its own toString(), and `color?.name`: the name of the case with this ordinal
 fn Int.__caseOf(names: List<String>): String = names[this]
 
+// A table: a list with a record for each row
+fn __table<T>(rows: List<T>): List<T> = rows
+
+// ---- What changed ----
+
+// A field whose value differs between two values of a data type (see diff): its name, or a path like "address.city" for a
+// data type inside the first, and both values. It prints as `age: 20 -> 21`
+data Change(field: String, from: Any?, to: Any?) {
+    fn toString(): String = "{field}: {from} -> {to}"
+}
+
+// What's different in [other], field by field. `old.diff(new)` is empty when they're the same
+fn T.diff<T: __Data>(other: T): List<Change> {
+    let changes = mutableListOf<Change>()
+    __addChanges("", __dataFields(this, false) ?? [:], __dataFields(other, false) ?? [:], changes)
+    return changes
+}
+
+fn __addChanges(path: String, from: Map<String, Any?>, to: Map<String, Any?>, changes: MutableList<Change>) {
+    for name, before in from {
+        let after = to[name]
+        if before == after {
+            continue
+        }
+        let parts = __dataFields(before, true)
+        let otherParts = __dataFields(after, true)
+        if parts != null && otherParts != null {
+            __addChanges("{path}{name}.", parts, otherParts, changes)
+        } else {
+            changes.add(Change("{path}{name}", before, after))
+        }
+    }
+}
+
 // ---- Secrets ----
 
 // A value that must never be shown, like an API key or a password: printed, logged, put in a string, shown by

@@ -4,12 +4,14 @@
 import std.fs.{fileExists, isDirectory, readFile}
 import std.math.{minOf}
 import syntax.token.{Pos}
-import syntax.ast.{Stmt, Expr, CallNode, ImportName, runOrder}
+import syntax.ast.{Stmt, Expr, CallNode, DataNode, ImportName, SampleFile, runOrder}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import report.{sources, StopError}
+import report.{sources, stop, StopError}
 import check.java.{JavaClasses}
 import check.builtins.{PRELUDE_FILE, STD_MODULES, STDLIB_SIGNATURES}
+import check.samples.{Kind, SampleTypes, sampleKind, samplePlace, sampleProblem}
+import paths.{absolutePath, isAbsolute, normalize, parentOf, relativeTo}
 
 // One Java helper for each classpath, shared by every loader: editors and the REPL check code again and again,
 // and starting Java each time would be slow
@@ -113,6 +115,10 @@ let parsedFiles = mutableMapOf<String, ParsedFile>()
 // The same for zyn check, which stops at the first syntax error
 let strictPrograms = mutableMapOf<String, ParsedFile>()
 let stdPrograms = mutableMapOf<String, List<Stmt>>()
+// What each sample file (by its absolute path) held when it was last read, with its text then
+let sampleKinds = mutableMapOf<String, Pair<String, Result<Kind, String>>>()
+// The last time it could be read: an editor goes on with that while the file is being changed
+let lastGoodSamples = mutableMapOf<String, Kind>()
 
 // [baseDir] is the program's folder ("" for the current folder). [virtualFiles] are read instead of what's on disk
 // (in editors: open documents, by path from the program's folder). [tolerant] reads imported files with the
@@ -127,6 +133,14 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     let syntaxErrors = mutableListOf<StopError>()
     // The text of each file read, by its name (like "utils/text.zyn")
     let loadedSources = mutableMapOf<String, String>()
+    // The text of each sample file read (see withSamples), by its absolute path
+    let samples = mutableMapOf<String, String>()
+    // Where in its sample file each type and field made from one is, by the position it has in the program
+    let samplePlaces = mutableMapOf<Pos, Pos>()
+    // The absolute path of each sample file asked for, whether it was there or not
+    let sampleFiles = mutableSetOf<String>()
+    // The types made for each `data X from "file"`, by the declaration's id
+    let sampleTypes = mutableMapOf<Int, List<DataNode>>()
     // What the checker rewrote operators into, by the operator's node id: `a + b` into a.plus(b) when a has an
     // `operator fn plus`, `x in items` into items.contains(x). The code generators use these instead
     let operatorCalls = mutableMapOf<Int, Expr>()
@@ -162,6 +176,84 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
     // Declarations the checker made, by the file they belong to ("" for the program's own): the hidden functions that
     // give a type's schema (see Schema<T> in the prelude). The code generators compile them before the file's own
     let generated = mutableMapOf<String, MutableList<Stmt>>()
+
+    // The statements of the file at [path], with the types that each `data X from "file"` stands for in its place (see
+    // samples.zyn)
+    fn withSamples(program: List<Stmt>, path: String): List<Stmt> {
+        if !program.any({ s -> match s {
+            DataDecl(d) -> d.sample != null
+            _ -> false
+        } }) {
+            return program
+        }
+        let names = program.flatMap({ s -> match s {
+            DataDecl(d) -> [d.name]
+            ClassDecl(c) -> [c.name]
+            EnumDecl(e) -> [e.name]
+            TypeAliasDecl(a) -> [a.name]
+            _ -> []
+        } }).toMutableList()
+        return program.flatMap({ s -> match s {
+            DataDecl(d) -> typesOf(d, path, names).map({ made -> DataDecl(made) })
+            _ -> [s]
+        } })
+    }
+
+    // The absolute path of [sample]'s file: from the folder of the Zyn file at [path], which it's written in
+    fn sampleFile(sample: SampleFile, path: String): String = normalize(if isAbsolute(sample.path) { sample.path } else { "{parentOf(absolutePath(path)) ?? ""}/{sample.path}" })
+
+    // The types [node] stands for if it's `data X from "file"`, or just itself. [path] is the file it's in, and [names]
+    // the types there
+    fn typesOf(node: DataNode, path: String, names: MutableList<String>): List<DataNode> {
+        let sample = node.sample ?? return [node]
+        let file = sampleFile(sample, path)
+        sampleFiles.add(file)
+        let problem = { message: String ->
+            if !tolerant {
+                stop("Import error", message, sample.pos)
+            }
+            syntaxErrors.add(StopError("Import error", message, sample.pos))
+        }
+        let text = match readFile(file) {
+            Ok(t) -> t
+            Err(_) -> {
+                problem("Can't find the sample '{sample.path}'. Looked for {relativeTo(file, absolutePath("")) ?? file}")
+                null
+            }
+        }
+        if text != null {
+            samples[file] = text
+            let known = sampleKinds[file]
+            let kind = if known != null && known.first == text { known.second } else { sampleKind(file, text) }
+            sampleKinds[file] = Pair(text, kind)
+            let wrong = match kind {
+                Ok(k) -> {
+                    let why = sampleProblem(k)
+                    if why == null {
+                        lastGoodSamples[file] = k
+                    }
+                    why
+                }
+                Err(message) -> message
+            }
+            if wrong != null {
+                problem("Can't make {node.name} from '{sample.path}': {wrong}")
+            }
+        }
+        let types = SampleTypes(node)
+        let made = types.make(lastGoodSamples[file] ?? return [node.copy(sample = null)])
+        for t in made.drop(1) {
+            if names.contains(t.name) {
+                problem("The sample '{sample.path}' needs a type {t.name} for the values of its '{types.places[t.pos]?.last() ?? ""}', and there's another {t.name} in this file: rename that one")
+            }
+            names.add(t.name)
+        }
+        for at, keys in types.places {
+            samplePlaces[at] = samplePlace(file, samples[file] ?? "", keys)
+        }
+        sampleTypes[node.id] = made
+        return made
+    }
 
     // [file]'s statements in the order they run, after the declarations the checker made for it
     fn withGenerated(file: String, statements: List<Stmt>): List<Stmt> {
@@ -270,7 +362,7 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
                 parsed
             }
         }
-        let module = Module(dotted, file, program)
+        let module = Module(dotted, file, withSamples(program, pathOf(file)))
         cache[file] = module
         return Ok(module)
     }

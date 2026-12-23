@@ -14,7 +14,7 @@ import syntax.token.{Pos, Token, TokenType, Literal}
 import syntax.ast.{RUN_MAIN, labels, writtenName, runOrder, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, comparesOwnType, customToString, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, isLiteral, text, RECEIVER}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import check.types.{Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, boundOf, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, withA, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
+import check.types.{OVER_PRELUDE, hiddenBuiltIns, Type, tInt, tFloat, tBool, tString, tChar, tUnit, tRange, tAny, tNothing, tNull, listOfType, mapOfType, freshVar, boundOf, settle, norm, nullable, nonNull, isNullable, simpleName, showTypeName, simpleArgs, isVar, isError, substitute, show, withA, supertypeFinders, paramBoundFinders, UNION, isUnion, unionMembers, unionOf, markTrail, undoTo, assignable, sameType, receiverOf}
 import check.symbols.{SigParam, SigKind, Sig, SlotCond, hiddenSyms, Field, MemberInfo, DataInfo, EnumInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, TypeInfo, AliasInfo, defaultMethodName, typeInfoKey, Target, TopDecl, UnusedKind, VarInfo, FnInfo, Sym, Scope, LaterCode, Problem, UnknownCall}
 import check.modules.{Module, ModuleLoader, stdHint, isStdFile}
 import check.suggest.{didYouMean}
@@ -819,6 +819,7 @@ class Checker(let loader: ModuleLoader) {
     // ---- REPL sessions: each entry is checked in a new scope on top of the previous ones ----
 
     fn startSession(prelude: List<Stmt>) {
+        hiddenBuiltIns.clear()
         supertypeFinders.clear()
         supertypeFinders.add({ t -> supertypesOf(t) + builtinJavaSupers(t) })
         paramBoundFinders.clear()
@@ -869,6 +870,7 @@ class Checker(let loader: ModuleLoader) {
 
     // Checks a program. Returns the errors found, sorted by position
     fn check(program: List<Stmt>, prelude: List<Stmt>): List<Problem> {
+        hiddenBuiltIns.clear()
         supertypeFinders.clear()
         supertypeFinders.add({ t -> supertypesOf(t) + builtinJavaSupers(t) })
         paramBoundFinders.clear()
@@ -1079,7 +1081,7 @@ class Checker(let loader: ModuleLoader) {
                 let how = if t.startsWith("Pair<") { "Pairs compare when both their values do" } else { "Declare 'operator fn compareTo(other: {t}): Int' in its body or its file" }
                 error("'{what}' needs values it can compare here, but got {t}. {how}", at)
             } else {
-                let needs = if bound == "Number" { "Int or Float" } else { "Int, Float, String, Char or Bool" }
+                let needs = if bound == "Number" { "Int or Float" } else if bound == "__Data" { "a data type" } else { "Int, Float, String, Char or Bool" }
                 error("'{what}' needs {needs} here, but got {show(actual)}", at)
             }
         }
@@ -1091,6 +1093,9 @@ class Checker(let loader: ModuleLoader) {
             return true
         }
         let bound = tp.bound
+        if bound == "__Data" {
+            return isData(actual)
+        }
         if bound != null {
             return assignable(actual, SimpleType(bound, [])) || (bound == "Comparable" && comparesItself(actual))
         }
@@ -3292,15 +3297,19 @@ class Checker(let loader: ModuleLoader) {
 
     // The key a type declared here as [name] gets: its name, unless another file's type has that name. Then it's
     // the name and the file's module, like "Point@grid" or "Id@model/user", which errors show as grid.Point and
-    // model.user.Id. (A program may declare
-    // its own Result: it hides the prelude's.)
+    // model.user.Id. A program may declare its own Pair or Error, which hides the prelude's: the first file that does gets
+    // a key like "Pair@__app", which is shown as just Pair
     fn typeKey(name: String): String {
         let file = typeFiles[name]
-        if file == null || file == PRELUDE_FILE || file == currentFile {
+        if file == null || file == currentFile {
             return name
         }
         // No dots: a type name with dots is a Java class's
         let module = if currentFile.isEmpty() { "main" } else if currentFile.endsWith(".zyn") { currentFile.substring(0, currentFile.length - 4) } else { currentFile }
+        if file == PRELUDE_FILE && !hiddenBuiltIns.contains(name) {
+            hiddenBuiltIns.add(name)
+            return "{name}@{OVER_PRELUDE}{module}"
+        }
         var key = "{name}@{module}"
         var n = 2
         while typeFiles.containsKey(key) {
@@ -3360,6 +3369,10 @@ class Checker(let loader: ModuleLoader) {
         defineSymbol(outer, decl.name, made, decl.pos)
         if isRecordName(decl.name) {
             recordSyms[decl.name] = made
+        }
+        // `a to b` is a call of __Pair: the prelude's Pair, also in a program with a type of its own called that
+        if currentFile == PRELUDE_FILE && decl.name == "Pair" {
+            outer.symbols["__Pair"] = made
         }
         checkLater(decl.fields, info.fields)
         scope = outer
@@ -7776,7 +7789,7 @@ class Checker(let loader: ModuleLoader) {
     fn commentOver(pos: Pos): String? {
         let source = sources[pos.file] ?? return null
         let lines = source.lines()
-        if pos.line < 2 || pos.line > lines.size {
+        if pos.line < 2 || pos.col < 1 || pos.line > lines.size {
             return null
         }
         if lines[pos.line - 1].substring(0, minOf(pos.col - 1, lines[pos.line - 1].length)).trim().isNotEmpty() {
@@ -8450,7 +8463,7 @@ class Checker(let loader: ModuleLoader) {
         }
         // On the interface's line, but at no column, so nothing written there is taken for it
         let p = Pos(d.pos.line, 0, d.pos.file)
-        let name = "__Fake_" + info.key.replace("@", "_").replace(".", "_")
+        let name = "__Fake_" + info.key.replace("@", "_").replace(".", "_").replace("/", "_")
         let members = mutableListOf<Stmt>()
         fakeMethods(info, mutableMapOf<String, TypeRef>(), members, mutableMapOf<String, Bool>(), p)
         let stateRef = NamedType("__FakeState", [], false, p)
@@ -8876,7 +8889,8 @@ class Checker(let loader: ModuleLoader) {
                     _ -> {}
                 }
                 let wanted = callExpected
-                error("Unknown function '{name}'{unknownHint(name, didYouMean(name, visibleNames()))}", namePos)
+                let hint = if name == "table" && call.typeArgs.isNotEmpty() { ". A table has at least two columns, and starts with their names: table<String, Int> \{ name | count ... \}" } else { unknownHint(name, didYouMean(name, visibleNames())) }
+                error("Unknown function '{name}'{hint}", namePos)
                 checkArgsLoosely(call)
                 unknownCalls[namePos] = unknownCall(name, call, wanted)
                 return ErrorType
@@ -9595,6 +9609,10 @@ class Checker(let loader: ModuleLoader) {
             }
         }
         let ordered = entries.sortedBy({ e -> if isLambda(e.arg) { 1 } else { 0 } })
+        // The types that a record's fields should have, where the record's type is known: a wrong one is reported at the
+        // field, not for the whole record (or row of a table)
+        let fieldTypes = if isRecordName(sig.name) && wanted != null && simpleName(wanted) == simpleName(sig.ret) { simpleArgs(nonNull(wanted)) } else { [] }
+        var wrongField = false
         // The arguments' types, with their parameters'
         let checked = mutableListOf<Pair<Type, Type>>()
         for entry in ordered {
@@ -9617,6 +9635,11 @@ class Checker(let loader: ModuleLoader) {
                 samConversions[entry.arg.id()] = sam.c
                 continue
             }
+            if entry.index < fieldTypes.size && !isLambda(entry.arg) && !assignable(t, fieldTypes[entry.index]) {
+                error("'{param.name}' must be {show(fieldTypes[entry.index])}, but got {showValue(t)}", entry.arg.pos())
+                wrongField = true
+                continue
+            }
             if sig.typeParams.isNotEmpty() {
                 checked.add(Pair(t, param.type))
             }
@@ -9632,6 +9655,10 @@ class Checker(let loader: ModuleLoader) {
         }
         for a in joined {
             preChecked.remove(a.id())
+        }
+
+        if wrongField && wanted != null {
+            return nonNull(wanted)
         }
 
         // Bounds like <N: Number> and <T: Shape>

@@ -312,8 +312,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // Sets up the program's declarations and comptime lets, for working out comptime values while compiling
     fn prepareComptime(program: List<Stmt>, preludeProgram: List<Stmt>, base: String) {
         comptimeOnly = true
-        here = prelude
-        executeStatements(preludeProgram)
+        loadPrelude(preludeProgram)
         here = globals
         fileBase = base
         executeStatements(forComptime(loader.withGenerated("", program)))
@@ -325,9 +324,18 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // The scope of [file]'s top level while compiling: the program's, or an imported file's
     fn envOf(file: String): Env = moduleEnvs[file] ?? globals
 
-    fn run(program: List<Stmt>, preludeProgram: List<Stmt>) {
+    fn loadPrelude(program: List<Stmt>) {
         here = prelude
-        executeStatements(preludeProgram)
+        executeStatements(program)
+        // What `a to b` makes, which stays a Pair when the program has a type of its own with that name
+        let pair = prelude.values["Pair"]
+        if pair != null {
+            prelude.values["__Pair"] = pair
+        }
+    }
+
+    fn run(program: List<Stmt>, preludeProgram: List<Stmt>) {
+        loadPrelude(preludeProgram)
         here = globals
         var main: FnNode? = null
         for s in program {
@@ -356,8 +364,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // Runs the program's declarations (not main, not loose code), then each test
     fn runTests(program: List<Stmt>, preludeProgram: List<Stmt>): List<TestResult> {
-        here = prelude
-        executeStatements(preludeProgram)
+        loadPrelude(preludeProgram)
         here = globals
         testMode = true
         executeStatements(loader.withGenerated("", program))
@@ -492,8 +499,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // ---- REPL sessions ----
 
     fn startSession(preludeProgram: List<Stmt>) {
-        here = prelude
-        executeStatements(preludeProgram)
+        loadPrelude(preludeProgram)
         here = globals
     }
 
@@ -937,7 +943,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 if shared != null {
                     define(here, d.name, shared, false, d.pos, null)
                 } else {
-                    let shape = Shape(d.name, if isRecordName(d.name) { "" } else { d.name }, d.fields, false, typeParamScope(here, d.typeParams))
+                    let shape = Shape(d.name, if isRecordName(d.name) { "" } else { d.name }, d.fields, false, typeParamScope(here, d.typeParams), here == prelude)
                     let made = Fn(Constructor(shape, here))
                     if isRecordName(d.name) {
                         recordConstructors[d.name] = made
@@ -958,7 +964,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                             }
                         }
                     }
-                    let shape = Shape(d.name, v.name, fields ?? [], true, scope)
+                    let shape = Shape(d.name, v.name, fields ?? [], true, scope, here == prelude)
                     variants[v.name] = if fields == null { Record(shape, []) } else { Fn(Constructor(shape, here)) }
                 }
                 define(here, d.name, EnumType(d.name, variants), false, d.pos, null)
@@ -2999,10 +3005,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             if shape.fields.isEmpty() && shape.isVariant {
                 return shape.name
             }
-            if shape.typeName == "Result" && value.values.size == 1 {
+            if shape.typeName == "Result" && shape.isBuiltIn {
                 return "{shape.name}({stringify(value.values[0])})"
             }
-            if shape.typeName == "Pair" && value.values.size == 2 {
+            if shape.typeName == "Pair" && shape.isBuiltIn {
                 return "({stringify(value.values[0])}, {stringify(value.values[1])})"
             }
             let parts = mutableListOf<String>()
@@ -3210,6 +3216,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__utcOffsetSeconds", 1, 1)
         function("__randomSeed", 0, 0)
         function("__splitMix", 2, 2)
+        function("__dataFields", 2, 2)
         function("__rangeFirst", 1, 1)
         function("__rangeLast", 1, 1)
         function("__rangeStep", 1, 1)
@@ -4487,6 +4494,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__utcOffsetSeconds" -> return __utcOffsetSeconds(intArg(a[0], "utcOffset", p))
             "__randomSeed" -> return __randomSeed()
             "__splitMix" -> return __splitMix(intArg(a[0], "random", p), intArg(a[1], "random", p))
+            "__dataFields" -> {
+                let value = a[0]
+                if !(value is Record) || value.shape.isVariant || (a[1] == true && ((value.shape.typeName == "Pair" && value.shape.isBuiltIn) || recordToString(value) != null)) {
+                    return null
+                }
+                let fields = mutableMapOf<Any?, Any?>()
+                for i in 0..<value.values.size {
+                    fields[value.shape.fieldNames[i]] = value.values[i]
+                }
+                return fields
+            }
             "__rangeFirst" -> return rangeArg(a[0], "random", p).first
             "__rangeLast" -> return rangeArg(a[0], "random", p).last
             "__rangeStep" -> return rangeArg(a[0], "random", p).step

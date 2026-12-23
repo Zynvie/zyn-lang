@@ -2282,7 +2282,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         }
     }
     // zyn bench: the file's declarations, and a main that times its bench blocks
-    let program = if benchFlag { withBenchmarks(written, parser.benchmarks, target) } else { written }
+    let typed = if benchFlag { withBenchmarks(written, parser.benchmarks, target) } else { written }
     sources[PRELUDE_FILE] = PRELUDE
     let prelude = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
     let checker = Checker(ModuleLoader(target.root, generatedModules(target.project, target.root), false, target.classpath, target.libraries))
@@ -2302,6 +2302,13 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
     let loader = checker.loader
     if importsCheckedAlone {
         checker.signaturesOnly = { f -> loader.isCheckedAlone(f) }
+    }
+    let program = match catchingErrors({ loader.withSamples(typed, target.path) }) {
+        Ok(p) -> p
+        Err(error) -> {
+            saySyntaxError(error.formatted())
+            return null
+        }
     }
     let checking = catchingErrors({ checker.check(program, prelude) })
     // Code that runs while compiling can call anything, so then everything is checked

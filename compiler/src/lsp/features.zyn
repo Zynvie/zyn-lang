@@ -21,6 +21,23 @@ let TOKEN_TYPES = ["namespace", "type", "class", "enum", "interface", "struct", 
 // "mutable" (a var) is Zyn's own: editors can underline it, as IntelliJ does for Kotlin's var
 let TOKEN_MODIFIERS = ["declaration", "readonly", "defaultLibrary", "deprecated", "mutable"]
 
+// The columns' names of the table whose `table` is at [at]
+fn tableHeader(tokens: List<Token>, at: Pos): List<Token> {
+    var i = tokens.indexOfFirst({ t -> t.pos == at })
+    while i >= 0 && i < tokens.size && tokens[i].type != LBRACE {
+        i += 1
+    }
+    let names = mutableListOf<Token>()
+    i += 1
+    while i > 0 && i < tokens.size && (tokens[i].type == IDENTIFIER || tokens[i].type == BAR || (tokens[i].type == NEWLINE && names.isEmpty())) {
+        if tokens[i].type == IDENTIFIER {
+            names.add(tokens[i])
+        }
+        i += 1
+    }
+    return names
+}
+
 // ---- Semantic highlighting ----
 
 // Whether [name] is written at [at] in [lines], rather than made by the parser or checker (like the Pair of `a to b`)
@@ -101,8 +118,13 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
                     }
                     // Made by the parser, not written: `1 to "one"` is Pair(1, "one"), whose `to` is a function
                     if !writtenAs(lines, at, name) {
-                        if name == "Pair" && writtenAs(lines, at, "to") {
+                        if name == "__Pair" && writtenAs(lines, at, "to") {
                             put(at.line, at.col, 2, "function", ["defaultLibrary"])
+                        } else if name == "__table" && writtenAs(lines, at, "table") {
+                            put(at.line, at.col, 5, "keyword", [])
+                            for column in tableHeader(a.tokens ?? [], at) {
+                                put(column.pos.line, column.pos.col, utf16Length(column.text), "property", ["declaration", "readonly"])
+                            }
                         }
                         continue
                     }
@@ -209,6 +231,8 @@ fn semanticTokensOf(a: Analysis, uri: String, fromLine: Int = 1, toLine: Int = 2
             "bench" -> next?.type == STRING && (before == null || before.type == NEWLINE)
             // `count: Int where it > 0`, `class Span(...) where start <= end`
             "where" -> before != null && (before.type == IDENTIFIER || before.type == GT || before.type == QUESTION || before.type == RPAREN) && next != null && next.type != EQ && next.type != RPAREN && next.type != COMMA && next.type != DOT
+            // `data Weather from "weather.json"`
+            "from" -> before?.type == IDENTIFIER && next?.type == STRING
             "distinct" -> next?.text == "type" && (before == null || before.type == NEWLINE || before.type == PRIVATE || before.type == PROTECTED)
             "type" -> before?.text == "distinct" && next?.type == IDENTIFIER
             "typealias" -> next?.type == IDENTIFIER && (before == null || before.type == NEWLINE || before.type == PRIVATE || before.type == PROTECTED)

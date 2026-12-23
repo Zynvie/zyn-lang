@@ -192,6 +192,50 @@ Grace,45,
 Err(Row 1: age: expected an Int, found "forty")
 ```
 
+## Types from a sample file
+
+When you have an answer of the service you call, or a file like the ones you read, you don't have to write its types. `data X from "file"` works them out from it:
+
+```json file=weather.json
+{
+  "name": "London",
+  "main": {"temp": 280.3, "feels-like": 279.1, "humidity": 81},
+  "wind": {"speed": 4.1, "gust": null},
+  "weather": [
+    {"id": 300, "description": "light drizzle"},
+    {"id": 701, "description": "mist", "night": true}
+  ]
+}
+```
+
+```zyn
+import std.fs.{readFile}
+import std.json.{decodeJson}
+
+data Weather from "weather.json"
+
+fn main() {
+    let weather = decodeJson<Weather>(readFile("weather.json").unwrap()).unwrap()
+    println(weather.main.temp)
+    println(weather.main.feelsLike)
+    println(weather.weather.filter({ w -> w.night == true }).map({ w -> w.description }))
+
+    let wind: WeatherWind = weather.wind
+    println(wind)
+}
+```
+
+The file is read while the program compiles, so `weather.main.tmp` is a compile error, and the editor completes the fields, shows them when you hover over `Weather`, and goes to the key in the file when you ask where a field is declared. The program doesn't need the file when it runs (this one reads it as its data).
+
+- The path starts at the folder of the Zyn file it's written in. The file is a `.json`, `.toml`, `.yaml` or `.csv` one.
+- Each object inside gets a type of its own, named after both: `WeatherMain` is the one under `"main"`.
+- A list's items share one type. A field that's `null` or missing in some of them can be `null`, and is `null` if you leave it out. When the file itself is a list, the type is that of its items: read it with `decodeJson<List<Order>>`.
+- A number without a dot is an `Int`, so write `280.0` in the sample if it can have a fraction. If some have one and some don't, it's a `Float`.
+- An object whose keys all start with digits (ids, dates) is a `Map<String, ...>`, and one without keys is a `Map<String, Any?>`. Values of several kinds in one place are `Any?`.
+- A key that can't be a name is written as one (`feels-like` is `feelsLike`), and stays as it is in data.
+
+They're ordinary data types from there on, and can have [methods](data-and-enums.md#methods-for-data-types) in a body: `data Weather from "weather.json" { fn isCold(): Bool = main.temp < 283 }`. To change them, the editor's **Write out the types** puts them into the file in its place.
+
 ## In generic functions
 
 How does `decodeJson<User>` know `User`'s fields? It has a last parameter, `schema: Schema<T>`, that calls leave out: the compiler fills it in with what it knows about the call's `T`. That's why the type must be known where `decodeJson` is called, and why a generic function that calls it needs a `Schema<T>` parameter of its own. Calls inside it get that one, and its own callers get theirs filled in:

@@ -768,14 +768,15 @@ class Inspector(
                     typeNameCheck(tp.name, tp.pos)
                 }
             }
-            // The data type of an anonymous record: its fields are checked where the records are written
-            DataDecl(d) if isHiddenName(d.name) -> {}
+            // The data type of an anonymous record: its fields are checked where the records are written. And one inside a
+            // sample file's: its names are the file's
+            DataDecl(d) if isHiddenName(d.name) || d.pos.col < 1 -> {}
             DataDecl(d) -> {
                 typeNameCheck(d.name, d.pos)
                 for tp in d.typeParams {
                     typeNameCheck(tp.name, tp.pos)
                 }
-                for p in d.fields {
+                for p in d.fields.filter({ f -> f.pos.col >= 1 }) {
                     valueName(p.name, p.pos, "field")
                     defaultOf(p)
                 }

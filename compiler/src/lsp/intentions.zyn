@@ -4,8 +4,9 @@
 
 import std.math.{maxOf}
 import syntax.token.{Pos, TokenType}
-import syntax.ast.{Stmt, Expr, Block, Pattern, MatchArm, TemplatePart, LetDecl, FnNode, ClassNode, pos, id, stmtId, tokenEnd}
+import syntax.ast.{Stmt, Expr, Block, Pattern, MatchArm, TemplatePart, LetDecl, DataNode, FnNode, ClassNode, pos, id, stmtId, tokenEnd}
 import check.checker.{Checker}
+import check.samples.{sampleCode}
 import check.symbols.{TypeInfo, UnknownCall}
 import check.types.{Type, show, norm, tUnit, tNothing}
 import lsp.analysis.{Analysis}
@@ -214,7 +215,7 @@ fn walkExpr(e: Expr, out: MutableList<Expr>) {
 fn allDecls(program: List<Stmt>, out: MutableList<Stmt>) {
     for s in program {
         match s {
-            LetStmt(_) -> out.add(s)
+            LetStmt(_), DataDecl(_) -> out.add(s)
             FnDecl(d) -> {
                 out.add(s)
                 allDecls(d.body.statements, out)
@@ -247,6 +248,7 @@ fn intentionsAt(a: Analysis, cursor: Pos): List<Intention> {
         match d {
             LetStmt(l) -> letTypeIntentions(src, checker, l, cursor, out)
             FnDecl(f) -> returnTypeIntention(src, checker, f, cursor, out)
+            DataDecl(d) -> sampleIntention(src, d, cursor, out)
             _ -> {}
         }
     }
@@ -266,6 +268,27 @@ fn intentionsAt(a: Analysis, cursor: Pos): List<Intention> {
     }
     overrideIntentions(src, checker, program, cursor, out)
     return out
+}
+
+// `data Weather from "weather.json"` into the types it stands for, which can then be edited
+fn sampleIntention(src: Source, d: DataNode, cursor: Pos, out: MutableList<Intention>) {
+    let sample = d.sample ?? return
+    let types = src.a.loader.sampleTypes[d.id] ?? return
+    if cursor.line != d.pos.line {
+        return
+    }
+    let last = src.indexAt(sample.pos)
+    if last < 0 {
+        return
+    }
+    let edits = mutableListOf(change(d.pos, tokenEnd(src.tokens[last]), sampleCode(types.take(1))))
+    if types.size > 1 {
+        // The types inside it go after its own body
+        let after = if last + 1 < src.tokens.size && src.tokens[last + 1].type == LBRACE { closingBrace(src.tokens, src.tokens[last + 1].pos.line, src.tokens[last + 1].pos.col) } else { null }
+        let end = if after != null { Pos(after.line, after.col + 1, after.file) } else { tokenEnd(src.tokens[last]) }
+        edits.add(change(end, end, "\n\n" + sampleCode([types[0]] + types.drop(1)).substring(sampleCode(types.take(1)).length + 2)))
+    }
+    out.add(Intention("Write out the types of '{sample.path}'", "refactor.rewrite", edits))
 }
 
 // `let x = 1` -> `let x: Int = 1`, and back where the type is plain from the value

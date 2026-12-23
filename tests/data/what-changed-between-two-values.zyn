@@ -1,0 +1,40 @@
+import std.time.{Date}
+
+data Address(street: String, city: String)
+data User(name: String, age: Int, address: Address, tags: List<String> = [], born: Date? = null, key: Secret<String>? = null, scale: Float = 1.0, pair: Pair<Int, Int> = 1 to 2)
+enum Shape { Circle(r: Int), Dot }
+data Box<T>(item: T, shape: Shape)
+
+fn show(changes: List<Change>): String = changes.map({ c -> c.field }).joinToString(", ")
+
+fn main() {
+    let old = User("Ada", 20, Address("Main St", "Oslo"))
+    println(old.diff(old.copy(age = 21)))
+    println(old.diff(old))
+    println(old.diff(old.copy()).isEmpty())
+    let moved = old.copy(address = old.address.copy(city = "Bergen"), tags = ["new"], born = Date(2000, 1, 2))
+    println(old.diff(moved))
+    println(moved.diff(moved.copy(born = Date(2000, 1, 3), pair = 1 to 3)))
+    println(show(old.diff(moved)))
+    for change in old.diff(moved) {
+        println("{change.field} was {change.from}, now {change.to}")
+    }
+    let key = Secret("hush")
+    println(old.diff(old.copy(key = key)))
+    println(old.copy(key = key).diff(old.copy(key = key)))
+    println(old.copy(key = key).diff(old.copy(key = Secret("other"))))
+    println(Box(1, Circle(1)).diff(Box(2, Circle(2))))
+    println(Box(Address("a", "b"), Dot).diff(Box(Address("a", "c"), Dot)))
+    println((name: "a", n: 1).diff((name: "b", n: 1)))
+    println(Date(2026, 1, 1).diff(Date(2026, 2, 1)))
+    let changes = old.diff(old.copy(name = "Eve", age = 5))
+    match changes {
+        [Change("name", from, to), ..rest] -> println("renamed from {from} to {to}, and {rest.size} more")
+        _ -> {}
+    }
+    let maybe: User? = null
+    println(maybe?.diff(old))
+    println(old |> diffOf)
+}
+
+fn diffOf(u: User): List<Change> = u.diff(User("Ada", 20, Address("Main St", "Rome")))

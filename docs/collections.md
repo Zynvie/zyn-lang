@@ -190,6 +190,30 @@ println(result)
 
 The full list is in the [standard library](stdlib.md#lists-and-ranges).
 
+## Tables
+
+A table is a list of records written like a table. It has the types of its columns (two or more), their names on the first line, and a row of values on each line after that:
+
+```zyn
+let menu = table<String, Float, Bool> {
+    name     | price | vegan
+    "tea"    | 2.5   | true
+    "cheese" | 4.0   | false
+    "soup"   | 6.5   | true
+}
+
+for item in menu {
+    println("{item.name} costs {item.price}")
+}
+println(menu.filter({ item -> item.vegan }).sumOf({ item -> item.price }))
+```
+
+Every value is checked against its column's type, and every row must have a value for each column. Where there's none, make the column's type nullable and write `null`.
+
+The values can be any expressions, of any type: numbers, calls, lambdas, lists. Blank lines and comments between the rows are fine, and [`zyn fmt`](command-line.md#formatting) lines the columns up.
+
+`menu` is an ordinary `List<(name: String, price: Float, vegan: Bool)>`, a list of [anonymous records](data-and-enums.md#anonymous-records), so everything lists can do works on it, and `for (name, price, _) in menu` takes the rows apart. Tables also read well as the [cases of a test](testing.md#a-test-for-each-case).
+
 ## Sets
 
 A set holds each item once, in the order it was first added. `setOf(...)` makes a read-only set, and `mutableSetOf()` one that can change:

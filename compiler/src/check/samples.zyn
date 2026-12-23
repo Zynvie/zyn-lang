@@ -1,0 +1,299 @@
+// `data Weather from "weather.json"`: data types worked out from a sample file.
+//
+// The sample's object becomes the type, with a field for each key. An object inside it gets a type of its own, named
+// after both: the one under "main" is WeatherMain. A list's items share one type, with the fields that any of them has.
+// Nothing of the sample is left in the program: these are ordinary data types from here on (see ModuleLoader.withSamples).
+
+import std.config.toml.{decode, parseToml}
+import std.config.yaml.{parseYaml}
+import std.csv.{parseCsvTable}
+import std.json.{parseJson}
+import std.math.{minOf}
+import syntax.ast.{Annotation, DataNode, Expr, NamedArg, Param, TypeRef, Visibility, nextId, orNull, text, utf16Size}
+import syntax.token.{Pos, keywords}
+
+// What the values at one place of a sample are
+enum Kind {
+    // Only seen as null, or not at all (an empty list's items)
+    Unknown
+    Simple(name: String)
+    Items(of: SampleField)
+    Object(fields: Map<String, SampleField>)
+    // An object whose keys are data too, like ids or dates
+    Entries(of: SampleField)
+    // Of several kinds, like a number in one place and text in another
+    Mixed
+}
+
+// [optional]: null or missing somewhere
+data SampleField(kind: Kind, optional: Bool)
+
+// The kind of the values in the sample [text], a file named [path], or what's wrong with it
+fn sampleKind(path: String, text: String): Result<Kind, String> {
+    let dot = path.lastIndexOf(".")
+    return match (if dot < 0 { "" } else { path.substring(dot + 1).lowercase() }) {
+        "json" -> parseJson(text).map({ v -> kindOf(v.decode<Any?>().getOrElse(null)) }).mapErr({ e -> "it isn't valid JSON: {e}" })
+        "toml" -> parseToml(text).map({ v -> kindOf(v.decode<Any?>().getOrElse(null)) }).mapErr({ e -> "it isn't valid TOML: {e}" })
+        "yaml", "yml" -> parseYaml(text).map({ v -> kindOf(v.decode<Any?>().getOrElse(null)) }).mapErr({ e -> "it isn't valid YAML: {e}" })
+        "csv" -> parseCsvTable(text).map({ t -> Items(SampleField(rowKind(t.header, t.rows), false)) }).mapErr({ e -> "it isn't valid CSV: {e}" })
+        _ -> Err("a sample is a .json, .toml, .yaml or .csv file")
+    }
+}
+
+fn kindOf(value: Any?): Kind {
+    if value == null {
+        return Unknown
+    }
+    if value is Map<String, Any?> {
+        if value.isNotEmpty() && value.keys.all({ key -> key.isNotEmpty() && key[0].isDigit() }) {
+            return Entries(sharedKind(value.values.toList()))
+        }
+        return objectOf(value)
+    }
+    if value is List<Any?> {
+        return Items(sharedKind(value))
+    }
+    return if value is Int { Simple("Int") } else if value is Float { Simple("Float") } else if value is Bool { Simple("Bool") } else { Simple("String") }
+}
+
+fn objectOf(value: Map<String, Any?>): Kind {
+    let fields = mutableMapOf<String, SampleField>()
+    for key, item in value {
+        fields[key] = SampleField(kindOf(item), item == null)
+    }
+    return Object(fields)
+}
+
+// What all of [values] are
+fn sharedKind(values: List<Any?>): SampleField {
+    let kinds = values.filter({ item -> item != null }).map({ item -> kindOf(item) })
+    return SampleField(kinds.fold(Unknown, { a: Kind, b: Kind -> bothKinds(a, b) }), values.contains(null))
+}
+
+// A CSV file's columns: numbers and Bools where every row has one there, and text otherwise
+fn rowKind(header: List<String>, rows: List<List<String>>): Kind {
+    let fields = mutableMapOf<String, SampleField>()
+    for i in 0..<header.size {
+        let cells = rows.map({ r -> r[i] }).filter({ c -> c.isNotEmpty() })
+        let name = if cells.isEmpty() {
+            "String"
+        } else if cells.all({ c -> c.toIntOrNull() != null }) {
+            "Int"
+        } else if cells.all({ c -> c.toFloatOrNull() != null }) {
+            "Float"
+        } else if cells.all({ c -> c == "true" || c == "false" }) {
+            "Bool"
+        } else {
+            "String"
+        }
+        fields[header[i]] = SampleField(Simple(name), cells.size < rows.size && name != "String")
+    }
+    return Object(fields)
+}
+
+// What values of kind [a] and values of kind [b] have in common
+fn bothKinds(a: Kind, b: Kind): Kind {
+    if a == b || b == Unknown {
+        return a
+    }
+    if a == Unknown {
+        return b
+    }
+    return match Pair(a, b) {
+        Pair(Simple(one), Simple(other)) if ["Int", "Float"].contains(one) && ["Int", "Float"].contains(other) -> Simple("Float")
+        Pair(Items(one), Items(other)) -> Items(bothFields(one, other))
+        Pair(Entries(one), Entries(other)) -> Entries(bothFields(one, other))
+        Pair(Object(one), Object(other)) -> {
+            let merged = mutableMapOf<String, SampleField>()
+            for key in one.keys.toList() + other.keys.filter({ k -> !one.containsKey(k) }) {
+                let first = one[key]
+                let second = other[key]
+                merged[key] = if first != null && second != null { bothFields(first, second) } else { SampleField((first ?? second ?? SampleField(Unknown, true)).kind, true) }
+            }
+            Object(merged)
+        }
+        _ -> Mixed
+    }
+}
+
+fn bothFields(a: SampleField, b: SampleField): SampleField = SampleField(bothKinds(a.kind, b.kind), a.optional || b.optional)
+
+// Why no data type can be made from [kind], if it can't: a list stands for its items, as most APIs' answers are lists
+fn sampleProblem(kind: Kind): String? = match kind {
+    Object(_), Items(SampleField(Object(_), _)) -> null
+    Items(_), Unknown -> "there's no object in it, whose keys would be the fields"
+    Entries(_) -> "its keys start with digits, so they look like data, not like names of fields"
+    _ -> "it holds a single value, not an object, whose keys would be the fields"
+}
+
+// The types that [node], a `data X from "file"`, stands for: itself with its fields, and those inside it
+class SampleTypes(let node: DataNode) {
+    let types = mutableListOf<DataNode>()
+    // The keys that lead to each type and field in the sample, by its position in the program: the declaration's line,
+    // and columns below 1, as they aren't written there
+    let places = mutableMapOf<Pos, List<String>>()
+
+    fn make(kind: Kind): List<DataNode> {
+        match kind {
+            Items(of) -> add(node, node.name, of.kind, [])
+            _ -> add(node, node.name, kind, [])
+        }
+        return types
+    }
+
+    fn placed(keys: List<String>): Pos {
+        let at = Pos(node.pos.line, -places.size, node.pos.file)
+        places[at] = keys
+        return at
+    }
+
+    fn add(base: DataNode, name: String, kind: Kind, keys: List<String>) {
+        let fields = match kind {
+            Object(f) -> f
+            _ -> [:]
+        }
+        let index = types.size
+        types.add(base.copy(name = name))
+        let used = mutableListOf<String>()
+        let params = mutableListOf<Param>()
+        for key, field in fields {
+            var shown = fieldName(key)
+            var n = 2
+            while used.contains(shown) {
+                shown = "{fieldName(key)}{n}"
+                n += 1
+            }
+            used.add(shown)
+            let at = placed(keys + [key])
+            let type = typeOf(field.kind, name + key.toPascalCase(), keys + [key], at)
+            let optional = field.optional || field.kind == Unknown
+            let renamed = if shown == key { [] } else { [Annotation("Name", [NamedArg("value", StringLit(key, at, nextId()))], at)] }
+            params.add(Param(shown, if optional { type.orNull() } else { type }, at, if optional { NullLit(at, nextId()) } else { null }, false, annotations = renamed))
+        }
+        types[index] = base.copy(name = name, fields = sortedForCalls(params), sample = null)
+    }
+
+    fn typeOf(kind: Kind, name: String, keys: List<String>, at: Pos): TypeRef = match kind {
+        Simple(simple) -> NamedType(simple, [], false, at)
+        Items(of) -> NamedType("List", [itemType(of, name, keys, at)], false, at)
+        Entries(of) -> NamedType("Map", [NamedType("String", [], false, at), itemType(of, name, keys, at)], false, at)
+        Object(fields) -> if fields.isEmpty() {
+            NamedType("Map", [NamedType("String", [], false, at), NamedType("Any", [], true, at)], false, at)
+        } else {
+            var own = name
+            var n = 2
+            while types.any({ t -> t.name == own }) {
+                own = "{name}{n}"
+                n += 1
+            }
+            add(DataNode(own, [], placed(keys), [], nextId(), visibility = node.visibility), own, kind, keys)
+            NamedType(own, [], false, at)
+        }
+        Unknown, Mixed -> NamedType("Any", [], true, at)
+    }
+
+    fn itemType(of: SampleField, name: String, keys: List<String>, at: Pos): TypeRef {
+        let item = typeOf(of.kind, name, keys, at)
+        return if of.optional { item.orNull() } else { item }
+    }
+}
+
+// The fields that can be left out go last, so the others can be given in order
+fn sortedForCalls(params: List<Param>): List<Param> = params.filter({ p -> p.default == null }) + params.filter({ p -> p.default != null })
+
+// The field for [key]: the key itself where it can be a name, or else one made from it, like contentType for "content-type"
+fn fieldName(key: String): String {
+    let isName = key.isNotEmpty() && !key[0].isDigit() && key.toList().all({ c -> c.isLetter() || c.isDigit() || c == '_' })
+    if isName {
+        return if keywords.containsKey(key) { "{key}_" } else { key }
+    }
+    let made = key.toCamelCase()
+    return if made.isEmpty() { "field" } else if made[0].isDigit() || keywords.containsKey(made) { "_{made}" } else { made }
+}
+
+// The types as Zyn code
+fn sampleCode(types: List<DataNode>): String = types.map({ d ->
+    let fields = d.fields.map({ f ->
+        let named = f.annotations.map({ a -> match a.args.firstOrNull()?.value {
+            StringLit(key, _, _) -> "@Name(\"{key.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{")}\") "
+            _ -> ""
+        } }).joinToString("")
+        "{named}{f.name}: {f.type?.text() ?? "Any?"}{if f.default != null { " = null" } else { "" }}"
+    })
+    // The first one's `private` is where it's declared
+    let modifier = if d.id == types[0].id { "" } else { match d.visibility {
+        Private -> "private "
+        Protected -> "protected "
+        Public -> ""
+    } }
+    let line = "{modifier}data {d.name}({fields.joinToString(", ")})"
+    if line.length <= 120 { line } else { "{modifier}data {d.name}(\n    {fields.joinToString(",\n    ")}\n)" }
+}).joinToString("\n\n")
+
+// Where the value that [keys] lead to is in the sample [text], the file [path]: its key's place, or the start of the file
+fn samplePlace(path: String, text: String, keys: List<String>): Pos {
+    if path.lowercase().endsWith(".json") {
+        return jsonPlaces(path, text)[keys] ?? Pos(1, 1, path)
+    }
+    // In the others a key starts a line (or is in a table's heading, or in CSV's first line): each after the one it's in
+    let lines = text.lines()
+    var line = 0
+    var found = Pos(1, 1, path)
+    for key in keys {
+        let near = (line..<lines.size).find({ i -> keyColumn(lines[i], key) >= 0 }) ?? return found
+        line = near
+        found = Pos(near + 1, utf16Size(lines[near].substring(0, keyColumn(lines[near], key))) + 1, path)
+    }
+    return found
+}
+
+// Where [key] is in [line] as a key, or -1
+fn keyColumn(line: String, key: String): Int {
+    var at = line.indexOf(key)
+    while at >= 0 {
+        let before = line.substring(0, at)
+        let after = line.substring(at + key.length).replace("\"", "").replace("'", "").trimStart()
+        if (before.isEmpty() || " \t-[.,\"'".contains("{before[before.length - 1]}")) && (after.isEmpty() || ":=].,".contains("{after[0]}")) {
+            return at
+        }
+        let next = line.substring(at + 1).indexOf(key)
+        at = if next < 0 { -1 } else { at + 1 + next }
+    }
+    return -1
+}
+
+// Where each key is in the JSON [text], by the keys that lead to it (a list's items aren't told apart: the first counts)
+fn jsonPlaces(path: String, text: String): Map<List<String>, Pos> {
+    let places = mutableMapOf<List<String>, Pos>()
+    // The key each open object is at
+    let inside = mutableListOf<String>()
+    let lines = text.lines()
+    for number in 0..<lines.size {
+        let line = lines[number]
+        let chars = line.toList()
+        var i = 0
+        while i < chars.size {
+            let c = chars[i]
+            if c == '\{' {
+                inside.add("")
+            } else if c == '}' && inside.isNotEmpty() {
+                inside.removeAt(inside.size - 1)
+            } else if c == '"' {
+                let start = i
+                i += 1
+                while i < chars.size && chars[i] != '"' {
+                    i += if chars[i] == '\\' { 2 } else { 1 }
+                }
+                let isKey = inside.isNotEmpty() && line.substring(minOf(i + 1, chars.size)).trimStart().startsWith(":")
+                if isKey {
+                    inside[inside.size - 1] = line.substring(start + 1, i)
+                    if !places.containsKey(inside.toList()) {
+                        places[inside.toList()] = Pos(number + 1, utf16Size(line.substring(0, start)) + 1, path)
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    return places
+}

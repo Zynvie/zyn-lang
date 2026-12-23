@@ -1,0 +1,56 @@
+import std.time.{Date}
+
+let MENU = table<String, Float, Date> {
+    name   | cost | since
+    "tea"  | 2.5  | Date(2024, 1, 1)
+    "cake" | 4.0  | Date(2025, 3, 9)
+}
+
+data Price(cents: Int)
+
+fn cheap(rows: List<(name: String, price: Price)>): List<String> = rows.filter({ r -> r.price.cents < 100 }).map({ r -> r.name })
+
+fn main() {
+    for row in MENU {
+        println("{row.name}: {row.cost} since {row.since}")
+    }
+    println(MENU.sumOf({ r -> r.cost }))
+    for (name, cost, _) in MENU { println("{name} {cost}") }
+    let empty = table<Int, Int> { a | b }
+    println(empty)
+    println(empty.size)
+    let wide = table<Int, String?, (Int) -> Int, List<Int>, Int | String> {
+        n | note | f | items | either
+
+        // A comment between rows
+        1 | null | { x -> x + 1 } | [] | 5
+        -2 | "two" | { x: Int ->
+            let y = x * 2
+            y
+        } | [1, 2] | "s"
+        3 | "a" + "b" | twice | listOf(
+            1,
+            2
+        ) | if empty.isEmpty() { 1 } else { "x" }
+    }
+    for row in wide {
+        println("{row.n} {row.note} {row.f(10)} {row.items} {row.either}")
+    }
+    println(cheap(table<String, Price> {
+        name | price
+        "gum" | Price(50)
+        "tv" | Price(50000)
+    }))
+    for (n, text) in table<Int, String> {
+        n | text
+        1 | "one"
+    } {
+        println("{n} {text}")
+    }
+    let table = 5
+    let x = 3
+    println(table < x)
+    if table < x { println("no") }
+}
+
+fn twice(n: Int): Int = n * 2

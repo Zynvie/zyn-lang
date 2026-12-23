@@ -15,6 +15,7 @@ import std.math.{maxOf, minOf}
 import syntax.token.{Pos, Token, TokenType, keywords}
 import syntax.lexer.{Lexer}
 import check.modules.{ModuleLoader, javaClassesFor, stdBuiltinNames, stdModuleNames, isStdFile, stdModuleSource}
+import check.samples.{sampleCode}
 import check.builtins.{STD_MODULES}
 import syntax.ast.{Stmt, Expr, Pattern, TypeRef, CallNode, ClassNode, FnNode, Visibility, keyword, pos, id, isHiddenName, isRecordName, writtenName, isObjectHolder}
 import check.checker.{Checker, checkInterrupt, CATCHING_DOC, JavaMethodTarget, JavaConstructorTarget, genericBuiltins}
@@ -535,7 +536,9 @@ class LanguageServer(let output: (Json) -> Unit) {
                 // Ask to hear of .zyn files changed outside the editor (by git, or another program), and of a
                 // project's Java files (compiled again when they change)
                 if watchFiles {
-                    let watchers = jarray([jobj(["globPattern": jstr("**/*.zyn")]), jobj(["globPattern": jstr("**/*.java")])])
+                    let watchers = jarray([jobj(["globPattern": jstr("**/*.zyn")]), jobj(["globPattern": jstr("**/*.java")]),
+                        // The samples of `data X from "file"`
+                        jobj(["globPattern": jstr("**/*.\{json,toml,yaml,yml,csv}")])])
                     let registration = jobj(["id": jstr("zyn-files"), "method": jstr("workspace/didChangeWatchedFiles"),
                         "registerOptions": jobj(["watchers": watchers])])
                     send(jobj(["jsonrpc": jstr("2.0"), "id": jstr("register-zyn-files"), "method": jstr("client/registerCapability"),
@@ -1058,8 +1061,11 @@ class LanguageServer(let output: (Json) -> Unit) {
         return files
     }
 
-    // Whether [a]'s check read any of [files] (absolute paths) as an imported file
+    // Whether [a]'s check read any of [files] (absolute paths) as an imported file, or as the sample of a data type
     fn imports(a: Analysis, files: List<String>): Bool {
+        if files.any({ f -> a.loader.sampleFiles.contains(f) }) {
+            return true
+        }
         if a.baseDir.isEmpty() {
             return false
         }
@@ -1555,6 +1561,8 @@ class LanguageServer(let output: (Json) -> Unit) {
 
     // What's at the cursor: a name used in an expression, a parameter, a pattern, or a declaration
     fn nodeAt(a: Analysis, p: Pos): Node? {
+        // An anonymous record, or a table: what's under the cursor if there's nothing of its own there
+        var around: Node? = null
         // Names in expressions, parameters and patterns (also inside "{...}" in strings, which isn't in the tokens)
         for node in a.nodes().all {
             let name = match node {
@@ -1573,14 +1581,30 @@ class LanguageServer(let output: (Json) -> Unit) {
                 _ -> null
             }
             // (Names starting with __ are the compiler's, like the __forAll a property test calls: not in the file)
-            if name == null || (name.startsWith("__") && !isRecordName(name)) {
+            if name == null || (name.startsWith("__") && !isRecordName(name) && name != "__table") {
                 continue
             }
             let at = node.pos()
+            if name == "__table" {
+                if at.line == p.line && p.col >= at.col && p.col <= at.col + 5 {
+                    return node
+                }
+                continue
+            }
+            if isRecordName(name) {
+                if at.line == p.line && p.col <= utf16Length(name) {
+                    around = around ?? node
+                }
+                continue
+            }
             if at.line == p.line && p.col >= at.col && p.col <= at.col + utf16Length(name) {
                 return node
             }
         }
+        return declarationAt(a, p) ?? around
+    }
+
+    fn declarationAt(a: Analysis, p: Pos): Node? {
         let i = tokenAt(a, p) ?? return null
         let tokens = a.tokens ?? []
         let index = i
@@ -1619,8 +1643,8 @@ class LanguageServer(let output: (Json) -> Unit) {
                 return "catching<{show(caught)}> \{ ... \}" + if t != null { ": {show(t)}" } else { "" }
             }
             let sig = c.callSigs[call.id] ?? return null
-            // `(min: 1, max: 5)`: the record's type
-            if isRecordName(sig.name) {
+            // `(min: 1, max: 5)`: the record's type, and a table's, which is a list of them
+            if isRecordName(sig.name) || sig.name == "__table" {
                 let t = c.exprTypes[call.id]
                 return if t != null { show(t) } else { null }
             }
@@ -1681,6 +1705,7 @@ class LanguageServer(let output: (Json) -> Unit) {
                     if sig == null { null } else { signature(f.name, sig) }
                 }
                 ClassDecl(k) -> modifier(k.visibility) + (if k.isInterface { "interface " } else { "class " }) + k.name
+                DataDecl(d) if a.loader.sampleTypes.containsKey(d.id) -> modifier(d.visibility) + sampleCode(a.loader.sampleTypes[d.id] ?? [])
                 DataDecl(d) -> modifier(d.visibility) + "data {d.name}(" + d.fields.map({ f ->
                     let t = f.type
                     "{f.name}: {if t != null { t.text() } else { "?" }}"
@@ -1727,6 +1752,12 @@ class LanguageServer(let output: (Json) -> Unit) {
     // The hover of a type's name written in a type: its declaration, and where it's from
     fn typeNameHover(a: Analysis, p: Pos): String? {
         let decl = typeDeclAt(a, p) ?? return null
+        // A type inside a sample file's
+        let sample = a.loader.samplePlaces[decl]
+        if sample != null {
+            let made = a.loader.sampleTypes.values.toList().flatten().find({ d -> d.pos == decl }) ?? return null
+            return "```zyn\n{sampleCode([made])}\n```\n\n*From* `{nameOf(sample.file)}`"
+        }
         let here = decl.file.isEmpty() || decl.file == a.file
         let inPrelude = decl.file == PRELUDE_FILE
         let program = if here { a.program } else if inPrelude { preludeProgram() } else { a.loader.cache[decl.file]?.program }
@@ -1970,9 +2001,10 @@ class LanguageServer(let output: (Json) -> Unit) {
         if target == null {
             return javaDefinition(a, node, where(params)) ?? JsonNull
         }
-        // Declared by the parser, like an anonymous record's field: nowhere to go
+        // Made from a sample file: its key there. Or declared by the parser, like an anonymous record's field: nowhere to go
         if target.col < 1 {
-            return JsonNull
+            let place = a.loader.samplePlaces[target] ?? return JsonNull
+            return jobj(["uri": jstr(uriOf(place.file)), "range": range(place.line - 1, place.col - 1, place.line - 1, place.col - 1)])
         }
         let uri = targetUri(a, target) ?? return JsonNull
         let line = target.line - 1
@@ -3250,7 +3282,8 @@ class LanguageServer(let output: (Json) -> Unit) {
         }
         // Declared by the parser, like an anonymous record's field: each record literal writes its own names
         if key.col < 1 {
-            requestFailed("An anonymous record's fields can't be renamed: rename them where the records are written")
+            let made = current(uri)?.loader?.samplePlaces?.keys?.any({ at -> at.line == key.line && at.col == key.col }) == true
+            requestFailed(if made { "The names of a sample's types and fields come from the sample file, so they can't be renamed here" } else { "An anonymous record's fields can't be renamed: rename them where the records are written" })
         }
         let here = current(uri)?.index()?.of(key)?.find({ o -> o.contains(uri, p.line, p.col) })
         if here == null {
@@ -3649,6 +3682,15 @@ class LanguageServer(let output: (Json) -> Unit) {
                     }
                     let col = utf16Length(line.substring(0, at))
                     links.add(jobj(["range": range(p.line - 1, col, p.line - 1, col + utf16Length(module)), "target": jstr(uriOf(file))]))
+                }
+                // The sample file in `data Weather from "weather.json"`
+                DataDecl(d) -> {
+                    let sample = d.sample ?? continue
+                    let file = a.loader.sampleFile(sample, fileOf(uri) ?? "")
+                    if fileExists(file) {
+                        let at = sample.pos
+                        links.add(jobj(["range": range(at.line - 1, at.col, at.line - 1, at.col + utf16Length(sample.path)), "target": jstr(uriOf(file))]))
+                    }
                 }
                 _ -> {}
             }
@@ -5418,6 +5460,7 @@ let SNIPPETS = [
     "beforeEach": ["beforeEach \{ \}", "beforeEach \{\n    $0\n\}"],
     "afterEach": ["afterEach \{ \}", "afterEach \{\n    $0\n\}"],
     "bench": ["bench \"...\" \{ \}", "bench \"$\{1:name\}\" \{\n    $0\n\}"],
+    "table": ["table<A, B> \{ a | b ... \}", "table<$\{1:String\}, $\{2:Int\}> \{\n    $\{3:name\} | $\{4:value\}\n    $0\n\}"],
     "object": ["object Name \{ \}", "object $\{1:Name\} \{\n    $0\n\}"],
 ]
 

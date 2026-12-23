@@ -1,0 +1,43 @@
+import std.config.toml.{decodeToml}
+import std.config.yaml.{decodeYaml}
+import std.csv.{decodeCsv}
+import std.fs.{readFile}
+import std.json.{decodeJson, toJson}
+import models.{Order, OrderLines}
+
+data Weather from "weather.json" {
+    let isWarm: Bool get() = main.temp > 290
+
+    fn summary(): String = "{name}: {main.temp}, {weather.map({ w -> w.main }).joinToString(" and ")}"
+}
+
+data Item from "samples/menu.csv"
+data Server from "samples/server.toml"
+data Deploy from "samples/deploy.yaml"
+
+fn main() {
+    let weather = decodeJson<Weather>(readFile("weather.json").unwrap()).unwrap()
+    println(weather.summary())
+    println(weather.isWarm)
+    println(weather.main.feelsLike)
+    println(weather.weather.map({ w -> w.night }))
+    println(weather.days["2026-01-02"]?.max)
+    println(weather.class_)
+    println(weather.mixed)
+    let place: WeatherCoord = weather.coord
+    println(place)
+    println(weather.toJson() == decodeJson<Weather>(weather.toJson()).unwrap().toJson())
+
+    let orders = decodeJson<List<Order>>(readFile("samples/orders.json").unwrap()).unwrap()
+    for order in orders {
+        println("{order.label()}: {order.total} {order.customer.vip} {order.note} {order.lines.size}")
+    }
+    // They're ordinary data types: made, compared, copied and matched like any others
+    let extra = OrderLines(sku = "cake", count = 1)
+    println(orders[0].copy(lines = orders[0].lines + [extra]).lines.map({ line -> line.sku }))
+
+    println(decodeCsv<Item>(readFile("samples/menu.csv").unwrap()).unwrap())
+    println(decodeToml<Server>(readFile("samples/server.toml").unwrap()).unwrap())
+    println(decodeYaml<Deploy>(readFile("samples/deploy.yaml").unwrap()).unwrap())
+    println(decodeJson<Weather>("\{}"))
+}

@@ -26,6 +26,23 @@ println(older)
 println(ada)
 ```
 
+`old.diff(new)` lists what's different between two values of the same type, one `Change` for each field that isn't equal:
+
+```zyn
+data Address(street: String, city: String)
+data User(name: String, age: Int, address: Address)
+
+let old = User("Ada", 36, Address("Main St", "London"))
+let new = User("Ada", 37, Address("Main St", "Paris"))
+println(old.diff(new))
+
+for change in old.diff(new) {
+    println("{change.field} was {change.from}, now {change.to}")
+}
+```
+
+The list is empty when both are equal. Data types inside others are compared field by field too, which gives a path like `address.city`. Lists, enums, and data types with a `toString()` of their own are shown whole, and a [`Secret`](serialization.md#secrets) shows as `***`.
+
 A [`where` condition](functions.md#where-conditions) after the fields is checked whenever a value is made, with the error at the line that makes it:
 
 ```zyn
@@ -120,6 +137,10 @@ for (who, _) in [User("Bo", 5), User("Cy", 7)] {
 ```
 
 Lists destructure into their first items (`let (first, second) = items`), and a class can take part by declaring `operator fn component1()`, `component2()` and so on.
+
+### From a sample file
+
+`data Weather from "weather.json"` makes a data type from a file with an example of the data: its keys are the fields. See [Types from a sample file](serialization.md#types-from-a-sample-file).
 
 ### Generic data types
 

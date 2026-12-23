@@ -1461,6 +1461,14 @@ public final class Std {
     public static long fn___rangeLast(Object range) { return ((Range) range).last; }
     public static long fn___rangeStep(Object range) { return ((Range) range).step; }
 
+    public static Object fn___dataFields(Object value, boolean plain) {
+        if (!(value instanceof Record r) || r.shape.isVariant) return null;
+        if (plain && (r.shape.show != null || r.shape.typeName.equals("Pair"))) return null;
+        LinkedHashMap<Object, Object> fields = new LinkedHashMap<>();
+        for (int i = 0; i < r.values.length; i++) fields.put(r.shape.fields[i], r.values[i]);
+        return fields;
+    }
+
     // Runs action, then after, even if action fails: then the error goes on as it was, once after has run
     public static void fn___ensure(Object action, Object after) {
         try {

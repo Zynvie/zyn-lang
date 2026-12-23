@@ -24,7 +24,7 @@ import std.math.{minOf}
 import std.system.{exit}
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{RUN_MAIN, labels, runOrder, writtenName, isRecordName, customToString, customCompareTo, comparesOwnType, Param, Expr, CallNode, TemplatePart, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, FnNode, ClassNode, SuperRef, NamedArg, isLiteral, optionalArg, OptionalArg, pos, id}
-import check.types.{Type, isUnion, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
+import check.types.{OVER_PRELUDE, Type, isUnion, unionMembers, tInt, tFloat, tBool, tString, tChar, tUnit, tAny, tNothing, norm, nonNull, isNullable, show, simpleName, receiverOf, plainParam}
 import check.symbols.{Sig, varargsAsLists, DataInfo, VariantInfo, ClassInfo, PropInfo, MethodInfo, defaultMethodName, TypeInfo, Target, TopDecl}
 import check.checker.{Checker, isBitOperator, JavaCall, JavaTarget, JavaCallKind, JavaSetter, targetParams, targetVarargs, AnnValue}
 import check.java.{JavaClass, JMethod, JField, JParam, isJavaType, javaShortName, lastIndexOf, PRIMITIVE_ARRAYS, isArrayName, arrayItemType}
@@ -314,9 +314,19 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         _ -> name
     }
 
+    // The prelude's types that the program has its own type of the same name for
+    lazy let ownBuiltInNames = checker.typeFiles.keys.filter({ key -> key.contains("@{OVER_PRELUDE}") }).map({ key -> key.split("@")[0] }).toSet()
+
     // A class's Java name in its package: its name, or for a class whose name another file's class has, its key with
-    // $ (Box@grid is Box$grid), so two files of a folder can each have a Box
-    fn javaSimpleName(name: String, key: String): String = if key == name { name } else { key.replace("@", "$").replace("/", "$") }
+    // $ (Box@grid is Box$grid), so two files of a folder can each have a Box. When the
+    // program has its own Secret, the prelude's is ZynSecret
+    fn javaSimpleName(name: String, key: String): String = if checker.typeFiles[key] == PRELUDE_FILE {
+        if ownBuiltInNames.contains(name) { "Zyn{name}" } else { name }
+    } else if key == name || key.startsWith("{name}@{OVER_PRELUDE}") {
+        name
+    } else {
+        key.replace("@", "$").replace("/", "$")
+    }
 
     // Value types
     fn valueJT(t: Type, at: Pos): JT {

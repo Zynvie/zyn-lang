@@ -144,7 +144,22 @@ test "{a} + {b} is {sum}" for (a, b, sum) in [(a: 1, b: 2, sum: 3), (a: 2, b: 2,
 }
 ```
 
-Without `{...}` in the name, each test's name ends with its case, like `adds [Pair(1, 2)]`. The cases are written as a list (`[...]`) so the tests are known before they run.
+More than a few cases are easier to read as a [table](collections.md#tables):
+
+```zyn test
+test "{a} + {b} is {sum}" for (a, b, sum) in table<Int, Int, Int> {
+    a  | b | sum
+    1  | 2 | 3
+    2  | 2 | 4
+    -5 | 5 | 0
+} {
+    assertEq(a + b, sum)
+}
+```
+
+With one name for the whole row, `for row in table<...>`, its values are `row.a` and `row.sum`, in the test's name too (`{row.a}`).
+
+Without `{...}` in the name, each test's name ends with its case, like `adds [Pair(1, 2)]`. The cases are written as a list (`[...]`) or a table so the tests are known before they run.
 
 ## Property tests
 

@@ -88,7 +88,7 @@ class Repl(let root: String) {
     // Checks, runs and shows one entry
     fn evaluate(source: String) {
         sources[REPL_FILE] = source
-        let program = match catchingErrors({ Parser(Lexer(source, REPL_FILE).tokenize()).parseProgram() }) {
+        let program = match catchingErrors({ checker.loader.withSamples(Parser(Lexer(source, REPL_FILE).tokenize()).parseProgram(), if root.isEmpty() { REPL_FILE } else { "{root}/{REPL_FILE}" }) }) {
             Ok(p) -> p
             Err(e) -> {
                 print(e.formatted() + "\n")

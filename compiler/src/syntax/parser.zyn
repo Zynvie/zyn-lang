@@ -4,10 +4,10 @@
 // Operator precedence, lowest to highest:
 //   |>   ||   &&   == !=   < <= > >=   ??   .. ..<   + -   * / %   unary - !   calls, .member, [index]
 
-import std.math.{maxOf}
+import std.math.{maxOf, minOf}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, describe, keywords}
 import syntax.lexer.{Lexer}
-import syntax.ast.{TypeRef, Param, TypeParam, WhereCond, recordName, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id, labels, stmtId, RECEIVER}
+import syntax.ast.{utf16Size, TypeRef, Param, TypeParam, WhereCond, recordName, NamedArg, Expr, CallNode, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, SampleFile, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, EnumVariantDecl, ClassNode, ClassParam, SuperRef, ImportName, Visibility, nextId, pos, isNotingEnds, tokenRead, tokenEnd, OPERATOR_FUNCTIONS, operatorArity, parenthesized, Parens, id, labels, stmtId, RECEIVER}
 import report.{syntaxError, catchingErrors, StopError}
 
 // [signatures] parses the built-in function signatures (receivers, vararg, no bodies)
@@ -143,6 +143,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // The anonymous record shapes this file uses, by hidden name (see isRecordName): their data types go at the end
     let recordShapes = mutableMapOf<String, List<String>>()
 
+    // The columns' names and the code of each row's values, for the table parsed last: a test for each row is named with them
+    var tableColumns: List<String> = []
+    var tableTexts: List<List<String>> = []
+
     // The type parameters of the class whose body is being parsed: its methods' where conditions may use them
     var classTypeParams: List<TypeParam> = listOf()
 
@@ -210,11 +214,11 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     // `(min: Int, max: Int)` or `(min: 1, max: 5)`: a paren followed by a name and a colon
     fn isRecordStart(): Bool = check(LPAREN) && tokens[current + 1].type == IDENTIFIER && tokens[current + 2].type == COLON
 
-    fn recordShape(fields: List<Token>): String {
+    fn recordShape(fields: List<Token>, what: String = "record"): String {
         let names = fields.map({ f -> f.text })
         for i in 0..<fields.size {
             if names.indexOf(names[i]) != i {
-                problem("The field '{names[i]}' is already in this record", fields[i].pos)
+                problem("The field '{names[i]}' is already in this {what}", fields[i].pos)
             }
         }
         let name = recordName(names)
@@ -261,6 +265,132 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         let name = recordShape(fields)
         let callee = Variable(name, Pos(openParen.pos.line, 0, openParen.pos.file), nextId())
         return Call(CallNode(callee, values, openParen.pos, [], [], [], nextId()))
+    }
+
+    // The column types of a table, at the `<` after the word (none where it's missing), up to its `\{`. What comes after
+    // the brace, `name |`, tells a table from a call with a lambda: null, with nothing read, if this is one
+    fn tableTypes(): List<TypeRef>? {
+        let start = current
+        let types = mutableListOf<TypeRef>()
+        if matches(LT) {
+            while true {
+                let type = tryTypeRef() ?? break
+                types.add(type)
+                if !matches(COMMA) {
+                    break
+                }
+            }
+            if !matches(GT) {
+                current = start
+                return null
+            }
+        }
+        var first = current + 1
+        while check(LBRACE) && tokens[first].type == NEWLINE {
+            first += 1
+        }
+        if !check(LBRACE) || tokens[first].type == EOF || (tokens[first].type != BAR && tokens[first + 1].type != BAR) {
+            current = start
+            return null
+        }
+        return types
+    }
+
+    // A table, at its `\{`: the columns' names, then a row per line. It makes a list with a record for each row
+    //     table<String, Float> \{
+    //         name   | cost
+    //         "tea"  | 2.5
+    //         "cake" | 4.0
+    //     \}
+    fn tableLiteral(word: Pos, types: List<TypeRef>): Expr {
+        let openBrace = advance()
+        let outerTrailing = allowTrailingLambda
+        allowTrailingLambda = true
+        skipNewlines()
+        if check(BAR) {
+            problem(TABLE_BARS, peek().pos)
+            advance()
+        }
+        let names = mutableListOf(consume(IDENTIFIER, "Expected a column's name"))
+        while check(BAR) {
+            let bar = advance()
+            if !check(IDENTIFIER) && peek().pos.line != bar.pos.line {
+                problem(TABLE_BARS, bar.pos)
+                break
+            }
+            names.add(consume(IDENTIFIER, "Expected a column's name"))
+        }
+        if types.isEmpty() {
+            problem("A table needs the type of each column, like table<String, Int> \{ ... \}", word)
+        } else if types.size != names.size {
+            let count = if types.size == 1 { "only 1 type" } else { "{types.size} types" }
+            problem("The table has {names.size} columns, but {count}: each column needs one", names[minOf(types.size, names.size - 1)].pos)
+        }
+        if !check(NEWLINE) && !check(RBRACE) && previous().type != BAR {
+            syntaxError("Expected a line break after the columns' names, but found {peek().describe()}", peek().pos)
+        }
+        let shape = recordShape(names, "table")
+        let rows = mutableListOf<Expr>()
+        let texts = mutableListOf<List<String>>()
+        skipNewlines()
+        while !check(RBRACE) && !check(EOF) {
+            rows.add(tableRow(shape, names.size, texts))
+            skipNewlines()
+        }
+        tableColumns = names.map({ n -> n.text })
+        tableTexts = texts
+        close(RBRACE, "Expected '\}' to end the table")
+        allowTrailingLambda = outerTrailing
+        let columns = (0..<names.size).map({ i -> if i < types.size { types[i] } else { NamedType("Any", [], true, word) } })
+        let list = ListLit(rows, openBrace.pos, nextId())
+        return Call(CallNode(Variable("__table", word, nextId()), [list], openBrace.pos, [], [NamedType(shape, columns, false, Pos(word.line, 0, word.file))], [], nextId()))
+    }
+
+    fn tableRow(shape: String, columns: Int, texts: MutableList<List<String>>): Expr {
+        let at = peek().pos
+        if check(BAR) {
+            problem(TABLE_BARS, at)
+            advance()
+        }
+        let cellTexts = mutableListOf<String>()
+        let cells = mutableListOf(tableCell(cellTexts))
+        // The last `|` with nothing after it on its line, if any: a row can go on after one, but it's more likely extra
+        var lastBar: Pos? = null
+        while check(BAR) {
+            let bar = advance()
+            // (While editing, the line break after a `|` has a token)
+            if peek().pos.line != bar.pos.line || check(NEWLINE) {
+                lastBar = bar.pos
+                if check(RBRACE) || check(NEWLINE) && cells.size == columns {
+                    break
+                }
+            }
+            cells.add(tableCell(cellTexts))
+        }
+        if !check(NEWLINE) && !check(RBRACE) && !check(EOF) && lastBar == null {
+            syntaxError("Expected '|' or the end of the row, but found {peek().describe()}", peek().pos)
+        }
+        if lastBar != null && cells.size != columns || (check(RBRACE) || check(NEWLINE)) && previous().type == BAR {
+            problem(TABLE_BARS, lastBar ?? at)
+        } else if cells.size != columns {
+            problem("This row has {cells.size} {if cells.size == 1 { "value" } else { "values" }}, but the table has {columns} columns", at)
+        }
+        while cells.size < columns {
+            cells.add(Variable("", previous().pos, nextId()))
+        }
+        texts.add(cellTexts)
+        return Call(CallNode(Variable(shape, Pos(at.line, 0, at.file), nextId()), cells.take(columns), at, [], [], [], nextId()))
+    }
+
+    fn tableCell(texts: MutableList<String>): Expr {
+        if check(BAR) {
+            problem("This cell is empty: write null for a value that isn't there", peek().pos)
+            return Variable("", peek().pos, nextId())
+        }
+        let start = current
+        let cell = expression()
+        texts.add(tokensText(start, current))
+        return cell
     }
 
     // Parses the code inside a string interpolation, which must be exactly one expression
@@ -1116,10 +1246,10 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 let bound = if matches(COLON) { consume(IDENTIFIER, "Expected a bound").text } else { null }
                 params.add(TypeParam(name.text, bound, name.pos))
             } else if matches(COLON) {
-                // <T: Shape>; Comparable, Comparable<T> and Number are the built-in bounds
+                // <T: Shape>; Comparable, Comparable<T> and Number are the built-in bounds (and __Data, for the prelude)
                 let ref = typeRef()
                 let builtin = match ref {
-                    NamedType(n, args, nullable, _) -> if nullable { null } else if (n == "Number" && args.isEmpty()) || (n == "Comparable" && args.size <= 1) { n } else { null }
+                    NamedType(n, args, nullable, _) -> if nullable { null } else if ((n == "Number" || n == "__Data") && args.isEmpty()) || (n == "Comparable" && args.size <= 1) { n } else { null }
                     _ -> null
                 }
                 params.add(TypeParam(name.text, builtin, name.pos, if builtin == null { ref } else { null }))
@@ -1196,11 +1326,15 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             syntaxError("Write 'data User(...)' in Zyn, not 'data class'", peek().pos)
         }
         let name = consume(IDENTIFIER, "Expected a name after 'data'")
-        let typeParams = typeParameters()
-        consume(LPAREN, "Expected '(' and the fields, like: data {name.text}(x: Int)")
-        let fields = parameterList("field", false)
+        // `data Weather from "weather.json"`: the sample's keys are the fields
+        let sample = if check(IDENTIFIER) && peek().text == "from" { sampleFile(name.text) } else { null }
+        let typeParams = if sample == null { typeParameters() } else { [] }
+        if sample == null {
+            consume(LPAREN, "Expected '(' and the fields, like: data {name.text}(x: Int)")
+        }
+        let fields = if sample == null { parameterList("field", false) } else { [] }
         addWhereFns(name.text, fields, typeParams, null, null)
-        let invariant = whereCond()
+        let invariant = if sample == null { whereCond() } else { null }
         if check(LBRACE) {
             // Methods and computed properties in the body: extension functions and properties of the type
             let openBrace = advance()
@@ -1230,7 +1364,19 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             let message = fieldsMessage("{name.text} needs {invariant.text}, but got ", names, at)
             hiddenFns.add(FnDecl(whereFn(invariant.hidden, params, self, typeParams, conditionAgain(invariant), message, Variable("it", at, nextId()), lets, at)))
         }
-        return DataDecl(DataNode(name.text, fields, keyword.pos, typeParams, nextId(), invariant = invariant))
+        return DataDecl(DataNode(name.text, fields, keyword.pos, typeParams, nextId(), invariant = invariant, sample = sample))
+    }
+
+    // `from "weather.json"` in a data declaration
+    fn sampleFile(name: String): SampleFile {
+        advance()
+        let usage = "Write the sample's file after 'from', like: data {name} from \"{name.toSnakeCase()}.json\""
+        let token = consume(STRING, usage)
+        return match stringLiteral(token) {
+            StringLit(path, _, _) if !path.isBlank() -> SampleFile(path, token.pos)
+            StringLit(_, _, _) -> syntaxError(usage, token.pos)
+            _ -> syntaxError("A sample's file can't contain \{interpolation\}: it's read while the program compiles", token.pos)
+        }
     }
 
     fn enumDeclaration(): Stmt {
@@ -1739,37 +1885,54 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             names.add(consume(IDENTIFIER, "Expected a name for each case's value, like: test \"doubles \{n\}\" for n in [1, 2, 3] \{ ... \}"))
         }
         consume(IN, "Expected 'in' and the list of cases")
-        let bracket = consume(LBRACKET, "Expected the cases as a list, like: [1, 2, 3]")
-        let items = mutableListOf<Expr>()
         let texts = mutableListOf<String>()
         let partTexts = mutableListOf<List<String>>()
-        skipNewlines()
-        while !check(RBRACKET) && !check(EOF) {
-            let start = current
-            let item = expression()
-            items.add(item)
-            texts.add(tokensText(start, current))
-            // The parts of `Pair(1, 2)` or `(a: 1, b: 2)`, for names like "adds \{a\} and \{b\}"
-            partTexts.add(argumentTexts(start, current))
+        let casesPos = peek().pos
+        var columns: List<String> = []
+        let word = if check(IDENTIFIER) && peek().text == "table" { advance() } else { null }
+        let columnTypes = if word != null { tableTypes() } else { null }
+        let cases = if word != null && columnTypes != null {
+            // A table: a case for each row, whose values are its parts
+            let table = tableLiteral(word.pos, columnTypes)
+            columns = tableColumns
+            partTexts.addAll(tableTexts)
+            texts.addAll(tableTexts.map({ row -> row.joinToString(", ") }))
+            table
+        } else {
+            let items = mutableListOf<Expr>()
+            consume(LBRACKET, "Expected the cases as a list, like: [1, 2, 3]")
             skipNewlines()
-            if !matches(COMMA) {
-                break
+            while !check(RBRACKET) && !check(EOF) {
+                let start = current
+                items.add(expression())
+                texts.add(tokensText(start, current))
+                // The parts of `Pair(1, 2)` or `(a: 1, b: 2)`, for names like "adds \{a\} and \{b\}"
+                partTexts.add(argumentTexts(start, current))
+                skipNewlines()
+                if !matches(COMMA) {
+                    break
+                }
+                skipNewlines()
             }
-            skipNewlines()
+            close(RBRACKET, "Expected ']' after the cases")
+            ListLit(items, casesPos, nextId())
         }
-        close(RBRACKET, "Expected ']' after the cases")
-        if items.isEmpty() {
-            problem("A test needs at least one case", bracket.pos)
+        if texts.isEmpty() {
+            problem("A test needs at least one case", casesPos)
         }
         if !check(LBRACE) {
             syntaxError("Expected '\{' to start the test", peek().pos)
         }
         let raw = nameToken.text.substring(1, nameToken.text.length - 1)
         let testNames = mutableListOf<String>()
-        for k in 0..<items.size {
+        for k in 0..<texts.size {
             var name = raw
             if names.size == 1 {
                 name = name.replace("\{{names[0].text}\}", texts[k])
+                // A table's `row`: \{row.price\}
+                for i in 0..<minOf(columns.size, partTexts[k].size) {
+                    name = name.replace("\{{names[0].text}.{columns[i]}\}", partTexts[k][i])
+                }
             } else {
                 for i in 0..<names.size {
                     let part = if partTexts[k].size == names.size { partTexts[k][i] } else { texts[k] }
@@ -1789,7 +1952,7 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
         snapshotCases = null
         let at = keyword.pos
         let hidden = "__cases{nextId()}"
-        let caseValue = Index(ListLit(items, bracket.pos, nextId()), Variable("__case", at, nextId()), at, nextId())
+        let caseValue = Index(cases, Variable("__case", at, nextId()), at, nextId())
         let lets = mutableListOf<Stmt>()
         if names.size == 1 {
             lets.add(LetStmt(LetDecl(names[0].text, false, null, caseValue, names[0].pos, [], nextId())))
@@ -1804,10 +1967,26 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
                 lets.add(LetStmt(LetDecl(names[i].text, false, null, part, names[i].pos, [], nextId())))
             }
         }
+        // The names in the test's name are uses of them too: `\{a\}`, or a table's `\{row.a\}`
+        for n in names {
+            for what in [""] + columns.map({ c -> ".{c}" }) {
+                let text = "\{{n.text}{what}\}"
+                var from = raw.indexOf(text)
+                while from >= 0 && n.text != "_" {
+                    let start = nameToken.pos.col + 2 + utf16Size(raw.substring(0, from))
+                    let used = Variable(n.text, Pos(nameToken.pos.line, start, at.file), nextId())
+                    let value = if what.isEmpty() { used } else {
+                        Get(used, what.substring(1), Pos(nameToken.pos.line, start + utf16Size(n.text) + 1, at.file), false, nextId())
+                    }
+                    lets.add(LetStmt(LetDecl("__title{nextId()}", false, null, value, at, [], nextId())))
+                    from = raw.indexOf(text, from + 1)
+                }
+            }
+        }
         let fnBody = Block(lets + body.statements, body.pos)
         hiddenFns.add(FnDecl(FnNode(hidden, [Param("__case", NamedType("Int", [], false, at), at, null, false)], null, fnBody, false, at, [], null, false, false, false, listOf(), nextId())))
         let tests = mutableListOf<Stmt>()
-        for k in 0..<items.size {
+        for k in 0..<texts.size {
             let run = Call(CallNode(Variable(hidden, at, nextId()), [IntLit(k, at, nextId())], at, [], [], [], nextId()))
             tests.add(TestDecl(testNames[k], Block([ExprStmt(run, at, nextId())], at), at, nextId()))
         }
@@ -2374,7 +2553,8 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
             if peek().type == IDENTIFIER && peek().text == "to" {
                 let word = advance()
                 skipNewlines()
-                let pair = Variable("Pair", word.pos, nextId())
+                // (The prelude's Pair, even where the program has a type of its own with that name)
+                let pair = Variable("__Pair", word.pos, nextId())
                 left = Call(CallNode(pair, listOf(left, range()), word.pos, listOf(), listOf(), listOf(), nextId()))
                 continue
             }
@@ -2466,6 +2646,12 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
 
     fn postfix(): Expr {
         var expr = primary()
+        if (check(LT) || check(LBRACE)) && isTableWord(expr) {
+            let types = tableTypes()
+            if types != null {
+                expr = tableLiteral(expr.pos(), types)
+            }
+        }
         while true {
             if check(BANG) && tokens[current + 1].type == BANG && tokens[current + 1].pos.line == peek().pos.line && tokens[current + 1].pos.col == peek().pos.col + 1 {
                 // Kotlin's `x!!`, which Zyn doesn't have
@@ -3214,8 +3400,16 @@ class Parser(let tokens: List<Token>, let signatures: Bool = false, let tolerant
     }
 }
 
+let TABLE_BARS = "The lines of a table have no '|' at their start or end, just between the values: name | count"
+
 fn isImport(s: Stmt): Bool = match s {
     ImportStmt(_, _, _, _, _, _, _), CImportStmt(_, _, _, _, _), FileAnnotation(_, _) -> true
+    _ -> false
+}
+
+// `table`, which starts a table where a `<` or `\{` with columns follows. It's an ordinary name anywhere else
+fn isTableWord(e: Expr): Bool = match e {
+    Variable("table", _, _) -> true
     _ -> false
 }
 
