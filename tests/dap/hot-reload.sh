@@ -196,6 +196,8 @@ echo "== attach"
 cp app.before app.zyn
 cp words.before lib/words.zyn
 "$ZYN" build app.zyn -o app.jar >built.txt 2>&1 || cat built.txt
+# (The program makes the file a moment after it was started)
+: >printed.txt
 java -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0 -jar app.jar >printed.txt 2>&1 &
 program=$!
 while kill -0 $program && ! grep -q "hello from" printed.txt; do sleep 0.1; done
