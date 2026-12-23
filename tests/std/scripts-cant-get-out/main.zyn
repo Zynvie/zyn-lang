@@ -1,3 +1,4 @@
+import std.http.{startServer, textResponse}
 import std.script.*
 import std.time.*
 
@@ -34,6 +35,16 @@ fn main() {
     for name in ["deferLoop", "deferAfterPanic", "sleepy", "waitForever"] {
         shown(name, short.call(name))
     }
+    // A server that takes longer to answer than the script has: it can't go on with an error instead
+    let server = startServer(0, { _ ->
+        sleep(1500.milliseconds)
+        textResponse("late")
+    }).unwrap()
+    let online = Script("own/evil.zyn", allow = [network("127.0.0.1")], timeLimit = 300.milliseconds)
+    for name in ["asks", "asksAndCatches"] {
+        shown(name, online.call<String>(name, server.port))
+    }
+    server.stop()
     println("-- out of it")
     for name in ["envs", "progArgs", "runs", "fetches"] {
         shown(name, mod.call<String>(name))

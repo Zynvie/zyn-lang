@@ -138,10 +138,22 @@ class Guard(let rules: Rules, let turns: Turns, var side: Side, let onPrint: Any
 
     // Runs [work], which waits for something
     fn waiting<T>(work: () -> T): T {
-        let result = waitingOn(turns, work)
+        let result = runCatching({ waitingOn(turns, work) })
         check()
-        return result
+        match result {
+            Ok(value) -> return value
+            Err(message) -> {
+                if nearlyOver() {
+                    tooLong()
+                }
+                panic(message)
+            }
+        }
     }
+
+    // Whether its time is up, as far as something that waited until then can tell: systems end waits a little early
+    // (Windows by up to 16 ms, as it counts in its clock's ticks)
+    private fn nearlyOver(): Bool = used() > rules.nanos - 20_000_000
 
     // Lets other tasks run, which takes none of its time
     fn passes() {
@@ -449,7 +461,7 @@ class Guard(let rules: Rules, let turns: Turns, var side: Side, let onPrint: Any
                 if (a[2] as List<Any?>).isNotEmpty() {
                     refuse("A script can't change the environment of the programs it runs")
                 }
-                return run([a[0], a[1], a[2], soonest(a[3])])
+                return within(a[3], { millis -> run([a[0], a[1], a[2], millis]) }, { r -> firstOf(r) == "late" })
             }
             "__startProcess", "__runAttached", "__startBackground", "__processWrite", "__processReadLine", "__processCloseInput", "__processWait",
             "__processWaitFor", "__processStop", "__processRunning" -> refuse("A script can only run a program to its end, with run(...)")
@@ -460,7 +472,7 @@ class Guard(let rules: Rules, let turns: Turns, var side: Side, let onPrint: Any
                 if !rules.hosts.any({ h -> matchesHost(h, host, "{port}") }) {
                     refuse("The script isn't allowed to connect to {host}:{port}{allowed("network", rules.hosts)}")
                 }
-                let made = run([host, port, soonest(a[2])])
+                let made = within(a[2], { millis -> run([host, port, millis]) }, { r -> firstOf(r) != "ok" && nearlyOver() })
                 let id = if made is List<Any?> && made.size == 2 && made[0] == "ok" { text(made[1]).toIntOrNull() } else { null }
                 if id != null {
                     connections[id] = -1
@@ -487,10 +499,17 @@ class Guard(let rules: Rules, let turns: Turns, var side: Side, let onPrint: Any
                 needs(if count is Int { count } else { 0 })
                 return talking(a, run)
             }
-            "__netReadLine", "__netWrite", "__netWriteBytes", "__netStartTls" -> return talking(a, run)
+            "__netReadLine" -> return talking(a, run)
+            "__netWrite", "__netWriteBytes", "__netStartTls" -> {
+                let problem = talking(a, run)
+                if problem != null && nearlyOver() {
+                    tooLong()
+                }
+                return problem
+            }
 
-            "__sleepMillis" -> return run([soonest(a[0])])
-            "__conditionWait" -> return run([a[0], soonest(a[1])])
+            "__sleepMillis" -> return within(a[0], { millis -> run([millis]) }, { _ -> true })
+            "__conditionWait" -> return within(a[1], { millis -> run([a[0], millis]) }, { signaled -> signaled == false })
             "__secureRandomBytes" -> {
                 let count = a[0]
                 needs(if count is Int { count } else { 0 })
@@ -540,8 +559,21 @@ class Guard(let rules: Rules, let turns: Turns, var side: Side, let onPrint: Any
     private fn allowed(access: String, given: List<String>): String =
         if given.isEmpty() { ": its program can allow that with {access}(...)" } else { ", only {given.map({ g -> "'{g}'" }).joinToString(" and ")}" }
 
-    // [millis] (negative: no limit), but no longer than the script may run
-    private fn soonest(millis: Any?): Int = if millis is Int && millis >= 0 { minOf(millis, left()) } else { left() }
+    // Has [wait] take as many milliseconds as [wanted] (negative: no limit), but no longer than the script may run. When it
+    // [ranOut] of these, by what it gave, the script is over: it never goes on as if all it wanted had passed
+    private fn within(wanted: Any?, wait: (Int) -> Any?, ranOut: (Any?) -> Bool): Any? {
+        let most = left()
+        if wanted is Int && wanted >= 0 && wanted <= most {
+            return wait(wanted)
+        }
+        let result = wait(most)
+        if ranOut(result) {
+            tooLong()
+        }
+        return result
+    }
+
+    private fn firstOf(result: Any?): Any? = if result is List<Any?> && result.isNotEmpty() { result[0] } else { null }
 
     private fn connection(id: Any?): Int {
         if id is Int && connections.containsKey(id) {
