@@ -7,7 +7,7 @@ import std.math.{minOf}
 import docsite.highlight.{escapeHtml, highlightCode, highlightZyn, isSpace, isWordChar, slice, startsAt}
 import docsite.examples.{CodeBlock, ExampleRunner, codeBlock, trimEnd}
 import explain.{EXPLANATIONS}
-import docsite.reference.{CONCURRENT_TYPES, HTTP_TYPES, JSON_SIGNATURES, PROCESS_SIGNATURES, RANDOM_SIGNATURES, REGEX_SIGNATURES, TIME_TYPES, REF_GROUPS, STRING_BUILDER_SIGNATURES, BYTE_BUILDER_SIGNATURES, CLI_SIGNATURES, PARSED_ARGS_SIGNATURES, LOG_SIGNATURES, SEQUENCE_SIGNATURES, ITERATOR_SIGNATURES, CSV_TABLE_SIGNATURES, DEQUE_SIGNATURES, PRIORITY_QUEUE_SIGNATURES, SORTED_MAP_SIGNATURES, SORTED_SET_SIGNATURES, BIG_INT_SIGNATURES, DECIMAL_SIGNATURES, TOML_SIGNATURES, YAML_SIGNATURES, ZIP_TYPES, StdlibDocs, refEntries}
+import docsite.reference.{CONCURRENT_TYPES, HTTP_TYPES, JSON_SIGNATURES, PROCESS_SIGNATURES, RANDOM_SIGNATURES, REGEX_SIGNATURES, TIME_TYPES, REF_GROUPS, STRING_BUILDER_SIGNATURES, BYTE_BUILDER_SIGNATURES, CLI_SIGNATURES, PARSED_ARGS_SIGNATURES, LOG_SIGNATURES, SEQUENCE_SIGNATURES, ITERATOR_SIGNATURES, CSV_TABLE_SIGNATURES, DEQUE_SIGNATURES, PRIORITY_QUEUE_SIGNATURES, SORTED_MAP_SIGNATURES, SORTED_SET_SIGNATURES, BIG_INT_SIGNATURES, DECIMAL_SIGNATURES, TOML_SIGNATURES, YAML_SIGNATURES, ZIP_TYPES, MORE_TYPES, INTERNAL_TYPES, StdlibDocs, refEntries, stdTypes}
 
 // A heading in the page's outline ("On this page")
 data Heading(level: Int, id: String, text: String)
@@ -504,7 +504,17 @@ class Markdown(let page: String, let runner: ExampleRunner, let reference: Refer
                     sb.append(apiEntry(t[0], t.drop(1), ref.docs.types[t[0]] ?? ""))
                 }
             }
+            for t in MORE_TYPES {
+                if t[0] == g.id {
+                    sb.append(apiEntry(t[1], t.drop(2), ref.docs.types[t[1]] ?? ""))
+                }
+            }
             sb.append("</div>\n")
+        }
+        let shown = sections.map({ s -> s.title }).toSet()
+        let left = stdTypes(ref.lib).filter({ name -> !INTERNAL_TYPES.contains(name) && (!shown.contains(name) || !ref.docs.types.containsKey(name)) })
+        if left.isNotEmpty() {
+            panic("stdlib: these types need a description in lib/docs.json, and signatures in docsite/reference.zyn: {left.joinToString(", ")}")
         }
         return sb.toString()
     }

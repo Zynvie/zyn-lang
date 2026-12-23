@@ -8,6 +8,7 @@
 //  - before a line starting with `.`, `|>`, `?.`, `??`, `&&` or `||`
 
 import std.math.{maxOf}
+import limits.{going}
 import syntax.token.{Pos, Token, TokenType, StringPart, Literal, keywords}
 import report.{syntaxError, catchingErrors, isStdCode, StopError}
 
@@ -54,6 +55,7 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
         while !atEnd() {
             start = current
             startPos = here()
+            going()
             if !tolerant {
                 scanToken()
                 continue
@@ -658,7 +660,7 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
             sb.append(raw.substring(from, at))
             if raw[at + 1] == 'u' {
                 let end = raw.indexOf("}", at)
-                sb.append(codePointOf(raw.substring(at + 3, end)).toChar())
+                sb.append(codePointOf(raw.substring(at + 3, end)).toCharString())
                 from = end + 1
             } else {
                 sb.append(escapeChar(raw[at + 1]))
@@ -717,6 +719,10 @@ class Lexer(let source: String, let file: String, firstLine: Int = 1, firstCol: 
             syntaxError("Empty character literal", startPos)
         }
         let c = advance()
+        if c.code in 0xD800..0xDFFF {
+            // (Only in scripts of a program that runs on the JVM, where a string has such a character in two halves)
+            syntaxError("The JVM can't hold this character in one Char (only up to 65535). Use \"double quotes\" for strings", startPos)
+        }
         let value = if c == '\\' { escape() } else { c }
         if !matches("'") {
             syntaxError("A character literal holds exactly one character. Use \"double quotes\" for strings", startPos)

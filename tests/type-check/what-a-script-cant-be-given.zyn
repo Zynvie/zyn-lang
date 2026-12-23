@@ -1,0 +1,24 @@
+// A script gets data, lists, maps and functions: not what only works in its program
+
+import std.script.{Script}
+
+class Counter(var n: Int)
+
+data Account(name: String, key: Secret<String>)
+
+data Loop(next: Loop?, counter: Counter)
+
+fn main() {
+    let mod = Script("mod.zyn")
+    let key = Secret("abc")
+    mod.call("a", key)
+    mod.call("b", Account("x", key))
+    mod.call("c", [Account("x", key)])
+    mod.call("d", Counter(1))
+    mod.call("e", Loop(null, Counter(1)))
+    mod.call("f", { c: Counter -> c.n })
+    mod.call("g", mod)
+    let counter = mod.call<Counter>("h")
+    let account = mod.call<Account>("i")
+    mod.call<Int>("j", 1, "two", null, 3.0, 'c', [1: "x"], { x: Int -> x + 1 })
+}

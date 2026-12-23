@@ -1,0 +1,38 @@
+// The source files that gen/engine.zyn makes the part of Zyn from that runs scripts, read while the compiler is compiled.
+// (In a file of their own, so that little else has to run then)
+
+import std.fs.{readFile}
+
+// A file of the engine: its path in compiler/src, and its text
+data EngineFile(path: String, text: String)
+
+// Files that are too big to have twice, or that scripts have no use for: engineFiles() has others in their place
+let LEFT_OUT = ["check/builtins.zyn", "check/javahelper.zyn", "gen/runtime.zyn", "gen/tlsfiles.zyn"]
+
+// engine.zyn, and all it imports
+comptime let ENGINE_FILES = filesFrom("..", "engine.zyn")
+
+// What makes C and Java of them: the engine is compiled again when that has changed too
+comptime let C_MADE_BY = readFile("native.zyn").unwrap()
+comptime let JAVA_MADE_BY = readFile("jvm.zyn").unwrap()
+
+// The file [first] of [folder] and those it imports, without std's
+fn filesFrom(folder: String, first: String): List<EngineFile> {
+    let files = mutableListOf<EngineFile>()
+    let found = mutableSetOf(first)
+    let next = mutableListOf(first)
+    while next.isNotEmpty() {
+        let path = next.removeAt(0)
+        let text = readFile("{folder}/{path}").unwrap()
+        files.add(EngineFile(path, text))
+        for part in "\n{text}".split("\nimport ").drop(1) {
+            // a.b.{c}, a.b.* or a.b as c, and then the rest of the file
+            let imported = part.lines()[0].split(".\{")[0].split(".*")[0].split(" as ")[0]
+            let file = imported.replace(".", "/") + ".zyn"
+            if !imported.startsWith("std.") && !LEFT_OUT.contains(file) && found.add(file) {
+                next.add(file)
+            }
+        }
+    }
+    return files
+}

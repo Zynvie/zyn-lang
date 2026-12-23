@@ -1,0 +1,51 @@
+// What runs the scripts of compiled programs (std.script): this file and what it imports, the type checker and the
+// interpreter, are built into them (see gen/engine.zyn). An interpreted program's scripts are run by the interpreter that
+// runs the program itself.
+
+import interp.guard.{Side}
+import interp.scripts.{openScript}
+import interp.tasks.{Turns}
+
+// A compiled program's tasks run at the same time, but its scripts take turns
+let scriptTurns = allTakeTurns()
+
+fn allTakeTurns(): Turns {
+    let turns = Turns()
+    turns.started = true
+    return turns
+}
+
+object CompiledProgram : Side {
+    override fn turns(): Turns = scriptTurns
+    override fn enter() {
+        scriptTurns.take()
+    }
+    override fn leave() {
+        scriptTurns.give()
+    }
+    // (All that a program gives is plain data and functions)
+    override fn isFunction(value: Any?): Bool =
+        !(value == null || value is String || value is Bool || value is Int || value is Float || value is Char || value is MutableList<Any?> || value is MutableMap<Any?, Any?>)
+    override fn call(f: Any?, given: List<Any?>): Result<Any?, String> {
+        let function = __unchecked<(List<Any?>) -> Any?>(f)
+        return runCatching({ function(given) })
+    }
+    override fn function(run: (Side, List<Any?>) -> Any?): Any? {
+        let function: Any? = { given: List<Any?> -> run(CompiledProgram, given) }
+        return function
+    }
+    override fn print(text: String, error: Bool) {
+        printNow(text, error)
+    }
+}
+
+private fn printNow(text: String, error: Bool) {
+    if error {
+        eprint(text)
+    } else {
+        print(text)
+    }
+}
+
+// The built-in function __openScript, in a compiled program
+fn openForCompiled(given: List<Any?>): Any? = openScript(CompiledProgram, given)

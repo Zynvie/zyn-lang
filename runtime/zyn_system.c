@@ -619,6 +619,24 @@ ZynVal zs_fn___currentFolder__(int line) {
     return zyn_v_str(narrow(here, (int)n));
 }
 
+/* Where [path] really is, with every link followed, or null if there's nothing there */
+ZynVal zs_fn___realPath__s(ZynString* path, int line) {
+    (void)line;
+    HANDLE h = CreateFileW(wide(path->data), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return ZYN_NULLV;
+    wchar_t full[32768];
+    DWORD n = GetFinalPathNameByHandleW(h, full, 32768, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (n == 0 || n >= 32768) return ZYN_NULLV;
+    /* \\?\C:\folder, or \\?\UNC\server\folder for \\server\folder */
+    if (wcsncmp(full, L"\\\\?\\UNC\\", 8) == 0) {
+        full[6] = L'\\';
+        return zyn_v_str(narrow(full + 6, (int)n - 6));
+    }
+    if (wcsncmp(full, L"\\\\?\\", 4) == 0) return zyn_v_str(narrow(full + 4, (int)n - 4));
+    return zyn_v_str(narrow(full, (int)n));
+}
+
 ZynVal zs_fn___fileInfo__s(ZynString* path, int line) {
     (void)line;
     ZynList* l = zyn_list_new(3);
@@ -1284,6 +1302,21 @@ ZynVal zs_fn___currentFolder__(int line) {
     if (here == NULL) return ZYN_NULLV;
     ZynString* s = zyn_outside_text(here, (int64_t)strlen(here));
     free(here);
+    return zyn_v_str(s);
+#endif
+}
+
+/* Where [path] really is, with every link followed, or null if there's nothing there */
+ZynVal zs_fn___realPath__s(ZynString* path, int line) {
+    (void)line;
+#ifdef __wasi__
+    struct stat st;
+    return stat(path->data, &st) == 0 ? zyn_v_str(path) : ZYN_NULLV;
+#else
+    char* real = realpath(path->data, NULL);
+    if (real == NULL) return ZYN_NULLV;
+    ZynString* s = zyn_outside_text(real, (int64_t)strlen(real));
+    free(real);
     return zyn_v_str(s);
 #endif
 }
@@ -2660,6 +2693,17 @@ void zs_fn___fence__(int line) {
     (void)line;
     __atomic_thread_fence(__ATOMIC_ACQ_REL);
 }
+
+int64_t zs_fn___identity__v(ZynVal value, int line) {
+    (void)line;
+    switch (value.tag) {
+        case ZYN_NULL: case ZYN_UNIT: case ZYN_INT: case ZYN_FLOAT: case ZYN_BOOL: case ZYN_CHAR: return 0;
+        default: return (int64_t)(uintptr_t)value.p;
+    }
+}
+
+int64_t zs_fn___allocatedBytes__(int line) { (void)line; return zyn_gc_allocated(); }
+int64_t zs_fn___bytesInUse__i(int64_t enough, int line) { (void)line; return zyn_gc_in_use(enough); }
 
 int64_t zs_fn___cpuCount__(int line) {
     (void)line;

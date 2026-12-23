@@ -106,6 +106,8 @@ void zyn_gc_root(void* p, size_t size);
 void zyn_gc_set_stack_base(void* base);
 void zyn_gc_collect(void);
 int64_t zyn_gc_collections(void);
+int64_t zyn_gc_allocated(void);
+int64_t zyn_gc_in_use(int64_t enough);
 
 /* ---- Threads (zyn_gc.c): tasks run at the same time and share the heap ----
  * A collection stops every thread first. Each one checks zyn_gc_stop at calls, loop iterations and allocations,

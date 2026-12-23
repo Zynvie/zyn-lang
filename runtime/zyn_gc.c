@@ -143,6 +143,7 @@ static Root* roots;
 static size_t nroots, roots_cap;
 
 static size_t allocated_since;  /* bytes allocated since the last collection */
+static size_t allocated_alone;  /* bytes allocated before that, while there was only one thread */
 /* Every chunk is between these addresses: a word outside them can't point into the heap */
 static uintptr_t heap_lo = UINTPTR_MAX, heap_hi;
 static size_t threshold = (size_t)32 * 1024 * 1024;
@@ -348,6 +349,7 @@ typedef struct Thread {
     char* bump[2][NCLASSES];
     char* bump_end[2][NCLASSES];
     size_t allocated; /* bytes it allocated from its caches since it last counted them in allocated_since */
+    size_t total;     /* bytes it allocated before those, once there were several threads */
     struct Thread* next;
 } Thread;
 
@@ -527,6 +529,7 @@ void* zyn_gc_thread_new(void* keep) {
     }
     raw_lock(&world);
     if (!started) start();
+    if (!multi) main_thread.total = allocated_alone + allocated_since;
     multi = true;
     t->next = threads;
     threads = t;
@@ -575,8 +578,10 @@ static void collect(void) {
     memset(main_thread.cache, 0, sizeof main_thread.cache);
     memset(main_thread.bump, 0, sizeof main_thread.bump);
     memset(main_thread.bump_end, 0, sizeof main_thread.bump_end);
+    main_thread.total += main_thread.allocated;
     main_thread.allocated = 0;
     for (Thread* t = threads; t != NULL; t = t->next) {
+        t->total += t->allocated;
         t->allocated = 0;
         memset(t->cache, 0, sizeof t->cache);
         memset(t->bump, 0, sizeof t->bump);
@@ -584,6 +589,7 @@ static void collect(void) {
     }
     sweep();
     collections++;
+    allocated_alone += multi ? 0 : allocated_since;
     allocated_since = 0;
     /* The next collection comes after allocating 1.5 times what's live: fewer collections of a big heap, for at
        most 2.5 times its memory */
@@ -651,6 +657,7 @@ static void* allocate_locked(size_t size, bool atomic);
 static Chunk* refill(Thread* t, bool atomic, int cls, bool* fresh) {
     if (!started) start();
     allocated_since += t->allocated;
+    t->total += t->allocated;
     t->allocated = 0;
     if (allocated_since >= threshold && t->stack_base != NULL) collect();
     void** list = &free_lists[atomic][cls];
@@ -686,6 +693,7 @@ static void* allocate(size_t size, bool atomic) {
     if (t == NULL || size > LARGE) {
         raw_lock(&world);
         while (zyn_gc_stop && t != NULL) stop_locked();
+        if (t != NULL) t->total += size;
         void* p = allocate_locked(size, atomic);
         zyn_mutex_unlock(&world);
         return p;
@@ -820,3 +828,16 @@ void zyn_gc_set_stack_base(void* base) {
 }
 
 int64_t zyn_gc_collections(void) { return collections; }
+
+/* The bytes this thread has allocated so far */
+int64_t zyn_gc_allocated(void) {
+    if (!multi) return (int64_t)(allocated_alone + allocated_since);
+    return self == NULL ? 0 : (int64_t)(self->total + self->allocated);
+}
+
+/* The bytes in use, after a collection; or, if the whole heap is at most [enough] bytes, its size */
+int64_t zyn_gc_in_use(int64_t enough) {
+    if ((int64_t)heap_bytes <= enough) return (int64_t)heap_bytes;
+    zyn_gc_collect();
+    return (int64_t)live_bytes;
+}

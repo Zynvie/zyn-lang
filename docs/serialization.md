@@ -24,6 +24,8 @@ Ok(User(name=Grace, age=45, roles=[], email=null))
 
 The compiler knows `User`'s fields, so nothing has to be declared for this: no annotations, no generated files. Reading gives a `Result`, so a document that doesn't fit is an `Err`, never a crash.
 
+The type can also come from where the result goes: `let user: Result<User, String> = decodeJson(text)` reads a `User` too, and so does returning `decodeJson(text)` from a function that gives a `Result<User, String>`.
+
 ## Reading
 
 `decodeJson<T>` reads any type made of these:

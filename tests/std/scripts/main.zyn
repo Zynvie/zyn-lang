@@ -1,0 +1,123 @@
+// Scripts run by a program: what goes in and out, their errors, their limits, and what they're allowed to use
+
+import std.concurrent.*
+import std.fs.{readFile}
+import std.script.*
+import std.system.{exit}
+import std.time.*
+
+data Player(name: String, health: Int, tags: List<String> = [])
+
+interface Game {
+    fn say(text: String): Unit
+    fn heal(player: Player, by: Int): Player
+    fn each(run: (Player) -> Unit): Unit
+}
+
+class MyGame : Game {
+    override fn say(text: String) = println("[game] {text}")
+    override fn heal(player: Player, by: Int): Player = player.copy(health = player.health + by)
+    override fn each(run: (Player) -> Unit) {
+        for p in [Player("Ada", 10), Player("Bob", 20)] {
+            run(p)
+        }
+    }
+}
+
+let mod = Script("mods/welcome.zyn", allow = [readFiles("mods/data"), writeFiles("made.txt")])
+
+fn firstLine(r: Result<Any?, String>): String = match r {
+    Ok(value) -> "Ok({value})"
+    Err(why) -> "Err({why.lines()[0]})"
+}
+
+fn main() {
+    println("problem: {mod.problem()}")
+    println("onJoin: {mod.has("onJoin")}, hidden: {mod.has("hidden")}, nope: {mod.has("nope")}")
+
+    println("-- data and objects")
+    let game: Game = MyGame()
+    println(mod.call<Int>("onJoin", Player("Ada", 7, ["admin"]), game))
+    println(mod.call<Int>("onJoin", Player("Bob", 3), game))
+    println(mod.call("greet"))
+    println(mod.call<String>("greet"))
+    println(mod.call<Int>("add", 1))
+    println(mod.call<Int>("add", 1, 2))
+    println(mod.call<Player?>("nobody"))
+    println(mod.call<List<Player>>("two").map({ all -> all.map({ p -> p.name }) }))
+    println(mod.call<String>("mixed", "żółć 😀 \{x\} \"", 'é', 1.5, [1: ["a", null]], null))
+
+    println("-- wrong calls")
+    println(mod.call("nope"))
+    println(mod.call("hidden"))
+    println(mod.call<Int>("add", 1, "x"))
+    println(mod.call<Int>("add", 1, 2, 3))
+    println(mod.call<Int>("greet"))
+    println(mod.call<Player>("nobody"))
+
+    println("-- errors in it")
+    println(mod.call<Int>("crash", 0))
+    println(mod.call<Int>("useBad", { x: Int -> 10 / x }))
+    println(mod.call<Int>("catchBad", { x: Int -> 10 / x }))
+    println(firstLine(mod.call<Int>("deep", 1)))
+    println(firstLine(mod.call("quit")))
+    println(firstLine(mod.call<Int>("greedy")))
+
+    println("-- functions kept")
+    let add5 = mod.call<(Int) -> Int>("adder", 5).unwrap()
+    println(add5(3))
+    println(runCatching({ add5(-1) }))
+    let count = mod.call<() -> Int>("makeCounter").unwrap()
+    println([count(), count(), spawn { count() }.await()])
+    println(mod.call("keep", { x: Int -> x * 10 }))
+    println(mod.call<Int>("useKept", 4))
+
+    println("-- files")
+    println(mod.call<String>("reads", "mods/data/a.txt"))
+    println(firstLine(mod.call<String>("reads", "main.zyn")))
+    println(firstLine(mod.call<String>("reads", "mods/data/../welcome.zyn")))
+    println(mod.call<String>("writes", "made.txt"))
+    println(firstLine(mod.call<String>("writes", "other.txt")))
+    println(readFile("made.txt"))
+
+    println("-- time")
+    let slow = Script("slow", timeLimit = 300.milliseconds, text = readFile("mods/slow.zyn").unwrap())
+    println(firstLine(slow.call<Int>("forever")))
+    println(firstLine(slow.call("sleeps")))
+    println(firstLine(slow.call<Int>("again", { -> })))
+    // (The time a function of the program takes isn't the script's)
+    println(slow.call<String>("callsBack", { -> sleep(500.milliseconds) }))
+
+    println("-- several tasks")
+    let tasks = (1..6).map({ _ -> spawn { for _ in 1..20 { mod.call<Int>("bump").unwrap() } } })
+    for t in tasks {
+        t.await()
+    }
+    println(mod.call<Int>("bump"))
+
+    println("-- printing")
+    let quiet = Script("mods/prints.zyn", onPrint = { text -> print("<{text}>") })
+    println(quiet.call("shout"))
+    println(Script("mods/prints.zyn").call("shout"))
+
+    println("-- scripts that can't run")
+    println(Script("mods/missing.zyn").problem())
+    let broken = Script("broken", text = "fn f(): Int = \"a\"")
+    println(broken.problem())
+    println(broken.call<Int>("f").errorOrNull() == broken.problem())
+    println(broken.has("f"))
+    println(Script("top", text = "let n = 1 / 0\nfn f(): Int = n").call<Int>("f"))
+    println(Script("mods/imports.zyn").call<String>("f"))
+}
+
+test "a script" {
+    assertEq(mod.call<Int>("bump").unwrap(), 1)
+}
+
+test "exit in a function that a script calls" {
+    mod.call("runs", { -> exit(3) })
+}
+
+test "it still runs" {
+    assertEq(mod.call<Int>("bump").unwrap(), 2)
+}

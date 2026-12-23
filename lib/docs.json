@@ -594,7 +594,12 @@
     "computed": "Makes a value that's worked out from signals and other computed values. It's worked out when its `value` is read, kept, and only worked out again after something it read has changed.",
     "effect": "Runs `action` now, and again each time something it read the last time has changed, until `stop()` is called on the `Effect` it gives.",
     "batch": "Makes several changes to signals at once: the effects run once, when `block` is done. Gives what `block` gives.",
-    "untracked": "Runs `block` and gives its value, without the computed value or effect around it following what's read in there."
+    "untracked": "Runs `block` and gives its value, without the computed value or effect around it following what's read in there.",
+    "readFiles": "Lets a `Script` read these files, and all files in these folders.",
+    "writeFiles": "Lets a `Script` write, move and delete these files, and all files in these folders. Reading them needs `readFiles` too.",
+    "network": "Lets a `Script` connect to these hosts: `\"api.example.com\"`, or `\"localhost:8080\"` for just one port. `\"*\"` is any host.",
+    "environment": "Lets a `Script` read these environment variables. Others look unset to it.",
+    "runPrograms": "Lets a `Script` run these programs, by the names it runs them with. What they do has no limits: a program like `sh` can do anything."
   },
   "properties": [
     {
@@ -705,6 +710,12 @@
     "Live": "A value that can be read and followed: a `Signal` or a `Computed`. `value` is the value now, and `onChange { old, new -> ... }` calls a function after each change, until `stop()` is called on the `Effect` it gives.",
     "Signal": "A value that can be changed, made by `signal(...)`. Setting `value` runs the effects that follow it before it's done, unless the new value equals the old one. `update { old -> new }` changes it without losing another task's change.",
     "Computed": "A value worked out from others, made by `computed { ... }`.",
-    "Effect": "Code that runs again when something it read has changed, made by `effect { ... }`. `stop()` ends it."
+    "Effect": "Code that runs again when something it read has changed, made by `effect { ... }`. `stop()` ends it.",
+    "Script": "Zyn code that someone else wrote, run with only the access in `allow`. It's the file `path`, or `text` if that's given (`path` is then only its name in errors). `call<R>(name, values...)` calls a public function of it and gives a `Result` with the `R` that it gave, or what went wrong; without a type it's for a function that gives nothing. `problem()` is what's wrong with the script, as `zyn check` would show it, or null, and `has(name)` says whether it has a public function with that name. A call that takes longer than `timeLimit` or needs more than about `memoryLimit` bytes is stopped. What the script prints goes to `onPrint`, or else to the program's output.",
+    "Access": "Something that a `Script` may use, made by `readFiles`, `writeFiles`, `network`, `environment` or `runPrograms`.",
+    "Descending": "A value that sorts the opposite way, made by `descending(value)`.",
+    "ScheduledJob": "A job that `every` or `daily` runs again and again. `cancel()` stops it (a run that's going on finishes), `isCancelled()` tells if it was, and `runCount()` how many runs have finished. The program keeps running while a job is scheduled.",
+    "TestClient": "Sends requests straight to a handler or a `Router`, with no server or network, made by `testClient(router)`: `get`, `post`, `put`, `patch`, `delete`, `head` and `request` give the `HttpResponse`, `postJson`, `putJson` and `patchJson` send data types, and `socket` opens a `WebSocket`. `defaultHeaders` are sent with each request. A handler that fails fails the test.",
+    "ProgressBar": "Shows how far along some work is, drawn again in place as it goes. `advance()` counts one more as done, `set(count)` sets how much is, `current()` gives it, and `done()` ends the bar. When the output isn't a terminal, it writes a few plain lines instead. `withProgress` makes one and ends it."
   }
 }

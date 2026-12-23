@@ -103,7 +103,7 @@ public class ZynDebug {
     }
 
     // The packages whose code isn't stepped into
-    static final String[] LIBRARY_CODE = {"java.*", "javax.*", "jdk.*", "sun.*", "com.sun.*", "zyn.runtime.*"};
+    static final String[] LIBRARY_CODE = {"java.*", "javax.*", "jdk.*", "sun.*", "com.sun.*", "zyn.runtime.*", "zyn.engine.*"};
 
     // The prelude's source has no file: it's sent when the editor asks for it
     static final int PRELUDE_REFERENCE = 1;
@@ -164,6 +164,7 @@ public class ZynDebug {
     final ArrayDeque<Map<String, Object>> reloads = new ArrayDeque<>();
     Map<String, Object> reloading;  // the request that's being answered
     int reloadNumber;
+    int answerTries;   // how often its answer couldn't be read
     boolean tookLast;  // the program runs the last new code it was given
     MethodEntryRequest hotEntry;
     Runnable hotThen;
@@ -1231,10 +1232,21 @@ public class ZynDebug {
         Map<String, Object> code;
         try {
             code = objOf(Json.parse(Files.readString(answer, StandardCharsets.UTF_8)));
-            Files.delete(answer);
         } catch (Exception e) {
+            // (On Windows, a file that just got its name can't always be read at once)
+            if (e instanceof IOException && answerTries++ < 100) {
+                reloadLater(15, this::awaitReload);
+                return;
+            }
+            answerTries = 0;
             reloadEnds(false, false, List.of(), "Not reloaded: " + message(e));
             return;
+        }
+        answerTries = 0;
+        try {
+            Files.delete(answer);
+        } catch (IOException e) {
+            // (It goes with the session's folder)
         }
         trace("new code " + reloadNumber);
         String said = strOf(code.get("said"));
@@ -1745,8 +1757,8 @@ public class ZynDebug {
             return;
         }
         List<StackFrame> stack = thread.frames();
-        // Not what's under the program's code (the JVM's, reflection's), and not Zyn's runtime (like assert()), which
-        // the program can't see either. Java code the program calls stays
+        // Not what's under the program's code (the JVM's, reflection's), and not Zyn's runtime (like assert()) and what
+        // runs scripts, which the program can't see either. Java code the program calls stays
         int end = stack.size();
         for (int i = stack.size() - 1; i >= 0; i--) {
             if (isZynClass(stack.get(i).location().declaringType())) {
@@ -1756,7 +1768,8 @@ public class ZynDebug {
         }
         List<Integer> shown = new ArrayList<>();
         for (int i = 0; i < end; i++) {
-            if (!stack.get(i).location().declaringType().name().startsWith("zyn.runtime.")) shown.add(i);
+            String in = stack.get(i).location().declaringType().name();
+            if (!in.startsWith("zyn.runtime.") && !in.startsWith("zyn.engine.")) shown.add(i);
         }
         int first = intOf(args.get("startFrame"), 0);
         int levels = intOf(args.get("levels"), 0);

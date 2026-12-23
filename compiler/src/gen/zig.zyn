@@ -263,8 +263,9 @@ let BIG_PROGRAM = 1_500_000
 
 // Builds [c] with the runtime into the executable [output]. The program's C goes in [dir] (made if it isn't there).
 // The runtime itself is compiled once and kept (see runtimeLibrary), so a build only compiles the program. Null if it
-// worked.
-fn buildExecutable(c: CProgram, dir: String, output: String, target: String?, name: String = "program"): BuildProblem? {
+// worked. [engine] gives the object files that a program with scripts needs beside its own (see gen/engine.zyn), made by
+// the C compiler it's given
+fn buildExecutable(c: CProgram, dir: String, output: String, target: String?, engine: (List<String>) -> Result<List<String>, BuildProblem>, name: String = "program"): BuildProblem? {
     let zig = match zigOrDownload() {
         Ok(command) -> command
         Err(message) -> return BuildProblem(message, 69)
@@ -289,18 +290,26 @@ fn buildExecutable(c: CProgram, dir: String, output: String, target: String?, na
             return BuildProblem(problem, 73)
         }
     }
-    let compiler = zig + ["cc"] + (if nativeDebug { ["-g", "-O0"] } else { ["-O2"] }) + ["-std=gnu11", "-w"] + targetFlags
+    let compiler = zig + ["cc"] + (if nativeDebug { ["-g", "-O0"] } else { ["-O2", "-g0"] }) + ["-std=gnu11", "-w"] + targetFlags
     let sources = if big {
-        match compileParts(c, compiler, dir, headers) {
+        match compileParts(c, compiler, dir, headers, nativeFlags) {
             Ok(objects) -> objects
             Err(problem) -> return problem
         }
     } else {
         ["{dir}/{name}.c"]
     }
+    let scripts = if c.text.contains("zs_fn___openScript__v(") {
+        match engine(zig + ["cc", "-O2", "-g0", "-std=gnu11", "-w"] + targetFlags) {
+            Ok(objects) -> objects
+            Err(problem) -> return problem
+        }
+    } else {
+        []
+    }
     let command = mutableListOf<String>()
     command.addAll(compiler)
-    command.addAll(["-o", output] + sources + [runtime, "-lm"])
+    command.addAll(["-o", output] + sources + scripts + [runtime, "-lm"])
     command.addAll(nativeFlags)
     if buildsForWindows(target) {
         command.addAll(["-lws2_32", "-lcrypt32", "-lbcrypt"])
@@ -318,7 +327,7 @@ fn buildExecutable(c: CProgram, dir: String, output: String, target: String?, na
 
 // Compiles the parts of [c] at the same time, each with a [compiler] of its own (Zig mostly compiles the files of one
 // command one after the other). A part whose C is as it was keeps its object file from the last time. Ok: the objects
-fn compileParts(c: CProgram, compiler: List<String>, dir: String, headers: List<RuntimeFile>): Result<List<String>, BuildProblem> {
+fn compileParts(c: CProgram, compiler: List<String>, dir: String, headers: List<RuntimeFile>, flags: List<String> = []): Result<List<String>, BuildProblem> {
     // The objects for each system, set of flags and version of the runtime have a folder of their own
     let folder = "{dir}/parts-{hashName(compiler.joinToString(" ") + headers.joinToString("", { h -> h.text }))}"
     match makeDirectory(folder) {
@@ -327,7 +336,7 @@ fn compileParts(c: CProgram, compiler: List<String>, dir: String, headers: List<
     }
     // The biggest first, so that none of them is left for the end
     let parts = c.parts().sortedByDescending({ p -> p.text.length })
-    let problems = parts.mapConcurrently({ p -> compilePart(p, compiler + nativeFlags, dir, folder, c.ownHeaders) }, maxOf(cpuCount(), 1))
+    let problems = parts.mapConcurrently({ p -> compilePart(p, compiler + flags, dir, folder, c.ownHeaders) }, maxOf(cpuCount(), 1))
     for problem in problems {
         if problem != null {
             return Err(problem)
@@ -391,7 +400,7 @@ fn nativeCacheFolder(): String = "{zynHome()}/cache/native"
 fn runtimeLibrary(zig: List<String>, targetFlags: List<String>, tls: Bool): Result<String, String> {
     let files = RUNTIME_FILES + if tls { tlsFiles() } else { [] }
     // A static library (one object file per C file), which works for every target: COFF can't merge object files
-    let flags = ["build-lib", "-static", "-lc", "-O", "ReleaseFast"] + targetFlags + if tls { ["-DZYN_TLS"] } else { [] }
+    let flags = ["build-lib", "-static", "-lc", "-O", "ReleaseFast", "-fstrip"] + targetFlags + if tls { ["-DZYN_TLS"] } else { [] }
     let key = StringBuilder()
     key.append(zig.joinToString(" ")).append("\n").append(flags.joinToString(" "))
     for file in files {

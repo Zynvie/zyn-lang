@@ -46,6 +46,7 @@
 import std.fs.{fileExists, isDirectory, listFiles, readFile, writeFile}
 import std.math.{maxOf, minOf}
 import std.process.{CommandResult, Process, runCommand, startProcess}
+import std.regex.{re}
 import std.system.{env, exit}
 import std.cli.{parseArgsOrExit}
 
@@ -87,7 +88,7 @@ fn main(args: List<String>) {
         let parts = shard.split("/")
         let index = parts[0].toInt().unwrap()
         let count = parts[1].toInt().unwrap()
-        let report = runCases(cases, { i -> i % count == index }, native, jvm, update, compiler, jvmCompiler)
+        let report = runCases(cases, { i -> shareOf(cases[i], i, count) == index }, native, jvm, update, compiler, jvmCompiler)
         writeFile(shardFile(index), "{report.runs} {report.failures} {report.skipped}\n" + report.findings.map({ f -> "@@ {f.order}\n{f.text}\n" }).joinToString("")).unwrap()
         return
     }
@@ -104,6 +105,12 @@ fn main(args: List<String>) {
         if problem != null {
             failures += 1
             println(problem)
+        }
+        runs += 1
+        let undecided = builtInsWithoutARule()
+        if undecided.isNotEmpty() {
+            failures += 1
+            println("✗ what a script (std.script) may do with these built-ins isn't decided in compiler/src/interp/guard.zyn: {undecided.joinToString(", ")}")
         }
     }
     let report = if jobs == 1 { runCases(cases, { _ -> true }, native, jvm, update, compiler, jvmCompiler) } else { waitForShards(started) }
@@ -208,6 +215,10 @@ fn startShards(jobs: Int, options: Options, compiler: String): List<Process> {
     }
     return started
 }
+
+// Which of [count] copies runs [c], the [i]th case. One runs all that use std.script: compiling what runs scripts takes
+// long, and is kept in the copy's home folder
+fn shareOf(c: Case, i: Int, count: Int): Int = if c.path.startsWith("std/scripts") { 0 } else { i % count }
 
 // Waits for the copies and puts what they found together
 fn waitForShards(started: List<Process>): Report {
@@ -553,6 +564,14 @@ fn checkFormatting(compiler: String): String? {
         return "✗ formatting: only {count} files were formatted"
     }
     return null
+}
+
+// The built-in functions that the rules for scripts don't name: a new one has to be allowed or refused there
+fn builtInsWithoutARule(): List<String> {
+    let rules = readFile("compiler/src/interp/guard.zyn").unwrap()
+    return readFile("lib/signatures.txt").unwrap().lines()
+        .mapNotNull({ line -> re"^fn (\w+)(<[^>]*>)?\(".find(line)?.groups?.getOrNull(1) })
+        .filter({ name -> !rules.contains("\"{name}\"") })
 }
 
 // The .zyn files in [folder] and the folders in it

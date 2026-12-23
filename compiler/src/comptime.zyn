@@ -13,15 +13,19 @@ import interp.interpreter.{Interpreter}
 import interp.values.{ZSet, Record, ZRange}
 import report.{catchingErrors}
 
-// Works out the comptime values of a checked program, whose relative file paths are from [base]. Gives the errors
-fn runComptime(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, base: String): List<Problem> {
+// Works out the comptime values of a checked program, whose relative file paths are from [base]. [prepare] sets the
+// interpreter for it up first. Gives the errors
+fn runComptime(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, base: String, prepare: (Interpreter) -> Unit = { _ -> }): List<Problem> {
     // Tagged strings whose text parts have where conditions: checked here, not when the program runs
     let tagged = checker.tagChecks.filter({ id -> checker.loader.whereWraps.containsKey(id) })
     if checker.comptimeLets.isEmpty() && checker.comptimeCalls.isEmpty() && tagged.isEmpty() {
         return []
     }
+    let ids = checker.comptimeLets.map({ d -> d.value.id() }) + checker.comptimeCalls.map({ c -> c.id }) + tagged
+    let files = ids.map({ id -> checker.comptimeFiles[id] ?? "" }).toSet()
     let interpreter = Interpreter(checker.loader)
-    match catchingErrors({ interpreter.prepareComptime(program, prelude, base) }) {
+    prepare(interpreter)
+    match catchingErrors({ interpreter.prepareComptime(program, prelude, base, files) }) {
         Err(e) -> return [Problem("Error", "While compiling: {e.message}", e.pos)]
         _ -> {}
     }

@@ -1,0 +1,101 @@
+import std.fs.{readFile, writeFile}
+import std.system.{exit}
+
+// Only what this mod uses of the program's types
+data Player(name: String, health: Int)
+
+interface Game {
+    fn say(text: String): Unit
+    fn heal(player: Player, by: Int): Player
+    fn each(run: (Player) -> Unit): Unit
+}
+
+var joined = 0
+var bumps = 0
+var kept: ((Int) -> Int)? = null
+
+fn onJoin(player: Player, game: Game): Int {
+    joined += 1
+    game.say("Welcome, {player.name}! You're number {joined}")
+    println("better: {game.heal(player, 5)}")
+    game.each { p -> println("  sees {p.name}") }
+    return joined
+}
+
+private fn hidden(): Int = 1
+
+fn greet(): String = "hi"
+
+fn add(a: Int, b: Int = 10): Int = a + b
+
+fn nobody(): Player? = null
+
+fn two(): List<Player> = [Player("Eve", 1), Player("Max", 2)]
+
+fn mixed(s: String, c: Char, f: Float, m: Map<Int, List<String?>>, o: Int?): String = "{s}|{c}|{f}|{m}|{o}"
+
+fn crash(x: Int): Int = 10 / x
+
+fn useBad(f: (Int) -> Int): Int = f(0)
+
+fn catchBad(f: (Int) -> Int): Int = match runCatching({ f(0) }) {
+    Ok(v) -> v
+    Err(why) -> {
+        println("caught: {why}")
+        -1
+    }
+}
+
+fn deep(n: Int): Int = deep(n + 1) + 1
+
+fn quit() {
+    exit(3)
+}
+
+fn greedy(): Int {
+    var text = "x"
+    while true {
+        text = text + text
+    }
+    return text.length
+}
+
+fn adder(n: Int): (Int) -> Int = { x: Int -> if x < 0 { panic("negative") } else { x + n } }
+
+fn makeCounter(): () -> Int {
+    var n = 0
+    return { ->
+        n += 1
+        n
+    }
+}
+
+fn keep(f: (Int) -> Int) {
+    kept = f
+}
+
+fn useKept(x: Int): Int {
+    let f = kept
+    return if f == null { -1 } else { f(x) }
+}
+
+fn reads(path: String): String = readFile(path).getOrElse("(not there)").trim()
+
+fn writes(path: String): String = "{writeFile(path, "written by a script")}"
+
+fn bump(): Int {
+    let before = bumps
+    var i = 0
+    while i < 200 {
+        i += 1
+    }
+    bumps = before + 1
+    return bumps
+}
+
+fn runs(f: () -> Unit) {
+    match runCatching(f) {
+        Ok(_) -> println("it goes on")
+        Err(why) -> println("caught {why}")
+    }
+}

@@ -201,6 +201,7 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 | `compiler/src/check/` | The type checker, its types, imported files (`modules.zyn`), and Java classes (`java.zyn`) |
 | `lib/` | The built-in functions' types (`signatures.txt`), the prelude (`prelude.zyn`, Zyn code every program can use, like `Result`), the `std` modules (`std/`, imported like `import std.fs.{readFile}`), their docs (`docs.json`) and Zyn's version |
 | `compiler/src/interp/` | The interpreter and the REPL. `takeover.zyn` is how `zyn run` goes on natively with a program that runs for long |
+| `compiler/src/interp/scripts.zyn`, `guard.zyn`, `compiler/src/engine.zyn` | Scripts that a program runs (`std.script`): what they may do, and the checker and interpreter that go into a compiled program for them |
 | `compiler/src/gen/native.zyn`, `zig.zyn` | Compiles Zyn to C, and runs Zig to turn it into an executable |
 | `runtime/` | The runtime native programs use (C) |
 | `compiler/src/gen/jvm.zyn`, `jvmbuild.zyn` | Compiles Zyn to Java source for javac, and builds jars |

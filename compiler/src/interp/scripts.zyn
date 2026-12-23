@@ -1,0 +1,407 @@
+// Runs scripts for std.script: Zyn code that a program runs with only the access it gives (see guard.zyn). It's checked
+// and interpreted here, also when the program itself is compiled: then this and what it needs is part of the program
+// (see engine.zyn).
+//
+// A script and its program never share a value: what goes from one to the other is null, Bools, numbers, Strings, Chars,
+// and Lists and Maps of those, all copied, and functions. A function from the other side takes a List of such values, and
+// calling it gives [true, its answer] or [false, what went wrong]. The rest is up to lib/std/script.zyn, which runs on
+// both sides: it makes these values from the ones of the program and the script, by their types.
+
+import std.concurrent.{Lock}
+import std.fs.{readFile}
+import std.math.{maxOf}
+import syntax.ast.{Stmt, nextId}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import syntax.token.{Pos}
+import report.{sources, stop, catchingErrors, formatError, formatted, isStdCode, StopError}
+import paths.{nameOf}
+import comptime.{runComptime}
+import limits.{watched}
+import check.builtins.{PRELUDE, PRELUDE_FILE}
+import check.checker.{Checker}
+import check.modules.{ModuleLoader, preludeCode}
+import interp.guard.{Guard, Rules, Side, Turn, MAX_NESTING, placeOf, isWithin}
+import interp.interpreter.{Interpreter, setRunsScripts}
+import interp.tasks.{Turns}
+import interp.values.*
+
+// A script's files can't be longer than this
+let MAX_SOURCE = 4 * 1024 * 1024
+
+// What checking a script may take, if its own limits are lower: 10 seconds and 512 MB
+let CHECK_NANOS = 10_000_000_000
+let CHECK_MEMORY = 512 * 1024 * 1024
+
+// At most this many errors of a script are shown
+let MAX_SHOWN = 10
+
+// A program that's interpreted too: the interpreter [i] is of the task that calls, at [pos]
+class InterpretedProgram(let i: Interpreter, let pos: Pos) : Side {
+    override fn turns(): Turns = i.turns
+    override fn enter() {}
+    override fn leave() {}
+    override fn isFunction(value: Any?): Bool = value is Fn
+    override fn call(f: Any?, given: List<Any?>): Result<Any?, String> = i.trying({ i.callValue(f, [given], pos, []) }).mapErr({ e -> e.message })
+    override fn function(run: (Side, List<Any?>) -> Any?): Any? =
+        Fn(Host({ caller, given, at -> run(InterpretedProgram(caller as Interpreter, at), given) }))
+    override fn print(text: String, error: Bool) {
+        if error {
+            i.errorOutput(text)
+        } else {
+            i.output(text)
+        }
+    }
+}
+
+// Lets interpreted programs run scripts
+fn scriptsForInterpreted() {
+    setRunsScripts { i, given, pos -> openScript(InterpretedProgram(i, pos), given) }
+}
+
+// What Script(...) does with [path, text, [[what, names], ...], timeLimit in ns, memoryLimit, onPrint]: gives a function that
+// answers what the Script asks: ["problem"], ["has", name] and ["call", name, values]
+fn openScript(side: Side, given: List<Any?>): Any? {
+    let names = mutableMapOf<String, List<String>>()
+    for access in given[2] as List<Any?> {
+        let pair = access as List<Any?>
+        let what = "{pair[0]}"
+        names[what] = (names[what] ?? []) + (pair[1] as List<Any?>).map({ n -> "{n}" })
+    }
+    let of = { what: String -> names[what] ?? [] }
+    let rules = Rules(of("readFiles"), of("writeFiles"), of("network"), of("environment"), of("runPrograms"), given[3] as Int, given[4] as Int)
+    let script = RunningScript("{given[0]}", given[1] as String?, rules, given[5])
+    return side.function({ caller, question -> script.answer(caller, question) })
+}
+
+// How deep in calls each task is that a script called the program's functions from, by its number: so a script and a
+// program that call each other without an end stop too
+let depths = mutableMapOf<Int, Int>()
+
+class RunningScript(let path: String, let given: String?, let rules: Rules, let onPrint: Any?) {
+    // Its calls run one after another. While it calls the program's functions, others can run
+    let lock = Lock()
+    private let file = fileNameOf(path)
+    // Its files' texts, for its errors
+    private var texts: Map<String, String> = [:]
+    private var compiled = false
+    // Why it can't be used, or ""
+    private var broken = ""
+    private var program: List<Stmt>? = null
+    // The interpreter that has its top-level variables. Each call has one of its own, with this as its parent
+    private var base: Interpreter? = null
+    // What the program can call, by name
+    private let functions = mutableMapOf<String, ZObject>()
+    private var callable: Set<String> = setOf()
+    // The runs going on, by the task they're in
+    private let running = mutableMapOf<Int, Guard>()
+    // The bytes it made since what it keeps was last counted, and how many that were
+    private var fresh = 0
+    private var kept = 0
+
+    fn answer(side: Side, question: List<Any?>): Any? = inTurn(side, { turn -> reply(side, turn, question) })
+
+    private fn reply(side: Side, turn: Turn, question: List<Any?>): Any? {
+        compile(side)
+        return match question[0] {
+            "problem" -> if broken == "" { null } else { broken }
+            "has" -> broken == "" && callable.contains("{question[1]}")
+            _ -> both(call(side, turn, "{question[1]}", question[2] as List<Any?>))
+        }
+    }
+
+    private fn both(result: Result<Any?, String>): Any? = match result {
+        Ok(value) -> mutableListOf<Any?>(true, value)
+        Err(why) -> mutableListOf<Any?>(false, why)
+    }
+
+    // Runs [work] when nothing else of the script runs
+    private fn inTurn<T>(side: Side, work: (Turn) -> T): T {
+        let turn = Turn(side, lock)
+        turn.begins()
+        defer { turn.ends() }
+        return work(turn)
+    }
+
+    // ---- Compiling ----
+
+    private fn compile(side: Side) {
+        if compiled {
+            return
+        }
+        compiled = true
+        broken = withTexts({ -> match runCatching({ catchingErrors({ problemsOf(side) }) }) {
+            Ok(checked) -> match checked {
+                Ok(why) -> why
+                Err(e) -> e.formatted()
+            }
+            Err(message) -> "{path}: {message}"
+        } })
+    }
+
+    // Runs [work] with the texts of the script's files as those that errors show
+    private fn withTexts<T>(work: () -> T): T {
+        let others = sources.toMutableMap()
+        sources.clear()
+        sources.putAll(texts)
+        defer {
+            texts = sources.toMutableMap()
+            sources.clear()
+            sources.putAll(others)
+        }
+        return work()
+    }
+
+    // Checks the script, and gets it ready to run. Its errors, as zyn check shows them
+    private fn problemsOf(side: Side): String {
+        let folder = if given == null { placeOf(folderOf(path)) } else { null }
+        let text = given ?? sourceAt(path) ?? return "Can't read the script {path}"
+        sources[file] = text
+        sources[PRELUDE_FILE] = PRELUDE
+        // Its imports and samples are files in its folder. A script that's only a text has none
+        let loader = ModuleLoader(folderOf(path), readable = { p -> folder != null && isWithin(placeOf(p) ?? "", folder) && isShort(p) })
+        let checker = Checker(loader)
+        checker.forScript = true
+        checker.mainFile = file
+        let at = Pos(1, 1, file)
+        let helpers = ImportStmt(["std", "script"], [], at, nextId(), false, mutableMapOf(), at)
+        let enough = Rules([], [], [], [], [], maxOf(rules.nanos, CHECK_NANOS), maxOf(rules.memory, CHECK_MEMORY))
+        let watcher = Guard(enough, Turns(), side, what = "Checking the script")
+        var statements: List<Stmt> = []
+        let errors = watched({ -> watcher.check() }, { ->
+            statements = loader.withSamples([helpers] + Parser(Lexer(text, file).tokenize()).parseProgram(), path)
+            checker.check(statements, preludeCode)
+        })
+        if errors.isNotEmpty() {
+            let more = errors.size - MAX_SHOWN
+            return errors.take(MAX_SHOWN).joinToString("\n\n", { e -> formatError(e.kind, e.message, e.pos) }) +
+                (if more > 0 { "\n\n... and {more} more error{if more == 1 { "" } else { "s" }}" } else { "" })
+        }
+        let guard = Guard(rules, Turns(), side)
+        let comptime = runComptime(checker, statements, preludeCode, folderOf(path), { i ->
+            i.guard = guard
+            // (Its output is for whoever writes the script)
+            i.captured = StringBuilder()
+        })
+        if comptime.isNotEmpty() {
+            return comptime.take(MAX_SHOWN).joinToString("\n\n", { e -> formatError(e.kind, e.message, e.pos) })
+        }
+        program = statements
+        callable = checker.exported
+        base = Interpreter(loader, null, side.turns())
+        return ""
+    }
+
+    // ---- Running ----
+
+    private fn call(side: Side, turn: Turn, name: String, values: List<Any?>): Result<Any?, String> {
+        compile(side)
+        start(side, turn)
+        if broken != "" {
+            return Err(broken)
+        }
+        let function = functions[name] ?? return Err("{path} has no public function '{name}'")
+        // (What's wrong with the values is said without a place in the script)
+        let takes = base?.scriptHelper("__scriptTakes")
+        let gives = base?.scriptHelper("__scriptGives")
+        let at = Pos(0, 0, file)
+        var step = ""
+        return run(side, turn, { i ->
+            step = "takes"
+            let taken = i.callValue(takes, [function, fromProgram(side, values)], at, [])
+            step = ""
+            let value = i.callValue(i.globals.values[name]?.value, taken as List<Any?>, at, [])
+            step = "gives"
+            toProgram(side, i.callValue(gives, [function, value], at, []))
+        }, { e -> match step {
+            "takes" -> e.message
+            "gives" -> "What {name} gave can't go to the program: {e.message}"
+            _ -> withTexts({ e.formatted() })
+        } })
+    }
+
+    // Runs the script's top-level code, before its first call
+    private fn start(side: Side, turn: Turn) {
+        let statements = program ?? return
+        program = null
+        let i = base ?? return
+        let started = run(side, turn, { own ->
+            i.guard = own.guard
+            i.start(statements, preludeCode)
+            for f in i.callValue(i.globals.values["__exports"]?.value, [], Pos(0, 0, file), []) as List<Any?> {
+                let exported = f as ZObject
+                functions["{exported.fields["name"]?.value}"] = exported
+            }
+            null
+        }, { e -> withTexts({ e.formatted() }) })
+        match started {
+            Ok(_) -> {}
+            Err(why) -> {
+                broken = why
+                base = null
+            }
+        }
+    }
+
+    // Runs [work], which calls the script's code, with an interpreter of its own and within the limits. An Err has what
+    // [say] makes of the error
+    private fn run(side: Side, turn: Turn, work: (Interpreter) -> Any?, say: (StopError) -> String): Result<Any?, String> {
+        let task = __taskId()
+        // A function of the program that this script called may call it again: that's part of the same run
+        let around = running[task]
+        let guard = around ?? Guard(rules, side.turns(), side, onPrint, kept)
+        let i = Interpreter(base?.loader ?? panic(""), base)
+        i.guard = guard
+        i.callDepth = depths[task] ?? 0
+        i.trace[0].quiet = true
+        let outer = guard.side
+        let outerTurn = guard.turn
+        guard.side = side
+        guard.turn = turn
+        guard.goesOn()
+        running[task] = guard
+        let ran = runCatching({ match catchingErrors({ work(i) }) {
+            Ok(value) -> Ok(value)
+            Err(e) -> {
+                // Once it's stopped, no more of its code runs, so neither do its defers
+                if guard.over != null {
+                    i.defers.clear()
+                }
+                Err(i.unwound(e, 0))
+            }
+        } })
+        guard.side = outer
+        guard.turn = outerTurn
+        guard.pauses()
+        if around == null {
+            running.remove(task)
+            count(guard.made)
+        }
+        // The program itself ended while the script called one of its functions (exit in a test)
+        let ended = guard.programEnded
+        if ended != null {
+            stop(ended.kind, ended.message, ended.pos)
+        }
+        return match ran {
+            Ok(result) -> result.mapErr(say)
+            Err(message) -> Err("{path}: {message}")
+        }
+    }
+
+    // After a run that made [bytes]: now and then, whether the script keeps too much from call to call
+    private fn count(bytes: Int) {
+        fresh += bytes
+        if fresh > rules.memory / 4 && __bytesInUse(rules.memory) > rules.memory {
+            fresh = 0
+            kept = base?.bytesKept(rules.memory) ?? 0
+            if kept > rules.memory {
+                broken = "Stopped: the script {path} keeps more memory than it may"
+                base = null
+                functions.clear()
+            }
+        }
+    }
+
+    // ---- What goes from one side to the other ----
+
+    // What the program gave, for the script
+    private fn fromProgram(side: Side, value: Any?): Any? {
+        if value is MutableList<Any?> {
+            let copy = mutableListOf<Any?>()
+            for v in value {
+                copy.add(fromProgram(side, v))
+            }
+            return copy
+        }
+        if value is MutableMap<Any?, Any?> {
+            let copy = mutableMapOf<Any?, Any?>()
+            for k, v in value {
+                copy[k] = fromProgram(side, v)
+            }
+            return copy
+        }
+        return if side.isFunction(value) { Fn(Host({ caller, given, at -> callProgram(caller as Interpreter, value, given, at) })) } else { value }
+    }
+
+    // The script called the program's function [f]
+    private fn callProgram(i: Interpreter, f: Any?, given: List<Any?>, at: Pos): Any? {
+        let guard = i.guard ?? panic("")
+        guard.at = at
+        guard.check()
+        let side = guard.side
+        let values = toProgram(side, given) as List<Any?>
+        let task = __taskId()
+        let depth = depths[task]
+        // (What's between the two sides' calls takes room on the stack too)
+        depths[task] = i.callDepth + 20
+        let result = guard.outside({ side.call(f, values) })
+        if depth == null {
+            depths.remove(task)
+        } else {
+            depths[task] = depth
+        }
+        return both(result.map({ v -> fromProgram(side, v) }))
+    }
+
+    // What the script gave, for the program. It can be only what's said at the top, however the script made it
+    private fn toProgram(side: Side, value: Any?, depth: Int = 0): Any? {
+        if value == null || value is Bool || value is Int || value is Float || value is String || value is Char {
+            return value
+        }
+        if depth > MAX_NESTING {
+            panic("it's nested too deeply: more than {MAX_NESTING} deep")
+        }
+        if value is MutableList<Any?> {
+            let copy = mutableListOf<Any?>()
+            for v in value {
+                copy.add(toProgram(side, v, depth + 1))
+            }
+            return copy
+        }
+        if value is MutableMap<Any?, Any?> {
+            let copy = mutableMapOf<String, Any?>()
+            for k, v in value {
+                copy["{k as? String ?? panic("a key isn't a String")}"] = toProgram(side, v, depth + 1)
+            }
+            return copy
+        }
+        if !(value is Fn) {
+            panic("it has a {typeName(value)}")
+        }
+        // The program may call it whenever it likes, also after this call, and from another task
+        return side.function({ caller, given -> inTurn(caller, { turn -> both(callBack(caller, turn, value, given)) }) })
+    }
+
+    // The program called the script's function [f]
+    private fn callBack(side: Side, turn: Turn, f: Fn, given: List<Any?>): Result<Any?, String> {
+        if base == null {
+            return Err(broken)
+        }
+        return run(side, turn, { i -> toProgram(side, i.callValue(f, [fromProgram(side, given)], Pos(0, 0, file), [])) }, { e -> placed(e) })
+    }
+
+    // An error's message with where it was in the script, "Division by zero (mod.zyn:12)"
+    private fn placed(e: StopError): String {
+        let at = e.trace.map({ f -> f.pos }).find({ p -> p.line > 0 && !isStdCode(p.file) }) ?? e.pos
+        return if at.line > 0 && !isStdCode(at.file) { "{e.message} ({at.file}:{at.line})" } else { e.message }
+    }
+}
+
+// The name of a script's file in its errors. The checker trusts the files of the standard library by their names, which
+// have a slash or are in < >
+private fn fileNameOf(path: String): String {
+    let name = nameOf(path)
+    return if name.isEmpty() || name.contains("<") { "script.zyn" } else { name }
+}
+
+private fn folderOf(path: String): String {
+    let slash = maxOf(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+    return if slash < 0 { "." } else if slash == 0 { "/" } else { path.substring(0, slash) }
+}
+
+private fn isShort(path: String): Bool {
+    let info = __fileInfo(path)
+    return info.isNotEmpty() && info[0] <= MAX_SOURCE
+}
+
+private fn sourceAt(path: String): String? = if isShort(path) { readFile(path).getOrNull() } else { null }

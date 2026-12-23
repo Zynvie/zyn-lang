@@ -126,8 +126,14 @@ fn canon(name: String): String = name.replace("$", ".")
 
 let hexDigitChars = "0123456789abcdef".toList()
 
-// A Java string literal
+// A class file can't have a constant string of more than 65535 bytes (at most 6 of them for a character)
+let MAX_LITERAL = 10_000
+
+// A Java string literal, or for a long string an expression that joins several
 fn javaString(s: String): String {
+    if s.length > MAX_LITERAL {
+        return "java.lang.String.join(\"\", {s.toList().chunked(MAX_LITERAL).map({ part -> javaString(part.joinToString("")) }).joinToString(", ")})"
+    }
     let sb = StringBuilder()
     sb.append("\"")
     for c in s {
@@ -172,7 +178,8 @@ fn doubleLiteral(d: Float): String {
     return if text.startsWith("-") { "({text})" } else { text }
 }
 
-fn charLiteral(c: Char): String = "((char) {c.code})"
+// (int_toChar stops the program for a character that a Java char can't hold)
+fn charLiteral(c: Char): String = if c.code > 65535 { "zyn.runtime.Std.int_toChar({c.code}L)" } else { "((char) {c.code})" }
 
 // The JVM class name for a file: "bench.zyn" → "BenchZyn", "my-tool.zyn" → "MyToolZyn"
 fn classNameFor(file: String): String {
@@ -234,6 +241,10 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
     let counters = mutableMapOf<String, Int>()
     // When it's the new code of a program that runs (in a debugger): what the JVM has loaded
     var hot: HotNames? = null
+    // Whether this is the engine that programs with scripts have in them (see engine.zyn): it has the standard library's
+    // files in a package of its own. And its interpreter was written for native code, where nothing tells a List from a
+    // MutableList while a program runs, so here `is MutableList` is true for each List too
+    var isEngine = false
 
     // File key → its Java class (full name)
     let classes = mutableMapOf<String, String>()
@@ -308,7 +319,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         }
         // std/fs.zyn → zyn.std.FsZyn, the same in every program
         if isStdFile(fileKey) {
-            return "zyn.std." + classNameFor(fileKey)
+            return "{if isEngine { basePackage + ".std" } else { "zyn.std" }}.{classNameFor(fileKey)}"
         }
         let slash = lastIndexOf(fileKey, '/')
         let folder = if slash < 0 { "" } else { fileKey.substring(0, slash).replace("/", ".") + "." }
@@ -347,6 +358,16 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
     } else {
         key.replace("@", "$").replace("/", "$")
     }
+
+    // The first parts of the packages that the generated code names. Where a variable has the same name, Java takes the
+    // variable
+    lazy let packageRoots: Set<String> = (classes.values.toList() + checker.loader.java.found.keys + ["java.lang", "zyn.runtime"]).filter({ name -> name.contains(".") }).map({ name -> name.split(".")[0] }).toSet()
+
+    // The name that the runtime tests for the built-in type [name] with
+    fn testedName(name: String): String = if isEngine && name.startsWith("Mutable") { name.substring(7) } else { name }
+
+    // A property's or a top-level variable's name as a Java field
+    fn fieldIdent(name: String): String = if packageRoots.contains(name) { name + "$" } else { javaIdent(name) }
 
     // Value types
     fn valueJT(t: Type, at: Pos): JT {
@@ -594,16 +615,16 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
                         let was = now.variables[now.was(d.id)]
                         let type = javaTypeName(valueJT(checker.letTypes[d.id] ?? tAny, d.pos))
                         let loaded = now.loaded(was ?? "")
-                        if was != null && loaded != null && loaded.has("{type} {javaIdent(d.name)}") {
+                        if was != null && loaded != null && loaded.has("{type} {fieldIdent(d.name)}") {
                             letOwners[d.id] = was
-                            isEarly = loaded.has("boolean zyn$set${javaIdent(d.name)}")
+                            isEarly = loaded.has("boolean zyn$set${fieldIdent(d.name)}")
                         } else {
                             letOwners[d.id] = now.forNew(owner)
                             isEarly = isEarly && now.loaded(owner) == null
                         }
                     }
                     if isEarly {
-                        setFlags[d.id] = "{letOwners[d.id] ?? owner}.zyn$set${javaIdent(d.name)}"
+                        setFlags[d.id] = "{letOwners[d.id] ?? owner}.zyn$set${fieldIdent(d.name)}"
                     }
                     lets[d.name] = d
                 }
@@ -756,7 +777,7 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
 
     fn isEarly(owner: ClassInfo, name: String): Bool {
         let loaded = hot?.loaded(javaClassName(owner))
-        return if loaded != null { loaded.has("boolean zyn$set${javaIdent(name)}") } else { earlyProperties[owner.decl.id]?.contains(name) ?? false }
+        return if loaded != null { loaded.has("boolean zyn$set${fieldIdent(name)}") } else { earlyProperties[owner.decl.id]?.contains(name) ?? false }
     }
 
     // True if [info] or a class it extends has a toString() of its own
@@ -950,9 +971,9 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
                 FnDecl(f) -> inClass(jc.fnOwners[f.id] ?? className, { function(f) })
                 LetStmt(d) -> inClass(jc.letOwners[d.id] ?? className, {
                     let t = jc.valueJT(checker.letTypes[d.id] ?? compileError("'{d.name}' was never type-checked", d.pos), d.pos)
-                    members.add("    public static {javaTypeName(t)} {javaIdent(d.name)};", d.pos.line)
+                    members.add("    public static {javaTypeName(t)} {jc.fieldIdent(d.name)};", d.pos.line)
                     if jc.setFlags.containsKey(d.id) {
-                        members.add("    public static boolean zyn$set${javaIdent(d.name)};", d.pos.line)
+                        members.add("    public static boolean zyn$set${jc.fieldIdent(d.name)};", d.pos.line)
                     }
                     if jc.hot?.again?.contains(d.id) == true && jc.hot?.loaded(writing) != null {
                         again.add(stmt)
@@ -1462,9 +1483,9 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
                         _ -> {}
                     }
                 }
-                text.add("    public {javaTypeName(t)} {javaIdent(prop.name)};", line)
+                text.add("    public {javaTypeName(t)} {jc.fieldIdent(prop.name)};", line)
                 if jc.isEarly(info, prop.name) {
-                    let id = javaIdent(prop.name)
+                    let id = jc.fieldIdent(prop.name)
                     text.add("    public boolean zyn$set${id};", line)
                     text.add("    public static {javaTypeName(t)} zyn$get${id}({shortName} o) \{ return zyn.runtime.Ref.checked(o.zyn$set${id}, {javaString(writtenName(prop.name))}, o.{id}); \}", line)
                 }
@@ -1603,7 +1624,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
                 let prop = info.properties[cp.param.name] ?? compileError("No property '{cp.param.name}'", decl.pos)
                 let t = jc.valueJT(prop.type ?? tAny, decl.pos)
                 let v = gen.lookupVar(cp.param.name) ?? compileError("Unknown variable '{cp.param.name}'", decl.pos)
-                gen.emit("this.{javaIdent(cp.param.name)} = {gen.coerce(gen.readVar(v), t).text};")
+                gen.emit("this.{jc.fieldIdent(cp.param.name)} = {gen.coerce(gen.readVar(v), t).text};")
                 isSet(gen, cp.param.name)
             }
         }
@@ -1614,7 +1635,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
                     let prop = info.properties[d.name] ?? compileError("No property '{d.name}'", d.pos)
                     let t = jc.valueJT(prop.type ?? tAny, d.pos)
                     let v = gen.coerce(gen.expr(d.value), t)
-                    gen.emit("this.{javaIdent(d.name)} = {v.text};")
+                    gen.emit("this.{jc.fieldIdent(d.name)} = {v.text};")
                     isSet(gen, d.name)
                 }
                 InitBlock(body, at2, _) -> {
@@ -1631,7 +1652,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
     // Notes that a property has its value, if code may ask
     fn isSet(gen: JavaFnGen, name: String) {
         if jc.isEarly(info, name) {
-            gen.emit("this.zyn$set${javaIdent(name)} = true;")
+            gen.emit("this.zyn$set${jc.fieldIdent(name)} = true;")
         }
     }
 
@@ -1775,7 +1796,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         let end = "\} finally \{ zyn.runtime.Zyn.endShowing(); \}"
         let shown = { f: ClassField ->
             let t = jc.valueJT(f.prop.type ?? tAny, decl.pos)
-            "zyn.runtime.Zyn.str({if t == TStr { "(java.lang.Object) " } else { "" }}(({jc.javaClassName(f.owner)}) this).{javaIdent(f.prop.name)})"
+            "zyn.runtime.Zyn.str({if t == TStr { "(java.lang.Object) " } else { "" }}(({jc.javaClassName(f.owner)}) this).{jc.fieldIdent(f.prop.name)})"
         }
         if fields.any({ f -> jc.isEarly(f.owner, f.prop.name) }) {
             // While the constructor runs, a property may not have a value yet
@@ -1783,7 +1804,7 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
             text.add("        {start}", at)
             text.add("        java.util.StringJoiner all = new java.util.StringJoiner(\", \", {javaString(info.name + "(")}, \")\");", at)
             for f in fields {
-                let unless = if jc.isEarly(f.owner, f.prop.name) { "if ((({jc.javaClassName(f.owner)}) this).zyn$set${javaIdent(f.prop.name)}) " } else { "" }
+                let unless = if jc.isEarly(f.owner, f.prop.name) { "if ((({jc.javaClassName(f.owner)}) this).zyn$set${jc.fieldIdent(f.prop.name)}) " } else { "" }
                 text.add("        {unless}all.add({javaString(f.prop.name + "=")} + {shown(f)});", at)
             }
             text.add("        return all.toString();", at)
@@ -2149,7 +2170,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 let value = coerce(expr(d.value), type)
                 let early = earlyCells[d.id]
                 if topLevel && scopes.size == 1 {
-                    emit("{jc.letOwners[d.id] ?? fg.className}.{javaIdent(d.name)} = {value.text};")
+                    emit("{jc.letOwners[d.id] ?? fg.className}.{jc.fieldIdent(d.name)} = {value.text};")
                     let flag = jc.setFlags[d.id]
                     if flag != null {
                         emit("{flag} = true;")
@@ -2324,17 +2345,17 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         var self = obj
         if jc.isEarly(owner, name) {
             let made = temp(coerce(obj(), TObj))
-            emit("zyn.runtime.Ref.checkSet((({jc.javaClassName(owner)}) ({made.text})).zyn$set${javaIdent(name)}, {javaString(writtenName(name))});")
+            emit("zyn.runtime.Ref.checkSet((({jc.javaClassName(owner)}) ({made.text})).zyn$set${jc.fieldIdent(name)}, {javaString(writtenName(name))});")
             self = { -> made }
         }
         let from = self
         if op.type == EQ {
             let parts = inOrder(2, { i -> if i == 0 { coerce(from(), TObj) } else { coerce(expr(value), ft) } })
-            emit("(({jc.javaClassName(owner)}) ({parts[0].text})).{javaIdent(name)} = {parts[1].text};")
+            emit("(({jc.javaClassName(owner)}) ({parts[0].text})).{jc.fieldIdent(name)} = {parts[1].text};")
             return
         }
         let o = temp(coerce(from(), TObj))
-        let read = "(({jc.javaClassName(owner)}) ({o.text})).{javaIdent(name)}"
+        let read = "(({jc.javaClassName(owner)}) ({o.text})).{jc.fieldIdent(name)}"
         let vs = inOrder(2, { i -> if i == 0 { plainCode(read, ft) } else { expr(value) } })
         var left = vs[0]
         if ft == TLong && valueJT(typeOf(value), at) == TDouble {
@@ -2386,7 +2407,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             if flag != null {
                 emit("zyn.runtime.Ref.checkSet({flag}, {javaString(td.name)});")
             }
-            place = "{jc.letOwners[td.id] ?? fg.className}.{javaIdent(td.name)}"
+            place = "{jc.letOwners[td.id] ?? fg.className}.{jc.fieldIdent(td.name)}"
             type = valueJT(jc.checker.letTypes[td.id] ?? tAny, td.pos)
         } else {
             let v = lookupVar(targetName) ?? compileError("Unknown variable '{targetName}'", at)
@@ -2995,9 +3016,9 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
             let ft = valueJT(prop.type ?? tAny, at)
             let klass = jc.javaClassName(owner)
             if jc.isEarly(owner, name) {
-                return callCode("{klass}.zyn$get${javaIdent(name)}(({klass}) ({o.text}))", ft)
+                return callCode("{klass}.zyn$get${jc.fieldIdent(name)}(({klass}) ({o.text}))", ft)
             }
-            return plainCode("(({klass}) ({o.text})).{javaIdent(name)}", ft)
+            return plainCode("(({klass}) ({o.text})).{jc.fieldIdent(name)}", ft)
         }
         return match "{typeName}.{name}" {
             "String.length" -> plainCode("((long) ({o.text}).length())", TLong)
@@ -3020,7 +3041,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     // A top-level let/var (a static field) or fn (a function value), from this file or another
     fn loadTop(decl: TopDecl): JCode = match decl {
         TopLet(d) -> {
-            let place = "{jc.letOwners[d.id] ?? fg.className}.{javaIdent(d.name)}"
+            let place = "{jc.letOwners[d.id] ?? fg.className}.{jc.fieldIdent(d.name)}"
             let flag = setFlag(d)
             plainCode(if flag != null { "zyn.runtime.Ref.checked({flag}, {javaString(writtenName(d.name))}, {place})" } else { place }, valueJT(jc.checker.letTypes[d.id] ?? tAny, d.pos))
         }
@@ -3878,7 +3899,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         if isJavaType(nonNull(t)) {
             return callCode("zyn.runtime.Zyn.castClass({v}, {canon(n)}.class, {rest})", TObj)
         }
-        return callCode("zyn.runtime.Zyn.castType({v}, {javaString(n)}, {rest})", TObj)
+        return callCode("zyn.runtime.Zyn.castType({v}, {javaString(jc.testedName(n))}, {rest})", TObj)
     }
 
     fn isCheck(value: Expr, at: Pos, isId: Int): JCode {
@@ -3925,7 +3946,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 if isJavaType(nonNull(t)) {
                     return plainCode("(({v}) instanceof {canon(n)})", TBool)
                 }
-                return callCode("zyn.runtime.Zyn.isType({v}, {javaString(n)}, {isNullable(t)})", TBool)
+                return callCode("zyn.runtime.Zyn.isType({v}, {javaString(jc.testedName(n))}, {isNullable(t)})", TBool)
             }
             _ -> compileError("This type was never declared", at)
         }

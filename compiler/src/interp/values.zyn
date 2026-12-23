@@ -2,7 +2,8 @@
 // is an Int, a String a String, a List a MutableList<Any?>, a Map a MutableMap<Any?, Any?>, null is null. The rest
 // are defined here.
 
-import syntax.ast.{TypeRef, Param, Block, FnNode, ClassNode, Stmt, TypeAliasNode}
+import syntax.token.{Pos}
+import syntax.ast.{Expr, TypeRef, Param, Block, FnNode, ClassNode, Stmt, TypeAliasNode}
 
 // An Int range like `0..10`, `0..<10` or `(0..10).step(2)`. Stored inclusively
 data ZRange(first: Int, last: Int, step: Int)
@@ -25,6 +26,18 @@ fn ZRange.after(i: Int): Int? {
 }
 
 fn ZRange.empty(): Bool = if step > 0 { first > last } else { first < last }
+
+// How many numbers it has
+fn ZRange.size(): Int {
+    if empty() {
+        return 0
+    }
+    // (More than an Int can count: the last ones aren't)
+    return match runCatching({ (last - first) / step }) {
+        Ok(n) -> if n == MAX_INT { n } else { n + 1 }
+        Err(_) -> MAX_INT
+    }
+}
 
 fn ZRange.holds(x: Int): Bool {
     let inBounds = if step > 0 { x in first..last } else { x <= first && x >= last }
@@ -168,6 +181,13 @@ class ZModule(let name: String, let env: Env)
 // Stands in for a variant name used by two enums, so using it unqualified gives a clear error
 class Ambiguous(let name: String, let owners: List<String>)
 
+// Stands in for an imported file's top-level value while compiling, until compile-time code reads it. [why] is set
+// once working it out has failed
+class Pending(let name: String, let value: Expr, let scope: Env, let base: String) {
+    var why: String? = null
+    var running = false
+}
+
 // All extension functions with one name in one scope, like `fn String.size()` and `fn List<T>.size()`. Picks by
 // receiver; if none fits, the same name in an outer scope is tried (e.g. the built-in `map`)
 class ExtGroup(let name: String, let scope: Env) {
@@ -190,6 +210,9 @@ enum FnKind {
     Extensions(group: ExtGroup)
     // `user.copy(age = 37)`: fields that aren't passed keep their values
     CopyOf(record: Record)
+    // In a script (std.script): a function of the program that runs it. It gets the interpreter, a list of values and where
+    // it's called (see scripts.zyn)
+    Host(call: (Any?, List<Any?>, Pos) -> Any?)
 }
 
 // Something Zyn code can call (classes can be called too). A class, so each one is only equal to itself. What it does only

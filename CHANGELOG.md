@@ -58,6 +58,8 @@ The first release. Zyn so far, in short:
   a way to stop them
 - regular expressions that stay fast whatever the pattern, with a warning for the few that can't be
 - live values (`std.signal`): change a signal, and what's computed from it and the effects that read it follow
+- safe scripts (`std.script`): `Script("mod.zyn", allow = [readFiles("data")]).call("onJoin", player)` runs Zyn code that
+  someone else wrote, with only the access the program gives it, and with limits on its time and memory
 - concurrency with real threads (`spawn`, channels, locks), and HTTP clients and servers with TLS, graceful
   shutdown and a test client; routes and clients that read and write data types as JSON (`router.post<NewUser>`,
   `httpGetJson<T>`, `toJsonResponse`); WebSockets on both sides (`router.socket("/chat", { socket -> ... })` and

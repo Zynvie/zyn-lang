@@ -1,0 +1,76 @@
+import std.script.*
+import std.time.*
+
+fn shown(name: String, r: Result<Any?, String>) {
+    println("{name}: " + match r {
+        Ok(v) -> "Ok({v})"
+        Err(e) -> "Err({e.lines()[0]})"
+    })
+}
+
+fn main() {
+    let allowed = [readFiles("in"), writeFiles("in/made")]
+    let memory = 64 * 1024 * 1024
+    let mod = Script("own/evil.zyn", allow = allowed, timeLimit = 1.minutes, memoryLimit = memory)
+    println(mod.problem())
+    println("-- too much")
+    for name in ["repeatBig", "repeatHuge", "doubling", "templates", "replaceBig", "joinBig", "rangeBig", "rangeSum", "rangeTake", "rangeAdded", "rangeUnion", "flatBig", "bytesBig", "randomBig", "listDouble", "growSelf"] {
+        shown(name, mod.call<Int>(name))
+    }
+    for name in ["cyclic", "deepJson"] {
+        shown(name, mod.call<String>(name))
+    }
+    shown("cyclicEq", mod.call<Bool>("cyclicEq"))
+    println("-- too long")
+    let short = Script("own/evil.zyn", timeLimit = 300.milliseconds, memoryLimit = memory)
+    short.call("ready")
+    for name in ["nestedKey", "nestedSet", "catching", "containsList", "longSorted", "longFound", "longDistinct", "longKeys"] {
+        shown(name, short.call<Int>(name))
+    }
+    shown("nestedShow", short.call<String>("nestedShow"))
+    for name in ["nestedEq", "longEq", "regexBomb"] {
+        shown(name, short.call<Bool>(name))
+    }
+    for name in ["deferLoop", "deferAfterPanic", "sleepy", "waitForever"] {
+        shown(name, short.call(name))
+    }
+    println("-- out of it")
+    for name in ["envs", "progArgs", "runs", "fetches"] {
+        shown(name, mod.call<String>(name))
+    }
+    for name in ["spawns", "exits"] {
+        shown(name, mod.call<Int>(name))
+    }
+    println("-- files")
+    for f in ["in/ok.txt", "in/../out/secret.json", "in", "inside", "/etc/passwd", "in/nothere", "in/x/../../out/secret.json", "", "."] {
+        shown("reads {f}", mod.call<String>("reads", f))
+    }
+    for f in ["in", ".", "/"] {
+        shown("lists {f}", mod.call<String>("lists", f))
+    }
+    shown("walks", mod.call<String>("walks", "in"))
+    for f in ["in/made", "in/ok.txt", "own/evil.zyn"] {
+        shown("writes {f}", mod.call<String>("writes", f))
+    }
+    shown("deletes", mod.call<String>("deletes", "in/ok.txt"))
+    shown("moves", mod.call<String>("moves", "in/ok.txt", "in/made"))
+    shown("copies", mod.call<String>("copies", "out/secret.json", "in/made"))
+    shown("copies ok", mod.call<String>("copies", "in/ok.txt", "in/made"))
+    println("-- while it's compiled")
+    for name in ["helper", "sample", "sample-outside", "comptime", "java", "c", "nested"] {
+        shown(name, Script("own/{name}.zyn").call<String>("f"))
+    }
+    shown("endless-comptime", Script("own/endless-comptime.zyn", timeLimit = 300.milliseconds).call<String>("f"))
+    // Each alias has twice as much in it as the one before
+    let doubling = (1..40).map({ i -> "typealias T{i} = Both<T{i - 1}, T{i - 1}>" }).joinToString("\n")
+    let types = Script("types.zyn", text = "data Both<A, B>(a: A, b: B)\ntypealias T0 = Int\n{doubling}\nfn f(x: T40): String = \"\"")
+    println("types: {if types.problem()?.startsWith("Stopped: Checking the script ") ?? false { "stopped" } else { types.problem() }}")
+    println("-- what it keeps")
+    for i in 1..6 {
+        let r = mod.call<Int>("leaks")
+        if i == 1 || r is Err {
+            shown("leaks", r)
+            if r is Err { break }
+        }
+    }
+}

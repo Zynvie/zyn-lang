@@ -55,11 +55,12 @@ import debug.{dumpTokens, dumpTree, dumpJavaClass}
 import check.java.{JavaClasses}
 import check.cheaders.{cIncludeDirs}
 import check.checker.{Checker}
-import check.modules.{ModuleLoader, javaClassesFor}
+import check.modules.{ModuleLoader, javaClassesFor, preludeCode}
 import check.builtins.{PRELUDE, PRELUDE_FILE, ZYN_VERSION}
 import check.symbols.{Problem}
 import syntax.ast.{Stmt, nextId}
 import syntax.token.{Pos}
+import gen.engine.{jvmEngine, nativeEngine}
 import gen.native.{NativeCompiler, programFiles}
 import gen.jvm.{JvmCompiler, jvmClassName}
 import gen.hot.{HotBuild, HotProgram}
@@ -76,6 +77,7 @@ import lsp.uris.{uriOf}
 import init.{initProject}
 import upgrade.{upgradeZyn}
 import interp.run.{interpret}
+import interp.scripts.{scriptsForInterpreted}
 import interp.takeover.{Takeover, logSwitch}
 import resources.{ResourceFiles, interpretedResources, allResources}
 import interp.repl.{Repl}
@@ -108,6 +110,7 @@ fn main(args: List<String>) {
     if args.isEmpty() {
         usage()
     }
+    scriptsForInterpreted()
     // A syntax error stops everything (except where a command goes on with other files)
     match catchingErrors({ command(args) }) {
         Ok(_) -> {}
@@ -1195,7 +1198,7 @@ fn isKnownTarget(target: String): Bool = NATIVE_TARGETS.contains(target) || matc
 // Builds the C code [c] of the program [path] into the executable [exe], for [target] (or this system)
 fn buildNative(c: CProgram, path: String, exe: String, target: String?) {
     makeFolderFor(exe)
-    let problem = buildExecutable(c, "{zynHome()}/build/{hashName(absolutePath(path))}", exe, target)
+    let problem = buildExecutable(c, "{zynHome()}/build/{hashName(absolutePath(path))}", exe, target, { compiler -> nativeEngine(compiler) })
     if problem != null {
         eprintln(problem.message)
         exit(problem.exitCode)
@@ -1371,7 +1374,7 @@ fn buildJar(program: Program, ws: Workspace, jar: String, includeRuntime: Bool, 
     let bundled = ws.classpaths?.runtime ?? []
     // A project's resources get its placeholders filled in
     let filled = project != null && project.expandResources
-    let sources = (if includeRuntime { ["D:{built.runtime}"] } else { [] }) + ["D:{built.classes}"] +
+    let sources = (if includeRuntime { ["D:{built.runtime}"] } else { [] }) + built.engineFolder().map({ e -> "D:{e}" }) + ["D:{built.classes}"] +
         (if isDirectory(resources) { [(if filled { "R:" } else { "D:" }) + resources] } else { [] }) + bundled.map({ b -> "L:{b}" }) +
         (if project != null { jarOptions(project) } else { [] })
     let duplicates = match java.jar(jar, built.mainClass, "Zyn {ZYN_VERSION}", sources) {
@@ -1582,7 +1585,7 @@ fn publishedJar(program: Program, ws: Workspace, jar: String, library: Bool) {
         eprintln("Warning: files(...) libraries aren't in a Maven repository, so they go inside the published jar: " + jars.map({ j -> nameOf(j) }).joinToString(", "))
     }
     let filled = project != null && project.expandResources
-    let sources = ["D:{built.runtime}", "D:{built.classes}"] +
+    let sources = ["D:{built.runtime}"] + built.engineFolder().map({ e -> "D:{e}" }) + ["D:{built.classes}"] +
         (if isDirectory(resources) { [(if filled { "R:" } else { "D:" }) + resources] } else { [] }) + bundled.map({ b -> "L:{b}" }) +
         (if project != null { jarOptions(project) } else { [] }) +
         // A library's root is only its imports: an empty class
@@ -2138,7 +2141,7 @@ fn builtIn(dir: String, c: CProgram): String {
         return last + ending
     }
     let name = "program-{randomInt(1_000_000_000)}"
-    let problem = buildExecutable(c, dir, "{dir}/{name}{ending}", null, name)
+    let problem = buildExecutable(c, dir, "{dir}/{name}{ending}", null, { compiler -> nativeEngine(compiler) }, name)
     if problem != null {
         if buildsForRun {
             deleteFile("{dir}/{name}.c")
@@ -2518,9 +2521,6 @@ fn read(path: String, name: String): String {
 // At most this many errors are shown
 let maxErrors = 10
 
-// The standard library's own functions: parsed once, however many programs are checked
-lazy let preludeCode = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
-
 // A type-checked program
 // (And the text of the program's file)
 data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, text: String)
@@ -2657,8 +2657,11 @@ fn generatedModules(project: Project?, root: String): Map<String, String> {
 }
 
 // A program compiled for the JVM: the folder of Zyn's runtime classes, that of the program's classes, and its main
-// class. [compiler] compiled it, and [raw] has the classes as javac wrote them, if that was asked for (or else "")
-data JvmBuild(runtime: String, classes: String, mainClass: String, compiler: JvmCompiler, raw: String)
+// class. [compiler] compiled it, and [raw] has the classes as javac wrote them, if that was asked for (or else "").
+// [engine]: the folder of what runs scripts, for a program that uses std.script (or else "")
+data JvmBuild(runtime: String, engine: String, classes: String, mainClass: String, compiler: JvmCompiler, raw: String) {
+    fn engineFolder(): List<String> = if engine == "" { [] } else { [engine] }
+}
 
 // Compiles a type-checked program for the JVM: gen/jvm.zyn writes Java, which javac compiles (once for each version
 // of the Java and its .zyn lines, which errors show: the classes are kept in ~/.zyn/jvm-run)
@@ -2678,6 +2681,17 @@ fn compileForJvm(target: Program, checked: Checked, keepRaw: Bool = false): JvmB
             exit(70)
         }
     }
+    let engine = if !javaFiles.any({ f -> f.zynFile == "std/script.zyn" }) {
+        ""
+    } else {
+        match jvmEngine(checked.checker.loader.java, runtime, release) {
+            Ok(dir) -> dir
+            Err(message) -> {
+                eprintln("Error: {message}")
+                exit(70)
+            }
+        }
+    }
     let all = StringBuilder()
     all.append(classpathText([runtime] + target.classpath))
     all.append("\n--release {release}")
@@ -2691,7 +2705,7 @@ fn compileForJvm(target: Program, checked: Checked, keepRaw: Bool = false): JvmB
     let dir = "{zynHome()}/jvm-run/{hashName(all.toString())}"
     let made = readyIn(dir)
     if made != null {
-        return JvmBuild(runtime, "{made}/classes", mainClass, compiler, if isDirectory("{made}/raw") { "{made}/raw" } else { "" })
+        return JvmBuild(runtime, engine, "{made}/classes", mainClass, compiler, if isDirectory("{made}/raw") { "{made}/raw" } else { "" })
     }
     let out = newFolderIn(dir)
     match compileJava(checked.checker.loader.java, javaFiles, out, [runtime] + target.classpath, release, if keepRaw { "{out}/raw" } else { "" }) {
@@ -2701,7 +2715,7 @@ fn compileForJvm(target: Program, checked: Checked, keepRaw: Bool = false): JvmB
             exit(70)
         }
     }
-    return JvmBuild(runtime, "{out}/classes", mainClass, compiler, if keepRaw { "{out}/raw" } else { "" })
+    return JvmBuild(runtime, engine, "{out}/classes", mainClass, compiler, if keepRaw { "{out}/raw" } else { "" })
 }
 
 // Ends the command unless the Java zyn uses (JAVA_HOME's, or else the PATH's) is at least the [version] the project
@@ -2770,7 +2784,7 @@ fn runResources(target: Program, java: JavaClasses): String? {
 // The command that runs a program compiled for the JVM (or, with [testMode], its tests), with [resources] (from
 // runResources) on its classpath, and [first] before everything else
 fn jvmCommand(target: Program, built: JvmBuild, testMode: Bool, programArgs: List<String>, resources: String?, first: List<String> = []): List<String> {
-    let cp = classpathText(first + [built.runtime, built.classes] + (if resources != null { [resources] } else { [] }) + target.runtime)
+    let cp = classpathText(first + [built.runtime] + built.engineFolder() + [built.classes] + (if resources != null { [resources] } else { [] }) + target.runtime)
     // Java reads the command line in the system's encoding: UTF-8 unless a locale says otherwise
     let locale = env("LC_ALL") ?? env("LC_CTYPE") ?? env("LANG") ?? ""
     let utf8 = onWindows() || locale.lowercase().contains("utf-8") || locale.lowercase().contains("utf8")

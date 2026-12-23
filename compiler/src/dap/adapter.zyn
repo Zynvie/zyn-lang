@@ -762,7 +762,13 @@ class DebugAdapter(let prepare: (Launch, (String) -> Unit) -> Result<Prepared, S
                 sleep(15.milliseconds)
                 continue
             }
-            let took = parseJson(readFile(ask).getOrElse("")).getOrElse(jobj(mutableMapOf<String, Json>())).get("took")?.bool() == true
+            // (On Windows, a file that just got its name can't always be read at once)
+            let said = readFile(ask).andThen({ text -> parseJson(text) }).getOrNull()
+            if said == null {
+                sleep(15.milliseconds)
+                continue
+            }
+            let took = said.get("took")?.bool() == true
             __deleteFile(ask)
             let answer = match program {
                 Ok(p) -> {

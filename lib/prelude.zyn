@@ -1710,6 +1710,8 @@ class __SchemaNode(
     let wrap: (Any?) -> Any? = { v -> v },
     // Whether a field of a data type or enum holds a Secret, however deep
     private let secret: Bool = false,
+    // An interface's methods, for std.script (see __Link)
+    let link: __Link? = null,
 ) {
     private var known: List<__SchemaCase>? = null
 
@@ -2276,12 +2278,15 @@ data FakeCall(name: String, args: List<Any?>) {
 }
 
 // What a fake has: the functions it was given, by method, and the calls so far
-class __FakeState(let interfaceName: String, let handlers: Map<String, (List<Any?>) -> Any?>) {
+// ([keeps] is false for the objects of std.script, which don't keep their calls)
+class __FakeState(let interfaceName: String, let handlers: Map<String, (List<Any?>) -> Any?>, let keeps: Bool = true) {
     let calls = mutableListOf<FakeCall>()
 
     // [kind] says what a method without a function gives: 0 nothing (it returns Unit), 1 null, 2 stops the program
     fn call(name: String, args: List<Any?>, kind: Int): Any? {
-        calls.add(FakeCall(name, args))
+        if keeps {
+            calls.add(FakeCall(name, args))
+        }
         let handler = handlers[name]
         if handler == null {
             if kind == 2 {
@@ -2322,6 +2327,30 @@ fn __fake5<A, B, C, D, E, R>(f: (A, B, C, D, E) -> R): (List<Any?>) -> Any? = { 
 fn __fake6<A, B, C, D, E, F, R>(f: (A, B, C, D, E, F) -> R): (List<Any?>) -> Any? = { a ->
     f(__unchecked<A>(a[0]), __unchecked<B>(a[1]), __unchecked<C>(a[2]), __unchecked<D>(a[3]), __unchecked<E>(a[4]), __unchecked<F>(a[5]))
 }
+
+// ---- What programs and scripts pass each other (std.script) ----
+// A program and a script that it runs each have types of their own, so what goes from one to the other is plain data, and
+// functions that take and give plain data. script.call("onJoin", player) says what each value's type is with a schema node,
+// which the compiler writes. Its kind can also be Unit, Function (parts: what it takes, then what it gives) or Object (an
+// interface's: see its link)
+
+class __Shared(let node: __SchemaNode, let value: Any?)
+
+// An interface's methods, and how an object is made whose methods are these functions, by name
+class __Link(let methods: () -> List<__LinkMethod>, let make: (Map<String, (List<Any?>) -> Any?>) -> Any?)
+
+// A method: what it takes and gives, and the function that calls it on an object
+class __LinkMethod(let name: String, let takes: List<__SchemaNode>, let gives: __SchemaNode, let on: (Any?) -> (List<Any?>) -> Any?)
+
+fn __schemaFunction(takes: List<__SchemaNode>, gives: __SchemaNode): __SchemaNode =
+    __SchemaNode("Function", "({takes.map({ t -> t.name }).joinToString(", ")}) -> {gives.name}", takes + [gives])
+
+fn __schemaObject(name: String, methods: () -> List<__LinkMethod>, make: (Map<String, (List<Any?>) -> Any?>) -> Any?): __SchemaNode =
+    __SchemaNode("Object", name, [], link = __Link(methods, make))
+
+// A function of a script that programs can call: its parameters, how many of them have no default, and what it gives, or
+// the [problem] why it can't be called
+class __Exported(let name: String, let params: List<String>, let takes: List<__SchemaNode>, let needed: Int, let gives: List<__SchemaNode>, let problem: String)
 
 // ---- Traced calls (zyn run --trace) ----
 

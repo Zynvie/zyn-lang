@@ -10,6 +10,7 @@
 // in maps keyed by the syntax tree's node ids, for the code generator.
 
 import std.math.{minOf}
+import limits.{going}
 import syntax.token.{Pos, Token, TokenType, Literal}
 import syntax.ast.{RUN_MAIN, labels, writtenName, runOrder, TypeRef, Param, ClassParam, EnumVariantDecl, TypeParam, WhereCond, isHiddenName, isRecordName, comparesOwnType, customToString, Expr, CallNode, NamedArg, TemplatePart, MapEntry, MatchArm, Block, LitValue, Pattern, Stmt, LetDecl, Annotation, FnNode, DataNode, TypeAliasNode, EnumNode, ClassNode, SuperRef, ImportName, Visibility, keyword, nextId, pos, id, stmtId, stmtStart, isDeclaration, isLiteral, text, RECEIVER}
 import syntax.lexer.{Lexer}
@@ -238,6 +239,10 @@ data PendingDefaults(params: List<Param>, check: () -> Unit)
 // How many types to look for a Secret in: a type can hold itself with ever bigger type arguments, like
 // data Grow<T>(value: T, next: Grow<List<T>>?), which would never end
 let MAX_SECRET_SEARCH = 500
+
+// A method of an interface without a body, with the types it takes and gives as an interface that extends it would write
+// them
+data WrittenMethod(decl: FnNode, params: List<Param>, ret: TypeRef?)
 
 class Checker(let loader: ModuleLoader) {
     // Expressions already checked, which a rewritten operator (`a + b` checked as `a.plus(b)`) uses again
@@ -895,6 +900,9 @@ class Checker(let loader: ModuleLoader) {
         let programScope = fileScope(preludeScope)
         scope = programScope
         checkStatements(program, null, false)
+        if forScript && errors.isEmpty() {
+            addExports(program)
+        }
         checkSchemaFns()
         checkMain(program)
         for id in checkedTags {
@@ -2152,6 +2160,10 @@ class Checker(let loader: ModuleLoader) {
 
     // `jimport java.util.UUID`, `jimport java.util.{UUID, Random}` or `jimport java.util.List as JList`
     fn importJava(path: List<String>, names: List<ImportName>?, at: Pos, aliases: Map<String, ImportName>) {
+        if forScript {
+            error("A script that a program runs can't use Java classes", at)
+            return
+        }
         // Even when the class isn't there: this file is for the JVM
         usesJava = true
         let wanted = if names == null { [ImportName(path.joinToString("."), at)] } else { names.map({ n -> ImportName((path + [n.name]).joinToString("."), n.pos) }) }
@@ -2189,6 +2201,9 @@ class Checker(let loader: ModuleLoader) {
 
     // The Java class with this name, or null. Stops if it uses a class that isn't on the classpath
     fn javaClass(name: String): JavaClass? {
+        if forScript {
+            return null
+        }
         let c = loader.java.find(name) ?? return null
         let needs = c.needs
         if needs != null {
@@ -3062,6 +3077,10 @@ class Checker(let loader: ModuleLoader) {
     // `cimport "math.h" as math`: reads the header (from the file's folder, the project's include folders or the
     // system's) and names it
     fn importC(header: String, alias: String, at: Pos, aliasPos: Pos) {
+        if forScript {
+            error("A script that a program runs can't use C headers", at)
+            return
+        }
         usesC = true
         let dirs = mutableListOf<String>()
         let folder = parentOf(absolutePath(at.file))
@@ -3177,7 +3196,7 @@ class Checker(let loader: ModuleLoader) {
             Err(message) -> {
                 // Java classes, imported with `import` instead of `jimport`
                 let classes = if names != null { names.map({ n -> (path + [n.name]).joinToString(".") }) } else { [path.joinToString(".")] }
-                if classes.any({ c -> loader.java.find(c) != null }) {
+                if !forScript && classes.any({ c -> loader.java.find(c) != null }) {
                     let text = path.joinToString(".") + (if names != null { ".\{" + names.map({ n -> n.name }).joinToString(", ") + "\}" } else { "" })
                     let what = if names == null { "a Java class" } else { "a Java package" }
                     error("'{path.joinToString(".")}' is {what}: use jimport {text}", at)
@@ -4359,6 +4378,7 @@ class Checker(let loader: ModuleLoader) {
     // inference (lambda parameters, empty lists). [used] is false when the value is thrown away,
     // so `if`/`match` branches may have different types
     fn checkExpr(expr: Expr, expected: Type? = null, used: Bool = true): Type {
+        going()
         let marker = probe
         if marker != null {
             let probed = match expr {
@@ -6657,6 +6677,22 @@ class Checker(let loader: ModuleLoader) {
         }
     }
 
+    // What [t] is. If nothing says it yet, it's from now on what the type wanted for the call would make it: the User in
+    // let user: Result<User, String> = decodeJson(text)
+    fn settledByWish(t: Type): Type {
+        let n = norm(t)
+        match n {
+            VarType(id) -> {
+                let wish = wishes[id]
+                if wish != null {
+                    assignable(wish, n)
+                }
+            }
+            _ -> {}
+        }
+        return norm(n)
+    }
+
     // Notes what the type parameters of [sig], as in [map], would be if its call gives a [wanted]
     fn wishFor(sig: Sig, map: Map<String, Type>, wanted: Type) {
         if hasUnknowns(wanted) {
@@ -7381,7 +7417,7 @@ class Checker(let loader: ModuleLoader) {
                 continue
             }
             let wanted = norm(substitute(p.type, map))
-            let of = norm(simpleArgs(wanted).firstOrNull() ?? ErrorType)
+            let of = settledByWish(simpleArgs(wanted).firstOrNull() ?? ErrorType)
             if of is ErrorType {
                 return null
             }
@@ -7425,12 +7461,13 @@ class Checker(let loader: ModuleLoader) {
     }
 
     // An expression giving [t]'s schema node (a __SchemaNode), or why it has none. A type parameter's node is a
-    // Schema<T> parameter's, in code that has one, or [params]'s
-    fn schemaNode(t: Type, at: Pos, params: Map<String, Expr> = mutableMapOf()): Result<Expr, String> {
+    // Schema<T> parameter's, in code that has one, or [params]'s. With [sharing], it's for a value that a program and a
+    // script pass each other (see std.script), which can also be a function or an interface's object
+    fn schemaNode(t: Type, at: Pos, params: Map<String, Expr> = mutableMapOf(), sharing: Bool = false): Result<Expr, String> {
         let n = norm(t)
         match n {
             NullableType(inner) -> {
-                let node = try schemaNode(inner, at, params)
+                let node = try schemaNode(inner, at, params, sharing)
                 return Ok(sCall("__schemaNullable", [node], at))
             }
             ParamType(name) -> {
@@ -7441,17 +7478,34 @@ class Checker(let loader: ModuleLoader) {
                 let inScope = schemaParamFor(name, at) ?? return Err("the type parameter '{name}' isn't known here: give this function a parameter 'schema: Schema<{name}>', which its callers fill in")
                 return Ok(inScope)
             }
-            FnType(_, _) -> return Err("a function can't be turned into data")
+            FnType(takes, gives) -> {
+                if !sharing {
+                    return Err("a function can't be turned into data")
+                }
+                let nodes = mutableListOf<Expr>()
+                for p in takes {
+                    nodes.add(try schemaNode(p, at, params, true))
+                }
+                let result = try schemaNode(gives, at, params, true)
+                return Ok(sCall("__schemaFunction", [sList(nodes, at), result], at))
+            }
             SimpleType(name, args) -> {
                 if name == "String" || name == "Int" || name == "Float" || name == "Bool" || name == "Char" || name == "Any" {
                     return Ok(sCall("__schemaBasic", [sStr(name, at)], at))
+                }
+                if name == "Unit" && sharing {
+                    return Ok(sCall("__schemaBasic", [sStr(name, at)], at))
+                }
+                // null, or [], given to a script
+                if name == "Nothing" && sharing {
+                    return Ok(sCall("__schemaBasic", [sStr("Any", at)], at))
                 }
                 if isSecretType(n) {
                     let inner = try schemaNode(args[0], at, params)
                     return Ok(sCall("__schemaSecret", [inner], at))
                 }
                 if args.size == 1 && (name == "List" || name == "MutableList" || name == "Set" || name == "MutableSet") {
-                    let item = try schemaNode(args[0], at, params)
+                    let item = try schemaNode(args[0], at, params, sharing)
                     return Ok(sCall("__schemaList", [item, sBool(name.endsWith("Set"), at)], at))
                 }
                 if args.size == 2 && (name == "Map" || name == "MutableMap") {
@@ -7466,7 +7520,7 @@ class Checker(let loader: ModuleLoader) {
                         return Err("a map's keys must be Strings, Ints, enums without data, types with @AsText or distinct types of them, not {show(k)}")
                     }
                     let key = try schemaNode(k, at, params)
-                    let value = try schemaNode(args[1], at, params)
+                    let value = try schemaNode(args[1], at, params, sharing)
                     return Ok(sCall("__schemaMap", [key, value], at))
                 }
                 let alias = distinctOf(n)
@@ -7477,9 +7531,16 @@ class Checker(let loader: ModuleLoader) {
                     }
                     return Ok(sCall(schemaFnName(name), [], at))
                 }
+                // (What a data type's own type arguments are is in its fields, which are only data)
+                var linked = false
                 match allTypes[name] {
                     IsData(_), IsEnum(_) -> {}
-                    IsClass(c) -> if !isTextType(name) {
+                    IsClass(c) -> if sharing && c.isInterface() {
+                        linked = true
+                    } else if sharing && !isTextType(name) {
+                        let as = supertypesOf(n).filter({ s -> classInfoOf(s)?.isInterface() ?? false }).firstOrNull()
+                        return Err("{name} is a class: pass {if as != null { "it as a {show(as)}" } else { "an interface that it implements" }}, a function or data instead, so that it's clear what the script can use")
+                    } else if !isTextType(name) {
                         return Err("{name} is {if c.isInterface() { "an interface" } else { "a class" }}: only data types, enums and distinct types have fields that can be read and written")
                     }
                     _ -> return Err("{show(n)} can't be turned into data")
@@ -7490,7 +7551,7 @@ class Checker(let loader: ModuleLoader) {
                 }
                 let argNodes = mutableListOf<Expr>()
                 for a in args {
-                    argNodes.add(try schemaNode(a, at, params))
+                    argNodes.add(try schemaNode(a, at, params, linked))
                 }
                 return Ok(sCall(schemaFnName(name), argNodes, at))
             }
@@ -7552,7 +7613,7 @@ class Checker(let loader: ModuleLoader) {
         let made = match allTypes[key] {
             IsData(info) -> dataSchemaFn(info)
             IsEnum(info) -> enumSchemaFn(info)
-            IsClass(info) -> classSchemaFn(info)
+            IsClass(info) -> if info.isInterface() && !isTextType(key) { interfaceSchemaFn(info) } else { classSchemaFn(info) }
             _ -> {
                 let alias = allAliases[key]
                 if alias != null { distinctSchemaFns(alias) } else { Err("{key} can't be turned into data") }
@@ -7649,6 +7710,161 @@ class Checker(let loader: ModuleLoader) {
         let at = info.decl.pos
         let body = try asTextNode(info.name, info.decl.annotations, Err("{info.name} can't be turned into data"), at)
         return Ok([schemaFnDecl(schemaFnName(info.key), [], "__SchemaNode", body, at)])
+    }
+
+    // An interface's node, for std.script (see schemaNode's [sharing]): how each of its methods is called on an object that
+    // the other side has, and how an object is made whose methods are the other side's:
+    //     fn __schema_Player(): __SchemaNode = __schemaObject("Player",
+    //         { -> [__LinkMethod("send", [<String's node>], <Unit's node>, { __v -> __fake1({ __p0: String -> (__v as Player).send(__p0) }) })] },
+    //         { __h -> __Fake_Player(__FakeState("Player", __h, false)) })
+    fn interfaceSchemaFn(info: ClassInfo): Result<List<FnNode>, String> {
+        let at = Pos(info.decl.pos.line, 0, info.decl.pos.file)
+        let tps = info.typeParams
+        let written = mutableMapOf<String, WrittenMethod?>()
+        writtenMethods(info, mutableMapOf<String, TypeRef>(), written, at)
+        let methods = mutableListOf<Expr>()
+        for found in abstractMethods(SimpleType(info.key, tps.map({ tp -> ParamType(tp) }))) {
+            let name = found.method.decl().name
+            let method = written.remove(name) ?? continue
+            let sig = methodSig(found.method, found.map)
+            let why = if sig.typeParams.isNotEmpty() {
+                "it has type parameters"
+            } else if sig.params.any({ p -> p.vararg }) {
+                "it takes a vararg"
+            } else if sig.params.size > 6 {
+                "it takes more than 6 values"
+            } else {
+                null
+            }
+            if why != null {
+                return Err("{info.name}'s method {name} can't be: {why}")
+            }
+            let takes = mutableListOf<Expr>()
+            for p in sig.params {
+                takes.add(match schemaNode(p.type, at, paramNodes(tps, at), true) {
+                    Ok(node) -> node
+                    Err(reason) -> return Err(if reason == "" { "" } else { "{info.name}'s method {name} can't be, since for '{p.name}', {reason}" })
+                })
+            }
+            let gives = match schemaNode(sig.ret, at, paramNodes(tps, at), true) {
+                Ok(node) -> node
+                Err(reason) -> return Err(if reason == "" { "" } else { "{info.name}'s method {name} can't be, since for what it gives, {reason}" })
+            }
+            let params = method.params.mapIndexed({ i, p -> Param("__p{i}", erased(p.type ?? NamedType("Any", [], true, at), tps), at, null, false) })
+            let object = sAs(sVar("__v", at), selfErased(info.name, tps, at), at)
+            let run = sCallOf(sGet(object, name, at), params.map({ p -> sVar(p.name, at) }), at)
+            let typed = Lambda(params, sExprBlock(run, at), at, nextId())
+            methods.add(sCall("__LinkMethod", [sStr(name, at), sList(takes, at), gives, sLambda(["__v"], sCall("__fake{params.size}", [typed], at), at)], at))
+        }
+        let made = fakeClass(info, at) ?? return Err("")
+        let state = sCall("__FakeState", [sStr(info.name, at), sVar("__h", at), sBool(false, at)], at)
+        let anything = tps.map({ _ -> NamedType("Any", [], true, at) })
+        let make = Call(CallNode(sVar(made.name, at), [state], at, [], anything, [], nextId()))
+        let body = sCall("__schemaObject", [sStr(info.name, at), sLambda([], sList(methods, at), at), sLambda(["__h"], make, at)], at)
+        return Ok([schemaFnDecl(schemaFnName(info.key), schemaParams(tps, at), "__SchemaNode", body, at)])
+    }
+
+    // ---- Scripts (std.script) ----
+
+    // script.call("onJoin", player, 3), whose arguments and answer can be of any type that can be shared: runs as
+    // script.__call("onJoin", [__shared(<Player's node>, player), __shared(<Int's node>, 3)], __schema(<the answer's node>)).
+    // Without anything to say what the answer is, it's Unit. Whether [sig] is that function
+    fn isScriptCall(sig: Sig): Bool = sig.name == "call" && sig.kind == KindMethod && sig.declParams.firstOrNull()?.pos?.file == "std/script.zyn"
+
+    fn scriptCall(call: CallNode, binding: Binding, map: Map<String, Type>): Expr? {
+        let obj = match call.callee {
+            Get(o, _, _, _, _) -> o
+            _ -> return null
+        }
+        let answer = map["R"] ?? return null
+        if settledByWish(answer) is VarType {
+            assignable(tUnit, answer)
+        }
+        let result = match shareable(answer, call.pos) {
+            Ok(node) -> node
+            Err(why) -> {
+                if why != "" {
+                    error("A script can't give {show(answer)}: {why}", call.pos)
+                }
+                return null
+            }
+        }
+        let args = mutableListOf<Expr>()
+        for a in binding.args[1] ?? [] {
+            let type = exprTypes[a.id()] ?? tAny
+            // (What's made is at the call's place: at the argument's, it would hide what the argument means)
+            match shareable(type, call.pos) {
+                Ok(node) -> args.add(sCall("__Shared", [node, a], call.pos))
+                Err(why) -> {
+                    if why != "" {
+                        error("A script can't be given {showValue(type)}: {why}", a.pos())
+                    }
+                    return null
+                }
+            }
+        }
+        let name = (binding.args[0] ?? return null)[0]
+        return Call(CallNode(Get(obj, "__call", call.pos, false, nextId()), [name, sList(args, call.pos), sCall("__schema", [result], call.pos)], call.pos, [], call.typeArgs, [], nextId()))
+    }
+
+    // The node of a value of type [t] that a program and a script pass each other, or why it can't be
+    fn shareable(t: Type, at: Pos): Result<Expr, String> {
+        let secret = secretIn(t, mutableSetOf())
+        if secret != null {
+            return Err("it {if secret == "" { "is" } else { "has" }} a Secret{if secret == "" { "" } else { " at {secret}" }}. If the script should see its value, pass what reveal() gives")
+        }
+        return schemaNode(t, at, sharing = true)
+    }
+
+    // Set for a script that std.script runs: what a program can call in it is noted, [exported]
+    var forScript = false
+    let exported = mutableSetOf<String>()
+
+    // fn __exports(): List<__Exported> = [__Exported("onJoin", ["player"], [<Player's node>], 1, [<the answer's node>], ""), ...], of
+    // the public functions of [program], a script
+    fn addExports(program: List<Stmt>) {
+        let at = Pos(1, 0, program.firstOrNull()?.pos()?.file ?? "")
+        let made = mutableListOf<Expr>()
+        for s in program {
+            match s {
+                FnDecl(f) if f.receiver == null && f.visibility == Public && !f.name.startsWith("__") -> {
+                    let sig = fnSigs[f.id] ?? continue
+                    let names = sig.params.map({ p -> sStr(p.name, at) })
+                    let takes = mutableListOf<Expr>()
+                    var problem = if f.typeParams.isNotEmpty() { "it has type parameters" } else if sig.params.any({ p -> p.vararg }) { "it takes a vararg" } else { "" }
+                    for p in sig.params {
+                        match shareable(p.type, f.pos) {
+                            Ok(node) -> takes.add(node)
+                            Err(why) -> if problem == "" {
+                                problem = "its parameter '{p.name}' can't come from the program: {why}"
+                            }
+                        }
+                    }
+                    var gives: List<Expr> = []
+                    match shareable(sig.ret, f.pos) {
+                        Ok(node) -> gives = [node]
+                        Err(why) -> if problem == "" {
+                            problem = "what it gives can't go to the program: {why}"
+                        }
+                    }
+                    let needed = sig.params.count({ p -> !p.hasDefault })
+                    let known = problem == ""
+                    if known {
+                        exported.add(f.name)
+                    }
+                    made.add(sCall("__Exported", [sStr(f.name, at), sList(names, at), sList(if known { takes } else { [] }, at), sInt(needed, at),
+                        sList(if known { gives } else { [] }, at), sStr(problem, at)], at))
+                }
+                _ -> {}
+            }
+        }
+        let type = NamedType("List", [NamedType("__Exported", [], false, at)], false, at)
+        let decl = FnNode("__exports", [], type, sExprBlock(sList(made, at), at), true, at, [], null, false, false, false, [], nextId())
+        let sym = FnInfo(decl, scope)
+        topFile[decl.id] = ""
+        hiddenSyms[decl.name] = FnSym(sym)
+        addGenerated("", FnDecl(decl))
+        schemaQueue.add(sym)
     }
 
     fn isSkipped(p: Param): Bool = p.annotations.any({ a -> a.name == "Skip" })
@@ -8556,7 +8772,7 @@ class Checker(let loader: ModuleLoader) {
         let p = Pos(d.pos.line, 0, d.pos.file)
         let name = "__Fake_" + info.key.replace("@", "_").replace(".", "_").replace("/", "_")
         let members = mutableListOf<Stmt>()
-        fakeMethods(info, mutableMapOf<String, TypeRef>(), members, mutableMapOf<String, Bool>(), p)
+        fakeMethods(info, members, p)
         let stateRef = NamedType("__FakeState", [], false, p)
         members.add(FnDecl(FnNode("__fakeState", [], stateRef, sExprBlock(sVar("__fake", p), p), true, p, [], null, false, true, false, [], nextId())))
         let selfRef = NamedType(info.name, d.typeParams.map({ tp -> NamedType(tp.name, [], false, p) }), false, p)
@@ -8588,24 +8804,17 @@ class Checker(let loader: ModuleLoader) {
         return made
     }
 
-    // An override for each method of [info] (and the interfaces it extends) that has no body. [refs] gives the types
-    // its type parameters stand for, written as the interface that extends it wrote them
-    fn fakeMethods(info: ClassInfo, refs: Map<String, TypeRef>, members: MutableList<Stmt>, done: MutableMap<String, Bool>, p: Pos) {
-        for m in info.methods.values {
-            let f = m.decl()
-            if done.containsKey(f.name) {
+    // An override for each method of [info] (and the interfaces it extends) that has no body
+    fn fakeMethods(info: ClassInfo, members: MutableList<Stmt>, p: Pos) {
+        let written = mutableMapOf<String, WrittenMethod?>()
+        writtenMethods(info, mutableMapOf<String, TypeRef>(), written, p)
+        for m in written.values {
+            if m == null {
                 continue
             }
-            done[f.name] = true
-            if !f.isAbstract {
-                continue
-            }
-            let own = refs.toMutableMap()
-            for tp in f.typeParams {
-                own.remove(tp.name)
-            }
-            let params = f.params.map({ q -> Param(q.name, fakeRef(q.type ?? NamedType("Any", [], true, p), own, p), p, null, q.vararg) })
-            let ret = f.returnType?.let({ r -> fakeRef(r, own, p) })
+            let f = m.decl
+            let params = m.params
+            let ret = m.ret
             // What it gives without a function: nothing (Unit), null, or it stops the test
             let kind = match ret {
                 null -> 0
@@ -8621,23 +8830,44 @@ class Checker(let loader: ModuleLoader) {
             }
             members.add(FnDecl(FnNode(f.name, params, ret, body, kind != 0, p, f.typeParams, null, false, true, false, [], nextId())))
         }
+    }
+
+    // The methods of [info] and the interfaces it extends into [found], by name: null for one with a body. [refs] gives the
+    // types that its type parameters stand for, written as the interface that extends it wrote them
+    fn writtenMethods(info: ClassInfo, refs: Map<String, TypeRef>, found: MutableMap<String, WrittenMethod?>, p: Pos) {
+        for m in info.methods.values {
+            let f = m.decl()
+            if found.containsKey(f.name) {
+                continue
+            }
+            if !f.isAbstract {
+                found[f.name] = null
+                continue
+            }
+            let own = refs.toMutableMap()
+            for tp in f.typeParams {
+                own.remove(tp.name)
+            }
+            let params = f.params.map({ q -> Param(q.name, fakeRef(q.type ?? NamedType("Any", [], true, p), own, p), p, null, q.vararg) })
+            found[f.name] = WrittenMethod(f, params, f.returnType?.let({ r -> fakeRef(r, own, p) }))
+        }
         for s in info.decl.supers {
             match s.type {
-                NamedType(n, args, _, _) -> fakeSuper(info, n.split(".").last(), args.map({ a -> fakeRef(a, refs, p) }), members, done, p)
+                NamedType(n, args, _, _) -> writtenInSuper(info, n.split(".").last(), args.map({ a -> fakeRef(a, refs, p) }), found, p)
                 _ -> {}
             }
         }
     }
 
     // The methods of the interface [info] extends as [simple]<[written]>
-    fn fakeSuper(info: ClassInfo, simple: String, written: List<TypeRef>, members: MutableList<Stmt>, done: MutableMap<String, Bool>, p: Pos) {
+    fn writtenInSuper(info: ClassInfo, simple: String, written: List<TypeRef>, found: MutableMap<String, WrittenMethod?>, p: Pos) {
         let superType = info.interfaces.find({ x -> simpleName(x) == simple }) ?? return
         let superInfo = classInfoOf(superType) ?? return
         let map = mutableMapOf<String, TypeRef>()
         for i in 0..<minOf(superInfo.typeParams.size, written.size) {
             map[superInfo.typeParams[i]] = written[i]
         }
-        fakeMethods(superInfo, map, members, done, p)
+        writtenMethods(superInfo, map, found, p)
     }
 
     // [ref] with the type parameters in [refs] replaced, at [p]
@@ -9767,6 +9997,21 @@ class Checker(let loader: ModuleLoader) {
                 _ -> {}
             }
             checkSynthetic(Call(filled), done)
+        }
+
+        if isScriptCall(sig) && !wrongField {
+            let made = scriptCall(call, binding, map)
+            if made != null {
+                loader.operatorCalls[call.id] = made
+                let done = mutableListOf<Expr>()
+                done.addAll(call.args)
+                done.addAll(call.named.map({ a -> a.value }))
+                match call.callee {
+                    Get(obj, _, _, _, _) -> done.add(obj)
+                    _ -> {}
+                }
+                assignable(checkSynthetic(made, done), substitute(sig.ret, map))
+            }
         }
 
         // Type parameters only used in the result, like the E of Ok(5): Result<Int, E>, become Nothing

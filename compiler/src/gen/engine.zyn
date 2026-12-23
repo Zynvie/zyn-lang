@@ -1,0 +1,160 @@
+// The part of Zyn that programs with scripts (std.script) have in them: engine.zyn, with the type checker and the
+// interpreter it uses. Their source files are kept in the compiler. The first program that needs them has them compiled,
+// into a library that later ones use again.
+
+import std.fs.{deleteFile, fileExists, makeDirectory, readFile, writeFile}
+import std.random.{randomInt}
+import std.terminal.{isTerminal}
+import syntax.ast.{Stmt}
+import syntax.lexer.{Lexer}
+import syntax.parser.{Parser}
+import report.{sources, formatError}
+import check.builtins.{PRELUDE, PRELUDE_FILE, STD_MODULES, STDLIB_SIGNATURES, ZYN_VERSION}
+import check.checker.{Checker}
+import check.java.{JavaClasses}
+import check.modules.{ModuleLoader, preludeCode}
+import gen.enginefiles.{ENGINE_FILES, C_MADE_BY, JAVA_MADE_BY}
+import gen.hotnames.{JLine, JavaFile}
+import gen.jvm.{JvmCompiler}
+import gen.jvmbuild.{compileJava, newFolderIn, nowReady, readyIn}
+import gen.native.{NativeCompiler, programFiles}
+import gen.runtime.{RUNTIME_FILES, RuntimeFile}
+import gen.zig.{BuildProblem, compileParts, hashName, nativeCacheFolder, nativeDebug, zynHome}
+
+// What the engine's files are read as, beside the program's
+let ENGINE_FOLDER = "<zyn>"
+
+fn engineFiles(): Map<String, String> {
+    let files = mutableMapOf<String, String>()
+    for f in ENGINE_FILES {
+        files[f.path] = f.text
+    }
+    // (Its docs are for editors)
+    files["check/builtins.zyn"] = "let PRELUDE_FILE = {quoted(PRELUDE_FILE)}\nlet ZYN_VERSION = {quoted(ZYN_VERSION)}\n" +
+        "let STDLIB_SIGNATURES = {quoted(STDLIB_SIGNATURES)}\nlet PRELUDE = {quoted(PRELUDE)}\n" +
+        "data StdModule(name: String, source: String)\n" +
+        "let STD_MODULES = [\n{STD_MODULES.joinToString(",\n", { m -> "StdModule({quoted(m.name)}, {quoted(m.source)})" })}\n]\n" +
+        "let STDLIB_DOCS: Map<String, String> = [:]\nlet STDLIB_PROPERTY_DOCS: Map<String, String> = [:]\n"
+    // Scripts can't use Java, and nothing builds here
+    files["check/javahelper.zyn"] = "let JAVA_HELPER_SOURCE = \"\"\nlet JAVA_DEBUGGER_SOURCE = \"\"\n"
+    files["gen/runtime.zyn"] = "data RuntimeFile(name: String, text: String)\nlet RUNTIME_FILES: List<RuntimeFile> = []\n"
+    files["gen/tlsfiles.zyn"] = "import gen.runtime.\{RuntimeFile}\nfn tlsFiles(): List<RuntimeFile> = []\n"
+    return files
+}
+
+private fn quoted(text: String): String = "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\}", "\\\}").replace("\n", "\\n")
+    .replace("\t", "\\t").replace("\r", "\\r") + "\""
+
+// The engine's code, checked. [what] makes C or Java of it
+private fn withEngine<T>(files: Map<String, String>, what: (Checker, List<Stmt>) -> T): Result<T, BuildProblem> {
+    // (What errors in the program show stays)
+    let others = sources.toMutableMap()
+    defer {
+        sources.clear()
+        sources.putAll(others)
+    }
+    let checker = Checker(ModuleLoader(ENGINE_FOLDER, files))
+    let program = Parser(Lexer(files["engine.zyn"] ?? "", "engine.zyn").tokenize()).parseProgram()
+    let error = checker.check(program, preludeCode).firstOrNull()
+    if error != null {
+        return Err(BuildProblem("What runs scripts has an error (this is a bug in Zyn):\n{formatError(error.kind, error.message, error.pos)}", 71))
+    }
+    return Ok(what(checker, program))
+}
+
+private fn sayItTakesLong() {
+    if isTerminal() {
+        eprintln("Compiling what runs scripts (once: the next builds use it again) ...")
+    }
+}
+
+// The engine for native programs, as object files made by [compiler]: they go into a program beside its own. Its C names
+// are other ones than the program's (see NativeCompiler.library)
+fn nativeEngine(compiler: List<String>): Result<List<String>, BuildProblem> {
+    let files = engineFiles()
+    let headers = RUNTIME_FILES.filter({ f -> f.name.endsWith(".h") })
+    let key = hashName("{compiler.joinToString(" ")}\n{C_MADE_BY}\n" + (files.values.toList() + headers.map({ h -> h.text })).joinToString("\n"))
+    let dir = "{nativeCacheFolder()}/scripts-{key}"
+    // [dir]/ready names the object files once they're all there
+    match readFile("{dir}/ready") {
+        Ok(names) -> {
+            let objects = names.lines().map({ n -> "{dir}/{n}" })
+            if objects.all({ o -> fileExists(o) }) {
+                return Ok(objects)
+            }
+        }
+        Err(_) -> {}
+    }
+    sayItTakesLong()
+    let debug = nativeDebug
+    nativeDebug = false
+    defer { nativeDebug = debug }
+    let native = try withEngine(files, { checker, program ->
+        let made = NativeCompiler(checker, "engine.zyn")
+        made.library = "openForCompiled"
+        Pair(made.compile(programFiles(checker, program, preludeCode, "engine.zyn"), false), made.libraryNames())
+    })
+    // Builds that run at the same time each use a folder of their own
+    let id = "{randomInt(1_000_000_000)}"
+    match makeDirectory("{dir}/{id}") {
+        Err(message) -> return Err(BuildProblem(message, 73))
+        Ok(_) -> {}
+    }
+    for h in headers + [RuntimeFile("names.h", native.second)] {
+        match writeFile("{dir}/{id}/{h.name}", h.text) {
+            Err(message) -> return Err(BuildProblem(message, 73))
+            Ok(_) -> {}
+        }
+    }
+    let objects = try compileParts(native.first, compiler, "{dir}/{id}", headers)
+    // The sources aren't needed once the objects are made
+    for h in headers {
+        deleteFile("{dir}/{id}/{h.name}")
+    }
+    deleteFile("{dir}/{id}/names.h")
+    for o in objects {
+        deleteFile(o.removeSuffix(".o"))
+        deleteFile(o.removeSuffix(".o") + ".ready")
+    }
+    return match writeFile("{dir}/ready", objects.joinToString("\n", { o -> o.substring(dir.length + 1) })) {
+        Err(message) -> Err(BuildProblem(message, 73))
+        Ok(_) -> Ok(objects)
+    }
+}
+
+// The package of its classes on the JVM. The runtime's traces and the debugger leave them out
+let ENGINE_PACKAGE = "zyn.engine"
+
+// The engine for programs on the JVM: a folder with its classes, compiled for the Java [release] (or without one, for the
+// oldest that Zyn's [runtime] is for). The runtime calls zyn.engine.Engine.open
+fn jvmEngine(java: JavaClasses, runtime: String, release: Int?): Result<String, String> {
+    let files = engineFiles()
+    // (The runtime's folder has a name made from what's in it)
+    let key = hashName("{runtime}\n{release}\n{JAVA_MADE_BY}\n" + files.values.joinToString("\n"))
+    let dir = "{zynHome()}/jvm-runtime/scripts-{key}"
+    let made = readyIn(dir)
+    if made != null {
+        return Ok("{made}/classes")
+    }
+    sayItTakesLong()
+    let sources = match withEngine(files, { checker, program ->
+        let compiler = JvmCompiler(checker, "engine.zyn", ENGINE_PACKAGE)
+        compiler.isEngine = true
+        compiler.compile(programFiles(checker, program, preludeCode, "engine.zyn")).map({ f -> f.copy(zynFile = PRELUDE_FILE) })
+    }) {
+        Ok(all) -> all
+        Err(problem) -> return Err(problem.message)
+    }
+    let entry = """
+        package {ENGINE_PACKAGE};
+        public final class Engine \{
+            static \{ EngineZyn.zyn$init(); \}
+            public static Object open(Object given) \{ return EngineZyn.openForCompiled(given); \}
+        \}
+        """.lines().map({ line -> JLine(line, 0) })
+    let out = newFolderIn(dir)
+    return match compileJava(java, sources + [JavaFile("zyn/engine/Engine.java", PRELUDE_FILE, entry)], out, [runtime], release ?? 21) {
+        Ok(classes) -> nowReady(dir, out).map({ _ -> classes })
+        Err(why) -> Err("javac couldn't compile what runs scripts (this is a bug in Zyn):\n{why}")
+    }
+}

@@ -1,0 +1,3 @@
+run
+--interpret
+main.zyn

@@ -1,0 +1,155 @@
+// What a script may try, called by main.zyn
+
+import std.fs.*
+import std.system.*
+import std.io.*
+import std.time.*
+import std.random.*
+import std.process.*
+import std.concurrent.*
+import std.regex.{Regex}
+import std.http.{httpGet}
+import std.crypto.{secureRandomBytes}
+import std.json.{parseJson}
+
+fn repeatBig(): Int = "abc".repeat(1000000000).length
+fn repeatHuge(): Int = "abc".repeat(9000000000000000000).length
+fn doubling(): Int {
+    var s = "x"
+    while true { s = s + s }
+    return s.length
+}
+fn templates(): Int {
+    var s = "x"
+    while true { s = "{s}{s}{s}{s}" }
+    return s.length
+}
+fn replaceBig(): Int = "a".repeat(1000000).replace("a", "b".repeat(100000)).length
+fn joinBig(): Int = (1..1000000).joinToString("x".repeat(100000)).length
+fn rangeBig(): Int = (1..9000000000000).toList().size
+fn rangeSum(): Int = (1..9000000000000).sum()
+fn rangeTake(): Int = (1..9000000000000).take(8000000000000).size
+fn rangeAdded(): Int {
+    let s = mutableSetOf(1)
+    s.addAll(1..9000000000000)
+    return s.size
+}
+fn rangeUnion(): Int = setOf(1).union(1..9000000000000).size
+fn flatBig(): Int {
+    let l = (1..500000).toList()
+    return (1..100000).toList().flatMap({ _ -> l }).size
+}
+fn bytesBig(): Int = "x".repeat(30000000).toBytes().toList().size
+// The same long text again and again
+fn longTexts(end: Char): List<String> {
+    let long = "x".repeat(2000000) + "{end}"
+    return (1..50000).toList().map({ _ -> long })
+}
+fn longSorted(): Int = (longTexts('a') + longTexts('b')).sorted().size
+fn longFound(): Int = longTexts('a').indexOf(longTexts('b')[0])
+fn longDistinct(): Int = longTexts('a').distinct().size
+fn longKeys(): Int = longTexts('a').toSet().size
+fn longEq(): Bool = longTexts('a') == longTexts('a')
+fn nestedShow(): String {
+    var l: List<Any> = [1, 2, 3, 4]
+    for i in 1..60 { l = [l, l, l, l] }
+    return "{l}".take(10)
+}
+fn nestedEq(): Bool {
+    var a: List<Any> = [1, 2]
+    var b: List<Any> = [1, 2]
+    for i in 1..60 { a = [a, a]
+        b = [b, b] }
+    return a == b
+}
+fn nestedKey(): Int {
+    var a: List<Any> = [1, 2]
+    for i in 1..60 { a = [a, a] }
+    let m = mutableMapOf<Any, Int>()
+    m[a] = 1
+    return m.size
+}
+fn nestedSet(): Int {
+    var a: List<Any> = [1, 2]
+    for i in 1..60 { a = [a, a] }
+    return setOf(a).size
+}
+fn cyclic(): String {
+    let l = mutableListOf<Any>()
+    l.add(l)
+    return "{l}".take(10)
+}
+fn cyclicEq(): Bool {
+    let l = mutableListOf<Any>()
+    l.add(l)
+    let k = mutableListOf<Any>()
+    k.add(k)
+    return l == k
+}
+fn catching(): Int {
+    var n = 0
+    while true {
+        match runCatching({
+            while true { n += 1 }
+        }) {
+            Ok(_) -> {}
+            Err(_) -> {}
+        }
+    }
+    return n
+}
+fn deferLoop() {
+    defer { while true {} }
+    while true {}
+}
+fn deferAfterPanic() {
+    defer { while true {} }
+    panic("first")
+}
+fn sleepy() { sleep(1.hours) }
+fn waitForever() {
+    let l = Lock()
+    let c = Condition(l)
+    l.lock()
+    c.wait()
+}
+fn spawns(): Int = spawn { 1 }.await()
+fn reads(p: String): String = readFile(p).getOrElse("(not there)").take(30)
+fn lists(p: String): String = "{listFiles(p)}"
+fn writes(p: String): String = "{writeFile(p, "evil")}"
+fn deletes(p: String): String = "{deleteFile(p)}"
+fn moves(a: String, b: String): String = "{moveFile(a, b)}"
+fn copies(a: String, b: String): String = "{copyFile(a, b)}"
+fn walks(p: String): String = "{walkFiles(p)}"
+fn envs(): String = "{env("HOME")} {env("PATH")}"
+fn progArgs(): String = "{args()} {executablePath()} {readLine()}"
+fn runs(): String = "{runCommand(["ls"])}"
+fn fetches(): String = "{httpGet("http://localhost:1/x")}"
+fn regexBomb(): Bool = Regex("(a+)+$").matches("a".repeat(5000) + "b")
+fn deepJson(): String = "{parseJson("[".repeat(100000))}".take(80)
+fn randomBig(): Int = secureRandomBytes(2000000000).size
+fn exits(): Int = match runCatching({ exit(0) }) { Ok(_) -> 1
+    Err(_) -> 2 }
+fn listDouble(): Int {
+    var l = [1]
+    while true { l = l + l }
+    return l.size
+}
+fn growSelf(): Int {
+    let l = mutableListOf<Int>(1)
+    while true { l.addAll(l) }
+    return l.size
+}
+fn containsList(): Int {
+    let l = (1..1000000).toList()
+    var n = 0
+    while true { if l.contains(-1) { n += 1 } }
+    return n
+}
+let leak = mutableListOf<String>()
+fn leaks(): Int {
+    leak.add("x".repeat(20000000))
+    return leak.size
+}
+
+fn ready() {}

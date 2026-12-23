@@ -9,7 +9,7 @@ import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import report.{sources, stop, StopError}
 import check.java.{JavaClasses}
-import check.builtins.{PRELUDE_FILE, STD_MODULES, STDLIB_SIGNATURES}
+import check.builtins.{PRELUDE, PRELUDE_FILE, STD_MODULES, STDLIB_SIGNATURES}
 import check.samples.{Kind, SampleTypes, sampleKind, samplePlace, sampleProblem}
 import paths.{absolutePath, isAbsolute, normalize, parentOf, relativeTo}
 
@@ -27,6 +27,9 @@ fn javaClassesFor(classpath: List<String>): JavaClasses {
     javaHelpers[key] = made
     return made
 }
+
+// The standard library's own functions: parsed once, however many programs are checked
+lazy let preludeCode = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
 
 // The text of the std module [name] ("fs" for std.fs), or null if there's no such module
 fn stdModuleSource(name: String): String? = STD_MODULES.find({ m -> m.name == name })?.source
@@ -144,7 +147,7 @@ let lastGoodSamples = mutableMapOf<String, Kind>()
 // of the Java classes that `jimport` can use (besides the JDK's). [libraries]: the folders of Zyn libraries' files,
 // by the name they're imported by: `import text_utils.strings` is text_utils/strings.zyn, read from that folder, and
 // in a library's files, imports find its own files first
-class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = mutableMapOf(), let tolerant: Bool = false, let classpath: List<String> = [], let libraries: Map<String, String> = mutableMapOf()) {
+class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = mutableMapOf(), let tolerant: Bool = false, let classpath: List<String> = [], let libraries: Map<String, String> = mutableMapOf(), let readable: (String) -> Bool = { _ -> true }) {
     // Java classes, for `jimport java.util.UUID`. Java is only started when one is needed
     let java = javaClassesFor(classpath)
     let cache = mutableMapOf<String, Module>()
@@ -260,7 +263,7 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
             }
             syntaxErrors.add(StopError("Import error", message, sample.pos))
         }
-        let text = match readFile(file) {
+        let text = match reads(file) {
             Ok(t) -> t
             Err(_) -> {
                 problem("Can't find the sample '{sample.path}'. Looked for {relativeTo(file, absolutePath("")) ?? file}")
@@ -308,6 +311,9 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
         return made + ordered
     }
 
+    // A script that a program runs (std.script) can't have any file: only [readable] ones
+    private fn reads(path: String): Result<String, String> = if readable(path) { readFile(path) } else { Err("can't be read") }
+
     fn pathOf(file: String): String {
         let slash = file.indexOf("/")
         if slash > 0 {
@@ -332,7 +338,7 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
         return if slash > 0 && libraries.containsKey(file.substring(0, slash)) { file.substring(0, slash) } else { null }
     }
 
-    fn fileExistsFor(file: String): Bool = cache.containsKey(file) || virtualFiles.containsKey(file) || (fileExists(pathOf(file)) && !isDirectory(pathOf(file)))
+    fn fileExistsFor(file: String): Bool = cache.containsKey(file) || virtualFiles.containsKey(file) || (fileExists(pathOf(file)) && !isDirectory(pathOf(file)) && readable(pathOf(file)))
 
     // What `import` of [path] in the file [from] is: in a library's files, its own file if it has one
     fn resolve(path: List<String>, from: String): List<String> {
@@ -373,7 +379,7 @@ class ModuleLoader(let baseDir: String, let virtualFiles: Map<String, String> = 
         if !exists(path) {
             return Err("Can't find the module '{asked.joinToString(".")}'. Looked for {file}")
         }
-        let source = virtualFiles[file] ?? match readFile(pathOf(file)) {
+        let source = virtualFiles[file] ?? match reads(pathOf(file)) {
             Ok(text) -> text
             Err(_) -> return Err("Can't find the module '{dotted}'. Looked for {file}")
         }

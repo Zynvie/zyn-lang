@@ -4,10 +4,10 @@
 // instead: whatever runs code checks it after each part, and stops going on while it's set.
 
 import syntax.token.{Pos, Token, TokenType}
-import syntax.ast.{RUN_MAIN, labels, isDeclaration, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, EnumVariantDecl, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, text}
+import syntax.ast.{RUN_MAIN, labels, isDeclaration, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, LetDecl, EnumNode, EnumVariantDecl, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, text}
 import tracing.{TracedFn, tracedFn, tracedTest}
 import interp.profiler.{Profile, Profiler}
-import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, traceFnName, isStdCode}
+import report.{stop, STOP_PANIC, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, traceFnName, isStdCode}
 import check.modules.{ModuleLoader, Module, NewerCode, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
 import std.io.{inputReady, readInput, readLine}
@@ -19,7 +19,8 @@ import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
 import interp.hostregex.{hostRegex, hostRegexFind}
 import interp.takeover.{Takeover}
-import interp.values.{ZRange, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, ZAlias, typeName}
+import interp.guard.{Guard, keptBytes}
+import interp.values.{ZRange, after, empty, holds, size, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, Pending, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, ZAlias, typeName}
 import check.builtins.{PRELUDE_FILE}
 import resources.{interpretedResources, resourceBytes}
 
@@ -69,6 +70,13 @@ class Coverage(var pathOf: (String) -> String?) {
             }
         }
     }
+}
+
+// Set where programs can run scripts: does what std.script asks, for the interpreter of the program (see scripts.zyn)
+var runsScripts: ((Interpreter, List<Any?>, Pos) -> Any?)? = null
+
+fn setRunsScripts(run: (Interpreter, List<Any?>, Pos) -> Any?) {
+    runsScripts = run
 }
 
 // The debugger running the program, if there is one
@@ -130,7 +138,8 @@ fn anyList(items: List<Any?>): MutableList<Any?> {
 // The name of a lambda passed for a function with a receiver (User.() -> Unit)
 let RECEIVER_LAMBDA = "<lambda with this>"
 
-class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
+// ([shared]: whose turn it is among the tasks of the program that runs this one, a script)
+class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null, shared: Turns? = null) {
     // Modules that were already run, by file. Each runs once, however often it's imported
     let moduleEnvs: MutableMap<String, Env> = parent?.moduleEnvs ?? mutableMapOf<String, Env>()
     // The command-line arguments, for args() and fn main(args: List<String>)
@@ -145,7 +154,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     let globals: Env = parent?.globals ?? newEnv(prelude)
     var here = globals
     // Whose turn it is to run, once the program starts tasks
-    let turns: Turns = parent?.turns ?? Turns()
+    let turns: Turns = parent?.turns ?? shared ?? Turns()
+    // For a script that a program runs (std.script): what it may do, and for how long
+    var guard: Guard? = parent?.guard
     // Steps (calls and loop rounds) since this thread last let other tasks run
     var steps = 0
     // 1 for the program, then 2, 3, ... for the tasks it starts, in order (a debugger's thread ids)
@@ -213,14 +224,18 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // ---- Tasks ----
 
-    // Counts a step, and every so many lets the other tasks run
-    fn tick() {
+    // Counts a step, at [pos], and every so many lets the other tasks run
+    fn tick(pos: Pos) {
+        guard?.step(pos)
         if turns.started || takeover != null {
             steps += 1
             if steps >= 1000 {
                 steps = 0
                 takeover?.step()
-                if turns.started {
+                let g = guard
+                if turns.started && g != null {
+                    g.passes()
+                } else if turns.started {
                     profiler?.waits(true)
                     turns.pass()
                     profiler?.waits(false)
@@ -231,6 +246,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // Runs [work], which may wait for a while, letting the other tasks run meanwhile
     fn waits<T>(work: () -> T): T {
+        let g = guard
+        if g != null {
+            return g.waiting(work)
+        }
         let timed = profiler ?? return waitingOn(turns, work)
         timed.waits(true)
         defer { timed.waits(false) }
@@ -307,11 +326,44 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         return null
     }
 
+    // Runs [work], which calls the program's code, giving the error that stopped it as Err. All is then as it was before it
+    fn trying(work: () -> Any?): Result<Any?, StopError> {
+        let savedEnv = here
+        let savedDepth = callDepth
+        let savedFrames = frames.size
+        let savedTrace = trace.size
+        let savedDefers = defers.size
+        let savedShowing = showing.size
+        catching += 1
+        let caught = catchingErrors(work)
+        catching -= 1
+        match caught {
+            Ok(value) -> return Ok(value)
+            Err(thrown) -> {
+                // (Nothing catches the end of a test, or of a script that was stopped)
+                if exitedInTest || guard?.over != null {
+                    stop(thrown.kind, thrown.message, thrown.pos)
+                }
+                let e = if defers.size > savedDefers { unwound(thrown, savedDefers) } else { thrown }
+                here = savedEnv
+                callDepth = savedDepth
+                dropFrames(savedFrames)
+                dropTrace(savedTrace)
+                while showing.size > savedShowing {
+                    showing.removeLast()
+                }
+                flow = 0
+                return Err(e)
+            }
+        }
+    }
+
     // Runs [work] (on std.concurrent's objects), turning its failure into a runtime error at [pos]
     fn hostErrors(pos: Pos, work: () -> Unit) {
         match runCatching(work) {
             Ok(_) -> {}
-            Err(message) -> err(message, pos)
+            // (A script that ran out of time while it waited has its error already)
+            Err(message) -> if message == STOP_PANIC { panic(message) } else { err(message, pos) }
         }
     }
 
@@ -343,7 +395,6 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // A relative path, from [fileBase] while compiling
     fn atBase(path: String): String = if fileBase.isEmpty() || path.startsWith("/") || (path.length > 1 && path[1] == ':') { path } else { joinPath(fileBase, path) }
 
-    // What comptime code may use: the declarations and comptime lets, without the code that runs with the program
     // What runs of a file while compiling: its declarations and comptime lets, and for an imported file [allLets],
     // all of its top-level values
     fn forComptime(statements: List<Stmt>, allLets: Bool = false): List<Stmt> = statements.filter({ s -> match s {
@@ -352,13 +403,66 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         _ -> false
     } })
 
-    // Sets up the program's declarations and comptime lets, for working out comptime values while compiling
-    fn prepareComptime(program: List<Stmt>, preludeProgram: List<Stmt>, base: String) {
+    // Sets up declarations and comptime lets, for working out comptime values while compiling: the program's, or if none
+    // of it is in the program's own file, those of the [files] that have some, and of what they import
+    fn prepareComptime(program: List<Stmt>, preludeProgram: List<Stmt>, base: String, files: Set<String>) {
         comptimeOnly = true
         loadPrelude(preludeProgram)
         here = globals
         fileBase = base
-        executeStatements(forComptime(loader.withGenerated("", program)))
+        if files.any({ f -> !loader.cache.containsKey(f) }) {
+            executeStatements(forComptime(loader.withGenerated("", program)))
+            return
+        }
+        for f in files {
+            envFor(loader.cache[f] ?? continue)
+        }
+    }
+
+    // Works out a comptime let while compiling, or notes why it has no value
+    fn comptimeLet(d: LetDecl) {
+        match trying({ evaluate(d.value) }) {
+            Ok(v) -> define(here, d.name, v, false, d.pos, null)
+            Err(e) -> {
+                comptimeFailures[d.id] = e
+                let pending = Pending(d.name, d.value, here, fileBase)
+                pending.why = e.message
+                define(here, d.name, pending, false, d.pos, null)
+            }
+        }
+    }
+
+    // What the top-level variable in [slot] holds while compiling: an imported file's are only worked out once
+    // something that runs while compiling reads them, as they may do things that are for the program to do
+    fn settled(slot: Slot, at: Pos): Any? {
+        let pending = slot.value
+        if !(pending is Pending) {
+            return pending
+        }
+        if pending.running {
+            err("'{writtenName(pending.name)}' is used before it has a value: working it out needs its own value", at)
+        }
+        if pending.why == null {
+            pending.running = true
+            let savedEnv = here
+            let savedBase = fileBase
+            let result = trying({
+                here = pending.scope
+                fileBase = pending.base
+                evaluate(pending.value)
+            })
+            here = savedEnv
+            fileBase = savedBase
+            pending.running = false
+            match result {
+                Ok(v) -> {
+                    slot.value = v
+                    return v
+                }
+                Err(e) -> pending.why = e.message
+            }
+        }
+        err("'{writtenName(pending.name)}' has no value while compiling: {pending.why ?? ""}", at)
     }
 
     // [env] itself if it's a file's top level
@@ -376,6 +480,22 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             prelude.values["__Pair"] = pair
         }
     }
+
+    // Runs the top-level code of a script (see scripts.zyn), but not its main
+    fn start(program: List<Stmt>, preludeProgram: List<Stmt>) {
+        loadPrelude(preludeProgram)
+        here = globals
+        executeStatements(loader.withGenerated("", program))
+    }
+
+    // The function [name] of std.script, for what goes from a script to its program and back
+    fn scriptHelper(name: String): Any? {
+        let module = moduleEnvs["std/script.zyn"] ?? return null
+        return module.values[name]?.value
+    }
+
+    // The bytes that a script keeps from call to call, if they're at most [most]
+    fn bytesKept(most: Int): Int = keptBytes([globals, prelude] + moduleEnvs.values.toList(), most)
 
     fn run(program: List<Stmt>, preludeProgram: List<Stmt>) {
         loadPrelude(preludeProgram)
@@ -662,20 +782,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn execute(stmt: Stmt) {
         match stmt {
             // While compiling, a comptime let that fails is reported by comptime.zyn, and the others still run
-            LetStmt(d) if comptimeOnly && d.comptime && here == moduleOf(here) -> {
-                match catchingErrors({ evaluate(d.value) }) {
-                    Ok(v) -> define(here, d.name, v, false, d.pos, null)
-                    Err(e) -> comptimeFailures[d.id] = unwound(e, 0)
-                }
-            }
-            // An imported file's top-level value, which its functions may use while compiling. One that fails is
-            // left out
-            LetStmt(d) if comptimeOnly && here == moduleOf(here) && here != globals -> {
-                match catchingErrors({ evaluate(d.value) }) {
-                    Ok(v) -> define(here, d.name, v, d.mutable, d.pos, null)
-                    Err(e) -> unwound(e, 0)
-                }
-            }
+            LetStmt(d) if comptimeOnly && d.comptime && here == moduleOf(here) -> comptimeLet(d)
+            // An imported file's top-level value, which its functions may use while compiling
+            LetStmt(d) if comptimeOnly && here == moduleOf(here) && here != globals -> define(here, d.name, Pending(d.name, d.value, here, fileBase), d.mutable, d.pos, null)
             LetStmt(d) -> {
                 let t = d.type
                 if t != null {
@@ -723,7 +832,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                         return
                     }
                     debugger?.loop(this)
-                    tick()
+                    tick(condition.pos())
                     executeBlock(body, newEnv(here))
                     if endOfBody(label) {
                         return
@@ -852,39 +961,44 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
     }
 
+    // The scope with what [module] declares. Its top-level code runs the first time
+    fn envFor(module: Module): Env {
+        let known = moduleEnvs[module.file]
+        if known != null {
+            return known
+        }
+        let e = newEnv(prelude)
+        // A std module's built-ins (sqrt in std.math) are part of it
+        for name in stdBuiltinNames(module.name) {
+            let slot = builtins.values[name]
+            if slot != null {
+                e.values[name] = slot
+            }
+        }
+        moduleEnvs[module.file] = e
+        let saved = here
+        let savedMode = testMode
+        let savedBase = fileBase
+        here = e
+        testMode = false
+        if comptimeOnly {
+            fileBase = folderOfFile(loader.pathOf(module.file))
+            executeStatements(forComptime(loader.withGenerated(module.file, module.program), true))
+        } else {
+            executeStatements(loader.withGenerated(module.file, module.program))
+        }
+        here = saved
+        testMode = savedMode
+        fileBase = savedBase
+        return e
+    }
+
     fn importModule(path: List<String>, names: List<ImportName>?, pos: Pos, aliases: Map<String, ImportName>) {
         let module = match loader.load(path, pos.file) {
             Ok(m) -> m
             Err(message) -> err(message, pos)
         }
-        var moduleEnv = moduleEnvs[module.file]
-        if moduleEnv == null {
-            let e = newEnv(prelude)
-            // A std module's built-ins (sqrt in std.math) are part of it
-            for name in stdBuiltinNames(module.name) {
-                let slot = builtins.values[name]
-                if slot != null {
-                    e.values[name] = slot
-                }
-            }
-            moduleEnvs[module.file] = e
-            let saved = here
-            let savedMode = testMode
-            let savedBase = fileBase
-            here = e
-            testMode = false
-            if comptimeOnly {
-                fileBase = folderOfFile(loader.pathOf(module.file))
-                executeStatements(forComptime(loader.withGenerated(module.file, module.program), true))
-            } else {
-                executeStatements(loader.withGenerated(module.file, module.program))
-            }
-            here = saved
-            testMode = savedMode
-            fileBase = savedBase
-            moduleEnv = e
-        }
-        let menv = moduleEnv
+        let menv = envFor(module)
         if names == null {
             define(here, aliases[path.last()]?.name ?? path.last(), ZModule(module.name, menv), false, pos, null)
             return
@@ -1560,7 +1674,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             iterable.items.keys.toList()
         } else if iterable is String {
-            anyList(iterable.toList())
+            items(iterable)
         } else {
             err("Cannot loop over a {typeName(iterable)}", iterableExpr.pos())
         }
@@ -1579,7 +1693,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             define(scope, names[i], row[i], false, pos, null)
         }
         debugger?.loop(this)
-        tick()
+        tick(pos)
         executeBlock(body, scope)
         return endOfBody(label)
     }
@@ -1651,7 +1765,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         if flow != 0 {
             return
         }
-        let newValue = combine(op, binding.value, right)
+        let old = if comptimeOnly { settled(binding, at) } else { binding.value }
+        let newValue = combine(op, old, right)
         // Variables keep their type (the type checker catches this before the program runs). Without a written
         // type, null may come and go: `var line = readLine()` is a String? that holds a String for now
         let t = binding.type
@@ -1731,6 +1846,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             if flow != 0 {
                 return
             }
+            guard?.weigh(index)
             if op.type == EQ {
                 obj[index] = right
                 return
@@ -1775,7 +1891,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             err("Stack overflow: more than {MAX_CALL_DEPTH} nested calls. Is there a recursion without an end?", pos)
         }
         callDepth += 1
-        tick()
+        tick(pos)
         let owner = closure.ownerClass
         trace[trace.size - 1].pos = pos
         trace.add(Running(if name == "<lambda>" || name == RECEIVER_LAMBDA { "lambda" } else if owner != null { "{traceTypeName(owner.name)}.{name}" } else { traceFnName(name) }, pos))
@@ -1880,6 +1996,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 Constructor(shape, _) -> shape.name
                 Extensions(g) -> g.name
                 CopyOf(_) -> "copy"
+                Host(_) -> "the program's function"
             }
         }
         return "?"
@@ -1927,6 +2044,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 Constructor(shape, _) -> Arity(shape.fields.size, shape.fields.size)
                 Extensions(_) -> Arity(1, -1)
                 CopyOf(record) -> Arity(record.values.size, record.values.size)
+                Host(_) -> Arity(1, 1)
             }
         }
         return Arity(0, -1)
@@ -2062,6 +2180,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 Constructor(shape, _) -> construct(shape, finalArgs, pos)
                 Extensions(g) -> callExtension(g, finalArgs, pos)
                 CopyOf(record) -> construct(record.shape, finalArgs, pos)
+                Host(call) -> {
+                    if !(finalArgs[0] is MutableList<Any?>) {
+                        err("This function takes a List", pos)
+                    }
+                    call(this, items(finalArgs[0]), pos)
+                }
             }
         }
         err("A {typeName(callee)} is not a function", pos)
@@ -2212,7 +2336,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 if b == null {
                     notSet(name, pos)
                 }
-                let v = b.value
+                let v = if comptimeOnly { settled(b, pos) } else { b.value }
                 if v is Ambiguous {
                     ambiguous(v, pos)
                 }
@@ -2241,7 +2365,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                             if flow != 0 {
                                 return null
                             }
-                            sb.append(stringify(v))
+                            guard?.isAt(e.pos())
+                            let shown = stringify(v)
+                            guard?.needs(sb.length + shown.utf8Size())
+                            sb.append(shown)
                         }
                     }
                 }
@@ -2330,6 +2457,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     if flow != 0 {
                         return null
                     }
+                    guard?.weigh(k)
                     map[k] = v
                 }
                 map
@@ -2545,7 +2673,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     // (A constant)
                     notSet(name, pos)
                 }
-                let known = found.value
+                let known = if comptimeOnly { settled(found, pos) } else { found.value }
                 if known is Ambiguous {
                     ambiguous(known, pos)
                 }
@@ -2719,6 +2847,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         // A missing key gives null, so `ages["Bob"] ?? 0` works
         if obj is MutableMap<Any?, Any?> {
+            guard?.weigh(i)
             return obj[i]
         }
         if obj == null {
@@ -2810,7 +2939,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             if found == null {
                 err("'{obj.name}' has nothing named '{name}'", pos)
             }
-            return found.value
+            return if comptimeOnly { settled(found, pos) } else { found.value }
         }
         if obj is ZObject {
             let field = obj.fields[name]
@@ -2903,8 +3032,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         return match t {
             PLUS, MINUS, STAR, SLASH, PERCENT -> arithmetic(t, left, right, pos)
-            EQ_EQ -> left == right
-            BANG_EQ -> left != right
+            EQ_EQ -> equal(left, right)
+            BANG_EQ -> !equal(left, right)
             LT -> compareValues(left, right, op.pos, op.text) < 0
             LT_EQ -> compareValues(left, right, op.pos, op.text) <= 0
             GT -> compareValues(left, right, op.pos, op.text) > 0
@@ -2915,6 +3044,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             SHL, SHR, USHR -> shift(t, intOperand(left, op), intOperand(right, op), op.pos)
             _ -> err("Unknown operator {op.text}", pos)
         }
+    }
+
+    fn equal(left: Any?, right: Any?): Bool {
+        guard?.weigh(left)
+        return left == right
     }
 
     fn intOperand(value: Any?, op: Token): Int {
@@ -2956,9 +3090,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     fn arithmetic(op: TokenType, left: Any?, right: Any?, pos: Pos): Any? {
         if op == PLUS && left is String {
-            return left + stringify(right)
+            let shown = stringify(right)
+            guard?.needs(left.utf8Size() + shown.utf8Size())
+            return left + shown
         }
         if op == PLUS && left is MutableList<Any?> && right is MutableList<Any?> {
+            guard?.needs((left.size + right.size) * 16)
             let joined = left.toMutableList()
             joined.addAll(right)
             return joined
@@ -3059,6 +3196,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             return if x < y { -1 } else if x > y { 1 } else { 0 }
         }
         if a is String && b is String {
+            guard?.work(minOf(a.utf8Size(), b.utf8Size()))
             return if a < b { -1 } else if a > b { 1 } else { 0 }
         }
         if a is Char && b is Char {
@@ -3091,7 +3229,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     }
                     notSet(name, pos)
                 }
-                callee = found.value
+                callee = if comptimeOnly { settled(found, pos) } else { found.value }
             }
             Get(objExpr, name, pos, safe, _) -> {
                 // `a?.f()` is null when a is null, without calling anything
@@ -3152,15 +3290,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // ---- Showing values ----
 
     // How a value is printed
-    fn stringify(value: Any?): String {
+    fn stringify(value: Any?, depth: Int = 0): String {
         if value == null {
             return "null"
         }
         if value is String {
             return value
         }
+        guard?.shows(depth)
         if value is MutableList<Any?> {
-            return "[" + value.map({ v -> stringify(v) }).joinToString(", ") + "]"
+            return "[" + joined(value.map({ v -> stringify(v, depth + 1) }), ", ") + "]"
         }
         if value is MutableMap<Any?, Any?> {
             if value.isEmpty() {
@@ -3168,12 +3307,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             let parts = mutableListOf<String>()
             for k in value.keys {
-                parts.add("{stringify(k)}: {stringify(value[k])}")
+                parts.add("{stringify(k, depth + 1)}: {stringify(value[k], depth + 1)}")
             }
-            return "[" + parts.joinToString(", ") + "]"
+            return "[" + joined(parts, ", ") + "]"
         }
         if value is ZSet {
-            return "[" + value.items.keys.map({ v -> stringify(v) }).joinToString(", ") + "]"
+            return "[" + joined(value.items.keys.map({ v -> stringify(v, depth + 1) }), ", ") + "]"
         }
         if value is Bytes {
             return "{value}"
@@ -3191,16 +3330,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 return shape.name
             }
             if shape.typeName == "Result" && shape.isBuiltIn {
-                return "{shape.name}({stringify(value.values[0])})"
+                return "{shape.name}({stringify(value.values[0], depth + 1)})"
             }
             if shape.typeName == "Pair" && shape.isBuiltIn {
-                return "({stringify(value.values[0])}, {stringify(value.values[1])})"
+                return "({stringify(value.values[0], depth + 1)}, {stringify(value.values[1], depth + 1)})"
             }
             let parts = mutableListOf<String>()
             for i in 0..<minOf(shape.fieldNames.size, value.values.size) {
-                parts.add("{shape.fieldNames[i]}={stringify(value.values[i])}")
+                parts.add("{shape.fieldNames[i]}={stringify(value.values[i], depth + 1)}")
             }
-            return "{shape.name}(" + parts.joinToString(", ") + ")"
+            return "{shape.name}(" + joined(parts, ", ") + ")"
         }
         if value is ZObject {
             return showObject(value)
@@ -3222,9 +3361,15 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 Constructor(shape, _) -> "<constructor {shape.name}>"
                 Extensions(g) -> "<fn {g.name}>"
                 CopyOf(_) -> "<fn copy>"
+                Host(_) -> "<lambda>"
             }
         }
         return "{value}"
+    }
+
+    fn joined(parts: List<String>, separator: String): String {
+        guard?.joins(parts, separator)
+        return parts.joinToString(separator)
     }
 
     // Strings in quotes, so "1" and 1 look different (in assertion messages)
@@ -3386,6 +3531,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__copyFile", 2, 2)
         function("__fileInfo", 1, 1)
         function("__currentFolder", 0, 0)
+        function("__realPath", 1, 1)
+        function("__allocatedBytes", 0, 0)
+        function("__bytesInUse", 1, 1)
+        function("__identity", 1, 1)
+        function("__openScript", 1, 1)
         function("__startBackground", 1, 1)
         function("__takeoverNote", 3, 3)
         function("__takeoverStart", 2, 2)
@@ -3572,6 +3722,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             return v.items.keys.toList()
         }
         if v is String {
+            guard?.makes(v.utf8Size())
             return anyList(v.toList())
         }
         if v is ZRange {
@@ -3579,6 +3730,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             if v.empty() {
                 return out
             }
+            guard?.makes(v.size())
             var i = v.first
             while true {
                 out.add(i)
@@ -3633,6 +3785,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             let merged = mutableListOf<Int>()
             var start = 0
             while start < values.size {
+                guard?.step(pos)
                 let mid = minOf(start + width, values.size)
                 let end = minOf(start + 2 * width, values.size)
                 var a = start
@@ -3698,6 +3851,15 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // ---- Built-in methods ----
 
     fn callMethod(name: String, r: Any?, a: List<Any?>, p: Pos): Any? {
+        let g = guard ?? return runMethod(name, r, a, p)
+        g.at = p
+        g.method(name, r, a)
+        let result = runMethod(name, r, a, p)
+        g.after(result)
+        return result
+    }
+
+    private fn runMethod(name: String, r: Any?, a: List<Any?>, p: Pos): Any? {
         if r is MutableMap<Any?, Any?> {
             return mapMethod(name, r, a, p)
         }
@@ -3769,8 +3931,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 "toCharString" -> {
                     let code: Int = r
-                    match runCatching({ code.toChar() }) {
-                        Ok(c) -> return "{c}"
+                    match runCatching({ code.toCharString() }) {
+                        Ok(c) -> return c
                         Err(message) -> err(message, p)
                     }
                 }
@@ -3830,10 +3992,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // Methods on a range that may stop early, without making a list of the whole range
     fn rangeShortCircuit(name: String, r: ZRange, a: List<Any?>, p: Pos): Any? {
         if name == "count" {
-            return items(r).size
+            return r.size()
         }
         let f = if a.isNotEmpty() && name != "take" { fnArg(a[0], name, p) } else { null }
         let limit = if name == "take" { nonNegative(a[0], "take", p) } else { 0 }
+        guard?.makes(minOf(limit, r.size()))
         let taken = mutableListOf<Any?>()
         if !r.empty() {
             var i = r.first
@@ -3892,6 +4055,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     if !(result is MutableList<Any?>) {
                         err("The function given to 'flatMap' must return a List", p)
                     }
+                    guard?.makes(out.size + result.size)
                     out.addAll(result)
                 }
                 return out
@@ -4053,10 +4217,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     err("chunked needs a size above 0", p)
                 }
                 let out = mutableListOf<Any?>()
-                var i = 0
-                while i < list.size {
-                    out.add(list.drop(i).take(n).toMutableList())
-                    i += n
+                var part = mutableListOf<Any?>()
+                for x in list {
+                    if part.size == n {
+                        out.add(part)
+                        part = mutableListOf<Any?>()
+                    }
+                    part.add(x)
+                }
+                if part.isNotEmpty() {
+                    out.add(part)
                 }
                 return out
             }
@@ -4088,7 +4258,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 for x in list {
                     parts.add(stringify(if transform != null { call1(transform, x, p) } else { x }))
                 }
-                return parts.joinToString(separator)
+                return joined(parts, separator)
             }
             "fold" -> {
                 let f = fnArg(a[1], "fold", p)
@@ -4112,6 +4282,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let groups = mutableMapOf<Any?, Any?>()
                 for x in list {
                     let key = call1(f, x, p)
+                    guard?.weigh(key)
                     let group = groups[key]
                     if group is MutableList<Any?> {
                         group.add(x)
@@ -4167,7 +4338,6 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     fn mapMethod(name: String, m: MutableMap<Any?, Any?>, a: List<Any?>, p: Pos): Any? {
-        let keys = m.keys.toList()
         match name {
             "containsKey", "contains" -> return m.containsKey(a[0])
             "getOrDefault" -> return if m.containsKey(a[0]) { m[a[0]] } else { a[1] }
@@ -4182,6 +4352,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 m.clear()
                 return UNIT
             }
+            _ -> {}
+        }
+        let keys = m.keys.toList()
+        match name {
             "toMutableMap" -> {
                 let copy = mutableMapOf<Any?, Any?>()
                 for k in keys {
@@ -4250,24 +4424,6 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
     }
 
-    // Where [text] last appears in [s], or -1
-    fn lastIndexIn(s: String, text: String): Int {
-        if text.isEmpty() {
-            return s.length
-        }
-        var found = -1
-        var from = 0
-        while from <= s.length - text.length {
-            let at = s.substring(from).indexOf(text)
-            if at < 0 {
-                break
-            }
-            found = from + at
-            from = found + 1
-        }
-        return found
-    }
-
     fn stringMethod(name: String, s: String, a: List<Any?>, p: Pos): Any? = match name {
         "uppercase" -> s.uppercase()
         "lowercase" -> s.lowercase()
@@ -4300,7 +4456,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 if at < 0 { -1 } else { from + at }
             }
         }
-        "lastIndexOf" -> lastIndexIn(s, strArg(a[0], "lastIndexOf", p))
+        "lastIndexOf" -> s.lastIndexOf(strArg(a[0], "lastIndexOf", p))
         "split" -> anyList(s.split(strArg(a[0], "split", p)))
         "lines" -> anyList(s.lines())
         "replace" -> s.replace(strArg(a[0], "replace", p), strArg(a[1], "replace", p))
@@ -4329,6 +4485,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // ---- Built-in functions ----
 
     fn callFunctionBuiltin(name: String, a: List<Any?>, p: Pos): Any? {
+        let g = guard
+        if g != null {
+            g.at = p
+            return g.builtin(name, a, { path -> atBase(path) }, { given -> runBuiltin(name, given, p) })
+        }
         let t = takeover
         return if t != null && t.minds(name) { t.call(name, a, { -> runBuiltin(name, a, p) }) } else { runBuiltin(name, a, p) }
     }
@@ -4478,6 +4639,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__moveFile" -> return __moveFile(strArg(a[0], "moveFile", p), strArg(a[1], "moveFile", p))
             "__copyFile" -> return __copyFile(strArg(a[0], "copyFile", p), strArg(a[1], "copyFile", p))
             "__currentFolder" -> return __currentFolder()
+            "__realPath" -> return __realPath(strArg(a[0], "realPath", p))
+            "__allocatedBytes" -> return __allocatedBytes()
+            "__bytesInUse" -> return __bytesInUse(intArg(a[0], "bytesInUse", p))
+            "__identity" -> return __identity(a[0])
+            "__openScript" -> {
+                let run = runsScripts
+                if comptimeOnly || run == null {
+                    err("A script can't run while the program is compiled", p)
+                }
+                return run(this, items(a[0]), p)
+            }
             // (Only the interpreter's own code hands programs over, not one that it runs)
             "__startBackground", "__takeoverNote", "__takeoverStart" -> return false
             "__takeoverStep" -> return -1
@@ -4744,32 +4916,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             "__catch" -> {
                 let action = fnArg(a[0], "runCatching", p)
-                let savedEnv = here
-                let savedDepth = callDepth
-                let savedFrames = frames.size
-                let savedTrace = trace.size
-                let savedDefers = defers.size
-                let savedShowing = showing.size
-                catching += 1
-                let caught = catchingErrors({ callValue(action, [], p, []) })
-                catching -= 1
-                match caught {
-                    Ok(_) -> return null
-                    Err(thrown) -> {
-                        if exitedInTest {
-                            stop(thrown.kind, thrown.message, thrown.pos)
-                        }
-                        let e = if defers.size > savedDefers { unwound(thrown, savedDefers) } else { thrown }
-                        here = savedEnv
-                        callDepth = savedDepth
-                        dropFrames(savedFrames)
-                        dropTrace(savedTrace)
-                        while showing.size > savedShowing {
-                            showing.removeLast()
-                        }
-                        flow = 0
-                        return e.message
-                    }
+                return match trying({ callValue(action, [], p, []) }) {
+                    Ok(_) -> null
+                    Err(e) -> e.message
                 }
             }
             "panic" -> fail("Panic", stringify(a[0]), p)
@@ -4792,6 +4941,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     fn output(text: String) {
+        let g = guard
+        if g != null && captured == null {
+            g.prints(text, false)
+            return
+        }
         if tracing {
             traceSoFar(tracedNow())
         }
@@ -4810,6 +4964,13 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // What goes to stderr
     fn errorOutput(text: String) {
+        let g = guard
+        if g != null {
+            if captured == null {
+                g.prints(text, true)
+            }
+            return
+        }
         if tracing {
             traceSoFar(tracedNow())
         }

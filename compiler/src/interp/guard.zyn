@@ -1,0 +1,721 @@
+// What a script that a program runs (std.script) may do: the files, hosts, ... it's allowed, for how long it runs and how
+// much memory it uses. The interpreter asks its guard before each built-in function, and tells it of each step. A built-in
+// that isn't known here is refused, so a new one is closed to scripts until it's looked at
+
+import std.concurrent.{Lock}
+import std.math.{minOf, maxOf}
+import std.time.{Duration}
+import syntax.token.{Pos}
+import report.{stop, catchingErrors, StopError}
+import paths.{normalize, currentFolder}
+import interp.tasks.{Turns, waitingOn}
+import interp.values.*
+
+// What Script(...) was given
+class Rules(let reads: List<String>, let writes: List<String>, let hosts: List<String>, let variables: List<String>, let programs: List<String>, let nanos: Int, let memory: Int)
+
+// Values nested deeper than this can't be compared or shown, or go to the program: that takes a call for each level
+let MAX_NESTING = 500
+
+// Built-ins that only compute, or only touch what the script made itself
+let FREE_BUILTINS = setOf(
+    "sqrt", "pow", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "log", "log10", "exp", "abs", "floor", "ceil", "round", "minOf", "maxOf",
+    "panic", "assert", "listOf", "mutableListOf", "__whereFailed", "__catch", "__ensure",
+    "__epochMillis", "__monotonicNanos", "__utcOffsetSeconds", "__randomSeed", "__splitMix",
+    "__rangeFirst", "__rangeLast", "__rangeStep", "__dataFields", "__cpuCount", "__taskId", "__fence",
+    "__lockNew", "__lock", "__tryLock", "__unlock", "__conditionNew", "__conditionNotify",
+    "__crc32", "__bytesOf", "__bytesFromString", "__bytesSize", "__bytesGet", "__bytesSlice", "__bytesMask", "__bytesToString",
+)
+
+// The program that runs a script, or the task of it that does right now
+interface Side {
+    // Whose turn it is: only one thread at a time runs what's here
+    fn turns(): Turns
+    // Before and after what's here runs, for a program that isn't interpreted here itself
+    fn enter(): Unit
+    fn leave(): Unit
+    fn isFunction(value: Any?): Bool
+    // Calls the program's function [f]. An Err has the message of its error
+    fn call(f: Any?, given: List<Any?>): Result<Any?, String>
+    // [run] as a function for the program: it gets the side that calls it
+    fn function(run: (Side, List<Any?>) -> Any?): Any?
+    fn print(text: String, error: Bool): Unit
+}
+
+// The time in which a script runs, and nothing else of it does
+class Turn(let side: Side, let lock: Lock) {
+    private var held = false
+
+    fn begins() {
+        side.enter()
+        waitingOn(side.turns(), { lock.lock() })
+        held = true
+    }
+
+    // (exit() in the program's function ends a turn that has ended already: that runs the defers of all that's running)
+    fn ends() {
+        if held {
+            held = false
+            lock.unlock()
+            side.leave()
+        }
+    }
+}
+
+// One run of a script: a call by the program, or of a function that the script gave it. What the script prints goes to
+// [onPrint], a function of the program, or else to its output. [kept]: the bytes the script holds already. [what] is what's
+// going on, for errors
+class Guard(let rules: Rules, let turns: Turns, var side: Side, let onPrint: Any? = null, kept: Int = 0, let what: String = "The script") {
+    // How long it ran before [since], and since when it has been running
+    private var ran = 0
+    private var since = __monotonicNanos()
+    private var steps = 0
+    // Why it was stopped: from then on it can only end
+    var over: StopError? = null
+    // The error that ended the program itself, in a function that the script called
+    var programEnded: StopError? = null
+    // What it holds while it runs, but not while the program's own functions do
+    var turn: Turn? = null
+    // The bytes it may still hold more than before, what this thread had allocated when that was last looked at, and what
+    // the program held in all then (-1 if it wasn't looked at yet) and the script of it
+    private let room = maxOf(rules.memory - kept, rules.memory / 4)
+    private var seen = __allocatedBytes()
+    private var before = -1
+    private var grown = 0
+    // The bytes it made in all
+    var made = 0
+    // The connections it has open, with the time each must be done by (its own setDeadline)
+    private let connections = mutableMapOf<Int, Int>()
+    // Where it is
+    var at = Pos(0, 0, "")
+
+    fn used(): Int = ran + (__monotonicNanos() - since)
+
+    // The milliseconds it has left, for something that waits: at least 1
+    fn left(): Int = maxOf((rules.nanos - used()) / 1_000_000, 0) + 1
+
+    // Its time doesn't count from here, and what this thread allocates
+    fn pauses() {
+        ran = used()
+        made += __allocatedBytes() - seen
+        seen = __allocatedBytes()
+    }
+
+    fn goesOn() {
+        since = __monotonicNanos()
+        seen = __allocatedBytes()
+    }
+
+    // Runs [work], which calls the program's own code. Others can run the script then
+    fn outside(work: () -> Result<Any?, String>): Result<Any?, String> {
+        look()
+        pauses()
+        let start = seen
+        turn?.ends()
+        let result = runCatching({ catchingErrors(work) })
+        turn?.begins()
+        // What the program made much of isn't the script's
+        if before >= 0 && __allocatedBytes() - start > rules.memory / 4 {
+            before = maxOf(before, __bytesInUse(0) - grown)
+        }
+        goesOn()
+        // (The program may have called the script again, which is part of this run and may have ended it)
+        if over != null {
+            check()
+        }
+        match result {
+            Err(message) -> return Err(message)
+            Ok(called) -> match called {
+                Ok(answer) -> return answer
+                Err(e) -> {
+                    over = e
+                    programEnded = e
+                    stop(e.kind, e.message, e.pos)
+                }
+            }
+        }
+    }
+
+    // Runs [work], which waits for something
+    fn waiting<T>(work: () -> T): T {
+        let result = waitingOn(turns, work)
+        check()
+        return result
+    }
+
+    // Lets other tasks run, which takes none of its time
+    fn passes() {
+        pauses()
+        turns.pass()
+        goesOn()
+    }
+
+    fn prints(text: String, error: Bool) {
+        if onPrint == null {
+            side.print(text, error)
+            return
+        }
+        match outside({ side.call(onPrint, [text]) }) {
+            Ok(_) -> {}
+            Err(why) -> stop("Runtime error", why, at)
+        }
+    }
+
+    // ---- Time and memory ----
+
+    // Counts a step, at [pos]. The clock and the memory are looked at now and then
+    fn step(pos: Pos = at) {
+        at = pos
+        steps += 1
+        if steps >= 32 {
+            check()
+        }
+    }
+
+    fn check() {
+        steps = 0
+        let why = over
+        if why != null {
+            stop(why.kind, why.message, why.pos)
+        }
+        if used() > rules.nanos {
+            tooLong()
+        }
+        look()
+    }
+
+    // How much memory it holds. That's only worth a look once it could be more than before
+    private fn look() {
+        let now = __allocatedBytes()
+        if now - seen <= rules.memory / 4 {
+            return
+        }
+        made += now - seen
+        seen = now
+        if before < 0 {
+            before = __bytesInUse(0)
+            return
+        }
+        grown = __bytesInUse(before + room) - before
+        if grown > room {
+            tooMuch()
+        }
+    }
+
+    fn tooMuch(): Nothing = end("Stopped", "{what} used more memory than it may: {rules.memory.withUnit()}")
+
+    fn tooLong(): Nothing = end("Stopped", "{what} took longer than {Duration(rules.nanos)}")
+
+    // Ends the run for good: runCatching doesn't catch this
+    fn end(kind: String, message: String): Nothing {
+        let error = StopError(kind, message, at)
+        over = error
+        stop(kind, message, at)
+    }
+
+    // Before something of [bytes] is made in one go
+    fn needs(bytes: Int) {
+        if bytes < 0 || bytes > rules.memory {
+            tooMuch()
+        }
+        if bytes > 65536 {
+            check()
+        }
+    }
+
+    // Before a list of [items] is made in one go
+    fn makes(items: Int) {
+        needs(if items > rules.memory { -1 } else { items * 16 })
+    }
+
+    // Before something that takes [rounds] in one go: about 1 ns each
+    fn work(rounds: Int) {
+        if rounds < 0 || rounds > rules.nanos {
+            tooLong()
+        }
+        if rounds > 10_000 {
+            check()
+        }
+    }
+
+    // Before [value] is compared, looked for or shown, which goes through all that's in it in one go: a small value can
+    // have the same list or long text in it again and again, and so be endless work
+    fn weigh(value: Any?) {
+        if value == null || value is Int || value is Float || value is Bool || value is Char {
+            return
+        }
+        work(if value is String { value.utf8Size() } else { textIn(value, 0) })
+    }
+
+    // How much text is in [value], [depth] deep in another
+    private fn textIn(value: Any?, depth: Int): Int {
+        if value == null || value is Int || value is Float || value is Bool || value is Char {
+            return 0
+        }
+        if value is String {
+            return value.utf8Size()
+        }
+        var total = 0
+        let inside: List<Any?> = if value is MutableList<Any?> {
+            value
+        } else if value is Record {
+            value.values
+        } else if value is ZSet {
+            value.items.keys.toList()
+        } else if value is MutableMap<Any?, Any?> {
+            for v in value.values {
+                step()
+                total += textIn(v, depth + 1)
+            }
+            value.keys.toList()
+        } else {
+            return 0
+        }
+        nested(depth)
+        for v in inside {
+            step()
+            total += textIn(v, depth + 1)
+        }
+        return total
+    }
+
+    private fn nested(depth: Int) {
+        if depth > MAX_NESTING {
+            stop("Runtime error", "This value is nested too deeply: a script can go {MAX_NESTING} deep", at)
+        }
+    }
+
+    // The script is at [pos] now, for an error's place
+    fn isAt(pos: Pos) {
+        at = pos
+    }
+
+    // Before a value [depth] deep in another is made into text
+    fn shows(depth: Int) {
+        step()
+        nested(depth)
+    }
+
+    // Before the method [name] of [r] runs with [a]: whether what it makes and how long that takes is within the limits
+    fn method(name: String, r: Any?, a: List<Any?>) {
+        if r is String {
+            let size = r.utf8Size()
+            let given = a.firstOrNull()
+            if name == "repeat" {
+                if given is Int && given > 0 && size > 0 {
+                    needs(if given > rules.memory { -1 } else { given * size })
+                }
+            } else if given is String {
+                let new = a.getOrNull(1)
+                if name == "replace" && new is String && new.length > given.length && size + (size / maxOf(given.length, 1) + 1) * new.utf8Size() > rules.memory {
+                    let times = if given.isEmpty() { r.length + 1 } else { r.split(given).size - 1 }
+                    needs(size + times * new.utf8Size())
+                }
+                // (Looking for a long text in a long one can go through both again and again)
+                if given.length > 64 {
+                    work(size * given.length / 8)
+                }
+            }
+            if size > 65536 {
+                if ["toList", "toMutableList", "split", "lines"].contains(name) {
+                    needs(size * 8)
+                }
+                check()
+            }
+            return
+        }
+        if r is MutableMap<Any?, Any?> {
+            if ["containsKey", "contains", "getOrDefault", "remove"].contains(name) {
+                weigh(a[0])
+            } else if r.size > 4096 {
+                check()
+            }
+            return
+        }
+        if r is ZSet {
+            if ["contains", "add", "addAll", "remove", "union", "intersect", "subtract"].contains(name) {
+                weigh(a[0])
+            }
+            if r.items.size > 4096 {
+                check()
+            }
+            return
+        }
+        if r is MutableList<Any?> {
+            if ["contains", "indexOf", "remove", "distinct", "toSet", "toMutableSet"].contains(name) {
+                weigh(r)
+            } else if name == "flatten" {
+                var total = 0
+                for x in r {
+                    step()
+                    total += if x is MutableList<Any?> { x.size } else { 0 }
+                    needs(total * 16)
+                }
+            }
+            if r.size > 4096 {
+                check()
+            }
+        }
+    }
+
+    // Before [parts] are put together, with [separator] between them
+    fn joins(parts: List<String>, separator: String) {
+        var total = 0
+        for p in parts {
+            total += p.utf8Size() + separator.utf8Size()
+            if total > rules.memory {
+                tooMuch()
+            }
+        }
+        needs(total)
+    }
+
+    // After a method gave [value]
+    fn after(value: Any?) {
+        if (value is String && value.length > 65536) || (value is MutableList<Any?> && value.size > 4096) {
+            check()
+        } else {
+            step()
+        }
+    }
+
+    // ---- What it may use ----
+
+    fn refuse(message: String): Nothing = stop("Not allowed", message, at)
+
+    // Runs the built-in [name] with [a], if the script may: [run] runs it as it is, or with other arguments
+    fn builtin(name: String, a: List<Any?>, atBase: (String) -> String, run: (List<Any?>) -> Any?): Any? {
+        step()
+        if FREE_BUILTINS.contains(name) {
+            return run(a)
+        }
+        match name {
+            "print", "println", "__eprint" -> return run(a)
+            "assertEq" -> {
+                weigh(a[0])
+                weigh(a[1])
+                return run(a)
+            }
+            "setOf", "mutableSetOf" -> {
+                for x in a {
+                    weigh(x)
+                }
+                return run(a)
+            }
+            "exit", "__exit" -> end("Stopped", "The script called exit({a[0]})")
+
+            // It has no arguments, input or terminal of its own
+            "args" -> return mutableListOf<Any?>()
+            "readLine", "__readHiddenLine", "executablePath", "__currentFolder", "__readResource", "__hostRegex", "__hostRegexFind" -> return null
+            "readInput" -> return if a.isEmpty() { "" } else { null }
+            "isTerminal", "inputReady" -> return false
+            "__terminalSize" -> return mutableListOf<Any?>()
+
+            "env" -> return if rules.variables.contains(text(a[0])) { run(a) } else { null }
+
+            "fileExists", "isDirectory", "__fileInfo", "__listFiles" -> {
+                mayRead(atBase(text(a[0])))
+                return run(a)
+            }
+            "__readFile", "__readBytes" -> {
+                let path = atBase(text(a[0]))
+                mayRead(path)
+                let info = __fileInfo(path)
+                needs(if info.isEmpty() { 0 } else { info[0] })
+                return run(a)
+            }
+            "__writeFile", "__writeBytes", "__appendFile", "__makeDirectory", "__deleteFile" -> {
+                mayWrite(text(a[0]))
+                return run(a)
+            }
+            "__copyFile" -> {
+                mayRead(text(a[0]))
+                mayWrite(text(a[1]))
+                return run(a)
+            }
+            "__moveFile" -> {
+                mayRead(text(a[0]))
+                mayWrite(text(a[0]))
+                mayWrite(text(a[1]))
+                return run(a)
+            }
+
+            "__runCommand" -> {
+                let command = a[0] as List<Any?>
+                let program = if command.isEmpty() { "" } else { text(command[0]) }
+                if !rules.programs.contains(program) {
+                    refuse("The script isn't allowed to run '{program}'{allowed("runPrograms", rules.programs)}")
+                }
+                if (a[2] as List<Any?>).isNotEmpty() {
+                    refuse("A script can't change the environment of the programs it runs")
+                }
+                return run([a[0], a[1], a[2], soonest(a[3])])
+            }
+            "__startProcess", "__runAttached", "__startBackground", "__processWrite", "__processReadLine", "__processCloseInput", "__processWait",
+            "__processWaitFor", "__processStop", "__processRunning" -> refuse("A script can only run a program to its end, with run(...)")
+
+            "__netConnect" -> {
+                let host = text(a[0])
+                let port = a[1]
+                if !rules.hosts.any({ h -> matchesHost(h, host, "{port}") }) {
+                    refuse("The script isn't allowed to connect to {host}:{port}{allowed("network", rules.hosts)}")
+                }
+                let made = run([host, port, soonest(a[2])])
+                let id = if made is List<Any?> && made.size == 2 && made[0] == "ok" { text(made[1]).toIntOrNull() } else { null }
+                if id != null {
+                    connections[id] = -1
+                }
+                return made
+            }
+            "__netListen", "__netAccept" -> refuse("A script can't wait for connections: only the program can serve")
+            "__netSetDeadline" -> {
+                let id = connection(a[0])
+                let millis = a[1]
+                connections[id] = if millis is Int && millis >= 0 { __monotonicNanos() / 1_000_000 + millis } else { -1 }
+                return UNIT
+            }
+            "__netSetTimeout" -> {
+                connection(a[0])
+                return run(a)
+            }
+            "__netClose" -> {
+                connections.remove(connection(a[0]))
+                return run(a)
+            }
+            "__netRead", "__netReadBytes", "__netTryRead" -> {
+                let count = a[1]
+                needs(if count is Int { count } else { 0 })
+                return talking(a, run)
+            }
+            "__netReadLine", "__netWrite", "__netWriteBytes", "__netStartTls" -> return talking(a, run)
+
+            "__sleepMillis" -> return run([soonest(a[0])])
+            "__conditionWait" -> return run([a[0], soonest(a[1])])
+            "__secureRandomBytes" -> {
+                let count = a[0]
+                needs(if count is Int { count } else { 0 })
+                return run(a)
+            }
+            "__inflate" -> {
+                let most = a[2]
+                let made = run([a[0], a[1], if most is Int && most >= 0 { minOf(most, rules.memory) } else { rules.memory }])
+                // ([0]: there's more than that)
+                if made is List<Any?> && made.size == 1 && !(most is Int && most >= 0 && most <= rules.memory) {
+                    tooMuch()
+                }
+                return made
+            }
+            "__deflate" -> {
+                work(sizeOf(a[0]) * 20)
+                return run(a)
+            }
+            "__bytesToList" -> {
+                makes(sizeOf(a[0]))
+                return run(a)
+            }
+            "__bytesJoin" -> {
+                var total = 0
+                for part in a[0] as List<Any?> {
+                    step()
+                    total += sizeOf(part)
+                    needs(total)
+                }
+                return run(a)
+            }
+            "__spawn", "__spawnBackground", "__join", "__taskDone" -> refuse("A script can't start tasks")
+            "__signalWait" -> refuse("A script can't look out for the program's end")
+            "__openScript" -> refuse("A script can't run other scripts")
+            // (What's in none of these lists is refused too. tests/run.zyn checks that each built-in is in one)
+            "__realPath", "__allocatedBytes", "__bytesInUse", "__identity",
+            "__takeoverNote", "__takeoverStart", "__takeoverStep", "__takeoverFinish", "__takeoverStop" -> refuse("A script can't use '{name}'")
+            _ -> refuse("A script can't use '{name}'")
+        }
+    }
+
+    private fn sizeOf(value: Any?): Int = if value is Bytes { value.size } else { 0 }
+
+    private fn text(value: Any?): String = if value is String { value } else { "" }
+
+    // The rest of such an error: what it may, given to [access]
+    private fn allowed(access: String, given: List<String>): String =
+        if given.isEmpty() { ": its program can allow that with {access}(...)" } else { ", only {given.map({ g -> "'{g}'" }).joinToString(" and ")}" }
+
+    // [millis] (negative: no limit), but no longer than the script may run
+    private fn soonest(millis: Any?): Int = if millis is Int && millis >= 0 { minOf(millis, left()) } else { left() }
+
+    private fn connection(id: Any?): Int {
+        if id is Int && connections.containsKey(id) {
+            return id
+        }
+        refuse("The script has no connection {id}")
+    }
+
+    // Reads from or writes to a connection, which can't take longer than the script may
+    private fn talking(a: List<Any?>, run: (List<Any?>) -> Any?): Any? {
+        let id = connection(a[0])
+        let own = connections[id] ?? -1
+        let millis = if own < 0 { left() } else { minOf(maxOf(own - __monotonicNanos() / 1_000_000, 0), left()) }
+        __netSetDeadline(id, millis)
+        return run(a)
+    }
+
+    fn mayRead(path: String) {
+        if !allows(rules.reads, path) {
+            refuse("The script isn't allowed to read '{path}'{allowed("readFiles", rules.reads)}")
+        }
+    }
+
+    fn mayWrite(path: String) {
+        if !allows(rules.writes, path) {
+            refuse("The script isn't allowed to write '{path}'{allowed("writeFiles", rules.writes)}")
+        }
+    }
+}
+
+// Whether [path] is one of the files or folders [given], or in one of these folders. What counts is where it really is,
+// with links and ".." followed
+fn allows(given: List<String>, path: String): Bool {
+    if given.isEmpty() {
+        return false
+    }
+    let place = placeOf(path) ?? return false
+    return given.any({ g -> isWithin(place, placeOf(g) ?? "") })
+}
+
+// Whether the place [path] is [folder], or in it
+fn isWithin(path: String, folder: String): Bool = folder != "" && (path == folder || path.startsWith(if folder.endsWith("/") { folder } else { folder + "/" }))
+
+// Where [path] is, with links followed. For something that isn't there: where it would be made. Null if that can't be told
+fn placeOf(path: String): String? {
+    if path.isEmpty() || path.contains("\0") {
+        return null
+    }
+    let real = __realPath(path)
+    if real != null {
+        return normalize(real)
+    }
+    // The last part isn't there, so where it would be is up to the folder before it
+    var end = path.length
+    while end > 0 && isSlash(path[end - 1]) {
+        end -= 1
+    }
+    var start = end
+    while start > 0 && !isSlash(path[start - 1]) {
+        start -= 1
+    }
+    let name = path.substring(start, end)
+    if name == "" || name == "." || name == ".." || start == 0 && name.contains(":") {
+        return null
+    }
+    let folder = placeOf(if start == 0 { "." } else { path.substring(0, start) }) ?? return null
+    // A link to something that isn't there: a file would be made where it leads
+    if __listFiles(folder).contains(name) || isDevice(name) {
+        return null
+    }
+    return if folder.endsWith("/") { folder + name } else { "{folder}/{name}" }
+}
+
+private fn isSlash(c: Char): Bool = c == '/' || (c == '\\' && onWindows())
+
+private fn onWindows(): Bool = currentFolder().length > 1 && currentFolder()[1] == ':'
+
+// On Windows, a file called NUL or com1.txt is a device, in every folder, and "a:b" is a second text of the file a
+private fn isDevice(name: String): Bool {
+    if !onWindows() {
+        return false
+    }
+    let base = name.split(".")[0].trim().lowercase()
+    return name.contains(":") || ["con", "prn", "aux", "nul"].contains(base) || (base.length == 4 && (base.startsWith("com") || base.startsWith("lpt")))
+}
+
+// Whether [allowed] ("example.com", "example.com:443", "[::1]:80" or "*") is [host] at [port]
+fn matchesHost(allowed: String, host: String, port: String): Bool {
+    if allowed == "*" {
+        return true
+    }
+    let wanted = allowed.lowercase()
+    let name = host.lowercase()
+    let bare = if name.startsWith("[") && name.endsWith("]") { name.substring(1, name.length - 1) } else { name }
+    return wanted == bare || wanted == "[{bare}]" || wanted == "{bare}:{port}" || wanted == "[{bare}]:{port}"
+}
+
+// A number of bytes, like "256 MB"
+private fn Int.withUnit(): String {
+    let units = ["bytes", "KB", "MB", "GB"]
+    var value = this
+    var unit = 0
+    while value >= 1024 && unit < 3 {
+        value /= 1024
+        unit += 1
+    }
+    return "{value} {units[unit]}"
+}
+
+// The bytes of all that can be reached from the top-level variables in [scopes]: a script's, so not what its program gave
+// it. Stops counting once it's more than [most]
+fn keptBytes(scopes: List<Env>, most: Int): Int {
+    let seen = mutableSetOf<Int>()
+    let left = mutableListOf<Any?>()
+    var total = 0
+    let look = { v: Any? ->
+        if !(v == null || v is Int || v is Bool || v is Float || v is Char) && seen.add(__identity(v)) {
+            left.add(v)
+        }
+    }
+    for s in scopes {
+        look(s)
+    }
+    while left.isNotEmpty() && total <= most {
+        let v = left.removeLast()
+        total += 32
+        if v is String {
+            total += v.utf8Size()
+        } else if v is Bytes {
+            total += v.size
+        } else if v is MutableList<Any?> {
+            total += v.size * 16
+            for x in v {
+                look(x)
+            }
+        } else if v is MutableMap<Any?, Any?> {
+            total += v.size * 48
+            for k, x in v {
+                look(k)
+                look(x)
+            }
+        } else if v is ZSet {
+            look(v.items)
+        } else if v is Record {
+            look(v.values)
+        } else if v is ZObject {
+            total += v.fields.size * 80
+            look(v.klass.env)
+            for slot in v.fields.values {
+                look(slot.value)
+            }
+        } else if v is ZClass {
+            look(v.env)
+        } else if v is ZModule {
+            look(v.env)
+        } else if v is SuperValue {
+            look(v.obj)
+        } else if v is Env {
+            total += v.values.size * 80
+            look(v.parent)
+            look(v.thisValue)
+            for slot in v.values.values {
+                look(slot.value)
+            }
+        } else if v is Fn {
+            match v.kind {
+                UserFn(_, _, _, _, _, _, closure, _) -> look(closure)
+                Method(_, receiver, _, _) -> look(receiver)
+                Constructor(_, closure) -> look(closure)
+                CopyOf(record) -> look(record)
+                Extensions(group) -> look(group.scope)
+                Builtin(_, _, _), Host(_) -> {}
+            }
+        }
+    }
+    return total
+}

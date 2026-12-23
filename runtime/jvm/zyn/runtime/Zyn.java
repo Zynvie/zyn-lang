@@ -706,6 +706,8 @@ public final class Zyn {
         for (StackTraceElement frame : e.getStackTrace()) {
             String file = frame.getFileName();
             if (file == null || !(file.endsWith(".zyn") || file.equals("<prelude>")) || frame.getLineNumber() <= 0) continue;
+            // What runs scripts isn't the program's code
+            if (frame.getClassName().startsWith("zyn.engine.")) continue;
             String line = String.valueOf(frame.getLineNumber());
             if (frame.getMethodName().startsWith("__default")) {
                 if (inDefault == null) inDefault = new String[]{file, line};

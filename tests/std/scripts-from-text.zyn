@@ -1,0 +1,58 @@
+// Scripts that are only a text: with no files of their own, they run in the docs' playground too
+
+import std.script.*
+import std.time.{milliseconds}
+
+interface Robot {
+    fn move(steps: Int): Unit
+    fn position(): Int
+}
+
+class Walker : Robot {
+    private var at = 0
+    override fn move(steps: Int) { at += steps }
+    override fn position(): Int = at
+}
+
+let RULES = """
+import std.fs.\{readFile\}
+import std.system.\{env\}
+
+var turns = 0
+
+interface Robot \{
+    fn move(steps: Int): Unit
+    fn position(): Int
+\}
+
+fn turn(robot: Robot): String \{
+    turns += 1
+    robot.move(turns * 2)
+    return "turn \{turns\}: at \{robot.position()\}"
+\}
+
+fn loops() \{
+    while true \{\}
+\}
+
+fn reads(): String = "\{readFile("secret.txt")\}"
+
+fn sees(name: String): String = "\{env(name)\}"
+"""
+
+fn main() {
+    let robot: Robot = Walker()
+    let rules = Script("rules.zyn", text = RULES, timeLimit = 200.milliseconds)
+    println(rules.problem())
+    for i in 1..3 {
+        println(rules.call<String>("turn", robot))
+    }
+    println(robot.position())
+    println(rules.call("loops"))
+    println(rules.call<String>("reads"))
+    println(rules.call<String>("sees", "HOME"))
+    let third: Result<String, String> = rules.call("turn", robot)
+    println(third.unwrap())
+    println(Script("broken.zyn", text = "fn f(: Int = 1").problem())
+    println(Script("importing.zyn", text = "import secret.\{x\}").problem())
+}

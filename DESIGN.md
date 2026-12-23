@@ -405,6 +405,27 @@ the interpreter is, and it's so much faster that this takes no time. Then the in
   for or do something check for an answer first; other native programs don't have any of it.
 - `ZYN_SWITCH_AT=N` hands a program over before the Nth thing it does, so tests can switch anywhere.
 
+### Scripts
+
+A program can run Zyn code with only the access it gives (`std.script`). Such a script is always checked and interpreted,
+since only the interpreter can count its steps, watch its memory and say no to a built-in. So a compiled program that
+imports `std.script` has the checker and the interpreter in it (`compiler/src/engine.zyn`): compiled as a program of its
+own, with other names for all it declares, once for each target, and kept in `~/.zyn`.
+
+- `lib/std/script.zyn` is Zyn code that runs on both sides. Only null, Bools, numbers, text, lists, maps and functions of
+  those go from one to the other, copied; each side turns them into values of its own types. The compiler gives it the
+  types at each call, as it does for `decodeJson<User>`.
+- `interp/guard.zyn` decides about every built-in by its name, and refuses the ones it doesn't know. The tests check that
+  each one in `lib/signatures.txt` is named there.
+- A limit can't be caught: once a script is stopped, `runCatching`, `defer` and the program's functions in between all end.
+- Something that does much in one step (`"x".repeat(n)`, a list from a range, sorting long texts) is checked before it's
+  done. The lexer, the parser and the checker look at the limits as they go too (`limits.zyn`): a few lines can have types
+  that double at each step.
+- File access is checked with a path's real place, after links. A script's imports, samples and `comptime` code follow the
+  same rules as the script when it runs.
+- All of a program's scripts take turns, as interpreted tasks do, and their steps are counted for the time limit only while
+  they run.
+
 ### Compiling itself
 
 `compiler/` is Zyn written in Zyn: lexer, parser, type checker, interpreter, C and JVM generators, the language

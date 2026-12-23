@@ -1,0 +1,25 @@
+// Keeps an eye on the lexer, the parser and the checker while they work on a script that a program runs (see
+// interp/scripts.zyn): a short text can have types that double at each step, and so take forever to check. They tell this
+// as they go, and now and then it has a look at the time and the memory that took
+
+private var look: (() -> Unit)? = null
+private var steps = 0
+
+// Runs [work] and calls [check] now and then, which stops it with an error when it takes too much
+fn watched<T>(check: () -> Unit, work: () -> T): T {
+    look = check
+    defer { look = null }
+    return work()
+}
+
+// One more step of the work
+fn going() {
+    let check = look
+    if check != null {
+        steps += 1
+        if steps >= 256 {
+            steps = 0
+            check()
+        }
+    }
+}
