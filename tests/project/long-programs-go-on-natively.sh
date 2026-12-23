@@ -45,6 +45,8 @@ for n in 0 1 2 3 4 5 8 13 16 21 24 26; do
     grep native err
     sed '/^(native/d' err | cmp - interpreted.err && cmp out interpreted.out
 done
+# (A variable set for a call of a shell function stays set in some shells)
+unset ZYN_SWITCH_AT
 echo "The next time:"
 steps 2>&1 >out | grep native
 cmp out interpreted.out

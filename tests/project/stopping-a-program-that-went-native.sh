@@ -1,6 +1,10 @@
 # A program that zyn run has handed over to its native build stops with zyn, however zyn is stopped
 case "$(uname -s)" in
-    MINGW* | MSYS*) exit 0 ;;
+    MINGW* | MSYS*)
+        # No signals to send on Windows
+        cat "$(dirname "$0")/stopping-a-program-that-went-native.windows"
+        exit 0
+        ;;
 esac
 cat >forever.zyn <<'Z'
 import std.fs.{appendFile}
@@ -15,7 +19,7 @@ fn main() {
 Z
 for signal in TERM KILL; do
     rm -f ticks.txt
-    ZYN_SWITCH_AT=6 ZYN_SWITCH_LOG=1 "$ZYN" run forever.zyn &
+    ZYN_SWITCH_AT=6 ZYN_SWITCH_LOG=1 "$ZYN" run forever.zyn 2>&1 &
     zyn=$!
     until [ -f ticks.txt ] && [ "$(wc -l <ticks.txt)" -gt 20 ]; do sleep 0.05; done
     kill -$signal $zyn
