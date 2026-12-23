@@ -158,7 +158,7 @@ println(readFile("circle.txt").unwrap())
 | `std.regex` | `Regex`, `parseRegex`, `escapeRegex`, `RegexMatch` ([guide](strings.md#regular-expressions)) |
 | `std.encoding` | `encodeBase64`, `decodeBase64`, `encodeHex`, `decodeHex` ([guide](encoding.md)) |
 | `std.crypto` | `sha256`, `sha1`, `hmacSha256`, `hmacSha1`, `constantTimeEquals`, `secureRandomBytes` ([guide](encoding.md)) |
-| `std.time` | `now`, `today`, `localNow`, `utcNow`, `sleep`, `measureTime`, `seconds` and the other units, `parseDate`, `parseDateTime`, `parseInstant`, `Duration`, `Instant`, `Date`, `DateTime`, `Weekday` ([guide](time.md)) |
+| `std.time` | `now`, `today`, `localNow`, `utcNow`, `sleep`, `measureTime`, `withClock` and `advance` for tests, `seconds` and the other units, `parseDate`, `parseDateTime`, `parseInstant`, `Duration`, `Instant`, `Date`, `DateTime`, `Weekday` ([guide](time.md)) |
 | `std.random` | `randomInt`, `randomFloat`, `randomBool`, `random`, `shuffled`, `shuffle`, `randomUuid`, `Random` ([guide](random.md)) |
 | `std.concurrent` | `spawn`, `awaitAll`, `mapConcurrently`, `cpuCount`, `Task`, `Lock`, `Condition`, `Channel`, `AtomicInt` ([guide](concurrent.md)) |
 | `std.signal` | `signal`, `computed`, `effect`, `batch`, `untracked`, `Live`, `Signal`, `Computed`, `Effect` ([guide](live-values.md)) |

@@ -1,10 +1,12 @@
 // Compiles a program for the JVM: gen/jvm.zyn turns it into Java source, which the Java helper compiles with javac
 // against Zyn's Java runtime (gen/jvmruntime.zyn, compiled once into ~/.zyn/jvm-runtime).
 
-import std.fs.{fileExists, makeDirectory, readFile, writeFile}
+import std.fs.{fileExists, isDirectory, makeDirectory, readFile, writeFile}
 import std.process.{runCommand}
+import std.random.{randomInt}
 import gen.jvm.{JavaFile}
 import gen.jvmruntime.{JVM_RUNTIME_FILES}
+import paths.{nameOf}
 import gen.zig.{zynHome, hashName, onWindows}
 import check.java.{JavaClasses, jdkCommand, withoutJavaNotes}
 
@@ -15,11 +17,13 @@ fn jvmRuntimeFolder(given: Int?): Result<String, String> {
     let release = given ?? 21
     let all = JVM_RUNTIME_FILES.map({ f -> f.name + "\n" + f.text }).joinToString("\n")
     let dir = "{zynHome()}/jvm-runtime/{hashName(all)}-java{release}"
-    let classes = "{dir}/classes"
-    if fileExists("{classes}/zyn/runtime/Zyn.class") {
-        return Ok(classes)
+    let made = readyIn(dir)
+    if made != null {
+        return Ok("{made}/classes")
     }
-    let src = "{dir}/src/zyn/runtime"
+    let out = newFolderIn(dir)
+    let classes = "{out}/classes"
+    let src = "{out}/src/zyn/runtime"
     match makeDirectory(src) {
         Err(e) -> return Err(e)
         Ok(_) -> {}
@@ -36,13 +40,30 @@ fn jvmRuntimeFolder(given: Int?): Result<String, String> {
     let command = [jdkCommand("javac"), "-nowarn", "-encoding", "UTF-8", "-d", classes, "--release", "{release}"] + paths
     return match runCommand(command) {
         Ok(r) -> if r.exitCode == 0 && fileExists("{classes}/zyn/runtime/Zyn.class") {
-            Ok(classes)
+            match nowReady(dir, out) {
+                Ok(_) -> Ok(classes)
+                Err(message) -> Err(message)
+            }
         } else {
             Err("javac couldn't compile Zyn's runtime:\n" + withoutJavaNotes(r.errorOutput + r.output).trim())
         }
         Err(_) -> Err("Running Zyn on the JVM needs a JDK, and javac wasn't found. Install one (version 21 or newer), and put it on the PATH or set JAVA_HOME")
     }
 }
+
+// What's made once and kept in [dir] is in a folder of its own there, which [dir]/ready names once it's all in it. So
+// commands that run at the same time never use half of what another is making, or write over it: each makes its own.
+// Null: there's none yet
+fn readyIn(dir: String): String? = match readFile("{dir}/ready") {
+    Ok(name) -> if !name.isBlank() && isDirectory("{dir}/{name.trim()}") { "{dir}/{name.trim()}" } else { null }
+    Err(_) -> null
+}
+
+// A folder in [dir] to make it in
+fn newFolderIn(dir: String): String = "{dir}/{randomInt(1_000_000_000)}"
+
+// [made], from newFolderIn, has it all now
+fn nowReady(dir: String, made: String): Result<Unit, String> = writeFile("{dir}/ready", nameOf(made))
 
 // Writes [files] into [out]/src, each with the .zyn lines of its Java lines (in a .lines file next to it), and
 // compiles them into [out]/classes (for the Java [release], if given). Ok: the classes folder; Err: what went wrong

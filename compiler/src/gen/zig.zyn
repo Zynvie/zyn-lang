@@ -264,7 +264,7 @@ let BIG_PROGRAM = 1_500_000
 // Builds [c] with the runtime into the executable [output]. The program's C goes in [dir] (made if it isn't there).
 // The runtime itself is compiled once and kept (see runtimeLibrary), so a build only compiles the program. Null if it
 // worked.
-fn buildExecutable(c: CProgram, dir: String, output: String, target: String?): BuildProblem? {
+fn buildExecutable(c: CProgram, dir: String, output: String, target: String?, name: String = "program"): BuildProblem? {
     let zig = match zigOrDownload() {
         Ok(command) -> command
         Err(message) -> return BuildProblem(message, 69)
@@ -283,7 +283,7 @@ fn buildExecutable(c: CProgram, dir: String, output: String, target: String?): B
     // The program needs the runtime's headers
     let headers = RUNTIME_FILES.filter({ f -> f.name.endsWith(".h") })
     let big = c.text.length > (env("ZYN_BIG_PROGRAM")?.toIntOrNull() ?? BIG_PROGRAM)
-    for file in headers + if big { [] } else { [RuntimeFile("program.c", c.text)] } {
+    for file in headers + if big { [] } else { [RuntimeFile("{name}.c", c.text)] } {
         let problem = writeFileIfChanged("{dir}/{file.name}", file.text)
         if problem != null {
             return BuildProblem(problem, 73)
@@ -296,7 +296,7 @@ fn buildExecutable(c: CProgram, dir: String, output: String, target: String?): B
             Err(problem) -> return problem
         }
     } else {
-        ["{dir}/program.c"]
+        ["{dir}/{name}.c"]
     }
     let command = mutableListOf<String>()
     command.addAll(compiler)

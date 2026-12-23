@@ -1,0 +1,43 @@
+// Objects that refer to each other print once each: one inside itself shows as Node(...)
+class Node(let name: String) {
+    var parent: Node? = null
+    let children = mutableListOf<Node>()
+
+    fn add(child: Node): Node {
+        child.parent = this
+        children.add(child)
+        return child
+    }
+}
+
+data Edge(from: Node, to: Node)
+
+class Ring {
+    let around = mutableMapOf<String, Ring>()
+}
+
+class Fails(let node: Node) {
+    fn toString(): String = panic("no text for {node.name}")
+}
+
+class Holder(let item: Fails) {
+    let after = 1
+}
+
+fn main() {
+    let root = Node("root")
+    let leaf = root.add(Node("leaf"))
+    println(root)
+    println(leaf)
+    println([root, root].size)
+    println(Edge(leaf, leaf))
+    let ring = Ring()
+    ring.around["me"] = ring
+    println("{ring} and {ring}")
+
+    // An error while an object is shown doesn't leave it as being shown
+    let holder = Holder(Fails(leaf))
+    println(runCatching { "{holder}" })
+    println(runCatching { "{holder}" })
+    println(root)
+}

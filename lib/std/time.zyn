@@ -217,8 +217,11 @@ private fn decimal(value: Int, unit: Int, digits: Int): String {
 @AsText(parseInstant)
 data Instant(epochMillis: Int where it in -6_373_525_996_800_000..6_249_223_180_799_999)
 
-// The time now, from the system's clock
-fn now(): Instant = Instant(__epochMillis())
+// The time now, from the system's clock (or withClock's, in a test)
+fn now(): Instant {
+    let clock = __clock()
+    return Instant(if clock == null { __epochMillis() } else { clock.epochMillis() })
+}
 
 // Today's date where this computer is
 fn today(): Date = localNow().date()
@@ -231,15 +234,20 @@ fn utcNow(): DateTime = now().toUtc()
 
 // Waits for [duration] before going on
 fn sleep(duration: Duration) {
-    __sleepMillis((duration.nanos + NANOS_PER_MILLI - 1) / NANOS_PER_MILLI)
+    let clock = __clock()
+    if clock == null {
+        __sleepMillis((duration.nanos + NANOS_PER_MILLI - 1) / NANOS_PER_MILLI)
+    } else {
+        clock.sleep(duration.nanos)
+    }
 }
 
 // How long [block] takes to run, measured with a clock that only goes forward (changing the system's time doesn't
 // change it)
 fn measureTime(block: () -> Unit): Duration {
-    let start = __monotonicNanos()
+    let start = __clockNanos()
     block()
-    return Duration(__monotonicNanos() - start)
+    return Duration(__clockNanos() - start)
 }
 
 // This moment and [duration] later (earlier for a negative one): `instant + duration`
@@ -765,3 +773,307 @@ private fn floorMod(a: Int, b: Int): Int {
 }
 
 private fn minOf(a: Int, b: Int): Int = if a < b { a } else { b }
+
+// ---- A clock for tests ----
+
+// Runs [block] with a clock that stands still until advance() moves it, and gives the block's value: for tests of
+// code that waits, which then take no time and always go the same way. The clock starts at [start], or at the time it
+// is. In the block and the tasks it starts, now(), today(), sleep(), measureTime(), and std.concurrent's every(),
+// daily(), timeout(), retry() and waiting with a timeout all go by it.
+//
+//     withClock {
+//         var runs = 0
+//         every(1.hours) { runs += 1 }
+//         advance(3.hours)
+//         assert(runs == 3)
+//     }
+//
+// sleep() in the block itself moves the clock too, and so does waiting for a task that sleeps: when every task waits,
+// the clock goes to the next moment one of them waits for. Jobs and tasks that still wait when the block ends are
+// stopped.
+fn withClock<R>(start: Instant? = null, block: () -> R): R {
+    let clock = __Clock((start ?? now()).epochMillis, __taskId())
+    let id = __taskId()
+    __lock(CLOCKS.guard)
+    let before = CLOCKS.byTask[id]
+    CLOCKS.byTask[id] = clock
+    CLOCKS.count += 1
+    __unlock(CLOCKS.guard)
+    let result = mutableListOf<R>()
+    let problems = mutableListOf<String>()
+    __ensure({ result.add(block()) }, {
+        clock.stop()
+        __lock(CLOCKS.guard)
+        if before == null {
+            CLOCKS.byTask.remove(id)
+        } else {
+            CLOCKS.byTask[id] = before
+        }
+        __unlock(CLOCKS.guard)
+        problems.addAll(clock.awaitTasks())
+        __lock(CLOCKS.guard)
+        CLOCKS.count -= 1
+        __unlock(CLOCKS.guard)
+    })
+    // A task that failed, with nothing awaiting it
+    if problems.isNotEmpty() {
+        panic(problems[0])
+    }
+    return result[0]
+}
+
+// Moves the clock of the withClock around it forward by [duration]: whatever waits for a moment until then goes on, in
+// order, each at its own time. Returns once every task that went on waits again (or has ended). advance() without a
+// duration only waits for that. Called by the block itself, not by a task it started.
+fn advance(duration: Duration = Duration(0)) {
+    let clock = __clock() ?? panic("advance() moves the clock of a withClock \{ \} block, so it's called in one")
+    if clock.mainTask != __taskId() {
+        panic("advance() is for the withClock block itself: a task that it started waits with sleep()")
+    }
+    if duration.nanos < 0 {
+        panic("The clock only goes forward, but advance() got {duration.format()}")
+    }
+    clock.sleep(duration.nanos)
+}
+
+// The clocks of the withClocks that are running. A task on one is waiting (in sleep(), for a lock, a condition or a
+// task) or else counts as busy, and the clock moves only once none is. What wakes a task counts it as busy again
+// right then, so there's no moment when a task about to go on isn't counted.
+private class Clocks {
+    // Guards everything here and in the clocks
+    let guard = __lockNew()
+    let byTask = mutableMapOf<Int, __Clock>()
+    var count = 0
+}
+
+private let CLOCKS = Clocks()
+
+private let STOPPED = "The withClock block that this task belongs to has ended"
+
+// True while there's a clock for tests: the code around locks has more to do then
+fn __clocked(): Bool = CLOCKS.count > 0
+
+// The clock this task goes by, or null for the system's
+fn __clock(): __Clock? {
+    if CLOCKS.count == 0 {
+        return null
+    }
+    __lock(CLOCKS.guard)
+    let clock = CLOCKS.byTask[__taskId()]
+    __unlock(CLOCKS.guard)
+    return clock
+}
+
+// Nanoseconds that only go forward, by the clock this task goes by
+fn __clockNanos(): Int = __clock()?.nanos ?? __monotonicNanos()
+
+// True for the error of a task that was stopped because its clock's block ended
+fn __stoppedWithClock(error: String): Bool = error.contains(STOPPED)
+
+// Runs [action] with the clocks' guard held
+fn __guarded(action: () -> Unit) {
+    __lock(CLOCKS.guard)
+    __ensure(action, { __unlock(CLOCKS.guard) })
+}
+
+// Runs [action], which waits for something outside the program that may never come (a server's next request): its task
+// doesn't hold its clock up meanwhile
+fn __whileIdle<R>(action: () -> R): R {
+    let clock = __clock() ?? return action()
+    let result = mutableListOf<R>()
+    __guarded({ clock.addIdle() })
+    __ensure({ result.add(action()) }, { __guarded({ clock.addBusy() }) })
+    return result[0]
+}
+
+class __Clock(let startMillis: Int, let mainTask: Int) {
+    // How far it has gone
+    var nanos = 0
+    // The tasks that aren't waiting
+    protected var busy = 1
+    var stopped = false
+    protected let waits = mutableListOf<__ClockWait>()
+    // The tasks it started, and what to do when the block ends
+    let tasks = mutableListOf<__ClockTask>()
+    let atEnd = mutableListOf<() -> Unit>()
+
+    fn epochMillis(): Int = startMillis + nanos / 1_000_000
+
+    // (The functions from here to sleep are called with the guard held)
+
+    fn addBusy() {
+        busy += 1
+    }
+
+    // A task starts to wait. If it was the last one, the clock goes to the next moment a task waits for
+    fn addIdle() {
+        busy -= 1
+        if busy > 0 || stopped {
+            return
+        }
+        var next: __ClockWait? = null
+        var nextAt = 0
+        for w in waits {
+            let at = w.deadline ?? continue
+            // (The block's own wait comes after the others for the same moment)
+            if next == null || at < nextAt || (at == nextAt && next.main && !w.main) {
+                next = w
+                nextAt = at
+            }
+        }
+        if next != null {
+            if nextAt > nanos {
+                nanos = nextAt
+            }
+            next.wake(true)
+        }
+    }
+
+    // Waits until something wakes [w], or its moment comes
+    fn park(w: __ClockWait) {
+        waits.add(w)
+        addIdle()
+        while !w.woken {
+            __conditionWait(w.condition, -1)
+        }
+    }
+
+    // A wait that ends [wait] nanoseconds from now, or only when it's woken
+    fn newWait(wait: Int?): __ClockWait = __ClockWait(this, if wait == null { null } else { nanos + (if wait < 0 { 0 } else { wait }) }, __taskId() == mainTask)
+
+    fn removeWait(w: __ClockWait) {
+        waits.remove(w)
+    }
+
+    // Fails in a task that the end of the block stops
+    fn checkRunning() {
+        if stopped && __taskId() != mainTask {
+            panic(STOPPED)
+        }
+    }
+
+    fn sleep(wait: Int) {
+        __guarded({
+            checkRunning()
+            park(newWait(wait))
+            checkRunning()
+        })
+    }
+
+    // The block has ended: whatever waits is woken, and stops
+    fn stop() {
+        for action in atEnd {
+            action()
+        }
+        __guarded({
+            stopped = true
+            for w in waits.toList() {
+                w.wake(false)
+            }
+        })
+    }
+
+    // Waits until its tasks have ended: the errors of those that nothing awaited
+    fn awaitTasks(): List<String> {
+        let errors = mutableListOf<String>()
+        var i = 0
+        while true {
+            __lock(CLOCKS.guard)
+            let task = if i < tasks.size { tasks[i] } else { null }
+            __unlock(CLOCKS.guard)
+            if task == null {
+                return errors
+            }
+            i += 1
+            let handle = task.handle
+            if handle != null {
+                let error = __join(handle)
+                if error != null && !task.awaited && !__stoppedWithClock(error) {
+                    errors.add(error)
+                }
+            }
+        }
+    }
+}
+
+// A task's wait on [clock], until [deadline] if there's one
+class __ClockWait(let clock: __Clock, let deadline: Int?, let main: Bool) {
+    let condition = __conditionNew(CLOCKS.guard)
+    var woken = false
+    var timedOut = false
+    // The other list it's in: a condition's, or the task's it waits for
+    var alsoIn: MutableList<__ClockWait>? = null
+
+    // Ends the wait, with the guard held: false if it had ended already
+    fn wake(byClock: Bool): Bool {
+        if woken {
+            return false
+        }
+        woken = true
+        timedOut = byClock
+        clock.removeWait(this)
+        alsoIn?.remove(this)
+        clock.addBusy()
+        __conditionNotify(condition, false)
+        return true
+    }
+}
+
+// A task on [clock]
+class __ClockTask(let clock: __Clock) {
+    var handle: Any? = null
+    var awaited = false
+    protected var done = false
+    protected let waiting = mutableListOf<__ClockWait>()
+
+    fn isDone(): Bool {
+        let result = mutableListOf<Bool>()
+        __guarded({ result.add(done) })
+        return result[0]
+    }
+
+    // At the start of the task, in it
+    fn begin() {
+        __guarded({ CLOCKS.byTask[__taskId()] = clock })
+    }
+
+    // At its end, in it
+    fn end() {
+        __guarded({
+            CLOCKS.byTask.remove(__taskId())
+            done = true
+            for w in waiting.toList() {
+                w.wake(false)
+            }
+            clock.addIdle()
+        })
+    }
+
+    // Waits for it to end. (A task that isn't on its clock waits for the thread instead)
+    fn await() {
+        let mine = __clock()
+        __guarded({
+            awaited = true
+            if mine == clock && !done {
+                clock.checkRunning()
+                let w = clock.newWait(null)
+                w.alsoIn = waiting
+                waiting.add(w)
+                clock.park(w)
+                clock.checkRunning()
+            }
+        })
+    }
+}
+
+// The task that a task on a clock is about to start, or null for a task on no clock
+fn __newClockTask(): __ClockTask? {
+    let clock = __clock() ?? return null
+    let task = __ClockTask(clock)
+    __guarded({
+        clock.checkRunning()
+        clock.addBusy()
+        clock.tasks.add(task)
+    })
+    return task
+}

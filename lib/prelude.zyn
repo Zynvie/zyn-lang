@@ -2316,3 +2316,163 @@ fn __fake5<A, B, C, D, E, R>(f: (A, B, C, D, E) -> R): (List<Any?>) -> Any? = { 
 fn __fake6<A, B, C, D, E, F, R>(f: (A, B, C, D, E, F) -> R): (List<Any?>) -> Any? = { a ->
     f(__unchecked<A>(a[0]), __unchecked<B>(a[1]), __unchecked<C>(a[2]), __unchecked<D>(a[3]), __unchecked<E>(a[4]), __unchecked<F>(a[5]))
 }
+
+// ---- Traced calls (zyn run --trace) ----
+
+// A call that a traced program is in. [shown] once its line is out: it made calls of its own, or something was printed
+class __TracedCall(let id: Int, let text: String) {
+    var shown = false
+}
+
+// The traced calls that a task is in, innermost last. [label] starts its lines
+class __Tracing(let label: String) {
+    let calls = mutableListOf<__TracedCall>()
+    var lastId = 0
+    // While a line is made and written: calls that this makes (a toString()) aren't traced
+    var busy = false
+
+    fn line(text: String) {
+        eprintln("{label}{"  ".repeat(calls.size)}{text}")
+    }
+
+    // The calls inside the call [now] that an error ended (0: every call)
+    fn settle(now: Int) {
+        while calls.isNotEmpty() && calls.last().id != now {
+            line("{calls.removeLast().text} failed")
+        }
+    }
+
+    // The innermost call's line, before anything else comes out. It waited, as its result goes on it if nothing does
+    fn showPending() {
+        if calls.isEmpty() || calls.last().shown {
+            return
+        }
+        let call = calls.removeLast()
+        line(call.text)
+        call.shown = true
+        calls.add(call)
+    }
+}
+
+private let __traceLock = __lockNew()
+private let __tracings = mutableMapOf<Int, __Tracing>()
+private let __mainTask = __taskId()
+
+fn __tracing(): __Tracing {
+    let task = __taskId()
+    __lock(__traceLock)
+    var found = __tracings[task]
+    if found == null {
+        let others = __tracings.keys.count({ t -> t != __mainTask })
+        found = __Tracing(if task == __mainTask { "" } else { "[task {others + 1}] " })
+        __tracings[task] = found
+    }
+    __unlock(__traceLock)
+    return found
+}
+
+// A traced function is called, inside the call [now] (0: none). [kind] is 0 for a function, and 1 for one on a value,
+// args[0]; 2 and 3 for a property that's read, and one that's read on a value; 4 and 5 for one that's set. The call's
+// number, or 0 if it isn't traced
+fn __traceCall(now: Int, name: String, kind: Int, args: List<Any?>): Int {
+    let t = __tracing()
+    if t.busy {
+        return 0
+    }
+    t.busy = true
+    t.settle(now)
+    t.showPending()
+    let on = if kind % 2 == 1 { "{__tracedValue(args[0], 80)}." } else { "" }
+    let given = if kind % 2 == 1 { args.drop(1) } else { args }
+    let text = if kind < 2 {
+        "{on}{name}({given.map({ a -> __tracedValue(a, 80) }).joinToString(", ")})"
+    } else if kind < 4 {
+        on + name
+    } else {
+        "set {on}{name} = {__tracedValue(given[0], 80)}"
+    }
+    t.lastId += 1
+    t.calls.add(__TracedCall(t.lastId, text))
+    t.busy = false
+    return t.lastId
+}
+
+// The call [id] ended, with [value] if it [gives] one that isn't Unit
+fn __traceReturn(id: Int, gives: Bool, value: Any?): Unit {
+    let t = __tracing()
+    t.busy = true
+    t.settle(id)
+    let call = t.calls.removeLast()
+    let shown = if gives { __tracedValue(value, 80) } else { "Unit" }
+    if shown != "Unit" {
+        t.line("{call.text} = {shown}")
+    } else if !call.shown {
+        t.line(call.text)
+    }
+    t.busy = false
+}
+
+// Before something is printed, or an error is shown: what the trace has so far
+fn __tracePending(now: Int): Unit {
+    let t = __tracing()
+    if t.busy {
+        return
+    }
+    t.busy = true
+    t.settle(now)
+    t.showPending()
+    t.busy = false
+}
+
+// A value on one line, cut where it's longer than about [room] characters
+fn __tracedValue(value: Any?, room: Int): String {
+    if value is String {
+        let cut = value.length > room
+        let text = __oneLine(if cut { value.take(room) } else { value }).replace("\"", "\\\"")
+        return "\"{text}{if cut { "..." } else { "" }}\""
+    }
+    if value is Char {
+        return "'{__oneLine("{value}")}'"
+    }
+    if value is List<Any?> {
+        let sb = StringBuilder()
+        for i, item in value {
+            if i > 0 {
+                sb.append(", ")
+            }
+            if sb.length >= room {
+                sb.append("... {value.size - i} more")
+                break
+            }
+            let left = room - sb.length
+            sb.append(__tracedValue(item, if left > 10 { left } else { 10 }))
+        }
+        return "[{sb}]"
+    }
+    if value is Map<Any?, Any?> {
+        let sb = StringBuilder()
+        var i = 0
+        for key, item in value {
+            if i > 0 {
+                sb.append(", ")
+            }
+            if sb.length >= room {
+                sb.append("... {value.size - i} more")
+                break
+            }
+            let left = room - sb.length
+            sb.append(__tracedValue(key, 20)).append(": ").append(__tracedValue(item, if left > 10 { left } else { 10 }))
+            i += 1
+        }
+        return if i == 0 { "[:]" } else { "[{sb}]" }
+    }
+    var text = ""
+    let failure = __catch({ text = "{value}" })
+    if failure != null {
+        return "<toString() failed: {__oneLine(failure).take(room)}>"
+    }
+    return if text.length > room { __oneLine(text.take(room)) + "..." } else { __oneLine(text) }
+}
+
+fn __oneLine(text: String): String =
+    text.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")

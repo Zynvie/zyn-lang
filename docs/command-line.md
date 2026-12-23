@@ -48,6 +48,7 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 |---|---|---|
 | `--jvm` | `run`, `test` | Compile to JVM bytecode and run that, instead of interpreting |
 | `--full-trace` | `run`, `test`, `build` | Runtime errors show the calls inside the standard library too: see [stack traces](errors.md#stack-traces) |
+| `--trace` | `run`, `test` | Shows every call of the program's functions as it happens, and what it gave. `--trace=total,Account` shows only those of `total` and of the type `Account`: see [seeing every call](errors.md#seeing-every-call) |
 | `--strict` | `run`, `test`, `build`, `check` | Warnings are errors: stop with exit code 65 if there are any (see [strict mode](projects.md#strict-mode)) |
 | `--unchecked` | `run`, `test`, `build` | Leave out the checks of [`where` conditions](functions.md#where-conditions) |
 | `--only "name"` | `test`, `bench` | Run only the test (or bench) with this name (for tests in a project without a file: wherever it is) |

@@ -28,6 +28,8 @@ println("That took {took.format()}")
 
 `measureTime` uses a clock that only ever goes forward, so it stays right even if the computer's clock is changed while it runs.
 
+Tests of code that waits or asks for the time can use a clock of their own, which they move by hand: see [Time in tests](testing.md#time-in-tests).
+
 ## Lengths of time
 
 A `Duration` is a length of time, down to the nanosecond. Make one from a number with a unit (`90.seconds`): `nanoseconds`, `microseconds`, `milliseconds`, `seconds`, `minutes`, `hours` or `days`; work with them using `+`, `-`, `*`, `/` and comparisons, and turn them back into numbers:

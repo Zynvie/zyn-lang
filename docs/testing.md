@@ -214,7 +214,7 @@ Classes and functions can't be made: a property test that names one is a compile
 
 ## Fakes
 
-Code that talks to the outside world (a clock, a mail server, a database) is easier to test through an interface, with a stand-in for it in tests. `fake<Clock>(...)` makes one without writing a class: each method you name runs the function you give for it, and every call is kept:
+Code that talks to the outside world (a mail server, a database, a sensor) is easier to test through an interface, with a stand-in for it in tests. `fake<Clock>(...)` makes one without writing a class: each method you name runs the function you give for it, and every call is kept:
 
 ```zyn test
 interface Clock {
@@ -256,6 +256,71 @@ test "welcomes everyone it can" {
 ```
 
 Any interface declared at the top level of a file can be faked, generic ones too (`fake<Store<User>>(...)`). In an editor, completion inside `fake<Clock>(` lists the methods to give.
+
+## Time in tests
+
+Code that waits makes tests slow, and code that asks for the time gives a different answer each day. In `withClock` from `std.time` the clock stands still, and `advance` moves it, so three hours take no time:
+
+```zyn test
+import std.concurrent.{every}
+import std.time.{advance, hours, withClock}
+
+test "the job runs every hour" {
+    withClock {
+        var runs = 0
+        every(1.hours) { runs += 1 }
+        advance(3.hours)
+        assert(runs == 3)
+    }
+}
+```
+
+`advance` stops at each moment that something waits for, in order, and lets it go on at exactly that time. It returns once everything that went on is waiting again or done, so the test always sees the same state.
+
+The block and the tasks it starts all go by this clock: `now()`, `today()`, `sleep` and `measureTime`, and `every`, `daily`, `timeout`, `retry` and waiting with a timeout from `std.concurrent`. The rest of the program keeps the real one. The clock starts at the time it is, or where you say:
+
+```zyn test
+import std.time.{advance, days, today, withClock, Date}
+
+data Offer(name: String, ends: Date)
+
+fn Offer.isOpen(): Bool = today() <= ends
+
+test "an offer ends after its last day" {
+    let offer = Offer("Spring sale", Date(2026, 3, 31))
+    withClock(Date(2026, 3, 30).at(12, 0).toInstant()) {
+        assert(offer.isOpen())
+        advance(1.days)
+        assert(offer.isOpen())
+        advance(1.days)
+        assert(!offer.isOpen())
+    }
+}
+```
+
+A `sleep` in the block itself moves the clock too, and so does waiting for a task that sleeps: when every task waits, the clock goes to the next moment one of them waits for. Code can be tested as it is:
+
+```zyn test
+import std.concurrent.{retry}
+import std.time.{measureTime, minutes, withClock}
+
+test "retry waits longer each time" {
+    withClock {
+        var tries = 0
+        let took = measureTime {
+            retry(4, {
+                tries += 1
+                assert(tries == 4)
+            }, delay = 1.minutes)
+        }
+        assertEq(took, 7.minutes)
+    }
+}
+```
+
+When the block ends, the jobs and tasks that still wait are stopped. If a task failed and nothing awaited it, `withClock` fails with its error.
+
+Only waiting that goes through the standard library counts. A task that waits for a program, for input or for an answer from the network is busy, and the clock stands still until it's done.
 
 ## Examples in doc comments
 

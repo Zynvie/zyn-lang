@@ -217,6 +217,8 @@ fn main() {
 
 A run that fails writes its error to stderr, and the next run still happens. Runs of a job never overlap: one that takes longer than the interval makes the job skip the turns it missed instead of catching up. On Ctrl+C or SIGTERM no more runs start, and one that's going on gets up to 30 seconds to finish before the program's [`onShutdown`](files.md#shutting-down-cleanly) blocks run.
 
+A test doesn't have to wait for a job: with [`withClock`](testing.md#time-in-tests), `advance(3.hours)` takes no time.
+
 ## In each backend
 
 Natively and on the JVM, tasks are threads that run at the same time on every core. `zyn run` runs tasks too, and they wait for programs, input and `sleep` at the same time, but the interpreter runs the code of one task at a time, switching between them often: a program gives the same results, but only gets faster from tasks once it's built.

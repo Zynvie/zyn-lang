@@ -38,9 +38,11 @@
 import std.fs.{deleteFile, fileExists, isDirectory, listFiles, makeDirectory, parentPath, readFile, writeFile}
 import std.math.{maxOf}
 import std.process.{CommandResult, runAttached, runCommand}
+import std.random.{randomInt}
 import std.system.{env, executablePath, exit}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
+import tracing.{tracedNames}
 import report.{sources, formatError, catchingErrors, StopError, formatted, fullTrace}
 import deps.{Classpaths, projectClasspaths, expandClasspath, pathSeparator}
 import maven.{resolveAgain, dependencyTree, scopeOf, DepNode, label, conflictKey, outdatedLibraries, currentLock, lockPlace, localRepository}
@@ -58,7 +60,7 @@ import syntax.ast.{Stmt, nextId}
 import syntax.token.{Pos}
 import gen.native.{NativeCompiler, programFiles}
 import gen.jvm.{JvmCompiler, jvmClassName}
-import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText}
+import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText, newFolderIn, nowReady, readyIn}
 import check.java.{jdkCommand}
 import check.suggest.{didYouMean}
 import format.{format}
@@ -162,7 +164,7 @@ fn command(given0: List<String>) {
     if traced || env("ZYN_FULL_TRACE") == "1" {
         fullTrace = true
     }
-    let all = if traced { withoutFirst(given0, "--full-trace") } else { given0 }
+    let all = withoutTrace(if traced { withoutFirst(given0, "--full-trace") } else { given0 })
     let unchecked = match all[0] {
         "build", "test" -> all.contains("--unchecked")
         "run" -> flagBeforeFile(all, "--unchecked")
@@ -333,6 +335,28 @@ fn flagBeforeFile(args: List<String>, flag: String): Bool {
     return false
 }
 
+// [args] without --trace, or --trace=NAMES: a traced program shows the calls of its functions as they happen
+fn withoutTrace(args: List<String>): List<String> {
+    if !["run", "test"].contains(args[0]) {
+        return args
+    }
+    for i, a in args {
+        if a.endsWith(".zyn") && args[0] == "run" {
+            break
+        }
+        if a == "--trace" || a.startsWith("--trace=") {
+            let names = a.drop("--trace=".length).split(",").map({ n -> n.trim() }).filter({ n -> n != "" })
+            if a != "--trace" && names.isEmpty() {
+                eprintln("Error: --trace= needs the names of functions or types, like --trace=total,Account")
+                exit(64)
+            }
+            tracedNames = names
+            return args.take(i) + args.drop(i + 1)
+        }
+    }
+    return args
+}
+
 // [list] without the first [item]
 fn withoutFirst(list: List<String>, item: String): List<String> {
     let i = list.indexOf(item)
@@ -366,7 +390,8 @@ let USAGE = [
     "       zyn project [FOLDER] [-Pkey=value]",
     "       zyn -C FOLDER ...  (as if started in FOLDER)",
     "(--strict, with run, test, build or check: warnings are errors. --unchecked, with run, test or build: where",
-    "conditions aren't checked while the program runs. --full-trace, with the same: errors show the standard library's calls.)",
+    "conditions aren't checked while the program runs. --full-trace, with the same: errors show the standard library's calls.",
+    "--trace or --trace=NAMES, with run or test: shows the calls of the program's functions, or of those named.)",
     "(In a project, a folder with a build.zyn, FILE can be left out. With modules, zyn build :NAME, zyn run :NAME and",
     "the other project commands work on the module NAME.)",
 ].joinToString("\n")
@@ -1286,7 +1311,13 @@ fn runZyn(given: List<String>, folder: String): Int {
     let seed = seedFlag
     let withSeed = if seed != null && given[0] == "test" { [given[0], "--seed", "{seed}"] + withUpdate.drop(1) } else { withUpdate }
     let withTries = if triesFlag != 100 && given[0] == "test" { [given[0], "--tries", "{triesFlag}"] + withSeed.drop(1) } else { withSeed }
-    let args = if fullTrace && ["build", "test", "run"].contains(given[0]) { [given[0], "--full-trace"] + withTries.drop(1) } else { withTries }
+    let withFull = if fullTrace && ["build", "test", "run"].contains(given[0]) { [given[0], "--full-trace"] + withTries.drop(1) } else { withTries }
+    let names = tracedNames
+    let args = if names != null && ["test", "run"].contains(given[0]) {
+        [given[0], if names.isEmpty() { "--trace" } else { "--trace={names.joinToString(",")}" }] + withFull.drop(1)
+    } else {
+        withFull
+    }
     return runZynWith(args, folder)
 }
 
@@ -1856,9 +1887,11 @@ fn run(args: List<String>, testMode: Bool) {
             exit(code)
         }
     }
-    let c = compileToC(program, testMode, withPaths = !testMode) ?? exit(65)
+    // (A traced program's calls are shown as they happen, so its tests run attached too)
+    let attached = !testMode || tracedNames != null
+    let c = compileToC(program, testMode, withPaths = attached) ?? exit(65)
     let exe = builtProgram(c, file, testMode)
-    if testMode {
+    if !attached {
         // Captured, to show the line of code after each failure's location, as zyn test does
         let r = runCaptured(exe)
         print(withCodeLines(r.output))
@@ -1876,22 +1909,33 @@ fn run(args: List<String>, testMode: Bool) {
 
 // The executable for the C [c] of [file], built unless it's the same as the last time
 fn builtProgram(c: CProgram, file: String, testMode: Bool): String {
-    let dir = "{zynHome()}/run/{hashName(absolutePath(file))}" + if testMode { "-test" } else { "" }
-    let exe = "{dir}/program" + if onWindows() { ".exe" } else { "" }
-    if !fileExists(exe) || readFile("{dir}/program.c") != Ok(c.text) {
-        // Without the old executable, a failed build can't leave it next to the new C
-        if fileExists(exe) {
-            deleteFile(exe)
-        }
-        let problem = buildExecutable(c, dir, exe, null)
-        if problem != null {
-            eprintln(problem.message)
-            exit(problem.exitCode)
-        }
-        // (A big program was built from several files instead)
-        writeFileIfChanged("{dir}/program.c", c.text)
+    let kind = (if testMode { "-test" } else { "" }) + (if tracedNames != null { "-traced" } else { "" })
+    let dir = "{zynHome()}/run/{hashName(absolutePath(file))}{kind}"
+    let ending = if onWindows() { ".exe" } else { "" }
+    // [dir]/ready names the last one that was built. Each has a name of its own, so that running the program again
+    // while it's being built, or while it's still running, doesn't get in the way
+    let last = match readFile("{dir}/ready") {
+        Ok(name) if !name.isBlank() -> "{dir}/{name.trim()}"
+        _ -> null
     }
-    return exe
+    if last != null && fileExists(last + ending) && readFile("{last}.c") == Ok(c.text) {
+        return last + ending
+    }
+    let name = "program-{randomInt(1_000_000_000)}"
+    let problem = buildExecutable(c, dir, "{dir}/{name}{ending}", null, name)
+    if problem != null {
+        eprintln(problem.message)
+        exit(problem.exitCode)
+    }
+    // (A big program was built from several files instead)
+    writeFileIfChanged("{dir}/{name}.c", c.text)
+    writeFile("{dir}/ready", name)
+    if last != null {
+        // (On Windows, one that's still running stays)
+        deleteFile(last + ending)
+        deleteFile("{last}.c")
+    }
+    return "{dir}/{name}{ending}"
 }
 
 fn runCaptured(exe: String): CommandResult {
@@ -2420,18 +2464,20 @@ fn compileForJvm(target: Program, checked: Checked): JvmBuild {
             all.append(" //{l.line}\n")
         }
     }
-    let out = "{zynHome()}/jvm-run/{hashName(all.toString())}"
-    let classes = "{out}/classes"
-    if !fileExists("{out}/done") {
-        match compileJava(checked.checker.loader.java, javaFiles, out, [runtime] + target.classpath, release) {
-            Ok(_) -> writeFile("{out}/done", "").unwrap()
-            Err(message) -> {
-                eprintln("Error: javac couldn't compile the generated Java (a bug in the compiler):\n{message}")
-                exit(70)
-            }
+    let dir = "{zynHome()}/jvm-run/{hashName(all.toString())}"
+    let made = readyIn(dir)
+    if made != null {
+        return JvmBuild(runtime, "{made}/classes", mainClass)
+    }
+    let out = newFolderIn(dir)
+    match compileJava(checked.checker.loader.java, javaFiles, out, [runtime] + target.classpath, release) {
+        Ok(_) -> nowReady(dir, out).unwrap()
+        Err(message) -> {
+            eprintln("Error: javac couldn't compile the generated Java (a bug in the compiler):\n{message}")
+            exit(70)
         }
     }
-    return JvmBuild(runtime, classes, mainClass)
+    return JvmBuild(runtime, "{out}/classes", mainClass)
 }
 
 // Ends the command unless the Java zyn uses (JAVA_HOME's, or else the PATH's) is at least the [version] the project

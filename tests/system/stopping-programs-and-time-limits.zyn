@@ -34,7 +34,9 @@ fn main() {
 
     let took = measureTime {
         println(runCommand(["sleep", "60"], limit = 100.milliseconds))
-        println(runCommand(["sh", "-c", "sleep 3 & echo hi"], limit = 100.milliseconds))
+        // (A program that it left running still has its output. On the JVM, that's only noticed if the first one doesn't
+        // end at once: Java itself closes the output then)
+        println(runCommand(["sh", "-c", "sleep 3 & echo hi; sleep 0.4"], limit = 800.milliseconds))
         println(runAttached(["sleep", "60"], limit = 100.milliseconds))
     }
     println(took < 20.seconds)

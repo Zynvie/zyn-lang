@@ -5,6 +5,7 @@ import syntax.ast.{Stmt}
 import report.{catchingErrors, StopError, formatted}
 import check.modules.{ModuleLoader}
 import interp.interpreter.{Interpreter, TestResult}
+import tracing.{tracedNames}
 
 // What running a program did: its exit code, and its output if it was kept
 data Ran(exitCode: Int, output: String)
@@ -15,6 +16,7 @@ data Ran(exitCode: Int, output: String)
 fn interpret(loader: ModuleLoader, program: List<Stmt>, prelude: List<Stmt>, file: String, testMode: Bool, programArgs: List<String>, capture: Bool, prepare: (Interpreter) -> Unit = { _ -> }): Ran {
     let interpreter = Interpreter(loader)
     interpreter.programArgs = programArgs
+    interpreter.tracing = tracedNames != null
     prepare(interpreter)
     let out = StringBuilder()
     if capture {
@@ -50,6 +52,7 @@ fn afterTasks(code: Int, interpreter: Interpreter): Int {
 }
 
 fn failed(e: StopError, interpreter: Interpreter): Int {
+    interpreter.traceSoFar(0)
     interpreter.errorOutput(e.formatted() + "\n")
     return if e.kind == "Runtime error" || e.kind == "Panic" || e.kind == "Assertion failed" { 70 } else { 65 }
 }

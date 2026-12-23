@@ -1,0 +1,17 @@
+// A server in a withClock doesn't hold its clock up, and stops with it
+import std.concurrent.{every}
+import std.http.{httpGet, startServer, HttpResponse}
+import std.time.{advance, seconds, withClock}
+
+fn main() {
+    withClock {
+        var beats = 0
+        every(10.seconds) { beats += 1 }
+        let server = startServer(0, { r -> HttpResponse(200, "beats {beats}") }).unwrap()
+        println(httpGet(server.url()).unwrap().body)
+        advance(30.seconds)
+        println(httpGet(server.url()).unwrap().body)
+        println("end")
+    }
+    println("ended")
+}

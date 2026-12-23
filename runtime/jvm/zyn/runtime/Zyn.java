@@ -25,11 +25,54 @@ public final class Zyn {
 
     // ---- Printing ----------------------------------------------------------
 
-    public static void print(String text) { output.accept(text); }
+    public static void print(String text) {
+        traceSoFar(traced());
+        output.accept(text);
+    }
     /** Shows what was printed so far, before the program stops. */
     public static void flush() { STDOUT.flush(); }
-    public static void println(String text) { output.accept(text + "\n"); }
-    public static void println() { output.accept("\n"); }
+    public static void println(String text) { print(text + "\n"); }
+    public static void println() { print("\n"); }
+
+    // ---- Traced calls (zyn run --trace) --------------------------------------
+
+    /** Shows the calls made so far, before anything else is printed. Null unless the program is traced. */
+    public static java.util.function.LongConsumer showTrace = null;
+    /** The traced call that each thread is in (0: none), and whether it's showing the trace. */
+    private static final ThreadLocal<long[]> TRACED = ThreadLocal.withInitial(() -> new long[2]);
+
+    public static long traced() { return showTrace == null ? 0 : TRACED.get()[0]; }
+    public static void traced(long call) { TRACED.get()[0] = call; }
+
+    static void traceSoFar(long now) {
+        if (showTrace == null) return;
+        long[] mine = TRACED.get();
+        if (mine[1] != 0) return;
+        mine[1] = 1;
+        try {
+            showTrace.accept(now);
+        } finally {
+            mine[1] = 0;
+        }
+    }
+
+    /** The objects being shown on this thread, the innermost last. */
+    private static final ThreadLocal<java.util.ArrayList<Object>> SHOWING = ThreadLocal.withInitial(java.util.ArrayList::new);
+
+    /** Starts showing [object] with its fields, or false if it's being shown already: it's inside itself. */
+    public static boolean startShowing(Object object) {
+        java.util.ArrayList<Object> showing = SHOWING.get();
+        for (Object outer : showing) {
+            if (outer == object) return false;
+        }
+        showing.add(object);
+        return true;
+    }
+
+    public static void endShowing() {
+        java.util.ArrayList<Object> showing = SHOWING.get();
+        showing.remove(showing.size() - 1);
+    }
 
     /** How values print, matching the interpreter: lists as [1, 2], maps as [a: 1] (or [:] when empty). */
     public static String str(Object value) {
@@ -496,6 +539,7 @@ public final class Zyn {
         } catch (InvocationTargetException wrapped) {
             Throwable e = wrapped.getCause();
             if (e instanceof ZynExit exit) return exit.code;
+            traceSoFar(0);
             errors.println(describe(e));
             return 70;
         } catch (ReflectiveOperationException e) {
@@ -514,6 +558,7 @@ public final class Zyn {
             program.getMethod("zyn$testInit").invoke(null);
             names = (String[]) program.getMethod("zyn$testNames").invoke(null);
         } catch (InvocationTargetException wrapped) {
+            traceSoFar(0);
             errors.println(describe(wrapped.getCause()));
             return 70;
         } catch (ReflectiveOperationException e) {
@@ -719,6 +764,8 @@ public final class Zyn {
         String cls = frame.getClassName();
         String simple = cls.substring(cls.lastIndexOf('.') + 1);
         String method = frame.getMethodName();
+        // (With --trace, a function's own code is in a method inside the one that shows the call)
+        if (method.endsWith("$traced")) method = method.substring(0, method.length() - 7);
         if (method.equals("zyn$run") || method.equals("zyn$initialized") || method.equals("<clinit>") || method.equals("zyn$testNames")) return null;
         // What reads a property that may not have a value yet
         if (method.startsWith("zyn$get$")) return null;

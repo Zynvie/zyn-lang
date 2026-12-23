@@ -124,6 +124,7 @@ _Noreturn void zs_fn___exit__i(int64_t code, int line) { zs_fn_exit__i(code, lin
 
 void zs_fn___eprint__s(ZynString* text, int line) {
     (void)line;
+    zyn_trace_so_far(zyn_traced);
     fflush(stdout); // keeps the order of what was printed
     fwrite(text->data, 1, (size_t)text->len, stderr);
     fflush(stderr);
@@ -134,6 +135,7 @@ void zs_fn___eprint__s(ZynString* text, int line) {
 /* Shows what was printed so far (a prompt, say) before waiting for input. On Windows, the input is read as bytes,
  * so "\r\n" isn't turned into "\n" and readInput(n) reads exactly n bytes, as everywhere else. */
 static void start_reading(void) {
+    zyn_trace_so_far(zyn_traced);
     static bool started = false;
     fflush(stdout);
     if (!started) {

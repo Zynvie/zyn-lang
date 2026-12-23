@@ -5,6 +5,7 @@
 
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{RUN_MAIN, labels, isDeclaration, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, text}
+import tracing.{TracedFn, tracedFn, tracedTest}
 import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, traceFnName, isStdCode}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
@@ -95,6 +96,8 @@ class Frame(let name: String, var scope: Env, var pos: Pos) {
 class Running(let name: String, var pos: Pos) {
     // Left out of traces: the top level calling main, or a task starting
     var quiet = false
+    // zyn run --trace: the call's number, as __traceCall gave it
+    var traced = 0
 }
 
 // The result of one test block. [error] is the failure, or null if it passed
@@ -178,6 +181,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     var debugger: DebugHooks? = null
     // zyn test --coverage: where the lines that run are noted
     var coverage: Coverage? = null
+    // zyn run --trace: calls are shown (see tracing.zyn), those of the functions here, by name and place
+    var tracing: Bool = parent?.tracing ?? false
+    let tracedDecls: MutableMap<String, FnNode> = parent?.tracedDecls ?? mutableMapOf<String, FnNode>()
     // The functions running, outermost first (only kept for a debugger)
     let frames = mutableListOf<Frame>()
     // How many runCatching calls the code running is in
@@ -212,6 +218,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         trace[0].quiet = true
         let ran = runCatching({ catchingErrors({ callValue(action, [], pos, []) }) })
         debugger?.taskEnded(this)
+        traceSoFar(0)
         turns.give()
         return match ran {
             Ok(result) -> match result {
@@ -381,7 +388,10 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     }
                     // (The top level's own calls, before the tests, aren't part of their traces)
                     trace[0].pos = Pos(0, 0, "")
+                    let shown = if tracing { tracedTest(name) } else { null }
+                    let id = if shown != null { tracer("__traceCall", [0, shown.name, shown.kind, anyList([])]) } else { null }
                     trace.add(Running("test \"{name}\"", at))
+                    trace[1].traced = if id is Int { id } else { 0 }
                     // beforeEach runs first, as part of the test; afterEach runs after it whatever happened
                     let before = globals.values["__beforeEach"]
                     let after = globals.values["__afterEach"]
@@ -394,6 +404,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                     ran = match ran {
                         Err(e) -> Err(unwound(e, 0))
                         _ -> ran
+                    }
+                    if ran is Ok && id is Int {
+                        tracer("__traceReturn", [id, false, null])
                     }
                     dropFrames(depth)
                     dropTrace(1)
@@ -431,6 +444,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         here = globals
         callDepth = 0
         flow = 0
+        showing.clear()
         dropFrames(minOf(frames.size, 1))
         dropTrace(1)
     }
@@ -1059,7 +1073,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             group.functions.add(ExtFn(decl, typeParamScope(here, decl.typeParams)))
             return
         }
-        let f = Fn(UserFn(decl.name, decl.params, false, decl.returnType, decl.body, decl.expressionBody, typeParamScope(here, decl.typeParams)))
+        let f = userFn(decl, typeParamScope(here, decl.typeParams))
         define(here, decl.name, f, false, decl.pos, null)
         // The check of a where condition, called from other files without an import
         if isHiddenName(decl.name) {
@@ -1162,9 +1176,66 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         return null
     }
 
+    // [d] as a value, that runs in [closure]
+    fn userFn(d: FnNode, closure: Env): Fn {
+        if tracing {
+            tracedDecls["{d.name} {d.body.pos}"] = d
+        }
+        return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, closure))
+    }
+
+    // ---- Traced calls (zyn run --trace) ----
+
+    // How the call of a function is shown, or null if it isn't: see tracing.zyn
+    fn tracedAs(name: String, body: Block, closure: Env): TracedFn? {
+        let d = tracedDecls["{name} {body.pos}"] ?? return null
+        let owner = closure.ownerClass
+        if owner != null {
+            return tracedFn(d, owner.name, true)
+        }
+        let on = d.receiver ?? return tracedFn(d, null, false)
+        let type = match on {
+            NamedType(n, _, _, _) -> n
+            _ -> ""
+        }
+        var env: Env? = closure
+        var named: Slot? = null
+        while env != null && named == null {
+            named = env.values[type]
+            env = env.parent
+        }
+        return tracedFn(d, type, named?.value is ZClass)
+    }
+
+    // The traced call that's running (0: none)
+    fn tracedNow(): Int {
+        for i in (0..<trace.size).reversed() {
+            if trace[i].traced != 0 {
+                return trace[i].traced
+            }
+        }
+        return 0
+    }
+
+    // Calls one of the prelude's functions that write the trace. (Where the program is, for an error's stack trace,
+    // stays as it is)
+    fn tracer(name: String, args: List<Any?>): Any? =
+        callValue(prelude.values[name]?.value, args, trace[trace.size - 1].pos, [])
+
+    // Before something else is shown: the calls so far, inside the call [now]
+    fn traceSoFar(now: Int) {
+        // (An error may have left the calls it ended counted)
+        let depth = callDepth
+        if tracing && prelude.values.containsKey("__tracePending") {
+            callDepth = 0
+            tracer("__tracePending", [now])
+            callDepth = depth
+        }
+    }
+
     fn bindMethod(obj: Any?, m: MethodRef): Fn {
         let d = m.decl
-        return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(obj, typeParamScope(m.owner.env, d.typeParams), m.owner)))
+        return userFn(d, thisScope(obj, typeParamScope(m.owner.env, d.typeParams), m.owner))
     }
 
     fn instantiate(klass: ZClass, args: List<Any?>, pos: Pos): ZObject {
@@ -1221,11 +1292,19 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     // How objects print: their toString() method if they have one, otherwise `Dog(name=Rex, energy=10)`
+    // The objects being shown, the innermost last
+    let showing = mutableListOf<ZObject>()
+
     fn showObject(obj: ZObject): String {
         let custom = obj.klass.findMethod("toString")
         if custom != null && custom.decl.params.isEmpty() {
             return stringify(callValue(bindMethod(obj, custom), [], custom.decl.pos, []))
         }
+        // An object inside itself (a child's parent) isn't shown again
+        if showing.any({ outer -> outer == obj }) {
+            return "{obj.klass.name}(...)"
+        }
+        showing.add(obj)
         let parts = mutableListOf<String>()
         for name in obj.fields.keys {
             let b = obj.fields[name]
@@ -1233,6 +1312,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 parts.add("{name}={stringify(b.value)}")
             }
         }
+        showing.removeLast()
         return "{obj.klass.name}(" + parts.joinToString(", ") + ")"
     }
 
@@ -1282,7 +1362,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         for f in group.functions {
             let d = f.decl
             if wanted(d) {
-                return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(value, f.env, null)))
+                return userFn(d, thisScope(value, f.env, null))
             }
         }
         return null
@@ -1343,7 +1423,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let picked = chosen
                 if picked != null {
                     let d = picked.decl
-                    return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, thisScope(receiver, picked.env, null)))
+                    return userFn(d, thisScope(receiver, picked.env, null))
                 }
             }
             current = current.parent
@@ -1630,6 +1710,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         let owner = closure.ownerClass
         trace[trace.size - 1].pos = pos
         trace.add(Running(if name == "<lambda>" || name == RECEIVER_LAMBDA { "lambda" } else if owner != null { "{traceTypeName(owner.name)}.{name}" } else { traceFnName(name) }, pos))
+        let shown = if tracing { tracedAs(name, body, closure) } else { null }
+        var traced = 0
+        if shown != null {
+            // (Not the function's own frame yet: the call is in the one around it)
+            let running = trace.removeLast()
+            let values = if shown.showsReceiver() { [closure.thisValue] + args } else { args }
+            let id = tracer("__traceCall", [tracedNow(), shown.name, shown.kind, anyList(values)])
+            traced = if id is Int { id } else { 0 }
+            running.traced = traced
+            trace.add(running)
+        }
         let depth = frames.size
         if debugger != null {
             // (The program's own frame doesn't move to the prelude's code, which sets up objects as it starts)
@@ -1672,6 +1763,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         callDepth -= 1
         if returnType != null {
             checkType(returnType, result, pos, "'{name}' must return ", closure)
+        }
+        if traced != 0 {
+            tracer("__traceReturn", [traced, result != UNIT, result])
         }
         return result
     }
@@ -2426,6 +2520,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             exitedInTest = true
             err("exit({code}) was called in a test", p)
         }
+        traceSoFar(tracedNow())
         while defers.isNotEmpty() {
             let d = defers.removeLast()
             executeBlock(d.body, newEnv(d.scope))
@@ -4538,6 +4633,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let savedFrames = frames.size
                 let savedTrace = trace.size
                 let savedDefers = defers.size
+                let savedShowing = showing.size
                 catching += 1
                 let caught = catchingErrors({ callValue(action, [], p, []) })
                 catching -= 1
@@ -4552,6 +4648,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                         callDepth = savedDepth
                         dropFrames(savedFrames)
                         dropTrace(savedTrace)
+                        while showing.size > savedShowing {
+                            showing.removeLast()
+                        }
                         flow = 0
                         return e.message
                     }
@@ -4577,6 +4676,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     }
 
     fn output(text: String) {
+        if tracing {
+            traceSoFar(tracedNow())
+        }
         let c = captured
         let hook = debugger
         if c != null {
@@ -4590,6 +4692,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // What goes to stderr
     fn errorOutput(text: String) {
+        if tracing {
+            traceSoFar(tracedNow())
+        }
         let hook = debugger
         if hook != null {
             hook.output(text, true)

@@ -1,0 +1,173 @@
+// withClock: a clock that stands still until advance() moves it, in one test after another
+import std.concurrent.{awaitAll, daily, every, retry, spawn, timeout, Channel, Condition, Lock}
+import std.time.{advance, days, hours, measureTime, milliseconds, minutes, now, seconds, sleep, today, withClock, Date}
+
+let NOON = Date(2026, 3, 14).at(12, 0).toInstant()
+
+fn jobs() {
+    withClock(NOON) {
+        var runs = 0
+        let job = every(1.hours) { runs += 1 }
+        advance(3.hours)
+        println("3 hours: {runs} {job.runCount()}")
+        advance(59.minutes)
+        println("almost 4: {runs}")
+        advance(1.minutes)
+        println("4 hours: {runs}, {now()}")
+        job.cancel()
+        advance(10.hours)
+        println("cancelled: {runs}, {now()}")
+    }
+}
+
+fn order() {
+    let seen = mutableListOf<String>()
+    let lock = Lock()
+    fn note(what: String) {
+        lock.withLock { seen.add("{what}@{NOON.until(now())}") }
+    }
+    withClock(NOON) {
+        every(20.minutes) { note("a") }
+        every(30.minutes, startNow = true) { note("b") }
+        spawn {
+            sleep(45.minutes)
+            note("c")
+            sleep(10.minutes)
+            note("d")
+        }
+        advance(1.hours)
+        note("end")
+    }
+    println(seen.joinToString(" "))
+}
+
+fn waiting() {
+    withClock(NOON) {
+        println(measureTime { sleep(5.seconds) })
+        // Awaiting a task that sleeps moves the clock
+        let tasks = (1..3).map { n -> spawn { 
+            sleep(n.hours)
+            n * 10
+         } }
+        println("{awaitAll(tasks)} {NOON.until(now())}")
+        println(runCatching { timeout(2.seconds) { sleep(1.hours) } })
+        println(timeout(2.hours) { 
+            sleep(1.hours)
+            "in time"
+         })
+        var tries = 0
+        println(retry(4, {
+            tries += 1
+            if tries < 4 { panic("no") }
+            "worked after {tries}"
+        }, delay = 1.minutes))
+        println(NOON.until(now()))
+    }
+}
+
+fn channels() {
+    withClock {
+        let start = now()
+        let queue = Channel<Int>(2)
+        let producer = spawn {
+            for i in 1..5 {
+                sleep(10.milliseconds)
+                queue.send(i)
+            }
+            queue.close()
+        }
+        var sum = 0
+        queue.forEach { n ->
+            sleep(1.seconds)
+            sum += n
+        }
+        producer.await()
+        println("{sum} {start.until(now())}")
+
+        // A lock held while its task sleeps
+        let lock = Lock()
+        let a = spawn { lock.withLock { sleep(1.minutes) } }
+        let b = spawn { 
+            sleep(1.seconds)
+            lock.withLock { sleep(1.minutes) }
+         }
+        a.await()
+        b.await()
+        println(start.until(now()))
+
+        let ready = Condition(lock)
+        lock.withLock { println("signaled {ready.wait(30.seconds)}") }
+        spawn { 
+            sleep(5.seconds)
+            lock.withLock { ready.notify() }
+         }
+        lock.withLock { println("signaled {ready.wait(30.seconds)}") }
+        println(start.until(now()))
+    }
+}
+
+fn everyDay() {
+    withClock(Date(2026, 2, 27).at(12, 0).toInstant()) {
+        let dates = mutableListOf<Date>()
+        daily(at = "03:00") { dates.add(today()) }
+        advance(4.days)
+        println("{dates.size} {today().day}")
+    }
+}
+
+fn problems() {
+    println(runCatching { advance(1.seconds) })
+    println(runCatching {
+        withClock { advance(-1.seconds) }
+    })
+    println(runCatching {
+        withClock { spawn { advance(1.seconds) }.await() }
+    })
+    // A task that fails with nothing awaiting it
+    println(runCatching {
+        withClock {
+            spawn { 
+                sleep(1.seconds)
+                panic("broken")
+             }
+            advance(2.seconds)
+            println("goes on")
+        }
+    })
+    println(runCatching<Unit> {
+        withClock {
+            every(1.seconds) { sleep(1.hours) }
+            advance(2.seconds)
+            panic("the block failed")
+        }
+    })
+    // Tasks still waiting at the end stop
+    println(withClock {
+        spawn { 
+            sleep(1.hours)
+            println("never")
+         }
+        spawn { while true { sleep(1.seconds) } }
+        advance(1.minutes)
+        "done"
+    })
+}
+
+fn main() {
+    jobs()
+    order()
+    waiting()
+    channels()
+    everyDay()
+    problems()
+    let before = now()
+    // Clocks inside clocks
+    withClock(NOON) {
+        withClock(NOON + 1.days) {
+            advance(1.hours)
+            println(now())
+        }
+        println(now())
+    }
+    println(before.until(now()) < 60.seconds)
+}

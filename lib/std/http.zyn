@@ -15,7 +15,7 @@ import std.fs.{fileExists, isDirectory, readBytes}
 import std.json.{Json, decode, parseJson, toJson}
 import std.math.{maxOf}
 import std.system.{env, onShutdown}
-import std.time.{Duration, seconds}
+import std.time.{Duration, seconds, __clock, __whileIdle}
 
 // ---- Requests and responses ----
 
@@ -996,7 +996,7 @@ class HttpServer(let port: Int, protected let host: String, protected let listen
     protected fn start(handler: (HttpRequest) -> HttpResponse): Unit {
         loop = spawn({
             while !isStopped() {
-                let r = __netAccept(listener, 200)
+                let r = __whileIdle({ __netAccept(listener, 200) })
                 if r[0] == "ok" {
                     let connection = r[1].toIntOrNull() ?? -1
                     let address = r[2]
@@ -1022,6 +1022,8 @@ fn startServer(port: Int, handler: (HttpRequest) -> HttpResponse, host: String =
     }
     let server = HttpServer(r[2].toIntOrNull() ?? port, host, r[1].toIntOrNull() ?? -1, Lock(), maxBodySize)
     server.start(handler)
+    // The end of a test's withClock stops it
+    __clock()?.atEnd?.add({ server.lock.withLock({ server.stopped = true }) })
     return Ok(server)
 }
 
@@ -1098,7 +1100,7 @@ private fn firstLine(connection: Int, timeoutMillis: Int, server: HttpServer): S
     let end = __monotonicNanos() + timeoutMillis * 1_000_000
     __netSetTimeout(connection, 200)
     while true {
-        match runCatching({ __netReadLine(connection) }) {
+        match runCatching({ __whileIdle({ __netReadLine(connection) }) }) {
             Ok(line) -> return line
             Err(problem) -> {
                 if server.isStopped() {

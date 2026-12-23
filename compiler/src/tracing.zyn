@@ -1,0 +1,37 @@
+// zyn run --trace: which calls it shows, and what they're called. The interpreter, the C and the Java code all ask here,
+// so they show the same. The lines themselves are written by lib/prelude.zyn (__traceCall and __traceReturn)
+
+import report.{isStdCode, traceTypeName}
+import syntax.ast.{FnNode}
+
+// The calls to show: null for none (without --trace), empty for all of them, else only those of these functions: by name
+// (deposit), by type (Account) or both (Account.deposit)
+var tracedNames: List<String>? = null
+
+// A function whose calls are shown: its name and kind, as __traceCall takes them
+data TracedFn(name: String, kind: Int) {
+    // Whether the value it's called on is shown, as the first argument
+    fn showsReceiver(): Bool = kind % 2 == 1
+}
+
+// How [f]'s calls are shown, or null if they aren't: the program's own functions are, but not main, which they're all
+// in. [owner] is the type a method or an extension function is on. If its values are [objects], calls are shown on the
+// type (Account.deposit(5)), and otherwise on the value (Point(x=1, y=2).length())
+fn tracedFn(f: FnNode, owner: String?, objects: Bool): TracedFn? {
+    let names = tracedNames ?? return null
+    let sets = f.name.startsWith("__set_")
+    let name = if sets { f.name.substring(6) } else { f.name }
+    if name.startsWith("__") || isStdCode(f.pos.file) || (owner == null && name == "main") {
+        return null
+    }
+    let type = if owner != null { traceTypeName(owner) } else { "" }
+    let whole = if owner != null { "{type}.{name}" } else { name }
+    if names.isNotEmpty() && !names.any({ n -> n == name || n == whole || n == type }) {
+        return null
+    }
+    let property = if sets { 4 } else if f.isProperty { 2 } else { 0 }
+    return if owner != null && !objects { TracedFn(name, property + 1) } else { TracedFn(whole, property) }
+}
+
+// zyn test --trace shows each test, with its calls in it
+fn tracedTest(name: String): TracedFn? = if tracedNames != null { TracedFn("test \"{name}\"", 2) } else { null }

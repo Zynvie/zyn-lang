@@ -1,0 +1,68 @@
+// Many tasks on a withClock's clock: they sleep, take turns with locks, wait on conditions and share a channel
+import std.concurrent.{awaitAll, every, mapConcurrently, spawn, AtomicInt, Channel, Condition, Lock}
+import std.time.{advance, hours, milliseconds, now, seconds, sleep, withClock}
+
+fn main() {
+    withClock {
+        let start = now()
+        let lock = Lock()
+        var total = 0
+        // Tasks that sleep, take turns and hold the lock while asleep
+        let tasks = (1..100).map { n ->
+            spawn {
+                for i in 1..5 {
+                    sleep((n % 7 + i).milliseconds)
+                    lock.withLock {
+                        total += 1
+                        if i == 3 { sleep(1.milliseconds) }
+                    }
+                }
+                n
+            }
+        }
+        println("{awaitAll(tasks).sum()} {total}")
+        println(start.until(now()).inWholeMilliseconds() >= 100)
+
+        // Workers on a channel that's often full
+        let work = Channel<Int>(3)
+        let done = AtomicInt()
+        let workers = (1..10).map { _ ->
+            spawn {
+                work.forEach { n ->
+                    sleep(n.milliseconds)
+                    done.addAndGet(n)
+                }
+            }
+        }
+        for i in 1..200 { work.send(i % 5) }
+        work.close()
+        awaitAll(workers)
+        println(done)
+
+        // A condition with many waiting, woken one by one
+        let turn = Condition(lock)
+        var next = 0
+        let order = mutableListOf<Int>()
+        let waiting = (0..<20).map { n ->
+            spawn {
+                lock.withLock {
+                    while next != n { turn.wait(1.hours) }
+                    order.add(n)
+                    next += 1
+                    turn.notifyAll()
+                }
+            }
+        }
+        awaitAll(waiting)
+        println(order)
+
+        println([3, 1, 2].mapConcurrently({ n ->
+            sleep(n.seconds)
+            n * n
+        }))
+        var ticks = 0
+        every(1.seconds) { ticks += 1 }
+        advance(1.hours)
+        println(ticks)
+    }
+}

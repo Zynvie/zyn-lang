@@ -803,6 +803,15 @@ static void add_val(ZynBuilder* sb, ZynVal v) {
             }
             /* The name without what tells it from another file's class of that name (Box@grid) */
             zyn_sb_add_bytes(sb, k->name, (int64_t)strcspn(k->name, "@"));
+            /* An object inside itself (a child's parent) isn't shown again: Node(...) */
+            for (const ZynShowing* s = zyn_showing; s != NULL; s = s->outer) {
+                if (s->object == o) {
+                    zyn_sb_add_bytes(sb, "(...)", 5);
+                    return;
+                }
+            }
+            ZynShowing here = {o, zyn_showing};
+            zyn_showing = &here;
             zyn_sb_add_bytes(sb, "(", 1);
             bool first = true;
             for (int64_t i = 0; i < k->nfields; i++) {
@@ -815,6 +824,7 @@ static void add_val(ZynBuilder* sb, ZynVal v) {
                 add_val(sb, o->fields[i]);
             }
             zyn_sb_add_bytes(sb, ")", 1);
+            zyn_showing = here.outer;
             return;
         }
     }

@@ -210,6 +210,45 @@ The trace looks the same interpreted, as a jar and native; the jar and the nativ
 - Calls inside the standard library are left out, so the trace starts in your own code. A line at the end says how many were hidden. [`--full-trace`](command-line.md#running-programs) shows them (`zyn run --full-trace app.zyn`, `zyn test --full-trace`, or `ZYN_FULL_TRACE=1` for a built program).
 - For common errors a `hint:` line says what usually fixes it. An index out of bounds suggests `getOrNull(index)`, which gives `null` for an index that isn't in the list. A missing map key suggests `getOrDefault`, an `Int` overflow suggests `BigInt`, and `unwrap()` on an `Err` suggests `try`.
 
+## Seeing every call
+
+When a program gives the wrong answer and no error, `zyn run --trace` shows how it got there: every call of the program's functions, with its values and its result, as it happens.
+
+```zyn
+fn total(prices: List<Int>): Int {
+    var sum = 0
+    for p in prices {
+        sum = add(sum, p)
+    }
+    return sum
+}
+
+fn add(a: Int, b: Int): Int = a + b
+
+fn main() {
+    println("Total: {total([2, 3])}")
+}
+```
+
+```text
+$ zyn run --trace shop.zyn
+total([2, 3])
+  add(0, 2) = 2
+  add(2, 3) = 5
+total([2, 3]) = 5
+Total: 5
+```
+
+A call that makes no others takes one line. Otherwise the calls it makes are inside it, and its result comes after them. There's nothing to add to the program, and it works the same with `--jvm` and `--native`.
+
+- The trace goes to the error output, so `zyn run --trace app.zyn 2> trace.txt` keeps it apart from what the program prints.
+- `--trace=add` shows only the calls of `add`, `--trace=Account` those of a type's functions, and `--trace=Account.deposit` one of them. Several are separated by commas.
+- A method shows as `Account.deposit(5)`, and a function of a data type or an extension function on its value: `Point(x=1, y=2).length() = 2.23`. A property with a getter shows as `Account.label = "Bo"`, and setting one as `set Account.balance = 5`.
+- A call that an error ended shows `failed`. The calls in a [task](concurrent.md) start with `[task 1]`.
+- Long values are cut, and a [`Secret`](serialization.md#secrets) stays `***`. Lambdas, constructors and the standard library's own functions aren't shown.
+
+`zyn test --trace --only "adds up"` does the same for a test.
+
 ## Catching runtime errors
 
 A bug stops the program, but sometimes one piece of work shouldn't take everything down with it: one bad request to a server, one plugin, one file of many. `runCatching { }` runs its block and gives `Ok` with its value, or `Err` with the message of the runtime error that stopped it: a `panic`, a failed `assert`, an index out of bounds, dividing by zero:

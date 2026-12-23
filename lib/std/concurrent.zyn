@@ -11,15 +11,16 @@
 
 import std.math.{maxOf, minOf}
 import std.system.{onShutdown}
-import std.time.{Duration, sleep, today}
+import std.time.{Duration, now, sleep, today, __Clock, __ClockTask, __ClockWait, __clock, __clocked, __clockNanos, __guarded, __newClockTask, __stoppedWithClock}
 
 // ---- Tasks ----
 
 // Code running at the same time as the rest of the program, started by spawn. The program waits for its tasks to
 // end before it ends itself (unless exit() is called).
-class Task<T>(protected let handle: Any, protected let value: MutableList<T>) {
+class Task<T>(protected let handle: Any, protected let value: MutableList<T>, protected let clocked: __ClockTask? = null) {
     // Waits for the task to end and gives its value. If the task failed, this fails with the same message.
     fn await(): T {
+        clocked?.await()
         let error = __join(handle)
         if error != null {
             panic(error)
@@ -29,6 +30,7 @@ class Task<T>(protected let handle: Any, protected let value: MutableList<T>) {
 
     // Waits for the task to end: Ok with its value, or Err with the message of the error that stopped it
     fn awaitResult(): Result<T, String> {
+        clocked?.await()
         let error = __join(handle)
         if error != null {
             return Err(error)
@@ -37,7 +39,7 @@ class Task<T>(protected let handle: Any, protected let value: MutableList<T>) {
     }
 
     // True once the task has ended. Doesn't wait.
-    fn isDone(): Bool = __taskDone(handle)
+    fn isDone(): Bool = clocked?.isDone() ?? __taskDone(handle)
 }
 
 // Starts running [action] at the same time as the rest of the program, and gives the Task to await its value. An
@@ -46,15 +48,27 @@ class Task<T>(protected let handle: Any, protected let value: MutableList<T>) {
 fn spawn<T>(action: () -> T): Task<T> {
     let value = mutableListOf<T>()
     let passed = PASSED.lock.withLock({ PASSED.byTask[__taskId()] })
-    if passed == null {
+    let clocked = __newClockTask()
+    if passed == null && clocked == null {
         return Task(__spawn({ value.add(action()) }), value)
     }
     let handle = __spawn({
         let id = __taskId()
-        PASSED.lock.withLock({ PASSED.byTask[id] = passed })
-        __ensure({ value.add(action()) }, { PASSED.lock.withLock({ PASSED.byTask.remove(id) }) })
+        clocked?.begin()
+        if passed != null {
+            PASSED.lock.withLock({ PASSED.byTask[id] = passed })
+        }
+        __ensure({ value.add(action()) }, {
+            if passed != null {
+                PASSED.lock.withLock({ PASSED.byTask.remove(id) })
+            }
+            clocked?.end()
+        })
     })
-    return Task(handle, value)
+    if clocked != null {
+        clocked.handle = handle
+    }
+    return Task(handle, value, clocked)
 }
 
 // ---- Values tasks pass on ----
@@ -170,18 +184,88 @@ fn cpuCount(): Int = __cpuCount()
 // the code inside fails.
 class Lock {
     protected let handle: Any = __lockNew()
+    // The clocks of the withClock tasks waiting for it, and the clock that counts the next of them as busy already
+    protected let waiting = mutableListOf<__Clock>()
+    protected var promised: __Clock? = null
 
     // Waits until no other task holds the lock, then holds it. A task can't lock a lock it holds already.
     fn lock(): Unit {
-        __lock(handle)
+        if __clocked() {
+            lockWithClock()
+        } else {
+            __lock(handle)
+        }
     }
 
     // Holds the lock if no task does, without waiting: true if it got it
-    fn tryLock(): Bool = __tryLock(handle)
+    fn tryLock(): Bool {
+        if !__clocked() {
+            return __tryLock(handle)
+        }
+        var got = false
+        __guarded({ got = tryWithClock() })
+        return got
+    }
 
     // Lets go of the lock, so a task waiting for it can go on
     fn unlock(): Unit {
+        if __clocked() {
+            __guarded({ release() })
+        } else {
+            __unlock(handle)
+        }
+    }
+
+    // While there's a withClock: waiting for the lock lets its clock move, and whoever lets go of the lock counts the
+    // task that gets it as busy again
+    protected fn lockWithClock() {
+        let clock = __clock()
+        var got = false
+        __guarded({
+            got = tryWithClock()
+            if !got && clock != null {
+                waiting.add(clock)
+                clock.addIdle()
+            }
+        })
+        if got {
+            return
+        }
+        let error = __catch({ __lock(handle) })
+        __guarded({
+            if clock != null {
+                waiting.remove(clock)
+                clock.addBusy()
+            }
+            if error == null {
+                keepPromise()
+            }
+        })
+        if error != null {
+            panic(error)
+        }
+    }
+
+    protected fn tryWithClock(): Bool {
+        let got = __tryLock(handle)
+        if got {
+            keepPromise()
+        }
+        return got
+    }
+
+    // The task that has the lock now counts as busy itself
+    protected fn keepPromise() {
+        promised?.addIdle()
+        promised = null
+    }
+
+    protected fn release() {
         __unlock(handle)
+        if waiting.isNotEmpty() {
+            promised = waiting[0]
+            promised?.addBusy()
+        }
     }
 }
 
@@ -204,21 +288,60 @@ fn Lock.withLock<T>(action: () -> T): T {
 //     })
 class Condition(let lock: Lock) {
     protected let handle: Any = __conditionNew(lock.handle)
+    // The waits of tasks in a withClock
+    protected let clockWaits = mutableListOf<__ClockWait>()
 
     // Waits until another task calls notify() or notifyAll(), or until [timeout] has passed: false if it timed out
     fn wait(timeout: Duration? = null): Bool {
+        let clock = __clock()
+        if clock != null {
+            return waitByClock(clock, timeout)
+        }
         let millis = if timeout == null { -1 } else { maxOf(timeout.nanos / 1_000_000, 0) }
         return __conditionWait(handle, millis)
     }
 
     // Wakes one task that waits. Like wait(), it needs the lock.
     fn notify(): Unit {
-        __conditionNotify(handle, false)
+        var woken = false
+        if __clocked() {
+            __guarded({
+                if clockWaits.isNotEmpty() {
+                    woken = clockWaits[0].wake(false)
+                }
+            })
+        }
+        if !woken {
+            __conditionNotify(handle, false)
+        }
     }
 
     // Wakes every task that waits. Like wait(), it needs the lock.
     fn notifyAll(): Unit {
+        if __clocked() {
+            __guarded({
+                for w in clockWaits.toList() {
+                    w.wake(false)
+                }
+            })
+        }
         __conditionNotify(handle, true)
+    }
+
+    protected fn waitByClock(clock: __Clock, timeout: Duration?): Bool {
+        var signaled = false
+        __guarded({
+            clock.checkRunning()
+            let w = clock.newWait(timeout?.nanos)
+            lock.release()
+            w.alsoIn = clockWaits
+            clockWaits.add(w)
+            clock.park(w)
+            signaled = !w.timedOut
+        })
+        lock.lock()
+        __guarded({ clock.checkRunning() })
+        return signaled
     }
 }
 
@@ -393,10 +516,10 @@ fn timeout<T>(limit: Duration, action: () -> T): T {
             finished.notifyAll()
         })
     })
-    let deadline = __monotonicNanos() + limit.nanos
+    let deadline = __clockNanos() + limit.nanos
     lock.lock()
     while outcome.isEmpty() {
-        let left = deadline - __monotonicNanos()
+        let left = deadline - __clockNanos()
         if left <= 0 {
             break
         }
@@ -443,7 +566,7 @@ class ScheduledJob {
                 break
             }
             // (At most a minute at a time, so a clock that's changed is noticed)
-            changed.wait(Duration(minOf(maxOf(left, 1_000_000), 60_000_000_000)))
+            changed.wait(if __clock() != null { Duration(left) } else { Duration(minOf(maxOf(left, 1_000_000), 60_000_000_000)) })
         }
         !cancelled
     })
@@ -459,6 +582,7 @@ class ScheduledJob {
         }
         match runCatching(block) {
             Ok(_) -> {}
+            Err(message) if __stoppedWithClock(message) -> {}
             Err(message) -> eprintln("Error in a scheduled job: {message}")
         }
         lock.withLock({
@@ -469,10 +593,10 @@ class ScheduledJob {
         return true
     }
 
-    // Waits until the run that's going on (if any) has finished, or [deadline] (from __monotonicNanos) has passed
+    // Waits until the run that's going on (if any) has finished, or [deadline] (from __clockNanos) has passed
     protected fn awaitIdle(deadline: Int): Unit = lock.withLock({
-        while running && __monotonicNanos() < deadline {
-            changed.wait(Duration(maxOf(deadline - __monotonicNanos(), 1_000_000)))
+        while running && __clockNanos() < deadline {
+            changed.wait(Duration(maxOf(deadline - __clockNanos(), 1_000_000)))
         }
     })
 }
@@ -481,6 +605,12 @@ private let jobsLock = Lock()
 private let jobs = mutableListOf<ScheduledJob>()
 
 private fn schedule(job: ScheduledJob) {
+    // In a withClock, its end stops the job
+    let clock = __clock()
+    if clock != null {
+        clock.atEnd.add({ job.cancel() })
+        return
+    }
     let first = jobsLock.withLock({
         jobs.add(job)
         jobs.size == 1
@@ -496,7 +626,7 @@ private fn stopJobs() {
     for job in all {
         job.cancel()
     }
-    let deadline = __monotonicNanos() + 30_000_000_000
+    let deadline = __clockNanos() + 30_000_000_000
     for job in all {
         job.awaitIdle(deadline)
     }
@@ -515,10 +645,10 @@ fn every(interval: Duration, startNow: Bool = false, block: () -> Unit): Schedul
     let job = ScheduledJob()
     schedule(job)
     spawn({
-        var next = __monotonicNanos() + if startNow { 0 } else { interval.nanos }
-        while job.waitUntil(next, { __monotonicNanos() }) && job.runOnce(block) {
+        var next = __clockNanos() + if startNow { 0 } else { interval.nanos }
+        while job.waitUntil(next, { __clockNanos() }) && job.runOnce(block) {
             next += interval.nanos
-            let now = __monotonicNanos()
+            let now = __clockNanos()
             if next < now {
                 next += ((now - next) / interval.nanos + 1) * interval.nanos
             }
@@ -547,11 +677,11 @@ fn daily(at: String, block: () -> Unit): ScheduledJob {
     let job = ScheduledJob()
     schedule(job)
     spawn({
-        let clock = { __epochMillis() * 1_000_000 }
+        let clock = { now().epochMillis * 1_000_000 }
         while true {
             let day = today()
             var next = day.at(hour, minute, second).toInstant().epochMillis
-            if next <= __epochMillis() {
+            if next <= now().epochMillis {
                 next = day.plusDays(1).at(hour, minute, second).toInstant().epochMillis
             }
             if !job.waitUntil(next * 1_000_000, clock) || !job.runOnce(block) {

@@ -49,6 +49,16 @@ extern _Thread_local ZynFrame* zyn_top;
 extern const char* const* zyn_file_paths;
 /** Traces show the standard library's frames too (zyn build --full-trace, or ZYN_FULL_TRACE=1) */
 extern bool zyn_full_trace;
+/** The objects being shown on this thread, innermost first, so that one inside itself isn't shown forever */
+typedef struct ZynShowing {
+    const void* object;
+    const struct ZynShowing* outer;
+} ZynShowing;
+extern _Thread_local const ZynShowing* zyn_showing;
+/** zyn run --trace: the call this thread is in (0: none), and what shows the trace so far, before other output */
+extern _Thread_local int64_t zyn_traced;
+extern void (*zyn_show_trace)(int64_t now);
+void zyn_trace_so_far(int64_t now);
 /** The running function is at [line]: about to make a call */
 static inline void zyn_at(int line) { zyn_top->line = line; }
 #define ZYN_PUSH(frame, name) ZynFrame frame = {name, 0, zyn_top}; zyn_top = &frame
@@ -392,6 +402,8 @@ typedef struct ZynCatcher {
     struct ZynCatcher* outer;
     int kind;
     int64_t scratch; /* how much of the thread's string buffer was in use: an error can leave strings half built */
+    const struct ZynShowing* showing;
+    int64_t traced;
 } ZynCatcher;
 
 /* ---- defer ---- */

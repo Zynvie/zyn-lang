@@ -18,6 +18,9 @@ const char* const* zyn_files = NULL;
 int zyn_nfiles = 0;
 _Thread_local int64_t zyn_depth = 0;
 _Thread_local ZynFrame* zyn_top = NULL;
+_Thread_local const ZynShowing* zyn_showing = NULL;
+_Thread_local int64_t zyn_traced = 0;
+void (*zyn_show_trace)(int64_t now) = NULL;
 const char* const* zyn_file_paths = NULL;
 bool zyn_full_trace = false;
 static int exit_code = 0;
@@ -50,6 +53,19 @@ bool zyn_testing(void) { return testing; }
 
 static bool takes(ZynCatcher* c, bool exits) { return c->kind == ZYN_CLEANS_UP || !exits || (c->kind == ZYN_TEST && testing); }
 
+/* In a traced program (zyn run --trace): shows the calls made so far. It's Zyn code, which can print, and runs after
+ * errors, even a stack overflow */
+void zyn_trace_so_far(int64_t now) {
+    static _Thread_local bool showing = false;
+    if (zyn_show_trace == NULL || showing) return;
+    showing = true;
+    int64_t depth = zyn_depth;
+    zyn_depth = 0;
+    zyn_show_trace(now);
+    zyn_depth = depth;
+    showing = false;
+}
+
 /* The error goes to what catches it, or is shown and stops the program */
 static _Noreturn void throw(Thrown t) {
     ZynCatcher* c = catcher;
@@ -58,8 +74,11 @@ static _Noreturn void throw(Thrown t) {
         thrown = t;
         catcher = c;
         scratch_len = c->scratch;
+        zyn_showing = c->showing;
+        zyn_traced = c->traced;
         longjmp(c->jump, 1);
     }
+    if (!t.exits) zyn_trace_so_far(0);
     fflush(stdout);
     if (t.whole != NULL) fprintf(stderr, "%s\n", t.whole);
     fflush(stderr);
@@ -84,7 +103,10 @@ static bool shown_later(bool exits) {
     return c == NULL || c->kind != ZYN_CATCHES;
 }
 
-_Noreturn void zyn_exit(int code) { throw((Thrown){NULL, NULL, true, code}); }
+_Noreturn void zyn_exit(int code) {
+    zyn_trace_so_far(zyn_traced);
+    throw((Thrown){NULL, NULL, true, code});
+}
 
 static char* describe_error(const char* kind, const char* message, int line);
 
@@ -540,6 +562,7 @@ ZynString* zyn_text(int n, ZynString** parts) {
 /* ---- Printing ---- */
 
 void zyn_print(ZynString* s) {
+    zyn_trace_so_far(zyn_traced);
     fwrite(s->data, 1, (size_t)s->len, stdout);
 }
 
@@ -556,6 +579,7 @@ void zyn_print(ZynString* s) {
 #endif
 
 void zyn_println(ZynString* s) {
+    zyn_trace_so_far(zyn_traced);
     lock_output();
     fwrite(s->data, 1, (size_t)s->len, stdout);
     fputc('\n', stdout);
@@ -563,6 +587,7 @@ void zyn_println(ZynString* s) {
 }
 
 void zyn_println_empty(void) {
+    zyn_trace_so_far(zyn_traced);
     fputc('\n', stdout);
 }
 
@@ -643,6 +668,8 @@ static void catch_errors(ZynCatcher* c, int kind) {
     c->outer = catcher;
     c->kind = kind;
     c->scratch = scratch_len;
+    c->showing = zyn_showing;
+    c->traced = zyn_traced;
 }
 
 /** Runs [action]; null if it went well, or the message of the runtime error that stopped it. */
@@ -701,12 +728,17 @@ char* zyn_run_task(ZynVal action, char** full) {
     catch_errors(&frame, ZYN_TASK);
     frame.outer = NULL;
     *full = NULL;
+    zyn_showing = NULL;
+    zyn_traced = 0;
     if (setjmp(frame.jump) == 0) {
         catcher = &frame;
         zyn_call(action, NULL, 0);
         catcher = outer;
+        zyn_showing = frame.showing;
+        zyn_traced = frame.traced;
         return NULL;
     }
+    zyn_trace_so_far(0);
     catcher = outer;
     Thrown t = take_thrown();
     *full = t.whole;

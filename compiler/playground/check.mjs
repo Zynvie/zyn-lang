@@ -17,6 +17,9 @@ const script = path.join(root, "docs/assets/playground-worker.js");
 const GROUPS = ["class", "collection", "control-flow", "data", "function", "result", "std"];
 const STACK = "needs a bigger stack than a browser has", FILES = "needs files", NETWORK = "needs the network", THREADS = "its tasks wait for tasks started later";
 const SKIPPED = {
+  "std/a-clock-for-tests": THREADS,
+  "std/a-clock-with-many-tasks": THREADS,
+  "std/http-in-a-clock-for-tests": NETWORK,
   "function/deep-recursion-works": STACK,
   "std/live-values-together": STACK,
   "function/defer-and-use-after-errors": STACK,

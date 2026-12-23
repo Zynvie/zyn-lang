@@ -27,7 +27,8 @@ The first release. Zyn so far, in short:
   write instead (a quick fix in the editor makes the change)
 - `private` and `protected`, modules, star and multiline imports, and other names for what's imported
   (`import shapes.Point as Place`)
-- `test` blocks built in: parameterized tests, property tests (`for all`), snapshots, hooks, fakes
+- `test` blocks built in: parameterized tests, property tests (`for all`), snapshots, hooks, fakes, and a clock
+  that tests move by hand (`withClock { ... advance(3.hours) }`)
 
 ### Running programs
 
@@ -37,7 +38,7 @@ The first release. Zyn so far, in short:
 - native executables through C and Zig, for Linux, macOS and Windows on x86_64 and arm64, with `cimport` for C
   headers
 - all three print the same, which Zyn's own tests check
-- stack traces that point at Zyn lines in all three
+- stack traces that point at Zyn lines in all three, and `zyn run --trace`, which shows every call as it happens
 
 ### Standard library
 

@@ -31,6 +31,7 @@ import check.java.{JavaClass, JMethod, JField, JParam, isJavaType, javaShortName
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.modules.{isStdFile}
 import gen.freevars.{earlyLets, EarlyProperties, capturedInside, sharedWithNested}
+import tracing.{TracedFn, tracedNames, tracedFn, tracedTest}
 import gen.native.{ProgramFile, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
 
 // How a Zyn value is kept in Java: Int is long, Float double, Bool boolean, Char char, String String, and everything
@@ -426,6 +427,25 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
         }
     }
 
+    // zyn run --trace: the body of a method that shows the call, runs [name]$traced with the values [passed] and shows
+    // its result, if it [gives] one. The call is shown with [shown]
+    fn tracedCall(traced: TracedFn, name: String, passed: List<JCode>, shown: List<JCode>, ret: JT, gives: Bool, line: (String) -> Unit) {
+        let prelude = classes[PRELUDE_FILE] ?? classFor(PRELUDE_FILE)
+        let call = "{name}$traced({passed.map({ p -> p.text }).joinToString(", ")})"
+        let args = shown.map({ p -> boxText(p.text, p.type) }).joinToString(", ")
+        line("long zyn$in = zyn.runtime.Zyn.traced();")
+        line("long zyn$traced = {prelude}.__traceCall(zyn$in, {javaString(traced.name)}, {traced.kind}L, zyn.runtime.Zyn.list(new java.lang.Object[]\{{args}\}));")
+        line("if (zyn$traced != 0) zyn.runtime.Zyn.traced(zyn$traced);")
+        if ret != TVoid {
+            line("{javaTypeName(ret)} zyn$result;")
+        }
+        line("try \{ {if ret != TVoid { "zyn$result = " } else { "" }}{call}; \} finally \{ zyn.runtime.Zyn.traced(zyn$in); \}")
+        line("if (zyn$traced != 0) {prelude}.__traceReturn(zyn$traced, {gives}, {if ret != TVoid && gives { boxText("zyn$result", ret) } else { "null" }});")
+        if ret != TVoid {
+            line("return zyn$result;")
+        }
+    }
+
     // Registers a file's declarations, so every file can use them
     fn declare(f: ProgramFile) {
         let owner = classes[f.key] ?? classFor(f.key)
@@ -797,12 +817,14 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         gen.curLine = f.pos.line
         let params = mutableListOf<String>()
         let types = mutableListOf<Type>()
+        let passed = mutableListOf<JCode>()
         let receiver = sig.receiver
         if receiver != null {
             // In an extension function, `this` is the receiver
             let rt = jc.valueJT(receiver, f.pos)
             let local = jc.fresh("self")
             params.add("{javaTypeName(rt)} {local}")
+            passed.add(plainCode(local, rt))
             gen.thisVar = JVar(local, rt, false, null)
             gen.thisType = receiver
             types.add(receiver)
@@ -811,6 +833,7 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
             let t = jc.valueJT(sig.params[i].type, f.pos)
             let local = jc.local(f.params[i].name)
             params.add("{javaTypeName(t)} {local}")
+            passed.add(plainCode(local, t))
             gen.bind(f.params[i].name, JVar(local, t, false, null))
             types.add(sig.params[i].type)
         }
@@ -822,7 +845,16 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
                 members.add("    {a}", f.pos.line)
             }
         }
-        members.add("    public static {javaTypeName(ret)} {name}({params.joinToString(", ")}) \{", f.pos.line)
+        let traced = tracedFn(f, if receiver != null { simpleName(nonNull(receiver)) ?? "" } else { null }, receiver != null && checker.classInfoOf(nonNull(receiver)) != null)
+        if traced != null {
+            let shown = if receiver != null && !traced.showsReceiver() { passed.drop(1) } else { passed }
+            members.add("    public static {javaTypeName(ret)} {name}({params.joinToString(", ")}) \{", 0)
+            jc.tracedCall(traced, name, passed, shown, ret, !isUnitOrNothing(sig.ret), { line -> members.add("        " + line, 0) })
+            members.add("    \}", 0)
+            members.add("    private static {javaTypeName(ret)} {name}$traced({params.joinToString(", ")}) \{", f.pos.line)
+        } else {
+            members.add("    public static {javaTypeName(ret)} {name}({params.joinToString(", ")}) \{", f.pos.line)
+        }
         gen.body(f)
         members.addAll(gen.out)
         members.add("    \}", f.pos.line)
@@ -871,6 +903,9 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         members.add("    public static void zyn$init() \{", 0)
         members.add("        if (zyn$started) return;", 0)
         members.add("        zyn$started = true;", 0)
+        if tracedNames != null && file.key == PRELUDE_FILE {
+            members.add("        zyn.runtime.Zyn.showTrace = now -> {className}.__tracePending(now);", 0)
+        }
         let code = file.statements.filter({ s -> !(s is FnDecl) && !(s is TestDecl) && !(s is ClassDecl) && !(s is ImportStmt) && !(s is CImportStmt) })
         let gen = newGen("zyn$init", true, TVoid, capturedInside(code), "        ")
         gen.curLine = 0
@@ -918,7 +953,18 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         for s in file.statements {
             match s {
                 TestDecl(name, body, at, _) -> {
-                    members.add("    public static void test${names.size}() \{", at.line)
+                    let traced = tracedTest(name)
+                    if traced != null {
+                        members.add("    public static void test${names.size}() \{", 0)
+                        jc.tracedCall(traced, "test${names.size}", [], [], TVoid, false, { line -> members.add("        " + line, 0) })
+                        members.add("    \}", 0)
+                    }
+                    members.add("    public static void test${names.size}{if traced != null { "$traced" } else { "" }}() \{", at.line)
+                    let before = (jc.fileFns[file.key] ?? mutableMapOf<String, FnNode>())["__beforeEach"]
+                    if traced != null && before != null {
+                        // (Here instead of by the runner, so its calls are shown inside the test)
+                        members.add("        {jc.methodNames[before.id] ?? before.name}();", 0)
+                    }
                     let tg = newGen("test \"{name}\"", false, TVoid, capturedInside(body.statements), "        ")
                     tg.curLine = at.line
                     tg.statements(body.statements)
@@ -932,7 +978,7 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         // beforeEach and afterEach blocks (the hidden __beforeEach() and __afterEach()), which the runner calls
         for s in file.statements {
             match s {
-                FnDecl(f) if f.name == "__beforeEach" || f.name == "__afterEach" -> {
+                FnDecl(f) if (f.name == "__beforeEach" && tracedNames == null) || f.name == "__afterEach" -> {
                     members.add("    public static void zyn${f.name.substring(2)}() \{", f.pos.line)
                     members.add("        {jc.methodNames[f.id] ?? f.name}();", f.pos.line)
                     members.add("    \}", f.pos.line)
@@ -1285,7 +1331,16 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
             text.add("    {if decl.isInterface { "" } else { "public abstract " }}{signature};", at)
             return
         }
-        text.add("    {if decl.isInterface { "default " } else { "public " }}{signature} \{", at)
+        let traced = if info.defaultMethods.containsKey(d.name) { null } else { tracedFn(d, info.decl.name, true) }
+        if traced != null {
+            let passed = incoming.mapIndexed({ i, p -> plainCode(p, rootParams[i]) })
+            text.add("    {if decl.isInterface { "default " } else { "public " }}{signature} \{", 0)
+            jc.tracedCall(traced, name, passed, passed, ret, !isUnitOrNothing(sig.ret), { line -> text.add("        " + line, 0) })
+            text.add("    \}", 0)
+            text.add("    private {javaTypeName(ret)} {name}$traced({params.joinToString(", ")}) \{", at)
+        } else {
+            text.add("    {if decl.isInterface { "default " } else { "public " }}{signature} \{", at)
+        }
         let gen = newGen(d.name, ret, capturedInside(d.body.statements))
         gen.curLine = at
         for i in 0..<d.params.size {
@@ -1367,6 +1422,9 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         let at = decl.pos.line
         let parts = mutableListOf<String>()
         let fields = jc.allFields(info)
+        // An object inside itself (a child's parent) isn't shown again: Node(...)
+        let start = "if (!zyn.runtime.Zyn.startShowing(this)) return {javaString(info.name + "(...)")}; try \{"
+        let end = "\} finally \{ zyn.runtime.Zyn.endShowing(); \}"
         let shown = { f: ClassField ->
             let t = jc.valueJT(f.prop.type ?? tAny, decl.pos)
             "zyn.runtime.Zyn.str({if t == TStr { "(java.lang.Object) " } else { "" }}(({jc.javaClassName(f.owner)}) this).{javaIdent(f.prop.name)})"
@@ -1374,12 +1432,14 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         if fields.any({ f -> jc.isEarly(f.owner, f.prop.name) }) {
             // While the constructor runs, a property may not have a value yet
             text.add("    public java.lang.String toString() \{", at)
+            text.add("        {start}", at)
             text.add("        java.util.StringJoiner all = new java.util.StringJoiner(\", \", {javaString(info.name + "(")}, \")\");", at)
             for f in fields {
                 let unless = if jc.isEarly(f.owner, f.prop.name) { "if ((({jc.javaClassName(f.owner)}) this).zyn$set${javaIdent(f.prop.name)}) " } else { "" }
                 text.add("        {unless}all.add({javaString(f.prop.name + "=")} + {shown(f)});", at)
             }
             text.add("        return all.toString();", at)
+            text.add("        {end}", at)
             text.add("    \}", at)
             return
         }
@@ -1390,7 +1450,9 @@ class ClassGen(let fg: FileGen, let decl: ClassNode) {
         }
         parts.add(javaString(")"))
         text.add("    public java.lang.String toString() \{", at)
+        text.add("        {start}", at)
         text.add("        return {javaString(info.name + "(")} + {parts.joinToString(" + ")};", at)
+        text.add("        {end}", at)
         text.add("    \}", at)
     }
 }
@@ -2657,7 +2719,14 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
         } else {
             emit("zyn.runtime.Fn {f} = new zyn.runtime.Fn({javaString("<lambda>")}) \{")
         }
-        emit("    public java.lang.Object {callMethod(arity)}({callParams(arity, prefix)}) \{")
+        let traced = if decl != null { tracedFn(decl, null, false) } else { null }
+        if traced != null {
+            let passed = (0..<arity).map({ i -> plainCode(if arity <= 3 { "{prefix}{i}" } else { "args[{i}]" }, TObj) })
+            emit("    public java.lang.Object {callMethod(arity)}({callParams(arity, prefix)}) \{")
+            jc.tracedCall(traced, callMethod(arity), if arity <= 3 { passed } else { [plainCode("args", TObj)] }, passed, TObj, !unit, { line -> emit("        " + line) })
+            emit("    \}")
+        }
+        emit("    {if traced != null { "private" } else { "public" }} java.lang.Object {callMethod(arity)}{if traced != null { "$traced" } else { "" }}({callParams(arity, prefix)}) \{")
         for i in 0..<arity {
             let t = valueJT(paramTypes[i], body.pos)
             // A lambda with a receiver: its first argument is `this` (see Lambda in expr)

@@ -659,13 +659,17 @@ public final class Std {
     // ---- The system: files, other programs, the environment, exit ----
     // The interpreter uses these too. Failures are a message, the same on every backend (zyn_system.c natively).
 
-    public static void fn_exit(long code) { throw new ZynExit((int) code); }
+    public static void fn_exit(long code) {
+        Zyn.traceSoFar(Zyn.traced());
+        throw new ZynExit((int) code);
+    }
     public static void fn___exit(long code) { fn_exit(code); }
 
     private static final java.io.PrintStream STDERR = new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.err), true, java.nio.charset.StandardCharsets.UTF_8);
 
     /** Writes to stderr, after what was printed to stdout so far. */
     public static void fn___eprint(String text) {
+        Zyn.traceSoFar(Zyn.traced());
         System.out.flush();
         STDERR.print(text);
         STDERR.flush();

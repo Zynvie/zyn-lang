@@ -21,6 +21,7 @@ import check.cheaders.{CFunction, CConstant, CKind}
 import gen.runtime.{RuntimeFile}
 import gen.freevars.{earlyLets, EarlyProperties, usedNames, outsideNames, sharedWithNested, capturedInside, capturedInFunction}
 import report.{formatError, fullTrace, traceTypeName, traceFnName}
+import tracing.{TracedFn, tracedNames, tracedFn, tracedTest}
 import paths.{absolutePath}
 import std.fs.{fileExists}
 import gen.zig.{CProgram, nativeDebug}
@@ -467,6 +468,7 @@ class NativeCompiler(let checker: Checker, let file: String) {
 
     // The main file's fns by name (for main()), and every top-level fn's C name (by the FnNode's id)
     let functions = mutableMapOf<String, FnNode>()
+    let preludeFns = mutableMapOf<String, FnNode>()
     let fnNames = mutableMapOf<Int, String>()
 
     // Classes and interfaces, and the C text made for them
@@ -843,6 +845,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
         if fullTrace {
             out.appendLine("    zyn_full_trace = true;")
         }
+        if tracedNames != null {
+            out.appendLine("    zyn_show_trace = {preludeFn("__tracePending")};")
+        }
         // Variables that may point into the heap, for the garbage collector
         for p in parts {
             out.appendLine("    zyn_roots_{p.name}();")
@@ -852,7 +857,8 @@ class NativeCompiler(let checker: Checker, let file: String) {
             let names = if n == 0 { "NULL" } else { "zyn_test_names" }
             let tests = if n == 0 { "NULL" } else { "zyn_tests" }
             // beforeEach and afterEach blocks, as __beforeEach() and __afterEach()
-            let before = functions["__beforeEach"]
+            // (In a traced program, the function that shows the test runs beforeEach, inside it)
+            let before = if tracedNames != null { null } else { functions["__beforeEach"] }
             let after = functions["__afterEach"]
             if before != null || after != null {
                 out.appendLine("    zyn_set_test_hooks({if before != null { cName(before) } else { "NULL" }}, {if after != null { cName(after) } else { "NULL" }});")
@@ -897,6 +903,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
                     }
                     if fnNode.receiver == null && f.key == "" {
                         functions[fnNode.name] = fnNode
+                    }
+                    if fnNode.receiver == null && f.key == PRELUDE_FILE {
+                        preludeFns[fnNode.name] = fnNode
                     }
                 }
                 LetStmt(d) -> {
@@ -1058,12 +1067,18 @@ class NativeCompiler(let checker: Checker, let file: String) {
         sb.appendLine("ZYN_DEF " + prototype(f, "") + " \{")
         sb.appendLine("    ZYN_PUSH(frame, {cString(traceFnName(f.name))});")
         sb.appendLine("    zyn_enter({ln(f.pos)});")
+        let traced = tracedFn(f, if receiver != null { simpleName(nonNull(receiver)) ?? "" } else { null }, receiver != null && checker.classInfoOf(nonNull(receiver)) != null)
+        let values = sig.params.mapIndexed({ i, p -> adapt("p{i}", cType(p.type, f.pos), "ZynVal") })
+        let shown = if receiver != null && traced?.showsReceiver() == true { [adapt("pr", cType(receiver, f.pos), "ZynVal")] + values } else { values }
+        traceStart(traced, shown, sb)
         if ret == "void" {
             sb.appendLine("    {cName(f)}_body({args});")
+            traceEnd(traced, null, sb)
             sb.appendLine("    zyn_depth--;")
             sb.appendLine("    ZYN_POP(frame);")
         } else {
             sb.appendLine("    {ret} result = {cName(f)}_body({args});")
+            traceEnd(traced, adapt("result", ret, "ZynVal"), sb)
             sb.appendLine("    zyn_depth--;")
             sb.appendLine("    ZYN_POP(frame);")
             sb.appendLine("    return result;")
@@ -1072,6 +1087,31 @@ class NativeCompiler(let checker: Checker, let file: String) {
         sb.appendLine("")
         return sb.toString()
     }
+
+    // zyn run --trace: in a function's wrapper, shows the call before its body runs, with [args] (boxed), and then its
+    // [result] (null: it gives none)
+    fn traceStart(traced: TracedFn?, args: List<String>, sb: StringBuilder) {
+        if traced == null {
+            return
+        }
+        let list = if args.isEmpty() { "zyn_list_lit(0, NULL)" } else { "zyn_list_lit({args.size}, (ZynVal[])\{{args.joinToString(", ")}\})" }
+        sb.appendLine("    int64_t traced_in = zyn_traced;")
+        sb.appendLine("    int64_t traced = {preludeFn("__traceCall")}(traced_in, {literal(traced.name)}, {traced.kind}, {list});")
+        sb.appendLine("    if (traced != 0) zyn_traced = traced;")
+    }
+
+    fn traceEnd(traced: TracedFn?, result: String?, sb: StringBuilder) {
+        if traced == null {
+            return
+        }
+        sb.appendLine("    if (traced != 0) \{")
+        sb.appendLine("        zyn_traced = traced_in;")
+        sb.appendLine("        {preludeFn("__traceReturn")}(traced, {result != null}, {result ?? "ZYN_NULLV"});")
+        sb.appendLine("    \}")
+    }
+
+    // The C name of one of the prelude's functions
+    fn preludeFn(name: String): String = cName(preludeFns[name] ?? compileError("The prelude has no {name}", Pos(0, 0, "")))
 
     fn singleExpr(b: Block): Expr = match b.statements[0] {
         ExprStmt(e, _, _) -> e
@@ -1135,9 +1175,21 @@ class NativeCompiler(let checker: Checker, let file: String) {
         for s in main.statements {
             match s {
                 TestDecl(name, body, _, _) -> {
-                    sb.appendLine("static void zyn_test_{i}(void) \{")
+                    let traced = tracedTest(name)
+                    sb.appendLine("static void zyn_test_{i}{if traced != null { "_body" } else { "" }}(void) \{")
                     newGen("test", cellNames = capturedInFunction(body.statements)).statements(body.statements, sb, "    ")
                     sb.appendLine("\}")
+                    if traced != null {
+                        sb.appendLine("static void zyn_test_{i}(void) \{")
+                        traceStart(traced, [], sb)
+                        let before = functions["__beforeEach"]
+                        if before != null {
+                            sb.appendLine("    {cName(before)}();")
+                        }
+                        sb.appendLine("    zyn_test_{i}_body();")
+                        traceEnd(traced, null, sb)
+                        sb.appendLine("\}")
+                    }
                     sb.appendLine("")
                     names.add(name)
                     i += 1
@@ -1323,7 +1375,10 @@ class NativeCompiler(let checker: Checker, let file: String) {
             sb.appendLine("static ZynVal {methodFn(m)}_body(ZynVal self, ZynVal* args);")
             sb.appendLine("ZYN_DEF ZynVal {methodFn(m)}(ZynVal self, ZynVal* args) \{")
             sb.appendLine("    ZYN_PUSH(frame, {cString(traceTypeName(info.decl.name) + "." + decl.name)});")
+            let traced = tracedFn(decl, info.decl.name, true)
+            traceStart(traced, decl.params.mapIndexed({ i, _ -> "args[{i}]" }), sb)
             sb.appendLine("    ZynVal result = {methodFn(m)}_body(self, args);")
+            traceEnd(traced, if unit || norm(sig.ret) == tNothing { null } else { "result" }, sb)
             sb.appendLine("    ZYN_POP(frame);")
             sb.appendLine("    return result;")
             sb.appendLine("\}")
@@ -2847,7 +2902,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
         sb.appendLine("static ZynVal {cName}_body(ZynFn* self, ZynVal* args);")
         sb.appendLine("static ZynVal {cName}(ZynFn* self, ZynVal* args) \{")
         sb.appendLine("    ZYN_PUSH(frame, {cString(if decl != null { decl.name } else if name == DEFER { DEFER } else { "lambda" })});")
+        let traced = if decl != null { tracedFn(decl, null, false) } else { null }
+        nc.traceStart(traced, paramNames.mapIndexed({ i, _ -> "args[{i}]" }), sb)
         sb.appendLine("    ZynVal result = {cName}_body(self, args);")
+        nc.traceEnd(traced, if unit { null } else { "result" }, sb)
         sb.appendLine("    ZYN_POP(frame);")
         sb.appendLine("    return result;")
         sb.appendLine("\}")
