@@ -3328,6 +3328,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__readResource", 1, 1)
         function("__netReadBytes", 2, 2)
         function("__netWriteBytes", 2, 2)
+        function("__netTryRead", 3, 3)
+        function("__bytesMask", 2, 2)
         function("__bytesOf", 1, 1)
         function("__bytesFromString", 1, 1)
         function("__bytesSize", 1, 1)
@@ -4407,6 +4409,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 return b.slice(from, to)
             }
+            "__bytesMask" -> return __bytesMask(bytesArg(a[0], p), bytesArg(a[1], p))
             "__bytesJoin" -> {
                 let parts = mutableListOf<Bytes>()
                 for part in listArg(a[0], "join", p) {
@@ -4618,6 +4621,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let text = strArg(a[1], "write", p)
                 var result: String? = null
                 hostErrors(p, { result = waits({ __netWrite(id, text) }) })
+                return result
+            }
+            "__netTryRead" -> {
+                let id = intArg(a[0], "read", p)
+                let count = intArg(a[1], "read", p)
+                let millis = intArg(a[2], "read", p)
+                var result: Bytes? = null
+                hostErrors(p, { result = waits({ __netTryRead(id, count, millis) }) })
                 return result
             }
             "__netReadBytes" -> {

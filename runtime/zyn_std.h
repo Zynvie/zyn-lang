@@ -106,6 +106,7 @@ ZynVal zs_fn___netReadLine__i(int64_t id, int line);
 ZynString* zs_fn___netRead__ii(int64_t id, int64_t count, int line);
 ZynVal zs_fn___netWrite__is(int64_t id, ZynString* text, int line);
 ZynVal zs_fn___netReadBytes__ii(int64_t id, int64_t count, int line);
+ZynVal zs_fn___netTryRead__iii(int64_t id, int64_t count, int64_t millis, int line);
 ZynVal zs_fn___netWriteBytes__iv(int64_t id, ZynVal bytes, int line);
 void zs_fn___netClose__i(int64_t id, int line);
 
@@ -145,6 +146,7 @@ int64_t zs_fn___bytesSize__v(ZynVal bytes, int line);
 int64_t zs_fn___bytesGet__vi(ZynVal bytes, int64_t index, int line);
 ZynVal zs_fn___bytesSlice__vii(ZynVal bytes, int64_t from, int64_t to, int line);
 ZynVal zs_fn___bytesJoin__v(ZynVal parts, int line);
+ZynVal zs_fn___bytesMask__vv(ZynVal bytes, ZynVal key, int line);
 ZynString* zs_fn___bytesToString__v(ZynVal bytes, int line);
 ZynVal zs_fn___bytesToList__v(ZynVal bytes, int line);
 ZynVal zs_fn___readBytes__s(ZynString* path, int line);

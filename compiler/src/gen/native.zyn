@@ -2661,7 +2661,7 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                         SimpleType(typeName, _) -> {
                             let info = nc.checker.dataInfo(typeName)
                             if info != null {
-                                return Code(copyCall(c, obj, info), "ZynVal")
+                                return Code(copyCall(c, expr(obj), info), "ZynVal")
                             }
                         }
                         _ -> {}
@@ -2693,6 +2693,10 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                 }
                 // A property of this that holds a function: handler(x) in a method
                 let thisType = nc.checker.implicitThis[c.id]
+                let copied = if thisType != null && name == "copy" { nc.checker.dataInfo(simpleName(nonNull(thisType)) ?? "") } else { null }
+                if copied != null {
+                    return Code(copyCall(c, thisValue(c.id, c.pos), copied), "ZynVal")
+                }
                 if thisType != null {
                     let p = property(thisValue(c.id, c.pos), thisType, name, c.pos)
                     return callValue(adapt(p.text, p.ctype, "ZynVal"), c.args, c.pos)
@@ -2996,11 +3000,11 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
     }
 
     // user.copy(age = 37): values not given are taken from the original
-    fn copyCall(c: CallNode, receiver: Expr, info: DataInfo): String {
+    fn copyCall(c: CallNode, receiver: String, info: DataInfo): String {
         let names = info.fields.map({ f -> f.name })
         let original = fresh("orig")
         let setup = StringBuilder()
-        setup.append("ZynVal {original} = {expr(receiver)}; ")
+        setup.append("ZynVal {original} = {receiver}; ")
         let temps = mutableMapOf<Int, String>()
         for i in 0..<c.args.size {
             bindBoxed(i, c.args[i], temps, setup)
@@ -3098,9 +3102,13 @@ class FnGen(let nc: NativeCompiler, let fnName: String, let topLevel: Bool, let 
                     if key != null {
                         sb.append("if (!zyn_has_shape({boxedSubj}, &{nc.shape(key, at)})) goto {fail}; ")
                     } else {
-                        // A constant like PI
-                        let v = lookupTyped(name) ?? compileError("Unknown variable '{name}'", at)
-                        sb.append("if (!zyn_eq({boxedSubj}, {adapt(place(v, name, at), v.storage, "ZynVal")})) goto {fail}; ")
+                        // A constant like PI, of this function or a file
+                        let decl = nc.checker.topRefs[patternId]
+                        let c = if decl != null { top(decl, name, at) } else {
+                            let v = lookupTyped(name) ?? compileError("Unknown variable '{name}'", at)
+                            Code(place(v, name, at), v.storage)
+                        }
+                        sb.append("if (!zyn_eq({boxedSubj}, {adapt(c.text, c.ctype, "ZynVal")})) goto {fail}; ")
                     }
                 }
             }

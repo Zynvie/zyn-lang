@@ -71,6 +71,25 @@ fn spawn<T>(action: () -> T): Task<T> {
     return Task(handle, value, clocked)
 }
 
+// The same for a task that the program doesn't wait for, and whose errors nobody hears of
+fn __spawnQuietly(action: () -> Unit) {
+    let passed = PASSED.lock.withLock({ PASSED.byTask[__taskId()] })
+    let clocked = __newClockTask()
+    __spawnBackground({
+        let id = __taskId()
+        clocked?.begin()
+        if passed != null {
+            PASSED.lock.withLock({ PASSED.byTask[id] = passed })
+        }
+        __ensure({ runCatching(action) }, {
+            if passed != null {
+                PASSED.lock.withLock({ PASSED.byTask.remove(id) })
+            }
+            clocked?.end()
+        })
+    })
+}
+
 // ---- Values tasks pass on ----
 
 // Values a task passes on to the tasks it starts, by task: what std.log's withLogContext adds, say

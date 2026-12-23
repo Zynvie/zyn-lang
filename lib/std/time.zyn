@@ -986,7 +986,12 @@ class __Clock(let startMillis: Int, let mainTask: Int) {
             }
             i += 1
             let handle = task.handle
-            if handle != null {
+            if handle == null {
+                // (One that __spawnQuietly started)
+                while !task.isDone() {
+                    __sleepMillis(1)
+                }
+            } else {
                 let error = __join(handle)
                 if error != null && !task.awaited && !__stoppedWithClock(error) {
                     errors.add(error)
