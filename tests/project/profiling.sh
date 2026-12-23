@@ -87,7 +87,8 @@ masked report.txt
 cmp out.txt out--native.txt && cmp out.txt out--jvm.txt
 masked report.txt | sed 1d > a.txt
 for how in --native --jvm; do
-    masked "report$how.txt" | head -1
+    # (Not head -1: with its output closed early, sort never ends in Git Bash)
+    masked "report$how.txt" | sed -n 1p
     masked "report$how.txt" | sed 1d | diff a.txt - && echo "the same calls"
 done
 

@@ -59,7 +59,8 @@ The first release. Zyn so far, in short:
 - live values (`std.signal`): change a signal, and what's computed from it and the effects that read it follow
 - concurrency with real threads (`spawn`, channels, locks), and HTTP clients and servers with TLS, graceful
   shutdown and a test client; routes and clients that read and write data types as JSON (`router.post<NewUser>`,
-  `httpGetJson<T>`, `toJsonResponse`)
+  `httpGetJson<T>`, `toJsonResponse`); WebSockets on both sides (`router.socket("/chat", { socket -> ... })` and
+  `openSocket(url)`), with groups for rooms, JSON messages and in-memory sockets for tests
 
 ### Tools
 

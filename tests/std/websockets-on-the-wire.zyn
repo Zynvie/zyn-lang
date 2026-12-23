@@ -1,0 +1,120 @@
+// What a server does with clients that send what openSocket never would, and a client with such a server
+import std.concurrent.{spawn}
+import std.encoding.{encodeBase64}
+import std.crypto.{sha1}
+import std.http.*
+import std.time.{seconds}
+
+fn frame(first: Int, content: Bytes, masked: Bool = true, size: List<Int>? = null): Bytes {
+    let key = bytesOf(7, 200, 31, 5)
+    let flag = if masked { 128 } else { 0 }
+    let head = [first] + (size ?? if content.size < 126 { [content.size] } else { [126, content.size shr 8, content.size and 255] })
+    let length = __bytesOf([head[0], head[1] or flag] + head.drop(2))
+    return if masked { length + key + __bytesMask(content, key) } else { length + content }
+}
+
+fn text(content: String, first: Int = 129): Bytes = frame(first, content.toBytes())
+
+// The next frame on [connection], as text
+fn shownFrame(connection: Int): String {
+    let head = __netReadBytes(connection, 2)
+    if head.size < 2 {
+        return "the end"
+    }
+    let content = __netReadBytes(connection, head[1])
+    return match head[0] {
+        129 -> "text {content.decodeToString()}"
+        136 -> if content.size < 2 { "close" } else { "close {content[0] * 256 + content[1]} {content.drop(2).decodeToString()}" }
+        138 -> "pong {content.decodeToString()}"
+        _ -> "{head[0]} {content}"
+    }
+}
+
+fn main() {
+    let router = Router().socket("/", { s -> s.onMessage({ t -> s.send(t) }) }, maxMessageSize = 1000)
+    let server = startServer(0, router.handler()).unwrap()
+
+    fn connected(): Int {
+        let c = __netConnect("127.0.0.1", server.port, 5000)[1].toInt().unwrap()
+        __netSetTimeout(c, 10_000)
+        __netWrite(c, "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n" +
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        while (__netReadLine(c) ?? "").isNotEmpty() {}
+        return c
+    }
+
+    let head = __netConnect("127.0.0.1", server.port, 5000)[1].toInt().unwrap()
+    __netWrite(head, "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" +
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    for _ in 1..5 {
+        println(__netReadLine(head))
+    }
+    __netClose(head)
+
+    fn sending(what: String, frames: List<Bytes>, answers: Int = 2) {
+        let c = connected()
+        __netWriteBytes(c, __bytesJoin(frames))
+        println("{what}: {(1..answers).map({ _ -> shownFrame(c) })}")
+        __netClose(c)
+    }
+
+    sending("a ping before a text", [frame(137, "p".toBytes()), text("a")])
+    sending("a text in parts, with a ping between", [text("He", 1), frame(137, "mid".toBytes()), text("l", 0), text("lo", 128)])
+    sending("a letter in two parts", [frame(1, bytesOf(195)), frame(128, bytesOf(169))], 1)
+    sending("a pong nobody asked for", [frame(138, "x".toBytes()), text("after")], 1)
+    sending("an empty text", [text("")], 1)
+    sending("not UTF-8", [frame(129, bytesOf(255, 254))])
+    sending("not masked", [frame(129, "a".toBytes(), masked = false)])
+    sending("a reserved bit", [text("a", 193)])
+    sending("a kind that doesn't exist", [text("a", 131)])
+    sending("the rest of nothing", [text("a", 128)])
+    sending("a text inside a text", [text("a", 1), text("b")])
+    sending("a ping in parts", [text("a", 9)])
+    sending("a long ping", [frame(137, "a".repeat(126).toBytes())])
+    sending("a length with the highest bit set", [frame(129, "a".toBytes(), size = [127, 255, 255, 255, 255, 255, 255, 255, 255])])
+    sending("a text that's too long", [text("a".repeat(600), 1), text("a".repeat(600), 128)])
+    sending("a close without a code", [frame(136, bytesOf())])
+    sending("a close of 1 byte", [frame(136, bytesOf(3))])
+    sending("a close with a code for nobody", [frame(136, bytesOf(3, 237))])
+    sending("a close with a reason", [frame(136, bytesOf(15, 160) + "why".toBytes())])
+
+    // A server that answers with [head], then sends [frames]
+    fn answering(head: String, frames: List<Bytes> = []): String {
+        let listening = __netListen("127.0.0.1", 0)
+        let listener = listening[1].toInt().unwrap()
+        let task = spawn({
+            let c = __netAccept(listener, 5000)[1].toInt().unwrap()
+            var key = ""
+            var line = __netReadLine(c) ?? ""
+            while line != "" {
+                if line.startsWith("Sec-WebSocket-Key: ") {
+                    key = line.substringAfter(": ")
+                }
+                line = __netReadLine(c) ?? ""
+            }
+            let accept = encodeBase64(sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toBytes()))
+            __netWrite(c, head.replace("ACCEPT", accept))
+            __netWriteBytes(c, __bytesJoin(frames))
+            __sleepMillis(300)
+            __netClose(c)
+        })
+        let opened = openSocket("ws://127.0.0.1:{listening[2]}")
+        let result = match opened {
+            Err(problem) -> problem
+            Ok(s) -> "{s.receive(5.seconds)}, {s.receive(5.seconds)}, {s.closedWith}"
+        }
+        task.await()
+        __netClose(listener)
+        return result
+    }
+
+    let good = "HTTP/1.1 101 Switching Protocols\r\nupgrade: WebSocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ACCEPT\r\n"
+    println(answering(good + "\r\n", [frame(129, "from the server".toBytes(), masked = false)]))
+    println(answering(good + "\r\n", [text("masked")]))
+    println(answering(good + "\r\n", [frame(136, bytesOf(3, 232) + "done".toBytes(), masked = false)]))
+    println(answering(good + "Sec-WebSocket-Protocol: other\r\n\r\n"))
+    println(answering(good.replace("ACCEPT", "wrong") + "\r\n"))
+    println(answering("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+    println(answering("nonsense\r\n\r\n"))
+    server.stop()
+}

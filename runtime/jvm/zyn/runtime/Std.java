@@ -989,6 +989,14 @@ public final class Std {
         return new Bytes(out);
     }
 
+    public static Object fn___bytesMask(Object bytes, Object key) {
+        byte[] from = ((Bytes) bytes).data;
+        byte[] k = ((Bytes) key).data;
+        byte[] out = new byte[from.length];
+        for (int i = 0; i < from.length; i++) out[i] = (byte) (from[i] ^ (k.length == 0 ? 0 : k[i % k.length]));
+        return new Bytes(out);
+    }
+
     /** UTF-8 text. A byte that isn't part of valid UTF-8 becomes U+FFFD, as in the other runtimes. */
     public static String fn___bytesToString(Object bytes) {
         return new String(((Bytes) bytes).data, java.nio.charset.StandardCharsets.UTF_8);
@@ -1812,6 +1820,8 @@ public final class Std {
         byte[] buf = new byte[16384];
         int start, len;
         boolean ended;
+        /** How much was sent since something was received last: it may all still be waiting for the other side to take it. */
+        volatile long sent;
     }
 
     private static final java.util.concurrent.ConcurrentHashMap<Long, Conn> CONNS = new java.util.concurrent.ConcurrentHashMap<>();
@@ -2037,6 +2047,15 @@ public final class Std {
 
     /** Receives more into the connection's buffer: false at the end */
     private static boolean receiveMore(Conn c) {
+        try {
+            return receiveWithin(c, c.hasDeadline ? nextWait(c) : -1);
+        } catch (java.net.SocketTimeoutException e) {
+            throw new ZynException("The connection failed: it took too long to answer");
+        }
+    }
+
+    /** The same, but waits [millis] at most (negative: as long as the socket's own limit says). */
+    private static boolean receiveWithin(Conn c, long millis) throws java.net.SocketTimeoutException {
         if (c.ended) return false;
         if (c.start > 0) {
             System.arraycopy(c.buf, c.start, c.buf, 0, c.len - c.start);
@@ -2047,14 +2066,11 @@ public final class Std {
         int n;
         try {
             if (c.in == null) throw new ZynException("This connection is closed");
-            if (c.hasDeadline) {
-                long left = nextWait(c);
-                if (left == 0) throw new java.net.SocketTimeoutException();
-                c.socket.setSoTimeout(soTimeout(left));
-            }
+            if (millis == 0) throw new java.net.SocketTimeoutException();
+            if (millis > 0) c.socket.setSoTimeout(soTimeout(millis));
             n = c.in.read(c.buf, c.len, 16384);
         } catch (java.net.SocketTimeoutException e) {
-            throw new ZynException("The connection failed: it took too long to answer");
+            throw e;
         } catch (java.io.IOException e) {
             throw new ZynException("The connection failed: " + netReason(e));
         }
@@ -2063,6 +2079,7 @@ public final class Std {
             return false;
         }
         c.len += n;
+        c.sent = 0;
         return true;
     }
 
@@ -2112,6 +2129,24 @@ public final class Std {
         return new Bytes(netReadRaw(id, count));
     }
 
+    /** [count] bytes once they've come (fewer if the connection ends first), or null if they don't within [millis]. */
+    public static Object fn___netTryRead(long id, long count, long millis) { return Profile.waiting(() -> netTryReadNow(id, count, millis)); }
+
+    private static Object netTryReadNow(long id, long count, long millis) {
+        Conn c = conn(id);
+        long end = System.nanoTime() + millis * 1_000_000;
+        try {
+            while (c.len - c.start < count) {
+                if (!receiveWithin(c, Math.max(1, (end - System.nanoTime()) / 1_000_000))) break;
+            }
+        } catch (java.net.SocketTimeoutException e) {
+            return null;
+        } finally {
+            fn___netSetTimeout(id, c.millis);
+        }
+        return new Bytes(netReadRaw(id, Math.min(count, c.len - c.start)));
+    }
+
     private static byte[] netReadRaw(long id, long count) {
         Conn c = conn(id);
         while (count < 0 || c.len - c.start < count) {
@@ -2144,7 +2179,8 @@ public final class Std {
         if (most == 0) return "The connection failed: it took too long to take what was sent";
         java.util.concurrent.atomic.AtomicBoolean late = new java.util.concurrent.atomic.AtomicBoolean();
         // (What fits in the system's buffer is sent without a wait)
-        java.util.concurrent.ScheduledFuture<?> timer = most < 0 || data.length < 8192 ? null : Closer.TIMER.schedule(() -> {
+        c.sent += data.length;
+        java.util.concurrent.ScheduledFuture<?> timer = most < 0 || c.sent < 8192 ? null : Closer.TIMER.schedule(() -> {
             late.set(true);
             try { c.socket.close(); } catch (java.io.IOException ignored) {}
         }, most, java.util.concurrent.TimeUnit.MILLISECONDS);

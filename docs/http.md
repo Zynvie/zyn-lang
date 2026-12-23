@@ -1,6 +1,6 @@
 # HTTP
 
-`std.http` fetches pages and talks to web APIs, and runs web servers. It speaks HTTP/1.1, and HTTPS for fetching, on every backend: native programs carry their own TLS (from [Mbed TLS](https://github.com/Mbed-TLS/mbedtls)), so they need nothing installed on the computer they run on.
+`std.http` fetches pages and talks to web APIs, and runs web servers. It speaks HTTP/1.1, HTTPS for fetching, and [WebSockets](#websockets) on both sides, on every backend: native programs carry their own TLS (from [Mbed TLS](https://github.com/Mbed-TLS/mbedtls)), so they need nothing installed on the computer they run on.
 
 ## Fetching
 
@@ -139,6 +139,118 @@ server.stop()
 
 On the client's side, `httpGetJson<T>(url)` gets a URL and reads the response's body into a `T`, and `httpPostJson<T>(url, body)`, `httpPutJson` and `httpPatchJson` send `body` as JSON too. Each gives `Err` if there was no response, if its status isn't 2xx (with the status and the start of the body), or if the body isn't a `T`. Like every encoder, they and `toJsonResponse` won't write a [Secret](serialization.md#secrets) unless told to with `revealSecrets = true`.
 
+## WebSockets
+
+A WebSocket is a connection that stays open, over which both sides send messages whenever they like: for chats, live scores, games, or anything else a page would have to ask for again and again. `Router.socket` takes them at a path, and gives the handler a `WebSocket` for each client:
+
+```zyn
+import std.http.*
+
+let router = Router().socket("/chat", { socket ->
+    socket.onMessage({ text -> socket.send("You said {text}") })
+})
+let server = startServer(0, router.handler()).unwrap()
+
+let client = openSocket("ws://127.0.0.1:{server.port}/chat").unwrap()
+client.send("hello")
+println(client.receive())
+client.close()
+server.stop()
+```
+
+`openSocket` is the client's side. It takes a `ws://` URL, or `wss://` for an encrypted one, and gives a `Result`, as the server may not be there or may not take the connection. A web page connects to the same server with JavaScript's `new WebSocket(url)`.
+
+Both sides have the same `WebSocket`, with two ways to get messages. `onMessage` sets a handler that runs for each one, in a [task](concurrent.md) of the socket's own: one message at a time, in the order they came. `receive()` waits for the next one instead, and gives null once the connection is closed (or after a `timeout`, if you give one), which reads well for a back-and-forth:
+
+```zyn
+import std.http.*
+import std.time.{seconds}
+
+let router = Router().socket("/greeter/:language", { socket ->
+    let hello = if socket.request.params["language"] == "tr" { "Merhaba" } else { "Hello" }
+    while true {
+        let name = socket.receive() ?? break
+        socket.send("{hello}, {name}!")
+    }
+    println("closed with {socket.closedWith}")
+})
+let server = startServer(0, router.handler()).unwrap()
+
+let socket = openSocket("ws://127.0.0.1:{server.port}/greeter/tr").unwrap()
+for name in ["Ada", "Grace"] {
+    socket.send(name)
+    println(socket.receive(timeout = 5.seconds))
+}
+socket.close(4000, "no more names")
+server.stop()
+```
+
+| | |
+| --- | --- |
+| `send(text)`, `sendBytes(bytes)`, `sendJson(value)` | sends a message: false if the connection is closed |
+| `receive()`, `receiveBytes()`, `receiveJson<T>()` | waits for the next message |
+| `onMessage { text -> }`, `onBytes { bytes -> }`, `onJson<T> { value -> }` | runs for each message |
+| `onClose { how -> }` | runs once when the connection has ended, whichever way |
+| `close(code, reason)` | closes it: code 1000, for being done, unless you give another; 4000 to 4999 are for your own |
+| `await()` | waits until it's closed |
+| `isOpen`, `closedWith` | whether it's open, and the `code` and `reason` it ended with |
+| `request` | the request that opened it, with its `params`, `query` and `headers` |
+
+A handler that sets `onMessage` can simply return: the connection stays open until one of the sides closes it. A client's program goes on too, until its sockets with handlers are closed. An error in a handler closes the socket with code 1011, and the server keeps going.
+
+`sendJson`, `onJson<T>` and `receiveJson<T>` turn values into JSON and back, using [automatic serialization](serialization.md). A message that isn't a `T` closes the connection, saying what's wrong with it:
+
+```zyn
+import std.http.*
+
+data Move(piece: String, x: Int, y: Int)
+
+let router = Router().socket("/game", { socket ->
+    socket.onJson<Move> { move -> socket.sendJson(move.copy(x = move.x + 1)) }
+})
+let server = startServer(0, router.handler()).unwrap()
+
+let socket = openSocket("ws://127.0.0.1:{server.port}/game").unwrap()
+socket.sendJson(Move("queen", 3, 4))
+println(socket.receiveJson<Move>())
+socket.send("\{\"piece\": \"king\"\}")
+println(socket.receive())
+println(socket.closedWith?.reason)
+server.stop()
+```
+
+### Sending to many
+
+A `SocketGroup` holds sockets that get the same messages, like everyone in a chat room. A socket that closes leaves its groups by itself:
+
+```zyn check
+import std.http.*
+
+let room = SocketGroup()
+
+let router = Router()
+    .files("/", "public")
+    .socket("/chat/:name", { socket ->
+        let name = socket.request.params["name"]
+        room.add(socket)
+        room.send("{name} is here", except = socket)
+        socket.onMessage({ text -> room.send("{name}: {text}") })
+        socket.onClose({ _ -> room.send("{name} left") })
+    })
+
+println(serve(8080, router.handler()))
+```
+
+### What's taken care of
+
+- **Lost connections**: a socket that has been quiet for 30 seconds gets a ping, and counts as lost when nothing comes back within another 30, so a client that lost its network doesn't stay forever. It ends with code 1006. `send` waits while the other side is slow to take what it gets, for 10 seconds at most.
+- **Other sites' pages**: browsers let any page connect to any server, with the visitor's cookies. So a page from another site than the server's gets 403 Forbidden, unless `origins` lists it: `socket("/live", handler, origins = ["https://example.com"])`, or `["*"]` for all. Pages from `localhost` can reach a server on `localhost` on any port.
+- **Large messages**: one longer than 16 MB closes the connection with code 1009. `maxMessageSize`, in bytes, sets another limit, for `socket` and for `openSocket`.
+- **Protocols**: with `protocols = ["chat.v2", "chat.v1"]`, best first, the two sides agree on one that both know, which the socket's `protocol` says.
+- **Stopping**: `server.stop()`, and stopping `serve`'s program, closes the open sockets with code 1001.
+
+A handler that isn't in a `Router` takes a socket by returning `socketResponse(request, { socket -> ... })`.
+
 ## Running a server
 
 For a program that is only a server, `serve` starts one and runs until the program is stopped:
@@ -202,5 +314,31 @@ test "notes can be added and read" {
 ```
 
 The client has `get`, `head`, `delete`, `post`, `put` and `patch` (the last three take a body, and a `contentType` that is plain text unless you say otherwise), and `request(method, path, body)` for any other method. `postJson(path, value)`, `putJson` and `patchJson` send a value as JSON, for routes with [typed bodies](#typed-bodies). A path can have a query string (`/search?q=zyn&page=2`), which the request's `query` gets as a server would give it. `headers = ["Accept": "text/html"]` adds headers to one request, and `client.defaultHeaders["Authorization"] = "Bearer abc"` to every request after it.
+
+`client.socket(path)` opens a [WebSocket](#websockets) to the router in the same way, and gives a `Result` like `openSocket`. It works with [`withClock`](testing.md#time-in-tests), so a test of something that's sent every minute takes no time:
+
+```zyn test
+import std.http.*
+import std.concurrent.{every}
+import std.time.{minutes, withClock}
+
+let router = Router().socket("/news", { socket ->
+    var number = 0
+    let job = every(1.minutes) {
+        number += 1
+        socket.send("News {number}")
+    }
+    socket.onClose({ _ -> job.cancel() })
+})
+
+test "news come every minute" {
+    withClock {
+        let socket = testClient(router).socket("/news").unwrap()
+        assertEq(socket.receive(), "News 1")
+        assertEq(socket.receive(), "News 2")
+        socket.close()
+    }
+}
+```
 
 Where a server would answer 500 when a handler fails, the test client lets the failure through, so the test fails and shows where. For a handler that isn't a router, `TestClient(handler)` makes a client for any `(HttpRequest) -> HttpResponse`.

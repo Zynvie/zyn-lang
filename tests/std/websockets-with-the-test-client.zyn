@@ -1,0 +1,86 @@
+import std.concurrent.{every}
+import std.http.*
+import std.time.{advance, minutes, seconds, sleep, withClock}
+
+data Joined(name: String)
+
+let room = SocketGroup()
+
+let router = Router()
+    .socket("/chat/:name", { s ->
+        let name = s.request.params["name"] ?? ""
+        if name == "eve" {
+            s.close(4003, "no")
+        } else {
+            room.sendJson(Joined(name))
+            room.add(s)
+            s.onMessage({ text -> room.send("{name}: {text}") })
+        }
+    }, protocols = ["chat"])
+    .socket("/news", { s ->
+        var number = 0
+        let job = every(1.minutes) {
+            number += 1
+            s.send("News {number}")
+        }
+        s.onClose({ _ -> job.cancel() })
+    })
+    .socket("/slow", { s ->
+        s.onMessage({ text ->
+            sleep(30.seconds)
+            s.send("{text}, at last")
+        })
+    })
+
+test "a chat" {
+    let client = testClient(router)
+    let ada = client.socket("/chat/ada", protocols = ["chat"]).unwrap()
+    ada.send("hello?")
+    assertEq(ada.receive(), "ada: hello?")
+    let bob = client.socket("/chat/bob").unwrap()
+    assertEq(ada.receiveJson<Joined>(), Ok(Joined("bob")))
+    bob.send("hi")
+    assertEq(ada.receive(), "bob: hi")
+    assertEq(bob.receive(), "bob: hi")
+    assertEq("{ada.protocol} {bob.protocol}", "chat null")
+    bob.close()
+    bob.await()
+    assertEq(bob.closedWith, SocketClose(1000, ""))
+    assertEq(bob.send("more"), false)
+    ada.close()
+}
+
+test "sockets that aren't taken" {
+    let client = testClient(router)
+    assertEq(client.socket("/nowhere").errorOrNull(), "The handler didn't take the socket: it answered 404 Not Found")
+    client.defaultHeaders["Origin"] = "https://evil.example"
+    assertEq(client.socket("/chat/ada").errorOrNull(), "The handler didn't take the socket: it answered 403 Forbidden")
+    let eve = testClient(router).socket("/chat/eve").unwrap()
+    assertEq(eve.receive(), null)
+    assertEq(eve.closedWith, SocketClose(4003, "no"))
+}
+
+test "with a clock" {
+    withClock {
+        let client = testClient(router)
+        let news = client.socket("/news").unwrap()
+        assertEq(news.receive(), "News 1")
+        assertEq(news.receive(), "News 2")
+        assertEq(news.receive(30.seconds), null)
+        assert(news.isOpen)
+        news.close()
+        advance(5.minutes)
+        assertEq(news.closedWith?.code, 1000)
+
+        let slow = client.socket("/slow").unwrap()
+        let got = mutableListOf<String>()
+        slow.onMessage({ text -> got.add(text) })
+        slow.send("one")
+        slow.send("two")
+        advance(30.seconds)
+        assertEq(got.toList(), ["one, at last"])
+        advance(30.seconds)
+        assertEq(got.toList(), ["one, at last", "two, at last"])
+        // (Sockets that are still open when the block ends don't hold it up)
+    }
+}

@@ -31,11 +31,16 @@ typedef struct {
     int64_t millis;
     int64_t deadline;
 } ZynNetLimits;
-long zyn_net_recv(intptr_t sock, char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size);
-bool zyn_net_send(intptr_t sock, const char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size);
+int zyn_net_wait(intptr_t sock, bool write, const ZynNetLimits* limits, char* error, size_t error_size);
+long zyn_net_recv_now(intptr_t sock, char* buf, size_t len, char* error, size_t error_size);
+long zyn_net_send_now(intptr_t sock, const char* buf, size_t len, char* error, size_t error_size);
+#define TOO_LONG (-2)
 
 typedef struct ZynTls {
     mbedtls_ssl_context ssl;
+    /* One task can read while another writes (a WebSocket's do). Mbed TLS does one thing at a time on a connection, so it's
+       only used with this lock held, and never waits with it: it says what it waits for, and that's waited for here */
+    ZynMutex lock;
     intptr_t sock;
     const ZynNetLimits* limits;
     char reason[300]; /* why the connection under it failed */
@@ -168,15 +173,18 @@ static bool setup(void) {
 
 static int bio_send(void* ctx, const unsigned char* buf, size_t len) {
     ZynTls* t = ctx;
-    if (!zyn_net_send(t->sock, (const char*)buf, len, t->limits, t->reason, sizeof t->reason)) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
-    return (int)len;
+    long n = zyn_net_send_now(t->sock, (const char*)buf, len, t->reason, sizeof t->reason);
+    return n == TOO_LONG ? MBEDTLS_ERR_SSL_WANT_WRITE : n < 0 ? MBEDTLS_ERR_SSL_INTERNAL_ERROR : (int)n;
 }
 
 static int bio_recv(void* ctx, unsigned char* buf, size_t len) {
     ZynTls* t = ctx;
-    long n = zyn_net_recv(t->sock, (char*)buf, len, t->limits, t->reason, sizeof t->reason);
-    return n < 0 ? MBEDTLS_ERR_SSL_INTERNAL_ERROR : (int)n;
+    long n = zyn_net_recv_now(t->sock, (char*)buf, len, t->reason, sizeof t->reason);
+    return n == TOO_LONG ? MBEDTLS_ERR_SSL_WANT_READ : n < 0 ? MBEDTLS_ERR_SSL_INTERNAL_ERROR : (int)n;
 }
+
+/* True if [r] only says that the connection isn't ready */
+static bool not_ready(int r) { return r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE; }
 
 /* Why [code] happened, for people: true if that's a whole sentence, false if it's only a reason like "it took too long" */
 static bool describe(ZynTls* t, int code, const char* host, char* error, size_t size) {
@@ -210,6 +218,7 @@ static bool describe(ZynTls* t, int code, const char* host, char* error, size_t 
 }
 
 void zyn_tls_close(ZynTls* t) {
+    /* (A task that was reading has ended by now) */
     mbedtls_ssl_free(&t->ssl);
     free(t);
 }
@@ -222,15 +231,16 @@ ZynTls* zyn_tls_start(intptr_t sock, const char* host, const ZynNetLimits* limit
     }
     ZynTls* t = calloc(1, sizeof(ZynTls));
     t->sock = sock;
+    zyn_mutex_init(&t->lock);
     t->limits = limits;
     mbedtls_ssl_init(&t->ssl);
     int r = mbedtls_ssl_setup(&t->ssl, &config);
     if (r == 0) r = mbedtls_ssl_set_hostname(&t->ssl, host);
     if (r == 0) {
         mbedtls_ssl_set_bio(&t->ssl, t, bio_send, bio_recv, NULL);
-        do {
-            r = mbedtls_ssl_handshake(&t->ssl);
-        } while (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE);
+        while (not_ready(r = mbedtls_ssl_handshake(&t->ssl))) {
+            if (zyn_net_wait(sock, r == MBEDTLS_ERR_SSL_WANT_WRITE, limits, t->reason, sizeof t->reason) < 0) break;
+        }
     }
     if (r != 0) {
         char why[300];
@@ -242,30 +252,41 @@ ZynTls* zyn_tls_start(intptr_t sock, const char* host, const ZynNetLimits* limit
     return t;
 }
 
-/* Reads up to [len] bytes: the count, 0 at the end, -1 for an error (in [error]) */
-long zyn_tls_read(ZynTls* t, char* buf, size_t len, char* error, size_t error_size) {
+/* Reads up to [len] bytes, waiting at most as long as [limits] says: the count, 0 at the end, or -1 for an error and TOO_LONG if
+   the time was up (with why in [error]) */
+long zyn_tls_read(ZynTls* t, char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size) {
     for (;;) {
+        zyn_mutex_lock(&t->lock);
         int r = mbedtls_ssl_read(&t->ssl, (unsigned char*)buf, len);
-        if (r > 0) return r;
-        if (r == 0 || r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || r == MBEDTLS_ERR_SSL_CONN_EOF) return 0;
-        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+        bool ended = r == 0 || r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || r == MBEDTLS_ERR_SSL_CONN_EOF;
+        bool again = not_ready(r);
 #ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
-        if (r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
+        again = again || r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET;
 #endif
-        describe(t, r, "the server", error, error_size);
-        return -1;
+        if (r < 0 && !ended && !again) describe(t, r, "the server", error, error_size);
+        zyn_mutex_unlock(&t->lock);
+        if (r > 0) return r;
+        if (ended) return 0;
+        if (!again) return -1;
+        if (not_ready(r)) {
+            int ready = zyn_net_wait(t->sock, r == MBEDTLS_ERR_SSL_WANT_WRITE, limits, error, error_size);
+            if (ready < 0) return ready;
+        }
     }
 }
 
-/* Writes all of [buf]: false for an error (in [error]) */
+/* Writes all of [buf]: false for an error (in [error]). One task at a time */
 bool zyn_tls_write(ZynTls* t, const char* buf, size_t len, char* error, size_t error_size) {
     while (len > 0) {
+        zyn_mutex_lock(&t->lock);
         int r = mbedtls_ssl_write(&t->ssl, (const unsigned char*)buf, len);
-        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
-        if (r < 0) {
-            describe(t, r, "the server", error, error_size);
-            return false;
+        if (r < 0 && !not_ready(r)) describe(t, r, "the server", error, error_size);
+        zyn_mutex_unlock(&t->lock);
+        if (not_ready(r)) {
+            if (zyn_net_wait(t->sock, r == MBEDTLS_ERR_SSL_WANT_WRITE, t->limits, error, error_size) < 0) return false;
+            continue;
         }
+        if (r < 0) return false;
         buf += r;
         len -= (size_t)r;
     }

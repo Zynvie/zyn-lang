@@ -1,0 +1,23 @@
+data Note(title: String, tags: List<String> = [], likes: Int = 0) {
+    fn liked(): Note = copy(likes = likes + 1)
+    fn each(): List<Note> = tags.map({ tag -> copy(title = "{title}/{tag}", tags = []) })
+}
+
+fn Note.tagged(tag: String): Note = copy(tags = tags + [tag])
+
+data Box<T>(value: T, name: String)
+
+fn Box<T>.renamed<T>(name: String): Box<T> = copy(name = name)
+
+class Copier(let copy: (Int) -> Int) {
+    fn go(): Int = copy(4)
+}
+
+fn copy(note: Note): Note = note.copy(title = "a copy")
+
+println(Note("a").tagged("x").tagged("y"))
+println(Note("a").liked().liked())
+println(Note("a").tagged("x").tagged("y").each())
+println(Box(3, "x").renamed("y"))
+println(Copier({ n -> n * 2 }).go())
+println(copy(Note("a")))

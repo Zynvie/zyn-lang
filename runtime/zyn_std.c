@@ -1712,6 +1712,15 @@ ZynVal zs_fn___bytesJoin__v(ZynVal parts, int line) {
     return zyn_v_bytes(out);
 }
 
+ZynVal zs_fn___bytesMask__vv(ZynVal bytes, ZynVal key, int line) {
+    (void)line;
+    ZynString* from = bytes.p;
+    ZynString* k = key.p;
+    ZynString* out = bytes_new(from->len);
+    for (int64_t i = 0; i < from->len; i++) out->data[i] = (char)(from->data[i] ^ (k->len == 0 ? 0 : k->data[i % k->len]));
+    return zyn_v_bytes(out);
+}
+
 /* The length of the valid UTF-8 sequence at [p] (n bytes left), or 0 if it isn't one */
 static int utf8_valid_at(const uint8_t* p, int64_t n) {
     uint8_t c = p[0];

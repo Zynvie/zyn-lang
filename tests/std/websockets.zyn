@@ -1,0 +1,118 @@
+import std.http.*
+import std.time.{milliseconds, seconds}
+
+data Move(x: Int, y: Int)
+
+fn main() {
+    let room = SocketGroup()
+    let closes = mutableListOf<String>()
+    let router = Router()
+        .socket("/echo/:name", { s ->
+            s.onMessage({ text -> s.send("{s.request.params["name"]} says {text} ({s.request.query["x"]})") })
+            s.onBytes({ b -> s.sendBytes(b + b) })
+            s.onClose({ how -> closes.add("{how}") })
+        })
+        .socket("/room", { s ->
+            room.add(s)
+            s.onMessage({ text -> room.send(text, except = s) })
+        })
+        .socket("/moves", { s -> s.onJson<Move> { m -> s.sendJson(Move(m.y, m.x)) } })
+        .socket("/pull", { s ->
+            while true {
+                let text = s.receive() ?? break
+                s.send(text.uppercase())
+            }
+            closes.add("{s.closedWith}")
+        }, protocols = ["v2", "v1"], origins = ["https://good.example"], maxMessageSize = 100)
+        .socket("/broken", { s -> s.onMessage({ _ -> panic("the handler broke") }) })
+        .get("/plain", { r -> socketResponse(r, { s -> s.close(4002, "not today") }) })
+    let server = startServer(0, router.handler()).unwrap()
+    let base = "ws://127.0.0.1:{server.port}"
+
+    println("-- text, bytes and long messages")
+    let a = openSocket("{base}/echo/ada?x=1").unwrap()
+    println("{a.request.path} {a.isOpen} {a.closedWith}")
+    println(a.send("hi"))
+    println(a.receive())
+    a.sendBytes(bytesOf(1, 2, 200))
+    println(a.receiveBytes())
+    for size in [125, 126, 65_535, 65_536, 200_000] {
+        a.sendBytes(__bytesOf((0..<size).map({ i -> i and 255 })))
+        println("{size} {a.receiveBytes()?.size}")
+    }
+    let long = "é🙂".repeat(10_000)
+    a.send(long)
+    println(a.receive() == "ada says {long} (1)")
+    println(a.receive(20.milliseconds))
+    a.close(4001, "bye")
+    println(a.send("late"))
+    println(a.receive())
+    a.await()
+    println("{a.isOpen} {a.closedWith}")
+
+    println("-- a room")
+    let b = openSocket("{base}/room").unwrap()
+    let c = openSocket("{base}/room").unwrap()
+    let seen = mutableListOf<String>()
+    b.onMessage({ text -> seen.add(text) })
+    b.onClose({ how -> seen.add("closed {how.code}") })
+    while room.size < 2 {
+        __sleepMillis(5)
+    }
+    c.send("one")
+    c.send("two")
+    while seen.size < 2 {
+        __sleepMillis(5)
+    }
+    b.close()
+    b.await()
+    println(seen)
+    while room.size > 1 {
+        __sleepMillis(5)
+    }
+
+    println("-- JSON")
+    let m = openSocket("{base}/moves").unwrap()
+    m.sendJson(Move(1, 2))
+    println(m.receiveJson<Move>())
+    m.send("nope")
+    println(m.receiveJson<Move>(5.seconds))
+    println(m.closedWith)
+
+    println("-- protocols, origins and limits")
+    let p = openSocket("{base}/pull", protocols = ["v1", "v3"], headers = mapOf("Origin" to "https://good.example")).unwrap()
+    println(p.protocol)
+    p.send("abc")
+    println(p.receive())
+    println(openSocket("{base}/pull", headers = mapOf("Origin" to "https://evil.example")).errorOrNull())
+    let small = openSocket("{base}/pull").unwrap()
+    println(small.protocol)
+    small.send("x".repeat(101))
+    println(small.receive())
+    println(small.closedWith)
+
+    println("-- what can't be opened")
+    println(openSocket("{base}/nothing").errorOrNull())
+    println(openSocket("http://x").errorOrNull())
+    println(openSocket("ws://127.0.0.1:1", timeout = 5.seconds).isErr())
+    println(openSocket("{base}/pull", protocols = ["a\nb"]).errorOrNull())
+    let plain = httpGet("http://127.0.0.1:{server.port}/pull").unwrap()
+    println("{plain.status} {plain.body} {plain.header("Upgrade")}")
+    println(httpPost("http://127.0.0.1:{server.port}/pull", "").unwrap().status)
+
+    println("-- an error in a handler, and a handler without a router's socket()")
+    let broken = openSocket("{base}/broken").unwrap()
+    broken.send("go")
+    println(broken.receive())
+    println(broken.closedWith)
+    let refused = openSocket("{base}/plain").unwrap()
+    println(refused.receive())
+    println(refused.closedWith)
+    println(runCatching({ refused.close(1005) }))
+
+    println("-- stopping the server")
+    server.stop()
+    println("{p.receive()} {p.closedWith}")
+    println("{c.receive()} {c.closedWith} {room.size}")
+    println(closes.sorted())
+}

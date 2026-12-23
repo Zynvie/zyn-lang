@@ -40,6 +40,7 @@ ZynString* zs_fn___netRead__ii(int64_t id, int64_t count, int line) { (void)id; 
 ZynVal zs_fn___netWrite__is(int64_t id, ZynString* text, int line) { (void)id; (void)text; zyn_error("Runtime error", NO_NETWORK, line); }
 ZynVal zs_fn___netReadBytes__ii(int64_t id, int64_t count, int line) { (void)id; (void)count; zyn_error("Runtime error", NO_NETWORK, line); }
 ZynVal zs_fn___netWriteBytes__iv(int64_t id, ZynVal bytes, int line) { (void)id; (void)bytes; zyn_error("Runtime error", NO_NETWORK, line); }
+ZynVal zs_fn___netTryRead__iii(int64_t id, int64_t count, int64_t millis, int line) { (void)id; (void)count; (void)millis; zyn_error("Runtime error", NO_NETWORK, line); }
 void zs_fn___netClose__i(int64_t id, int line) { (void)id; (void)line; }
 
 #else
@@ -79,7 +80,7 @@ typedef struct {
 #ifdef ZYN_TLS
 typedef struct ZynTls ZynTls;
 ZynTls* zyn_tls_start(intptr_t sock, const char* host, const ZynNetLimits* limits, char* error, size_t error_size);
-long zyn_tls_read(ZynTls* t, char* buf, size_t len, char* error, size_t error_size);
+long zyn_tls_read(ZynTls* t, char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size);
 bool zyn_tls_write(ZynTls* t, const char* buf, size_t len, char* error, size_t error_size);
 void zyn_tls_close(ZynTls* t);
 #endif
@@ -183,6 +184,15 @@ static bool interrupted(void) {
 #endif
 }
 
+/* Nothing can be read (or sent) right now: sockets never wait themselves, so that every wait has a limit */
+static bool would_wait(void) {
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
 /* Waits until the socket can be read (or written): 1 if it can, 0 if [millis] passed first, -1 for an error */
 static int wait_ready(Sock s, bool write, int64_t millis) {
     for (;;) {
@@ -225,59 +235,77 @@ static int64_t deadline_in(int64_t millis) {
     return zs_fn___monotonicNanos__(0) + (millis < most ? millis : most) * 1000000 + 1;
 }
 
-/* Receives up to [len] bytes, waiting at most as long as [limits] says: the count, 0 at the end, -1 for an error
-   (in [error]). Called parked. */
-long zyn_net_recv(intptr_t sock, char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size) {
-    Sock s = (Sock)sock;
-    int ready = wait_ready(s, false, next_wait(limits));
+/* What zyn_net_recv and zyn_net_wait give when the time was up */
+#define TOO_LONG (-2)
+
+/* Waits until the socket can be read (or written), as long as [limits] says at most: 1, or -1 for an error and TOO_LONG if
+   the time was up (with why in [error]). Called parked. */
+int zyn_net_wait(intptr_t sock, bool write, const ZynNetLimits* limits, char* error, size_t error_size) {
+    int ready = wait_ready((Sock)sock, write, next_wait(limits));
     if (ready == 0) {
-        snprintf(error, error_size, "it took too long to answer");
-        return -1;
+        snprintf(error, error_size, write ? "it took too long to take what was sent" : "it took too long to answer");
+        return TOO_LONG;
     }
+    if (ready < 0) keep_reason(error, error_size);
+    return ready;
+}
+
+/* Receives what there is, up to [len] bytes: the count, 0 at the end, TOO_LONG if there's nothing yet, -1 for an error */
+long zyn_net_recv_now(intptr_t sock, char* buf, size_t len, char* error, size_t error_size) {
     for (;;) {
-        long n = ready < 0 ? -1 : (long)recv(s, buf, (int)(len > 0x40000000 ? 0x40000000 : len), 0);
+        long n = (long)recv((Sock)sock, buf, (int)(len > 0x40000000 ? 0x40000000 : len), 0);
         if (n < 0 && interrupted()) continue;
-        if (n < 0) {
-            char why[200];
-            snprintf(error, error_size, "%s", net_reason(why, sizeof why));
-        }
+        if (n < 0 && would_wait()) return TOO_LONG;
+        if (n < 0) keep_reason(error, error_size);
         return n;
+    }
+}
+
+/* Sends as much of [buf] as can go now: the count, TOO_LONG if nothing can, -1 for an error */
+long zyn_net_send_now(intptr_t sock, const char* buf, size_t len, char* error, size_t error_size) {
+    for (;;) {
+#if defined(MSG_NOSIGNAL)
+        long n = (long)send((Sock)sock, buf, len > 0x40000000 ? 0x40000000 : len, MSG_NOSIGNAL);
+#else
+        long n = (long)send((Sock)sock, buf, (int)(len > 0x40000000 ? 0x40000000 : len), 0);
+#endif
+        if (n < 0 && interrupted()) continue;
+        if (n < 0 && would_wait()) return TOO_LONG;
+        if (n < 0) keep_reason(error, error_size);
+        return n;
+    }
+}
+
+/* Receives up to [len] bytes, waiting at most as long as [limits] says: the count, 0 at the end, or -1 for an error and
+   TOO_LONG if the time was up (with why in [error]). Called parked. */
+long zyn_net_recv(intptr_t sock, char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size) {
+    for (;;) {
+        int ready = zyn_net_wait(sock, false, limits, error, error_size);
+        if (ready < 0) return ready;
+        long n = zyn_net_recv_now(sock, buf, len, error, error_size);
+        if (n != TOO_LONG) return n;
     }
 }
 
 /* Sends all of [buf]: false for an error (in [error]). Called parked. */
 bool zyn_net_send(intptr_t sock, const char* buf, size_t len, const ZynNetLimits* limits, char* error, size_t error_size) {
-    Sock s = (Sock)sock;
     while (len > 0) {
-        int ready = wait_ready(s, true, next_wait(limits));
-        if (ready == 0) {
-            snprintf(error, error_size, "it took too long to take what was sent");
-            return false;
-        }
-#if defined(MSG_NOSIGNAL)
-        long n = ready < 0 ? -1 : (long)send(s, buf, len > 0x40000000 ? 0x40000000 : len, MSG_NOSIGNAL);
-#else
-        long n = ready < 0 ? -1 : (long)send(s, buf, (int)(len > 0x40000000 ? 0x40000000 : len), 0);
-#endif
-        if (n < 0 && interrupted()) continue;
-        if (n < 0) {
-            char why[200];
-            snprintf(error, error_size, "%s", net_reason(why, sizeof why));
-            return false;
-        }
+        if (zyn_net_wait(sock, true, limits, error, error_size) < 0) return false;
+        long n = zyn_net_send_now(sock, buf, len, error, error_size);
+        if (n == TOO_LONG) continue;
+        if (n < 0) return false;
         buf += n;
         len -= (size_t)n;
     }
     return true;
 }
 
-static void set_blocking(Sock s, bool blocking) {
+static void dont_wait(Sock s) {
 #ifdef _WIN32
-    u_long on = blocking ? 0 : 1;
+    u_long on = 1;
     ioctlsocket(s, FIONBIO, &on);
 #else
-    int flags = fcntl(s, F_GETFL, 0);
-    fcntl(s, F_SETFL, blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK));
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
 #endif
 }
 
@@ -340,7 +368,7 @@ static void do_connect(void* arg) {
     for (struct addrinfo* a = found; a != NULL; a = a->ai_next) {
         Sock s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s == NO_SOCK) continue;
-        set_blocking(s, false);
+        dont_wait(s);
         int r = connect(s, a->ai_addr, (int)a->ai_addrlen);
 #ifdef _WIN32
         bool pending = r != 0 && WSAGetLastError() == WSAEWOULDBLOCK;
@@ -378,7 +406,6 @@ static void do_connect(void* arg) {
                 continue;
             }
         }
-        set_blocking(s, true);
         tune(s);
         w->sock = s;
         freeaddrinfo(found);
@@ -522,6 +549,7 @@ static void do_accept(void* arg) {
         w->ready = 0; /* another task took it first, or it went away: try again */
         return;
     }
+    dont_wait(s);
     tune(s);
     w->sock = s;
     void* ip = addr.ss_family == AF_INET6 ? (void*)&((struct sockaddr_in6*)&addr)->sin6_addr : (void*)&((struct sockaddr_in*)&addr)->sin_addr;
@@ -548,6 +576,7 @@ ZynVal zs_fn___netAccept__ii(int64_t id, int64_t millis, int line) {
 
 typedef struct {
     Conn* c;
+    const ZynNetLimits* limits;
     long got;
     char error[300];
 } Receiving;
@@ -561,16 +590,17 @@ static void do_receive(void* arg) {
     }
 #ifdef ZYN_TLS
     if (c->tls != NULL) {
-        w->got = zyn_tls_read(c->tls, c->buf + c->len, 16384, w->error, sizeof w->error);
+        w->got = zyn_tls_read(c->tls, c->buf + c->len, 16384, w->limits, w->error, sizeof w->error);
         return;
     }
 #endif
-    w->got = zyn_net_recv((intptr_t)c->sock, c->buf + c->len, 16384, &c->limits, w->error, sizeof w->error);
+    w->got = zyn_net_recv((intptr_t)c->sock, c->buf + c->len, 16384, w->limits, w->error, sizeof w->error);
 }
 
-/* Receives more into the connection's buffer: false at the end. An error stops the program (std.http catches it). */
-static bool receive_more(Conn* c, int line) {
-    if (c->ended) return false;
+/* Receives more into the connection's buffer, waiting as long as [limits] says at most: 1, 0 at the end, or TOO_LONG. An error
+   stops the program (std.http catches it). */
+static int receive_within(Conn* c, const ZynNetLimits* limits, bool may_be_late, int line) {
+    if (c->ended) return 0;
     if (c->start > 0) {
         memmove(c->buf, c->buf + c->start, c->len - c->start);
         c->len -= c->start;
@@ -579,7 +609,9 @@ static bool receive_more(Conn* c, int line) {
     Receiving w;
     memset(&w, 0, sizeof w);
     w.c = c;
+    w.limits = limits;
     zyn_blocking(do_receive, &w);
+    if (w.got == TOO_LONG && may_be_late) return TOO_LONG;
     if (w.got < 0) {
         char m[400];
         snprintf(m, sizeof m, "The connection failed: %s", w.error);
@@ -587,11 +619,13 @@ static bool receive_more(Conn* c, int line) {
     }
     if (w.got == 0) {
         c->ended = true;
-        return false;
+        return 0;
     }
     c->len += (size_t)w.got;
-    return true;
+    return 1;
 }
+
+static bool receive_more(Conn* c, int line) { return receive_within(c, &c->limits, false, line) > 0; }
 
 /* The next line, without its line break; null at the end */
 ZynVal zs_fn___netReadLine__i(int64_t id, int line) {
@@ -667,6 +701,19 @@ ZynVal zs_fn___netWrite__is(int64_t id, ZynString* text, int line) {
 /* The same, with Bytes: a ZynString's struct with another tag */
 ZynVal zs_fn___netReadBytes__ii(int64_t id, int64_t count, int line) {
     return zyn_v_bytes(zs_fn___netRead__ii(id, count, line));
+}
+
+/* [count] bytes once they've come (fewer if the connection ends first), or null if they don't within [millis]: what did come
+   waits for the next read */
+ZynVal zs_fn___netTryRead__iii(int64_t id, int64_t count, int64_t millis, int line) {
+    Conn* c = conn_of(id, line);
+    ZynNetLimits limits = {millis, deadline_in(millis)};
+    while ((int64_t)(c->len - c->start) < count) {
+        int got = receive_within(c, &limits, true, line);
+        if (got == TOO_LONG) return ZYN_NULLV;
+        if (got == 0) break;
+    }
+    return zs_fn___netReadBytes__ii(id, count < (int64_t)(c->len - c->start) ? count : (int64_t)(c->len - c->start), line);
 }
 
 ZynVal zs_fn___netWriteBytes__iv(int64_t id, ZynVal bytes, int line) {

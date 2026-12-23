@@ -2996,7 +2996,7 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                         SimpleType(typeName, _) -> {
                             let info = ch.dataInfo(typeName)
                             if info != null {
-                                return copyCall(c, obj, info)
+                                return copyCall(c, expr(obj), info)
                             }
                         }
                         _ -> {}
@@ -3034,6 +3034,10 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                 }
                 // A property of this that holds a function: handler(x) in a method
                 let thisT = ch.implicitThis[c.id]
+                let copied = if thisT != null && name == "copy" { ch.dataInfo(simpleName(nonNull(thisT)) ?? "") } else { null }
+                if copied != null {
+                    return copyCall(c, thisCode(c.id, c.pos), copied)
+                }
                 if thisT != null {
                     return callValue(property(thisCode(c.id, c.pos), thisT, name, c.pos), c.args, callType)
                 }
@@ -3082,9 +3086,9 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
     }
 
     // user.copy(age = 37): values not given are taken from the original
-    fn copyCall(c: CallNode, receiver: Expr, info: DataInfo): JCode {
+    fn copyCall(c: CallNode, receiver: JCode, info: DataInfo): JCode {
         let names = info.fields.map({ f -> f.name })
-        let original = temp(coerce(expr(receiver), TObj))
+        let original = temp(coerce(receiver, TObj))
         let written = mutableListOf<Expr>()
         let slots = mutableListOf<Int>()
         for i in 0..<c.args.size {
@@ -3403,9 +3407,11 @@ class JavaFnGen(let jc: JvmCompiler, let fg: FileGen, let parent: JavaFnGen?, le
                     if key != null {
                         emit("if (!zyn.runtime.Zyn.hasShape({boxed}, {jc.shape(key, at)})) break {fail};")
                     } else {
-                        // A constant like PI
+                        // A constant like PI, of this function or a file
                         curLine = at.line
-                        emit("if (!zyn.runtime.Zyn.eq({boxed}, {coerce(loadVariable(name, at), TObj).text})) break {fail};")
+                        let decl = jc.checker.topRefs[patternId]
+                        let value = if decl != null { loadTop(decl) } else { loadVariable(name, at) }
+                        emit("if (!zyn.runtime.Zyn.eq({boxed}, {coerce(value, TObj).text})) break {fail};")
                     }
                 }
             }

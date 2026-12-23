@@ -41,6 +41,8 @@ const SKIPPED = {
   "std/http-router-and-binary-bodies": NETWORK,
   "std/http-server-forms-paths-and-limits": NETWORK,
   "std/http-typed": NETWORK,
+  "std/websockets": NETWORK,
+  "std/websockets-on-the-wire": NETWORK,
   "std/zip-files": FILES,
 };
 const LIMIT = 60_000;

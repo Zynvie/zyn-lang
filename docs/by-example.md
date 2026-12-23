@@ -364,6 +364,25 @@ router.get("/hello/:name") { request -> textResponse("Hello, {request.params["na
 serve(8080, router.handler())
 ```
 
+## WebSockets
+
+A WebSocket stays open, so both sides can send whenever they like. `openSocket` is the client's side.
+
+```zyn
+import std.http.{Router, openSocket, startServer}
+
+let router = Router().socket("/chat", { socket ->
+    socket.onMessage({ text -> socket.send("You said {text}") })
+})
+let server = startServer(0, router.handler()).unwrap()
+
+let socket = openSocket("ws://127.0.0.1:{server.port}/chat").unwrap()
+socket.send("hello")
+println(socket.receive())
+socket.close()
+server.stop()
+```
+
 ## Tests
 
 `test` blocks hold tests, and `zyn test` runs them.

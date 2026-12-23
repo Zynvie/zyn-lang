@@ -98,8 +98,11 @@ fn zynDeclarations(module: String, text: String): List<ImportableDecl> {
             TypeAliasDecl(t) -> out.add(ImportableDecl(t.name, module, ImportData, null, null, t.visibility))
             EnumDecl(d) -> {
                 out.add(ImportableDecl(d.name, module, ImportEnum, null, null, d.visibility))
-                for v in d.variants {
-                    out.add(ImportableDecl(v.name, module, ImportVariant, null, d.name, d.visibility))
+                // (A hidden enum's variants aren't for others either)
+                if !d.name.startsWith("__") {
+                    for v in d.variants {
+                        out.add(ImportableDecl(v.name, module, ImportVariant, null, d.name, d.visibility))
+                    }
                 }
             }
             _ -> {}
