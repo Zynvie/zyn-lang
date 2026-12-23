@@ -49,7 +49,7 @@ for target in $targets; do
     mkdir -p "$work/$system"
     # Each in the background: a build takes a minute, on one core. zyn has TLS (from runtime/tls) for zyn run.
     (cd "$work" && "$@" cc -target "${target#*:}" -O2 -s -std=gnu11 -w -DZYN_TLS -Itls/include -Itls/library \
-        -o "$system/$exe" program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c zyn_net.c zyn_zip.c zyn_tls.c \
+        -o "$system/$exe" program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c zyn_net.c zyn_zip.c zyn_profile.c zyn_tls.c \
         tls/library/*.c $libs && echo "  $system") &
     pids="$pids $!"
 done

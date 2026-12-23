@@ -545,6 +545,8 @@ public final class Zyn {
         } catch (ReflectiveOperationException e) {
             errors.println("Internal error in Zyn: " + e);
             return 71;
+        } finally {
+            Profile.threadEnds();
         }
     }
 
@@ -564,6 +566,8 @@ public final class Zyn {
         } catch (ReflectiveOperationException e) {
             errors.println("Internal error in Zyn: " + e);
             return 71;
+        } finally {
+            Profile.threadEnds();
         }
         String[] failures = new String[names.length];
         // beforeEach runs as part of each test; afterEach runs after it whatever happened

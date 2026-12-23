@@ -362,9 +362,78 @@ Running 2 benchmarks in fib.zyn
   sort 1000 numbers       84.9 µs/run  ±5.0%  (3,584 runs)
 ```
 
-Each bench is warmed up first, then timed in batches for about a second (`--time 3` for three). The `±` is how much the batches differ: a big one means the timing is noisy, so run it again or for longer. `--only "fib 15"` times just one, and `--native` or `--jvm` time the compiled program, which is what matters for speed: the interpreter is much slower.
+Each bench is warmed up first, then timed in batches for about a second (`--time 3` for three). The `±` is how much the batches differ: a big one means the timing is noisy, so run it again or for longer. `--only "fib 15"` times just one, and `--native` or `--jvm` time the compiled program, which is what matters for speed: the interpreter is much slower. To see which functions a slow program spends its time in, [profile it](#finding-slow-code).
 
 `zyn bench` runs the file's declarations and benches, not its `main`, tests or loose code; `zyn run` and `zyn test` leave the benches out.
+
+## Finding slow code
+
+`zyn profile` runs a program and then shows which of its functions took the time, so you know what's worth making faster:
+
+```zyn
+data Word(text: String, count: Int)
+
+fn countWords(words: List<String>): List<Word> {
+    let found = mutableListOf<Word>()
+    for word in words {
+        let i = placeOf(found, word)
+        if i < 0 {
+            found.add(Word(word, 1))
+        } else {
+            found[i] = Word(word, found[i].count + 1)
+        }
+    }
+    return found
+}
+
+fn placeOf(found: List<Word>, text: String): Int {
+    for i, word in found {
+        if word.text == text {
+            return i
+        }
+    }
+    return -1
+}
+
+fn makeWords(n: Int): List<String> = (0..<n).map({ i -> "word{i * 7919 % 1001}" })
+
+fn main() {
+    println("{countWords(makeWords(2000)).size} different words")
+}
+```
+
+```text
+$ zyn profile --native words.zyn
+1001 different words
+
+Profile of words.zyn, compiled: 11.6 ms
+
+  own time       with calls       calls
+   6.80 ms 59%      6.80 ms 59%   2,000  placeOf (words.zyn:16)
+   4.53 ms 39%      11.3 ms 98%       1  countWords (words.zyn:3)
+    266 µs  2%       266 µs  2%       1  makeWords (words.zyn:25)
+
+Where the time went:
+
+   11.6 ms 100%  main
+   11.3 ms  98%    countWords
+   6.80 ms  59%      placeOf  (2,000 calls)
+    266 µs   2%    makeWords
+
+(--all shows the rest too)
+```
+
+A function's **own time** leaves out the functions it calls, and the other column has them: `placeOf` is what's slow here, since it looks through all the words so far for each new one. (A map from each word to its count wouldn't.) The second part shows the same time by who called what.
+
+- Time spent waiting (for `sleep`, a lock, another task, a program or the network) isn't a function's: it's in the first line, as in `11.6 ms, and 2.00 s waiting`.
+- What a lambda or the standard library does counts as the function's that uses it.
+- With several [tasks](concurrent.md), their times are added up, under `tasks` in the second part.
+- For a server, or another program that runs until it's stopped, press Ctrl+C: the profile shows then.
+- In VS Code, the command *Zyn: Profile file* does it for the open file; in IntelliJ, a Zyn run configuration with the command `profile`.
+- Like `zyn run`, it interprets the program unless `--native` or `--jvm` is given. What's slow in one can be fast in another, so profile the one you'll use.
+- What took less than 1% isn't shown, unless you ask for it: `zyn profile --all words.zyn`.
+
+Counting the calls takes a little time itself, which is left out of the numbers as well as it can be. The profile goes to stderr, so the program's output can still go to a file.
 
 ## Slow and flaky code
 

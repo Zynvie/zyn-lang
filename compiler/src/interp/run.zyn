@@ -5,7 +5,8 @@ import syntax.ast.{Stmt}
 import report.{catchingErrors, StopError, formatted}
 import check.modules.{ModuleLoader}
 import interp.interpreter.{Interpreter, TestResult}
-import tracing.{tracedNames}
+import tracing.{profiling, tracedNames}
+import interp.profiler.{Profile}
 
 // What running a program did: its exit code, and its output if it was kept
 data Ran(exitCode: Int, output: String)
@@ -17,6 +18,9 @@ fn interpret(loader: ModuleLoader, program: List<Stmt>, prelude: List<Stmt>, fil
     let interpreter = Interpreter(loader)
     interpreter.programArgs = programArgs
     interpreter.tracing = tracedNames != null
+    let timed = if profiling { Profile() } else { null }
+    interpreter.profile = timed
+    interpreter.profiler = timed?.starts()
     prepare(interpreter)
     let out = StringBuilder()
     if capture {
@@ -31,10 +35,12 @@ fn interpret(loader: ModuleLoader, program: List<Stmt>, prelude: List<Stmt>, fil
             Err(e) -> return Ran(failed(interpreter.unwound(e, 0), interpreter), out.toString())
         }
     }
-    match catchingErrors({ interpreter.run(program, prelude) }) {
-        Ok(_) -> return Ran(afterTasks(0, interpreter), out.toString())
-        Err(e) -> return Ran(failed(interpreter.unwound(e, 0), interpreter), out.toString())
+    let code = match catchingErrors({ interpreter.run(program, prelude) }) {
+        Ok(_) -> afterTasks(0, interpreter)
+        Err(e) -> failed(interpreter.unwound(e, 0), interpreter)
     }
+    timed?.ended()
+    return Ran(code, out.toString())
 }
 
 // Waits for the tasks the program started. A task that failed while nothing awaited it makes the program fail

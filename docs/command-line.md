@@ -9,6 +9,7 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 | `zyn run app.zyn [args...]` | Checks and runs a program. What comes after the file goes to the program |
 | `zyn app.zyn [args...]` | The same as `zyn run` |
 | `zyn test app.zyn` | Runs the program's `test` blocks |
+| `zyn profile app.zyn` | Runs the program, and shows [which functions took the time](testing.md#finding-slow-code) |
 | `zyn bench app.zyn` | Times the program's [`bench` blocks](testing.md#benchmarks) |
 | `zyn build app.zyn` | Compiles the program to `app.jar` |
 | `zyn build --native app.zyn` | Compiles the program to an executable that needs no Java |
@@ -46,7 +47,7 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 
 | Option | For | What it does |
 |---|---|---|
-| `--jvm` | `run`, `test` | Compile to JVM bytecode and run that, instead of interpreting |
+| `--jvm` | `run`, `test`, `bench`, `profile` | Compile to JVM bytecode and run that, instead of interpreting |
 | `--full-trace` | `run`, `test`, `build` | Runtime errors show the calls inside the standard library too: see [stack traces](errors.md#stack-traces) |
 | `--trace` | `run`, `test` | Shows every call of the program's functions as it happens, and what it gave. `--trace=total,Account` shows only those of `total` and of the type `Account`: see [seeing every call](errors.md#seeing-every-call) |
 | `--strict` | `run`, `test`, `build`, `check` | Warnings are errors: stop with exit code 65 if there are any (see [strict mode](projects.md#strict-mode)) |
@@ -56,11 +57,12 @@ In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn 
 | `--changed` | `test` | Run only the tests the uncommitted changes (as git sees them) affect: see [testing](testing.md#only-the-tests-a-change-affects) |
 | `--affected-by <file>` | `test` | Run only the tests a change to this file affects. Give it more than once for several files |
 | `--list` | `test` | With `--changed` or `--affected-by`: print the test files that would run, instead of running them |
+| `--all` | `profile` | Show every function, also those that took almost no time: see [finding what's slow](testing.md#finding-slow-code) |
 | `--time <seconds>` | `bench` | Time each bench for about this long (1 second by default) |
 | `--update` | `test` | Write the [snapshots](testing.md#snapshots) of `assertSnapshot` that changed anew, instead of failing |
 | `--seed <number>` | `test` | Make the same values for [property tests](testing.md#property-tests) as the run that showed this seed |
 | `--tries <number>` | `test` | How many sets of values each [property test](testing.md#property-tests) tries (100 by default) |
-| `--native` | `run`, `test`, `build` | Compile to a native executable (Zig is downloaded if needed, see [Native programs](native.md)) |
+| `--native` | `run`, `test`, `bench`, `profile`, `build` | Compile to a native executable (Zig is downloaded if needed, see [Native programs](native.md)) |
 | `--classpath <jars>` | `run`, `test`, `build` | Java libraries to use, separated by `:` (`;` on Windows). `libs/*` means every jar in `libs`, `libs/**` also those in its subfolders |
 | `-o <file>` | `build` | Where to write the jar or executable (by default next to the `.zyn` file) |
 | `--no-runtime` | `build` | Leave Zyn's runtime out of the jar (for when something else provides it) |

@@ -76,6 +76,7 @@ static _Noreturn void throw(Thrown t) {
         scratch_len = c->scratch;
         zyn_showing = c->showing;
         zyn_traced = c->traced;
+        if (zyn_profiling) zyn_profile_back_to(c->profiled);
         longjmp(c->jump, 1);
     }
     if (!t.exits) zyn_trace_so_far(0);
@@ -603,6 +604,7 @@ static void run_program(void) {
     if (full != NULL && strcmp(full, "1") == 0) zyn_full_trace = true;
     program_run();
     zyn_tasks_wait_all();
+    if (zyn_profiling) zyn_profile_thread_ends();
 }
 
 #ifdef _WIN32
@@ -670,6 +672,7 @@ static void catch_errors(ZynCatcher* c, int kind) {
     c->scratch = scratch_len;
     c->showing = zyn_showing;
     c->traced = zyn_traced;
+    c->profiled = zyn_profiling ? zyn_profile_top() : NULL;
 }
 
 /** Runs [action]; null if it went well, or the message of the runtime error that stopped it. */

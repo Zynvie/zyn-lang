@@ -6,6 +6,7 @@
 import syntax.token.{Pos, Token, TokenType}
 import syntax.ast.{RUN_MAIN, labels, isDeclaration, runOrder, writtenName, isRecordName, comparesOwnType, Stmt, Expr, TypeRef, TypeParam, Param, Block, FnNode, ClassNode, EnumNode, CallNode, TemplatePart, MatchArm, Pattern, LitValue, SuperRef, ImportName, pos, isHiddenName, isLiteral, optionalArg, text}
 import tracing.{TracedFn, tracedFn, tracedTest}
+import interp.profiler.{Profile, Profiler}
 import report.{stop, catchingErrors, takeStopError, rethrowStop, StopError, TraceFrame, traceTypeName, traceFnName, isStdCode}
 import check.modules.{ModuleLoader, Module, stdBuiltinNames}
 import std.fs.{fileExists, isDirectory, joinPath}
@@ -98,6 +99,8 @@ class Running(let name: String, var pos: Pos) {
     var quiet = false
     // zyn run --trace: the call's number, as __traceCall gave it
     var traced = 0
+    // zyn profile: it's timed
+    var timed = false
 }
 
 // The result of one test block. [error] is the failure, or null if it passed
@@ -181,9 +184,13 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     var debugger: DebugHooks? = null
     // zyn test --coverage: where the lines that run are noted
     var coverage: Coverage? = null
-    // zyn run --trace: calls are shown (see tracing.zyn), those of the functions here, by name and place
+    // zyn run --trace: calls are shown, and zyn profile: they're timed (see tracing.zyn). Both are of the functions here,
+    // by id
     var tracing: Bool = parent?.tracing ?? false
-    let tracedDecls: MutableMap<String, FnNode> = parent?.tracedDecls ?? mutableMapOf<String, FnNode>()
+    let tracedDecls: MutableMap<Int, FnNode> = parent?.tracedDecls ?? mutableMapOf<Int, FnNode>()
+    var profile: Profile? = parent?.profile
+    // What counts this task's calls
+    var profiler: Profiler? = null
     // The functions running, outermost first (only kept for a debugger)
     let frames = mutableListOf<Frame>()
     // How many runCatching calls the code running is in
@@ -206,19 +213,39 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             steps += 1
             if steps >= 1000 {
                 steps = 0
+                profiler?.waits(true)
                 turns.pass()
+                profiler?.waits(false)
             }
         }
+    }
+
+    // Runs [work], which may wait for a while, letting the other tasks run meanwhile
+    fn waits<T>(work: () -> T): T {
+        let timed = profiler ?? return waitingOn(turns, work)
+        timed.waits(true)
+        defer { timed.waits(false) }
+        return waitingOn(turns, work)
+    }
+
+    // Reads the program's input. Before it waits for some, the calls it made so far are shown
+    fn reading<T>(work: () -> T): T {
+        if tracing {
+            traceSoFar(tracedNow())
+        }
+        return waits(work)
     }
 
     // On a task's thread: runs [action] in its turns. The error that stopped it, if any
     fn runTask(action: Any?, pos: Pos): StopError? {
         turns.take()
+        profiler = profile?.starts()
         // (The task's trace starts at the function it runs)
         trace[0].quiet = true
         let ran = runCatching({ catchingErrors({ callValue(action, [], pos, []) }) })
         debugger?.taskEnded(this)
         traceSoFar(0)
+        profiler?.ends()
         turns.give()
         return match ran {
             Ok(result) -> match result {
@@ -259,7 +286,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         var i = 0
         while i < turns.tasks.size {
             let t = turns.tasks[i]
-            waitingOn(turns, { t.task.await() })
+            waits({ t.task.await() })
             i += 1
         }
         for t in turns.tasks {
@@ -452,7 +479,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // Back to [depth] functions running, for the trace (after an error, or a call that ended)
     fn dropTrace(depth: Int) {
         while trace.size > depth {
-            trace.removeAt(trace.size - 1)
+            leaveCall()
+        }
+    }
+
+    // The function running has ended
+    fn leaveCall() {
+        if trace.removeLast().timed {
+            profiler?.leave()
         }
     }
 
@@ -1178,17 +1212,17 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // [d] as a value, that runs in [closure]
     fn userFn(d: FnNode, closure: Env): Fn {
-        if tracing {
-            tracedDecls["{d.name} {d.body.pos}"] = d
+        if tracing || profile != null {
+            tracedDecls[d.id] = d
         }
-        return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, closure))
+        return Fn(UserFn(d.name, d.params, false, d.returnType, d.body, d.expressionBody, closure, d.id))
     }
 
     // ---- Traced calls (zyn run --trace) ----
 
     // How the call of a function is shown, or null if it isn't: see tracing.zyn
-    fn tracedAs(name: String, body: Block, closure: Env): TracedFn? {
-        let d = tracedDecls["{name} {body.pos}"] ?? return null
+    fn tracedAs(id: Int, closure: Env): TracedFn? {
+        let d = tracedDecls[id] ?? return null
         let owner = closure.ownerClass
         if owner != null {
             return tracedFn(d, owner.name, true)
@@ -1677,7 +1711,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // ---- Functions ----
 
-    fn callFunction(name: String, params: List<Param>, usesIt: Bool, returnType: TypeRef?, body: Block, expressionBody: Bool, closure: Env, given: List<Any?>, pos: Pos): Any? {
+    fn callFunction(name: String, params: List<Param>, usesIt: Bool, returnType: TypeRef?, body: Block, expressionBody: Bool, closure: Env, id: Int, given: List<Any?>, pos: Pos): Any? {
         // A lambda with a receiver: `this` is its first argument, and the others are its parameters
         let receives = name == RECEIVER_LAMBDA && given.isNotEmpty()
         let scope = newEnv(if receives { thisScope(given[0], closure, null) } else { closure })
@@ -1710,7 +1744,19 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         let owner = closure.ownerClass
         trace[trace.size - 1].pos = pos
         trace.add(Running(if name == "<lambda>" || name == RECEIVER_LAMBDA { "lambda" } else if owner != null { "{traceTypeName(owner.name)}.{name}" } else { traceFnName(name) }, pos))
-        let shown = if tracing { tracedAs(name, body, closure) } else { null }
+        let timed = profiler
+        if timed != null && id != 0 {
+            var number = timed.profile.numbers[id]
+            if number == null {
+                number = tracedAs(id, closure)?.number ?? 0
+                timed.profile.numbers[id] = number
+            }
+            if number != 0 {
+                trace[trace.size - 1].timed = true
+                timed.enter(number)
+            }
+        }
+        let shown = if tracing { tracedAs(id, closure) } else { null }
         var traced = 0
         if shown != null {
             // (Not the function's own frame yet: the call is in the one around it)
@@ -1747,7 +1793,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             flowLabel = savedLabel
         }
         dropFrames(depth)
-        trace.removeAt(trace.size - 1)
+        leaveCall()
         var result: Any? = value
         if flow == FLOW_RETURN {
             result = returnValue
@@ -1792,7 +1838,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             return match callee.kind {
                 Builtin(name, _, _) -> name
                 Method(name, _, _, _) -> name
-                UserFn(name, _, _, _, _, _, _) -> name
+                UserFn(name, _, _, _, _, _, _, _) -> name
                 Constructor(shape, _) -> shape.name
                 Extensions(g) -> g.name
                 CopyOf(_) -> "copy"
@@ -1808,7 +1854,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         if callee is Fn {
             return match callee.kind {
-                UserFn(name, params, usesIt, _, _, _, _) -> if usesIt { null } else if name == RECEIVER_LAMBDA { ["this"] + params.map({ p -> p.name }) } else { params.map({ p -> p.name }) }
+                UserFn(name, params, usesIt, _, _, _, _, _) -> if usesIt { null } else if name == RECEIVER_LAMBDA { ["this"] + params.map({ p -> p.name }) } else { params.map({ p -> p.name }) }
                 Constructor(shape, _) -> shape.fieldNames
                 CopyOf(record) -> record.shape.fieldNames
                 _ -> null
@@ -1821,7 +1867,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     fn hasVararg(callee: Any?): Bool {
         if callee is Fn {
             return match callee.kind {
-                UserFn(_, params, _, _, _, _, _) -> params.isNotEmpty() && params[params.size - 1].vararg
+                UserFn(_, params, _, _, _, _, _, _) -> params.isNotEmpty() && params[params.size - 1].vararg
                 _ -> false
             }
         }
@@ -1836,7 +1882,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             return match callee.kind {
                 Builtin(_, min, max) -> Arity(min, max)
                 Method(_, _, min, max) -> Arity(min, max)
-                UserFn(name, params, usesIt, _, _, _, _) -> {
+                UserFn(name, params, usesIt, _, _, _, _, _) -> {
                     let r = if name == RECEIVER_LAMBDA { 1 } else { 0 }
                     if usesIt { Arity(r, r + 1) } else if hasVararg(callee) { Arity(params.size - 1, -1) } else { Arity(params.size + r, params.size + r) }
                 }
@@ -1855,7 +1901,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         }
         if callee is Fn {
             match callee.kind {
-                UserFn(name, params, _, _, _, _, closure) -> {
+                UserFn(name, params, _, _, _, _, closure, _) -> {
                     let owner = closure.ownerClass
                     if params[i].default == null && owner != null {
                         return inheritedDefault(owner, name, i, closure.thisValue, before)
@@ -1971,7 +2017,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             return match callee.kind {
                 Builtin(name, _, _) -> callBuiltin(name, finalArgs, pos)
                 Method(name, receiver, _, _) -> callMethod(name, receiver, finalArgs, pos)
-                UserFn(name, params, usesIt, returnType, body, expressionBody, closure) -> callFunction(name, params, usesIt, returnType, body, expressionBody, closure, finalArgs, pos)
+                UserFn(name, params, usesIt, returnType, body, expressionBody, closure, id) -> callFunction(name, params, usesIt, returnType, body, expressionBody, closure, id, finalArgs, pos)
                 Constructor(shape, _) -> construct(shape, finalArgs, pos)
                 Extensions(g) -> callExtension(g, finalArgs, pos)
                 CopyOf(record) -> construct(record.shape, finalArgs, pos)
@@ -2256,7 +2302,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 }
                 // Passed for a User.() -> Unit: its first argument is `this`
                 let name = if loader.receiverLambdas.containsKey(lambdaId) { RECEIVER_LAMBDA } else { "<lambda>" }
-                Fn(UserFn(name, params ?? [], params == null, null, body, true, here))
+                Fn(UserFn(name, params ?? [], params == null, null, body, true, here, 0))
             }
             MatchExpr(subject, arms, pos, _) -> matchExpr(subject, arms, pos)
             IsExpr(valueExpr, target, pos, _) -> {
@@ -2526,6 +2572,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             executeBlock(d.body, newEnv(d.scope))
         }
         debugger?.exiting(code)
+        profile?.ended()
         exit(code)
     }
 
@@ -3132,7 +3179,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             return match value.kind {
                 Builtin(name, _, _) -> "<fn {name}>"
                 Method(name, _, _, _) -> "<fn {name}>"
-                UserFn(name, _, _, _, _, _, _) -> if name == "<lambda>" || name == RECEIVER_LAMBDA { "<lambda>" } else { "<fn {name}>" }
+                UserFn(name, _, _, _, _, _, _, _) -> if name == "<lambda>" || name == RECEIVER_LAMBDA { "<lambda>" } else { "<fn {name}>" }
                 Constructor(shape, _) -> "<constructor {shape.name}>"
                 Extensions(g) -> "<fn {g.name}>"
                 CopyOf(_) -> "<fn copy>"
@@ -4293,20 +4340,20 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "env" -> return env(strArg(a[0], "env", p))
             "executablePath" -> return executablePath()
             "isTerminal" -> return isTerminal()
-            "__readHiddenLine" -> return if debugger != null { null } else { waitingOn(turns, { __readHiddenLine() }) }
+            "__readHiddenLine" -> return if debugger != null { null } else { reading({ __readHiddenLine() }) }
             "__terminalSize" -> return anyList(__terminalSize())
             // A debugger's messages come on the input, so the program sees it as ended
-            "readLine" -> return if debugger != null { null } else { waitingOn(turns, { readLine() }) }
+            "readLine" -> return if debugger != null { null } else { reading({ readLine() }) }
             "inputReady" -> return debugger == null && inputReady()
             "readInput" -> {
                 if debugger != null {
                     return if a.isEmpty() { "" } else { null }
                 }
                 if a.isEmpty() {
-                    return waitingOn(turns, { readInput() })
+                    return reading({ readInput() })
                 }
                 let n = intArg(a[0], "readInput", p)
-                match runCatching({ waitingOn(turns, { readInput(n) }) }) {
+                match runCatching({ reading({ readInput(n) }) }) {
                     Ok(text) -> return text
                     Err(message) -> err(message, p)
                 }
@@ -4382,14 +4429,14 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let folder = strArg(a[1], "runCommand", p)
                 let changes = stringsOf(a[2], "runCommand", p)
                 let millis = intArg(a[3], "runCommand", p)
-                return listOfStrings(waitingOn(turns, { __runCommand(command, folder, changes, millis) }))
+                return listOfStrings(waits({ __runCommand(command, folder, changes, millis) }))
             }
             "__runAttached" -> {
                 let command = stringsOf(a[0], "runAttached", p)
                 let folder = strArg(a[1], "runAttached", p)
                 let changes = stringsOf(a[2], "runAttached", p)
                 let millis = intArg(a[3], "runAttached", p)
-                return listOfStrings(waitingOn(turns, { __runAttached(command, folder, changes, millis) }))
+                return listOfStrings(waits({ __runAttached(command, folder, changes, millis) }))
             }
             "__startProcess" -> {
                 let r = __startProcess(stringsOf(a[0], "startProcess", p), strArg(a[1], "startProcess", p), stringsOf(a[2], "startProcess", p))
@@ -4401,11 +4448,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__processWrite" -> {
                 let id = processArg(a[0], "write", p)
                 let text = strArg(a[1], "write", p)
-                return waitingOn(turns, { __processWrite(id, text) })
+                return waits({ __processWrite(id, text) })
             }
             "__processReadLine" -> {
                 let id = processArg(a[0], "readLine", p)
-                return waitingOn(turns, { __processReadLine(id) })
+                return waits({ __processReadLine(id) })
             }
             "__processCloseInput" -> {
                 __processCloseInput(processArg(a[0], "closeInput", p))
@@ -4413,12 +4460,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             }
             "__processWait" -> {
                 let id = processArg(a[0], "wait", p)
-                return waitingOn(turns, { __processWait(id) })
+                return waits({ __processWait(id) })
             }
             "__processWaitFor" -> {
                 let id = processArg(a[0], "waitFor", p)
                 let millis = intArg(a[1], "waitFor", p)
-                return waitingOn(turns, { __processWaitFor(id, millis) })
+                return waits({ __processWaitFor(id, millis) })
             }
             "__processStop" -> {
                 __processStop(processArg(a[0], "stop", p), a[1] == true)
@@ -4429,7 +4476,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__monotonicNanos" -> return __monotonicNanos()
             "__sleepMillis" -> {
                 let millis = intArg(a[0], "sleep", p)
-                waitingOn(turns, { __sleepMillis(millis) })
+                waits({ __sleepMillis(millis) })
                 return UNIT
             }
             "__spawn" -> {
@@ -4455,7 +4502,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__join" -> {
                 let t = taskArg(a[0], p)
                 t.awaited = true
-                return waitingOn(turns, { t.task.await() })?.message
+                return waits({ t.task.await() })?.message
             }
             "__taskDone" -> return taskArg(a[0], p).task.isDone()
             "__spawnBackground" -> {
@@ -4477,14 +4524,15 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 return UNIT
             }
             "__signalWait" -> {
+                turns.handlesSignals = true
                 let millis = intArg(a[0], "onShutdown", p)
-                return waitingOn(turns, { __signalWait(millis) })
+                return waits({ __signalWait(millis) })
             }
             "__lockNew" -> return Lock()
             "__lock" -> {
                 let lock = lockArg(a[0], p)
                 if !lock.tryLock() {
-                    hostErrors(p, { waitingOn(turns, { lock.lock() }) })
+                    hostErrors(p, { waits({ lock.lock() }) })
                 }
                 return UNIT
             }
@@ -4500,7 +4548,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let millis = intArg(a[1], "wait", p)
                 let timeout = if millis < 0 || millis > 1_000_000_000_000 { null } else { Duration(millis * 1_000_000) }
                 var signaled = true
-                hostErrors(p, { signaled = waitingOn(turns, { condition.wait(timeout) }) })
+                hostErrors(p, { signaled = waits({ condition.wait(timeout) }) })
                 return signaled
             }
             "__conditionNotify" -> {
@@ -4523,7 +4571,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let host = strArg(a[0], "connect", p)
                 let port = intArg(a[1], "connect", p)
                 let millis = intArg(a[2], "connect", p)
-                return listOfStrings(waitingOn(turns, { __netConnect(host, port, millis) }))
+                return listOfStrings(waits({ __netConnect(host, port, millis) }))
             }
             "__netSetTimeout" -> {
                 let id = intArg(a[0], "setTimeout", p)
@@ -4541,7 +4589,7 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let id = intArg(a[0], "startTls", p)
                 let host = strArg(a[1], "startTls", p)
                 var result: String? = null
-                hostErrors(p, { result = waitingOn(turns, { __netStartTls(id, host) }) })
+                hostErrors(p, { result = waits({ __netStartTls(id, host) }) })
                 return result
             }
             "__netListen" -> return listOfStrings(__netListen(strArg(a[0], "listen", p), intArg(a[1], "listen", p)))
@@ -4549,41 +4597,41 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
                 let id = intArg(a[0], "accept", p)
                 let millis = intArg(a[1], "accept", p)
                 var result = listOf<String>()
-                hostErrors(p, { result = waitingOn(turns, { __netAccept(id, millis) }) })
+                hostErrors(p, { result = waits({ __netAccept(id, millis) }) })
                 return listOfStrings(result)
             }
             "__netReadLine" -> {
                 let id = intArg(a[0], "readLine", p)
                 var result: String? = null
-                hostErrors(p, { result = waitingOn(turns, { __netReadLine(id) }) })
+                hostErrors(p, { result = waits({ __netReadLine(id) }) })
                 return result
             }
             "__netRead" -> {
                 let id = intArg(a[0], "read", p)
                 let count = intArg(a[1], "read", p)
                 var result = ""
-                hostErrors(p, { result = waitingOn(turns, { __netRead(id, count) }) })
+                hostErrors(p, { result = waits({ __netRead(id, count) }) })
                 return result
             }
             "__netWrite" -> {
                 let id = intArg(a[0], "write", p)
                 let text = strArg(a[1], "write", p)
                 var result: String? = null
-                hostErrors(p, { result = waitingOn(turns, { __netWrite(id, text) }) })
+                hostErrors(p, { result = waits({ __netWrite(id, text) }) })
                 return result
             }
             "__netReadBytes" -> {
                 let id = intArg(a[0], "read", p)
                 let count = intArg(a[1], "read", p)
                 var result = bytesOf()
-                hostErrors(p, { result = waitingOn(turns, { __netReadBytes(id, count) }) })
+                hostErrors(p, { result = waits({ __netReadBytes(id, count) }) })
                 return result
             }
             "__netWriteBytes" -> {
                 let id = intArg(a[0], "write", p)
                 let bytes = bytesArg(a[1], p)
                 var result: String? = null
-                hostErrors(p, { result = waitingOn(turns, { __netWriteBytes(id, bytes) }) })
+                hostErrors(p, { result = waits({ __netWriteBytes(id, bytes) }) })
                 return result
             }
             "__netClose" -> {

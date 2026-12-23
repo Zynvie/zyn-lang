@@ -42,7 +42,8 @@ import std.random.{randomInt}
 import std.system.{env, executablePath, exit}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
-import tracing.{tracedNames}
+import tracing.{profiling, tracedNames}
+import profile.{profileReport}
 import report.{sources, formatError, catchingErrors, StopError, formatted, fullTrace}
 import deps.{Classpaths, projectClasspaths, expandClasspath, pathSeparator}
 import maven.{resolveAgain, dependencyTree, scopeOf, DepNode, label, conflictKey, outdatedLibraries, currentLock, lockPlace, localRepository}
@@ -120,10 +121,10 @@ fn main(given: List<String>) {
 
 // The commands that take a file and show what the compiler makes of it, for working on Zyn itself
 let FILE_COMMANDS = ["java-class", "tokens", "ast", "check", "c", "c-test", "java", "format", "tolerant", "analyze", "json"]
-let COMMANDS = ["build", "run", "test", "bench", "check", "fmt", "init", "deps", "clean", "prepare", "task", "tasks", "publish", "doc", "explain", "upgrade", "help", "lsp", "dap", "repl", "project"]
+let COMMANDS = ["build", "run", "test", "bench", "profile", "check", "fmt", "init", "deps", "clean", "prepare", "task", "tasks", "publish", "doc", "explain", "upgrade", "help", "lsp", "dap", "repl", "project"]
 
 // The commands that zyn <command> :module runs in a module's folder
-let MODULE_COMMANDS = ["build", "run", "test", "check", "deps", "clean", "prepare", "task", "tasks", "project", "publish", "doc", "bench", "fmt"]
+let MODULE_COMMANDS = ["build", "run", "test", "check", "deps", "clean", "prepare", "task", "tasks", "project", "publish", "doc", "bench", "profile", "fmt"]
 
 // --strict: warnings are errors, as with project \{ strict = true \}
 var strictFlag = false
@@ -136,6 +137,8 @@ var offlineFlag = false
 // zyn bench: time the bench blocks instead of running main, for about this many seconds each
 var benchFlag = false
 var benchSeconds = 1.0
+// zyn profile --all: every function and call, however little time it took
+var wholeProfile = false
 // zyn test: run the examples in doc comments too
 var docTestsFlag = false
 var updateSnapshotsFlag = false
@@ -158,7 +161,7 @@ fn command(given0: List<String>) {
     // --full-trace (or ZYN_FULL_TRACE=1): runtime errors' traces show the standard library's frames too
     let traced = match given0[0] {
         "build", "test" -> given0.contains("--full-trace")
-        "run" -> flagBeforeFile(given0, "--full-trace")
+        "run", "profile" -> flagBeforeFile(given0, "--full-trace")
         _ -> false
     }
     if traced || env("ZYN_FULL_TRACE") == "1" {
@@ -167,7 +170,7 @@ fn command(given0: List<String>) {
     let all = withoutTrace(if traced { withoutFirst(given0, "--full-trace") } else { given0 })
     let unchecked = match all[0] {
         "build", "test" -> all.contains("--unchecked")
-        "run" -> flagBeforeFile(all, "--unchecked")
+        "run", "profile" -> flagBeforeFile(all, "--unchecked")
         _ -> false
     }
     if unchecked {
@@ -183,7 +186,7 @@ fn command(given0: List<String>) {
     }
     let strict = match given[0] {
         "build", "test", "check" -> given.contains("--strict")
-        "run" -> flagBeforeFile(given, "--strict")
+        "run", "profile" -> flagBeforeFile(given, "--strict")
         _ -> false
     }
     let args = if strict {
@@ -208,6 +211,10 @@ fn command(given0: List<String>) {
         "test" -> run(args.drop(1), true)
         "bench" -> {
             benchFlag = true
+            run(args.drop(1), false)
+        }
+        "profile" -> {
+            profiling = true
             run(args.drop(1), false)
         }
         "check" -> checkCommand(args.drop(1))
@@ -382,6 +389,7 @@ let USAGE = [
     "       zyn doc [-o FOLDER]",
     "       zyn upgrade [VERSION]",
     "       zyn bench [--jvm|--native] [--only NAME] [--time SECONDS] [FILE]",
+    "       zyn profile [--jvm|--native] [--all] [FILE] [ARGUMENTS...]",
     "       zyn check [FILE]",
     "       zyn explain [CODE]",
     "       zyn c|c-test|java|format|tokens|ast|tolerant|analyze|json FILE",
@@ -1305,13 +1313,13 @@ fn withoutPropertyFlags(given: List<String>): List<String> {
 
 // Runs zyn (this program) with [args] in [folder]: its exit code
 fn runZyn(given: List<String>, folder: String): Int {
-    let withStrict = if strictFlag && ["build", "test", "run", "check"].contains(given[0]) { [given[0], "--strict"] + given.drop(1) } else { given }
-    let withUnchecked = if uncheckedFlag && ["build", "test", "run"].contains(given[0]) { [given[0], "--unchecked"] + withStrict.drop(1) } else { withStrict }
+    let withStrict = if strictFlag && ["build", "test", "run", "profile", "check"].contains(given[0]) { [given[0], "--strict"] + given.drop(1) } else { given }
+    let withUnchecked = if uncheckedFlag && ["build", "test", "run", "profile"].contains(given[0]) { [given[0], "--unchecked"] + withStrict.drop(1) } else { withStrict }
     let withUpdate = if updateSnapshotsFlag && given[0] == "test" { [given[0], "--update"] + withUnchecked.drop(1) } else { withUnchecked }
     let seed = seedFlag
     let withSeed = if seed != null && given[0] == "test" { [given[0], "--seed", "{seed}"] + withUpdate.drop(1) } else { withUpdate }
     let withTries = if triesFlag != 100 && given[0] == "test" { [given[0], "--tries", "{triesFlag}"] + withSeed.drop(1) } else { withSeed }
-    let withFull = if fullTrace && ["build", "test", "run"].contains(given[0]) { [given[0], "--full-trace"] + withTries.drop(1) } else { withTries }
+    let withFull = if fullTrace && ["build", "test", "run", "profile"].contains(given[0]) { [given[0], "--full-trace"] + withTries.drop(1) } else { withTries }
     let names = tracedNames
     let args = if names != null && ["test", "run"].contains(given[0]) {
         [given[0], if names.isEmpty() { "--trace" } else { "--trace={names.joinToString(",")}" }] + withFull.drop(1)
@@ -1725,7 +1733,7 @@ fn debugTarget(launch: Launch, say: (String) -> Unit): Result<Prepared, String> 
 // tests every source file
 fn run(args: List<String>, testMode: Bool) {
     docTestsFlag = testMode
-    let command = if testMode { "test" } else { "run" }
+    let command = if testMode { "test" } else if profiling { "profile" } else { "run" }
     var path: String? = null
     var only: String? = null
     var backend = "interpreter"
@@ -1750,6 +1758,9 @@ fn run(args: List<String>, testMode: Bool) {
             }
             extra = parseClasspath(args[i + 1])
             i += 2
+        } else if a == "--all" && profiling {
+            wholeProfile = true
+            i += 1
         } else if a == "--time" && benchFlag {
             let seconds = if i + 1 < args.size { args[i + 1].toFloatOrNull() } else { null }
             if seconds == null || seconds <= 0.0 {
@@ -1874,11 +1885,13 @@ fn run(args: List<String>, testMode: Bool) {
                 eprintln("Error: --coverage measures what the interpreter runs, and {shortPath(file)} uses Java, so it runs on the JVM")
                 exit(64)
             }
-            exit(runOnJvm(program, checked, testMode, programArgs, false).exitCode)
+            exit(profiled(file, "on the JVM", { env -> runOnJvm(program, checked, testMode, programArgs, false, env).exitCode }))
         } else {
             // With the interpreter, as zyn run does
             interpretedResources = programResources(program)
-            let code = interpret(checked.checker.loader, checked.program, checked.prelude, program.name, testMode, programArgs, false, coverageFor(program)).exitCode
+            let prepare = if profiling { profileFor(program) } else { coverageFor(program) }
+            let ran = interpret(checked.checker.loader, checked.program, checked.prelude, program.name, testMode, programArgs, false, prepare)
+            let code = ran.exitCode
             if coverageFlag {
                 let loader = checked.checker.loader
                 let read = [absolutePath(file)] + loader.loadedSources.keys.toList().filter({ f -> !f.startsWith("std/") }).map({ f -> absolutePath(loader.pathOf(f)) })
@@ -1898,18 +1911,62 @@ fn run(args: List<String>, testMode: Bool) {
         printErrors(r.errorOutput)
         exit(r.exitCode)
     }
-    match runAttached([exe] + programArgs) {
-        Ok(code) -> exit(code)
-        Err(message) -> {
-            eprintln("Error: {message}")
-            exit(70)
+    exit(profiled(file, "compiled", { env ->
+        match runAttached([exe] + programArgs, env = env) {
+            Ok(code) -> code
+            Err(message) -> {
+                eprintln("Error: {message}")
+                70
+            }
         }
+    }))
+}
+
+// Runs the program with [start], which gets what to add to its environment and gives its exit code. zyn profile: shows
+// the profile that it leaves in a file
+fn profiled(file: String, how: String, start: (Map<String, String?>) -> Int): Int {
+    if !profiling {
+        return start(mapOf())
+    }
+    let folder = "{zynHome()}/profiles"
+    makeDirectory(folder)
+    let to = "{folder}/{randomInt(1_000_000_000)}.txt"
+    let code = start(["ZYN_PROFILE_TO": to])
+    match readFile(to) {
+        Ok(text) -> showProfile(text.lines(), file, how)
+        // (It was stopped, by a crash or a second Ctrl+C)
+        Err(_) -> eprintln("There's no profile: the program was stopped before it could end")
+    }
+    deleteFile(to)
+    return code
+}
+
+fn showProfile(lines: List<String>, file: String, how: String) {
+    eprint("\n" + profileReport(lines, nameOf(file), how, wholeProfile))
+}
+
+// zyn profile with the interpreter: shows the profile when the program ends, or when Ctrl+C stops it (unless the program
+// does something then itself)
+fn profileFor(target: Program): (Interpreter) -> Unit = { i ->
+    let profile = i.profile
+    if profile != null {
+        profile.whenDone = { p -> showProfile(p.lines(), target.path, "interpreted (--native times it compiled)") }
+        __spawnBackground({
+            var signal = 0
+            while signal == 0 {
+                signal = __signalWait(200)
+            }
+            if signal > 0 && !i.turns.handlesSignals {
+                profile.ended()
+                exit(128 + signal)
+            }
+        })
     }
 }
 
 // The executable for the C [c] of [file], built unless it's the same as the last time
 fn builtProgram(c: CProgram, file: String, testMode: Bool): String {
-    let kind = (if testMode { "-test" } else { "" }) + (if tracedNames != null { "-traced" } else { "" })
+    let kind = (if testMode { "-test" } else { "" }) + (if tracedNames != null { "-traced" } else if profiling { "-profiled" } else { "" })
     let dir = "{zynHome()}/run/{hashName(absolutePath(file))}{kind}"
     let ending = if onWindows() { ".exe" } else { "" }
     // [dir]/ready names the last one that was built. Each has a name of its own, so that running the program again
@@ -2500,7 +2557,7 @@ fn requireJava(java: JavaClasses, version: Int) {
 
 // Runs a type-checked program (or, with [testMode], its tests) on the JVM. Attached to the terminal (then the result
 // has only the exit code), or with [captured] output
-fn runOnJvm(target: Program, checked: Checked, testMode: Bool, programArgs: List<String>, captured: Bool): CommandResult {
+fn runOnJvm(target: Program, checked: Checked, testMode: Bool, programArgs: List<String>, captured: Bool, env: Map<String, String?> = mapOf()): CommandResult {
     let built = compileForJvm(target, checked)
     let resources = runResources(target, checked.checker.loader.java)
     checked.checker.loader.java.close()
@@ -2511,7 +2568,7 @@ fn runOnJvm(target: Program, checked: Checked, testMode: Bool, programArgs: List
             Err(message) -> CommandResult(70, "", "Error: {message}\n")
         }
     }
-    return match runAttached(command) {
+    return match runAttached(command, env = env) {
         Ok(code) -> CommandResult(code, "", "")
         Err(message) -> {
             eprintln("Error: {message}")

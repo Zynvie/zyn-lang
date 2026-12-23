@@ -20,8 +20,8 @@ import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.cheaders.{CFunction, CConstant, CKind}
 import gen.runtime.{RuntimeFile}
 import gen.freevars.{earlyLets, EarlyProperties, usedNames, outsideNames, sharedWithNested, capturedInside, capturedInFunction}
-import report.{formatError, fullTrace, traceTypeName, traceFnName}
-import tracing.{TracedFn, tracedNames, tracedFn, tracedTest}
+import report.{formatError, fullTrace, isStdCode, traceTypeName, traceFnName}
+import tracing.{TracedFn, profiledFns, profiling, tracedNames, tracedFn, tracedTest}
 import paths.{absolutePath}
 import std.fs.{fileExists}
 import gen.zig.{CProgram, nativeDebug}
@@ -848,6 +848,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
         if tracedNames != null {
             out.appendLine("    zyn_show_trace = {preludeFn("__tracePending")};")
         }
+        if profiling {
+            out.appendLine("    zyn_profile_start({profiledFns.size});")
+        }
         // Variables that may point into the heap, for the garbage collector
         for p in parts {
             out.appendLine("    zyn_roots_{p.name}();")
@@ -1089,9 +1092,14 @@ class NativeCompiler(let checker: Checker, let file: String) {
     }
 
     // zyn run --trace: in a function's wrapper, shows the call before its body runs, with [args] (boxed), and then its
-    // [result] (null: it gives none)
+    // [result] (null: it gives none). zyn profile: times it
     fn traceStart(traced: TracedFn?, args: List<String>, sb: StringBuilder) {
         if traced == null {
+            return
+        }
+        if traced.number != 0 {
+            sb.appendLine("    ZynProfiled profiled;")
+            sb.appendLine("    zyn_profile_enter(&profiled, {traced.number});")
             return
         }
         let list = if args.isEmpty() { "zyn_list_lit(0, NULL)" } else { "zyn_list_lit({args.size}, (ZynVal[])\{{args.joinToString(", ")}\})" }
@@ -1102,6 +1110,10 @@ class NativeCompiler(let checker: Checker, let file: String) {
 
     fn traceEnd(traced: TracedFn?, result: String?, sb: StringBuilder) {
         if traced == null {
+            return
+        }
+        if traced.number != 0 {
+            sb.appendLine("    zyn_profile_leave(&profiled);")
             return
         }
         sb.appendLine("    if (traced != 0) \{")
@@ -1144,6 +1156,9 @@ class NativeCompiler(let checker: Checker, let file: String) {
             sb.appendLine("    started = true;")
         }
         initImports(f.key, sb)
+        if profiling && !isStdCode(f.key) {
+            sb.appendLine("    zyn_profile_code_starts();")
+        }
         let code = f.statements.filter({ s -> !(s is FnDecl) && !(s is TestDecl) && !(s is ClassDecl) && !(s is ImportStmt) && !(s is CImportStmt) })
         let gen = newGen("zyn_run", topLevel = true, cellNames = capturedInside(code))
         gen.statements(code, sb, "    ")

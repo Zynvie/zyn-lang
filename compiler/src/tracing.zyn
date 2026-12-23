@@ -1,15 +1,27 @@
 // zyn run --trace: which calls it shows, and what they're called. The interpreter, the C and the Java code all ask here,
-// so they show the same. The lines themselves are written by lib/prelude.zyn (__traceCall and __traceReturn)
+// so they show the same. The lines themselves are written by lib/prelude.zyn (__traceCall and __traceReturn).
+//
+// zyn profile times the same functions (and main), so it's here too: each has a number, which the running program counts
+// under, and profile.zyn shows what they're called
 
 import report.{isStdCode, traceTypeName}
-import syntax.ast.{FnNode}
+import syntax.ast.{FnNode, Pos}
 
 // The calls to show: null for none (without --trace), empty for all of them, else only those of these functions: by name
 // (deposit), by type (Account) or both (Account.deposit)
 var tracedNames: List<String>? = null
 
-// A function whose calls are shown: its name and kind, as __traceCall takes them
-data TracedFn(name: String, kind: Int) {
+// zyn profile: the program's functions are timed
+var profiling = false
+
+// The functions that are timed: the first is number 1
+let profiledFns = mutableListOf<ProfiledFn>()
+private let profiledNumbers = mutableMapOf<String, Int>()
+
+data ProfiledFn(name: String, pos: Pos)
+
+// A function whose calls are shown: its name and kind, as __traceCall takes them. Or timed, with its [number]
+data TracedFn(name: String, kind: Int, number: Int = 0) {
     // Whether the value it's called on is shown, as the first argument
     fn showsReceiver(): Bool = kind % 2 == 1
 }
@@ -18,19 +30,34 @@ data TracedFn(name: String, kind: Int) {
 // in. [owner] is the type a method or an extension function is on. If its values are [objects], calls are shown on the
 // type (Account.deposit(5)), and otherwise on the value (Point(x=1, y=2).length())
 fn tracedFn(f: FnNode, owner: String?, objects: Bool): TracedFn? {
-    let names = tracedNames ?? return null
+    let names = tracedNames ?? (if profiling { [] } else { return null })
     let sets = f.name.startsWith("__set_")
     let name = if sets { f.name.substring(6) } else { f.name }
-    if name.startsWith("__") || isStdCode(f.pos.file) || (owner == null && name == "main") {
+    if name.startsWith("__") || isStdCode(f.pos.file) || (owner == null && name == "main" && !profiling) {
         return null
     }
     let type = if owner != null { traceTypeName(owner) } else { "" }
     let whole = if owner != null { "{type}.{name}" } else { name }
+    if profiling {
+        return TracedFn(whole, 0, profiledNumber(if sets { "set {whole}" } else { whole }, f.pos))
+    }
     if names.isNotEmpty() && !names.any({ n -> n == name || n == whole || n == type }) {
         return null
     }
     let property = if sets { 4 } else if f.isProperty { 2 } else { 0 }
     return if owner != null && !objects { TracedFn(name, property + 1) } else { TracedFn(whole, property) }
+}
+
+// The number of the function [name] at [pos], given the first time
+private fn profiledNumber(name: String, pos: Pos): Int {
+    let key = "{pos.file}:{pos.line}:{pos.col} {name}"
+    let known = profiledNumbers[key]
+    if known != null {
+        return known
+    }
+    profiledFns.add(ProfiledFn(name, pos))
+    profiledNumbers[key] = profiledFns.size
+    return profiledFns.size
 }
 
 // zyn test --trace shows each test, with its calls in it

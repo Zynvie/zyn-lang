@@ -14,7 +14,8 @@ Support for [Zyn](../../README.md) (`.zyn` files):
   folding, and an outline of the file.
   The [docs' editor page](../../docs/editors.md) lists everything.
 - **Run and Run test** above `fn main` (or a script's first line) and each `test` block, and the commands
-  *Zyn: Run file* and *Zyn: Run the file's tests*: they run `zyn run` and `zyn test --only "..."` in a terminal
+  *Zyn: Run file* and *Zyn: Run the file's tests*: they run `zyn run` and `zyn test --only "..."` in a terminal.
+  *Zyn: Profile file* shows which functions take the time (`zyn profile`)
 - **The Testing view**: every file's `test` blocks, to run or debug one, a file's or all of them, with failures
   shown at their lines. With watch on (continuous run), saving a `.zyn` file runs the tests it affects again,
   and "Run with Coverage" marks the lines the tests ran (`zyn test --coverage`)

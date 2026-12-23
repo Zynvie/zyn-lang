@@ -15,7 +15,7 @@ It gives `.zyn` files:
 - indentation like Java and Kotlin: 4 spaces that Tab and Backspace treat as one step, Enter inside `()`, `[]`
   and `{}` indents the new line, and a closing bracket on a line of its own goes back to its opening line
 - ▶ next to `fn main` and each `test`, and a Zyn run configuration for any zyn command: run, test, build,
-  check, deps, publish, clean, a project's task, ... (pick it under *Command*, or type another)
+  check, bench, profile, deps, publish, clean, a project's task, ... (pick it under *Command*, or type another)
 - debugging (IntelliJ 2026.3 and newer, which has a Debug Adapter Protocol client): Debug on a run
   configuration that runs a program or its tests starts `zyn dap`, with line breakpoints (with conditions, hit
   counts and log messages) and function breakpoints, stepping, the call stack and variables, evaluating, the

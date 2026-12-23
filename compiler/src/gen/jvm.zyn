@@ -31,7 +31,8 @@ import check.java.{JavaClass, JMethod, JField, JParam, isJavaType, javaShortName
 import check.builtins.{PRELUDE_FILE, ZYN_VERSION}
 import check.modules.{isStdFile}
 import gen.freevars.{earlyLets, EarlyProperties, capturedInside, sharedWithNested}
-import tracing.{TracedFn, tracedNames, tracedFn, tracedTest}
+import report.{isStdCode}
+import tracing.{TracedFn, profiling, tracedNames, tracedFn, tracedTest}
 import gen.native.{ProgramFile, programFiles, compileError, stdName, loopTypes, elementType, isMapName, isUpperName, opOf, ShapeKey, dataKey, variantKey, targetKey, hexFloat}
 
 // How a Zyn value is kept in Java: Int is long, Float double, Bool boolean, Char char, String String, and everything
@@ -432,6 +433,11 @@ class JvmCompiler(let checker: Checker, let mainFile: String, let basePackage: S
     fn tracedCall(traced: TracedFn, name: String, passed: List<JCode>, shown: List<JCode>, ret: JT, gives: Bool, line: (String) -> Unit) {
         let prelude = classes[PRELUDE_FILE] ?? classFor(PRELUDE_FILE)
         let call = "{name}$traced({passed.map({ p -> p.text }).joinToString(", ")})"
+        if traced.number != 0 {
+            line("zyn.runtime.Profile.enter({traced.number});")
+            line("try \{ {if ret != TVoid { "return " } else { "" }}{call}; \} finally \{ zyn.runtime.Profile.leave(); \}")
+            return
+        }
         let args = shown.map({ p -> boxText(p.text, p.type) }).joinToString(", ")
         line("long zyn$in = zyn.runtime.Zyn.traced();")
         line("long zyn$traced = {prelude}.__traceCall(zyn$in, {javaString(traced.name)}, {traced.kind}L, zyn.runtime.Zyn.list(new java.lang.Object[]\{{args}\}));")
@@ -910,6 +916,9 @@ class FileGen(let jc: JvmCompiler, let file: ProgramFile) {
         let gen = newGen("zyn$init", true, TVoid, capturedInside(code), "        ")
         gen.curLine = 0
         initImports(gen)
+        if profiling && !isStdCode(file.key) {
+            gen.emit("zyn.runtime.Profile.codeStarts();")
+        }
         gen.statements(code)
         members.addAll(gen.out)
         members.add("    \}", 0)

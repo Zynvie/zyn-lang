@@ -1,0 +1,196 @@
+// zyn profile with the interpreter: counts the program's calls and times them, as runtime/zyn_profile.c does for native
+// programs (its comments say how) and runtime/jvm/zyn/runtime/Profile.java on the JVM
+
+// A profile of one run, of all the program's tasks
+class Profile {
+    // A function's number (see tracing.zyn), by its FnNode's id: 0 if it isn't timed
+    let numbers = mutableMapOf<Int, Int>()
+    private let profilers = mutableListOf<Profiler>()
+    // What to do with it when the program ends: once, by exit() or not
+    var whenDone: (Profile) -> Unit = { _ -> }
+    private var done = false
+
+    fn ended() {
+        if !done {
+            done = true
+            whenDone(this)
+        }
+    }
+
+    // What counts a task that starts now: that of a task that has ended, if there's one
+    fn starts(): Profiler {
+        let free = profilers.find({ p -> p.free })
+        if free != null {
+            free.starts()
+            return free
+        }
+        let made = Profiler(this)
+        profilers.add(made)
+        return made
+    }
+
+    // As the file that a native program writes (see profile.zyn)
+    fn lines(): List<String> {
+        let lines = mutableListOf<String>()
+        for i, p in profilers {
+            p.write(if i == 0 { "main" } else { "task" }, lines)
+        }
+        let cost = measured()
+        lines.add("call {cost[0]} {cost[1]}")
+        return lines
+    }
+
+    // What counting a call takes, in picoseconds: how much of it counts as the call's own time, and how much as its
+    // caller's
+    private fn measured(): List<Int> {
+        var best: List<Int>? = null
+        for _ in 0..<8 {
+            let p = Profiler(this)
+            for _ in 0..<500 {
+                p.enter(1)
+                p.leave()
+            }
+            let found = [p.root.inner[0].own * 2, p.root.own * 2]
+            if best == null || found.sum() < best.sum() {
+                best = found
+            }
+        }
+        return best ?? [0, 0]
+    }
+}
+
+// A function in the calls that led to it. A function that calls itself again, directly or not, is there once
+class Counted(let number: Int, let outer: Counted?) {
+    let inner = mutableListOf<Counted>()
+    var calls = 0
+    var made = 0
+    var own = 0
+    var waited = 0
+
+    fn inside(called: Int): Counted {
+        var at: Counted? = this
+        while at != null {
+            if at.number == called {
+                return at
+            }
+            at = at.outer
+        }
+        for c in inner {
+            if c.number == called {
+                return c
+            }
+        }
+        let made = Counted(called, this)
+        inner.add(made)
+        return made
+    }
+}
+
+// The whole time of a function's calls, once where it calls itself
+class Whole {
+    var total = 0
+    var times = 0
+    var callsIn = 0
+    var started = 0
+    var callsThen = 0
+    var active = 0
+}
+
+// A call that's running: its function, and what ran before it
+data TimedCall(whole: Whole, before: Counted)
+
+class Profiler(let profile: Profile) {
+    let root = Counted(0, null)
+    private var now = root
+    private let wholes = mutableMapOf<Int, Whole>()
+    private let running = mutableListOf<TimedCall>()
+    private var last = __monotonicNanos()
+    private var waited = 0
+    private var waitsSince = 0
+    private var calls = 0
+    // Its task has ended: a new one goes on counting here
+    var free = false
+
+    private fn count(): Int {
+        let time = __monotonicNanos() - waited
+        now.own += time - last
+        last = time
+        return time
+    }
+
+    fn starts() {
+        free = false
+        last = __monotonicNanos() - waited
+    }
+
+    fn ends() {
+        while running.isNotEmpty() {
+            leave()
+        }
+        count()
+        free = true
+    }
+
+    fn enter(number: Int) {
+        let time = count()
+        var whole = wholes[number]
+        if whole == null {
+            whole = Whole()
+            wholes[number] = whole
+        }
+        running.add(TimedCall(whole, now))
+        now.made += 1
+        now = now.inside(number)
+        now.calls += 1
+        if whole.active == 0 {
+            whole.started = time
+            whole.callsThen = calls
+            whole.times += 1
+        }
+        whole.active += 1
+        calls += 1
+    }
+
+    fn leave() {
+        let time = count()
+        let call = running.removeLast()
+        let whole = call.whole
+        whole.active -= 1
+        if whole.active == 0 {
+            whole.total += time - whole.started
+            whole.callsIn += calls - whole.callsThen
+        }
+        now = call.before
+    }
+
+    // A wait starts, or ends: it isn't counted as the function's time
+    fn waits(starts: Bool) {
+        if starts {
+            count()
+            waitsSince = __monotonicNanos()
+        } else {
+            let time = __monotonicNanos() - waitsSince
+            waited += time
+            now.waited += time
+        }
+    }
+
+    fn write(kind: String, lines: MutableList<String>) {
+        let time = if free { last } else { count() }
+        lines.add(kind)
+        for number, w in wholes {
+            // (What's still running counts up to now)
+            let more = if w.active > 0 { time - w.started } else { 0 }
+            let moreCalls = if w.active > 0 { calls - w.callsThen } else { 0 }
+            lines.add("total {number} {w.total + more} {w.times} {w.callsIn + moreCalls}")
+        }
+        writeNode(root, 0, lines)
+    }
+
+    private fn writeNode(c: Counted, depth: Int, lines: MutableList<String>) {
+        lines.add("node {depth} {c.number} {c.calls} {c.made} {c.own} {c.waited}")
+        for inner in c.inner {
+            writeNode(inner, depth + 1, lines)
+        }
+    }
+}

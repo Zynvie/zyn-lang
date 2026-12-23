@@ -67,7 +67,7 @@ The first release. Zyn so far, in short:
   Java sources, fat and reproducible jars, relocation, publishing, templates (`zyn init --from`), strict mode,
   native builds for several systems, and a build cache
 - `zyn check` (incremental), `zyn fmt`, `zyn doc`, `zyn test` with coverage and JUnit reports, `zyn bench`,
-  `zyn explain` for error codes, `zyn deps`, `zyn upgrade`
+  `zyn profile` (which functions take the time), `zyn explain` for error codes, `zyn deps`, `zyn upgrade`
 - a language server (`zyn lsp`) with completion and auto-imports, about 45 inspections with quick fixes,
   intentions, refactorings, navigation into Java sources, inlay hints and semantic highlighting
 - made for big projects too: files are checked one by one and only again when a change can affect them, and native

@@ -747,7 +747,15 @@ public final class Std {
     }
 
     /** Reads a line like readLine, without showing what's typed when there's a terminal to type in (passwords). */
-    public static Object fn___readHiddenLine() {
+    // Before a program waits for input, the calls it made so far are shown (zyn run --trace)
+    private static <T> T reading(java.util.function.Supplier<T> work) {
+        Zyn.traceSoFar(Zyn.traced());
+        return Profile.waiting(work);
+    }
+
+    public static Object fn___readHiddenLine() { return reading(() -> readHiddenLineNow()); }
+
+    private static Object readHiddenLineNow() {
         java.io.Console c = System.console();
         if (c != null && fn_isTerminal()) {
             System.out.flush();
@@ -757,7 +765,9 @@ public final class Std {
         return fn_readLine();
     }
 
-    public static Object fn_readLine() {
+    public static Object fn_readLine() { return reading(() -> readLineNow()); }
+
+    private static Object readLineNow() {
         try {
             java.io.InputStream in = input();
             java.io.ByteArrayOutputStream line = new java.io.ByteArrayOutputStream();
@@ -776,7 +786,9 @@ public final class Std {
         }
     }
 
-    public static String fn_readInput() {
+    public static String fn_readInput() { return reading(() -> readInputNow()); }
+
+    private static String readInputNow() {
         try {
             byte[] bytes = input().readAllBytes();
             return utf8(bytes, bytes.length);
@@ -785,7 +797,9 @@ public final class Std {
         }
     }
 
-    public static Object fn_readInput(long byteCount) {
+    public static Object fn_readInput(long byteCount) { return reading(() -> readInputNow(byteCount)); }
+
+    private static Object readInputNow(long byteCount) {
         if (byteCount < 0) throw new ZynException("readInput can't read " + byteCount + " bytes");
         if (byteCount > Integer.MAX_VALUE - 8) throw new ZynException("readInput can't read " + byteCount + " bytes at once");
         try {
@@ -1092,7 +1106,9 @@ public final class Std {
     }
 
     /** ["ok", exit code, output, error output], ["err", message], or ["late"] if it took longer than [millis] (-1: no limit). */
-    public static Object fn___runCommand(Object command, String folder, Object env, long millis) {
+    public static Object fn___runCommand(Object command, String folder, Object env, long millis) { return Profile.waiting(() -> runCommandNow(command, folder, env, millis)); }
+
+    private static Object runCommandNow(Object command, String folder, Object env, long millis) {
         List<String> cmd = new ArrayList<>();
         for (Object x : (List<?>) command) cmd.add((String) x);
         if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
@@ -1180,7 +1196,9 @@ public final class Std {
     }
 
     /** ["ok", exit code], ["err", message] or ["late"]. The program uses this one's input and outputs. */
-    public static Object fn___runAttached(Object command, String folder, Object env, long millis) {
+    public static Object fn___runAttached(Object command, String folder, Object env, long millis) { return Profile.waiting(() -> runAttachedNow(command, folder, env, millis)); }
+
+    private static Object runAttachedNow(Object command, String folder, Object env, long millis) {
         List<String> cmd = new ArrayList<>();
         for (Object x : (List<?>) command) cmd.add((String) x);
         if (cmd.isEmpty()) return okOr("err", "The command is empty: it needs at least the program to run");
@@ -1317,7 +1335,9 @@ public final class Std {
         }
     }
 
-    public static Object fn___processWrite(long id, String text) {
+    public static Object fn___processWrite(long id, String text) { return Profile.waiting(() -> processWriteNow(id, text)); }
+
+    private static Object processWriteNow(long id, String text) {
         Proc p = proc(id);
         if (p.in == null) return "Can't write to '" + p.name + "': its input is closed";
         try {
@@ -1336,7 +1356,9 @@ public final class Std {
     }
 
     /** The next line of its output, without the line break ("\n" or "\r\n"); null at the end. */
-    public static Object fn___processReadLine(long id) {
+    public static Object fn___processReadLine(long id) { return Profile.waiting(() -> processReadLineNow(id)); }
+
+    private static Object processReadLineNow(long id) {
         Proc p = proc(id);
         System.out.flush();
         p.reading.lock();
@@ -1374,7 +1396,9 @@ public final class Std {
     }
 
     /** Closes its input, skips the rest of its output, waits for it to end and gives its exit code. */
-    public static long fn___processWait(long id) {
+    public static long fn___processWait(long id) { return Profile.waiting(() -> processWaitNow(id)); }
+
+    private static long processWaitNow(long id) {
         Proc p = proc(id);
         fn___processCloseInput(id);
         p.ends(-1, false);
@@ -1388,7 +1412,9 @@ public final class Std {
     }
 
     /** Its exit code once it ended, or null if it's still running after [millis]. */
-    public static Object fn___processWaitFor(long id, long millis) {
+    public static Object fn___processWaitFor(long id, long millis) { return Profile.waiting(() -> processWaitForNow(id, millis)); }
+
+    private static Object processWaitForNow(long id, long millis) {
         Proc p = proc(id);
         return p.ends(Math.max(millis, 0), true) ? (Object) p.code() : null;
     }
@@ -1409,6 +1435,13 @@ public final class Std {
     public static long fn___monotonicNanos() { return System.nanoTime(); }
 
     public static void fn___sleepMillis(long millis) {
+        Profile.waiting(() -> {
+            sleepMillisNow(millis);
+            return null;
+        });
+    }
+
+    private static void sleepMillisNow(long millis) {
         if (millis <= 0) return;
         try {
             Thread.sleep(millis);
@@ -1548,6 +1581,8 @@ public final class Std {
                 error = String.valueOf(e);
                 full = Zyn.describe(e);
             }
+            if (error != null) Zyn.traceSoFar(0);
+            Profile.threadEnds();
             boolean unawaited;
             synchronized (t) {
                 t.error = error;
@@ -1592,7 +1627,9 @@ public final class Std {
     private static int signalsCaught = 0; // 1 if they are, -1 if they can't be, under TASKS
 
     /** Waits up to [millis] for Ctrl+C or SIGTERM: the signal's number once one came, 0 if none has yet, or -1 where they can't be caught */
-    public static long fn___signalWait(long millis) {
+    public static long fn___signalWait(long millis) { return Profile.waiting(() -> signalWaitNow(millis)); }
+
+    private static long signalWaitNow(long millis) {
         synchronized (TASKS) {
             if (signalsCaught == 0) signalsCaught = catchSignals() ? 1 : -1;
             if (signalsCaught < 0) return -1;
@@ -1645,7 +1682,9 @@ public final class Std {
         }
     }
 
-    public static Object fn___join(Object task) {
+    public static Object fn___join(Object task) { return Profile.waiting(() -> joinNow(task)); }
+
+    private static Object joinNow(Object task) {
         Task t = handle(task, Task.class);
         synchronized (t) {
             t.awaited = true;
@@ -1671,7 +1710,9 @@ public final class Std {
      * Waits for every task, when the program has ended: the exit code, 70 if a task failed and nothing awaited it
      * (after printing its error), else [code].
      */
-    public static int waitForTasks(int code, java.io.PrintStream errors) {
+    public static int waitForTasks(int code, java.io.PrintStream errors) { return Profile.waiting(() -> waitForAll(code, errors)); }
+
+    private static int waitForAll(int code, java.io.PrintStream errors) {
         String failure = null;
         synchronized (TASKS) {
             while (liveTasks > 0) {
@@ -1701,7 +1742,11 @@ public final class Std {
     public static void fn___lock(Object lock) {
         ZLock l = handle(lock, ZLock.class);
         if (l.lock.isHeldByCurrentThread()) throw new ZynException("This task holds the lock already: it would wait for itself forever");
-        l.lock.lock();
+        if (l.lock.tryLock()) return;
+        Profile.waiting(() -> {
+            l.lock.lock();
+            return null;
+        });
     }
 
     public static boolean fn___tryLock(Object lock) {
@@ -1717,7 +1762,9 @@ public final class Std {
 
     public static Object fn___conditionNew(Object lock) { return new ZCondition(handle(lock, ZLock.class)); }
 
-    public static boolean fn___conditionWait(Object condition, long millis) {
+    public static boolean fn___conditionWait(Object condition, long millis) { return Profile.waiting(() -> conditionWaitNow(condition, millis)); }
+
+    private static boolean conditionWaitNow(Object condition, long millis) {
         ZCondition c = handle(condition, ZCondition.class);
         if (!c.lock.lock.isHeldByCurrentThread()) throw new ZynException("wait() needs the condition's lock, but this task doesn't hold it");
         try {
@@ -1815,7 +1862,9 @@ public final class Std {
     }
 
     /** ["ok", id] or ["err", message] */
-    public static Object fn___netConnect(String host, long port, long millis) {
+    public static Object fn___netConnect(String host, long port, long millis) { return Profile.waiting(() -> netConnectNow(host, port, millis)); }
+
+    private static Object netConnectNow(String host, long port, long millis) {
         java.net.InetAddress[] addresses;
         try {
             addresses = java.net.InetAddress.getAllByName(host);
@@ -1916,7 +1965,9 @@ public final class Std {
     }
 
     /** Makes the connection a secure one (HTTPS), checking that the server is [host]: null if it worked, or why not */
-    public static Object fn___netStartTls(long id, String host) {
+    public static Object fn___netStartTls(long id, String host) { return Profile.waiting(() -> netStartTlsNow(id, host)); }
+
+    private static Object netStartTlsNow(long id, String host) {
         Conn c = conn(id);
         javax.net.ssl.SSLSocketFactory factory = tlsFactory();
         if (factory == null) return tlsSetupError;
@@ -1967,7 +2018,9 @@ public final class Std {
     }
 
     /** Waits up to [millis] for a connection: ["ok", id, address of the other side], ["timeout"] or ["err", message] */
-    public static Object fn___netAccept(long id, long millis) {
+    public static Object fn___netAccept(long id, long millis) { return Profile.waiting(() -> netAcceptNow(id, millis)); }
+
+    private static Object netAcceptNow(long id, long millis) {
         Conn c = conn(id);
         if (c.server == null) return okOr("err", "Can't take a connection: this isn't a listening connection");
         try {
@@ -2018,7 +2071,9 @@ public final class Std {
     }
 
     /** The next line, without its line break; null at the end */
-    public static Object fn___netReadLine(long id) {
+    public static Object fn___netReadLine(long id) { return Profile.waiting(() -> netReadLineNow(id)); }
+
+    private static Object netReadLineNow(long id) {
         Conn c = conn(id);
         int searched = c.start;
         for (;;) {
@@ -2044,12 +2099,16 @@ public final class Std {
     }
 
     /** [count] bytes as text (fewer if the connection ends first), or everything until it ends if [count] is negative */
-    public static String fn___netRead(long id, long count) {
+    public static String fn___netRead(long id, long count) { return Profile.waiting(() -> netReadNow(id, count)); }
+
+    private static String netReadNow(long id, long count) {
         byte[] data = netReadRaw(id, count);
         return utf8(data, 0, data.length);
     }
 
-    public static Object fn___netReadBytes(long id, long count) {
+    public static Object fn___netReadBytes(long id, long count) { return Profile.waiting(() -> netReadBytesNow(id, count)); }
+
+    private static Object netReadBytesNow(long id, long count) {
         return new Bytes(netReadRaw(id, count));
     }
 
@@ -2066,11 +2125,15 @@ public final class Std {
     }
 
     /** Sends [text]: null if it worked, or why not */
-    public static Object fn___netWrite(long id, String text) {
+    public static Object fn___netWrite(long id, String text) { return Profile.waiting(() -> netWriteNow(id, text)); }
+
+    private static Object netWriteNow(long id, String text) {
         return netWriteRaw(id, text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
-    public static Object fn___netWriteBytes(long id, Object bytes) {
+    public static Object fn___netWriteBytes(long id, Object bytes) { return Profile.waiting(() -> netWriteBytesNow(id, bytes)); }
+
+    private static Object netWriteBytesNow(long id, Object bytes) {
         return netWriteRaw(id, ((Bytes) bytes).data);
     }
 

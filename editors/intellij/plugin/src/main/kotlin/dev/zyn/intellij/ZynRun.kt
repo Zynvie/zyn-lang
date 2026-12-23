@@ -62,10 +62,10 @@ class ZynConfigurationFactory(type: ConfigurationType) : ConfigurationFactory(ty
 }
 
 /** The zyn commands the run configuration offers (any other can be typed in). */
-val ZYN_COMMANDS = listOf("run", "test", "build", "check", "deps", "publish", "clean", "prepare", "task", "tasks", "doc", "fmt")
+val ZYN_COMMANDS = listOf("run", "test", "build", "check", "bench", "profile", "deps", "publish", "clean", "prepare", "task", "tasks", "doc", "fmt")
 
 /** The commands that take a .zyn file (in a project it can be left out). */
-private val FILE_COMMANDS = setOf("run", "test", "build", "check", "fmt")
+private val FILE_COMMANDS = setOf("run", "test", "build", "check", "bench", "profile", "fmt")
 
 class ZynRunOptions : RunConfigurationOptions() {
     /** The zyn command: run, test, build, ... (empty: run, as before there was a choice). */
@@ -77,7 +77,7 @@ class ZynRunOptions : RunConfigurationOptions() {
     var test by string("")
     /** The command's own options, like `--native -o app` for build, or a task's name for task. */
     var commandArguments by string("")
-    /** Arguments for the program (when running it). */
+    /** Arguments for the program (when running or profiling it). */
     var programArguments by string("")
     /** Where zyn runs (empty: the project's folder). */
     var workingDirectory by string("")
@@ -126,7 +126,7 @@ private class DebuggedProcessHandler : ProcessHandler() {
     override fun getProcessInput(): OutputStream? = null
 }
 
-/** What comes after `zyn` for [o]: the command, its options, the file, and for run the program's arguments. */
+/** What comes after `zyn` for [o]: the command, its options, the file, and for run and profile the program's arguments. */
 fun zynArguments(o: ZynRunOptions): List<String> {
     val file = o.file.orEmpty()
     val test = o.test.orEmpty()
@@ -138,7 +138,7 @@ fun zynArguments(o: ZynRunOptions): List<String> {
     args += ParametersListUtil.parse(o.commandArguments.orEmpty())
     if (command == "test" && test.isNotEmpty() && test != "*") args += listOf("--only", test)
     if (command in FILE_COMMANDS && file.isNotEmpty()) args += file
-    if (command == "run") args += ParametersListUtil.parse(o.programArguments.orEmpty())
+    if (command == "run" || command == "profile") args += ParametersListUtil.parse(o.programArguments.orEmpty())
     return args
 }
 

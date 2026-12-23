@@ -158,6 +158,7 @@ class ZynPluginTest : BasePlatformTestCase() {
         // Older configurations: command run with a test's name
         assertEquals(listOf("test", "--only", "adds", "app.zyn"), args("run", "app.zyn", test = "adds"))
         assertEquals(listOf("build", "--native", "-o", "app"), args("build", options = "--native -o app"))
+        assertEquals(listOf("profile", "--native", "app.zyn", "a"), args("profile", "app.zyn", options = "--native", program = "a"))
         assertEquals(listOf("deps", "--outdated"), args("deps", "app.zyn", options = "--outdated"))
         assertEquals(listOf("task", "generate"), args("task", options = "generate"))
         assertEquals(listOf("run"), args(""))

@@ -58,6 +58,25 @@ extern _Thread_local const ZynShowing* zyn_showing;
 /** zyn run --trace: the call this thread is in (0: none), and what shows the trace so far, before other output */
 extern _Thread_local int64_t zyn_traced;
 extern void (*zyn_show_trace)(int64_t now);
+
+/* ---- zyn profile: see zyn_profile.c ---- */
+
+/* A function that's running, in its caller's stack frame */
+typedef struct ZynProfiled {
+    struct ZynProfiled* outer;
+    void* node;
+    int fn;
+} ZynProfiled;
+
+extern bool zyn_profiling;
+void zyn_profile_start(int functions);
+void zyn_profile_enter(ZynProfiled* f, int fn);
+void zyn_profile_leave(ZynProfiled* f);
+ZynProfiled* zyn_profile_top(void);
+void zyn_profile_back_to(ZynProfiled* f);
+void zyn_profile_wait(bool starts);
+void zyn_profile_code_starts(void);
+void zyn_profile_thread_ends(void);
 void zyn_trace_so_far(int64_t now);
 /** The running function is at [line]: about to make a call */
 static inline void zyn_at(int line) { zyn_top->line = line; }
@@ -404,6 +423,7 @@ typedef struct ZynCatcher {
     int64_t scratch; /* how much of the thread's string buffer was in use: an error can leave strings half built */
     const struct ZynShowing* showing;
     int64_t traced;
+    struct ZynProfiled* profiled;
 } ZynCatcher;
 
 /* ---- defer ---- */

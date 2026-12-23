@@ -409,6 +409,7 @@ function activate(context) {
     vscode.commands.registerCommand('zyn.run', (uri) => runZyn(uri, ['run'])),
     vscode.commands.registerCommand('zyn.runTests', (uri) => runZyn(uri, ['test'])),
     vscode.commands.registerCommand('zyn.runTest', (uri, name) => runZyn(uri, ['test', '--only', name])),
+    vscode.commands.registerCommand('zyn.profile', (uri) => runZyn(uri, ['profile'])),
     vscode.commands.registerCommand('zyn.debug', (uri) => debugZyn(uri, false)),
     vscode.commands.registerCommand('zyn.debugTests', (uri) => debugZyn(uri, true)),
     vscode.commands.registerCommand('zyn.debugTest', (uri, name) => debugZyn(uri, true, name)),

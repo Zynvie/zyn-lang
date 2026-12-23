@@ -449,7 +449,15 @@ void zyn_safepoint(void) {
 
 __attribute__((noinline)) bool zyn_park(void) {
     /* Parking again while parked (a lock taken while waiting for the network, say) does nothing */
-    if (!multi || self == NULL || self->stopped) return false;
+    if (self == NULL || self->stopped) return false;
+    /* What the program printed shows before it waits, also where that goes to a file or another program */
+    fflush(stdout);
+    if (zyn_profiling) zyn_profile_wait(true);
+    if (!multi) {
+        /* (There's no other thread to collect meanwhile. A thread that starts now is started by this one) */
+        if (zyn_profiling) self->stopped = true;
+        return zyn_profiling;
+    }
     raw_lock(&world);
     setjmp(self->registers);
     char here;
@@ -463,11 +471,14 @@ __attribute__((noinline)) bool zyn_park(void) {
 
 void zyn_unpark(bool parked) {
     if (!parked) return;
-    raw_lock(&world);
-    while (zyn_gc_stop) raw_wait(&resume_cond, &world, -1);
+    if (multi) {
+        raw_lock(&world);
+        while (zyn_gc_stop) raw_wait(&resume_cond, &world, -1);
+        running++;
+    }
     self->stopped = false;
-    running++;
-    zyn_mutex_unlock(&world);
+    if (multi) zyn_mutex_unlock(&world);
+    if (zyn_profiling) zyn_profile_wait(false);
 }
 
 void zyn_blocking(void (*wait)(void* arg), void* arg) {

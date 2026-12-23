@@ -2089,6 +2089,7 @@ static void run_task(TaskStart* start) {
     zyn_mutex_unlock(&tasks_lock);
     zyn_gc_thread_end(thread);
     zyn_scratch_free();
+    if (zyn_profiling) zyn_profile_thread_ends();
 #ifdef __wasi__
     current_task = outer_task;
     zyn_depth = outer_depth;

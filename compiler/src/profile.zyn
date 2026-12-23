@@ -1,0 +1,168 @@
+// What zyn profile shows when the program has ended: the functions that took the most time, and which calls led to them.
+//
+// The running program counts its calls (runtime/zyn_profile.c, Profile.java, interp/profiler.zyn), and gives these lines,
+// with times in nanoseconds. Functions go by their numbers in tracing.zyn, and 0 is the code outside them:
+//
+//     main (or: task)                         what follows is the main thread's, or a task's (one after another may
+//                                             share one)
+//     total FN TIME TIMES CALLS               the time from FN's calls' starts to their ends (once where it calls
+//                                             itself, which leaves TIMES of them), and how many calls that includes
+//     node DEPTH FN CALLS MADE OWN WAITED     a function in the calls that led to it, after the one it was called from,
+//                                             whose depth is one less: how often it was called, how many calls it made,
+//                                             and its own time, without the calls it made and without the time it waited
+//     call IN AROUND                          what counting a call takes, in picoseconds: the part that counted as the
+//                                             call's own time, and the part that counted as its caller's
+
+import std.math.{maxOf}
+import tracing.{profiledFns}
+
+// A function in the calls that led to it
+class ProfileNode(let number: Int) {
+    let inner = mutableListOf<ProfileNode>()
+    var calls = 0
+    var own = 0.0
+
+    // With the calls inside it
+    fn total(): Float = own + inner.map({ c -> c.total() }).sum()
+
+    fn innerFor(number: Int): ProfileNode {
+        let known = inner.find({ c -> c.number == number })
+        if known != null {
+            return known
+        }
+        let made = ProfileNode(number)
+        inner.add(made)
+        return made
+    }
+}
+
+class ProfileData {
+    let main = ProfileNode(0)
+    let tasks = ProfileNode(0)
+    // By function: its whole time
+    let totals = mutableMapOf<Int, Float>()
+    var waited = 0.0
+}
+
+// The profile in a program's [lines], without the time that counting took
+fn readProfile(lines: List<String>): ProfileData {
+    let read = ProfileData()
+    let cost = (lines.find({ line -> line.startsWith("call ") }) ?? "").split(" ").drop(1).map({ n -> (n.toIntOrNull() ?? 0).toFloat() / 1000.0 })
+    let costIn = if cost.size == 2 { cost[0] } else { 0.0 }
+    let costAround = if cost.size == 2 { cost[1] } else { 0.0 }
+    var root = read.main
+    let path = mutableListOf<ProfileNode>()
+    for line in lines {
+        let parts = line.split(" ")
+        let numbers = parts.drop(1).map({ p -> p.toIntOrNull() ?? 0 })
+        match parts[0] {
+            "main" -> root = read.main
+            "task" -> root = read.tasks
+            "total" -> {
+                let time = numbers[1].toFloat() - numbers[3].toFloat() * (costIn + costAround) + numbers[2].toFloat() * costAround
+                read.totals[numbers[0]] = (read.totals[numbers[0]] ?? 0.0) + maxOf(time, 0.0)
+            }
+            "node" -> {
+                while path.size > numbers[0] {
+                    path.removeLast()
+                }
+                let node = if path.isEmpty() { root } else { path[path.size - 1].innerFor(numbers[1]) }
+                node.calls += numbers[2]
+                node.own += maxOf(numbers[4].toFloat() - numbers[2].toFloat() * costIn - numbers[3].toFloat() * costAround, 0.0)
+                read.waited += numbers[5].toFloat()
+                path.add(node)
+            }
+            _ -> {}
+        }
+    }
+    return read
+}
+
+// Without --all, the table has at most this many functions, and what took less than this part of the time isn't shown
+let MOST_ROWS = 15
+let LEAST_PART = 0.01
+
+// The report on [lines], for the program [file], which ran [how] (natively, on the JVM, ...)
+fn profileReport(lines: List<String>, file: String, how: String, all: Bool): String {
+    let read = readProfile(lines)
+    let whole = read.main.total() + read.tasks.total()
+    let out = StringBuilder()
+    out.appendLine("Profile of {file}, {how}: {profileTime(whole)}{if read.waited > 1_000_000.0 { ", and {profileTime(read.waited)} waiting" } else { "" }}")
+    if whole <= 0.0 {
+        return out.toString()
+    }
+    // Each function's own time and calls, wherever it was called from
+    let functions = mutableMapOf<Int, ProfileNode>()
+    collect(read.main, functions)
+    collect(read.tasks, functions)
+    let sorted = functions.values.toList().sortedByDescending({ f -> f.own })
+    let shown = if all { sorted } else { sorted.filter({ f -> f.own >= whole * LEAST_PART }).take(MOST_ROWS) }
+    let rows = [["own time", "", "with calls", "", "calls", ""]] + shown.map({ f ->
+        let total = if f.number == 0 { f.own } else { maxOf(read.totals[f.number] ?? 0.0, f.own) }
+        [profileTime(f.own), percentOf(f.own, whole), profileTime(total), percentOf(total, whole), if f.number == 0 { "" } else { f.calls.format() }, placeOf(f.number, file)]
+    })
+    out.appendLine("")
+    for r in rows {
+        let cells = r.take(5).mapIndexed({ i, cell -> cell.padStart(rows.map({ other -> other[i].length }).maxOrNull() ?? 0) })
+        out.appendLine("  {cells[0]} {cells[1]}   {cells[2]} {cells[3]}   {cells[4]}  {r[5]}".trimEnd())
+    }
+
+    out.appendLine("")
+    out.appendLine("Where the time went:")
+    out.appendLine("")
+    addCalls(read.main, 0, whole, all, out)
+    if read.tasks.inner.isNotEmpty() {
+        out.appendLine(callLine(read.tasks.total(), whole, 0, "tasks", 0))
+        addCalls(read.tasks, 1, whole, all, out)
+    }
+    if !all && shown.size < sorted.size {
+        out.appendLine("")
+        out.appendLine("(--all shows the rest too)")
+    }
+    return out.toString()
+}
+
+// Adds the calls that [node] made, the longest first, with those inside them
+private fn addCalls(node: ProfileNode, depth: Int, whole: Float, all: Bool, out: StringBuilder) {
+    for c in node.inner.sortedByDescending({ n -> n.total() }) {
+        if all || c.total() >= whole * LEAST_PART {
+            out.appendLine(callLine(c.total(), whole, depth, nameOfFn(c.number), c.calls))
+            addCalls(c, depth + 1, whole, all, out)
+        }
+    }
+}
+
+private fn callLine(time: Float, whole: Float, depth: Int, name: String, calls: Int): String {
+    let times = if calls > 1 { "  ({calls.format()} calls)" } else { "" }
+    return "  {profileTime(time).padStart(8)} {percentOf(time, whole).padStart(4)}  {"  ".repeat(depth)}{name}{times}"
+}
+
+// Adds up each function's own time and calls, in [functions]
+private fn collect(node: ProfileNode, functions: MutableMap<Int, ProfileNode>) {
+    var sum = functions[node.number]
+    if sum == null {
+        sum = ProfileNode(node.number)
+        functions[node.number] = sum
+    }
+    sum.calls += node.calls
+    sum.own += node.own
+    for c in node.inner {
+        collect(c, functions)
+    }
+}
+
+private fn nameOfFn(number: Int): String =
+    if number in 1..profiledFns.size { profiledFns[number - 1].name } else { "code outside functions" }
+
+private fn placeOf(number: Int, file: String): String {
+    if !(number in 1..profiledFns.size) {
+        return nameOfFn(number)
+    }
+    let pos = profiledFns[number - 1].pos
+    return "{nameOfFn(number)} ({if pos.file == "" { file } else { pos.file }}:{pos.line})"
+}
+
+private fn percentOf(part: Float, whole: Float): String = "{(part * 100.0 / whole).format(0)}%"
+
+// [nanos] in the unit that suits them: "812 ns", "12.3 µs", "4.56 ms", "1.20 s"
+private fn profileTime(nanos: Float): String = __benchTime(nanos)
