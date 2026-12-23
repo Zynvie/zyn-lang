@@ -35,11 +35,12 @@
 //
 // (tokens, ast, tolerant, analyze, project and json are for tests and for looking into the compiler.)
 
-import std.fs.{deleteFile, fileExists, isDirectory, listFiles, makeDirectory, parentPath, readFile, writeFile}
+import std.fs.{deleteFile, fileExists, isDirectory, lastModified, listFiles, makeDirectory, parentPath, readFile, walkFiles, writeFile}
 import std.math.{maxOf}
 import std.process.{CommandResult, runAttached, runCommand}
 import std.random.{randomInt}
 import std.system.{env, executablePath, exit}
+import std.time.{days, now}
 import syntax.lexer.{Lexer}
 import syntax.parser.{Parser}
 import tracing.{profiling, tracedNames}
@@ -66,7 +67,7 @@ import gen.jvmbuild.{jvmRuntimeFolder, compileJava, classpathText, newFolderIn, 
 import check.java.{jdkCommand}
 import check.suggest.{didYouMean}
 import format.{format}
-import gen.zig.{CProgram, buildExecutable, writeFileIfChanged, nativeDebug, nativeFlags, buildsForWindows, zynHome, hashName, onWindows}
+import gen.zig.{findZig, CProgram, buildExecutable, writeFileIfChanged, nativeDebug, nativeFlags, buildsForWindows, zynHome, hashName, onWindows}
 import paths.{currentFolder, absolutePath, parentOf, nameOf, baseNameOf, shortPath, normalize, relativeTo}
 import json.{parseJson, write}
 import lsp.analysis.{analyzeText, dumpAnalysis}
@@ -75,6 +76,7 @@ import lsp.uris.{uriOf}
 import init.{initProject}
 import upgrade.{upgradeZyn}
 import interp.run.{interpret}
+import interp.takeover.{Takeover, logSwitch}
 import resources.{ResourceFiles, interpretedResources, allResources}
 import interp.repl.{Repl}
 import changes.{CheckedCode}
@@ -134,6 +136,10 @@ var offlineFlag = false
 // zyn bench: time the bench blocks instead of running main, for about this many seconds each
 var benchFlag = false
 var benchSeconds = 1.0
+// zyn run --interpret: the program stays in the interpreter, however long it runs
+var staysInterpreted = false
+// What zyn run starts in the background, to build a program that runs for long: nothing is run
+var buildsForRun = false
 // zyn profile --all: every function and call, however little time it took
 var wholeProfile = false
 // zyn test: run the examples in doc comments too
@@ -396,7 +402,8 @@ let USAGE = [
     "       zyn -C FOLDER ...  (as if started in FOLDER)",
     "(--strict, with run, test, build or check: warnings are errors. --unchecked, with run, test or build: where",
     "conditions aren't checked while the program runs. --full-trace, with the same: errors show the standard library's calls.",
-    "--trace or --trace=NAMES, with run or test: shows the calls of the program's functions, or of those named.)",
+    "--trace or --trace=NAMES, with run or test: shows the calls of the program's functions, or of those named. --interpret,",
+    "with run: a program that runs for long stays interpreted, instead of going on natively.)",
     "(In a project, a folder with a build.zyn, FILE can be left out. With modules, zyn build :NAME, zyn run :NAME and",
     "the other project commands work on the module NAME.)",
 ].joinToString("\n")
@@ -1771,6 +1778,12 @@ fn run(args: List<String>, testMode: Bool) {
         if a == "--native" || a == "--jvm" {
             backend = a.substring(2)
             i += 1
+        } else if a == "--interpret" && !testMode && !profiling && !benchFlag {
+            staysInterpreted = true
+            i += 1
+        } else if a == "--build-in-background" {
+            buildsForRun = true
+            i += 1
         } else if a == "--offline" {
             offline = true
             offlineFlag = true
@@ -1914,7 +1927,15 @@ fn run(args: List<String>, testMode: Bool) {
         } else {
             // With the interpreter, as zyn run does
             interpretedResources = programResources(program)
-            let prepare = if profiling { profileFor(program) } else { coverageFor(program) }
+            // Unless it's to be watched closely, a program that runs for long goes on natively
+            let switches = !testMode && !profiling && !benchFlag && !staysInterpreted && tracedNames == null
+            let later = if switches { NativeRun(program, checked, args, programArgs) } else { null }
+            if buildsForRun {
+                later?.build()
+                exit(0)
+            }
+            later?.runBuilt()
+            let prepare = if profiling { profileFor(program) } else if later != null { { i: Interpreter -> i.takeover = later.takeover() } } else { coverageFor(program) }
             let ran = interpret(checked.checker.loader, checked.program, checked.prelude, program.name, testMode, programArgs, false, prepare)
             let code = ran.exitCode
             if coverageFlag {
@@ -1989,10 +2010,123 @@ fn profileFor(target: Program): (Interpreter) -> Unit = { i ->
     }
 }
 
+// The native build of a program that zyn run interprets, made in the background once it has run for a while (see
+// interp/takeover.zyn). The next runs start with it, until the program changes. [args] are the ones of zyn run
+class NativeRun(let program: Program, let checked: Checked, let args: List<String>, let programArgs: List<String>) {
+    protected let dir = builtFolder(program.path, "-run")
+    // While a build is made, this file is there: with when it started
+    protected let mark = "{dir}/building"
+    // What the program is made of, with the files as they were checked: another one is built once any of it changes
+    protected lazy let key = keyOf()
+    // For tests: the call of the program (see interp/takeover.zyn) before which it's handed over, whatever that takes
+    protected let switchAt = env("ZYN_SWITCH_AT")?.toIntOrNull()
+
+    protected fn keyOf(): String {
+        let all = StringBuilder()
+        let zyn = executablePath() ?? ""
+        all.append("{ZYN_VERSION} {__fileInfo(zyn)} {uncheckedFlag} {fullTrace} {program.path} {program.modules}\n")
+        all.append(checked.text)
+        let loader = checked.checker.loader
+        for file, text in loader.loadedSources {
+            if !file.startsWith("std/") {
+                all.append("\n{file} {text.length}\n{text}")
+            }
+        }
+        for file, text in loader.samples {
+            all.append("\n{file} {text.length}\n{text}")
+        }
+        all.append("\n{checked.checker.comptimeValues}")
+        let resources = interpretedResources
+        if resources != null {
+            for path in walkFiles(resources.dir).getOrElse([]) {
+                all.append("\n{path} {__fileInfo("{resources.dir}/{path}")}")
+            }
+            all.append("\n{resources.placeholders}")
+        }
+        return hashName(all.toString())
+    }
+
+    // Its executable, if there's one of the program as it is now
+    protected fn built(): String? {
+        let name = readFile("{dir}/ready").getOrNull()?.trim() ?? return null
+        let exe = "{dir}/{name}{if onWindows() { ".exe" } else { "" }}"
+        return if readFile("{dir}/{name}.key") == Ok(key) && fileExists(exe) { exe } else { null }
+    }
+
+    protected fn command(exe: String): List<String> = [exe] + programArgs
+
+    // Runs what an earlier run built, if that's there
+    fn runBuilt() {
+        if switchAt != null {
+            return
+        }
+        let exe = built() ?? return
+        if __takeoverStart(command(exe), [runBy()]) {
+            logSwitch("native from its start")
+            exit(__takeoverFinish())
+        }
+    }
+
+    fn takeover(): Takeover = Takeover({ -> startBuild() }, { -> built()?.let({ exe -> command(exe) }) }, { -> fileExists(mark) }, runBy(), switchAt)
+
+    // For the program, executablePath() is zyn, as in the interpreter
+    protected fn runBy(): String = "ZYN_RUN_BY={executablePath() ?? "zyn"}"
+
+    protected fn startBuild(): Bool {
+        let zyn = executablePath() ?? return false
+        // (One that's being built already may be from a run that was stopped long ago)
+        let since = readFile(mark).getOrNull()?.trim()?.toIntOrNull()
+        if since != null && since + 5 * 60 * 1000 > __epochMillis() {
+            return true
+        }
+        makeDirectory(dir)
+        writeFile(mark, "{__epochMillis()}")
+        let flags = (if strictFlag { ["--strict"] } else { [] }) + (if uncheckedFlag { ["--unchecked"] } else { [] }) + (if fullTrace { ["--full-trace"] } else { [] })
+        if __startBackground([zyn, "run", "--build-in-background"] + flags + args) {
+            return true
+        }
+        deleteFile(mark)
+        return false
+    }
+
+    // The ones that were built over a month ago go: those that are still needed are built again
+    protected fn deleteOld() {
+        let all = "{zynHome()}/run"
+        for name in listFiles(all).getOrElse([]) {
+            let built = lastModified("{all}/{name}/ready").getOrNull()
+            if name.endsWith("-run") && built != null && built + 30.days < now() {
+                deleteAll("{all}/{name}")
+            }
+        }
+    }
+
+    // In the background: builds it
+    fn build() {
+        defer {
+            deleteFile(mark)
+        }
+        // (Nothing is downloaded for this)
+        if findZig() == null {
+            return
+        }
+        let c = compileCheckedToC(program, checked, false, withPaths = true, takesOver = true) ?? return
+        let exe = builtIn(dir, c)
+        deleteOld()
+        writeFile("{exe.removeSuffix(".exe")}.key", key)
+    }
+}
+
+// Where zyn run and zyn test keep the executables of [file], for a [kind] of them
+fn builtFolder(file: String, kind: String): String = "{zynHome()}/run/{hashName(absolutePath(file))}{kind}"
+
 // The executable for the C [c] of [file], built unless it's the same as the last time
 fn builtProgram(c: CProgram, file: String, testMode: Bool): String {
     let kind = (if testMode { "-test" } else { "" }) + (if tracedNames != null { "-traced" } else if profiling { "-profiled" } else { "" })
-    let dir = "{zynHome()}/run/{hashName(absolutePath(file))}{kind}"
+    return builtIn(builtFolder(file, kind), c)
+}
+
+// The same, in the folder [dir]
+fn builtIn(dir: String, c: CProgram): String {
     let ending = if onWindows() { ".exe" } else { "" }
     // [dir]/ready names the last one that was built. Each has a name of its own, so that running the program again
     // while it's being built, or while it's still running, doesn't get in the way
@@ -2006,6 +2140,9 @@ fn builtProgram(c: CProgram, file: String, testMode: Bool): String {
     let name = "program-{randomInt(1_000_000_000)}"
     let problem = buildExecutable(c, dir, "{dir}/{name}{ending}", null, name)
     if problem != null {
+        if buildsForRun {
+            deleteFile("{dir}/{name}.c")
+        }
         eprintln(problem.message)
         exit(problem.exitCode)
     }
@@ -2016,6 +2153,7 @@ fn builtProgram(c: CProgram, file: String, testMode: Bool): String {
         // (On Windows, one that's still running stays)
         deleteFile(last + ending)
         deleteFile("{last}.c")
+        deleteFile("{last}.key")
     }
     return "{dir}/{name}{ending}"
 }
@@ -2384,7 +2522,8 @@ let maxErrors = 10
 lazy let preludeCode = Parser(Lexer(PRELUDE, PRELUDE_FILE).tokenize()).parseProgram()
 
 // A type-checked program
-data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>)
+// (And the text of the program's file)
+data Checked(checker: Checker, program: List<Stmt>, prelude: List<Stmt>, text: String)
 
 // Type-checks a program, and shows its errors (or, if there are none and [showWarnings], its warnings) like `zyn run`
 // does ([say] shows them: by default on stderr). Null if it has errors
@@ -2505,7 +2644,7 @@ fn check(target: Program, showWarnings: Bool, say: (String) -> Unit = { text -> 
         say(comptimeErrors.take(maxErrors).joinToString("\n\n", { e -> show(e) }))
         return null
     }
-    return Checked(checker, program, prelude)
+    return Checked(checker, program, prelude, text)
 }
 
 // The modules zyn makes for a program in [project]: buildinfo (unless the project has its own buildinfo.zyn in [root])
@@ -2671,6 +2810,10 @@ fn programResources(target: Program): ResourceFiles? {
 
 fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text -> eprintln(text) }, withPaths: Bool = false): CProgram? {
     let checked = check(target, true, say) ?? return null
+    return compileCheckedToC(target, checked, testMode, say, withPaths)
+}
+
+fn compileCheckedToC(target: Program, checked: Checked, testMode: Bool, say: (String) -> Unit = { text -> eprintln(text) }, withPaths: Bool = false, takesOver: Bool = false): CProgram? {
     if checked.checker.usesJava {
         let firstImport = checked.program.find({ s -> s is ImportStmt })
         let at = match firstImport {
@@ -2682,6 +2825,7 @@ fn compileToC(target: Program, testMode: Bool, say: (String) -> Unit = { text ->
     }
     let files = programFiles(checked.checker, checked.program, checked.prelude, target.name)
     let compiler = NativeCompiler(checked.checker, target.name)
+    compiler.takesOver = takesOver
     if withPaths {
         let loader = checked.checker.loader
         compiler.withPaths = true

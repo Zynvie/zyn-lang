@@ -123,7 +123,8 @@ Native builds use [Zig](https://ziglang.org) to compile the generated C code. If
 downloads it the first time (about 80 MB, once, into `~/.zyn`), so there's nothing to set up.
 
 `zyn run --jvm` and `zyn run --native` compile and run in one step, and `zyn test --jvm` / `zyn test --native`
-run a program's tests compiled.
+run a program's tests compiled. Plain `zyn run` starts at once by interpreting, and a program that's still busy after a
+second goes on natively from where it is, once it's compiled in the background.
 
 Both compilers handle the whole language: every program in Zyn's test suite prints the same with the
 interpreter, the JVM compiler and the native compiler (the tests check this). Native programs free memory
@@ -199,7 +200,7 @@ formatting any Zyn file in the repository, or any example in the docs, keeps its
 | `compiler/src/syntax/` | The lexer (source text to tokens), the parser (tokens to a syntax tree) and the tree's node types |
 | `compiler/src/check/` | The type checker, its types, imported files (`modules.zyn`), and Java classes (`java.zyn`) |
 | `lib/` | The built-in functions' types (`signatures.txt`), the prelude (`prelude.zyn`, Zyn code every program can use, like `Result`), the `std` modules (`std/`, imported like `import std.fs.{readFile}`), their docs (`docs.json`) and Zyn's version |
-| `compiler/src/interp/` | The interpreter and the REPL |
+| `compiler/src/interp/` | The interpreter and the REPL. `takeover.zyn` is how `zyn run` goes on natively with a program that runs for long |
 | `compiler/src/gen/native.zyn`, `zig.zyn` | Compiles Zyn to C, and runs Zig to turn it into an executable |
 | `runtime/` | The runtime native programs use (C) |
 | `compiler/src/gen/jvm.zyn`, `jvmbuild.zyn` | Compiles Zyn to Java source for javac, and builds jars |

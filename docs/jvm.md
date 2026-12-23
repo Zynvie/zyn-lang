@@ -45,7 +45,7 @@ Running `fib(27)` and a 3-million-step loop:
 | The same program in Java | 0.06 s |
 | `zyn build --native` | 0.01 s |
 
-The interpreter starts at once and is best for trying things; compile anything that does real work.
+The interpreter starts at once, so it's best for trying things. For a program that runs longer than a second or so, `zyn run` [goes on natively](command-line.md#long-programs) by itself.
 
 ## How Zyn maps to the JVM
 

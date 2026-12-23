@@ -57,6 +57,12 @@ ZynVal zs_fn___startProcess__vsv(ZynVal command, ZynString* folder, ZynVal env, 
 ZynVal zs_fn___processWrite__is(int64_t id, ZynString* text, int line);
 ZynVal zs_fn___processReadLine__i(int64_t id, int line);
 void zs_fn___processCloseInput__i(int64_t id, int line);
+bool zs_fn___startBackground__v(ZynVal command, int line);
+bool zs_fn___takeoverNote__svv(ZynString* name, ZynVal args, ZynVal result, int line);
+bool zs_fn___takeoverStart__vv(ZynVal command, ZynVal env, int line);
+int64_t zs_fn___takeoverStep__(int line);
+int64_t zs_fn___takeoverFinish__(int line);
+void zs_fn___takeoverStop__(int line);
 ZynVal zs_fn___hostRegex__sbb(ZynString* pattern, bool ignore_case, bool multiline, int line);
 ZynVal zs_fn___hostRegexFind__sbbsib(ZynString* pattern, bool ignore_case, bool multiline, ZynString* text, int64_t start, bool whole, int line);
 int64_t zs_fn___crc32__v(ZynVal bytes, int line);

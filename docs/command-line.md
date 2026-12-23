@@ -37,17 +37,26 @@ Everything the `zyn` command does. `zyn --help` prints a summary.
 
 ```bash
 zyn run app.zyn
-zyn run --jvm app.zyn       # compile to JVM bytecode first, then run (faster for long programs)
+zyn run --jvm app.zyn       # compile to JVM bytecode first, then run
 zyn run --native app.zyn    # compile to a native executable first, then run
 ```
 
 Options go before the file: everything after the file is the program's.
+
+### Long programs
+
+`zyn run` starts a program at once, by interpreting it. One that's still busy after a second is also compiled to a [native](native.md) program, in the background. When that's ready, it takes over: it goes on where the program was, many times faster. Nothing is printed twice, no file is written twice and no question is asked twice. Running the program again starts the native one right away, until one of its files changes.
+
+A program that has started [tasks](concurrent.md), connections or other programs (with `startProcess`) by then stays with the interpreter to its end. It's compiled all the same, for the next time you run it.
+
+The compiled programs are in `~/.zyn/run`, and are deleted after a month. `zyn run --interpret` leaves all of this out. So does a computer without [Zig](native.md#nothing-to-install): `zyn run` doesn't download it, but it's there once you've built any native program.
 
 In a [project](projects.md), leave out the file: `zyn run`, `zyn test` and `zyn build` work on the project, from any folder inside it, with its dependencies. There, `zyn run a b` passes `a b` to the program, and `zyn run -- --verbose` passes arguments that look like options. In a project with [modules](projects.md#modules), `zyn build :app` works on the module `app`, and `zyn -C folder build` runs any command as if it had been started in `folder`.
 
 | Option | For | What it does |
 |---|---|---|
 | `--jvm` | `run`, `test`, `bench`, `profile` | Compile to JVM bytecode and run that, instead of interpreting |
+| `--interpret` | `run` | Interpret the program to its end: see [long programs](#long-programs) |
 | `--full-trace` | `run`, `test`, `build` | Runtime errors show the calls inside the standard library too: see [stack traces](errors.md#stack-traces) |
 | `--trace` | `run`, `test` | Shows every call of the program's functions as it happens, and what it gave. `--trace=total,Account` shows only those of `total` and of the type `Account`: see [seeing every call](errors.md#seeing-every-call) |
 | `--strict` | `run`, `test`, `build`, `check` | Warnings are errors: stop with exit code 65 if there are any (see [strict mode](projects.md#strict-mode)) |

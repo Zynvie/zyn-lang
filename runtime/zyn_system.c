@@ -37,6 +37,8 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <termios.h>
 #endif
 extern char** environ;
@@ -285,6 +287,21 @@ ZynVal zs_fn_readInput__i(int64_t byteCount, int line) {
     ZynString* s = zyn_outside_text(buf, byteCount);
     free(buf);
     return zyn_v_str(s);
+}
+
+/* What was read of the input but not used yet, for the program that goes on with it (zyn_takeover.c) */
+size_t zyn_input_left(const char** bytes, bool* ended) {
+    *bytes = in_buf + in_pos;
+    *ended = in_ended;
+    return in_len - in_pos;
+}
+
+/* The same, in that program */
+void zyn_input_give(const char* bytes, size_t n, bool ended) {
+    in_pos = 0;
+    in_len = n > sizeof in_buf ? sizeof in_buf : n;
+    memcpy(in_buf, bytes, in_len);
+    in_ended = ended;
 }
 
 /* True if reading the input won't wait: some of it is there, or it has ended */
@@ -822,6 +839,137 @@ ZynVal zs_fn___runAttached__vsvi(ZynVal command, ZynString* folder, ZynVal env, 
 }
 
 
+/* ---- Windows: the program that takes over from this one (zyn_takeover.c) ---- */
+
+static HANDLE next_process = NULL, next_to = NULL, next_from = NULL;
+
+/* Its output is this program's own, and its input too. ZYN_TAKEOVER tells it which pipes go to this one */
+bool zyn_next_start(ZynList* command, ZynList* env) {
+    fflush(stdout);
+    fflush(stderr);
+    zyn_mutex_lock(&spawn_lock);
+    SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
+    HANDLE itsIn, itsOut;
+    if (!CreatePipe(&itsIn, &next_to, &inherit, 1024 * 1024)) {
+        zyn_mutex_unlock(&spawn_lock);
+        return false;
+    }
+    if (!CreatePipe(&next_from, &itsOut, &inherit, 0)) {
+        CloseHandle(itsIn);
+        CloseHandle(next_to);
+        zyn_mutex_unlock(&spawn_lock);
+        return false;
+    }
+    SetHandleInformation(next_to, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(next_from, HANDLE_FLAG_INHERIT, 0);
+    char pipes[80];
+    snprintf(pipes, sizeof pipes, "ZYN_TAKEOVER=%lld,%lld", (long long)(intptr_t)itsIn, (long long)(intptr_t)itsOut);
+    ZynList* all = zyn_list_new(env->len + 1);
+    for (int64_t i = 0; i < env->len; i++) zyn_list_push(all, env->items[i]);
+    zyn_list_push(all, zyn_v_str(str(pipes)));
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    BOOL started = CreateProcessW(NULL, command_line(command), NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, environment(all), NULL, &si, &pi);
+    CloseHandle(itsIn);
+    CloseHandle(itsOut);
+    zyn_mutex_unlock(&spawn_lock);
+    if (!started) {
+        CloseHandle(next_to);
+        CloseHandle(next_from);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    next_process = pi.hProcess;
+    return true;
+}
+
+bool zyn_next_write(const char* data, size_t n) {
+    while (n > 0) {
+        DWORD wrote = 0;
+        bool parked = zyn_park();
+        BOOL ok = WriteFile(next_to, data, n > 0x10000000 ? 0x10000000 : (DWORD)n, &wrote, NULL);
+        zyn_unpark(parked);
+        if (!ok) return false;
+        data += wrote;
+        n -= wrote;
+    }
+    return true;
+}
+
+/* What has come from it: 0 if there's nothing yet, -1 if it has ended */
+long zyn_next_read(char* into, long n) {
+    DWORD there = 0, got = 0;
+    if (!PeekNamedPipe(next_from, NULL, 0, NULL, &there, NULL)) return -1;
+    if (there == 0) return 0;
+    return ReadFile(next_from, into, there < (DWORD)n ? there : (DWORD)n, &got, NULL) ? (long)got : -1;
+}
+
+int zyn_next_wait(void) {
+    SetConsoleCtrlHandler(ignore_ctrl, TRUE);
+    bool parked = zyn_park();
+    WaitForSingleObject(next_process, INFINITE);
+    zyn_unpark(parked);
+    SetConsoleCtrlHandler(ignore_ctrl, FALSE);
+    DWORD code = 0;
+    GetExitCodeProcess(next_process, &code);
+    return (int)code;
+}
+
+/* It ends by itself once its pipe has ended */
+void zyn_next_stop(void) {
+    CloseHandle(next_to);
+    CloseHandle(next_from);
+    CloseHandle(next_process);
+}
+
+/* The same pipes, in the program that takes over */
+static HANDLE first_from = NULL, first_to = NULL;
+
+char* zyn_env_taken(const char* name) {
+    const char* value = getenv(name);
+    if (value == NULL) return NULL;
+    char* kept = _strdup(value);
+    _putenv_s(name, "");
+    return kept;
+}
+
+int zyn_first_open(void) {
+    char* pipes = zyn_env_taken("ZYN_TAKEOVER");
+    long long from, to;
+    if (pipes == NULL) return 0;
+    if (sscanf(pipes, "%lld,%lld", &from, &to) != 2) return -1;
+    first_from = (HANDLE)(intptr_t)from;
+    first_to = (HANDLE)(intptr_t)to;
+    free(pipes);
+    return SetHandleInformation(first_from, HANDLE_FLAG_INHERIT, 0) && SetHandleInformation(first_to, HANDLE_FLAG_INHERIT, 0) ? 1 : -1;
+}
+
+long zyn_first_read(char* into, size_t n) {
+    DWORD got = 0;
+    return ReadFile(first_from, into, n > 0x10000000 ? 0x10000000 : (DWORD)n, &got, NULL) ? (long)got : -1;
+}
+
+void zyn_first_write(const char* data, size_t n) {
+    DWORD wrote = 0;
+    WriteFile(first_to, data, (DWORD)n, &wrote, NULL);
+}
+
+/* Starts a program that nothing waits for, without any input or output, and with less of the processor than others get */
+bool zs_fn___startBackground__v(ZynVal command, int line) {
+    (void)line;
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    BOOL started = CreateProcessW(NULL, command_line(command.p), NULL, NULL, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi);
+    if (!started) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 /* A program started with startProcess (see "Processes" below) */
 typedef struct {
     HANDLE process;
@@ -1164,6 +1312,8 @@ ZynVal zs_fn___fileInfo__s(ZynString* path, int line) {
 
 #define NO_PROCESSES "The playground can't run other programs: run this with zyn on your computer"
 
+bool zs_fn___startBackground__v(ZynVal command, int line) { (void)command; (void)line; return false; }
+
 static bool is_folder(ZynString* folder) {
     struct stat st;
     return folder->len == 0 || (stat(folder->data, &st) == 0 && S_ISDIR(st.st_mode));
@@ -1251,7 +1401,7 @@ static char** environment(ZynList* env) {
 }
 
 /* Starts a program in [folder] ("" for this program's): 0, or why it couldn't (errno). spawn_lock is held */
-static int spawn_in(ZynList* items, ZynString* folder, ZynList* env, pid_t* pid, posix_spawn_file_actions_t* actions) {
+static int spawn_in(ZynList* items, ZynString* folder, ZynList* env, pid_t* pid, posix_spawn_file_actions_t* actions, bool background) {
     char** argv = malloc(sizeof(char*) * (size_t)(items->len + 1));
     for (int64_t i = 0; i < items->len; i++) argv[i] = zyn_as_str(items->items[i])->data;
     argv[items->len] = NULL;
@@ -1265,7 +1415,8 @@ static int spawn_in(ZynList* items, ZynString* folder, ZynList* env, pid_t* pid,
     sigaddset(&usual, SIGPIPE);
     posix_spawnattr_setsigmask(&attributes, &none);
     posix_spawnattr_setsigdefault(&attributes, &usual);
-    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    /* (Ctrl+C is for the programs in the foreground: a group of its own doesn't get it) */
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | (background ? POSIX_SPAWN_SETPGROUP : 0));
     int started = 0;
 #ifdef SPAWN_CHDIR
     if (folder->len > 0) posix_spawn_file_actions_addchdir_np(actions, folder->data);
@@ -1391,7 +1542,7 @@ ZynVal zs_fn___runCommand__vsvi(ZynVal command, ZynString* folder, ZynVal env, i
         posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
         posix_spawn_file_actions_adddup2(&actions, out[1], 1);
         posix_spawn_file_actions_adddup2(&actions, err[1], 2);
-        started = spawn_in(items, folder, env.p, &pid, &actions);
+        started = spawn_in(items, folder, env.p, &pid, &actions, false);
         posix_spawn_file_actions_destroy(&actions);
         close(out[1]);
         close(err[1]);
@@ -1470,7 +1621,7 @@ ZynVal zs_fn___runAttached__vsvi(ZynVal command, ZynString* folder, ZynVal env, 
     zyn_mutex_lock(&spawn_lock);
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    int started = spawn_in(items, folder, env.p, &pid, &actions);
+    int started = spawn_in(items, folder, env.p, &pid, &actions, false);
     posix_spawn_file_actions_destroy(&actions);
     zyn_mutex_unlock(&spawn_lock);
     int code = 0;
@@ -1486,6 +1637,148 @@ ZynVal zs_fn___runAttached__vsvi(ZynVal command, ZynString* folder, ZynVal env, 
     return ended ? exit_code_list(code) : late_list();
 }
 
+
+/* ---- POSIX: the program that takes over from this one (zyn_takeover.c) ---- */
+
+/* What it's connected to this one with, under this number there */
+#define FIRST_FD 198
+static pid_t next_pid = 0;
+static int next_fd = -1;
+
+/* Its output is this program's own, and its input too. ZYN_TAKEOVER tells it that there's a program to take over from */
+bool zyn_next_start(ZynList* command, ZynList* env) {
+    fflush(stdout);
+    fflush(stderr);
+    zyn_mutex_lock(&spawn_lock);
+    int ends[2];
+    int started = socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0 ? 0 : errno;
+    if (started == 0) {
+        fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+        fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+        int on = 1;
+        setsockopt(ends[0], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+        ZynList* all = zyn_list_new(env->len + 1);
+        for (int64_t i = 0; i < env->len; i++) zyn_list_push(all, env->items[i]);
+        zyn_list_push(all, zyn_v_str(str("ZYN_TAKEOVER=1")));
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, ends[1], FIRST_FD);
+        started = spawn_in(command, str(""), all, &next_pid, &actions, false);
+        posix_spawn_file_actions_destroy(&actions);
+        close(ends[1]);
+        if (started != 0) close(ends[0]);
+        else next_fd = ends[0];
+    }
+    zyn_mutex_unlock(&spawn_lock);
+    return started == 0;
+}
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+static bool send_to(int fd, const char* data, size_t n) {
+    while (n > 0) {
+        ssize_t sent = send(fd, data, n, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) return false;
+        data += sent;
+        n -= (size_t)sent;
+    }
+    return true;
+}
+
+bool zyn_next_write(const char* data, size_t n) {
+    bool parked = zyn_park();
+    bool sent = send_to(next_fd, data, n);
+    zyn_unpark(parked);
+    return sent;
+}
+
+/* What has come from it: 0 if there's nothing yet, -1 if it has ended */
+long zyn_next_read(char* into, long n) {
+    for (;;) {
+        ssize_t got = recv(next_fd, into, (size_t)n, MSG_DONTWAIT);
+        if (got > 0) return (long)got;
+        if (got == 0) return -1;
+        if (errno == EINTR) continue;
+        return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    }
+}
+
+/* Waits for it as runAttached does: it gets Ctrl+C itself, and SIGTERM is passed on */
+int zyn_next_wait(void) {
+    struct sigaction passing;
+    memset(&passing, 0, sizeof passing);
+    passing.sa_handler = pass_signal;
+    sigemptyset(&passing.sa_mask);
+    passing.sa_flags = SA_RESTART;
+    attached_child = next_pid;
+    sigaction(SIGINT, &passing, NULL);
+    sigaction(SIGTERM, &passing, NULL);
+    int code = 0;
+    wait_for(next_pid, -1, &code);
+    attached_child = 0;
+    return code;
+}
+
+/* It ends by itself once the connection has ended */
+void zyn_next_stop(void) {
+    close(next_fd);
+    next_fd = -1;
+    int status;
+    waitpid(next_pid, &status, WNOHANG);
+}
+
+/* The other end, in the program that takes over */
+
+char* zyn_env_taken(const char* name) {
+    const char* value = getenv(name);
+    if (value == NULL) return NULL;
+    char* kept = strdup(value);
+    unsetenv(name);
+    return kept;
+}
+
+int zyn_first_open(void) {
+    char* there = zyn_env_taken("ZYN_TAKEOVER");
+    if (there == NULL) return 0;
+    free(there);
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    setsockopt(FIRST_FD, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    return fcntl(FIRST_FD, F_SETFD, FD_CLOEXEC) == 0 ? 1 : -1;
+}
+
+long zyn_first_read(char* into, size_t n) {
+    for (;;) {
+        ssize_t got = read(FIRST_FD, into, n);
+        if (got >= 0 || errno != EINTR) return (long)got;
+    }
+}
+
+void zyn_first_write(const char* data, size_t n) { send_to(FIRST_FD, data, n); }
+
+/* Starts a program that nothing waits for, without any input or output, and with less of the processor than others get */
+bool zs_fn___startBackground__v(ZynVal command, int line) {
+    (void)line;
+    pid_t pid = 0;
+    zyn_mutex_lock(&spawn_lock);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+    int started = spawn_in(command.p, str(""), zyn_list_new(0), &pid, &actions, true);
+    posix_spawn_file_actions_destroy(&actions);
+    zyn_mutex_unlock(&spawn_lock);
+    if (started != 0) return false;
+    setpriority(PRIO_PROCESS, (id_t)pid, 10);
+    return true;
+}
 
 /* A program started with startProcess (see "Processes" below) */
 typedef struct {
@@ -1509,7 +1802,7 @@ static ZynString* start_proc(ZynList* items, ZynString* folder, ZynList* env, Pr
         posix_spawn_file_actions_init(&actions);
         posix_spawn_file_actions_adddup2(&actions, in[0], 0);
         posix_spawn_file_actions_adddup2(&actions, out[1], 1);
-        started = spawn_in(items, folder, env, &pid, &actions);
+        started = spawn_in(items, folder, env, &pid, &actions, false);
         posix_spawn_file_actions_destroy(&actions);
         close(in[0]);
         close(out[1]);

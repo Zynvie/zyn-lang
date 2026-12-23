@@ -1,0 +1,195 @@
+// zyn run's switch to native code. A program that keeps the interpreter busy for a while is built natively in the
+// background. The result starts next to the interpreter and does everything from the start again, but it gets what the
+// interpreter's built-ins gave (files, input, the time, ...) and prints nothing that's printed already. Once it has caught
+// up, the interpreter stops and it goes on from there: see runtime/zyn_takeover.c, which does the work of both sides.
+//
+// A program that starts tasks, connections or other programs can't be handed over any more: it stays here to its end. It's
+// still built, for the next time it runs (see main.zyn).
+
+import std.math.{minOf}
+import std.system.{env, exit}
+import interp.values.{UNIT}
+
+// For tests: with ZYN_SWITCH_AT=N, a program is handed over before the Nth thing it does (from 0), after waiting for
+// what that needs. With ZYN_SWITCH_LOG=1, it says when a program goes on natively.
+
+// The interpreter must have been busy for this long before the program is built
+let BUSY_MILLIS = 1000
+
+// How often it's looked whether the native program is there, or has caught up
+let LOOK_MILLIS = 20
+
+// A program that's waited for before a task starts gets this long to catch up
+let CATCH_UP_MILLIS = 10_000
+
+// What a program can do that shows, or asks for something: noted, so the native program gets the same
+let NOTED = [
+    "readLine", "__readHiddenLine", "readInput", "inputReady", "isTerminal", "__terminalSize", "env", "__currentFolder",
+    "__epochMillis", "__monotonicNanos", "__sleepMillis", "__utcOffsetSeconds", "__randomSeed", "__secureRandomBytes",
+    "__cpuCount", "__runCommand", "__runAttached", "fileExists", "isDirectory", "__readFile", "__readBytes",
+    "__readResource", "__listFiles", "__makeDirectory", "__deleteFile", "__fileInfo", "__writeFile", "__appendFile",
+    "__moveFile", "__copyFile", "__writeBytes",
+].toSet()
+
+// What only one program can do, or have. (What needs one of these first isn't here)
+let NOT_SHARED = ["__spawn", "__spawnBackground", "__signalWait", "__conditionWait", "__startProcess", "__netConnect", "__netListen"].toSet()
+
+fn logSwitch(what: String) {
+    if env("ZYN_SWITCH_LOG") == "1" {
+        __eprint("({what})\n")
+    }
+}
+
+enum Phase {
+    Waiting   // the interpreter hasn't been busy for long
+    Building  // the program is being built
+    Following // the native program is catching up
+    Over      // there's nothing more to do
+}
+
+// [build] starts building the program in the background: false if that doesn't work. [ready] gives the command that runs
+// the native program once it's there, and null before that. [building] is false once nothing builds it any more. [runBy] is for
+// the native program's environment
+class Takeover(let build: () -> Bool, let ready: () -> List<String>?, let building: () -> Bool, let runBy: String, let switchAt: Int?) {
+    protected var phase = Waiting
+    // Whether everything the program did is noted, so it can be handed over
+    protected var shared = true
+    protected var busy = 0
+    protected var last = millis()
+    protected var looked = 0
+    // How many calls are noted
+    protected var calls = 0
+
+    protected fn millis(): Int = __monotonicNanos() / 1_000_000
+
+    // Called every so many steps: does what's next
+    fn step() {
+        if phase == Over || switchAt != null {
+            return
+        }
+        let now = millis()
+        // (A long time between two steps is a wait, not work)
+        busy += if now - last < LOOK_MILLIS { now - last } else { LOOK_MILLIS }
+        last = now
+        match phase {
+            Waiting -> if busy >= BUSY_MILLIS {
+                phase = if build() { Building } else { Over }
+            }
+            Building -> if now - looked >= LOOK_MILLIS {
+                looked = now
+                let command = ready()
+                if command != null {
+                    phase = if shared && __takeoverStart(command, [runBy]) { Following } else { Over }
+                } else if !building() {
+                    phase = Over
+                }
+            }
+            Following -> follow()
+            Over -> {}
+        }
+        if phase == Over {
+            keepHere()
+        }
+    }
+
+    // Hands the program over if the native one has caught up
+    protected fn follow() {
+        match __takeoverStep() {
+            1 -> {
+                logSwitch("native after {calls} calls")
+                exit(__takeoverFinish())
+            }
+            -1 -> phase = Over
+            _ -> {}
+        }
+    }
+
+    // The program stays in the interpreter. (It may still be built)
+    protected fn keepHere() {
+        if shared {
+            shared = false
+            __takeoverStop()
+        }
+    }
+
+    // Whether calling the built-in [name] goes through call()
+    fn minds(name: String): Bool = shared && (NOTED.contains(name) || NOT_SHARED.contains(name))
+
+    // ZYN_SWITCH_AT: hands the program over if it's time to
+    protected fn switchNow() {
+        if calls != switchAt || !shared {
+            return
+        }
+        var command = ready()
+        if command == null && build() {
+            while command == null && building() {
+                __sleepMillis(LOOK_MILLIS)
+                command = ready()
+            }
+            // (It may have ended between the two)
+            command = command ?? ready()
+        }
+        if command == null || !__takeoverStart(command, [runBy]) {
+            logSwitch("not built")
+            keepHere()
+            return
+        }
+        phase = Following
+        while phase == Following {
+            follow()
+            __sleepMillis(1)
+        }
+        logSwitch("did something else natively")
+        keepHere()
+    }
+
+    // Runs the built-in [name], which [work] does
+    fn call(name: String, args: List<Any?>, work: () -> Any?): Any? {
+        switchNow()
+        if NOT_SHARED.contains(name) {
+            // The last chance: the native program is faster, so it's worth waiting for
+            let until = millis() + minOf(busy, CATCH_UP_MILLIS)
+            while phase == Following && millis() < until {
+                follow()
+                __sleepMillis(1)
+            }
+            if phase == Following {
+                phase = Over
+            }
+            keepHere()
+            return work()
+        }
+        if phase == Following {
+            follow()
+        }
+        let result = work()
+        note(name, args, if result == UNIT { null } else { result })
+        return result
+    }
+
+    // Notes that the program called [name]
+    fn note(name: String, args: List<Any?>, result: Any?) {
+        calls += 1
+        if shared && !__takeoverNote(name, args, result) {
+            // It's too much to keep
+            keepHere()
+            if phase == Following {
+                phase = Over
+            }
+        }
+    }
+
+    // Before the program prints something
+    fn printing() {
+        switchNow()
+        if phase == Following {
+            follow()
+        }
+    }
+
+    // The program has ended here
+    fn ended() {
+        keepHere()
+        phase = Over
+    }
+}

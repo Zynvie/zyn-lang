@@ -32,7 +32,8 @@ The first release. Zyn so far, in short:
 
 ### Running programs
 
-- `zyn run` interprets a program at once, with a REPL and scripts (`#!` lines and `// dep:` comments)
+- `zyn run` interprets a program at once, with a REPL and scripts (`#!` lines and `// dep:` comments). One that runs for
+  long is compiled in the background, and goes on natively from where it was
 - on the JVM: `zyn build` makes jars, and Zyn code uses any Java class (`jimport`), extends Java classes, and works
   in plugins for Java programs
 - native executables through C and Zig, for Linux, macOS and Windows on x86_64 and arm64, with `cimport` for C

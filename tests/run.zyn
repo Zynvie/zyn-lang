@@ -1,7 +1,7 @@
 // Zyn's test suite: runs every program in tests/ and checks it ends as its .expected file says. Run it from the
 // repository's folder, with the compiler that compiler/bootstrap/build.sh builds:
 //
-//     compiler/build/zyn run tests/run.zyn             runs each program with the interpreter
+//     compiler/build/zyn run tests/run.zyn             runs each program with the interpreter (to its end)
 //     compiler/build/zyn run tests/run.zyn --native    also builds each as a native executable
 //     compiler/build/zyn run tests/run.zyn --jvm       also compiles each for the JVM (with javac)
 //     compiler/build/zyn run tests/run.zyn class/      only the cases whose path has "class/" in it
@@ -146,14 +146,15 @@ fn runCases(cases: List<Case>, mine: (Int) -> Bool, native: Bool, jvm: Bool, upd
             skipped += 1
             continue
         }
-        for mode in if c.kind == COMMAND || c.kind == SCRIPT { ["run"] } else { ["run", "test"] } {
+        let isProgram = c.kind != COMMAND && c.kind != SCRIPT
+        for mode in if isProgram { ["run", "test"] } else { ["run"] } {
             let expectedFile = "tests/{c.path}" + if mode == "run" { ".expected" } else { ".test.expected" }
             if !fileExists(expectedFile) {
                 continue
             }
             let expected = parseExpected(readFile(expectedFile).unwrap())
             let dir = prepare(c)
-            let actual = runCase(c, dir, compiler, [mode])
+            let actual = runCase(c, dir, compiler, if isProgram && mode == "run" { ["run", "--interpret"] } else { [mode] })
             runs += 1
             if update {
                 if actual != expected {
@@ -196,7 +197,7 @@ fn startShards(jobs: Int, options: Options, compiler: String): List<Process> {
     let started = mutableListOf<Process>()
     for i in 0..<jobs {
         let home = absolute("{WORK}/home-{i}")
-        let command = ["env", "ZYN_HOME={home}", compiler, "run", "tests/run.zyn"] + options.filters + flagsOf(options) + ["--shard", "{i}/{jobs}"]
+        let command = ["env", "ZYN_HOME={home}", compiler, "run", "--interpret", "tests/run.zyn"] + options.filters + flagsOf(options) + ["--shard", "{i}/{jobs}"]
         match startProcess(command) {
             Ok(p) -> started.add(p)
             Err(message) -> {

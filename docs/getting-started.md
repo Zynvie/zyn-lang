@@ -128,11 +128,11 @@ fn main(args: List<String>) {
 
 | Command | What it does | Good for |
 |---|---|---|
-| `zyn run app.zyn` | Checks and interprets the program | Trying things, scripts |
+| `zyn run app.zyn` | Checks and interprets the program, and goes on natively if it [runs for long](command-line.md#long-programs) | Trying things, scripts |
 | `zyn build app.zyn` | Compiles to `app.jar`, run with `java -jar app.jar` | Speed, Java libraries |
 | `zyn build --native app.zyn` | Compiles to an executable that needs no Java | Shipping small, fast tools |
 
-They print exactly the same thing for the same program. (Only the interpreter has a limit on how deep functions can call each other: 10,000 calls.) `zyn run --jvm` and `zyn run --native` compile and run in one step.
+They print exactly the same thing for the same program. (Only the interpreter has a limit on how deep functions can call each other: 10,000 calls.) `zyn run --jvm` and `zyn run --native` compile first, then run.
 
 ## The REPL
 

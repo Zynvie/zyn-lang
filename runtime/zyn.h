@@ -449,6 +449,31 @@ _Noreturn void zyn_exit(int code);
 /** Waits for every task to end, when the program has: then stops it if a task failed and nothing awaited it. */
 void zyn_tasks_wait_all(void);
 
+/* ---- A program that takes over from the interpreter (zyn_takeover.c), and what zyn_system.c does for it ---- */
+
+/** Called before the program ends: once everything has run, or an error or exit() ends it. NULL if there's nothing to do */
+extern void (*zyn_before_end)(void);
+/** Starts the program that takes over from this one: with this one's input and output, and [env] in its environment */
+bool zyn_next_start(ZynList* command, ZynList* env);
+/** Sends it something: false if it's gone */
+bool zyn_next_write(const char* data, size_t n);
+/** What it has sent, without waiting: 0 if there's nothing yet, -1 if it's gone */
+long zyn_next_read(char* into, long n);
+/** Its exit code, once it has ended */
+int zyn_next_wait(void);
+/** Lets go of it: then it ends */
+void zyn_next_stop(void);
+/** In that program: 0 if it runs on its own, 1 if there's a program to take over from, and -1 if that can't be reached */
+int zyn_first_open(void);
+/** Reads what the first program sent, waiting for some: 0 or less if it's gone */
+long zyn_first_read(char* into, size_t n);
+void zyn_first_write(const char* data, size_t n);
+/** An environment variable, gone from the environment after this. NULL without one */
+char* zyn_env_taken(const char* name);
+/** What was read of the input but not used yet */
+size_t zyn_input_left(const char** bytes, bool* ended);
+void zyn_input_give(const char* bytes, size_t n, bool ended);
+
 /* Unboxing. An Int stored where a Float is wanted still works, like on the JVM. */
 static inline int64_t zyn_as_int(ZynVal v) { return v.tag == ZYN_FLOAT ? (int64_t)v.f : v.i; }
 static inline double zyn_as_float(ZynVal v) { return v.tag == ZYN_INT ? (double)v.i : v.f; }

@@ -18,6 +18,7 @@ import std.concurrent.{Condition, Lock, cpuCount, spawn}
 import std.time.{Duration}
 import interp.tasks.{InterpTask, Turns, waitingOn}
 import interp.hostregex.{hostRegex, hostRegexFind}
+import interp.takeover.{Takeover}
 import interp.values.{ZRange, after, empty, holds, ZSet, newSet, MAX_INT, MIN_INT, Shape, Record, EnumType, Slot, Env, newEnv, ZClass, MethodRef, ZObject, SuperValue, ZModule, Ambiguous, ExtGroup, ExtFn, FnKind, Fn, Absent, ABSENT, UNIT, ZAlias, typeName}
 import check.builtins.{PRELUDE_FILE}
 import resources.{interpretedResources, resourceBytes}
@@ -194,6 +195,8 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     var profile: Profile? = parent?.profile
     // What counts this task's calls
     var profiler: Profiler? = null
+    // zyn run: what may hand the program over to its native build, if there's one (see takeover.zyn)
+    var takeover: Takeover? = parent?.takeover
     // The functions running, outermost first (only kept for a debugger)
     let frames = mutableListOf<Frame>()
     // How many runCatching calls the code running is in
@@ -212,13 +215,16 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
 
     // Counts a step, and every so many lets the other tasks run
     fn tick() {
-        if turns.started {
+        if turns.started || takeover != null {
             steps += 1
             if steps >= 1000 {
                 steps = 0
-                profiler?.waits(true)
-                turns.pass()
-                profiler?.waits(false)
+                takeover?.step()
+                if turns.started {
+                    profiler?.waits(true)
+                    turns.pass()
+                    profiler?.waits(false)
+                }
             }
         }
     }
@@ -3380,6 +3386,12 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         function("__copyFile", 2, 2)
         function("__fileInfo", 1, 1)
         function("__currentFolder", 0, 0)
+        function("__startBackground", 1, 1)
+        function("__takeoverNote", 3, 3)
+        function("__takeoverStart", 2, 2)
+        function("__takeoverStep", 0, 0)
+        function("__takeoverFinish", 0, 0)
+        function("__takeoverStop", 0, 0)
         function("__runCommand", 4, 4)
         function("__catch", 1, 1)
         function("__ensure", 2, 2)
@@ -4317,6 +4329,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
     // ---- Built-in functions ----
 
     fn callFunctionBuiltin(name: String, a: List<Any?>, p: Pos): Any? {
+        let t = takeover
+        return if t != null && t.minds(name) { t.call(name, a, { -> runBuiltin(name, a, p) }) } else { runBuiltin(name, a, p) }
+    }
+
+    protected fn runBuiltin(name: String, a: List<Any?>, p: Pos): Any? {
         match name {
             "print" -> {
                 output(stringify(a[0]))
@@ -4461,6 +4478,11 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
             "__moveFile" -> return __moveFile(strArg(a[0], "moveFile", p), strArg(a[1], "moveFile", p))
             "__copyFile" -> return __copyFile(strArg(a[0], "copyFile", p), strArg(a[1], "copyFile", p))
             "__currentFolder" -> return __currentFolder()
+            // (Only the interpreter's own code hands programs over, not one that it runs)
+            "__startBackground", "__takeoverNote", "__takeoverStart" -> return false
+            "__takeoverStep" -> return -1
+            "__takeoverFinish" -> return 70
+            "__takeoverStop" -> return UNIT
             "__fileInfo" -> return __fileInfo(strArg(a[0], "fileInfo", p)).toMutableList()
             "__runCommand" -> {
                 let command = stringsOf(a[0], "runCommand", p)
@@ -4780,7 +4802,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         } else if hook != null {
             hook.output(text, false)
         } else {
+            takeover?.printing()
             print(text)
+            takeover?.note("print", [text], null)
         }
     }
 
@@ -4793,7 +4817,9 @@ class Interpreter(let loader: ModuleLoader, let parent: Interpreter? = null) {
         if hook != null {
             hook.output(text, true)
         } else {
+            takeover?.printing()
             __eprint(text)
+            takeover?.note("__eprint", [text], null)
         }
     }
 

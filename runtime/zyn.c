@@ -66,6 +66,8 @@ void zyn_trace_so_far(int64_t now) {
     showing = false;
 }
 
+void (*zyn_before_end)(void) = NULL;
+
 /* The error goes to what catches it, or is shown and stops the program */
 static _Noreturn void throw(Thrown t) {
     ZynCatcher* c = catcher;
@@ -79,6 +81,7 @@ static _Noreturn void throw(Thrown t) {
         if (zyn_profiling) zyn_profile_back_to(c->profiled);
         longjmp(c->jump, 1);
     }
+    if (zyn_before_end != NULL) zyn_before_end();
     if (!t.exits) zyn_trace_so_far(0);
     fflush(stdout);
     if (t.whole != NULL) fprintf(stderr, "%s\n", t.whole);
@@ -603,6 +606,7 @@ static void run_program(void) {
     const char* full = getenv("ZYN_FULL_TRACE");
     if (full != NULL && strcmp(full, "1") == 0) zyn_full_trace = true;
     program_run();
+    if (zyn_before_end != NULL) zyn_before_end();
     zyn_tasks_wait_all();
     if (zyn_profiling) zyn_profile_thread_ends();
 }

@@ -7,7 +7,7 @@ zyn build --native app.zyn
 ./app
 ```
 
-The executable prints exactly what `zyn run` prints for the same program. `zyn run --native app.zyn` builds and runs in one step, and `zyn test --native app.zyn` runs the tests natively.
+The executable prints exactly what `zyn run` prints for the same program. `zyn run --native app.zyn` builds and runs in one step (plain `zyn run` does that for [long programs](command-line.md#long-programs), while they run), and `zyn test --native app.zyn` runs the tests natively.
 
 ## Nothing to install
 

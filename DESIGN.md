@@ -386,6 +386,25 @@ Bytecode targets **Java 17**, so it runs on Java 17 and newer.
   (the tests run every native program this way, to check that nothing in use is ever freed).
 - Native programs can't use Java libraries.
 
+### From interpreted to native while a program runs
+
+`zyn run` interprets, so a program starts at once, but that's far slower than native code. So a program that's busy for a
+second is compiled in the background (`NativeRun` in `main.zyn`, `interp/takeover.zyn`), and what comes out takes over.
+
+Moving a running program's variables and calls from one to the other would need both to agree on every detail of them.
+Instead, the interpreter writes down what the program gets from outside (what's read, typed, the time, random numbers, ...)
+and what it does (prints, writes), in order. The native program runs from the start, gets those answers instead of asking
+again, and skips what was done already. Zyn programs do the same thing given the same answers, so it ends up exactly where
+the interpreter is, and it's so much faster that this takes no time. Then the interpreter stops, and it goes on.
+
+- Every call is checked to be the one the interpreter made, by its name and arguments. If it isn't, the native program
+  ends without having done anything, and the interpreter goes on.
+- What only one program can have (tasks, connections, running programs, signals) can't be handed over: a program that starts
+  one stays interpreted. A program that was compiled in an earlier run starts natively, whatever it does.
+- `runtime/zyn_takeover.c` has both sides. A program built for this includes `zyn_takeover.h`, where the built-ins that ask
+  for or do something check for an answer first; other native programs don't have any of it.
+- `ZYN_SWITCH_AT=N` hands a program over before the Nth thing it does, so tests can switch anywhere.
+
 ### Compiling itself
 
 `compiler/` is Zyn written in Zyn: lexer, parser, type checker, interpreter, C and JVM generators, the language

@@ -32,7 +32,7 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$runtime"/zyn.h "$runtime"/zyn_std.h "$runtime"/zyn.c "$runtime"/zyn_values.c "$runtime"/zyn_std.c \
-    "$runtime"/zyn_gc.c "$runtime"/zyn_system.c "$runtime"/zyn_net.c "$runtime"/zyn_zip.c "$runtime"/zyn_profile.c "$work"/
+    "$runtime"/zyn_gc.c "$runtime"/zyn_system.c "$runtime"/zyn_net.c "$runtime"/zyn_zip.c "$runtime"/zyn_profile.c "$runtime"/zyn_takeover.c "$work"/
 
 echo "Compiling playground.zyn to C ..."
 (cd "$compiler/src" && "$out/zyn" c playground.zyn > "$work/program.c")
@@ -47,7 +47,7 @@ EOF
 echo "Compiling it to WebAssembly ..."
 flags="-target wasm32-wasi -O2 -std=gnu11 -w -mllvm -wasm-enable-sjlj -mexception-handling"
 (cd "$work" && $zig cc $flags -o playground.wasm program.c zyn.c zyn_values.c zyn_std.c zyn_gc.c zyn_system.c \
-    zyn_net.c zyn_zip.c zyn_profile.c longjmp.s -lm -Wl,-z,stack-size=67108864)
+    zyn_net.c zyn_zip.c zyn_profile.c zyn_takeover.c longjmp.s -lm -Wl,-z,stack-size=67108864)
 
 # In two runs: in one, wasm-opt (itself WebAssembly, so with at most 4 GB) runs out of memory
 features="--enable-exception-handling --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals"
