@@ -1,0 +1,49 @@
+name: Debug
+on:
+  push:
+    branches: [ci-debug]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Turn off Defender's real-time scanning
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install Zig
+        run: |
+          pip install ziglang==0.17.1
+          python -c "import ziglang, os; print(os.path.dirname(ziglang.__file__))" >> "$GITHUB_PATH"
+      - run: compiler/bootstrap/build.sh
+      - name: Profile
+        run: |
+          repo=$PWD
+          mkdir -p "$RUNNER_TEMP/p" && cd "$RUNNER_TEMP/p"
+          export ZYN="$repo/compiler/build/zyn"
+          (sh -x "$repo/tests/project/profiling.sh" > out.log 2>&1; echo "script ended $?" >> out.log) &
+          for i in $(seq 1 30); do sleep 5; grep -q "script ended" out.log && break; done
+          tail -40 out.log
+          echo "=== processes"
+          powershell -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -match 'zyn|java|program|sh|awk|sed|grep' } | Format-Table ProcessId,ParentProcessId,CommandLine -Wrap | Out-String -Width 300"
+          ls -la
+          for p in $(powershell -Command "(Get-Process java -ErrorAction SilentlyContinue).Id" | tr -d '\r'); do echo "== java $p"; jstack $p | head -150; done
+          ls "/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"
+      - name: WebSockets
+        run: |
+          (ZYN_TEST_PROGRESS=1 compiler/build/zyn run tests/run.zyn websocket copy-without constants-of > ws.log 2>&1; echo "native ended $?" >> ws.log; ZYN_TEST_PROGRESS=1 compiler/build/zyn run tests/run.zyn websocket copy-without constants-of --native --jvm >> ws.log 2>&1; echo "all ended $?" >> ws.log) &
+          for i in $(seq 1 80); do sleep 5; grep -q "all ended" ws.log && break; done
+          cat ws.log
+          taskkill //F //IM java.exe || true
